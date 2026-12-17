@@ -61,9 +61,18 @@ const EMBED_SCRIPT_FUEL: u64 = 40_000_000;
 /// `tick_detailed` call so multi-timer hydration chains yield across frames
 /// instead of freezing the UI thread (WHATWG HTML §8.4).
 const EMBED_TICK_TASK_BUDGET: std::time::Duration = std::time::Duration::from_millis(60);
-/// Hard wall-clock cap for a single embedded tick or input-event callback so a
-/// pathological loop cannot hang native navigation or pointer dispatch.
-const EMBED_TICK_EVAL_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
+/// Hard wall-clock cap for a single embedded background tick callback so a
+/// pathological loop cannot hang native navigation while legitimate
+/// `ShellDocumentView`-backed layout/hydration ticks finish cleanly.
+const EMBED_TICK_EVAL_BUDGET: std::time::Duration = std::time::Duration::from_millis(1_500);
+/// Interactive wall-clock cap for user-initiated pointer/click dispatch (CPU
+/// time excluding host `fetch()`/`import()` network I/O) so SPA `onClick`
+/// routers finish cleanly without hanging the window on an infinite loop.
+const EMBED_CLICK_EVAL_BUDGET: std::time::Duration = std::time::Duration::from_millis(4_000);
+
+fn is_eval_deadline_error(err: &EmbedError) -> bool {
+    matches!(err, EmbedError::Session(session_err) if session_err.to_string().contains("evaluation wall-clock deadline exceeded"))
+}
 
 /// One embedder session. JavaScript state and the document survive across
 /// [`Embed::eval_js`].
@@ -618,7 +627,15 @@ impl Embed {
         self.session.set_task_deadline(None);
         self.session.set_eval_deadline(None);
         self.session.set_instruction_fuel(u64::MAX);
-        let mut report = tick_result?;
+        let mut report = match tick_result {
+            Ok(report) => report,
+            Err(err) if is_eval_deadline_error(&err) => TickReport {
+                ran_callbacks: true,
+                dom_or_style_mutated: self.session.dom_mutation_epoch() != before_epoch,
+                ..TickReport::default()
+            },
+            Err(err) => return Err(err),
+        };
         let fired_lifecycle = self.dispatch_document_animation_and_transition_events()?;
         if fired_lifecycle {
             report.ran_callbacks = true;
@@ -770,18 +787,52 @@ impl Embed {
         let event_start = std::time::Instant::now();
         self.session.set_instruction_fuel(EMBED_SCRIPT_FUEL);
         self.session
-            .set_eval_deadline(Some(event_start + EMBED_TICK_EVAL_BUDGET));
+            .set_eval_deadline(Some(event_start + EMBED_CLICK_EVAL_BUDGET));
         let dispatch_result = self
             .session
             .fire_mouse_event(node_handle(slot), kind, client_x, client_y, button)
             .map_err(EmbedError::Session);
         self.session.set_eval_deadline(None);
         self.session.set_instruction_fuel(u64::MAX);
-        let allowed = dispatch_result?;
+        let allowed = match dispatch_result {
+            Ok(allowed) => allowed,
+            Err(err) if is_eval_deadline_error(&err) => true,
+            Err(err) => return Err(err),
+        };
         if self.script_loader.0.is_some() {
             let _ = self.drain_dynamic_scripts();
         }
         Ok(allowed)
+    }
+
+    /// Traverses the realm's same-document `window.history` session stack by
+    /// `delta` (e.g. `-1` for Back, `1` for Forward), dispatching `popstate`
+    /// (and `hashchange` when the fragment changes) per WHATWG HTML §7.4.6.
+    ///
+    /// Returns `Ok(true)` when the in-realm history index moved, or `Ok(false)`
+    /// when `delta` is out of range for the same-document history stack.
+    ///
+    /// # Errors
+    /// Returns [`EmbedError`] when evaluating the history traversal fails.
+    pub fn history_go(&mut self, delta: i32) -> Result<bool, EmbedError> {
+        let before = self.eval_js("window.location.href")?;
+        let start = std::time::Instant::now();
+        self.session.set_instruction_fuel(EMBED_SCRIPT_FUEL);
+        self.session
+            .set_eval_deadline(Some(start + EMBED_CLICK_EVAL_BUDGET));
+        let expr = format!("(function(){{ history.go({delta}); return window.location.href; }})()");
+        let outcome = self.eval_js(&expr);
+        self.session.set_eval_deadline(None);
+        self.session.set_instruction_fuel(u64::MAX);
+        let after = match outcome {
+            Ok(href) => href,
+            Err(err) if is_eval_deadline_error(&err) => self.eval_js("window.location.href")?,
+            Err(err) => return Err(err),
+        };
+        if self.script_loader.0.is_some() {
+            let _ = self.drain_dynamic_scripts();
+        }
+        Ok(after != before)
     }
 
     /// Rebuilds the accessibility snapshot from the live document.
@@ -2126,6 +2177,48 @@ mod tests {
                 .eval_js("globalThis.__seen")
                 .map_err(|e| e.to_string())?,
             "chunk1,chunk2:2"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn history_go_dispatches_popstate_for_same_document_spa_traversal() -> Result<(), String> {
+        let mut embed = Embed::empty().map_err(|e| e.to_string())?;
+        embed
+            .set_url_base("https://app.example/")
+            .map_err(|e| e.to_string())?;
+        embed
+            .load_html("<!doctype html><body><div id='route'>home</div></body>")
+            .map_err(|e| e.to_string())?;
+        embed
+            .eval_js(
+                "window.__pops = [];
+                 window.addEventListener('popstate', function (e) {
+                   window.__pops.push(location.pathname + ':' + (e.state && e.state.page));
+                   document.getElementById('route').textContent = location.pathname;
+                 });
+                 history.replaceState({ page: 'home' }, '', '/');
+                 history.pushState({ page: 'versions' }, '', '/versions');
+                 document.getElementById('route').textContent = '/versions';",
+            )
+            .map_err(|e| e.to_string())?;
+        assert!(embed.history_go(-1).map_err(|e| e.to_string())?);
+        assert_eq!(
+            embed
+                .eval_js(
+                    "document.getElementById('route').textContent + '|' + window.__pops.join(',')"
+                )
+                .map_err(|e| e.to_string())?,
+            "/|/:home"
+        );
+        assert!(embed.history_go(1).map_err(|e| e.to_string())?);
+        assert_eq!(
+            embed
+                .eval_js(
+                    "document.getElementById('route').textContent + '|' + window.__pops.join(',')"
+                )
+                .map_err(|e| e.to_string())?,
+            "/versions|/:home,/versions:versions"
         );
         Ok(())
     }

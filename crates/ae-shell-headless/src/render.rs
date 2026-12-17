@@ -1406,6 +1406,63 @@ pub fn render_live_document_view_cached(
     })
 }
 
+/// Resolves only the live [`Document`]'s computed [`ae_render_tree::StyleMap`]
+/// using `cache`'s shared subresource loader, skipping box layout, image
+/// decoding, SVG viewport layout, and nested frame rasterization.
+///
+/// Intended for [`ae_runtime::dom::DocumentView::styles`] implementations such
+/// as `ae-shell`'s `ShellDocumentView` so `getComputedStyle()` stays fast.
+///
+/// # Errors
+/// Returns [`RenderError`] when stylesheet loading or cascade resolution fails.
+pub fn resolve_live_document_styles(
+    document: &Document,
+    base: &RenderOptions,
+    cache: &mut LiveRenderCache,
+) -> Result<ae_render_tree::StyleMap, RenderError> {
+    cache.sync_loader(base)?;
+    let mut options = base.clone();
+    options.scroll = Some(document.scroll_offset());
+    let loader = cache.opened.as_mut().and_then(OpenedLoader::as_page);
+    let empty_overrides = HashMap::new();
+    let empty_adopted = AdoptedSheetMap::new();
+    let empty_containers = HashMap::new();
+    let cascade = resolve_styles(
+        document,
+        &options,
+        loader,
+        &empty_overrides,
+        &empty_adopted,
+        &empty_containers,
+    )?;
+    Ok(cascade.styles)
+}
+
+/// Resolves computed styles and box layout for a live [`Document`] using
+/// `cache`'s shared subresource loader, skipping SVG viewport layout and nested
+/// frame rasterization.
+///
+/// Intended for [`ae_runtime::dom::DocumentView::layout`] implementations so
+/// synchronous `getBoundingClientRect()` / `offsetWidth` queries do not pay for
+/// paint-only resources.
+///
+/// # Errors
+/// Returns [`RenderError`] when stylesheet loading, cascade, or layout fails.
+pub fn layout_live_document(
+    document: &Document,
+    base: &RenderOptions,
+    cache: &mut LiveRenderCache,
+) -> Result<(ae_render_tree::StyleMap, ae_layout::Fragment), RenderError> {
+    cache.sync_loader(base)?;
+    let frames = HashMap::new();
+    let mut options = base.clone();
+    options.scroll = Some(document.scroll_offset());
+    let loader = cache.opened.as_mut().and_then(OpenedLoader::as_page);
+    let (layout, _) =
+        layout_with_clamped_scroll(document, &options, loader, &frames, &mut cache.caches)?;
+    Ok((layout.cascade.styles, layout.laid.fragment_tree.root))
+}
+
 /// Prepares document-space styles, layout, and paint images using a persistent
 /// [`LiveRenderCache`], enabling interactive renderers to run incremental
 /// dirty-rect diffing and scroll-blitting on external-resource pages.
@@ -7173,6 +7230,31 @@ document.getElementById('t').style.backgroundColor = 'green';
             "console={:?}",
             rendered.console_messages
         );
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_live_document_styles_and_layout_load_external_css() -> TestResult {
+        use super::{
+            Document, LiveRenderCache, layout_live_document, resolve_live_document_styles,
+        };
+
+        let dir = std::env::temp_dir().join(format!("ae-live-styles-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join("ext.css"), "#card { width: 240px; height: 80px; }")?;
+        let mut doc = Document::new()?;
+        doc.set_document_html(
+            "<!doctype html><head><link rel='stylesheet' href='ext.css'></head><body><div id='card'>hi</div></body>",
+        )?;
+        let mut opts = options(800.0);
+        opts.document_dir = Some(dir.clone());
+        let mut cache = LiveRenderCache::new();
+        let styles = resolve_live_document_styles(&doc, &opts, &mut cache)?;
+        let (laid_styles, root) = layout_live_document(&doc, &opts, &mut cache)?;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(styles.map().len() >= 3);
+        assert_eq!(styles.map().len(), laid_styles.map().len());
+        assert!(root.rect.height >= 80.0);
         Ok(())
     }
 }

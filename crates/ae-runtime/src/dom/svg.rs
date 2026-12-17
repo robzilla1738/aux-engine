@@ -240,13 +240,7 @@ impl Viewport<'_> {
                 )?;
             }
             "text" | "rect" if contents => {}
-            "rect"
-                if !branch_tx
-                    && !self.has_vector_stroke(node)?
-                    && !self.value(node, "mask")?.is_some_and(|raw| {
-                        !raw.trim().is_empty() && !raw.trim().eq_ignore_ascii_case("none")
-                    }) =>
-            {
+            "rect" if !branch_tx && !self.has_vector_stroke(node)? => {
                 self.draw_plain_rect(node, context, budget, fills, unsupported)?;
             }
             "path" | "circle" | "ellipse" | "line" | "polyline" | "polygon" | "rect" => {

@@ -28,7 +28,9 @@ use std::fmt;
 use ae_a11y::{Snapshot, SnapshotNode};
 pub use ae_gc::{GcConfig, GcHeapStats};
 use ae_js_vm::{DomHost, DomHostError, EvalOutcome, HostMouseEvent, Realm, VmError};
-pub use ae_js_vm::{FetchHost, HostFetchRequest, HostFetchResponse, WebStorageHost};
+pub use ae_js_vm::{
+    FetchHost, HostFetchRequest, HostFetchResponse, PendingLocationNavigation, WebStorageHost,
+};
 
 use json::Json;
 
@@ -396,6 +398,27 @@ impl Session {
         self.realm
             .fire_dom_content_loaded_and_window_load()
             .map_err(SessionError::Realm)
+    }
+
+    /// Configures whether cross-origin `Location` navigations record a
+    /// [`PendingLocationNavigation`] instead of throwing `SecurityError`
+    /// (WHATWG HTML §7.2.4).
+    pub fn set_allow_cross_origin_navigation(&mut self, allow: bool) {
+        self.realm.set_allow_cross_origin_navigation(allow);
+    }
+
+    /// Takes the latest JS-initiated non-fragment `Location` navigation
+    /// (`location.href = ...`, `assign`, `replace`, `reload`), if any
+    /// (WHATWG HTML §7.2.4).
+    #[must_use]
+    pub fn take_pending_navigation(&mut self) -> Option<PendingLocationNavigation> {
+        self.realm.take_pending_navigation()
+    }
+
+    /// Resets `document.readyState` back to `"loading"` and clears any stale
+    /// pending navigation when a new document is loaded (WHATWG HTML §13.2.7).
+    pub fn reset_document_ready_state(&mut self) {
+        self.realm.reset_document_ready_state();
     }
 
     /// Triggers an opportunistic major GC pass when heap pressure crosses threshold.

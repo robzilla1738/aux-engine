@@ -109,6 +109,20 @@ pub fn resolve_module_specifier(base: &str, spec: &str) -> Result<String, String
 /// Outcome of loading a dynamically connected `<link rel="stylesheet">`
 /// element.
 ///
+/// A pending document navigation requested by JavaScript (`window.location.href = ...`,
+/// `location.assign(...)`, `location.replace(...)`, or `location.reload()`).
+///
+/// Spec: WHATWG HTML §7.2.4 (`Location` interface).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingLocationNavigation {
+    /// Resolved target URL (or current URL for `location.reload()`).
+    pub url: String,
+    /// `true` for `location.replace(...)` (replace current session history entry).
+    pub replace: bool,
+    /// `true` for `location.reload()`.
+    pub reload: bool,
+}
+
 /// Spec: WHATWG HTML §4.2.4.11 ("Link type `stylesheet`").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkedStylesheetOutcome {

@@ -1473,6 +1473,33 @@ pub fn fetch_document_post(
     })
 }
 
+thread_local! {
+    /// Warm, SPEC §6-partitioned HTTP client reused across embedder script
+    /// `fetch()` and dynamic script loads on the same thread so repeated RSC /
+    /// chunk requests reuse pooled TLS/HTTP/2 connections and the platform
+    /// verifier instead of paying a cold handshake per request.
+    static SHARED_SCRIPT_HTTP_CLIENT: RefCell<Option<HttpClient>> = const { RefCell::new(None) };
+}
+
+fn with_shared_script_client<T>(
+    timeout: Duration,
+    f: impl FnOnce(&mut HttpClient) -> Result<T, NetworkError>,
+) -> Result<T, NetworkError> {
+    SHARED_SCRIPT_HTTP_CLIENT.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if guard.is_none() {
+            *guard = Some(new_client(timeout)?);
+        }
+        let Some(client) = guard.as_mut() else {
+            return Err(NetworkError::Transport(
+                "script HTTP client unavailable".to_owned(),
+            ));
+        };
+        client.timeouts = bounded_timeouts(timeout);
+        f(client)
+    })
+}
+
 /// Fetches a classic script's source over `http` or `https`.
 ///
 /// Spec: WHATWG HTML §4.12.1 — a response whose `Content-Type` is not a
@@ -1485,10 +1512,14 @@ pub fn fetch_document_post(
 /// non-JavaScript type, or a transport failure.
 pub fn fetch_script(url: &str) -> Result<String, NetworkError> {
     let parsed = parse_http_url(url)?;
-    let (mut client, partition) = session_for(&parsed, NetworkPolicy::default().document_timeout)?;
-    let response = client
-        .fetch(&FetchRequest::get(&parsed.serialize(true), partition))
-        .map_err(|error| map_client(&parsed.href(), error))?;
+    let partition = NetworkPartitionKey::from_urls(StoragePartitionId::new(0), &parsed, &parsed)
+        .ok_or_else(|| NetworkError::Partition(parsed.href()))?;
+    let response =
+        with_shared_script_client(NetworkPolicy::default().document_timeout, |client| {
+            client
+                .fetch(&FetchRequest::get(&parsed.serialize(true), partition))
+                .map_err(|error| map_client(&parsed.href(), error))
+        })?;
     if !(200..300).contains(&response.status) {
         return Err(NetworkError::Status {
             url: response.url,
@@ -1509,9 +1540,10 @@ pub fn fetch_script(url: &str) -> Result<String, NetworkError> {
 /// Executes one script-initiated `fetch()` / `XMLHttpRequest` against
 /// `document_url`'s origin policy (WHATWG Fetch §§4.1, 4.4, 4.6).
 ///
-/// Reuses [`NetLoader::fetch_for_script`] so embedders (such as `ae-shell`)
-/// share identical redirect, credential, header-filtering, and Set-Cookie
-/// stripping semantics with headless renders.
+/// Shares a SPEC §6-partitioned warm [`HttpClient`] per thread so multi-request
+/// SPA navigations (such as Next.js RSC payloads and prefetches) reuse pooled
+/// TLS/HTTP/2 connections while keeping identical redirect, credential,
+/// header-filtering, and `Set-Cookie` stripping semantics with headless renders.
 ///
 /// # Errors
 /// Returns a string error for invalid URLs, disallowed schemes, or transport
@@ -1520,9 +1552,56 @@ pub fn fetch_for_script_url(
     document_url: &str,
     input: &ae_runtime::HostFetchRequest,
 ) -> Result<ae_runtime::HostFetchResponse, String> {
-    let loader =
-        NetLoader::open(document_url, NetworkPolicy::default()).map_err(|err| err.to_string())?;
-    loader.fetch_for_script(input)
+    let base = parse_http_url(document_url).map_err(|err| err.to_string())?;
+    let partition = NetworkPartitionKey::from_urls(StoragePartitionId::new(0), &base, &base)
+        .ok_or_else(|| NetworkError::Partition(base.href()).to_string())?;
+    let mut request = FetchRequest::get(&input.url, partition);
+    request.method.clone_from(&input.method);
+    request.body.clone_from(&input.body);
+    request.include_credentials = input.credentials != "omit";
+    request.redirect_mode = match input.redirect.as_str() {
+        "error" => ae_net::client::RedirectMode::Error,
+        "manual" => ae_net::client::RedirectMode::Manual,
+        _ => ae_net::client::RedirectMode::Follow,
+    };
+    for (name, value) in &input.headers {
+        let lower = name.to_ascii_lowercase();
+        if script_header_allowed(&lower, value) {
+            request
+                .headers
+                .append_str(&lower, value)
+                .map_err(|err| err.to_string())?;
+        }
+    }
+    let timeout = NetworkPolicy::default().resource_timeout;
+    let response = with_shared_script_client(timeout, |client| {
+        let outcome = if input.mode == "same-origin" {
+            client.fetch_same_origin(&request, &base)
+        } else {
+            client.fetch(&request)
+        };
+        outcome.map_err(|err| map_client(&input.url, err))
+    })
+    .map_err(|err| err.to_string())?;
+    let headers = response
+        .headers
+        .iter()
+        .filter(|(name, _)| !matches!(name.as_str(), "set-cookie" | "set-cookie2"))
+        .map(|(name, value)| {
+            (
+                name.as_str().to_owned(),
+                value.as_bytes().iter().copied().map(char::from).collect(),
+            )
+        })
+        .collect();
+    Ok(ae_runtime::HostFetchResponse {
+        redirected: response.redirected || response.url != input.url,
+        status: response.status,
+        status_text: response.status_text,
+        url: response.url,
+        headers,
+        body: response.body,
+    })
 }
 
 /// Resolves `href` against `base` to an `http` or `https` URL without a fragment.

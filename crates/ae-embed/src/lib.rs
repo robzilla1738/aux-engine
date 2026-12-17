@@ -27,7 +27,8 @@ use ae_a11y::{
 use ae_base::NodeSlot;
 use ae_devtools::{DocumentBridge, RuntimeNode, Session, SessionError};
 pub use ae_devtools::{
-    FetchHost, GcConfig, GcHeapStats, HostFetchRequest, HostFetchResponse, TickReport,
+    FetchHost, GcConfig, GcHeapStats, HostFetchRequest, HostFetchResponse,
+    PendingLocationNavigation, TickReport,
 };
 use ae_dom::{Document, DomError};
 use ae_js_vm::{DomHost, DomHostError, HostMouseEvent};
@@ -58,9 +59,10 @@ impl fmt::Debug for ScriptLoaderSlot {
 /// completes cleanly while runaway loops unwind.
 const EMBED_SCRIPT_FUEL: u64 = 40_000_000;
 /// Cooperative wall-clock budget for queued macrotasks inside one embedded
-/// `tick_detailed` call so multi-timer hydration chains yield across frames
-/// instead of freezing the UI thread (WHATWG HTML §8.4).
-const EMBED_TICK_TASK_BUDGET: std::time::Duration = std::time::Duration::from_millis(60);
+/// `tick_detailed` call so multi-timer hydration and React concurrent
+/// `MessageChannel` renders finish in a few frames instead of starving while
+/// runaway loops still yield cleanly (WHATWG HTML §8.4).
+const EMBED_TICK_TASK_BUDGET: std::time::Duration = std::time::Duration::from_millis(250);
 /// Hard wall-clock cap for a single embedded background tick callback so a
 /// pathological loop cannot hang native navigation while legitimate
 /// `ShellDocumentView`-backed layout/hydration ticks finish cleanly.
@@ -85,6 +87,7 @@ pub struct Embed {
     dom_host: Option<RuntimeDomHost>,
     url_base: Option<String>,
     prepared_scripts: std::collections::HashSet<NodeSlot>,
+    loaded_links: std::collections::HashSet<NodeSlot>,
     module_index: usize,
     script_loader: ScriptLoaderSlot,
 }
@@ -151,6 +154,10 @@ impl Embed {
         session
             .install_dom(Box::new(host.clone()))
             .map_err(EmbedError::Session)?;
+        // Spec: WHATWG HTML §7.2.4 — real browsing contexts schedule
+        // cross-origin `Location` navigations via `take_pending_navigation`
+        // rather than throwing `SecurityError`.
+        session.set_allow_cross_origin_navigation(true);
         session.attach_document(Box::new(LiveDocument {
             root: node_handle(document.borrow().root()),
             document: document.clone(),
@@ -163,6 +170,7 @@ impl Embed {
             dom_host: Some(host),
             url_base: None,
             prepared_scripts: std::collections::HashSet::new(),
+            loaded_links: std::collections::HashSet::new(),
             module_index: 0,
             script_loader: ScriptLoaderSlot(None),
         })
@@ -369,7 +377,42 @@ impl Embed {
         self.module_index = module_index;
         self.script_loader.0 = loader;
         self.session.set_instruction_fuel(u64::MAX);
+        let _ = self.drain_dynamic_links();
         result.map(|()| report)
+    }
+
+    /// Fires `load` on any newly connected `<link rel="stylesheet|preload|modulepreload" href="...">`
+    /// elements so frameworks that await dynamic stylesheet/preload `onload`
+    /// (e.g. React 19 Float / Turbopack route transitions, WHATWG HTML §4.2.4)
+    /// resolve promptly without hanging.
+    fn drain_dynamic_links(&mut self) -> Result<usize, EmbedError> {
+        let Some(document) = self.document.as_ref() else {
+            return Ok(0);
+        };
+        let mut pending_links = Vec::new();
+        {
+            let doc = document
+                .try_borrow()
+                .map_err(|_| EmbedError::Response("document is busy".to_owned()))?;
+            collect_unloaded_links(&doc, &mut self.loaded_links, &mut pending_links)?;
+        }
+        let count = pending_links.len();
+        if count > 0 {
+            self.session.set_instruction_fuel(EMBED_SCRIPT_FUEL);
+            for slot in pending_links {
+                let _ = self.session.fire_element_load(node_handle(slot));
+            }
+            self.session.set_instruction_fuel(u64::MAX);
+        }
+        Ok(count)
+    }
+
+    /// Takes the latest JS-initiated non-fragment `Location` navigation
+    /// (`window.location.href = ...`, `location.assign`, `location.replace`,
+    /// or `location.reload()`), if any (WHATWG HTML §7.2.4).
+    #[must_use]
+    pub fn take_pending_navigation(&mut self) -> Option<PendingLocationNavigation> {
+        self.session.take_pending_navigation()
     }
 
     /// Replaces the live document by parsing `html` (WHATWG HTML §13.2).
@@ -384,7 +427,9 @@ impl Embed {
     /// the HTML tree could not be installed.
     pub fn load_html(&mut self, html: &str) -> Result<(), EmbedError> {
         self.prepared_scripts.clear();
+        self.loaded_links.clear();
         self.module_index = 0;
+        self.session.reset_document_ready_state();
         self.with_document_mut(|document| document.set_document_html(html))
     }
 
@@ -472,6 +517,14 @@ impl Embed {
         }
         self.prepared_scripts = prepared;
         self.module_index = module_index;
+        // Record initial document `<link>` elements as already loaded before
+        // post-load dynamic SPA transitions insert new route stylesheets.
+        if let Some(document) = self.document.as_ref()
+            && let Ok(doc) = document.try_borrow()
+        {
+            let mut initial_links = Vec::new();
+            let _ = collect_unloaded_links(&doc, &mut self.loaded_links, &mut initial_links);
+        }
         self.session.set_instruction_fuel(u64::MAX);
         Ok(report)
     }
@@ -652,6 +705,14 @@ impl Embed {
                 report.dom_or_style_mutated = true;
             }
         }
+        if let Ok(loaded_links) = self.drain_dynamic_links()
+            && loaded_links > 0
+        {
+            report.ran_callbacks = true;
+            if self.session.dom_mutation_epoch() != before_epoch {
+                report.dom_or_style_mutated = true;
+            }
+        }
         Ok(report)
     }
 
@@ -801,6 +862,8 @@ impl Embed {
         };
         if self.script_loader.0.is_some() {
             let _ = self.drain_dynamic_scripts();
+        } else {
+            let _ = self.drain_dynamic_links();
         }
         Ok(allowed)
     }
@@ -1339,6 +1402,63 @@ fn push_classic_script(
     } else {
         let text = document.text_content(slot).map_err(EmbedError::Document)?;
         out.push(PendingScript::Inline { slot, text });
+    }
+    Ok(())
+}
+
+/// Collects connected HTML `<link href="...">` elements with `rel` containing
+/// `preload` or `modulepreload` (excluding `stylesheet`, which `RuntimeDomHost`
+/// already loads and dispatches per WHATWG HTML §4.2.4.11) that have not yet
+/// had their `load` event recorded (WHATWG HTML §4.2.4).
+fn collect_unloaded_links(
+    document: &Document,
+    seen: &mut std::collections::HashSet<NodeSlot>,
+    out: &mut Vec<NodeSlot>,
+) -> Result<(), EmbedError> {
+    let mut stack = vec![document.root()];
+    while let Some(slot) = stack.pop() {
+        let node_type = document.node_type(slot).map_err(EmbedError::Document)?;
+        if node_type == 1 {
+            let local = document
+                .element_local_name(slot)
+                .map_err(EmbedError::Document)?;
+            if local.eq_ignore_ascii_case("template") {
+                continue;
+            }
+            if local.eq_ignore_ascii_case("link")
+                && let Some(href) = document
+                    .attribute(slot, "href")
+                    .map_err(EmbedError::Document)?
+                && !href.trim().is_empty()
+                && let Some(rel) = document
+                    .attribute(slot, "rel")
+                    .map_err(EmbedError::Document)?
+            {
+                let mut is_preload = false;
+                let mut is_stylesheet = false;
+                for tok in rel.split_ascii_whitespace() {
+                    if tok.eq_ignore_ascii_case("stylesheet") {
+                        is_stylesheet = true;
+                    } else if tok.eq_ignore_ascii_case("preload")
+                        || tok.eq_ignore_ascii_case("modulepreload")
+                    {
+                        is_preload = true;
+                    }
+                }
+                if is_preload && !is_stylesheet && seen.insert(slot) {
+                    out.push(slot);
+                }
+            }
+        }
+        let mut child = document.first_child(slot).map_err(EmbedError::Document)?;
+        let mut children = Vec::new();
+        while let Some(node) = child {
+            children.push(node);
+            child = document.next_sibling(node).map_err(EmbedError::Document)?;
+        }
+        for node in children.into_iter().rev() {
+            stack.push(node);
+        }
     }
     Ok(())
 }
@@ -2219,6 +2339,137 @@ mod tests {
                 )
                 .map_err(|e| e.to_string())?,
             "/versions|/:home,/versions:versions"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pending_location_navigation_tracks_assign_replace_reload_and_ignores_push_state()
+    -> Result<(), String> {
+        let mut embed = Embed::empty().map_err(|e| e.to_string())?;
+        embed
+            .set_url_base("https://app.example/start")
+            .map_err(|e| e.to_string())?;
+        embed
+            .load_html("<!doctype html><body>hi</body>")
+            .map_err(|e| e.to_string())?;
+        assert_eq!(embed.take_pending_navigation(), None);
+
+        // `history.pushState` and hash-only `location.hash` are same-document
+        // updates and must NOT queue a hard navigation.
+        embed
+            .eval_js("history.pushState({ p: 1 }, '', '/spa'); location.hash = '#sec';")
+            .map_err(|e| e.to_string())?;
+        assert_eq!(embed.take_pending_navigation(), None);
+
+        // Same-origin `location.assign` queues a push navigation.
+        embed
+            .eval_js("location.assign('/next');")
+            .map_err(|e| e.to_string())?;
+        assert_eq!(
+            embed.take_pending_navigation(),
+            Some(super::PendingLocationNavigation {
+                url: "https://app.example/next".to_owned(),
+                replace: false,
+                reload: false,
+            })
+        );
+        assert_eq!(embed.take_pending_navigation(), None);
+
+        // Cross-origin `location.replace` queues a replace navigation without throwing.
+        embed
+            .eval_js(
+                "setTimeout(function () { location.replace('https://docs.example/guide'); }, 0);",
+            )
+            .map_err(|e| e.to_string())?;
+        let _ = embed.tick_detailed(10).map_err(|e| e.to_string())?;
+        assert_eq!(
+            embed.take_pending_navigation(),
+            Some(super::PendingLocationNavigation {
+                url: "https://docs.example/guide".to_owned(),
+                replace: true,
+                reload: false,
+            })
+        );
+
+        // `location.reload()` marks `reload: true`.
+        embed
+            .eval_js("location.reload();")
+            .map_err(|e| e.to_string())?;
+        assert_eq!(
+            embed.take_pending_navigation(),
+            Some(super::PendingLocationNavigation {
+                url: "https://app.example/next".to_owned(),
+                replace: true,
+                reload: true,
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dynamic_link_elements_fire_load_and_load_html_resets_ready_state() -> Result<(), String> {
+        let mut embed = Embed::empty().map_err(|e| e.to_string())?;
+        embed
+            .set_url_base("https://app.example/")
+            .map_err(|e| e.to_string())?;
+        embed
+            .load_html("<!doctype html><head></head><body><script>window.__r = document.readyState;</script></body>")
+            .map_err(|e| e.to_string())?;
+        let mut no_ext = |_: &str| None;
+        let _ = embed
+            .run_document_scripts(&mut no_ext)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(
+            embed
+                .eval_js("window.__r + '|' + document.readyState")
+                .map_err(|e| e.to_string())?,
+            "loading|complete"
+        );
+
+        // Inserting dynamic stylesheet and preload `<link>` elements inside a
+        // timer fires each element's `load` listener exactly once.
+        embed
+            .eval_js(
+                "window.__linkLoaded = [];
+                 setTimeout(function () {
+                   var l1 = document.createElement('link');
+                   l1.rel = 'stylesheet';
+                   l1.href = '/route.css';
+                   l1.addEventListener('load', function () { window.__linkLoaded.push('css'); });
+                   document.head.appendChild(l1);
+                   var l2 = document.createElement('link');
+                   l2.rel = 'preload';
+                   l2.as = 'style';
+                   l2.href = '/preload.css';
+                   l2.addEventListener('load', function () { window.__linkLoaded.push('preload'); });
+                   document.head.appendChild(l2);
+                 }, 0);",
+            )
+            .map_err(|e| e.to_string())?;
+        let report = embed.tick_detailed(10).map_err(|e| e.to_string())?;
+        assert!(report.ran_callbacks);
+        assert_eq!(
+            embed
+                .eval_js("window.__linkLoaded.join(',')")
+                .map_err(|e| e.to_string())?,
+            "css,preload"
+        );
+
+        // Loading a new HTML document resets `document.readyState` back to `"loading"`.
+        embed
+            .load_html(
+                "<!doctype html><body><script>window.__r2 = document.readyState;</script></body>",
+            )
+            .map_err(|e| e.to_string())?;
+        let _ = embed
+            .run_document_scripts(&mut no_ext)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(
+            embed
+                .eval_js("window.__r2 + '|' + document.readyState")
+                .map_err(|e| e.to_string())?,
+            "loading|complete"
         );
         Ok(())
     }

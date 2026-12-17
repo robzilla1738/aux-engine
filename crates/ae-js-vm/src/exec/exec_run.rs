@@ -644,6 +644,8 @@ impl<'gc> Interp<'gc> {
             last_observer_layout_rev: None,
             has_animation_event_listeners: false,
             document_ready_state: "loading",
+            allow_cross_origin_navigation: false,
+            pending_navigation: None,
             dom_collection_cache: None,
             timer_nesting: 0,
             prefix_stop: None,

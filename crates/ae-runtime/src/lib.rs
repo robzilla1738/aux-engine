@@ -64,7 +64,7 @@ mod event_loop;
 mod scripts;
 mod storage;
 
-pub use ae_js_vm::{FetchHost, HostFetchRequest, HostFetchResponse};
+pub use ae_js_vm::{FetchHost, HostFetchRequest, HostFetchResponse, PendingLocationNavigation};
 pub use event_loop::{PumpReport, PumpTurn};
 
 /// Fires the window `load` event (plus any uncompiled `<body onload>` source).
@@ -1029,6 +1029,27 @@ impl WindowProxy {
     /// from a classic script.
     pub fn set_script_referrer(&mut self, referrer: &str) {
         self.realm.set_script_referrer(referrer);
+    }
+
+    /// Configures whether cross-origin `Location` navigations record a
+    /// [`PendingLocationNavigation`] instead of throwing `SecurityError`
+    /// (WHATWG HTML §7.2.4).
+    pub fn set_allow_cross_origin_navigation(&mut self, allow: bool) {
+        self.realm.set_allow_cross_origin_navigation(allow);
+    }
+
+    /// Takes the latest JS-initiated non-fragment `Location` navigation
+    /// (`location.href = ...`, `assign`, `replace`, `reload`), if any
+    /// (WHATWG HTML §7.2.4).
+    #[must_use]
+    pub fn take_pending_navigation(&mut self) -> Option<PendingLocationNavigation> {
+        self.realm.take_pending_navigation()
+    }
+
+    /// Resets `document.readyState` back to `"loading"` and clears any stale
+    /// pending navigation (WHATWG HTML §13.2.7).
+    pub fn reset_document_ready_state(&mut self) {
+        self.realm.reset_document_ready_state();
     }
 
     /// Installs the embedder loader backing `<script type="module">` and dynamic `import()`.

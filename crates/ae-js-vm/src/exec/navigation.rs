@@ -127,6 +127,12 @@ pub(crate) fn call<'gc>(
         N_LOCATION_REPLACE => vm.location_navigate(this, arg(0), true, args.len()),
         N_LOCATION_RELOAD => {
             vm.location_check(this)?;
+            let current = vm.nav_current_url()?;
+            vm.pending_navigation = Some(crate::PendingLocationNavigation {
+                url: current.href(),
+                replace: true,
+                reload: true,
+            });
             Ok(Val::undef())
         }
         N_LOCATION_PROTOCOL_SET
@@ -777,7 +783,21 @@ impl<'gc> Interp<'gc> {
             .map_err(|_| self.dom_exception("SyntaxError", "Invalid URL"))?;
 
         if !can_rewrite_url(&old_url, &new_url) {
-            return Err(self.dom_exception("SecurityError", "Navigation requires a new document"));
+            if !self.allow_cross_origin_navigation {
+                return Err(
+                    self.dom_exception("SecurityError", "Navigation requires a new document")
+                );
+            }
+            // Spec: WHATWG HTML §7.2.4 (`Location` navigate) — in a real
+            // browsing context, cross-origin `location.href = ...` / `assign` /
+            // `replace` schedules a top-level document navigation without
+            // throwing `SecurityError` or mutating the current document's URL.
+            self.pending_navigation = Some(crate::PendingLocationNavigation {
+                url: new_href.to_owned(),
+                replace,
+                reload: false,
+            });
+            return Ok(Val::undef());
         }
 
         let (entries, idx, _) = self.nav_ensure_history()?;
@@ -798,6 +818,15 @@ impl<'gc> Interp<'gc> {
         if same_doc_except_hash {
             self.dispatch_popstate_event(Val::null())?;
             self.dispatch_hashchange_event(&old_href, new_href)?;
+        } else {
+            // Spec: WHATWG HTML §7.2.4 — non-fragment `Location` navigation
+            // (`location.href = ...`, `location.assign`, `location.replace`)
+            // requests a document navigation from the embedder.
+            self.pending_navigation = Some(crate::PendingLocationNavigation {
+                url: new_href.to_owned(),
+                replace,
+                reload: false,
+            });
         }
         Ok(Val::undef())
     }

@@ -399,6 +399,14 @@ impl WebView {
         self.embed.drain_dynamic_scripts()
     }
 
+    /// Takes the latest JS-initiated non-fragment `Location` navigation
+    /// (`window.location.href = ...`, `location.assign`, `location.replace`,
+    /// or `location.reload()`), if any (WHATWG HTML §7.2.4).
+    #[must_use]
+    pub fn take_pending_navigation(&mut self) -> Option<crate::PendingLocationNavigation> {
+        self.embed.take_pending_navigation()
+    }
+
     /// Runs the live document's classic scripts and fires `load`.
     ///
     /// `resolve_external` maps a script `src` to source text; returning `None`

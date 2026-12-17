@@ -179,6 +179,13 @@ pub struct Realm {
     /// Current document readiness state for the primary document
     /// (`"loading"`, `"interactive"`, or `"complete"`, WHATWG HTML §13.2.7).
     document_ready_state: &'static str,
+    /// Whether `Location` navigation (`location.href = ...`, `assign`,
+    /// `replace`) is allowed to schedule cross-origin document navigations
+    /// via `pending_navigation` instead of throwing `SecurityError`.
+    allow_cross_origin_navigation: bool,
+    /// Latest JS-initiated non-fragment `Location` navigation requested by
+    /// script, drained by the embedder (`take_pending_navigation`).
+    pending_navigation: Option<crate::PendingLocationNavigation>,
     /// Host clock behind `performance.now()`/`performance.timeOrigin`
     /// (WHATWG HTML §8.6). It never enters the heap, so a snapshot carries no
     /// timing state.
@@ -228,6 +235,29 @@ impl Realm {
         self.dom_host
             .as_deref()
             .map_or(0, DomHost::dom_mutation_epoch)
+    }
+
+    /// Configures whether cross-origin `Location` navigations (`location.href`,
+    /// `assign`, `replace`) record a [`crate::PendingLocationNavigation`] for
+    /// the embedder instead of throwing `SecurityError` (WHATWG HTML §7.2.4).
+    pub fn set_allow_cross_origin_navigation(&mut self, allow: bool) {
+        self.allow_cross_origin_navigation = allow;
+    }
+
+    /// Takes the most recent JS-initiated non-fragment `Location` navigation
+    /// (`location.href = ...`, `location.assign`, `location.replace`,
+    /// `location.reload`), if any (WHATWG HTML §7.2.4).
+    #[must_use]
+    pub fn take_pending_navigation(&mut self) -> Option<crate::PendingLocationNavigation> {
+        self.pending_navigation.take()
+    }
+
+    /// Resets `document.readyState` back to `"loading"` and clears any stale
+    /// pending navigation when the embedder loads a new HTML document into the
+    /// realm (WHATWG HTML §13.2.7).
+    pub fn reset_document_ready_state(&mut self) {
+        self.document_ready_state = "loading";
+        self.pending_navigation = None;
     }
 
     /// Earliest host timestamp (in milliseconds) at which the realm next needs
@@ -426,6 +456,8 @@ impl Realm {
             last_observer_layout_rev: None,
             has_animation_event_listeners: false,
             document_ready_state: "loading",
+            allow_cross_origin_navigation: false,
+            pending_navigation: None,
             performance: perf_api::PerformanceClock::process(),
             canvas2d: std::collections::BTreeMap::new(),
             jit: jit::JitState::default(),
@@ -1133,6 +1165,8 @@ impl Realm {
         let last_observer_layout_rev = self.last_observer_layout_rev;
         let has_animation_event_listeners = self.has_animation_event_listeners;
         let document_ready_state = self.document_ready_state;
+        let allow_cross_origin_navigation = self.allow_cross_origin_navigation;
+        let mut pending_navigation = self.pending_navigation.take();
         let gc_epoch = {
             let stats = self.heap.stats();
             stats
@@ -1169,6 +1203,8 @@ impl Realm {
             vm.last_observer_layout_rev = last_observer_layout_rev;
             vm.has_animation_event_listeners = has_animation_event_listeners;
             vm.document_ready_state = document_ready_state;
+            vm.allow_cross_origin_navigation = allow_cross_origin_navigation;
+            vm.pending_navigation = pending_navigation.take();
             vm.gc_epoch = gc_epoch;
             vm.performance = performance;
             vm.canvas2d = canvas2d.take().unwrap_or_default();
@@ -1312,6 +1348,7 @@ impl Realm {
                 vm.last_observer_layout_rev,
                 vm.has_animation_event_listeners,
                 vm.document_ready_state,
+                vm.pending_navigation.take(),
                 saved_out,
             ))
         });
@@ -1336,6 +1373,7 @@ impl Realm {
                 last_observer_layout_rev_out,
                 has_animation_event_listeners_out,
                 document_ready_state_out,
+                pending_navigation_out,
                 saved_out,
             )) => {
                 self.program = program;
@@ -1356,6 +1394,7 @@ impl Realm {
                 self.last_observer_layout_rev = last_observer_layout_rev_out;
                 self.has_animation_event_listeners = has_animation_event_listeners_out;
                 self.document_ready_state = document_ready_state_out;
+                self.pending_navigation = pending_navigation_out;
                 if let Some(saved) = saved_out {
                     self.page_modules = saved;
                 } else if let Some(saved) = page_modules {
@@ -1372,6 +1411,7 @@ impl Realm {
                 self.module_byte_loader = module_byte_loader;
                 self.canvas2d = canvas2d.unwrap_or_default();
                 self.jit = jit.unwrap_or_default();
+                self.pending_navigation = pending_navigation;
                 if let Some(saved) = page_modules {
                     self.page_modules = saved;
                 }
@@ -2453,6 +2493,8 @@ pub(crate) struct Interp<'gc> {
     pub(crate) last_observer_layout_rev: Option<u64>,
     pub(crate) has_animation_event_listeners: bool,
     pub(crate) document_ready_state: &'static str,
+    pub(crate) allow_cross_origin_navigation: bool,
+    pub(crate) pending_navigation: Option<crate::PendingLocationNavigation>,
     /// Single-entry epoch-keyed cache for live `HTMLCollection`/`NodeList`
     /// host queries so indexed loops (`for (i = 0; i < els.length; i++) els[i]`)
     /// stay O(N) instead of O(N²) while remaining 100% live across any DOM

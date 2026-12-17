@@ -4051,7 +4051,7 @@ fn element_sequential_tabindex(
 
 /// Maximum wall-clock budget spent fetching un-preloaded non-`async` scripts or
 /// minified ES module dependencies during a progressive `CriticalReady` commit.
-const PRELOADED_FALLBACK_BUDGET: std::time::Duration = std::time::Duration::from_secs(12);
+const PRELOADED_FALLBACK_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// Collects unique external HTTP(S) `<script src="...">` URLs from `document`
 /// in document order, partitioning non-`async` critical/deferred/module scripts

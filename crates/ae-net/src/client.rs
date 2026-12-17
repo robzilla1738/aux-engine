@@ -951,53 +951,87 @@ impl HttpClient {
                 Err(err) => return Err(err),
             }
         }
-        let (transport, protocol) = self.dial(key, host, authority, port, secure, deadline)?;
-        match protocol {
-            NegotiatedProtocol::Http2 => {
-                let connection = Box::new(H2Connection::new(H2Role::Client));
-                let (response, reusable) = self.h2_round_trip(
-                    transport,
-                    connection,
-                    authority,
-                    target,
-                    request,
-                    cookie_header.as_deref(),
-                    deadline,
-                )?;
-                Ok((
-                    response,
-                    NegotiatedProtocol::Http2,
-                    reusable.map(|(transport, connection)| {
-                        PooledConnection(PooledConnectionInner::H2 {
-                            transport,
-                            connection,
-                        })
+        // Spec: RFC 9113 §6.8 / §8.7, RFC 9110 §9.2.2, and RFC 8305 — on a
+        // fresh connection, retry once (rotating resolved IPv6/IPv4 candidates)
+        // when the peer rejects the stream before processing (GOAWAY with
+        // stream_id > last_stream_id or RST_STREAM REFUSED_STREAM) or drops an
+        // idempotent request with a premature EOF / unnotified TLS close.
+        const MAX_FRESH_ATTEMPTS: usize = 2;
+        for attempt in 0..MAX_FRESH_ATTEMPTS {
+            let (transport, protocol) =
+                self.dial(key, host, authority, port, secure, attempt, deadline)?;
+            let outcome = match protocol {
+                NegotiatedProtocol::Http2 => {
+                    let connection = Box::new(H2Connection::new(H2Role::Client));
+                    self.h2_round_trip_checked(
+                        transport,
+                        connection,
+                        authority,
+                        target,
+                        request,
+                        cookie_header.as_deref(),
+                        deadline,
+                    )
+                    .map(|(response, reusable)| {
+                        (
+                            response,
+                            NegotiatedProtocol::Http2,
+                            reusable.map(|(transport, connection)| {
+                                PooledConnection(PooledConnectionInner::H2 {
+                                    transport,
+                                    connection,
+                                })
+                            }),
+                        )
+                    })
+                }
+                NegotiatedProtocol::Http11 => self
+                    .h1_round_trip_checked(
+                        transport,
+                        authority,
+                        target,
+                        request,
+                        cookie_header.as_deref(),
+                        deadline,
+                    )
+                    .map(|(response, transport)| {
+                        (
+                            response,
+                            NegotiatedProtocol::Http11,
+                            transport.map(|transport| {
+                                PooledConnection(PooledConnectionInner::H1 { transport })
+                            }),
+                        )
                     }),
-                ))
-            }
-            NegotiatedProtocol::Http11 => {
-                let (response, transport) = self.h1_round_trip(
-                    transport,
-                    authority,
-                    target,
-                    request,
-                    cookie_header.as_deref(),
-                    deadline,
-                )?;
-                Ok((
-                    response,
-                    NegotiatedProtocol::Http11,
-                    transport
-                        .map(|transport| PooledConnection(PooledConnectionInner::H1 { transport })),
-                ))
+            };
+            match outcome {
+                Ok(ok) => return Ok(ok),
+                Err((err, eligibility)) => {
+                    let can_retry = attempt + 1 < MAX_FRESH_ATTEMPTS
+                        && check_deadline(deadline).is_ok()
+                        && match eligibility {
+                            RetryEligibility::Unprocessed => true,
+                            RetryEligibility::IdempotentOnly => {
+                                is_idempotent_method(&request.method)
+                            }
+                            RetryEligibility::None => false,
+                        };
+                    if !can_retry {
+                        return Err(err);
+                    }
+                }
             }
         }
+        Err(ClientError::Transport(format!(
+            "connect {authority}: exhausted retry attempts"
+        )))
     }
 
     /// Dials TCP and optionally wraps TLS with ALPN negotiation.
     ///
     /// The connect budget is capped by whatever remains of the total budget, so
     /// a chain of redirects cannot start a new connection it cannot afford.
+    #[allow(clippy::too_many_arguments)]
     fn dial(
         &self,
         _key: &ConnectionKey,
@@ -1005,9 +1039,10 @@ impl HttpClient {
         authority: &str,
         port: u16,
         secure: bool,
+        addr_offset: usize,
         deadline: Option<Instant>,
     ) -> Result<(Transport, NegotiatedProtocol), ClientError> {
-        let stream = self.connect(host, authority, port, deadline)?;
+        let stream = self.connect(host, authority, port, addr_offset, deadline)?;
         stream.set_nodelay(true).ok();
         if !secure {
             return Ok((Transport::Plain(stream), NegotiatedProtocol::Http11));
@@ -1063,6 +1098,7 @@ impl HttpClient {
         host: &str,
         authority: &str,
         port: u16,
+        addr_offset: usize,
         deadline: Option<Instant>,
     ) -> Result<TcpStream, ClientError> {
         let address = format!("{host}:{port}");
@@ -1075,7 +1111,11 @@ impl HttpClient {
                 "resolve {address}: no address"
             )));
         }
-        let resolved = interleave_socket_addrs(resolved);
+        let mut resolved = interleave_socket_addrs(resolved);
+        if addr_offset > 0 && resolved.len() > 1 {
+            let shift = addr_offset % resolved.len();
+            resolved.rotate_left(shift);
+        }
         let count = resolved.len();
         let mut last_error = None;
         for (idx, candidate) in resolved.into_iter().enumerate() {
@@ -1105,13 +1145,33 @@ impl HttpClient {
 
     fn h1_round_trip(
         &self,
-        mut transport: Transport,
+        transport: Transport,
         authority: &str,
         target: &str,
         request: &FetchRequest,
         cookie_header: Option<&str>,
         deadline: Option<Instant>,
     ) -> Result<(FetchResponse, Option<Transport>), ClientError> {
+        self.h1_round_trip_checked(
+            transport,
+            authority,
+            target,
+            request,
+            cookie_header,
+            deadline,
+        )
+        .map_err(|(err, _)| err)
+    }
+
+    fn h1_round_trip_checked(
+        &self,
+        mut transport: Transport,
+        authority: &str,
+        target: &str,
+        request: &FetchRequest,
+        cookie_header: Option<&str>,
+        deadline: Option<Instant>,
+    ) -> Result<(FetchResponse, Option<Transport>), (ClientError, RetryEligibility)> {
         let mut headers = Headers::new();
         // RFC 9110 §7.2: the Host field is the URL host serialization, which
         // includes a non-default port.
@@ -1143,17 +1203,24 @@ impl HttpClient {
             crate::http1::HttpVersion::Http11,
             headers,
         )
-        .map_err(ClientError::Http1)?;
+        .map_err(|e| (ClientError::Http1(e), RetryEligibility::None))?;
         let mut wire = crate::http1::serialize_request_head(&head);
         wire.extend_from_slice(&request.body);
-        let (read_budget, write_budget) = stage_budgets(self.timeouts, deadline)?;
+        let (read_budget, write_budget) =
+            stage_budgets(self.timeouts, deadline).map_err(|e| (e, RetryEligibility::None))?;
         transport.set_timeouts(read_budget, write_budget);
-        transport
-            .write_all(&wire)
-            .map_err(|e| io_to_client(&e, TimeoutStage::Write, deadline))?;
-        transport
-            .flush()
-            .map_err(|e| io_to_client(&e, TimeoutStage::Write, deadline))?;
+        transport.write_all(&wire).map_err(|e| {
+            (
+                io_to_client(&e, TimeoutStage::Write, deadline),
+                io_retry_eligibility(&e),
+            )
+        })?;
+        transport.flush().map_err(|e| {
+            (
+                io_to_client(&e, TimeoutStage::Write, deadline),
+                io_retry_eligibility(&e),
+            )
+        })?;
 
         let mut transport_read = TransportReadAdapter {
             transport,
@@ -1162,7 +1229,10 @@ impl HttpClient {
         };
         let response =
             crate::http1::read_response(&mut transport_read, &request.method, 64 * 1024 * 1024)
-                .map_err(|e| http1_to_client(e, deadline))?;
+                .map_err(|e| {
+                    let eligibility = http1_retry_eligibility(&e);
+                    (http1_to_client(e, deadline), eligibility)
+                })?;
         let transport = transport_read.transport;
         // RFC 9112 §9.3: do NOT re-pool a connection after `Connection: close`,
         // HTTP/1.0 without `Connection: keep-alive`, or close-delimited body.
@@ -1274,8 +1344,20 @@ impl HttpClient {
                         "h2 stream {id} reset ({error_code})"
                     )));
                 }
-                H2Event::GoAway { .. } => {
+                H2Event::GoAway {
+                    last_stream_id,
+                    error_code,
+                    ..
+                } => {
                     *goaway = true;
+                    // Spec: RFC 9113 §6.8 — streams with identifiers greater than
+                    // `last_stream_id` were not processed by the peer and will
+                    // never receive a response on this connection.
+                    if !done && stream_id > *last_stream_id {
+                        return Err(ClientError::Transport(format!(
+                            "h2 stream {stream_id} rejected by goaway (last_stream_id={last_stream_id}, error={error_code})"
+                        )));
+                    }
                 }
                 _ => {}
             }
@@ -1286,6 +1368,29 @@ impl HttpClient {
     #[allow(clippy::type_complexity)]
     fn h2_round_trip(
         &self,
+        transport: Transport,
+        connection: Box<H2Connection>,
+        authority: &str,
+        target: &str,
+        request: &FetchRequest,
+        cookie_header: Option<&str>,
+        deadline: Option<Instant>,
+    ) -> Result<(FetchResponse, Option<(Transport, Box<H2Connection>)>), ClientError> {
+        self.h2_round_trip_checked(
+            transport,
+            connection,
+            authority,
+            target,
+            request,
+            cookie_header,
+            deadline,
+        )
+        .map_err(|(err, _)| err)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn h2_round_trip_checked(
+        &self,
         mut transport: Transport,
         mut connection: Box<H2Connection>,
         authority: &str,
@@ -1293,7 +1398,10 @@ impl HttpClient {
         request: &FetchRequest,
         cookie_header: Option<&str>,
         deadline: Option<Instant>,
-    ) -> Result<(FetchResponse, Option<(Transport, Box<H2Connection>)>), ClientError> {
+    ) -> Result<
+        (FetchResponse, Option<(Transport, Box<H2Connection>)>),
+        (ClientError, RetryEligibility),
+    > {
         let scheme = if matches!(transport, Transport::Tls(_)) {
             "https"
         } else {
@@ -1339,21 +1447,28 @@ impl HttpClient {
         let end_stream = request.body.is_empty();
         let stream_id = connection
             .start_stream(fields, end_stream)
-            .map_err(ClientError::Http2)?;
+            .map_err(|e| (ClientError::Http2(e), RetryEligibility::None))?;
         if !end_stream {
             connection
                 .send_data(stream_id, &request.body, true)
-                .map_err(ClientError::Http2)?;
+                .map_err(|e| (ClientError::Http2(e), RetryEligibility::None))?;
         }
         let pending = connection.take_output();
-        let (read_budget, write_budget) = stage_budgets(self.timeouts, deadline)?;
+        let (read_budget, write_budget) =
+            stage_budgets(self.timeouts, deadline).map_err(|e| (e, RetryEligibility::None))?;
         transport.set_timeouts(read_budget, write_budget);
-        transport
-            .write_all(&pending)
-            .map_err(|e| io_to_client(&e, TimeoutStage::Write, deadline))?;
-        transport
-            .flush()
-            .map_err(|e| io_to_client(&e, TimeoutStage::Write, deadline))?;
+        transport.write_all(&pending).map_err(|e| {
+            (
+                io_to_client(&e, TimeoutStage::Write, deadline),
+                io_retry_eligibility(&e),
+            )
+        })?;
+        transport.flush().map_err(|e| {
+            (
+                io_to_client(&e, TimeoutStage::Write, deadline),
+                io_retry_eligibility(&e),
+            )
+        })?;
 
         let mut status = 0u16;
         let mut headers = Headers::new();
@@ -1361,17 +1476,28 @@ impl HttpClient {
         let mut goaway = false;
         let mut buf = [0u8; 16_384];
         loop {
-            let (read_budget, write_budget) = stage_budgets(self.timeouts, deadline)?;
+            let (read_budget, write_budget) =
+                stage_budgets(self.timeouts, deadline).map_err(|e| (e, RetryEligibility::None))?;
             transport.set_timeouts(read_budget, write_budget);
-            let n = transport
-                .read(&mut buf)
-                .map_err(|e| io_to_client(&e, TimeoutStage::Read, deadline))?;
+            let n = match transport.read(&mut buf) {
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    return Err((
+                        io_to_client(&e, TimeoutStage::Read, deadline),
+                        io_retry_eligibility(&e),
+                    ));
+                }
+            };
             if n == 0 {
-                return Err(ClientError::Transport(
-                    "unexpected EOF in h2 response".to_owned(),
+                return Err((
+                    ClientError::Transport("unexpected EOF in h2 response".to_owned()),
+                    RetryEligibility::IdempotentOnly,
                 ));
             }
-            let events = connection.receive(&buf[..n]).map_err(ClientError::Http2)?;
+            let events = connection
+                .receive(&buf[..n])
+                .map_err(|e| (ClientError::Http2(e), RetryEligibility::None))?;
             // Honestly release flow-control credit for consumed bytes (RFC 9113
             // §6.9): the body is moved into application-owned memory here, so the
             // connection's buffered credit can return to the peer.
@@ -1385,16 +1511,22 @@ impl HttpClient {
             if consumed > 0 {
                 connection
                     .release_incoming_data(stream_id, consumed)
-                    .map_err(ClientError::Http2)?;
+                    .map_err(|e| (ClientError::Http2(e), RetryEligibility::None))?;
             }
-            let done = Self::process_h2_response_events(
+            let done = match Self::process_h2_response_events(
                 &events,
                 stream_id,
                 &mut status,
                 &mut headers,
                 &mut body,
                 &mut goaway,
-            )?;
+            ) {
+                Ok(done) => done,
+                Err(err) => {
+                    let eligibility = h2_events_retry_eligibility(&events, stream_id);
+                    return Err((err, eligibility));
+                }
+            };
             let out = connection.take_output();
             if !out.is_empty() && (!done || !goaway) {
                 let _ = transport.write_all(&out);
@@ -1460,6 +1592,66 @@ fn is_stale_pooled_error(error: &ClientError) -> bool {
         error,
         ClientError::Transport(_) | ClientError::Http1(crate::http1::Http1Error::UnexpectedEof)
     )
+}
+
+/// Whether a failed fresh-connection attempt is eligible for one automatic
+/// retry on a new connection (with rotated address candidates).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RetryEligibility {
+    /// Never retry (timeouts, TLS verification failures, malformed framing).
+    None,
+    /// Premature peer close / reset; retryable only for idempotent methods
+    /// (RFC 9110 §9.2.2).
+    IdempotentOnly,
+    /// Peer explicitly signaled that the stream was never processed
+    /// (RFC 9113 §6.8 GOAWAY with `stream_id > last_stream_id`, or RFC 9113
+    /// §8.7 `RST_STREAM(REFUSED_STREAM)`).
+    Unprocessed,
+}
+
+/// Classifies a socket I/O failure for fresh-connection retry eligibility.
+/// Timeouts (`TimedOut` / `WouldBlock`) are never retried.
+fn io_retry_eligibility(error: &io::Error) -> RetryEligibility {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+    ) {
+        RetryEligibility::IdempotentOnly
+    } else {
+        RetryEligibility::None
+    }
+}
+
+fn http1_retry_eligibility(error: &crate::http1::Http1Error) -> RetryEligibility {
+    match error {
+        crate::http1::Http1Error::UnexpectedEof => RetryEligibility::IdempotentOnly,
+        crate::http1::Http1Error::Io(io) => io_retry_eligibility(io),
+        _ => RetryEligibility::None,
+    }
+}
+
+/// RFC 9113 §6.8 / §8.7: `GOAWAY` with `stream_id > last_stream_id` and
+/// `RST_STREAM` with `REFUSED_STREAM` (0x7) guarantee zero server processing.
+fn h2_events_retry_eligibility(events: &[H2Event], stream_id: u32) -> RetryEligibility {
+    const H2_ERROR_REFUSED_STREAM: u32 = 0x7;
+    for event in events {
+        match event {
+            H2Event::GoAway { last_stream_id, .. } if stream_id > *last_stream_id => {
+                return RetryEligibility::Unprocessed;
+            }
+            H2Event::StreamReset {
+                stream_id: id,
+                error_code,
+            } if *id == stream_id && *error_code == H2_ERROR_REFUSED_STREAM => {
+                return RetryEligibility::Unprocessed;
+            }
+            _ => {}
+        }
+    }
+    RetryEligibility::None
 }
 
 /// Fails when the whole-fetch budget has already expired.
@@ -2268,6 +2460,29 @@ mod fetch_client_tests {
             &mut goaway,
         );
         assert!(matches!(err, Err(ClientError::Transport(_))));
+
+        // RFC 9113 §6.8: GOAWAY with last_stream_id < stream_id must fail
+        // immediately instead of leaving the caller waiting on an idle socket.
+        let mut goaway_unprocessed = false;
+        let rejected = vec![H2Event::GoAway {
+            last_stream_id: 0,
+            error_code: 0,
+            debug: Vec::new(),
+        }];
+        let err = HttpClient::process_h2_response_events(
+            &rejected,
+            1,
+            &mut status,
+            &mut headers,
+            &mut body,
+            &mut goaway_unprocessed,
+        );
+        assert!(goaway_unprocessed);
+        assert!(matches!(err, Err(ClientError::Transport(_))));
+        assert_eq!(
+            super::h2_events_retry_eligibility(&rejected, 1),
+            super::RetryEligibility::Unprocessed
+        );
         Ok(())
     }
 

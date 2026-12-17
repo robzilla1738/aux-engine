@@ -8,7 +8,11 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 import { deflateSync } from "node:zlib";
 
-import { detectChallengeUrl } from "./cdp-oracle.ts";
+import {
+  detectChallengeUrl,
+  isCdpTransportError,
+  runWithSingleFlightRecovery,
+} from "./cdp-oracle.ts";
 import {
   computeTimingSummary,
   computeWaveRegressions,
@@ -1518,4 +1522,66 @@ test("Moonshot 02 Checkpoint 1 (moonshot02-r1 at ecb2f496f) preserves strict nat
   assert.equal(overlap.nativePassed, 71);
   assert.equal(overlap.nativePassedOnRecognizableDesktop, 55);
   assert.equal(overlap.nativePassedOnPriorityRecognizableDesktop, 11);
+});
+
+test("CDP oracle disconnect detector and single-flight recovery restart Chrome once and resume mid-run", async () => {
+  assert.equal(isCdpTransportError("CDP session disconnected"), true);
+  assert.equal(isCdpTransportError("CDP Target.createBrowserContext timed out after 15000ms"), true);
+  assert.equal(isCdpTransportError("WebSocket error connecting to CDP ws://127.0.0.1:9222"), true);
+  assert.equal(isCdpTransportError("Chrome exited early (1/SIGKILL)"), true);
+  assert.equal(isCdpTransportError("HTTP 403 Forbidden"), false);
+  assert.equal(isCdpTransportError("net::ERR_NAME_NOT_RESOLVED"), false);
+
+  let connected = false;
+  let restartCalls = 0;
+  let restartInFlight: Promise<void> | null = null;
+  let generation = 1;
+
+  const recoverOnce = async (failedGen: number): Promise<void> => {
+    if (generation !== failedGen) return;
+    if (restartInFlight) {
+      await restartInFlight;
+      return;
+    }
+    restartInFlight = (async () => {
+      restartCalls++;
+      await new Promise((done) => setTimeout(done, 15));
+      connected = true;
+      generation++;
+    })();
+    try {
+      await restartInFlight;
+    } finally {
+      restartInFlight = null;
+    }
+  };
+
+  // Simulate 3 concurrent live-lab workers hitting a mid-run Chrome CDP disconnect simultaneously.
+  const workers = [1, 2, 3].map((siteIdx) => {
+    let seenGen = generation;
+    return runWithSingleFlightRecovery(
+      async () => {
+        seenGen = generation;
+        if (!connected) {
+          return { siteIdx, httpStatus: 0, error: "CDP session disconnected", ok: false };
+        }
+        return { siteIdx, httpStatus: 200, error: "", ok: true };
+      },
+      (res) => res.httpStatus === 0 && isCdpTransportError(res.error),
+      async () => {
+        await recoverOnce(seenGen);
+      },
+    );
+  });
+
+  const settled = await Promise.all(workers);
+  assert.equal(restartCalls, 1, "concurrent disconnects must coalesce into a single Chrome restart");
+  assert.deepEqual(
+    settled.map((r) => r.ok),
+    [true, true, true],
+  );
+  assert.deepEqual(
+    settled.map((r) => r.httpStatus),
+    [200, 200, 200],
+  );
 });

@@ -394,6 +394,9 @@ async function main(): Promise<void> {
   );
 
   console.log(`--- SUMMARY (${opts.runLabel}) ---`);
+  if (oracle.restartCount > 0) {
+    console.log(`Chrome CDP auto-restarts: ${oracle.restartCount}`);
+  }
   console.log(`Meaningful Desktop: ${metrics.meaningfulRendersDesktop}/${metrics.totalSites}`);
   console.log(`Recognizably Correct Desktop: ${metrics.recognizablyCorrectDesktop}/${metrics.totalSites}`);
   console.log(

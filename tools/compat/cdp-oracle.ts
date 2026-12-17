@@ -194,14 +194,54 @@ export function resolveChromeForTestingBinary(repoRoot: string): ChromeBinaryLoc
   );
 }
 
+export function isCdpTransportError(message: string): boolean {
+  const lower = message.toLowerCase();
+  return (
+    lower.includes("cdp session disconnected") ||
+    lower.includes("cdp session closed") ||
+    lower.includes("websocket") ||
+    lower.includes("timed out connecting to cdp") ||
+    lower.includes("cdp target.createbrowsercontext timed out") ||
+    lower.includes("cdp target.createtarget timed out") ||
+    lower.includes("chrome browser session missing") ||
+    lower.includes("chrome exited early") ||
+    lower.includes("econnrefused") ||
+    lower.includes("econnreset")
+  );
+}
+
+export async function runWithSingleFlightRecovery<T>(
+  attempt: () => Promise<T>,
+  needsRecovery: (result: T) => boolean,
+  recover: () => Promise<void>,
+): Promise<T> {
+  const first = await attempt();
+  if (!needsRecovery(first)) return first;
+  await recover();
+  return await attempt();
+}
+
 class CdpSession {
   private ws: WebSocket;
   private nextId = 1;
+  private open = true;
   private pending = new Map<number, PendingRpc>();
   private listeners = new Map<string, Array<(params: JsonObject) => void>>();
+  private onDisconnect: (() => void) | null = null;
 
   private constructor(ws: WebSocket) {
     this.ws = ws;
+    const markDisconnected = (reason: string): void => {
+      if (!this.open) return;
+      this.open = false;
+      for (const entry of this.pending.values()) {
+        entry.reject(new Error(reason));
+      }
+      this.pending.clear();
+      if (this.onDisconnect) this.onDisconnect();
+    };
+    ws.addEventListener("close", () => markDisconnected("CDP session disconnected"));
+    ws.addEventListener("error", () => markDisconnected("CDP session WebSocket error"));
     ws.addEventListener("message", (event) => {
       const raw = String(event.data);
       const parsed = asObject(parseJsonValue(raw, "cdp-message"), "cdp-message");
@@ -250,6 +290,14 @@ class CdpSession {
     });
   }
 
+  isOpen(): boolean {
+    return this.open && this.ws.readyState === WebSocket.OPEN;
+  }
+
+  setDisconnectHandler(handler: () => void): void {
+    this.onDisconnect = handler;
+  }
+
   on(method: string, handler: (params: JsonObject) => void): void {
     const list = this.listeners.get(method) ?? [];
     list.push(handler);
@@ -257,6 +305,9 @@ class CdpSession {
   }
 
   call(method: string, params: JsonObject, timeoutMs = 15_000): Promise<JsonObject> {
+    if (!this.isOpen()) {
+      return Promise.reject(new Error("CDP session disconnected"));
+    }
     const id = this.nextId++;
     return new Promise((resolveCall, rejectCall) => {
       const timer = setTimeout(() => {
@@ -273,16 +324,28 @@ class CdpSession {
           rejectCall(err);
         },
       });
-      this.ws.send(JSON.stringify({ id, method, params }));
+      try {
+        this.ws.send(JSON.stringify({ id, method, params }));
+      } catch (err) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        rejectCall(err instanceof Error ? err : new Error("CDP WebSocket send failed"));
+      }
     });
   }
 
   close(): void {
+    this.open = false;
+    this.onDisconnect = null;
     for (const entry of this.pending.values()) {
       entry.reject(new Error("CDP session closed"));
     }
     this.pending.clear();
-    this.ws.close();
+    try {
+      this.ws.close();
+    } catch {
+      // Ignore close on already-closed socket.
+    }
   }
 }
 
@@ -434,10 +497,22 @@ export class ChromeOracle {
   private httpBase = "";
   private browserWs = "";
   private browserSession: CdpSession | null = null;
+  private restartInFlight: Promise<void> | null = null;
+  private sessionGeneration = 0;
+  public restartCount = 0;
 
   constructor(binaryPath: string, profileDir: string) {
     this.binaryPath = binaryPath;
     this.profileDir = profileDir;
+  }
+
+  isConnected(): boolean {
+    return (
+      this.child !== null &&
+      this.child.exitCode === null &&
+      this.browserSession !== null &&
+      this.browserSession.isOpen()
+    );
   }
 
   async start(): Promise<void> {
@@ -483,12 +558,70 @@ export class ChromeOracle {
     this.browserWs = wsUrl;
     const parsedUrl = new URL(wsUrl);
     this.httpBase = `http://${parsedUrl.host}`;
-    this.browserSession = await CdpSession.connect(wsUrl);
+    const session = await CdpSession.connect(wsUrl);
+    session.setDisconnectHandler(() => {
+      if (this.browserSession === session) {
+        this.browserSession = null;
+      }
+    });
+    child.once("exit", () => {
+      if (this.child === child) {
+        this.child = null;
+      }
+      if (this.browserSession === session) {
+        this.browserSession.close();
+        this.browserSession = null;
+      }
+    });
+    this.browserSession = session;
+    this.sessionGeneration++;
   }
 
   async restart(): Promise<void> {
-    await this.stop();
-    await this.start();
+    if (this.restartInFlight) {
+      await this.restartInFlight;
+      return;
+    }
+    this.restartInFlight = (async () => {
+      this.restartCount++;
+      console.warn(`cdp-oracle: restarting Chrome for Testing (restart #${this.restartCount})`);
+      await this.stop();
+      await this.start();
+    })();
+    try {
+      await this.restartInFlight;
+    } finally {
+      this.restartInFlight = null;
+    }
+  }
+
+  private async ensureSession(): Promise<{ session: CdpSession; generation: number }> {
+    if (this.restartInFlight) {
+      await this.restartInFlight;
+    }
+    if (!this.isConnected()) {
+      if (this.sessionGeneration === 0) {
+        await this.start();
+      } else {
+        await this.restart();
+      }
+    }
+    const session = this.browserSession;
+    if (!session) throw new Error("Chrome browser session missing");
+    return { session, generation: this.sessionGeneration };
+  }
+
+  private async recoverIfNeeded(failedGeneration: number, errorMessage: string): Promise<void> {
+    if (!this.isConnected() || isCdpTransportError(errorMessage)) {
+      // Only restart if another concurrent worker has not already moved to a newer session.
+      if (this.sessionGeneration === failedGeneration) {
+        await this.restart();
+      } else if (this.restartInFlight) {
+        await this.restartInFlight;
+      }
+    } else {
+      await sleep(750);
+    }
   }
 
   async stop(): Promise<void> {
@@ -515,12 +648,23 @@ export class ChromeOracle {
     screenshotPath: string,
     timeoutMs: number,
   ): Promise<ChromePageCapture> {
-    const first = await this.capturePageAttempt(url, width, height, screenshotPath, timeoutMs);
-    if (first.httpStatus === 0) {
-      await new Promise((done) => setTimeout(done, 750));
-      return await this.capturePageAttempt(url, width, height, screenshotPath, timeoutMs);
-    }
-    return first;
+    let attemptGen = this.sessionGeneration;
+    let lastError = "";
+    return await runWithSingleFlightRecovery(
+      async () => {
+        attemptGen = this.sessionGeneration;
+        const res = await this.capturePageAttempt(url, width, height, screenshotPath, timeoutMs);
+        lastError = res.error;
+        return res;
+      },
+      (res) => res.httpStatus === 0 && (!this.isConnected() || isCdpTransportError(res.error) || !res.ok),
+      async () => {
+        await this.recoverIfNeeded(
+          attemptGen,
+          lastError || (this.isConnected() ? "" : "CDP session disconnected"),
+        );
+      },
+    );
   }
 
   private async capturePageAttempt(
@@ -576,11 +720,7 @@ export class ChromeOracle {
       screenshotPath,
     };
 
-    if (!this.browserSession) {
-      await this.start();
-    }
-    const browser = this.browserSession;
-    if (!browser) throw new Error("Chrome browser session missing");
+    const { session: browser } = await this.ensureSession();
 
     let contextId = "";
     let targetId = "";
@@ -841,11 +981,7 @@ export class ChromeOracle {
     timeoutMs: number,
     journeyScript: string,
   ): Promise<{ ok: boolean; value: string }> {
-    if (!this.browserSession) {
-      await this.start();
-    }
-    const browser = this.browserSession;
-    if (!browser) throw new Error("Chrome browser session missing");
+    const { session: browser } = await this.ensureSession();
 
     let contextId = "";
     let targetId = "";
@@ -914,12 +1050,20 @@ export class ChromeOracle {
   }
 
   async executePinnedJourney(req: PinnedJourneyRequest): Promise<PinnedJourneyExecution> {
-    const first = await this.executePinnedJourneyAttempt(req);
-    if (first.httpStatus === 0 && first.status === "blocked-external") {
-      await sleep(750);
-      return await this.executePinnedJourneyAttempt(req);
-    }
-    return first;
+    let attemptGen = this.sessionGeneration;
+    let lastReason = "";
+    return await runWithSingleFlightRecovery(
+      async () => {
+        attemptGen = this.sessionGeneration;
+        const res = await this.executePinnedJourneyAttempt(req);
+        lastReason = res.reason;
+        return res;
+      },
+      (res) => res.httpStatus === 0 && (res.status === "blocked-external" || !this.isConnected() || isCdpTransportError(res.reason)),
+      async () => {
+        await this.recoverIfNeeded(attemptGen, lastReason);
+      },
+    );
   }
 
   private async executePinnedJourneyAttempt(req: PinnedJourneyRequest): Promise<PinnedJourneyExecution> {
@@ -946,11 +1090,7 @@ export class ChromeOracle {
       elapsedMs: 0,
     };
 
-    if (!this.browserSession) {
-      await this.start();
-    }
-    const browser = this.browserSession;
-    if (!browser) throw new Error("Chrome browser session missing");
+    const { session: browser } = await this.ensureSession();
 
     let contextId = "";
     let targetId = "";

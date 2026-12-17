@@ -409,12 +409,24 @@ impl H2Connection {
             connection_remote_window: DEFAULT_INITIAL_WINDOW_SIZE,
             max_remote_frame_size: MAX_FRAME_SIZE_DEFAULT as usize,
         };
-        connection.send_settings(&[
-            (0x1, 4096),
-            (0x3, 128),
-            (0x4, 65_535),
-            (0x6, MAX_FRAME_SIZE_DEFAULT),
-        ]);
+        // Spec: RFC 9113 §6.5.2 — clients that do not process PUSH_PROMISE
+        // advertise SETTINGS_ENABLE_PUSH (0x2) = 0 in their initial SETTINGS.
+        if role == H2Role::Client {
+            connection.send_settings(&[
+                (0x1, 4096),
+                (0x2, 0),
+                (0x3, 128),
+                (0x4, 65_535),
+                (0x6, MAX_FRAME_SIZE_DEFAULT),
+            ]);
+        } else {
+            connection.send_settings(&[
+                (0x1, 4096),
+                (0x3, 128),
+                (0x4, 65_535),
+                (0x6, MAX_FRAME_SIZE_DEFAULT),
+            ]);
+        }
         connection
     }
 

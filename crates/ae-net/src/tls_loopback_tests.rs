@@ -271,3 +271,139 @@ fn live_tls_loopback_h2_connection_reuse() -> TestResult<()> {
         .map_err(|_| std::io::Error::other("server panicked"))??;
     Ok(())
 }
+
+#[test]
+fn live_tls_loopback_h2_goaway_unprocessed_stream_retries_immediately() -> TestResult<()> {
+    // Spec: RFC 9113 §6.8 — when a server sends GOAWAY with last_stream_id < stream_id
+    // (e.g. an edge server draining before processing stream 1), the client must NOT
+    // block waiting for an idle socket close; it must fail immediately and retry on a
+    // fresh connection.
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let server_config = test_server_config(&[crate::tls::ALPN_H2])?;
+    let server = thread::spawn(move || -> TestResult<()> {
+        // Connection 1: send SETTINGS + GOAWAY(last_stream_id=0, NO_ERROR),
+        // then hold the socket open so a client that ignores last_stream_id
+        // would hang until its read timeout fires.
+        let (stream1, _) = listener.accept()?;
+        let conn1 = ServerConnection::new(Arc::clone(&server_config))?;
+        let mut tls1 = StreamOwned::new(conn1, stream1);
+        while tls1.conn.is_handshaking() {
+            tls1.conn.complete_io(&mut tls1.sock)?;
+        }
+        let mut h2_1 = crate::h2::H2Connection::new(crate::h2::H2Role::Server);
+        let mut out = h2_1.take_output();
+        let goaway = crate::h2::H2Frame::new(0x7, 0, 0, vec![0, 0, 0, 0, 0, 0, 0, 0])?;
+        out.extend_from_slice(&goaway.serialize());
+        tls1.write_all(&out)?;
+        tls1.flush()?;
+
+        // Connection 2 (automatic retry): serve 200 OK while holding tls1 open.
+        let (stream2, _) = listener.accept()?;
+        let conn2 = ServerConnection::new(server_config)?;
+        let mut tls2 = StreamOwned::new(conn2, stream2);
+        while tls2.conn.is_handshaking() {
+            tls2.conn.complete_io(&mut tls2.sock)?;
+        }
+        let mut h2_2 = crate::h2::H2Connection::new(crate::h2::H2Role::Server);
+        tls2.write_all(&h2_2.take_output())?;
+        tls2.flush()?;
+        serve_h2_once(&mut tls2, &mut h2_2)?;
+        tls2.conn.send_close_notify();
+        tls2.flush()?;
+        drop(tls1);
+        Ok(())
+    });
+
+    let client_config = test_client_config();
+    let mut client = HttpClient::with_tls_config(
+        UserAgent::chromium_compatible(Platform::Linux, 131),
+        client_config,
+    );
+    client.timeouts.read = std::time::Duration::from_secs(2);
+    client.timeouts.total = Some(std::time::Duration::from_secs(5));
+    let url = format!("https://{addr}/goaway-retry");
+    let response = client.fetch(&FetchRequest::get(&url, partition()?))?;
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body, b"tls-body");
+    assert_eq!(response.protocol, NegotiatedProtocol::Http2);
+    server
+        .join()
+        .map_err(|_| std::io::Error::other("server panicked"))??;
+    Ok(())
+}
+
+#[test]
+fn live_tls_loopback_unnotified_eof_retries_idempotent_get_and_not_post() -> TestResult<()> {
+    // Spec: RFC 9110 §9.2.2 — if a peer drops a fresh TLS connection without
+    // sending close_notify before replying, an idempotent GET retries once on
+    // a fresh connection, while a non-idempotent POST must NOT retry.
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let server_config = test_server_config(&[crate::tls::ALPN_H2])?;
+    let server = thread::spawn(move || -> TestResult<()> {
+        // Connection 1 (GET): handshake, read request bytes, drop without close_notify.
+        {
+            let (stream, _) = listener.accept()?;
+            let conn = ServerConnection::new(Arc::clone(&server_config))?;
+            let mut tls = StreamOwned::new(conn, stream);
+            while tls.conn.is_handshaking() {
+                tls.conn.complete_io(&mut tls.sock)?;
+            }
+            let mut buf = [0u8; 4096];
+            let _ = tls.read(&mut buf);
+        }
+        // Connection 2 (GET retry): serve 200 OK.
+        {
+            let (stream, _) = listener.accept()?;
+            let conn = ServerConnection::new(Arc::clone(&server_config))?;
+            let mut tls = StreamOwned::new(conn, stream);
+            while tls.conn.is_handshaking() {
+                tls.conn.complete_io(&mut tls.sock)?;
+            }
+            let mut h2 = crate::h2::H2Connection::new(crate::h2::H2Role::Server);
+            tls.write_all(&h2.take_output())?;
+            tls.flush()?;
+            serve_h2_once(&mut tls, &mut h2)?;
+            tls.conn.send_close_notify();
+            tls.flush()?;
+        }
+        // Connection 3 (POST): handshake, read request bytes, drop without close_notify.
+        {
+            let (stream, _) = listener.accept()?;
+            let conn = ServerConnection::new(server_config)?;
+            let mut tls = StreamOwned::new(conn, stream);
+            while tls.conn.is_handshaking() {
+                tls.conn.complete_io(&mut tls.sock)?;
+            }
+            let mut buf = [0u8; 4096];
+            let _ = tls.read(&mut buf);
+        }
+        Ok(())
+    });
+
+    let client_config = test_client_config();
+    let mut client = HttpClient::with_tls_config(
+        UserAgent::chromium_compatible(Platform::Linux, 131),
+        client_config,
+    );
+    let get_url = format!("https://{addr}/eof-get");
+    let response = client.fetch(&FetchRequest::get(&get_url, partition()?))?;
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body, b"tls-body");
+
+    // Clear pool so POST uses a fresh connection (Connection 3).
+    client.pool.clear_partition(&partition()?);
+    let mut post = FetchRequest::get(&format!("https://{addr}/eof-post"), partition()?);
+    post.method = "POST".to_owned();
+    post.body = b"payload".to_vec();
+    let post_res = client.fetch(&post);
+    assert!(
+        matches!(post_res, Err(crate::client::ClientError::Transport(_))),
+        "POST must not retry on ambiguous unnotified TLS EOF, got {post_res:?}"
+    );
+    server
+        .join()
+        .map_err(|_| std::io::Error::other("server panicked"))??;
+    Ok(())
+}

@@ -4,14 +4,14 @@
   "repository": "https://github.com/robzilla1738/aux-engine.git",
   "branch": "main",
   "baseline_commit": "ee95990b3bd5c16396e11eca7fcc29ee3316fa96",
-  "updated_utc": "2026-12-17T06:28:00Z",
+  "updated_utc": "2026-12-17T12:08:00Z",
   "gates": {
     "ci_and_safety": {
       "cargo_xtask_verify": {
         "status": "pass",
-        "commit": "01526c8a0b333507be9c284a82be992d214b27e9",
+        "commit": "63f3e5bc8283b8e5c60413a01ddf710440bf290f",
         "workspace_suites": 228,
-        "workspace_passed": 4590,
+        "workspace_passed": 4598,
         "workspace_failed": 0,
         "workspace_ignored": 12,
         "cargo_deny": "pass",
@@ -19,9 +19,9 @@
         "oxlint_warnings": 0,
         "oxlint_errors": 0,
         "wpt_exclusions": "pass",
-        "compat_scoring_tests": "23/23",
+        "compat_scoring_tests": "24/24",
         "preview_cpu_qualify_tests": "9/9",
-        "note": "Verified on macOS arm64 main @ 01526c8a0 (4,590 passed, 228 suites); Checkpoint 3 evidence 1c5f3829f adds no Rust changes (compat-scoring 23/23 on 1c5f3829f)",
+        "note": "Verified on macOS arm64 main @ 63f3e5bc8 (4,598 passed, 228 suites); Moonshot 02 RC2 evidence 04cd5f05b and final docs add zero Rust changes (compat-scoring 24/24 on 04cd5f05b)",
         "moonshot02_qual_tests": "5/5"
       },
       "github_actions": {
@@ -131,6 +131,53 @@
       }
     },
     "real_world_compatibility": {
+      "moonshot02_rc2_final": {
+        "status": "measured_wrap_up",
+        "source_branch": "swarm-compat-lab-616f263c",
+        "merged_commit": "04cd5f05b6600bcf43bc0a4613da014a0d1d7b71",
+        "measured_engine_sha": "63f3e5bc8283b8e5c60413a01ddf710440bf290f",
+        "report_doc": "docs/MOONSHOT-02-REPORT.md",
+        "chrome_version": "160.0.8195.7",
+        "native_report": "evidence/compat-lab/native-journeys-100-moonshot02-rc2-run1-2026-12-17.json",
+        "headless_report": "evidence/compat-lab/moonshot02-rc2-100-2026-12-17.json",
+        "native_app_binary_sha256": "277dee8967a40c18f93057ed85730197a4ea6792170b7c62ad82344ff17b0ad3",
+        "native_app_macho_uuid": "89429F41-0460-357E-B686-1A1ADB37D226",
+        "native_v3_strict_pass": 74,
+        "native_legacy_pass": 77,
+        "native_reachable": 89,
+        "native_reachable_pass_rate_pct": 83.1,
+        "native_priority_pass": "16/20",
+        "native_historical_probes_pass": "5/5",
+        "native_crashes": 0,
+        "native_timeouts": 0,
+        "headless_meaningful_desktop": 80,
+        "headless_meaningful_narrow": 81,
+        "headless_meaningful_both": 80,
+        "headless_recognizable_desktop": 68,
+        "headless_recognizable_narrow": 66,
+        "headless_recognizable_both_widths": 63,
+        "headless_strong_desktop": 48,
+        "headless_priority_strong": "10/20",
+        "headless_mean_fidelity_all": 66.0,
+        "headless_mean_fidelity_reachable": 75.0,
+        "headless_runtime_zero_errors": 58,
+        "headless_strict_ready": 51,
+        "headless_v2_functional": 55,
+        "same_sha_overlap_native_on_rec_desktop": 60,
+        "same_sha_overlap_priority": "11/20",
+        "deferred_per_wrap_up_directive": [
+          "Q2 second 100-site native repeatability run",
+          "Q4 30c/30w + 3c/3w timings and 1h 12-tab soak",
+          "Q5 repeat Moonshot 01 CPU suite",
+          "DMG packaging"
+        ],
+        "unmet_stretch_targets": [
+          "native >= 85/100",
+          "native priority >= 18/20",
+          "recognizable both widths >= 85/100",
+          "priority Strong >= 16/20"
+        ]
+      },
       "moonshot02_checkpoint3": {
         "status": "measured",
         "source_branch": "swarm-compat-lab-616f263c",
@@ -641,6 +688,17 @@
       }
     },
     "native_application_and_packaging": {
+      "moonshot02_rc2_app": {
+        "status": "built_for_measurement",
+        "engine_sha": "63f3e5bc8283b8e5c60413a01ddf710440bf290f",
+        "bundle_id": "dev.auxengine.preview",
+        "signing": "ad-hoc arm64 (codesign --verify --deep --strict PASS; not notarized, not distributed, no DMG packaged)",
+        "main_binary_sha256": "277dee8967a40c18f93057ed85730197a4ea6792170b7c62ad82344ff17b0ad3",
+        "main_macho_uuid": "89429F41-0460-357E-B686-1A1ADB37D226",
+        "renderer_sha256": "10d9e7d6c493baaf1c71c4bdecb34fb819bd5db6d85bc0a70973b7a140215f94",
+        "renderer_macho_uuid": "FEF3F220-2AF5-3519-9FBF-E84E2D5E0852",
+        "cargo_lock_sha256": "0b2caff9959cdb075230d6585d2b7e9559e0f8d103616f19ad50895badc5a897"
+      },
       "moonshot02_r3_app": {
         "status": "built_for_measurement",
         "engine_sha": "01526c8a0b333507be9c284a82be992d214b27e9",

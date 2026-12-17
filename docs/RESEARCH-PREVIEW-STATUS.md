@@ -7,16 +7,34 @@
 ## Current Baseline Snapshot
 
 - **Branch**: `main`
-- **Verified Commit**: `01526c8a0` (Moonshot 02 Checkpoint 3 measured SHA; evidence merged in `1c5f3829f`). Historical: Checkpoint 1 on `ecb2f496f`; CPU Moonshot Node Q on `714cf8c91`; Wave 8/9 100-site on `b4944573e`.
+- **Verified Commit**: `63f3e5bc8` (Moonshot 02 RC2 final measured SHA; evidence merged in `04cd5f05b`; full report in [MOONSHOT-02-REPORT.md](MOONSHOT-02-REPORT.md)). Historical: Checkpoint 3 on `01526c8a0`; Checkpoint 1 on `ecb2f496f`; CPU Moonshot Node Q on `714cf8c91`; Wave 8/9 100-site on `b4944573e`.
 - **Remote**: `https://github.com/robzilla1738/aux-engine.git` (`origin/main`)
 - **Host**: macOS arm64 (`rustc 1.99.0`, `cargo-deny`, `node`, `pnpm 11.28.12`, `oxlint 1.95.0`)
 - **GitHub Actions**:
   - `e816e21ad`: `CI` [`49736500033`](https://github.com/robzilla1738/aux-engine/actions/runs/49736500033) **6/6 green** + `Perf Lab` [`49736500112`](https://github.com/robzilla1738/aux-engine/actions/runs/49736500112) **3/3 green**
   - `d234bc14e` (CPU Moonshot Node B baseline): `CI` [`49679725979`](https://github.com/robzilla1738/aux-engine/actions/runs/49679725979) **6/6 green** + `Perf Lab` [`49679726007`](https://github.com/robzilla1738/aux-engine/actions/runs/49679726007) **3/3 green**
   - `b4944573e` (Wave 8/9 measured SHA): `Perf Lab` [`49658511798`](https://github.com/robzilla1738/aux-engine/actions/runs/49658511798) **3/3 green** + `CI` [`49658512001`](https://github.com/robzilla1738/aux-engine/actions/runs/49658512001) **5/5 executed jobs green**
-- **Last Full `cargo xtask verify` on `main`**: **PASS** on `01526c8a0` (`4,590` passed, `0` failed, `12` ignored across `228` suites; `0` unsafe-ledger violations; `0` oxlint warnings/errors; `cargo-deny` clean; `compat-scoring.test.ts` `22/22`, `23/23` on `1c5f3829f`; `evidence/perf/preview-cpu/test_qualify.py` `9/9`; `evidence/perf/moonshot02-qual` `5/5`). Previous: `ecb2f496f` (`4,563` passed across `228` suites).
+- **Last Full `cargo xtask verify` on `main`**: **PASS** on `63f3e5bc8` (`4,598` passed, `0` failed, `12` ignored across `228` suites; `0` unsafe-ledger violations; `0` oxlint warnings/errors; `cargo-deny` clean; `compat-scoring.test.ts` `24/24` on `04cd5f05b`; `evidence/perf/preview-cpu/test_qualify.py` `9/9`; `evidence/perf/moonshot02-qual` `5/5`). Previous: `01526c8a0` (`4,590` passed across `228` suites).
 
 ---
+
+## Moonshot 02 RC2 Final (`63f3e5bc8`, `moonshot02-rc2`)
+
+Measured by `@compat-lab` on a quiet Apple Silicon host. Native: packaged `moonshot02-rc2` app (sha256 `277dee8967a40c18f93057ed85730197a4ea6792170b7c62ad82344ff17b0ad3`, UUID `89429F41-0460-357E-B686-1A1ADB37D226`). Headless oracle: Chrome `160.0.8195.7` (`87/87` available, `0` CDP disconnects). See [docs/MOONSHOT-02-REPORT.md](MOONSHOT-02-REPORT.md) for full details.
+
+| Gate | Wave 8 (`b4944573e`) | Node B (`eecc44525`) | Checkpoint 1 (`ecb2f496f`) | Checkpoint 3 (`01526c8a0`) | **RC2 Final (`63f3e5bc8`)** | Stretch Target |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Native `v3-strict` journeys (all 100) | `39/100` | `49/100` | `71/100` | `68/100` | **`74/100`** (`77` leg, `74/89 = 83.1%`) | `>= 85/100` |
+| Native priority (20) | — | `9/20` | `14/20` | `13/20` | **`16/20`** (`5/5` probes PASS) | `>= 18/20` |
+| Native crashes / timeouts | `0` / — | `0` / `10` | `0` / `3` | `0` / `0` | **`0` / `0`** | `0` |
+| Headless meaningful desktop | `70/100` | — | `79/100` | `80/100` | **`80/100`** (`81` N / `80` both) | — |
+| Headless recognizable desktop | `62/100` | — | `65/100` | `67/100` | **`68/100`** (`66` N) | — |
+| Headless recognizable both widths | `53/100` | — | `57/100` | `60/100` | **`63/100`** | `>= 85/100` |
+| Headless Strong desktop (`>= 80`) | `40/100` | — | `46/100` | `47/100` | **`48/100`** | — |
+| Headless priority Strong (20) | `6/20` | — | `8/20` | `9/20` | **`10/20`** | `>= 16/20` |
+| Same-SHA native overlap (rec. D) | `31/100` | `39/100` | `55/100` | — | **`60/100`** (`11/20` pri) | — |
+
+Reports: [native-journeys-100-moonshot02-rc2-run1-2026-12-17.json](../evidence/compat-lab/native-journeys-100-moonshot02-rc2-run1-2026-12-17.json), [moonshot02-rc2-100-2026-12-17.json](../evidence/compat-lab/moonshot02-rc2-100-2026-12-17.json). Deferred / unmeasured on `63f3e5bc8` per wrap-up stop directive: Q2 (second native repeatability run), Q4 (30c/30w + 3c/3w timings and 1-hour 12-tab soak), Q5 (repeat Moonshot 01 CPU suite), and DMG packaging.
 
 ## Moonshot 02 Checkpoint 3 (`01526c8a0`, `moonshot02-r3`)
 

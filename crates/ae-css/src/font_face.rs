@@ -624,11 +624,23 @@ fn parse_source(values: &[ComponentValue]) -> Result<FontFaceSource, &'static st
     }
     let url = parse_url(first)?;
     let mut formats = Vec::new();
-    let mut techs = Vec::new();
+    let mut techs: Vec<String> = Vec::new();
     for component in components {
         match component {
             ComponentValue::Function { name, value } if name.eq_ignore_ascii_case("format") => {
-                formats.extend(parse_format_arguments(value)?);
+                for raw_format in parse_format_arguments(value)? {
+                    if let Some(base) = normalize_legacy_variation_format(&raw_format) {
+                        formats.push(base.to_owned());
+                        if !techs
+                            .iter()
+                            .any(|tech| tech.eq_ignore_ascii_case("variations"))
+                        {
+                            techs.push("variations".to_owned());
+                        }
+                    } else {
+                        formats.push(raw_format);
+                    }
+                }
             }
             ComponentValue::Function { name, value } if name.eq_ignore_ascii_case("tech") => {
                 techs.extend(parse_tech_arguments(value)?);
@@ -658,6 +670,19 @@ fn parse_url(value: &ComponentValue) -> Result<String, &'static str> {
             Err("url() must contain a single quoted URL")
         }
         _ => Err("expected url() or local()"),
+    }
+}
+
+/// Normalizes legacy variable-font `<font-format>` strings (such as
+/// `format("woff2-variations")`) into their canonical `<font-format>` keyword
+/// paired with `tech(variations)` per CSS Fonts Level 4 §4.3.1.
+fn normalize_legacy_variation_format(raw: &str) -> Option<&'static str> {
+    match raw.to_ascii_lowercase().as_str() {
+        "woff2-variations" | "woff2-supports-variations" => Some("woff2"),
+        "woff-variations" => Some("woff"),
+        "truetype-variations" => Some("truetype"),
+        "opentype-variations" => Some("opentype"),
+        _ => None,
     }
 }
 
@@ -1693,5 +1718,33 @@ mod tests {
         );
         assert!(parsed.is_valid());
         assert_eq!(parsed.diagnostics, vec![]);
+    }
+
+    #[test]
+    fn normalizes_legacy_variation_format_strings() {
+        // Spec: CSS Fonts Level 4 §4.3.1 — legacy `*-variations` format strings
+        // normalize to their base format keyword plus `tech(variations)`.
+        let parsed = parse(
+            r#"font-family: sohne-var;
+               src: url(./Sohne.woff2) format("woff2-variations"),
+                    url(./Sohne.ttf) format("truetype-variations");
+               font-weight: 1 1000"#,
+        );
+        assert!(parsed.is_valid());
+        assert_eq!(
+            parsed.sources,
+            vec![
+                FontFaceSource::Url {
+                    url: "./Sohne.woff2".to_owned(),
+                    formats: vec!["woff2".to_owned()],
+                    techs: vec!["variations".to_owned()],
+                },
+                FontFaceSource::Url {
+                    url: "./Sohne.ttf".to_owned(),
+                    formats: vec!["truetype".to_owned()],
+                    techs: vec!["variations".to_owned()],
+                },
+            ]
+        );
     }
 }

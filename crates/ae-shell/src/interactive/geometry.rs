@@ -1029,9 +1029,39 @@ fn is_unsafe_journey_href(href_lower: &str) -> bool {
         "action=edit",
         "action=submit",
         "returnto=",
+        "/pong/click",
+        "/adclick",
+        "/ad-click",
+        "/ads/click",
+        "/ad/click",
+        "/sponsored/",
+        "/track/click",
+        "doubleclick",
     ]
     .iter()
     .any(|token| href_lower.contains(token))
+}
+
+/// Whether an `<a>` element is marked as a paid/ad link (`rel="sponsored"`,
+/// WHATWG HTML §4.6.7.15) or as pointing to the active page itself
+/// (`aria-current="page"`, WAI-ARIA 1.2 §6.6).
+fn is_non_navigational_journey_anchor(
+    document: &Document,
+    slot: NodeSlot,
+) -> Result<bool, DomError> {
+    if let Some(rel) = document.attribute(slot, "rel")?
+        && rel
+            .split_ascii_whitespace()
+            .any(|token| token.eq_ignore_ascii_case("sponsored"))
+    {
+        return Ok(true);
+    }
+    if let Some(current) = document.attribute(slot, "aria-current")?
+        && current.trim().eq_ignore_ascii_case("page")
+    {
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 fn normalized_pathname(raw: &str) -> Option<String> {
@@ -1133,6 +1163,7 @@ pub(super) fn find_visible_same_origin_link_point_with_scene(
             if origin_ok
                 && target_no_hash != current_no_hash
                 && !is_unsafe_journey_href(&target_lower)
+                && !is_non_navigational_journey_anchor(document, slot)?
             {
                 let text = document.text_content(slot).unwrap_or_default();
                 let text_trimmed = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -1633,6 +1664,42 @@ mod tests {
         .ok_or("HTML content link not found")?;
         assert_eq!(href, "https://example.test/docs/pdf-viewer");
         assert_eq!(label, "PDF Viewer Guide");
+        Ok(())
+    }
+
+    #[test]
+    fn same_origin_link_skips_sponsored_ad_clicks_and_aria_current_page()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let html = r#"<!doctype html><html><head><style>
+            body { margin: 0; }
+            a { display: block; width: 200px; height: 24px; }
+        </style></head><body>
+            <a href="/pong/click?code=abc123">Sponsor Banner</a>
+            <a href="/partner-offer" rel="noopener sponsored">Sponsored Offer</a>
+            <a href="/book/title-page.html" aria-current="page">Title Page</a>
+            <a href="/docs/css">CSS Reference</a>
+        </body></html>"#;
+
+        let mut doc = Document::new()?;
+        doc.set_document_html(html)?;
+        let ctx = LayoutContext {
+            document_url: Some("https://example.test/book/"),
+            base_dir: None,
+            stylesheets: None,
+            system_fonts: false,
+        };
+        let laid = layout_live_document(&doc, 360.0, 240.0, &ctx)?;
+        let (_, _, href, label) = find_visible_same_origin_link_point(
+            &laid,
+            &doc,
+            "https://example.test/book/",
+            (360, 240),
+            (0, 0),
+            &[],
+        )?
+        .ok_or("real navigation link not found")?;
+        assert_eq!(href, "https://example.test/docs/css");
+        assert_eq!(label, "CSS Reference");
         Ok(())
     }
 }

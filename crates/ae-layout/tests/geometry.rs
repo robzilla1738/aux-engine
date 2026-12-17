@@ -16869,3 +16869,34 @@ fn grid_negative_line_past_explicit_start_clamps_to_start_edge() -> Result<(), S
     near("item height", item.rect.height, 24.0)?;
     Ok(())
 }
+
+#[test]
+fn flex_justify_content_right_and_safe_alignment() -> Result<(), String> {
+    // Spec: CSS Box Alignment 3 §§4.4, 5.1 — `justify-content: right` aligns
+    // to the physical right edge in LTR (`x = 160px`), to the physical right
+    // edge (start) in RTL (`x = 160px`), and accepts `safe`/`unsafe` prefixes.
+    let child = styles(&[("display", "block"), ("width", "40px"), ("height", "20px")]);
+    for (dir, justify, expected_x) in [
+        ("ltr", "right", 160.0),
+        ("ltr", "safe right", 160.0),
+        ("ltr", "left", 0.0),
+        ("rtl", "right", 160.0),
+        ("rtl", "left", 0.0),
+    ] {
+        let flex_style = styles(&[
+            ("display", "flex"),
+            ("direction", dir),
+            ("justify-content", justify),
+            ("width", "200px"),
+        ]);
+        let root = element(
+            &flex_style,
+            vec![Node::Element(element(&child, Vec::new()))],
+        );
+        let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+            .map_err(|err| err.to_string())?;
+        let item = &laid.fragment_tree.root.children[0];
+        near(&format!("{dir}/{justify} x"), item.rect.x, expected_x)?;
+    }
+    Ok(())
+}

@@ -2288,6 +2288,31 @@ impl LengthPercentage {
             other => other.clone(),
         }
     }
+
+    /// Returns `true` when this value contains a `ch` font-relative length.
+    #[must_use]
+    pub fn contains_ch(&self) -> bool {
+        match self {
+            Self::Length(_, LengthUnit::Ch) => true,
+            Self::Calc(expr) => expr.contains_ch(),
+            _ => false,
+        }
+    }
+
+    /// Rewrites every `ch` leaf into CSS `px` using the resolved `'0'` glyph
+    /// advance `ch_px` (CSS Values 4 §6.1.1).
+    #[must_use]
+    pub fn absolutize_ch(&self, ch_px: f64) -> Self {
+        match self {
+            Self::Length(v, LengthUnit::Ch) => Self::Length(*v * ch_px, LengthUnit::Px),
+            Self::Calc(expr) => {
+                let mut cloned = expr.clone();
+                cloned.absolutize_ch(ch_px);
+                Self::Calc(cloned)
+            }
+            other => other.clone(),
+        }
+    }
 }
 
 impl CalcExpr {
@@ -2341,6 +2366,111 @@ impl CalcExpr {
                 a.absolutize_viewport(ctx);
                 if let Some(b) = b {
                     b.absolutize_viewport(ctx);
+                }
+            }
+            Self::Number(_)
+            | Self::Percentage(_)
+            | Self::Length(_, _)
+            | Self::Angle(_)
+            | Self::Time(_)
+            | Self::Resolution(_)
+            | Self::TreeCount(_)
+            | Self::ChannelVar(_) => {}
+        }
+    }
+
+    /// Returns `true` if any leaf in this expression uses `LengthUnit::Ch`.
+    #[must_use]
+    pub fn contains_ch(&self) -> bool {
+        match self {
+            Self::Length(_, LengthUnit::Ch) => true,
+            Self::Add(a, b)
+            | Self::Sub(a, b)
+            | Self::Mul(a, b)
+            | Self::Div(a, b)
+            | Self::Atan2(a, b)
+            | Self::Pow(a, b)
+            | Self::Mod(a, b)
+            | Self::Rem(a, b) => a.contains_ch() || b.contains_ch(),
+            Self::Min(items) | Self::Max(items) | Self::Hypot(items) => {
+                items.iter().any(Self::contains_ch)
+            }
+            Self::Clamp { min, val, max } => {
+                min.contains_ch() || val.contains_ch() || max.contains_ch()
+            }
+            Self::Sin(x)
+            | Self::Cos(x)
+            | Self::Tan(x)
+            | Self::Asin(x)
+            | Self::Acos(x)
+            | Self::Atan(x)
+            | Self::Sqrt(x)
+            | Self::Exp(x)
+            | Self::Abs(x)
+            | Self::Sign(x) => x.contains_ch(),
+            Self::Log(x, base) => x.contains_ch() || base.as_deref().is_some_and(Self::contains_ch),
+            Self::Round(_, a, b) => a.contains_ch() || b.as_deref().is_some_and(Self::contains_ch),
+            Self::Number(_)
+            | Self::Percentage(_)
+            | Self::Length(_, _)
+            | Self::Angle(_)
+            | Self::Time(_)
+            | Self::Resolution(_)
+            | Self::TreeCount(_)
+            | Self::ChannelVar(_) => false,
+        }
+    }
+
+    /// Rewrites every `ch` length leaf in place into CSS `px` using `ch_px`.
+    ///
+    /// Spec: W3C CSS Values and Units Module Level 4 §6.1.1.
+    pub fn absolutize_ch(&mut self, ch_px: f64) {
+        match self {
+            Self::Length(value, LengthUnit::Ch) => {
+                *value *= ch_px;
+                *self = Self::Length(*value, LengthUnit::Px);
+            }
+            Self::Add(a, b)
+            | Self::Sub(a, b)
+            | Self::Mul(a, b)
+            | Self::Div(a, b)
+            | Self::Atan2(a, b)
+            | Self::Pow(a, b)
+            | Self::Mod(a, b)
+            | Self::Rem(a, b) => {
+                a.absolutize_ch(ch_px);
+                b.absolutize_ch(ch_px);
+            }
+            Self::Min(items) | Self::Max(items) | Self::Hypot(items) => {
+                for item in items {
+                    item.absolutize_ch(ch_px);
+                }
+            }
+            Self::Clamp { min, val, max } => {
+                min.absolutize_ch(ch_px);
+                val.absolutize_ch(ch_px);
+                max.absolutize_ch(ch_px);
+            }
+            Self::Sin(x)
+            | Self::Cos(x)
+            | Self::Tan(x)
+            | Self::Asin(x)
+            | Self::Acos(x)
+            | Self::Atan(x)
+            | Self::Sqrt(x)
+            | Self::Exp(x)
+            | Self::Abs(x)
+            | Self::Sign(x) => x.absolutize_ch(ch_px),
+            Self::Log(x, base) => {
+                x.absolutize_ch(ch_px);
+                if let Some(base) = base {
+                    base.absolutize_ch(ch_px);
+                }
+            }
+            Self::Round(_, a, b) => {
+                a.absolutize_ch(ch_px);
+                if let Some(b) = b {
+                    b.absolutize_ch(ch_px);
                 }
             }
             Self::Number(_)

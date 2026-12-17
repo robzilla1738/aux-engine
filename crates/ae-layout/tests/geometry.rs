@@ -15425,13 +15425,23 @@ fn grid_item_max_width_and_min_width_clamp_used_size() -> Result<(), String> {
             Node::Element(element(&stretched_box, Vec::new())),
         ],
     );
-    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(1000.0))
+    let font_set = fonts()?;
+    let laid = layout(&root, &font_set, &ConstraintSpace::horizontal(1000.0))
         .map_err(|err| err.to_string())?;
-    // 32ch at 16px = 256px (0.5em * 32).
+    let expected_ch = font_set
+        .ch_advance_px(
+            &ae_text::FontQuery {
+                size_px: 16.0,
+                ..ae_text::FontQuery::default()
+            },
+            16.0,
+        )
+        .unwrap_or(8.0);
+    // 32ch at 16px uses the `'0'` glyph advance (CSS Values 4 §6.1.1).
     near(
         "centered max-width",
         laid.fragment_tree.root.children[0].rect.width,
-        256.0,
+        32.0 * expected_ch,
     )?;
     near(
         "stretched max-width",
@@ -16898,5 +16908,37 @@ fn flex_justify_content_right_and_safe_alignment() -> Result<(), String> {
         let item = &laid.fragment_tree.root.children[0];
         near(&format!("{dir}/{justify} x"), item.rect.x, expected_x)?;
     }
+    Ok(())
+}
+
+#[test]
+fn ch_unit_uses_font_zero_glyph_advance() -> Result<(), String> {
+    // Spec: CSS Values and Units Level 4 §6.1.1 — `ch` equals the advance
+    // measure of the `"0"` (U+0030) glyph in the element's used font rather
+    // than unconditionally approximating `0.5em`.
+    let font_set = fonts()?;
+    let query = ae_text::FontQuery {
+        families: vec!["sans-serif".to_owned()],
+        size_px: 20.0,
+        ..ae_text::FontQuery::default()
+    };
+    let expected_ch = font_set
+        .ch_advance_px(&query, 20.0)
+        .ok_or_else(|| "builtin sans-serif missing '0' glyph".to_owned())?;
+    let box_style = styles(&[
+        ("display", "block"),
+        ("font-family", "sans-serif"),
+        ("font-size", "20px"),
+        ("max-width", "10ch"),
+        ("height", "10px"),
+    ]);
+    let root = element(&box_style, Vec::new());
+    let laid = layout(&root, &font_set, &ConstraintSpace::horizontal(500.0))
+        .map_err(|err| err.to_string())?;
+    near(
+        "10ch max-width",
+        laid.fragment_tree.root.rect.width,
+        10.0 * expected_ch,
+    )?;
     Ok(())
 }

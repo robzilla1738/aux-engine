@@ -338,6 +338,14 @@ pub(crate) fn resolve(
     style: &ComputedStyle,
     inherited: &Inherited,
 ) -> Result<UsedStyle, LayoutError> {
+    resolve_with_fonts(style, inherited, None)
+}
+
+pub(crate) fn resolve_with_fonts(
+    style: &ComputedStyle,
+    inherited: &Inherited,
+    fonts: Option<&ae_text::FontSet>,
+) -> Result<UsedStyle, LayoutError> {
     reject_unimplemented(style)?;
     let font_size = resolve_font_size(style, inherited)?;
     let root_font_size = if inherited.is_root {
@@ -357,7 +365,7 @@ pub(crate) fn resolve(
         lang: None,
         variations: Vec::new(),
     };
-    Ok(UsedStyle {
+    let mut used = UsedStyle {
         display: display_of(style)?,
         position: position_of(style)?,
         float_side: float_of(style)?,
@@ -418,7 +426,83 @@ pub(crate) fn resolve(
         features: font_features(style)?,
         font_size,
         root_font_size,
-    })
+    };
+    if let Some(fonts) = fonts {
+        absolutize_used_ch(&mut used, fonts);
+    }
+    Ok(used)
+}
+
+fn specified_contains_ch(spec: &Specified) -> bool {
+    matches!(spec, Specified::Length(length) if length.contains_ch())
+}
+
+fn absolutize_spec_ch(spec: &mut Specified, ch_px: f64) {
+    if let Specified::Length(length) = spec
+        && length.contains_ch()
+    {
+        *length = length.absolutize_ch(ch_px);
+    }
+}
+
+/// Resolves `ch` units in `used` against the element's matched font `'0'` glyph
+/// advance (CSS Values 4 §6.1.1). Only queries `fonts` when at least one length
+/// actually contains `ch`.
+fn absolutize_used_ch(used: &mut UsedStyle, fonts: &ae_text::FontSet) {
+    let any_ch = specified_contains_ch(&used.width)
+        || specified_contains_ch(&used.height)
+        || specified_contains_ch(&used.min_width)
+        || specified_contains_ch(&used.max_width)
+        || specified_contains_ch(&used.min_height)
+        || specified_contains_ch(&used.max_height)
+        || specified_contains_ch(&used.margin.top)
+        || specified_contains_ch(&used.margin.right)
+        || specified_contains_ch(&used.margin.bottom)
+        || specified_contains_ch(&used.margin.left)
+        || specified_contains_ch(&used.inset.top)
+        || specified_contains_ch(&used.inset.right)
+        || specified_contains_ch(&used.inset.bottom)
+        || specified_contains_ch(&used.inset.left)
+        || used.padding.top.contains_ch()
+        || used.padding.right.contains_ch()
+        || used.padding.bottom.contains_ch()
+        || used.padding.left.contains_ch()
+        || used.text_indent.contains_ch();
+    if !any_ch {
+        return;
+    }
+    let Some(ch_px) = fonts.ch_advance_px(&used.font, used.font_size) else {
+        return;
+    };
+    absolutize_spec_ch(&mut used.width, ch_px);
+    absolutize_spec_ch(&mut used.height, ch_px);
+    absolutize_spec_ch(&mut used.min_width, ch_px);
+    absolutize_spec_ch(&mut used.max_width, ch_px);
+    absolutize_spec_ch(&mut used.min_height, ch_px);
+    absolutize_spec_ch(&mut used.max_height, ch_px);
+    absolutize_spec_ch(&mut used.margin.top, ch_px);
+    absolutize_spec_ch(&mut used.margin.right, ch_px);
+    absolutize_spec_ch(&mut used.margin.bottom, ch_px);
+    absolutize_spec_ch(&mut used.margin.left, ch_px);
+    absolutize_spec_ch(&mut used.inset.top, ch_px);
+    absolutize_spec_ch(&mut used.inset.right, ch_px);
+    absolutize_spec_ch(&mut used.inset.bottom, ch_px);
+    absolutize_spec_ch(&mut used.inset.left, ch_px);
+    if used.padding.top.contains_ch() {
+        used.padding.top = used.padding.top.absolutize_ch(ch_px);
+    }
+    if used.padding.right.contains_ch() {
+        used.padding.right = used.padding.right.absolutize_ch(ch_px);
+    }
+    if used.padding.bottom.contains_ch() {
+        used.padding.bottom = used.padding.bottom.absolutize_ch(ch_px);
+    }
+    if used.padding.left.contains_ch() {
+        used.padding.left = used.padding.left.absolutize_ch(ch_px);
+    }
+    if used.text_indent.contains_ch() {
+        used.text_indent = used.text_indent.absolutize_ch(ch_px);
+    }
 }
 
 pub(crate) fn blockify(display: Display, role: Role) -> Display {

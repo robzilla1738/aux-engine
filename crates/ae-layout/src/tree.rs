@@ -103,7 +103,7 @@ pub fn layout_with_break(
     constraint: &ConstraintSpace,
     break_token: Option<&BreakToken>,
 ) -> Result<LayoutResult, LayoutError> {
-    let cache = Rc::new(LayoutCache::for_tree(root));
+    let cache = Rc::new(LayoutCache::for_tree_with_fonts(root, Some(fonts)));
     let ctx = BlockContext::with_cache(
         fonts,
         constraint,

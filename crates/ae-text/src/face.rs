@@ -1139,6 +1139,32 @@ impl FontSet {
         Some(self.face_for_cluster_with_primary(primary, query, grapheme))
     }
 
+    /// Used advance measure of the `'0'` (U+0030) glyph in CSS pixels at
+    /// `font_size` for the first matched face covering `'0'`, or `None` when
+    /// unavailable (caller falls back to `0.5em`).
+    ///
+    /// Spec: W3C CSS Values and Units Module Level 4 §6.1.1 (`ch` unit).
+    #[must_use]
+    pub fn ch_advance_px(&self, query: &FontQuery, font_size: f64) -> Option<f64> {
+        if !(font_size.is_finite() && font_size > 0.0) {
+            return None;
+        }
+        let (index, missing) = self.face_for_cluster(query, "0")?;
+        if missing {
+            return None;
+        }
+        let face = self.faces.get(index)?;
+        let variations = query.resolved_variations();
+        let font = face.instantiate(&variations);
+        let gid = font.charmap().map_unicode(u32::from('0'))?;
+        let upem = f64::from(face.units_per_em());
+        if upem <= 0.0 {
+            return None;
+        }
+        let px = f64::from(font.glyph_metrics().h_advance(gid)) * (font_size / upem);
+        (px.is_finite() && px > 0.0).then_some(px)
+    }
+
     pub(crate) fn face_covers(&self, index: usize, grapheme: &str) -> bool {
         self.faces
             .get(index)

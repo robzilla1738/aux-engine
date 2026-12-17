@@ -20,7 +20,7 @@ use ae_text::{
 use crate::block::{BoxEnv, ItemLayout, LaidBox};
 use crate::error::LayoutError;
 use crate::tree::{ElementNode, Node};
-use crate::used::{Inherited, UsedStyle, resolve};
+use crate::used::{Inherited, UsedStyle, resolve_with_fonts};
 
 /// Fast non-cryptographic hasher for per-pass layout lookup keys.
 #[derive(Default)]
@@ -220,6 +220,7 @@ fn entry_matches(
 pub(crate) struct LayoutCache {
     persistent_nodes: FxHashMap<usize, u32>,
     persistent_styles: FxHashSet<usize>,
+    fonts: Option<FontSet>,
     used_memo: RefCell<FxHashMap<(usize, InheritedKey), Arc<UsedStyle>>>,
     intrinsic_memo: RefCell<FxHashMap<IntrinsicKey, (f64, f64)>>,
     layout_memo: RefCell<FxHashMap<LayoutKey, LaidBox>>,
@@ -227,8 +228,9 @@ pub(crate) struct LayoutCache {
 }
 
 impl LayoutCache {
-    /// Indexes every persistent [`ElementNode`] address in `root` once before layout starts.
-    pub(crate) fn for_tree(root: &ElementNode<'_>) -> Self {
+    /// Indexes every persistent [`ElementNode`] address in `root` once before
+    /// layout starts, retaining `fonts` for font-metric length resolution (`ch`).
+    pub(crate) fn for_tree_with_fonts(root: &ElementNode<'_>, fonts: Option<&FontSet>) -> Self {
         let mut persistent_nodes = FxHashMap::default();
         let mut persistent_styles = FxHashSet::default();
         let mut next_id = 0_u32;
@@ -241,6 +243,7 @@ impl LayoutCache {
         Self {
             persistent_nodes,
             persistent_styles,
+            fonts: fonts.cloned(),
             used_memo: RefCell::new(FxHashMap::default()),
             intrinsic_memo: RefCell::new(FxHashMap::default()),
             layout_memo: RefCell::new(FxHashMap::default()),
@@ -255,13 +258,17 @@ impl LayoutCache {
     ) -> Result<Arc<UsedStyle>, LayoutError> {
         let style_addr = std::ptr::from_ref(style).addr();
         if !self.persistent_styles.contains(&style_addr) {
-            return Ok(Arc::new(resolve(style, inherited)?));
+            return Ok(Arc::new(resolve_with_fonts(
+                style,
+                inherited,
+                self.fonts.as_ref(),
+            )?));
         }
         let key = (style_addr, InheritedKey::from(inherited));
         if let Some(hit) = self.used_memo.borrow().get(&key) {
             return Ok(Arc::clone(hit));
         }
-        let used = Arc::new(resolve(style, inherited)?);
+        let used = Arc::new(resolve_with_fonts(style, inherited, self.fonts.as_ref())?);
         self.used_memo.borrow_mut().insert(key, Arc::clone(&used));
         Ok(used)
     }
@@ -427,7 +434,7 @@ mod tests {
         let temp_style = ComputedStyle::default();
         let child = elem("span", &persistent_style, Vec::new());
         let root = elem("div", &persistent_style, vec![Node::Element(child)]);
-        let cache = LayoutCache::for_tree(&root);
+        let cache = LayoutCache::for_tree_with_fonts(&root, None);
         let temp_node = elem("div", &temp_style, Vec::new());
         assert!(cache.node_id(&root).is_some());
         assert!(cache.node_id(&temp_node).is_none());

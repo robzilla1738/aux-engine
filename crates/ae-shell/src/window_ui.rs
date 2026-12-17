@@ -2337,9 +2337,13 @@ impl Session {
                 viewport_renderer,
                 ..
             } = self.active_mut();
-            browser
-                .pointer_down_with_renderer(viewport_renderer, lx, ly, click_count)
-                .map_err(|error| error.to_string())?
+            match browser.pointer_down_with_renderer(viewport_renderer, lx, ly, click_count) {
+                Ok(outcome) => outcome,
+                Err(InteractionError::Embed(ae_embed::EmbedError::Session(_))) => {
+                    return self.present(window);
+                }
+                Err(error) => return Err(error.to_string()),
+            }
         };
         if outcome.selection_changed || outcome.hit.element.is_some() {
             self.active_mut().invalidate_cache();
@@ -2363,9 +2367,13 @@ impl Session {
                 viewport_renderer,
                 ..
             } = self.active_mut();
-            browser
-                .pointer_move_with_renderer(viewport_renderer, lx, ly, dragging)
-                .map_err(|error| error.to_string())?
+            match browser.pointer_move_with_renderer(viewport_renderer, lx, ly, dragging) {
+                Ok(outcome) => outcome,
+                Err(InteractionError::Embed(ae_embed::EmbedError::Session(_))) => {
+                    return Ok(());
+                }
+                Err(error) => return Err(error.to_string()),
+            }
         };
         let link_changed = outcome.hovered_link != self.hovered_page_link;
         if link_changed {
@@ -2402,9 +2410,13 @@ impl Session {
                 viewport_renderer,
                 ..
             } = self.active_mut();
-            browser
-                .pointer_up_with_renderer(viewport_renderer, lx, ly)
-                .map_err(|error| error.to_string())?
+            match browser.pointer_up_with_renderer(viewport_renderer, lx, ly) {
+                Ok(outcome) => outcome,
+                Err(InteractionError::Embed(ae_embed::EmbedError::Session(_))) => {
+                    return self.present(window);
+                }
+                Err(error) => return Err(error.to_string()),
+            }
         };
         self.finish_activation_navigation(outcome.navigation, modifiers, window)
     }

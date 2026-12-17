@@ -37,7 +37,7 @@ use ae_net::cache::{CacheDecision, CacheEntry};
 use ae_net::cookies::{CookieRequest, parse_set_cookie};
 use ae_shell_headless::net_loader::SharedSubresourceCache;
 use ae_shell_headless::render::{
-    LiveRenderCache, PreparedLiveScene, RenderOptions, prepare_live_document_scene,
+    LiveRenderCache, RenderOptions, layout_live_document, resolve_live_document_styles,
 };
 use ae_url::Url;
 
@@ -3362,6 +3362,26 @@ impl InteractiveBrowser {
         }
     }
 
+    /// Replaces the tab's session history with a single entry at the root
+    /// frame's currently committed document. Used by tabs opened directly to a
+    /// target URL (CLI launch or `target="_blank"` new tabs) whose initial
+    /// `about:newtab` document was only a temporary loading placeholder, so
+    /// Back navigation never returns to a spurious `about:newtab` entry.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] if the root frame or snapshot is missing.
+    pub fn reset_initial_history_to_current(&mut self) -> Result<(), InteractionError> {
+        let root = self.root_frame();
+        let (url, body) = {
+            let frame = self.frame_ref(root)?;
+            (frame.url.clone(), snapshot_html(&frame.view)?)
+        };
+        self.history = start_root_history(&url, body)?;
+        self.entry_view_states.clear();
+        self.sync_js_history_len();
+        Ok(())
+    }
+
     /// Traverses back one entry in [`SessionHistory`], restoring from the
     /// back-forward cache when persisted.
     ///
@@ -4380,16 +4400,6 @@ impl ShellDocumentView {
         }
         opts
     }
-
-    fn prepare(&self, document: &Document) -> Result<PreparedLiveScene, DomHostError> {
-        let opts = self.render_options();
-        let mut cache = self
-            .cache
-            .try_borrow_mut()
-            .map_err(|err| DomHostError::Host(err.to_string()))?;
-        prepare_live_document_scene(document, &opts, &mut cache)
-            .map_err(|err| DomHostError::Host(err.to_string()))
-    }
 }
 
 impl DocumentView for ShellDocumentView {
@@ -4398,19 +4408,26 @@ impl DocumentView for ShellDocumentView {
     }
 
     fn styles(&self, document: &Document) -> Result<ae_render_tree::StyleMap, DomHostError> {
-        let scene = self.prepare(document)?;
-        Arc::try_unwrap(scene.styles)
-            .map_err(|_| DomHostError::Host("prepared styles unexpectedly shared".to_owned()))
+        let opts = self.render_options();
+        let mut cache = self
+            .cache
+            .try_borrow_mut()
+            .map_err(|err| DomHostError::Host(err.to_string()))?;
+        resolve_live_document_styles(document, &opts, &mut cache)
+            .map_err(|err| DomHostError::Host(err.to_string()))
     }
 
     fn layout(
         &self,
         document: &Document,
     ) -> Result<(ae_render_tree::StyleMap, ae_layout::Fragment), DomHostError> {
-        let scene = self.prepare(document)?;
-        let styles = Arc::try_unwrap(scene.styles)
-            .map_err(|_| DomHostError::Host("prepared styles unexpectedly shared".to_owned()))?;
-        Ok((styles, scene.fragment_tree.root))
+        let opts = self.render_options();
+        let mut cache = self
+            .cache
+            .try_borrow_mut()
+            .map_err(|err| DomHostError::Host(err.to_string()))?;
+        layout_live_document(document, &opts, &mut cache)
+            .map_err(|err| DomHostError::Host(err.to_string()))
     }
 
     fn layout_with_cssom_classified(

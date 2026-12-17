@@ -872,3 +872,31 @@ fn throwing_click_listener_never_aborts_interaction_and_allows_default_activatio
     browser.shutdown()?;
     Ok(())
 }
+
+#[test]
+fn reset_initial_history_removes_placeholder_about_newtab_entry() -> TestResult {
+    let html = b"<!doctype html><html><body><h1>Loaded</h1></body></html>";
+    let server = ScriptedServer::start(move |path| match path {
+        "/article" => (
+            Duration::ZERO,
+            http_reply(200, "text/html; charset=utf-8", html),
+        ),
+        _ => (Duration::ZERO, http_reply(404, "text/plain", b"not found")),
+    })?;
+
+    let mut browser = open_test_browser()?;
+    let cache = SharedSubresourceCache::new();
+    browser.set_subresource_cache(cache.clone());
+    let mut coord = NavigationCoordinator::new(1);
+
+    let url = server.url("/article");
+    let _ = commit_get(&mut browser, &mut coord, &cache, &url)?;
+    assert!(browser.history().can_go_back());
+
+    browser.reset_initial_history_to_current()?;
+    assert!(!browser.history().can_go_back());
+    assert_eq!(browser.current_url(), url);
+
+    browser.shutdown()?;
+    Ok(())
+}

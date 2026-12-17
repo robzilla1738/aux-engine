@@ -191,6 +191,7 @@ struct TabScheduleState {
     dirty_while_hidden: bool,
     settled_anim_frames: u8,
     noop_tick_streak: u8,
+    post_commit_settle_ticks: u8,
     last_tick_mutated: bool,
     last_tick_at: Instant,
     last_input_at: Instant,
@@ -208,6 +209,7 @@ impl TabScheduleState {
             dirty_while_hidden: false,
             settled_anim_frames: 0,
             noop_tick_streak: 0,
+            post_commit_settle_ticks: 0,
             last_tick_mutated: false,
             last_tick_at: now,
             last_input_at: now,
@@ -225,6 +227,7 @@ impl TabScheduleState {
     fn note_activity(&mut self) {
         self.settled_anim_frames = 0;
         self.noop_tick_streak = 0;
+        self.post_commit_settle_ticks = 0;
         self.last_input_at = Instant::now();
     }
 
@@ -234,6 +237,7 @@ impl TabScheduleState {
         self.dirty_while_hidden = false;
         self.settled_anim_frames = 0;
         self.noop_tick_streak = 0;
+        self.post_commit_settle_ticks = 0;
         self.last_tick_mutated = false;
         self.last_tick_at = now;
         self.last_input_at = now;
@@ -267,6 +271,10 @@ struct Tab {
     /// Per-tab loading progress `[0.0, 1.0]`, independent across tabs.
     loading_progress: Option<f64>,
     base_dir: Option<PathBuf>,
+    /// Whether the tab's initial `about:newtab` document is only a loading
+    /// placeholder that should be replaced on first real commit (CLI URL launch
+    /// or `target="_blank"` new tabs) so Back never lands on `about:newtab`.
+    replace_placeholder_history: bool,
     loading: bool,
     crashed: bool,
     zoom_percent: u32,
@@ -315,6 +323,7 @@ impl Tab {
             progressive: None,
             loading_progress: None,
             base_dir,
+            replace_placeholder_history: false,
             loading: false,
             crashed: false,
             zoom_percent: 100,
@@ -363,6 +372,7 @@ impl Tab {
             progressive,
             loading_progress,
             base_dir: None,
+            replace_placeholder_history: true,
             loading,
             crashed: false,
             zoom_percent: 100,
@@ -1255,13 +1265,9 @@ impl Session {
             self.page_height_pts(),
         )?;
         let tab_id = self.alloc_tab_id();
-        self.tabs.push(Tab::new(
-            tab_id,
-            browser,
-            "about:newtab".to_owned(),
-            None,
-            None,
-        ));
+        let mut tab = Tab::new(tab_id, browser, "about:newtab".to_owned(), None, None);
+        tab.replace_placeholder_history = true;
+        self.tabs.push(tab);
         self.active = self.tabs.len().saturating_sub(1);
         self.ensure_active_tab_visible();
         if self.trace.is_some() {
@@ -1932,6 +1938,9 @@ impl Session {
             &ready.preloaded_scripts,
         ) {
             Ok(_) => {
+                if std::mem::take(&mut tab.replace_placeholder_history) {
+                    let _ = tab.browser.reset_initial_history_to_current();
+                }
                 if tab
                     .nav
                     .commit(ready.token, &final_url, ready.status, method)
@@ -4640,7 +4649,20 @@ impl JourneyRunner {
     fn step_wait(&mut self, step: &JourneyStep, session: &mut Session) -> Result<(), String> {
         match *step {
             JourneyStep::WaitIdle { timeout_ms } => {
+                const MAX_POST_COMMIT_SETTLE_TICKS: u8 = 3;
                 if !session.active().loading {
+                    let needs_hydration_tick = session.active().schedule.post_commit_settle_ticks
+                        < MAX_POST_COMMIT_SETTLE_TICKS
+                        && session.active().schedule.noop_tick_streak == 0
+                        && is_script_tick_due(session);
+                    if needs_hydration_tick {
+                        session.active_mut().schedule.post_commit_settle_ticks = session
+                            .active()
+                            .schedule
+                            .post_commit_settle_ticks
+                            .saturating_add(1);
+                        return Ok(());
+                    }
                     self.wait_started = None;
                     self.advance(session, "wait_idle:ok");
                     return Ok(());

@@ -1064,6 +1064,23 @@ fn is_non_navigational_journey_anchor(
     Ok(false)
 }
 
+/// Whether an `<a>` element carries an active/current-page navigation class
+/// (common in documentation sidebars such as mdBook, Sphinx, and Bootstrap where
+/// a link like `title-page.html` aliases the current index URL). Such links are
+/// deprioritized behind non-active distinct-path links rather than skipped outright.
+fn is_active_navigation_anchor(document: &Document, slot: NodeSlot) -> Result<bool, DomError> {
+    if let Some(classes) = document.attribute(slot, "class")?
+        && classes.split_ascii_whitespace().any(|token| {
+            token.eq_ignore_ascii_case("active")
+                || token.eq_ignore_ascii_case("current")
+                || token.eq_ignore_ascii_case("is-active")
+        })
+    {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 fn normalized_pathname(raw: &str) -> Option<String> {
     let parsed = Url::parse(raw).ok()?;
     let pathname = parsed.pathname();
@@ -1126,6 +1143,7 @@ pub(super) fn find_visible_same_origin_link_point_with_scene(
         (f64::from(scroll.0), f64::from(scroll.1))
     };
     let mut fallback_distinct_path: Option<(f32, f32, String, String)> = None;
+    let mut fallback_new_tab: Option<(f32, f32, String, String)> = None;
     let mut fallback_same_path: Option<(f32, f32, String, String)> = None;
 
     let mut stack = vec![document.root()];
@@ -1139,8 +1157,13 @@ pub(super) fn find_visible_same_origin_link_point_with_scene(
         if document.node_type(slot)? == 1
             && document.element_local_name(slot)? == "a"
             && let Some(raw_href) = document.attribute(slot, "href")?
-            && let Some(nav) = super::resolve_click_navigation(frame_url, raw_href, None)
+            && let Some(nav) = super::resolve_click_navigation(
+                frame_url,
+                raw_href,
+                document.attribute(slot, "target")?,
+            )
         {
+            let opens_new_tab = matches!(nav, ClickNavigation::NewTab(_));
             let resolved = match nav {
                 ClickNavigation::Load(url)
                 | ClickNavigation::Fragment(url)
@@ -1177,11 +1200,15 @@ pub(super) fn find_visible_same_origin_link_point_with_scene(
                     (vw, vh),
                     (sx, sy),
                 )? {
-                    if distinct_path && !text_trimmed.is_empty() {
+                    let is_active_nav = is_active_navigation_anchor(document, slot)?;
+                    if distinct_path && !text_trimmed.is_empty() && !is_active_nav && !opens_new_tab
+                    {
                         return Ok(Some((vx, vy, resolved, text_trimmed)));
                     }
-                    if distinct_path && fallback_distinct_path.is_none() {
+                    if distinct_path && !opens_new_tab && fallback_distinct_path.is_none() {
                         fallback_distinct_path = Some((vx, vy, resolved, text_trimmed));
+                    } else if distinct_path && opens_new_tab && fallback_new_tab.is_none() {
+                        fallback_new_tab = Some((vx, vy, resolved, text_trimmed));
                     } else if !distinct_path && fallback_same_path.is_none() {
                         fallback_same_path = Some((vx, vy, resolved, text_trimmed));
                     }
@@ -1190,7 +1217,9 @@ pub(super) fn find_visible_same_origin_link_point_with_scene(
         }
         push_children_reversed(document, slot, &mut stack)?;
     }
-    Ok(fallback_distinct_path.or(fallback_same_path))
+    Ok(fallback_distinct_path
+        .or(fallback_new_tab)
+        .or(fallback_same_path))
 }
 
 /// Locates a clickable viewport point `(vx, vy)` for the first visible enabled
@@ -1677,6 +1706,8 @@ mod tests {
             <a href="/pong/click?code=abc123">Sponsor Banner</a>
             <a href="/partner-offer" rel="noopener sponsored">Sponsored Offer</a>
             <a href="/book/title-page.html" aria-current="page">Title Page</a>
+            <a href="/book/intro.html" class="active">Active Chapter</a>
+            <a href="/en-US/advertising" target="_blank">Ad Info</a>
             <a href="/docs/css">CSS Reference</a>
         </body></html>"#;
 

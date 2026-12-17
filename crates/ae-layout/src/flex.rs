@@ -139,7 +139,7 @@ fn record_out_of_flow_static_positions(
         if used.display == Display::None || !used.position.is_out_of_flow() {
             continue;
         }
-        let align = self_align(node.style, ctx.align)?.in_direction(ctx.direction.row);
+        let align = self_align(node.style, ctx)?.in_direction(ctx.direction.row);
         let eval_cross = |child_cross: f64| {
             let free = cross_extent - child_cross;
             let logical = match align {
@@ -224,13 +224,31 @@ impl<'a> FlexCtx<'a> {
         } else {
             ltr
         };
+        let align_cross_horizontal = !direction.row;
+        let align_cross_positive = cross_positive;
         Ok(Self {
             inherited: env.ctx.inherited.child(style),
             direction,
             wrap,
-            align: item_align(element.style, "align-items")?.in_direction(direction.row),
-            justify: content_align(element.style, "justify-content")?,
-            align_content: content_align(element.style, "align-content")?,
+            align: item_align(
+                element.style,
+                "align-items",
+                align_cross_horizontal,
+                align_cross_positive,
+            )?
+            .in_direction(direction.row),
+            justify: content_align(
+                element.style,
+                "justify-content",
+                direction.row,
+                main_positive,
+            )?,
+            align_content: content_align(
+                element.style,
+                "align-content",
+                align_cross_horizontal,
+                align_cross_positive,
+            )?,
             main_axis: Axis {
                 vertical: !direction.row,
                 positive: main_positive,
@@ -450,9 +468,14 @@ fn flex_wrap(style: &ComputedStyle) -> Result<WrapMode, LayoutError> {
     )
 }
 
-fn item_align(style: &ComputedStyle, name: &str) -> Result<Align, LayoutError> {
+fn item_align(
+    style: &ComputedStyle,
+    name: &str,
+    horizontal_axis: bool,
+    axis_positive: bool,
+) -> Result<Align, LayoutError> {
     let keyword = align_value(style, name)?;
-    align_keyword(name, &keyword)
+    align_keyword(name, &keyword, horizontal_axis, axis_positive)
 }
 
 /// Reads an alignment property, joining multi-keyword baseline values.
@@ -491,11 +514,40 @@ pub(crate) fn align_value(style: &ComputedStyle, name: &str) -> Result<String, L
     }
 }
 
-fn align_keyword(name: &str, keyword: &str) -> Result<Align, LayoutError> {
+/// Spec: CSS Box Alignment 3 §§4.2, 4.4, 5.1.
+fn align_keyword(
+    name: &str,
+    keyword: &str,
+    horizontal_axis: bool,
+    axis_positive: bool,
+) -> Result<Align, LayoutError> {
+    // `safe` / `unsafe` only choose an overflow fallback; alignment stays unchanged.
+    let keyword = keyword
+        .strip_prefix("safe ")
+        .or_else(|| keyword.strip_prefix("unsafe "))
+        .unwrap_or(keyword);
     Ok(match keyword {
         "normal" | "stretch" => Align::Stretch,
         "flex-start" | "start" | "self-start" => Align::Start,
         "flex-end" | "end" | "self-end" => Align::End,
+        "left" => {
+            if horizontal_axis && !axis_positive {
+                Align::End
+            } else {
+                Align::Start
+            }
+        }
+        "right" => {
+            if horizontal_axis {
+                if axis_positive {
+                    Align::End
+                } else {
+                    Align::Start
+                }
+            } else {
+                Align::Start
+            }
+        }
         "center" => Align::Center,
         // Spec: CSS Box Alignment 3 §4.2. `baseline` computes to `first baseline`.
         "baseline" | "first baseline" => Align::FirstBaseline,
@@ -508,24 +560,58 @@ fn align_keyword(name: &str, keyword: &str) -> Result<Align, LayoutError> {
 ///
 /// Spec: CSS Flexbox Level 1 §8.3. `align-self: auto` uses the container's
 /// `align-items` value.
-fn self_align(style: &ComputedStyle, container: Align) -> Result<Align, LayoutError> {
+fn self_align(style: &ComputedStyle, ctx: &FlexCtx<'_>) -> Result<Align, LayoutError> {
     if style.get("align-self").is_none() {
-        return Ok(container);
+        return Ok(ctx.align);
     }
     let keyword = align_value(style, "align-self")?;
     if keyword == "auto" {
-        return Ok(container);
+        return Ok(ctx.align);
     }
-    align_keyword("align-self", &keyword)
+    align_keyword(
+        "align-self",
+        &keyword,
+        !ctx.direction.row,
+        ctx.cross_axis.positive,
+    )
 }
 
-/// Spec: CSS Flexbox §8.2 and §8.4, Box Alignment §5.2.
-fn content_align(style: &ComputedStyle, name: &str) -> Result<ContentAlign, LayoutError> {
-    Ok(match used::keyword_of(style, name, "normal")?.as_str() {
+/// Spec: CSS Flexbox §8.2 and §8.4, Box Alignment 3 §§4.4, 5.1–5.3.
+fn content_align(
+    style: &ComputedStyle,
+    name: &str,
+    horizontal_axis: bool,
+    axis_positive: bool,
+) -> Result<ContentAlign, LayoutError> {
+    let value = align_value(style, name)?;
+    let value = value
+        .strip_prefix("safe ")
+        .or_else(|| value.strip_prefix("unsafe "))
+        .unwrap_or(&value);
+    Ok(match value {
         "normal" | "stretch" => ContentAlign::Stretch,
-        "flex-start" | "start" => ContentAlign::Start,
-        "left" if name == "justify-content" => ContentAlign::Start,
+        "flex-start" | "start" | "baseline" | "first baseline" | "last baseline" => {
+            ContentAlign::Start
+        }
+        "left" => {
+            if horizontal_axis && !axis_positive {
+                ContentAlign::End
+            } else {
+                ContentAlign::Start
+            }
+        }
         "flex-end" | "end" => ContentAlign::End,
+        "right" => {
+            if horizontal_axis {
+                if axis_positive {
+                    ContentAlign::End
+                } else {
+                    ContentAlign::Start
+                }
+            } else {
+                ContentAlign::Start
+            }
+        }
         "center" => ContentAlign::Center,
         "space-between" => ContentAlign::SpaceBetween,
         "space-around" => ContentAlign::SpaceAround,
@@ -868,7 +954,7 @@ fn flex_item<'a>(
     let cross_extra = axis_padding_border(used, ctx, !row);
     let (margin_main_start, margin_main_end) = axis_margins(used, ctx, ctx.main_axis);
     let (margin_cross_start, margin_cross_end) = axis_margins(used, ctx, ctx.cross_axis);
-    let align = self_align(element.style, ctx.align)?.in_direction(ctx.direction.row);
+    let align = self_align(element.style, ctx)?.in_direction(ctx.direction.row);
     let (cross_min_spec, cross_max_spec) = if row {
         (&used.min_height, &used.max_height)
     } else {

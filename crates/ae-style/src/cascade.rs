@@ -130,6 +130,19 @@ pub enum DeferredShorthand {
     ///
     /// Spec: CSS Grid Layout Level 2 §7.5.
     Grid,
+    /// `grid-column`, expanded into `grid-column-start` and `grid-column-end`.
+    ///
+    /// Spec: CSS Grid Layout Level 1 §8.4.
+    GridColumn,
+    /// `grid-row`, expanded into `grid-row-start` and `grid-row-end`.
+    ///
+    /// Spec: CSS Grid Layout Level 1 §8.4.
+    GridRow,
+    /// `grid-area`, expanded into `grid-row-start`, `grid-column-start`,
+    /// `grid-row-end`, and `grid-column-end`.
+    ///
+    /// Spec: CSS Grid Layout Level 1 §8.4.
+    GridArea,
 }
 
 /// Longhands written by a supported `background` expansion, in reset order.
@@ -244,6 +257,9 @@ pub fn deferred_shorthand(name: &str) -> Option<DeferredShorthand> {
         "container" => Some(DeferredShorthand::Container),
         "grid-template" => Some(DeferredShorthand::GridTemplate),
         "grid" => Some(DeferredShorthand::Grid),
+        "grid-column" => Some(DeferredShorthand::GridColumn),
+        "grid-row" => Some(DeferredShorthand::GridRow),
+        "grid-area" => Some(DeferredShorthand::GridArea),
         _ => None,
     }
 }
@@ -266,6 +282,9 @@ impl DeferredShorthand {
             Self::Container => CONTAINER_LONGHANDS.to_vec(),
             Self::GridTemplate => GRID_TEMPLATE_LONGHANDS.to_vec(),
             Self::Grid => GRID_LONGHANDS.to_vec(),
+            Self::GridColumn => GRID_COLUMN_LONGHANDS.to_vec(),
+            Self::GridRow => GRID_ROW_LONGHANDS.to_vec(),
+            Self::GridArea => GRID_AREA_LONGHANDS.to_vec(),
         }
     }
 }
@@ -578,6 +597,140 @@ fn expand_resolved_shorthand(
         DeferredShorthand::Container => expand_container(declaration, out),
         DeferredShorthand::GridTemplate => expand_grid_template(declaration, out),
         DeferredShorthand::Grid => expand_grid(declaration, out),
+        DeferredShorthand::GridColumn => {
+            expand_grid_line_pair(declaration, &GRID_COLUMN_LONGHANDS, out);
+        }
+        DeferredShorthand::GridRow => expand_grid_line_pair(declaration, &GRID_ROW_LONGHANDS, out),
+        DeferredShorthand::GridArea => expand_grid_area(declaration, out),
+    }
+}
+
+/// Longhands written by `grid-column` (CSS Grid Layout 1 §8.4).
+const GRID_COLUMN_LONGHANDS: [&str; 2] = ["grid-column-start", "grid-column-end"];
+
+/// Longhands written by `grid-row` (CSS Grid Layout 1 §8.4).
+const GRID_ROW_LONGHANDS: [&str; 2] = ["grid-row-start", "grid-row-end"];
+
+/// Longhands written by `grid-area`, in spec order (CSS Grid Layout 1 §8.4).
+const GRID_AREA_LONGHANDS: [&str; 4] = [
+    "grid-row-start",
+    "grid-column-start",
+    "grid-row-end",
+    "grid-column-end",
+];
+
+/// Omitted grid-line mirror rule (CSS Grid Layout 1 §8.4): if the mirrored
+/// component is a single bare `<custom-ident>` (not `auto`, `span`, or a
+/// CSS-wide keyword), repeat it; otherwise default to `auto`.
+fn omitted_grid_line_tokens(source: &[ComponentValue]) -> Vec<ComponentValue> {
+    if let [ComponentValue::PreservedToken(Token::Ident(ident))] = source
+        && !ident.eq_ignore_ascii_case("auto")
+        && !ident.eq_ignore_ascii_case("span")
+        && !crate::properties::is_cascade_wide_keyword(source)
+    {
+        return source.to_vec();
+    }
+    ident_tokens("auto")
+}
+
+/// Expands `grid-column` or `grid-row` (`<grid-line> [ / <grid-line> ]?`).
+///
+/// Spec: CSS Grid Layout Level 1 §8.4.
+fn expand_grid_line_pair(
+    declaration: &RawDeclaration,
+    longhands: &[&str; 2],
+    out: &mut Vec<RawDeclaration>,
+) {
+    let trimmed = ae_css::parser::trim_whitespace_slice(&declaration.value);
+    if trimmed.is_empty() {
+        return;
+    }
+    if crate::properties::is_cascade_wide_keyword(trimmed) {
+        for name in longhands {
+            out.push(RawDeclaration {
+                name: (*name).to_owned(),
+                value: trimmed.to_vec(),
+                important: declaration.important,
+            });
+        }
+        return;
+    }
+    let Ok((start, end_opt)) = split_single_top_level_slash(trimmed) else {
+        return;
+    };
+    if start.is_empty() {
+        return;
+    }
+    let end = match end_opt {
+        Some([]) => return,
+        Some(rhs) => rhs.to_vec(),
+        None => omitted_grid_line_tokens(start),
+    };
+    for (name, value) in [(longhands[0], start.to_vec()), (longhands[1], end)] {
+        out.push(RawDeclaration {
+            name: name.to_owned(),
+            value,
+            important: declaration.important,
+        });
+    }
+}
+
+/// Expands `grid-area` (`<grid-line> [ / <grid-line> ]{0,3}`).
+///
+/// Spec: CSS Grid Layout Level 1 §8.4.
+fn expand_grid_area(declaration: &RawDeclaration, out: &mut Vec<RawDeclaration>) {
+    let trimmed = ae_css::parser::trim_whitespace_slice(&declaration.value);
+    if trimmed.is_empty() {
+        return;
+    }
+    if crate::properties::is_cascade_wide_keyword(trimmed) {
+        for name in GRID_AREA_LONGHANDS {
+            out.push(RawDeclaration {
+                name: name.to_owned(),
+                value: trimmed.to_vec(),
+                important: declaration.important,
+            });
+        }
+        return;
+    }
+    let mut parts: Vec<&[ComponentValue]> = Vec::new();
+    let mut start = 0_usize;
+    for (idx, item) in trimmed.iter().enumerate() {
+        if matches!(item, ComponentValue::PreservedToken(Token::Delim('/'))) {
+            let segment = ae_css::parser::trim_whitespace_slice(&trimmed[start..idx]);
+            if segment.is_empty() || parts.len() == 3 {
+                return;
+            }
+            parts.push(segment);
+            start = idx + 1;
+        }
+    }
+    let tail = ae_css::parser::trim_whitespace_slice(&trimmed[start..]);
+    if tail.is_empty() {
+        return;
+    }
+    parts.push(tail);
+    let row_start = parts[0].to_vec();
+    let col_start = parts
+        .get(1)
+        .map_or_else(|| omitted_grid_line_tokens(&row_start), |p| p.to_vec());
+    let row_end = parts
+        .get(2)
+        .map_or_else(|| omitted_grid_line_tokens(&row_start), |p| p.to_vec());
+    let col_end = parts
+        .get(3)
+        .map_or_else(|| omitted_grid_line_tokens(&col_start), |p| p.to_vec());
+    for (name, value) in [
+        (GRID_AREA_LONGHANDS[0], row_start),
+        (GRID_AREA_LONGHANDS[1], col_start),
+        (GRID_AREA_LONGHANDS[2], row_end),
+        (GRID_AREA_LONGHANDS[3], col_end),
+    ] {
+        out.push(RawDeclaration {
+            name: name.to_owned(),
+            value,
+            important: declaration.important,
+        });
     }
 }
 
@@ -3306,5 +3459,75 @@ mod tests {
             deferred_shorthand("grid-template"),
             Some(DeferredShorthand::GridTemplate)
         );
+    }
+
+    #[test]
+    fn grid_placement_shorthands_expand_to_longhands_and_allow_later_overrides() {
+        // Spec: CSS Grid Layout Level 1 §8.4 — `grid-column`, `grid-row`, and
+        // `grid-area` expand into longhands so a later `grid-column-end` overrides
+        // only the end line (e.g. `grid-column: content` + `grid-column-end: extended-full-end`).
+        let by = |list: &[RawDeclaration], name: &str| -> Option<String> {
+            list.iter()
+                .find(|d| d.name == name)
+                .map(|d| ae_css::parser::serialize_component_values(&d.value))
+        };
+
+        let col_named = expand_shorthands(&[decl("grid-column", "content", false)]);
+        assert_eq!(col_named.len(), 2);
+        assert_eq!(
+            by(&col_named, "grid-column-start").as_deref(),
+            Some("content")
+        );
+        assert_eq!(
+            by(&col_named, "grid-column-end").as_deref(),
+            Some("content")
+        );
+
+        let col_num = expand_shorthands(&[decl("grid-column", "2", false)]);
+        assert_eq!(by(&col_num, "grid-column-start").as_deref(), Some("2"));
+        assert_eq!(by(&col_num, "grid-column-end").as_deref(), Some("auto"));
+
+        let col_pair = expand_shorthands(&[decl("grid-column", "1 / -1", true)]);
+        assert_eq!(by(&col_pair, "grid-column-start").as_deref(), Some("1"));
+        assert_eq!(by(&col_pair, "grid-column-end").as_deref(), Some("-1"));
+        assert!(col_pair.iter().all(|d| d.important));
+
+        let row_span = expand_shorthands(&[decl("grid-row", "span 2 / 5", false)]);
+        assert_eq!(by(&row_span, "grid-row-start").as_deref(), Some("span 2"));
+        assert_eq!(by(&row_span, "grid-row-end").as_deref(), Some("5"));
+
+        let area_one = expand_shorthands(&[decl("grid-area", "hero", false)]);
+        assert_eq!(area_one.len(), 4);
+        for lh in GRID_AREA_LONGHANDS {
+            assert_eq!(by(&area_one, lh).as_deref(), Some("hero"));
+        }
+
+        let area_two = expand_shorthands(&[decl("grid-area", "1 / main", false)]);
+        assert_eq!(by(&area_two, "grid-row-start").as_deref(), Some("1"));
+        assert_eq!(by(&area_two, "grid-column-start").as_deref(), Some("main"));
+        assert_eq!(by(&area_two, "grid-row-end").as_deref(), Some("auto"));
+        assert_eq!(by(&area_two, "grid-column-end").as_deref(), Some("main"));
+
+        let area_four = expand_shorthands(&[decl("grid-area", "1 / 2 / 3 / 4", false)]);
+        assert_eq!(by(&area_four, "grid-row-start").as_deref(), Some("1"));
+        assert_eq!(by(&area_four, "grid-column-start").as_deref(), Some("2"));
+        assert_eq!(by(&area_four, "grid-row-end").as_deref(), Some("3"));
+        assert_eq!(by(&area_four, "grid-column-end").as_deref(), Some("4"));
+
+        // Invalid slash forms drop cleanly.
+        assert_eq!(
+            expand_shorthands(&[decl("grid-column", "1 / 2 / 3", false)]),
+            []
+        );
+        assert_eq!(
+            expand_shorthands(&[decl("grid-area", "1 / 2 / 3 / 4 / 5", false)]),
+            []
+        );
+        assert_eq!(expand_shorthands(&[decl("grid-column", "/ 2", false)]), []);
+
+        // `var()` defers expansion until substitution.
+        let deferred = expand_shorthands(&[decl("grid-column", "var(--col)", false)]);
+        assert_eq!(deferred.len(), 1);
+        assert_eq!(deferred[0].name, "grid-column");
     }
 }

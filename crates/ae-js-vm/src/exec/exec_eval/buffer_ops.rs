@@ -12,8 +12,8 @@ use ae_gc::{ExternalHandle, ExternalTypeTag, Gc};
 
 use crate::bigint::BigInt;
 use crate::buffer::{
-    self, EL_BIGINT64, EL_FLOAT32, EL_FLOAT64, EL_INT32, EL_UINT8_CLAMPED, element_is_bigint,
-    element_name, element_size, is_auto_length,
+    self, EL_BIGINT64, EL_FLOAT32, EL_FLOAT64, EL_INT32, EL_UINT8, EL_UINT8_CLAMPED,
+    element_is_bigint, element_name, element_size, is_auto_length,
 };
 use crate::cell::{
     ITER_TA_ENTRY, ITER_TA_KEY, ITER_TA_VALUE, JsCell, KIND_ARRAY_BUFFER, KIND_DATA_VIEW,
@@ -241,6 +241,124 @@ impl<'gc> Interp<'gc> {
         self.load_value(&view, index)
     }
 
+    /// Fast path for `IntegerIndexedElementGet` with a pre-validated `u32`
+    /// numeric index (ECMA-262 §10.4.5.8 & §23.2.4.1). Reads the backing store
+    /// into a stack buffer with zero heap allocations.
+    pub(crate) fn typed_array_get_u32(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+        index: u32,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let view = self.typed_view(cell)?;
+        let buf_id = self.scope.get(view.buffer).map_err(fail_gc)?.primitive_id;
+        if buf_id == 0 {
+            return Ok(Val::undef());
+        }
+        let handle = ExternalHandle::from_raw(buf_id);
+        let width = element_size(view.kind);
+        let idx = u64::from(index);
+        let mut fixed = [0u8; 8];
+        let loaded = {
+            let store = self
+                .scope
+                .external::<Vec<u8>>(handle, ExternalTypeTag::BACKING_STORE)
+                .map_err(fail_gc)?;
+            let buf_len = u64::try_from(store.len()).unwrap_or(0);
+            if idx >= exposed_elements(&view, buf_len) {
+                return Ok(Val::undef());
+            }
+            let at = usize::try_from(view.offset + idx * width as u64).unwrap_or(usize::MAX);
+            if matches!(view.kind, EL_UINT8 | EL_UINT8_CLAMPED) {
+                return Ok(store
+                    .get(at)
+                    .map_or_else(Val::undef, |&b| Val::number(f64::from(b))));
+            }
+            let end = at.saturating_add(width);
+            if end <= store.len() {
+                fixed[..width].copy_from_slice(&store[at..end]);
+                true
+            } else {
+                false
+            }
+        };
+        if !loaded {
+            return Ok(Val::undef());
+        }
+        let bits = buffer::unpack_uint(&fixed[..width], true);
+        if element_is_bigint(view.kind) {
+            let bigint = if view.kind == EL_BIGINT64 {
+                BigInt::from_i64(bits as i64)
+            } else {
+                BigInt::from_u64(bits)
+            };
+            Ok(self.new_bigint(bigint))
+        } else {
+            Ok(Val::number(buffer::number_from_bits(view.kind, bits)))
+        }
+    }
+
+    /// Fast path for `IntegerIndexedElementSet` with a pre-validated `u32`
+    /// numeric index (ECMA-262 §10.4.5.9). Runs value conversion before
+    /// detached/bounds checks per spec, rooting `cell` across any
+    /// conversion that can trigger GC, and writes directly into the backing store.
+    pub(crate) fn typed_array_set_u32(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+        index: u32,
+        value: Val<'gc>,
+    ) -> Result<(), Fail<'gc>> {
+        let kind = self.cell_u32(cell)?;
+        if !element_is_bigint(kind)
+            && let Some(number) = crate::value::as_f64(value.bits)
+        {
+            return self.typed_array_store_u32(cell, index, &Raw::Number(number));
+        }
+        self.with_native_roots(|vm| {
+            let rooted = vm.root_native(Val::from_cell(cell));
+            let raw = vm.convert_raw(kind, value)?;
+            let Some(cell) = rooted.get(vm).cell else {
+                return Ok(());
+            };
+            vm.typed_array_store_u32(cell, index, &raw)
+        })
+    }
+
+    fn typed_array_store_u32(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+        index: u32,
+        raw: &Raw,
+    ) -> Result<(), Fail<'gc>> {
+        let view = self.typed_view(cell)?;
+        let (buf_id, immutable) = {
+            let buf = self.scope.get(view.buffer).map_err(fail_gc)?;
+            (buf.primitive_id, buf.immutable)
+        };
+        if buf_id == 0 {
+            return Ok(());
+        }
+        let handle = ExternalHandle::from_raw(buf_id);
+        let width = element_size(view.kind);
+        let idx = u64::from(index);
+        let packed = pack_raw(view.kind, raw, true);
+        let out_of_bounds = {
+            let store = self
+                .scope
+                .external::<Vec<u8>>(handle, ExternalTypeTag::BACKING_STORE)
+                .map_err(fail_gc)?;
+            let buf_len = u64::try_from(store.len()).unwrap_or(0);
+            idx >= exposed_elements(&view, buf_len)
+        };
+        if out_of_bounds {
+            return Ok(());
+        }
+        if immutable {
+            return Err(self.type_error("Cannot write to an immutable ArrayBuffer"));
+        }
+        let at = view.offset + idx * width as u64;
+        self.write_span(handle, at, &packed[..width])
+    }
+
     pub(crate) fn typed_array_set(
         &mut self,
         cell: Gc<'gc, JsCell>,
@@ -249,21 +367,27 @@ impl<'gc> Interp<'gc> {
     ) -> Result<(), Fail<'gc>> {
         let kind = self.cell_u32(cell)?;
         // Conversion happens before index validation (ECMA-262
-        // `IntegerIndexedElementSet`); detached, non-finite, and out-of-bounds
-        // writes then become unsuccessful no-ops rather than host errors.
-        let raw = self.convert_raw(kind, value)?;
-        let view = self.typed_view(cell)?;
-        if self.is_detached(view.buffer)? {
-            return Ok(());
-        }
-        let exposed = self.exposed_count(&view)?;
-        let Some(index) = finite_index(index) else {
-            return Ok(());
-        };
-        if index >= exposed {
-            return Ok(());
-        }
-        self.store_raw(&view, index, &raw)
+        // `IntegerIndexedElementSet`); root `cell` across conversion because
+        // `valueOf` / `toString` may trigger a moving minor GC.
+        self.with_native_roots(|vm| {
+            let rooted = vm.root_native(Val::from_cell(cell));
+            let raw = vm.convert_raw(kind, value)?;
+            let Some(cell) = rooted.get(vm).cell else {
+                return Ok(());
+            };
+            let view = vm.typed_view(cell)?;
+            if vm.is_detached(view.buffer)? {
+                return Ok(());
+            }
+            let exposed = vm.exposed_count(&view)?;
+            let Some(index) = finite_index(index) else {
+                return Ok(());
+            };
+            if index >= exposed {
+                return Ok(());
+            }
+            vm.store_raw(&view, index, &raw)
+        })
     }
 
     pub(crate) fn typed_array_has_index(
@@ -3149,8 +3273,25 @@ impl<'gc> Interp<'gc> {
         let info = self.buf_of(view.buffer)?;
         let width = element_size(view.kind);
         let at = view.offset + index * width as u64;
-        let bytes = self.read_span(info.handle, at, width as u64)?;
-        let bits = buffer::unpack_uint(&bytes, true);
+        let start = usize::try_from(at).unwrap_or(usize::MAX);
+        let mut fixed = [0u8; 8];
+        let in_range = {
+            let store = self
+                .scope
+                .external::<Vec<u8>>(info.handle, ExternalTypeTag::BACKING_STORE)
+                .map_err(fail_gc)?;
+            let end = start.saturating_add(width);
+            if start <= store.len() && end <= store.len() {
+                fixed[..width].copy_from_slice(&store[start..end]);
+                true
+            } else {
+                false
+            }
+        };
+        if !in_range {
+            return Err(self.range_error("ArrayBuffer access is out of range"));
+        }
+        let bits = buffer::unpack_uint(&fixed[..width], true);
         if element_is_bigint(view.kind) {
             let bigint = if view.kind == EL_BIGINT64 {
                 BigInt::from_i64(bits as i64)

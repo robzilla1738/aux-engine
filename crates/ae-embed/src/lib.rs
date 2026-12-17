@@ -65,8 +65,9 @@ const EMBED_SCRIPT_FUEL: u64 = 40_000_000;
 const EMBED_TICK_TASK_BUDGET: std::time::Duration = std::time::Duration::from_millis(250);
 /// Hard wall-clock cap for a single embedded background tick callback so a
 /// pathological loop cannot hang native navigation while legitimate
-/// `ShellDocumentView`-backed layout/hydration ticks finish cleanly.
-const EMBED_TICK_EVAL_BUDGET: std::time::Duration = std::time::Duration::from_millis(1_500);
+/// `ShellDocumentView`-backed layout/hydration ticks and large SPA route
+/// commits (`EMBED_SCRIPT_FUEL = 40M`) complete without mid-commit aborts.
+const EMBED_TICK_EVAL_BUDGET: std::time::Duration = std::time::Duration::from_millis(8_000);
 /// Interactive wall-clock cap for user-initiated pointer/click dispatch (CPU
 /// time excluding host `fetch()`/`import()` network I/O) so SPA `onClick`
 /// routers finish cleanly without hanging the window on an infinite loop.

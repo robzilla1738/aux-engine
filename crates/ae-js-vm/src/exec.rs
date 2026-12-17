@@ -195,6 +195,9 @@ pub struct Realm {
     /// Loop-OSR compiler, counters, and report (SPEC.md §14). Moved into the
     /// interpreter for one epoch and back out, so the report outlives `eval`.
     jit: jit::JitState,
+    /// Persistent compiled-RegExp cache shared across script evaluations and
+    /// event-loop ticks so production SPAs never recompile patterns per tick.
+    regex_cache: crate::regex_cache::RegexCache,
 }
 
 impl fmt::Debug for Realm {
@@ -461,6 +464,7 @@ impl Realm {
             performance: perf_api::PerformanceClock::process(),
             canvas2d: std::collections::BTreeMap::new(),
             jit: jit::JitState::default(),
+            regex_cache: crate::regex_cache::RegexCache::new(),
         })
     }
 
@@ -1177,6 +1181,7 @@ impl Realm {
         let performance = self.performance.clone();
         let mut canvas2d = Some(std::mem::take(&mut self.canvas2d));
         let mut jit = Some(std::mem::take(&mut self.jit));
+        let mut regex_cache = Some(std::mem::take(&mut self.regex_cache));
         let packed = self.heap.mutate(|scope| {
             let mut vm = Interp::boot(
                 scope,
@@ -1209,6 +1214,7 @@ impl Realm {
             vm.performance = performance;
             vm.canvas2d = canvas2d.take().unwrap_or_default();
             vm.jit = jit.take().unwrap_or_default();
+            vm.regex_cache = regex_cache.take().unwrap_or_default();
             if let Some(saved) = page_modules.as_mut() {
                 vm.module_graph = std::mem::take(&mut saved.graph);
                 vm.module_mains = std::mem::take(&mut saved.mains);
@@ -1345,6 +1351,7 @@ impl Realm {
                 vm.module_byte_loader.take(),
                 vm.canvas2d,
                 vm.jit,
+                vm.regex_cache,
                 vm.last_observer_layout_rev,
                 vm.has_animation_event_listeners,
                 vm.document_ready_state,
@@ -1370,6 +1377,7 @@ impl Realm {
                 byte_loader,
                 canvas2d_out,
                 jit,
+                regex_cache_out,
                 last_observer_layout_rev_out,
                 has_animation_event_listeners_out,
                 document_ready_state_out,
@@ -1391,6 +1399,7 @@ impl Realm {
                 self.module_byte_loader = byte_loader.or(module_byte_loader);
                 self.canvas2d = canvas2d_out;
                 self.jit = jit;
+                self.regex_cache = regex_cache_out;
                 self.last_observer_layout_rev = last_observer_layout_rev_out;
                 self.has_animation_event_listeners = has_animation_event_listeners_out;
                 self.document_ready_state = document_ready_state_out;
@@ -1411,6 +1420,7 @@ impl Realm {
                 self.module_byte_loader = module_byte_loader;
                 self.canvas2d = canvas2d.unwrap_or_default();
                 self.jit = jit.unwrap_or_default();
+                self.regex_cache = regex_cache.unwrap_or_default();
                 self.pending_navigation = pending_navigation;
                 if let Some(saved) = page_modules {
                     self.page_modules = saved;

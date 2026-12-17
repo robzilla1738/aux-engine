@@ -1305,7 +1305,15 @@ impl<'gc> Interp<'gc> {
                 if self.is_nullish(obj) {
                     return Err(self.nullish_access_error("read", "reading", key));
                 }
-                let key = self.val_key(self.read_reg(key)?)?;
+                let key_val = self.read_reg(key)?;
+                if let Some(cell) = obj.cell
+                    && let Some(idx) = fast_u32_index(key_val.bits)
+                    && self.scope.get(cell).map_err(fail_gc)?.kind == crate::cell::KIND_TYPED_ARRAY
+                {
+                    let value = self.typed_array_get_u32(cell, idx)?;
+                    return self.write_reg(dst, value);
+                }
+                let key = self.val_key(key_val)?;
                 let private =
                     matches!(&key, crate::exec::PKey::Str(text) if compiled_private_key(text));
                 // ECMA-262 §15.7.1 PrivateGet: the element must be installed
@@ -1373,8 +1381,15 @@ impl<'gc> Interp<'gc> {
                 if self.is_nullish(obj) {
                     return Err(self.nullish_access_error("set", "setting", key));
                 }
-                let key = self.val_key(self.read_reg(key)?)?;
+                let key_val = self.read_reg(key)?;
                 let value = self.read_reg(src)?;
+                if let Some(cell) = obj.cell
+                    && let Some(idx) = fast_u32_index(key_val.bits)
+                    && self.scope.get(cell).map_err(fail_gc)?.kind == crate::cell::KIND_TYPED_ARRAY
+                {
+                    return self.typed_array_set_u32(cell, idx, value);
+                }
+                let key = self.val_key(key_val)?;
                 // Writes to a private element the receiver lacks throw —
                 // assignment never creates private fields (ECMA-262 §15.7.1).
                 // Field installation uses define semantics, so this branch
@@ -1925,5 +1940,31 @@ impl<'gc> Interp<'gc> {
             )),
             None => self.type_error(&format!("Cannot {verb} properties of null or undefined")),
         }
+    }
+}
+
+/// Extracts a non-negative `u32` array/typed-array index directly from a
+/// NaN-boxed numeric immediate without constructing a `PKey`.
+///
+/// Spec: ECMA-262 §7.1.19 (`ToPropertyKey`) & §10.4.5.8 — `-0.0` stringifies
+/// to `"0"` and maps to index `0`; negative, fractional, or `> u32::MAX`
+/// values return `None` so the general path handles them.
+#[inline]
+fn fast_u32_index(bits: u64) -> Option<u32> {
+    if value::tag_of(bits) == Some(value::TAG_INT) {
+        let i = value::payload(bits).cast_signed();
+        u32::try_from(i).ok()
+    } else if value::is_float(bits) {
+        let n = f64::from_bits(bits);
+        if n == 0.0 {
+            Some(0)
+        } else if n.is_finite() && n > 0.0 && n <= f64::from(u32::MAX) && n.fract() == 0.0 {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            Some(n as u32)
+        } else {
+            None
+        }
+    } else {
+        None
     }
 }

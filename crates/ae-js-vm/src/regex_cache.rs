@@ -18,10 +18,11 @@ use std::rc::Rc;
 
 use ae_regex::{RegExp, RegexError};
 
-/// Compiled patterns retained per interpreter. Ordinary code has a handful of
-/// distinct patterns; the bound keeps a generated-pattern workload from
-/// retaining an unbounded number of automata.
-const CAPACITY: usize = 128;
+/// Compiled patterns retained per realm. Large production SPAs (React/Next.js/
+/// Tailwind) commonly hold several hundred distinct patterns across their
+/// bundles; 2,048 prevents cache-clear thrashing while still bounding memory
+/// against generated-pattern workloads.
+const CAPACITY: usize = 2048;
 
 #[derive(Debug, Default)]
 pub(crate) struct RegexCache {

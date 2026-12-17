@@ -1627,3 +1627,65 @@ test("Moonshot 02 Checkpoint 3 (moonshot02-r3 at 01526c8a0) preserves strict nat
     "nuxt-com",
   ]);
 });
+
+test("Moonshot 02 Final RC2 (moonshot02-rc2 at 63f3e5bc8) preserves strict native, headless dual-series, same-SHA overlap, 5 probes, and binary provenance integrity", () => {
+  const rc2Sha = "63f3e5bc8283b8e5c60413a01ddf710440bf290f";
+  const rc2Headless = readJsonObject(join(evidenceDir, "moonshot02-rc2-100-2026-12-17.json"));
+  assert.equal(asString(rc2Headless.engineSha, "rc2.engineSha"), rc2Sha);
+  assert.equal(asString(rc2Headless.chromeVersion, "rc2.chromeVersion"), "160.0.8195.7");
+  const rc2Dual = rescoreCompactEvidence(rc2Headless);
+  assert.equal(rc2Dual.legacyRecomputedMatchesStored, true);
+  assert.equal(rc2Dual.taskBasedMetrics.allSites.denominator, 100);
+  assert.equal(rc2Dual.taskBasedMetrics.allSites.meaningfulDesktop, 80);
+  assert.equal(rc2Dual.taskBasedMetrics.allSites.recognizableDesktop, 68);
+  assert.equal(rc2Dual.taskBasedMetrics.allSites.strongFidelityDesktop, 48);
+  assert.equal(rc2Dual.taskBasedMetrics.priority.strongFidelityDesktop, 10);
+
+  const rc2Native = loadNativeJourneyReport(
+    join(evidenceDir, "native-journeys-100-moonshot02-rc2-run1-2026-12-17.json"),
+  );
+  assert.equal(rc2Native.schema, NATIVE_JOURNEY_REPORT_SCHEMA_V3);
+  assert.equal(rc2Native.engineSha, rc2Sha);
+  assert.equal(rc2Native.chromeVersion, "160.0.8195.7");
+  assert.equal(
+    rc2Native.binaryIdentity?.binarySha256,
+    "277dee8967a40c18f93057ed85730197a4ea6792170b7c62ad82344ff17b0ad3",
+  );
+  assert.equal(rc2Native.binaryIdentity?.machoUuid, "89429F41-0460-357E-B686-1A1ADB37D226");
+
+  const dual = summarizeNativeJourneyDual(rc2Native.journeys);
+  assert.equal(dual.strict.allDenominator, 100);
+  assert.equal(dual.strict.allPassed, 74);
+  assert.equal(dual.strict.allFailed, 15);
+  assert.equal(dual.strict.allBlockedExternal, 11);
+  assert.equal(dual.strict.matchedReachableDenominator, 89);
+  assert.equal(dual.strict.crashes, 0);
+  assert.equal(dual.strict.timeouts, 0);
+  assert.equal(dual.legacy.allPassed, 77);
+  assert.equal(dual.harnessCorrections.legacyPassedStrictFailed, 3);
+  assert.deepEqual(dual.harnessCorrections.legacyPassedStrictFailedIds, [
+    "react-dev",
+    "notion-com",
+    "supabase-com",
+  ]);
+
+  const byId = new Map(rc2Native.journeys.map((j) => [j.id, j]));
+  for (const probeId of [
+    "withaux-com",
+    "apple-com",
+    "stripe-com",
+    "vercel-com",
+    "tailwindcss-com",
+  ]) {
+    assert.equal(byId.get(probeId)?.status, "passed", `probe ${probeId} must pass strict native`);
+  }
+  assert.equal(
+    rc2Native.journeys.filter((j) => j.priority && j.status === "passed").length,
+    16,
+  );
+
+  const overlap = computeNativeHeadlessOverlap(rc2Native, rc2Headless);
+  assert.equal(overlap.headlessRecognizableDesktop, 68);
+  assert.equal(overlap.nativePassedOnRecognizableDesktop, 60);
+  assert.equal(overlap.nativePassedOnPriorityRecognizableDesktop, 11);
+});

@@ -1585,3 +1585,45 @@ test("CDP oracle disconnect detector and single-flight recovery restart Chrome o
     [200, 200, 200],
   );
 });
+
+test("Moonshot 02 Checkpoint 3 (moonshot02-r3 at 01526c8a0) preserves strict native, headless dual-series, and binary provenance integrity", () => {
+  const r3Sha = "01526c8a0b333507be9c284a82be992d214b27e9";
+  const r3Headless = readJsonObject(join(evidenceDir, "moonshot02-r3-100-2026-12-16.json"));
+  assert.equal(asString(r3Headless.engineSha, "r3.engineSha"), r3Sha);
+  assert.equal(asString(r3Headless.chromeVersion, "r3.chromeVersion"), "160.0.8195.7");
+  const r3Dual = rescoreCompactEvidence(r3Headless);
+  assert.equal(r3Dual.legacyRecomputedMatchesStored, true);
+  assert.equal(r3Dual.taskBasedMetrics.allSites.denominator, 100);
+  assert.equal(r3Dual.taskBasedMetrics.allSites.meaningfulDesktop, 80);
+  assert.equal(r3Dual.taskBasedMetrics.allSites.recognizableDesktop, 67);
+  assert.equal(r3Dual.taskBasedMetrics.allSites.strongFidelityDesktop, 47);
+  assert.equal(r3Dual.taskBasedMetrics.priority.strongFidelityDesktop, 9);
+
+  const r3Native = loadNativeJourneyReport(
+    join(evidenceDir, "native-journeys-100-moonshot02-r3-2026-12-16.json"),
+  );
+  assert.equal(r3Native.schema, NATIVE_JOURNEY_REPORT_SCHEMA_V3);
+  assert.equal(r3Native.engineSha, r3Sha);
+  assert.equal(r3Native.chromeVersion, "160.0.8195.7");
+  assert.equal(
+    r3Native.binaryIdentity?.binarySha256,
+    "d589bef35f313af10938b713446f4a33af79f7a01cf6c3fd322b7b2b9ff090f6",
+  );
+  assert.equal(r3Native.binaryIdentity?.machoUuid, "97B43CE3-943B-3BBE-823D-BD2ACAB0FB9D");
+
+  const dual = summarizeNativeJourneyDual(r3Native.journeys);
+  assert.equal(dual.strict.allDenominator, 100);
+  assert.equal(dual.strict.allPassed, 68);
+  assert.equal(dual.strict.allFailed, 23);
+  assert.equal(dual.strict.allBlockedExternal, 9);
+  assert.equal(dual.strict.matchedReachableDenominator, 91);
+  assert.equal(dual.strict.crashes, 0);
+  assert.equal(dual.legacy.allPassed, 72);
+  assert.equal(dual.harnessCorrections.legacyPassedStrictFailed, 4);
+  assert.deepEqual(dual.harnessCorrections.legacyPassedStrictFailedIds, [
+    "react-dev",
+    "doc-rust-lang-book",
+    "typescriptlang-org",
+    "nuxt-com",
+  ]);
+});

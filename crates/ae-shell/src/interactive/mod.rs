@@ -1213,6 +1213,9 @@ impl InteractiveBrowser {
             None
         };
         if navigation.is_none() {
+            navigation = self.take_pending_location_navigation(frame_id);
+        }
+        if navigation.is_none() {
             navigation = self.script_location_navigation(frame_id, before_loc.as_deref())?;
         }
         Ok(ClickOutcome {
@@ -1384,6 +1387,9 @@ impl InteractiveBrowser {
             None
         };
         if navigation.is_none() {
+            navigation = self.take_pending_location_navigation(frame_id);
+        }
+        if navigation.is_none() {
             navigation = self.script_location_navigation(frame_id, before_loc.as_deref())?;
         }
         Ok(ClickOutcome {
@@ -1396,6 +1402,27 @@ impl InteractiveBrowser {
     /// Reads the frame's current script `location.href` when a JS realm exists.
     fn frame_location_href(&mut self, frame_id: FrameId) -> Option<String> {
         self.evaluate_in_frame(frame_id, "location.href").ok()
+    }
+
+    /// Consumes a JS-initiated `location.href = ...` / `location.assign(...)` /
+    /// `location.replace(...)` / `location.reload()` request from the root
+    /// frame (WHATWG HTML §7.2.4), enforcing cross-scheme isolation so an
+    /// `http:`/`https:` page can never navigate to `file:` or `about:` URLs.
+    pub fn take_root_pending_navigation(&mut self) -> Option<ClickNavigation> {
+        let root = self.root_frame();
+        self.take_pending_location_navigation(root)
+    }
+
+    fn take_pending_location_navigation(&mut self, frame_id: FrameId) -> Option<ClickNavigation> {
+        let (frame_url, pending) = {
+            let frame = self.frame_mut(frame_id).ok()?;
+            let pending = frame.view.take_pending_navigation()?;
+            (frame.url.clone(), pending)
+        };
+        if pending.reload {
+            return resolve_pending_location_navigation(&frame_url, &frame_url);
+        }
+        resolve_pending_location_navigation(&frame_url, &pending.url)
     }
 
     /// Synchronizes the root frame's displayed URL with `location.href` when a
@@ -4024,7 +4051,7 @@ fn element_sequential_tabindex(
 
 /// Maximum wall-clock budget spent fetching un-preloaded non-`async` scripts or
 /// minified ES module dependencies during a progressive `CriticalReady` commit.
-const PRELOADED_FALLBACK_BUDGET: std::time::Duration = std::time::Duration::from_secs(6);
+const PRELOADED_FALLBACK_BUDGET: std::time::Duration = std::time::Duration::from_secs(12);
 
 /// Collects unique external HTTP(S) `<script src="...">` URLs from `document`
 /// in document order, partitioning non-`async` critical/deferred/module scripts
@@ -4078,14 +4105,15 @@ fn collect_document_script_urls(
                 && matches!(resolved.protocol().as_str(), "http:" | "https:")
             {
                 let href = resolved.href();
+                let is_module = script_type.as_deref() == Some("module");
                 let same_site = is_same_site_url(&base, &resolved);
                 // Align with `ae-shell-headless::progressive`: same-site
                 // `<script async>` bundles (e.g. Next.js App Router chunks on
-                // origin or first-party `static.<site>` CDN subdomains) stay
-                // eligible for commit, while third-party cross-site
-                // `<script async>` trackers never block initial progressive
-                // paint (WHATWG HTML §4.12.1.1).
-                if has_async && !same_site {
+                // origin or first-party `static.<site>` CDN subdomains) and
+                // `<script type="module">` CDN bundles stay eligible for
+                // commit, while third-party classic `<script async>` trackers
+                // never block initial progressive paint (WHATWG HTML §4.12.1.1).
+                if has_async && !is_module && !same_site {
                     async_urls.insert(href);
                 } else if seen_critical.insert(href.clone()) {
                     critical_urls.push(href);
@@ -4451,6 +4479,27 @@ impl DocumentView for ShellDocumentView {
         };
         Ok((styles, fragment, impact))
     }
+}
+
+/// Validates a JS-initiated `location` navigation (`location.href = ...`,
+/// `assign`, `replace`, `reload`) against the owning document's URL scheme:
+/// `http:`/`https:` pages may only navigate to `http:`/`https:` URLs (never
+/// `file:`, `about:`, `javascript:`, or `data:`).
+fn resolve_pending_location_navigation(
+    frame_url: &str,
+    raw_target: &str,
+) -> Option<ClickNavigation> {
+    let base = Url::parse(frame_url).ok()?;
+    let resolved = base.join(raw_target).ok()?;
+    let base_is_http = matches!(base.protocol().as_str(), "http:" | "https:");
+    let target_is_http = matches!(resolved.protocol().as_str(), "http:" | "https:");
+    if base_is_http && !target_is_http {
+        return None;
+    }
+    if !base_is_http && resolved.protocol() != base.protocol() && !target_is_http {
+        return None;
+    }
+    resolve_click_navigation(frame_url, &resolved.href(), None)
 }
 
 /// Converts a form submission into a click navigation.

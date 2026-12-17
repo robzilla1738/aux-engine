@@ -900,3 +900,53 @@ fn reset_initial_history_removes_placeholder_about_newtab_entry() -> TestResult 
     browser.shutdown()?;
     Ok(())
 }
+
+#[test]
+fn async_location_navigation_surfaces_pending_load_and_blocks_cross_scheme_file_and_about()
+-> TestResult {
+    let html = br#"<!doctype html><html><body><p>Start</p><script>
+      setTimeout(function () {
+        window.location.href = "/hard-dest";
+      }, 0);
+    </script></body></html>"#;
+    let server = ScriptedServer::start(move |path| match path {
+        "/" => (
+            Duration::ZERO,
+            http_reply(200, "text/html; charset=utf-8", html),
+        ),
+        _ => (Duration::ZERO, http_reply(404, "text/plain", b"not found")),
+    })?;
+
+    let mut browser = open_test_browser()?;
+    let cache = SharedSubresourceCache::new();
+    browser.set_subresource_cache(cache.clone());
+    let mut coord = NavigationCoordinator::new(1);
+    let home = server.url("/");
+    let _ = commit_get(&mut browser, &mut coord, &cache, &home)?;
+
+    // Timer-driven `location.href = "/hard-dest"` must surface as a Load navigation.
+    let _ = browser.tick_scheduled(50, false)?;
+    let expected = server.url("/hard-dest");
+    assert_eq!(
+        browser.take_root_pending_navigation(),
+        Some(ae_shell::ClickNavigation::Load(expected))
+    );
+
+    // Cross-scheme `file:` and `about:` redirects from an HTTP page must be refused.
+    let root = browser.root_frame();
+    let _ = browser.evaluate_in_frame(root, "location.href = 'file:///etc/hosts'");
+    assert_eq!(
+        browser.take_root_pending_navigation(),
+        None,
+        "HTTP document must never redirect to file://"
+    );
+    let _ = browser.evaluate_in_frame(root, "location.assign('about:aux')");
+    assert_eq!(
+        browser.take_root_pending_navigation(),
+        None,
+        "HTTP document must never redirect to about:"
+    );
+
+    browser.shutdown()?;
+    Ok(())
+}

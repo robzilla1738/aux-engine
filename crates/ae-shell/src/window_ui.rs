@@ -2508,6 +2508,9 @@ impl Session {
                 }
             }
         } else {
+            if let Some(pending_nav) = self.active_mut().browser.take_root_pending_navigation() {
+                return self.finish_activation_navigation(Some(pending_nav), modifiers, window);
+            }
             if let Some(spa_url) = self.active_mut().browser.sync_root_spa_url() {
                 let tab = self.active_mut();
                 if let Ok(tok) = tab.nav.begin(&spa_url, NavigationMethod::Get) {
@@ -4567,6 +4570,10 @@ impl JourneyRunner {
             JourneyStep::WaitIdle { .. } => {
                 if session.active().loading {
                     Some(Duration::from_millis(16))
+                } else if session.active().schedule.post_commit_settle_ticks > 0
+                    && session.active().schedule.post_commit_settle_ticks < 16
+                {
+                    Some(Duration::from_millis(4))
                 } else {
                     Some(Duration::ZERO)
                 }
@@ -4649,19 +4656,36 @@ impl JourneyRunner {
     fn step_wait(&mut self, step: &JourneyStep, session: &mut Session) -> Result<(), String> {
         match *step {
             JourneyStep::WaitIdle { timeout_ms } => {
-                const MAX_POST_COMMIT_SETTLE_TICKS: u8 = 3;
+                const MAX_POST_COMMIT_SETTLE_TICKS: u8 = 16;
+                const POST_COMMIT_SETTLE_WINDOW: Duration = Duration::from_secs(10);
                 if !session.active().loading {
-                    let needs_hydration_tick = session.active().schedule.post_commit_settle_ticks
-                        < MAX_POST_COMMIT_SETTLE_TICKS
-                        && session.active().schedule.noop_tick_streak == 0
-                        && is_script_tick_due(session);
-                    if needs_hydration_tick {
-                        session.active_mut().schedule.post_commit_settle_ticks = session
-                            .active()
-                            .schedule
-                            .post_commit_settle_ticks
-                            .saturating_add(1);
-                        return Ok(());
+                    let recent_activity = session
+                        .active()
+                        .nav_started
+                        .elapsed()
+                        .min(session.active().schedule.last_input_at.elapsed())
+                        < POST_COMMIT_SETTLE_WINDOW;
+                    // Allow bounded immediate/near-term timer/MessageChannel/rAF
+                    // ticks (including React 18/19 multi-tick concurrent renders
+                    // that schedule 0-50ms fiber slices before committing) to
+                    // settle before declaring idle.
+                    let near_term_due = near_term_script_delay_ms(session).is_some();
+                    if recent_activity
+                        && session.active().schedule.post_commit_settle_ticks
+                            < MAX_POST_COMMIT_SETTLE_TICKS
+                        && near_term_due
+                    {
+                        let started = *self.wait_started.get_or_insert_with(Instant::now);
+                        if started.elapsed() < Duration::from_millis(timeout_ms) {
+                            if is_immediate_script_work_due(session) {
+                                session.active_mut().schedule.post_commit_settle_ticks = session
+                                    .active()
+                                    .schedule
+                                    .post_commit_settle_ticks
+                                    .saturating_add(1);
+                            }
+                            return Ok(());
+                        }
                     }
                     self.wait_started = None;
                     self.advance(session, "wait_idle:ok");
@@ -6185,18 +6209,36 @@ fn idle_tick(
     let has_dom_anim = !session.active().loading
         && session.active().schedule.settled_anim_frames < 2
         && session.active().browser.has_active_dom_animations();
-    let script_due = is_script_tick_due(session);
-
-    let (tick_ran_callbacks, tick_mutated, spa_url_changed) = if script_due || has_dom_anim {
-        run_scheduled_browser_tick(session, anim_due || has_dom_anim, script_due)
-    } else if anim_due {
-        let now_ms =
-            i64::try_from(session.active().nav_started.elapsed().as_millis()).unwrap_or(i64::MAX);
-        let _ = session.active_mut().browser.advance_animation_clock(now_ms);
-        (false, false, false)
+    let settling = session.active().schedule.post_commit_settle_ticks > 0
+        && session.active().schedule.post_commit_settle_ticks <= 16
+        && session
+            .active()
+            .nav_started
+            .elapsed()
+            .min(session.active().schedule.last_input_at.elapsed())
+            < Duration::from_secs(10);
+    let script_due = if settling {
+        is_immediate_script_work_due(session)
     } else {
-        (false, false, false)
+        is_script_tick_due(session)
     };
+
+    let (tick_ran_callbacks, tick_mutated, spa_url_changed, pending_nav) =
+        if script_due || has_dom_anim {
+            run_scheduled_browser_tick(session, anim_due || has_dom_anim, script_due)
+        } else if anim_due {
+            let now_ms = i64::try_from(session.active().nav_started.elapsed().as_millis())
+                .unwrap_or(i64::MAX);
+            let _ = session.active_mut().browser.advance_animation_clock(now_ms);
+            (false, false, false, None)
+        } else {
+            (false, false, false, None)
+        };
+
+    if let Some(nav) = pending_nav {
+        session.finish_activation_navigation(Some(nav), Modifiers::NONE, handle)?;
+        return Ok(Some((Duration::ZERO, WakeReason::Navigation)));
+    }
 
     if tick_mutated || anim_due || spa_url_changed {
         let reason = if tick_mutated {
@@ -6232,6 +6274,34 @@ fn idle_tick(
     Ok(next_wake)
 }
 
+fn near_term_script_delay_ms(session: &mut Session) -> Option<u64> {
+    const NEAR_TERM_HORIZON_MS: i64 = 50;
+    if session.active().loading {
+        return None;
+    }
+    let now_ms =
+        i64::try_from(session.active().nav_started.elapsed().as_millis()).unwrap_or(i64::MAX);
+    session
+        .active_mut()
+        .browser
+        .next_wake_deadline_ms(now_ms)
+        .filter(|&deadline_ms| deadline_ms <= now_ms.saturating_add(NEAR_TERM_HORIZON_MS))
+        .map(|deadline_ms| u64::try_from(deadline_ms.saturating_sub(now_ms)).unwrap_or(0))
+}
+
+fn is_immediate_script_work_due(session: &mut Session) -> bool {
+    if session.active().loading {
+        return false;
+    }
+    let now_ms =
+        i64::try_from(session.active().nav_started.elapsed().as_millis()).unwrap_or(i64::MAX);
+    session
+        .active_mut()
+        .browser
+        .next_wake_deadline_ms(now_ms)
+        .is_some_and(|deadline_ms| deadline_ms <= now_ms)
+}
+
 fn is_script_tick_due(session: &mut Session) -> bool {
     if session.active().loading {
         return false;
@@ -6254,7 +6324,7 @@ fn run_scheduled_browser_tick(
     session: &mut Session,
     advance_animation_clock: bool,
     script_due: bool,
-) -> (bool, bool, bool) {
+) -> (bool, bool, bool, Option<ClickNavigation>) {
     let now_ms =
         i64::try_from(session.active().nav_started.elapsed().as_millis()).unwrap_or(i64::MAX);
     let outcome = session
@@ -6274,6 +6344,14 @@ fn run_scheduled_browser_tick(
     } else if outcome.callbacks_ran || script_due {
         tab.schedule.noop_tick_streak = tab.schedule.noop_tick_streak.saturating_add(1);
     }
+    if let Some(pending_nav) = tab.browser.take_root_pending_navigation() {
+        return (
+            outcome.callbacks_ran,
+            outcome.dom_mutated,
+            false,
+            Some(pending_nav),
+        );
+    }
     let mut spa_url_changed = false;
     if let Some(spa_url) = tab.browser.sync_root_spa_url() {
         if let Ok(tok) = tab.nav.begin(&spa_url, NavigationMethod::Get) {
@@ -6283,7 +6361,12 @@ fn run_scheduled_browser_tick(
         session.counters.navigations = session.counters.navigations.saturating_add(1);
         spa_url_changed = true;
     }
-    (outcome.callbacks_ran, outcome.dom_mutated, spa_url_changed)
+    (
+        outcome.callbacks_ran,
+        outcome.dom_mutated,
+        spa_url_changed,
+        None,
+    )
 }
 
 fn format_receipt(

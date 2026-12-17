@@ -4541,6 +4541,12 @@ fn build_session(
     }
 }
 
+/// Maximum bounded post-commit/post-click settle ticks `JourneyRunner::WaitIdle`
+/// allows for multi-tick concurrent JS renders (e.g. React 18/19 `MessageChannel`
+/// fiber slices) without affecting normal interactive browsing or idle CPU.
+const MAX_POST_COMMIT_SETTLE_TICKS: u8 = 24;
+const POST_COMMIT_SETTLE_WINDOW: Duration = Duration::from_secs(15);
+
 struct JourneyRunner {
     steps: Vec<JourneyStep>,
     index: usize,
@@ -4571,7 +4577,8 @@ impl JourneyRunner {
                 if session.active().loading {
                     Some(Duration::from_millis(16))
                 } else if session.active().schedule.post_commit_settle_ticks > 0
-                    && session.active().schedule.post_commit_settle_ticks < 16
+                    && session.active().schedule.post_commit_settle_ticks
+                        < MAX_POST_COMMIT_SETTLE_TICKS
                 {
                     Some(Duration::from_millis(4))
                 } else {
@@ -4656,8 +4663,6 @@ impl JourneyRunner {
     fn step_wait(&mut self, step: &JourneyStep, session: &mut Session) -> Result<(), String> {
         match *step {
             JourneyStep::WaitIdle { timeout_ms } => {
-                const MAX_POST_COMMIT_SETTLE_TICKS: u8 = 16;
-                const POST_COMMIT_SETTLE_WINDOW: Duration = Duration::from_secs(10);
                 if !session.active().loading {
                     let recent_activity = session
                         .active()
@@ -6210,13 +6215,13 @@ fn idle_tick(
         && session.active().schedule.settled_anim_frames < 2
         && session.active().browser.has_active_dom_animations();
     let settling = session.active().schedule.post_commit_settle_ticks > 0
-        && session.active().schedule.post_commit_settle_ticks <= 16
+        && session.active().schedule.post_commit_settle_ticks <= MAX_POST_COMMIT_SETTLE_TICKS
         && session
             .active()
             .nav_started
             .elapsed()
             .min(session.active().schedule.last_input_at.elapsed())
-            < Duration::from_secs(10);
+            < POST_COMMIT_SETTLE_WINDOW;
     let script_due = if settling {
         is_immediate_script_work_due(session)
     } else {

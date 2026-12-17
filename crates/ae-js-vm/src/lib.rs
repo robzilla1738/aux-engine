@@ -15995,4 +15995,99 @@ mod gc_native_root_tests {
         );
         Ok(())
     }
+
+    /// Spec: ECMA-262 §13.5.1.2 (`delete` UnaryExpression) & §13.3.9.1
+    /// (`OptionalExpression` evaluation) — optional chains inside `delete`
+    /// short-circuit to `true` without evaluating subsequent segments or
+    /// throwing `TypeError`, while grouping parentheses `(a?.b).c` end the
+    /// optional chain and still throw on nullish bases.
+    #[test]
+    fn delete_optional_chain_short_circuits_per_ecma262() -> Result<(), VmError> {
+        let mut vm = realm()?;
+        let out = eval(
+            &mut vm,
+            r"
+            'use strict';
+            var sideEffects = 0;
+            function bump() { sideEffects++; return 'k'; }
+            var n = null;
+            var u = undefined;
+            var r1 = delete n?.ref;
+            var r2 = delete u?.a.b.c;
+            var r3 = delete n?.[bump()];
+            var r4 = delete (n?.ref);
+            var parenThrew = false;
+            try { delete (n?.a).b; } catch (e) { parenThrew = e instanceof TypeError; }
+            var box = { props: { ref: 42, keep: 1 } };
+            var r5 = delete box.props?.ref;
+            var holder = {
+                target: { x: 7, y: 8 },
+                getTarget() { return this.target; }
+            };
+            var r6 = delete holder?.getTarget().x;
+            var r7 = delete n?.getTarget().x;
+            [
+                r1, r2, r3, r4, sideEffects, parenThrew,
+                r5, ('ref' in box.props), box.props.keep,
+                r6, ('x' in holder.target), holder.target.y, r7
+            ].join('|')
+            ",
+        )?;
+        assert_eq!(
+            out,
+            "true|true|true|true|0|true|true|false|1|true|false|8|true"
+        );
+        Ok(())
+    }
+
+    /// Spec: ECMA-262 §10.4.5.8, §10.4.5.9, & §23.2.4.1 — fast-path numeric
+    /// `TypedArray` element reads/writes preserve `-0` indexing, clamping,
+    /// `BigInt64Array`, out-of-bounds, detached-buffer, and side-effecting
+    /// `valueOf` conversion ordering semantics.
+    #[test]
+    fn typed_array_fast_indexed_get_and_set_preserve_ecma262_semantics() -> Result<(), VmError> {
+        let mut vm = realm()?;
+        let out = eval(
+            &mut vm,
+            r"
+            'use strict';
+            var u8 = new Uint8Array([10, 20, 30]);
+            var negZero = -0;
+            u8[negZero] = 99;
+            u8[1] = 257;
+            u8[99] = 5;
+            var clamped = new Uint8ClampedArray(2);
+            clamped[0] = 300;
+            clamped[1] = -5;
+            var i32 = new Int32Array(2);
+            i32[0] = -42;
+            var b64 = new BigInt64Array(1);
+            b64[0] = 1234567890123n;
+            var gcView = new Uint8Array(4);
+            gcView[0] = {
+                valueOf() {
+                    for (var g = 0; g < 1500; g++) ({ junk: g, s: 'gc' + g });
+                    return 77;
+                }
+            };
+            var ab = new ArrayBuffer(4);
+            var view = new Uint8Array(ab);
+            view[0] = 7;
+            var converted = 0;
+            view[0] = { valueOf() { converted++; ab.transfer(); return 55; } };
+            var afterDetach = view[0];
+            view[0] = 88;
+            [
+                u8[0], u8[1], u8[2], String(u8[99]), String(u8[-1]),
+                clamped[0], clamped[1], i32[0], String(b64[0]),
+                gcView[0], converted, String(afterDetach), String(view[0])
+            ].join('|')
+            ",
+        )?;
+        assert_eq!(
+            out,
+            "99|1|30|undefined|undefined|255|0|-42|1234567890123|77|1|undefined|undefined"
+        );
+        Ok(())
+    }
 }

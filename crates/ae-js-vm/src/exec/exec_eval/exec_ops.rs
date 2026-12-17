@@ -607,7 +607,12 @@ impl<'gc> Interp<'gc> {
     }
     fn delete_inner(&mut self, obj: Val<'gc>, key: PKey, strict: bool) -> Result<bool, Fail<'gc>> {
         if self.is_nullish(obj) {
-            return Err(self.type_error("Cannot delete properties of null or undefined"));
+            return Err(match &key {
+                PKey::Str(name) => self.type_error(&format!(
+                    "Cannot delete properties of null or undefined (deleting '{name}')"
+                )),
+                _ => self.type_error("Cannot delete properties of null or undefined"),
+            });
         }
         if let Some(text) = self.primitive_string(obj)? {
             if is_length(&key) || index_char(&text, &key).is_some() {

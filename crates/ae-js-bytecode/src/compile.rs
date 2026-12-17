@@ -6599,6 +6599,65 @@ fn explode(expr: &Expr) -> (&Expr, Vec<Link<'_>>) {
     (base, links)
 }
 
+/// Returns `true` when `expr` contains an optional chaining link that is NOT
+/// terminated by grouping parentheses (`(a?.b)` ends its optional chain,
+/// whereas `a?.b.c` keeps short-circuiting per ECMA-262 §13.3.9.1).
+fn has_unparenthesized_optional(expr: &Expr) -> bool {
+    match expr {
+        Expr::Member {
+            object, optional, ..
+        } => *optional || has_unparenthesized_optional(object),
+        Expr::Call {
+            callee, optional, ..
+        } => *optional || has_unparenthesized_optional(callee),
+        Expr::TaggedTemplate { tag, .. } => has_unparenthesized_optional(tag),
+        _ => false,
+    }
+}
+
+/// Like [`explode`], but stops at `Expr::Paren` so parenthesized subchains
+/// such as `delete (a?.b).c` do not short-circuit across the closing `)`.
+fn explode_unparenthesized(expr: &Expr) -> (&Expr, Vec<Link<'_>>) {
+    fn walk<'a>(expr: &'a Expr, links: &mut Vec<Link<'a>>) -> &'a Expr {
+        match expr {
+            Expr::Call {
+                callee,
+                arguments,
+                optional,
+            } => {
+                let base = walk(callee, links);
+                links.push(Link::Call {
+                    args: arguments,
+                    optional: *optional,
+                });
+                base
+            }
+            Expr::Member {
+                object,
+                property,
+                computed: _,
+                optional,
+            } => {
+                let base = walk(object, links);
+                links.push(Link::Prop {
+                    key: property,
+                    optional: *optional,
+                });
+                base
+            }
+            Expr::TaggedTemplate { tag, parts } => {
+                let base = walk(tag, links);
+                links.push(Link::Template { parts });
+                base
+            }
+            other => other,
+        }
+    }
+    let mut links = Vec::new();
+    let base = walk(expr, &mut links);
+    (base, links)
+}
+
 enum Link<'a> {
     Prop {
         key: &'a Expr,
@@ -6981,7 +7040,10 @@ impl Compiler {
                 Ok(dst)
             }
             Expr::Member {
-                object, property, ..
+                object,
+                property,
+                optional,
+                ..
             } => {
                 if matches!(peel(object), Expr::Super) {
                     // The key expression still evaluates — its side effects
@@ -6997,6 +7059,9 @@ impl Compiler {
                     self.emit(Op::LoadBool { dst, value: false });
                     return Ok(dst);
                 }
+                if *optional || has_unparenthesized_optional(object) {
+                    return self.compile_optional_delete(peel(argument));
+                }
                 let obj = self.compile_expr(object)?;
                 let key = self.compile_expr(property)?;
                 let dst = self.reg()?;
@@ -7010,6 +7075,147 @@ impl Compiler {
                 Ok(dst)
             }
         }
+    }
+
+    /// Lowers `delete` applied to an optional chain ending in a property
+    /// reference (`delete a?.b`, `delete a?.b.c`, `delete a?.f().x`).
+    ///
+    /// Spec: ECMA-262 §13.5.1.2 (`delete` UnaryExpression) & §13.3.9.1
+    /// (`OptionalExpression` evaluation) — any short-circuited optional step
+    /// yields `undefined` (not a Reference Record), so `delete` evaluates to
+    /// `true` without evaluating subsequent links or throwing `TypeError`.
+    fn compile_optional_delete(&mut self, expr: &Expr) -> Result<u32, CompileError> {
+        let (base, links) = explode_unparenthesized(expr);
+        let base_reg = self.compile_expr(base)?;
+        let result = self.reg()?;
+        self.emit(Op::Move {
+            dst: result,
+            src: base_reg,
+        });
+        let mut end_jumps = Vec::new();
+        let mut pending_receiver: Option<u32> = None;
+        let last_idx = links.len().saturating_sub(1);
+        for (idx, link) in links.into_iter().enumerate() {
+            let is_last = idx == last_idx;
+            match link {
+                Link::Prop { key, optional } => {
+                    if optional {
+                        let skip = self.jump_if(result, WHEN_NOT_NULLISH);
+                        self.emit(Op::LoadBool {
+                            dst: result,
+                            value: true,
+                        });
+                        end_jumps.push(self.jump(0));
+                        let pc = self.here()?;
+                        self.patch(skip, pc)?;
+                    }
+                    let key_reg = self.compile_expr(key)?;
+                    let dst = self.reg()?;
+                    if is_last {
+                        self.emit(Op::DelProp {
+                            dst,
+                            obj: result,
+                            key: key_reg,
+                        });
+                        self.emit(Op::Move {
+                            dst: result,
+                            src: dst,
+                        });
+                    } else {
+                        let recv = self.reg()?;
+                        self.emit(Op::Move {
+                            dst: recv,
+                            src: result,
+                        });
+                        pending_receiver = Some(recv);
+                        self.emit(Op::GetProp {
+                            dst,
+                            obj: result,
+                            key: key_reg,
+                        });
+                        self.emit(Op::Move {
+                            dst: result,
+                            src: dst,
+                        });
+                    }
+                }
+                Link::Call { args, optional } => {
+                    if optional {
+                        let skip = self.jump_if(result, WHEN_NOT_NULLISH);
+                        self.emit(Op::LoadBool {
+                            dst: result,
+                            value: true,
+                        });
+                        end_jumps.push(self.jump(0));
+                        let pc = self.here()?;
+                        self.patch(skip, pc)?;
+                    }
+                    let (mode, this_reg) = if let Some(recv) = pending_receiver.take() {
+                        (CALL_METHOD, recv)
+                    } else {
+                        (CALL, result)
+                    };
+                    self.emit_args(args)?;
+                    let dst = self.reg()?;
+                    self.emit(Op::Call {
+                        dst,
+                        callee: result,
+                        this_reg,
+                        mode,
+                    });
+                    if is_last {
+                        self.emit(Op::LoadBool {
+                            dst: result,
+                            value: true,
+                        });
+                    } else {
+                        self.emit(Op::Move {
+                            dst: result,
+                            src: dst,
+                        });
+                    }
+                }
+                Link::Template { parts } => {
+                    let (mode, this_reg) = if let Some(recv) = pending_receiver.take() {
+                        (CALL_METHOD, recv)
+                    } else {
+                        (CALL, result)
+                    };
+                    let tmpl = self.compile_template_object(parts)?;
+                    self.emit(Op::ArgMark);
+                    self.emit(Op::Arg { src: tmpl });
+                    for part in parts {
+                        if let ae_js_syntax::TemplatePart::Expr(e) = part {
+                            let src = self.compile_expr(e)?;
+                            self.emit(Op::Arg { src });
+                        }
+                    }
+                    let dst = self.reg()?;
+                    self.emit(Op::Call {
+                        dst,
+                        callee: result,
+                        this_reg,
+                        mode,
+                    });
+                    if is_last {
+                        self.emit(Op::LoadBool {
+                            dst: result,
+                            value: true,
+                        });
+                    } else {
+                        self.emit(Op::Move {
+                            dst: result,
+                            src: dst,
+                        });
+                    }
+                }
+            }
+        }
+        let end_pc = self.here()?;
+        for jump in end_jumps {
+            self.patch(jump, end_pc)?;
+        }
+        Ok(result)
     }
 
     fn compile_update(

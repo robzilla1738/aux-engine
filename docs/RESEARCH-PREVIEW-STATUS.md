@@ -7,16 +7,34 @@
 ## Current Baseline Snapshot
 
 - **Branch**: `main`
-- **Verified Commit**: `ecb2f496f` (Moonshot 02 Checkpoint 1 measured SHA; evidence merged in `f49cdb992`). Historical: CPU Moonshot Node Q on `714cf8c91`; Wave 8/9 100-site on `b4944573e`.
+- **Verified Commit**: `01526c8a0` (Moonshot 02 Checkpoint 3 measured SHA; evidence merged in `1c5f3829f`). Historical: Checkpoint 1 on `ecb2f496f`; CPU Moonshot Node Q on `714cf8c91`; Wave 8/9 100-site on `b4944573e`.
 - **Remote**: `https://github.com/robzilla1738/aux-engine.git` (`origin/main`)
 - **Host**: macOS arm64 (`rustc 1.99.0`, `cargo-deny`, `node`, `pnpm 11.28.12`, `oxlint 1.95.0`)
 - **GitHub Actions**:
   - `e816e21ad`: `CI` [`49736500033`](https://github.com/robzilla1738/aux-engine/actions/runs/49736500033) **6/6 green** + `Perf Lab` [`49736500112`](https://github.com/robzilla1738/aux-engine/actions/runs/49736500112) **3/3 green**
   - `d234bc14e` (CPU Moonshot Node B baseline): `CI` [`49679725979`](https://github.com/robzilla1738/aux-engine/actions/runs/49679725979) **6/6 green** + `Perf Lab` [`49679726007`](https://github.com/robzilla1738/aux-engine/actions/runs/49679726007) **3/3 green**
   - `b4944573e` (Wave 8/9 measured SHA): `Perf Lab` [`49658511798`](https://github.com/robzilla1738/aux-engine/actions/runs/49658511798) **3/3 green** + `CI` [`49658512001`](https://github.com/robzilla1738/aux-engine/actions/runs/49658512001) **5/5 executed jobs green**
-- **Last Full `cargo xtask verify` on `main`**: **PASS** on `ecb2f496f` (`4,563` passed, `0` failed, `12` ignored across `228` suites; `0` unsafe-ledger violations; `0` oxlint warnings/errors; `cargo-deny` clean; `compat-scoring.test.ts` `20/20`; `evidence/perf/preview-cpu/test_qualify.py` `9/9`; `evidence/perf/moonshot02-qual` `5/5`). Previous: `714cf8c91` (`4,487` passed across `224` suites).
+- **Last Full `cargo xtask verify` on `main`**: **PASS** on `01526c8a0` (`4,590` passed, `0` failed, `12` ignored across `228` suites; `0` unsafe-ledger violations; `0` oxlint warnings/errors; `cargo-deny` clean; `compat-scoring.test.ts` `22/22`, `23/23` on `1c5f3829f`; `evidence/perf/preview-cpu/test_qualify.py` `9/9`; `evidence/perf/moonshot02-qual` `5/5`). Previous: `ecb2f496f` (`4,563` passed across `228` suites).
 
 ---
+
+## Moonshot 02 Checkpoint 3 (`01526c8a0`, `moonshot02-r3`)
+
+Measured by `@compat-lab` on a quiet Apple Silicon host. Native: packaged `moonshot02-r3` app (sha256 `d589bef35f313af10938b713446f4a33af79f7a01cf6c3fd322b7b2b9ff090f6`, UUID `97B43CE3-943B-3BBE-823D-BD2ACAB0FB9D`). Headless oracle: Chrome `160.0.8195.7` (`87/87` available, `0` CDP disconnects).
+
+| Gate | Wave 8 (`b4944573e`) | Node B (`eecc44525`) | Checkpoint 1 (`ecb2f496f`) | Checkpoint 3 (`01526c8a0`) | Target |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Native `v3-strict` journeys (all 100) | `39/100` | `49/100` | `71/100` | **`68/100`** (`72` leg, `68/91` reach.) | `>= 85/100` |
+| Native priority (20) | — | `9/20` | `14/20` | **`13/20`** (`+figma`/`github`/`notion`/`withaux`) | `>= 18/20` |
+| Native crashes / hard timeouts | `0` / — | `0` / `10` | `0` / `3` | **`0` / `0`** (`1` early-exit) | `0` |
+| Headless meaningful desktop | `70/100` | — | `79/100` | **`80/100`** | — |
+| Headless recognizable desktop | `62/100` | — | `65/100` | **`67/100`** | — |
+| Headless recognizable both widths | `53/100` | — | `57/100` | **`60/100`** | `>= 85/100` |
+| Headless Strong desktop (`>= 80`) | `40/100` | — | `46/100` | **`47/100`** | — |
+| Headless priority Strong (20) | `6/20` | — | `8/20` | **`9/20`** (`+mdn 94.2`, `+linear 90.1`) | `>= 16/20` |
+| Headless strict ready / v2 func | `51` / `68` | — | `46` / `54` | **`51` / `57`** | — |
+
+Reports: [native-journeys-100-moonshot02-r3-2026-12-16.json](../evidence/compat-lab/native-journeys-100-moonshot02-r3-2026-12-16.json), [moonshot02-r3-100-2026-12-16.json](../evidence/compat-lab/moonshot02-r3-100-2026-12-16.json). All 16 Checkpoint 2 `eval_deadline` errors are resolved (`16 -> 0`). Remaining 23 native failures concentrate in one 12-site SPA-click/repaint cluster (`8` `click-did-not-navigate` incl. `vercel-com`/`nextjs-org`/`nodejs-org`/`netlify-com`/`raycast-com`/`radix-ui-com` + `4` `frozen-page:0px` incl. `react-dev`/`typescriptlang-org`/`nuxt-com`/`doc-rust-lang-book`). All four Moonshot 02 targets remain unmet.
 
 ## Moonshot 02 Checkpoint 1 (`ecb2f496f`, `moonshot02-r1`)
 

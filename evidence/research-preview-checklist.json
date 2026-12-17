@@ -4,14 +4,14 @@
   "repository": "https://github.com/robzilla1738/aux-engine.git",
   "branch": "main",
   "baseline_commit": "ee95990b3bd5c16396e11eca7fcc29ee3316fa96",
-  "updated_utc": "2026-12-16T20:50:00Z",
+  "updated_utc": "2026-12-17T06:28:00Z",
   "gates": {
     "ci_and_safety": {
       "cargo_xtask_verify": {
         "status": "pass",
-        "commit": "ecb2f496f5eaa2733dcce825bb00b642a4790249",
+        "commit": "01526c8a0b333507be9c284a82be992d214b27e9",
         "workspace_suites": 228,
-        "workspace_passed": 4563,
+        "workspace_passed": 4590,
         "workspace_failed": 0,
         "workspace_ignored": 12,
         "cargo_deny": "pass",
@@ -19,9 +19,9 @@
         "oxlint_warnings": 0,
         "oxlint_errors": 0,
         "wpt_exclusions": "pass",
-        "compat_scoring_tests": "20/20",
+        "compat_scoring_tests": "23/23",
         "preview_cpu_qualify_tests": "9/9",
-        "note": "Verified on macOS arm64 main @ ecb2f496f (4,563 passed, 228 suites); Checkpoint 1 evidence f49cdb992 adds no Rust changes (compat-scoring 21/21 on f49cdb992)",
+        "note": "Verified on macOS arm64 main @ 01526c8a0 (4,590 passed, 228 suites); Checkpoint 3 evidence 1c5f3829f adds no Rust changes (compat-scoring 23/23 on 1c5f3829f)",
         "moonshot02_qual_tests": "5/5"
       },
       "github_actions": {
@@ -131,6 +131,36 @@
       }
     },
     "real_world_compatibility": {
+      "moonshot02_checkpoint3": {
+        "status": "measured",
+        "source_branch": "swarm-compat-lab-616f263c",
+        "merged_commit": "1c5f3829fd4d075a7b6af5dd6a735bf65deb1881",
+        "measured_engine_sha": "01526c8a0b333507be9c284a82be992d214b27e9",
+        "chrome_version": "160.0.8195.7",
+        "native_report": "evidence/compat-lab/native-journeys-100-moonshot02-r3-2026-12-16.json",
+        "headless_report": "evidence/compat-lab/moonshot02-r3-100-2026-12-16.json",
+        "native_app_binary_sha256": "d589bef35f313af10938b713446f4a33af79f7a01cf6c3fd322b7b2b9ff090f6",
+        "native_app_macho_uuid": "97B43CE3-943B-3BBE-823D-BD2ACAB0FB9D",
+        "native_v3_strict_pass": 68,
+        "native_legacy_pass": 72,
+        "native_reachable": 91,
+        "native_priority_pass": "13/20",
+        "native_crashes": 0,
+        "native_hard_timeouts": 0,
+        "headless_meaningful_desktop": 80,
+        "headless_recognizable_desktop": 67,
+        "headless_recognizable_both_widths": 60,
+        "headless_strong_desktop": 47,
+        "headless_priority_strong": "9/20",
+        "headless_strict_ready": 51,
+        "headless_v2_functional": 57,
+        "unmet_targets": [
+          "native >= 85/100",
+          "native priority >= 18/20",
+          "recognizable both widths >= 85/100",
+          "priority Strong >= 16/20"
+        ]
+      },
       "moonshot02_checkpoint1": {
         "status": "measured",
         "source_branch": "swarm-compat-lab-616f263c",
@@ -611,6 +641,17 @@
       }
     },
     "native_application_and_packaging": {
+      "moonshot02_r3_app": {
+        "status": "built_for_measurement",
+        "engine_sha": "01526c8a0b333507be9c284a82be992d214b27e9",
+        "bundle_id": "dev.auxengine.preview",
+        "signing": "ad-hoc arm64 (not notarized, not distributed)",
+        "main_binary_sha256": "d589bef35f313af10938b713446f4a33af79f7a01cf6c3fd322b7b2b9ff090f6",
+        "main_macho_uuid": "97B43CE3-943B-3BBE-823D-BD2ACAB0FB9D",
+        "renderer_sha256": "10d9e7d6c493baaf1c71c4bdecb34fb819bd5db6d85bc0a70973b7a140215f94",
+        "renderer_macho_uuid": "FEF3F220-2AF5-3519-9FBF-E84E2D5E0852",
+        "cargo_lock_sha256": "0b2caff9959cdb075230d6585d2b7e9559e0f8d103616f19ad50895badc5a897"
+      },
       "moonshot02_r1_app": {
         "status": "built_for_measurement",
         "engine_sha": "ecb2f496f5eaa2733dcce825bb00b642a4790249",

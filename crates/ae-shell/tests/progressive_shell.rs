@@ -722,3 +722,153 @@ fn progressive_shell_document_view_exposes_real_viewport_and_prefetched_external
     browser.shutdown()?;
     Ok(())
 }
+
+#[test]
+fn spa_same_document_back_forward_dispatches_popstate_and_syncs_location() -> TestResult {
+    let html = br#"<!doctype html><html><head><style>
+  html, body { margin: 0; padding: 0; font-size: 16px; }
+  a { display: inline-block; padding: 12px 20px; }
+</style></head><body>
+  <a id="nav" href="/versions">Versions</a>
+  <div id="route">home</div>
+  <script>
+    window.__popCount = 0;
+    window.addEventListener("popstate", function (ev) {
+      window.__popCount += 1;
+      document.getElementById("route").textContent =
+        location.pathname + ":" + (ev.state ? ev.state.page : "home");
+    });
+    document.getElementById("nav").addEventListener("click", function (ev) {
+      ev.preventDefault();
+      history.pushState({ page: "v2" }, "", "/versions");
+      document.getElementById("route").textContent = "/versions:v2";
+    });
+  </script>
+</body></html>"#;
+
+    let server = ScriptedServer::start(move |path| match path {
+        "/" => (
+            Duration::ZERO,
+            http_reply(200, "text/html; charset=utf-8", html),
+        ),
+        _ => (Duration::ZERO, http_reply(404, "text/plain", b"not found")),
+    })?;
+
+    let mut browser = open_test_browser()?;
+    let mut renderer = ViewportRenderer::new();
+    let cache = SharedSubresourceCache::new();
+    browser.set_subresource_cache(cache.clone());
+    let mut coord = NavigationCoordinator::new(1);
+
+    let home_url = server.url("/");
+    let _ = commit_get(&mut browser, &mut coord, &cache, &home_url)?;
+    let _ = render_pixel(
+        &browser,
+        &mut renderer,
+        &home_url,
+        &cache,
+        (640.0, 480.0),
+        (10, 10),
+    )?;
+
+    let (vx, vy, _, _) = browser
+        .visible_link_center_with_renderer(&renderer, "Versions")?
+        .ok_or("missing Versions link")?;
+    let _ = browser.pointer_down_with_renderer(&renderer, vx, vy, 1)?;
+    let up = browser.pointer_up_with_renderer(&renderer, vx, vy)?;
+    assert!(up.navigation.is_none());
+
+    let versions_url = server.url("/versions");
+    assert_eq!(
+        browser.sync_root_spa_url().as_deref(),
+        Some(versions_url.as_str())
+    );
+    assert!(browser.visible_text()?.contains("/versions:v2"));
+
+    // Same-document Back must synchronize `window.location`, dispatch `popstate`,
+    // and never snap back to `/versions` on the next `sync_root_spa_url()` poll.
+    let _ = browser.go_back()?;
+    assert_eq!(browser.current_url(), home_url);
+    assert_eq!(browser.sync_root_spa_url(), None);
+    let root = browser.root_frame();
+    assert_eq!(browser.evaluate_in_frame(root, "location.pathname")?, "/");
+    assert_eq!(
+        browser.evaluate_in_frame(root, "String(window.__popCount)")?,
+        "1"
+    );
+    assert!(browser.visible_text()?.contains("/:home"));
+
+    // Forward returns to `/versions` and dispatches `popstate` with stored state.
+    let _ = browser.go_forward()?;
+    assert_eq!(browser.current_url(), versions_url);
+    assert_eq!(browser.sync_root_spa_url(), None);
+    assert_eq!(
+        browser.evaluate_in_frame(root, "location.pathname")?,
+        "/versions"
+    );
+    assert_eq!(
+        browser.evaluate_in_frame(root, "String(window.__popCount)")?,
+        "2"
+    );
+    assert!(browser.visible_text()?.contains("/versions:v2"));
+
+    browser.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn throwing_click_listener_never_aborts_interaction_and_allows_default_activation() -> TestResult {
+    let html = br#"<!doctype html><html><head><style>
+  html, body { margin: 0; padding: 0; }
+  a { display: inline-block; padding: 12px 20px; }
+</style></head><body>
+  <a id="go" href="/next">Next Page</a>
+  <script>
+    document.getElementById("go").addEventListener("click", function () {
+      throw new Error("boom-in-click");
+    });
+  </script>
+</body></html>"#;
+
+    let server = ScriptedServer::start(move |path| match path {
+        "/" => (
+            Duration::ZERO,
+            http_reply(200, "text/html; charset=utf-8", html),
+        ),
+        _ => (Duration::ZERO, http_reply(404, "text/plain", b"not found")),
+    })?;
+
+    let mut browser = open_test_browser()?;
+    let mut renderer = ViewportRenderer::new();
+    let cache = SharedSubresourceCache::new();
+    browser.set_subresource_cache(cache.clone());
+    let mut coord = NavigationCoordinator::new(1);
+
+    let home_url = server.url("/");
+    let _ = commit_get(&mut browser, &mut coord, &cache, &home_url)?;
+    let _ = render_pixel(
+        &browser,
+        &mut renderer,
+        &home_url,
+        &cache,
+        (640.0, 480.0),
+        (10, 10),
+    )?;
+
+    let (vx, vy, _, _) = browser
+        .visible_link_center_with_renderer(&renderer, "Next Page")?
+        .ok_or("missing Next Page link")?;
+    let _ = browser.pointer_down_with_renderer(&renderer, vx, vy, 1)?;
+    let up = browser.pointer_up_with_renderer(&renderer, vx, vy)?;
+    assert!(
+        matches!(
+            up.navigation,
+            Some(ae_shell::ClickNavigation::Load(ref target)) if target.ends_with("/next")
+        ),
+        "throwing click listener must still allow default link navigation, got {:?}",
+        up.navigation
+    );
+
+    browser.shutdown()?;
+    Ok(())
+}

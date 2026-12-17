@@ -1496,6 +1496,11 @@ impl InteractiveBrowser {
 
     /// Dispatches one host mouse event at `element` inside `frame_id` and
     /// returns whether the default action may proceed.
+    ///
+    /// Spec: WHATWG DOM §2.9 ("dispatch") — an uncaught exception or watchdog
+    /// eval-deadline yield inside a page event listener is recorded in
+    /// `script_errors` and must never abort the browser window; default
+    /// link/control activation proceeds unless `preventDefault()` ran.
     fn fire_mouse_event(
         &mut self,
         frame_id: FrameId,
@@ -1505,13 +1510,23 @@ impl InteractiveBrowser {
         client_y: f64,
     ) -> Result<bool, InteractionError> {
         self.had_script_interaction = true;
-        let frame = self.frame_mut(frame_id)?;
-        let allowed = frame
-            .view
-            .embed_mut()
-            .fire_mouse_event(element, kind, client_x, client_y, 0)?;
-        frame.cached_layout.borrow_mut().take();
-        Ok(allowed)
+        let result = {
+            let frame = self.frame_mut(frame_id)?;
+            let res = frame
+                .view
+                .embed_mut()
+                .fire_mouse_event(element, kind, client_x, client_y, 0);
+            frame.cached_layout.borrow_mut().take();
+            res
+        };
+        match result {
+            Ok(allowed) => Ok(allowed),
+            Err(EmbedError::Session(err)) => {
+                self.script_errors.push(err.to_string());
+                Ok(true)
+            }
+            Err(other) => Err(InteractionError::Embed(other)),
+        }
     }
 
     /// Runs the activation behavior for a completed click at `element` and
@@ -2688,13 +2703,23 @@ impl InteractiveBrowser {
             if !script_active {
                 continue;
             }
-            let report = frame.view.tick_detailed(now_ms)?;
-            if report.ran_callbacks || report.timer_errors > 0 {
-                outcome.callbacks_ran = true;
-            }
-            if report.dom_or_style_mutated {
-                frame.cached_layout.borrow_mut().take();
-                outcome.dom_mutated = true;
+            let tick_res = frame.view.tick_detailed(now_ms);
+            match tick_res {
+                Ok(report) => {
+                    if report.ran_callbacks || report.timer_errors > 0 {
+                        outcome.callbacks_ran = true;
+                    }
+                    if report.dom_or_style_mutated {
+                        frame.cached_layout.borrow_mut().take();
+                        outcome.dom_mutated = true;
+                    }
+                }
+                Err(EmbedError::Session(err)) => {
+                    frame.cached_layout.borrow_mut().take();
+                    self.script_errors.push(err.to_string());
+                    outcome.callbacks_ran = true;
+                }
+                Err(other) => return Err(InteractionError::Embed(other)),
             }
         }
         Ok(outcome)
@@ -3346,7 +3371,7 @@ impl InteractiveBrowser {
         self.save_current_entry_view_state();
         self.refresh_active_history_snapshot()?;
         let outcome = self.history.back(NavigateDisposition::Allow)?;
-        self.finish_traversal(outcome)
+        self.finish_traversal(outcome, -1)
     }
 
     /// Traverses forward one entry in [`SessionHistory`], restoring from the
@@ -3360,7 +3385,7 @@ impl InteractiveBrowser {
         self.save_current_entry_view_state();
         self.refresh_active_history_snapshot()?;
         let outcome = self.history.forward(NavigateDisposition::Allow)?;
-        self.finish_traversal(outcome)
+        self.finish_traversal(outcome, 1)
     }
 
     /// Aggregates GC memory and process telemetry across all active frame views.
@@ -3437,6 +3462,7 @@ impl InteractiveBrowser {
     fn finish_traversal(
         &mut self,
         outcome: HistoryOutcome,
+        delta: i32,
     ) -> Result<(bool, ProcessId, FrameRenderReceipt), InteractionError> {
         let entry = self.history.current();
         let target_url = entry.url;
@@ -3452,6 +3478,10 @@ impl InteractiveBrowser {
             HistoryOutcome::SameDocument { .. } => {
                 let root = self.root_frame();
                 self.frame_mut(root)?.url.clone_from(&target_url);
+                // Spec: WHATWG HTML §7.4.6 — synchronize the live realm's
+                // `history`/`window.location` and dispatch `popstate` (and
+                // `hashchange` if applicable) on same-document SPA traversals.
+                self.sync_same_document_js_history(root, delta, &target_url);
                 if let Some(view_state) = saved_view {
                     let _ = self.sync_root_scroll(view_state.scroll_x, view_state.scroll_y);
                     let _ = self.restore_entry_focus(&view_state);
@@ -3470,6 +3500,33 @@ impl InteractiveBrowser {
                 "history traversal was aborted".to_owned(),
             )),
         }
+    }
+
+    fn sync_same_document_js_history(&mut self, frame_id: FrameId, delta: i32, target_url: &str) {
+        let step_expr = match delta.cmp(&0) {
+            std::cmp::Ordering::Less => "history.back()",
+            std::cmp::Ordering::Greater => "history.forward()",
+            std::cmp::Ordering::Equal => return,
+        };
+        if let Err(InteractionError::Embed(EmbedError::Session(err))) =
+            self.evaluate_in_frame(frame_id, step_expr)
+        {
+            self.script_errors.push(err.to_string());
+        }
+        // If JS history did not already have an entry (e.g. host-driven anchor
+        // fragment jump), align `location.href` cleanly so `sync_root_spa_url`
+        // never snaps the tab URL back on the next idle tick.
+        if self
+            .frame_location_href(frame_id)
+            .is_some_and(|href| href != target_url)
+            && let Ok(frame) = self.frame_mut(frame_id)
+        {
+            let _ = frame.view.embed_mut().set_url_base(target_url);
+        }
+        if let Ok(frame) = self.frame_mut(frame_id) {
+            frame.cached_layout.borrow_mut().take();
+        }
+        self.had_script_interaction = true;
     }
 
     fn save_current_entry_view_state(&mut self) {
@@ -4340,10 +4397,6 @@ impl DocumentView for ShellDocumentView {
         self.viewport.get()
     }
 
-    fn samples_live_animation_clock(&self) -> bool {
-        true
-    }
-
     fn styles(&self, document: &Document) -> Result<ae_render_tree::StyleMap, DomHostError> {
         let scene = self.prepare(document)?;
         Arc::try_unwrap(scene.styles)
@@ -4358,6 +4411,28 @@ impl DocumentView for ShellDocumentView {
         let styles = Arc::try_unwrap(scene.styles)
             .map_err(|_| DomHostError::Host("prepared styles unexpectedly shared".to_owned()))?;
         Ok((styles, scene.fragment_tree.root))
+    }
+
+    fn layout_with_cssom_classified(
+        &self,
+        document: &Document,
+        _sheet_overrides: &HashMap<NodeSlot, String>,
+        _adopted_sheets: &ae_runtime::dom::AdoptedSheetMap,
+    ) -> Result<
+        (
+            ae_render_tree::StyleMap,
+            ae_layout::Fragment,
+            ae_runtime::dom::AnimationLayoutImpact,
+        ),
+        DomHostError,
+    > {
+        let (styles, fragment) = self.layout(document)?;
+        let impact = if styles.has_active_animations() {
+            ae_runtime::dom::AnimationLayoutImpact::FullRebuild
+        } else {
+            ae_runtime::dom::AnimationLayoutImpact::None
+        };
+        Ok((styles, fragment, impact))
     }
 }
 

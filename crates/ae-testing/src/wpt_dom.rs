@@ -1210,6 +1210,22 @@ fn is_supported_test(path: &Path) -> bool {
 /// The idlharness runner reuses this executor so both runners agree on script
 /// extraction, include resolution, the harness prelude, and status policy.
 pub fn run_file(path: &Path, label: &str, root: &Path) -> FileResult {
+    run_file_with_fuel(path, label, root, INSTRUCTION_FUEL, None)
+}
+
+/// [`run_file`] with an explicit per-script instruction budget.
+///
+/// The idlharness runner needs a larger budget than the DOM runner: one
+/// `idl_test()` call parses and instantiates a whole specification's worth of
+/// tests synchronously, so `html.idl` alone builds thousands of `IdlInterface`
+/// objects inside a single script evaluation.
+pub fn run_file_with_fuel(
+    path: &Path,
+    label: &str,
+    root: &Path,
+    fuel: u64,
+    suffix: Option<&str>,
+) -> FileResult {
     let mut result = FileResult {
         path: label.to_owned(),
         executed_scripts: 0,
@@ -1221,6 +1237,13 @@ pub fn run_file(path: &Path, label: &str, root: &Path) -> FileResult {
     let Some(source) = read_source(path, &mut result) else {
         return result;
     };
+    // A suffix is appended to the file's own source, so for a `.any.js` document
+    // it becomes the tail of the single script block: still strict-mode code,
+    // still before the harness drains promise jobs.
+    let source = match suffix {
+        Some(suffix) => format!("{source}\n{suffix}"),
+        None => source,
+    };
     let extracted = extract_test_source(path, &source);
     let test_dir = path.parent().unwrap_or(root);
     let includes = resolve_includes(root, test_dir, &extracted.externals);
@@ -1228,7 +1251,7 @@ pub fn run_file(path: &Path, label: &str, root: &Path) -> FileResult {
     if extracted.blocks.is_empty() && !includes.iter().any(ResolvedInclude::is_loaded) {
         return result;
     }
-    let Some(mut window) = open_window(&mut result, path, root) else {
+    let Some(mut window) = open_window(&mut result, path, root, fuel) else {
         return result;
     };
     if !is_any_js(path) {
@@ -1323,7 +1346,12 @@ fn record_extraction(
     }
 }
 
-fn open_window(result: &mut FileResult, path: &Path, root: &Path) -> Option<WindowProxy> {
+fn open_window(
+    result: &mut FileResult,
+    path: &Path,
+    root: &Path,
+    fuel: u64,
+) -> Option<WindowProxy> {
     let Ok(mut window) = WindowProxy::with_config(GcConfig::default()) else {
         result.subtests.push(harness_row(
             "<realm>",
@@ -1332,7 +1360,7 @@ fn open_window(result: &mut FileResult, path: &Path, root: &Path) -> Option<Wind
         ));
         return None;
     };
-    window.set_instruction_fuel(INSTRUCTION_FUEL);
+    window.set_instruction_fuel(fuel);
     let view = std::rc::Rc::new(ae_runtime::dom::FileDocumentView::new(
         Some(path.parent().unwrap_or(root).to_path_buf()),
         Some(root.to_path_buf()),
@@ -3332,7 +3360,8 @@ test(function () { assert_true(true); }, "upper case tag");
         let root = fixtures_root()?.canonicalize()?;
         let path = root.join("nested/deep-src.html");
         let mut result = empty_file_result();
-        let mut window = open_window(&mut result, &path, &root).ok_or("window setup failed")?;
+        let mut window = open_window(&mut result, &path, &root, INSTRUCTION_FUEL)
+            .ok_or("window setup failed")?;
         evaluate(
             &mut window,
             r"

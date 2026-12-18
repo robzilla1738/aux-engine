@@ -1,0 +1,38 @@
+{
+  "schema": "aux-engine/moonshot03-endurance@1",
+  "base_sha": "e976761884b01303831f952e371f4a83e4907a24",
+  "binaries": {
+    "shell": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/post-extraction-e976761884b0/ae-shell",
+    "shell_sha256": "5db214ad245c52a5db2df23c8eed76c3fee79db3d86bf38b6469300da70ff1fa",
+    "renderer_sha256": "61e2d87b5db647cebd06b4b6c50d9fb1affd8ff2e004fcfbe7b37bbc6ff00f2f"
+  },
+  "started_at": "20261218T060100Z",
+  "duration_s": 3.9,
+  "tabs_target": 12,
+  "tabs_final": 0,
+  "planned_ops": 300,
+  "committed_navigations": 0,
+  "min_ops": 30,
+  "stall_threshold_s": 20.0,
+  "stalls": [],
+  "footprint_kb": {
+    "first_window_median": null,
+    "last_window_median": 262896.0,
+    "drift_pct": null,
+    "gate_pct": 10.0
+  },
+  "peak_tree_rss_kb": 294528,
+  "max_processes": 5,
+  "wrong_view_commits": [],
+  "condition_drift": "",
+  "receipt": {},
+  "stderr_tail": "window input failed: surface: surface generation 1 is already installed",
+  "failures": [
+    "nonzero-exit:1",
+    "no-terminal-close:empty",
+    "tabs-below-target:0<12",
+    "ops-below-target:0<30",
+    "no-comparable-footprint-window"
+  ],
+  "passed": false
+}

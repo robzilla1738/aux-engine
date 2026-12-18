@@ -1839,7 +1839,9 @@ pub(crate) fn link(into: &mut Program, extra: Program) -> Result<u32, VmError> {
 }
 
 fn host_gc(err: GcError) -> VmError {
-    VmError::Host(err.to_string())
+    // Temporary diagnosis aid: capture where the failing cell access happens.
+    let trace = std::backtrace::Backtrace::force_capture();
+    VmError::Host(format!("{err}\n{trace}"))
 }
 
 fn u32_len(len: usize) -> Result<u32, VmError> {

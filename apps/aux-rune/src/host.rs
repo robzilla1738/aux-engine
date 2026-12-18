@@ -852,6 +852,23 @@ fn is_sentinel_before(clip: Id, candidate: Id, container: Id) -> bool {
     }
 }
 
+/// The screen's maximum refresh rate in whole hertz, when the window reports one.
+#[must_use]
+pub fn refresh_hz(window: Id) -> Option<u32> {
+    if window.is_null() {
+        return None;
+    }
+    // SAFETY: `window` is live; `screen` returns a `+0` screen or `nil`.
+    unsafe {
+        let screen: Id = objc::send0(window, objc::screen());
+        if screen.is_null() {
+            return None;
+        }
+        let hz: f64 = objc::send0(screen, objc::maximum_frames_per_second());
+        (hz.is_finite() && hz >= 1.0).then(|| hz.round() as u32)
+    }
+}
+
 /// Whether the window is allowed to become key at all.
 #[must_use]
 pub fn can_become_key(window: Id) -> bool {

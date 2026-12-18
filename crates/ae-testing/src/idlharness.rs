@@ -80,6 +80,19 @@ use crate::wpt_dom::{HARNESS_PRELUDE, SubtestStatus, js_string_literal};
 /// Evidence schema identity written into every report.
 pub const SCHEMA: &str = "aux-engine/wpt-idlharness/1";
 
+/// Per-script instruction budget for an idlharness file.
+///
+/// One `idl_test()` call parses and instantiates a specification's whole test
+/// set synchronously, so `html.idl` needs far more than the DOM runner's
+/// [`crate::wpt_dom::INSTRUCTION_FUEL`]. The budget stays finite so a runaway
+/// test is still a deterministic `ERROR` row rather than a hang.
+pub const INSTRUCTION_FUEL: u64 = 4_000_000_000;
+
+/// `resources/webidl2/lib/webidl2.js` relative to the corpus root.
+///
+/// The WPT server serves it for both this path and `/resources/WebIDLParser.js`.
+const PARSER_LIBRARY: &str = "resources/webidl2/lib/webidl2.js";
+
 /// `resources/idlharness.js` relative to the corpus root.
 const IDLHARNESS_LIBRARY: &str = "resources/idlharness.js";
 
@@ -119,6 +132,8 @@ pub struct RunOptions {
     pub filter: Option<String>,
     /// Maximum number of selected files.
     pub limit: Option<usize>,
+    /// Per-script instruction budget; [`INSTRUCTION_FUEL`] when `None`.
+    pub fuel: Option<u64>,
 }
 
 /// One interface the selected file imports and the realm does not have.
@@ -205,6 +220,8 @@ pub struct RunReport {
     pub filter: Option<String>,
     /// Applied `--limit`.
     pub limit: Option<usize>,
+    /// Applied per-script instruction budget.
+    pub fuel: u64,
     /// Interfaces imported by any selected file that the realm does not have,
     /// sorted and deduplicated.
     pub missing_interfaces: Vec<String>,
@@ -234,7 +251,9 @@ pub fn run(options: &RunOptions) -> Result<RunReport, IdlHarnessError> {
         selected.truncate(limit);
     }
 
+    let fuel = options.fuel.unwrap_or(INSTRUCTION_FUEL);
     let mut probe = UnavailableProbe::new(&root);
+    let mut cache = AstCache::new(&root);
     let mut files = Vec::with_capacity(selected.len());
     let mut totals = Totals {
         files_selected: selected.len(),
@@ -243,7 +262,7 @@ pub fn run(options: &RunOptions) -> Result<RunReport, IdlHarnessError> {
     let mut missing = BTreeSet::new();
     for path in &selected {
         let label = relative_label(&options.tests, path);
-        let file = run_file(path, &label, &root, &mut probe);
+        let file = run_file(path, &label, &root, fuel, &mut probe, &mut cache);
         totals.files_executed += usize::from(file.counts.subtests() > 0);
         totals.subtests += file.counts.subtests();
         totals.pass += file.counts.pass;
@@ -258,6 +277,7 @@ pub fn run(options: &RunOptions) -> Result<RunReport, IdlHarnessError> {
         tests: options.tests.display().to_string(),
         filter: options.filter.clone(),
         limit: options.limit,
+        fuel,
         missing_interfaces: missing.into_iter().collect(),
         files,
         totals,
@@ -556,7 +576,99 @@ impl<'a> UnavailableProbe<'a> {
     }
 }
 
-fn run_file(path: &Path, label: &str, root: &Path, probe: &mut UnavailableProbe<'_>) -> FileReport {
+/// Parsed-IDL cache shared by every file of one run.
+///
+/// `WebIDL2.parse` dominates an idlharness run — over `dom.idl` plus `html.idl` it
+/// is ten minutes of the fourteen, against three milliseconds of fetch. The same
+/// documents are imported by many files, so each `.idl` is parsed once and the
+/// library's own `toJSON` representation is kept as JSON text. A file then has
+/// `WebIDL2.parse` answer from the cache through `JSON.parse`, which the parser
+/// itself provides for exactly this hand-off (its `toJSON` includes getters such
+/// as `idlType` and `rhs`).
+///
+/// Parsing happens in one dedicated realm and deserialisation in each test realm,
+/// so the cache crosses realms as text, never as live cells. The cache is
+/// deterministic: one parser, one source text per interface, and a `BTreeMap`
+/// keyed by interface name.
+struct AstCache<'a> {
+    root: &'a Path,
+    window: Option<ae_runtime::WindowProxy>,
+    asts: BTreeMap<String, String>,
+}
+
+impl<'a> AstCache<'a> {
+    fn new(root: &'a Path) -> Self {
+        Self {
+            root,
+            window: None,
+            asts: BTreeMap::new(),
+        }
+    }
+
+    /// Parses `name.idl` once, if the run has not already.
+    fn ensure(&mut self, name: &str, fuel: u64) -> Result<(), String> {
+        if self.asts.contains_key(name) {
+            return Ok(());
+        }
+        let path = self.root.join(INTERFACE_DIRECTORY).join(format!("{name}.idl"));
+        // A spec without a vendored `.idl` still runs: the harness reports the
+        // missing fetch itself.
+        let Ok(source) = fs::read_to_string(path) else {
+            return Ok(());
+        };
+        if self.window.is_none() {
+            let mut window = ae_runtime::WindowProxy::with_config(ae_gc::GcConfig::default())
+                .map_err(|error| error.to_string())?;
+            window.set_instruction_fuel(fuel);
+            let parser = fs::read_to_string(self.root.join(PARSER_LIBRARY))
+                .map_err(|error| error.to_string())?;
+            window
+                .eval(&parser)
+                .map_err(|error| error.to_string())?;
+            self.window = Some(window);
+        }
+        let window = self.window.as_mut().ok_or("IDL parser realm missing")?;
+        let program = format!(
+            "JSON.stringify(WebIDL2.parse({}, {{sourceName: {}}}))",
+            js_string_literal(&source),
+            js_string_literal(name)
+        );
+        let json = window
+            .eval(&program)
+            .map(|outcome| outcome.value)
+            .map_err(|error| error.to_string())?;
+        self.asts.insert(name.to_owned(), json);
+        Ok(())
+    }
+
+    /// Script block that makes `WebIDL2.parse` answer from the cache.
+    ///
+    /// Appended to the file's own script, it runs before any `idl_test()` promise
+    /// job, which is where parsing actually happens.
+    fn suffix(&self) -> String {
+        let mut suffix = String::from(";(function(){var c=Object.create(null);");
+        for (name, json) in &self.asts {
+            suffix.push_str("c[");
+            suffix.push_str(&js_string_literal(name));
+            suffix.push_str("]=JSON.parse(");
+            suffix.push_str(&js_string_literal(json));
+            suffix.push_str(");");
+        }
+        suffix.push_str(
+            "var p=WebIDL2.parse;WebIDL2.parse=function(t,o){var n=o&&o.sourceName;             if(n&&n in c)return c[n];return p.call(WebIDL2,t,o);};})();",
+        );
+        suffix
+    }
+}
+
+fn run_file(
+    path: &Path,
+    label: &str,
+    root: &Path,
+    fuel: u64,
+    probe: &mut UnavailableProbe<'_>,
+    cache: &mut AstCache<'_>,
+) -> FileReport {
     let mut report = FileReport {
         path: label.to_owned(),
         interfaces: Vec::new(),
@@ -586,7 +698,27 @@ fn run_file(path: &Path, label: &str, root: &Path, probe: &mut UnavailableProbe<
         });
     }
 
-    for row in crate::wpt_dom::run_file(path, label, root).subtests {
+    let mut parsed = true;
+    for name in &report.interfaces {
+        // The adapter only knows the interfaces a file names; a parse failure is
+        // the harness's to report, so it falls back to an uncached parse.
+        if let Err(message) = cache.ensure(name, fuel) {
+            parsed = false;
+            report.subtests.push(SubtestRow {
+                name: "<idl-cache>".to_owned(),
+                status: SubtestStatus::Error,
+                message,
+            });
+        }
+    }
+    let suffix = if parsed && !cache.asts.is_empty() {
+        Some(cache.suffix())
+    } else {
+        None
+    };
+    let rows = crate::wpt_dom::run_file_with_fuel(path, label, root, fuel, suffix.as_deref());
+    let _ = suffix;
+    for row in rows.subtests {
         let (status, message) = classify(row.status, &row.name, &row.message, &absent);
         report.subtests.push(SubtestRow {
             name: row.name,
@@ -669,6 +801,7 @@ pub fn report_json(report: &RunReport) -> String {
         "limit".to_owned(),
         report.limit.map_or(JsonValue::Null, json_u64),
     );
+    root.insert("fuel".to_owned(), json_u64_value(report.fuel));
     root.insert(
         "missing_interfaces".to_owned(),
         JsonValue::Array(
@@ -764,6 +897,11 @@ fn file_json(file: &FileReport) -> JsonValue {
 }
 
 #[allow(clippy::cast_precision_loss)]
+#[allow(clippy::cast_precision_loss)]
+fn json_u64_value(value: u64) -> JsonValue {
+    JsonValue::Number(value as f64)
+}
+
 fn json_u64(value: usize) -> JsonValue {
     JsonValue::Number(value as f64)
 }

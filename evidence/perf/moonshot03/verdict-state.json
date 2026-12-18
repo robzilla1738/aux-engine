@@ -1,9 +1,9 @@
 {
   "architecture/M1": {
     "status": "failed",
-    "evidence": "evidence/perf/moonshot03/BASELINE-REPLAY.md \u00a78, NEGATIVES.md",
-    "value": "child CPU share 0.0 % (3/3); 2 frames presented after SIGKILL with crashed=false (3/3)",
-    "note": "The child now negotiates a protocol and is spawned, but page work still runs in the trusted parent and a dead child is still unnoticed. Re-measure when the shell swap lands."
+    "evidence": "evidence/perf/moonshot03/BASELINE-REPLAY.md \u00a79, NEGATIVES.md",
+    "value": "child CPU share 0.0 % (3/3); 4 frames presented after SIGKILL with crashed=false (3/3); host still stalls 2 203 ms on a 300 ms wait while page JS blocks",
+    "note": "The child owns parse/DOM/JS/style/layout/paint and ships chunks, but the parent still rasterizes its shadow into the present buffer, so the child shows no measurable CPU and the pump still waits on it."
   },
   "native-browsing": {
     "status": "unmeasured",
@@ -15,15 +15,15 @@
   },
   "input-load": {
     "status": "failed",
-    "evidence": "evidence/perf/moonshot03/baseline/cpu-trace-2-bf724ff7aee7/headline.json + cpu-trace-2-subset-qualification.json",
-    "value": "UI p95 per-trial median 34.1 ms, 30/30 trials <= 50 ms (passes). Page p50 9.1 ms / p95 59.5 ms and scripted-step input p95 275-1 117 ms (fail). Cold paint p95 629 ms (<= 2 s) and warm 129 ms (<= 1 s) pass.",
-    "note": "UI moved from 10/30 to 30/30 trials inside the ceiling on this pair. The 275-1 117 ms figures are the scripted-step population, inflated by wait_ms steps; the pump-drain UI figure is the tighter input estimate."
+    "evidence": "evidence/perf/moonshot03/baseline/post-extraction2-000551/headline.json + negatives",
+    "value": "UI p95 per-trial median 86.3 ms, 7/30 trials <= 50 ms (fails); page p50 15.8 / p95 64.3 ms (fails). Cold paint p95 1 452 ms (<= 2 s) and warm 343 ms (<= 1 s) pass.",
+    "note": "Worse than pre-extraction (34.1 ms UI, 30/30 inside the ceiling): each chrome frame now waits on a child round-trip."
   },
   "display": {
     "status": "failed",
-    "evidence": "evidence/perf/moonshot03/cpu-trace-2-subset-qualification.json",
-    "value": "on-time 60 Hz 0.143-0.144 % (scroll, 694-697 intervals) and 0.0 % (caret, 10-11 intervals); 693-696 of 694-697 intervals missed 120 Hz; 695-698 presented against 3 040-3 068 expected in 20 s (~29 ms median interval vs 8.33 ms period).",
-    "note": "First measured value: cpu-trace@2 emits refresh, expected/presented frames, on-time share and missed 120 Hz frames. presented is still an upload, not a scanout. Gate ceiling is 99 %; the measured value is essentially zero."
+    "evidence": "evidence/perf/moonshot03/post-extraction2-subset-qualification.json",
+    "value": "on-time 60 Hz 0.144-0.146 % (683-696 intervals) and 0.0 % (11-12 intervals); 684-697 presented against 3 115-3 328 expected",
+    "note": "Unchanged to three decimals from pre-extraction while expected frames rose 8 %. presented is an upload count and the raster is the parent shadow, not a child composite."
   },
   "cpu-energy": {
     "status": "unmeasured",
@@ -31,12 +31,14 @@
   },
   "endurance": {
     "status": "unmeasured",
-    "note": "One-hour soak not run. Harness gate is 15% RSS drift while the plan says 10% (AUDIT.md \u00a72)."
+    "evidence": "evidence/perf/moonshot03/endurance/e976761884b0-20261218T060100Z/summary.json",
+    "value": "scaffold ready and exercised; run dies at the third open_tab with surface: surface generation 1 is already installed",
+    "note": "12 tabs, 1 h, >=100 ops, 10 % drift, stall and wrong-view detectors implemented; blocked by the multi-tab surface collision, not by the harness."
   },
   "negative-tests": {
     "status": "failed",
     "evidence": "evidence/perf/moonshot03/NEGATIVES.md",
-    "value": "1/5 boundaries hold: early_exit passes with a forced-kill proof; frozen_page, stale_frame, ignored_input and duplicate_commit are red.",
-    "note": "Detector self-test is 12/12 green first, so the red rows are real bypasses, not broken detectors."
+    "value": "1/5 hold: duplicate_commit passes; frozen_page, early_exit, stale_frame, ignored_input red. Frozen_page host slack improved to +12 ms from +2 439 ms.",
+    "note": "early_exit regressed to red only through the presentation freeze; stale_frame's post-death check passes vacuously while nothing presents."
   }
 }

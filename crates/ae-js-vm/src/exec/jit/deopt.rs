@@ -276,6 +276,21 @@ pub enum Guard {
         /// Leaf argument position fed by this guard.
         arg: u32,
     },
+    /// `source` must resolve without side effects to a JavaScript numeric
+    /// primitive: a Number or a BigInt (ECMA-262 §6.1.6 `Numeric`). Its raw
+    /// bits feed `arg`, and [`LeafResult::NegatedGuard`] publishes the
+    /// negation in the operand's own type.
+    ///
+    /// The guard proves the value is *already* numeric, so no `ToNumeric`
+    /// coercion (and no `valueOf`/`toString`) can run for the region; a
+    /// Boolean, String, Symbol, `undefined`, `null`, or object operand bails
+    /// to Tier 0, which runs the real coercion exactly once.
+    Numeric {
+        /// The value the guard inspects.
+        source: ValueSource,
+        /// Leaf argument position fed by this guard.
+        arg: u32,
+    },
     /// `source` must be an object whose own *data* property `key` holds a
     /// JavaScript Boolean primitive (`false` -> `0`, `true` -> `1`).
     OwnBooleanProperty {
@@ -309,6 +324,11 @@ pub enum LeafResult {
     /// ignored: the guard already holds the exact language value with its GC
     /// capability, so nothing has to be re-tagged from bits.
     Guard(u32),
+    /// The negation of the value produced by guard with this index, in the
+    /// operand's own numeric type (ECMA-262 §13.5.5). A Number negates as
+    /// IEEE-754 `-x` (so `-0` and `NaN` are exact); a BigInt negates as
+    /// `BigInt::neg`. The leaf's `x0` word is ignored.
+    NegatedGuard(u32),
 }
 
 /// One register value at a safepoint.
@@ -552,6 +572,12 @@ pub enum BailoutReason {
         /// The value source.
         source: ValueSource,
     },
+    /// A `Numeric` guard saw a value that is neither a Number nor a BigInt.
+    /// Tier 0 runs the real `ToNumeric` coercion (ECMA-262 §7.1.4).
+    NotNumeric {
+        /// The value source.
+        source: ValueSource,
+    },
     /// An `OwnBooleanProperty` guard saw a non-Boolean own data property.
     PropertyNotBoolean {
         /// Property name.
@@ -613,6 +639,7 @@ impl fmt::Display for BailoutReason {
             }
             Self::NotUndefined { source } => write!(formatter, "{source} is not undefined"),
             Self::NotNumber { source } => write!(formatter, "{source} is not a number"),
+            Self::NotNumeric { source } => write!(formatter, "{source} is not numeric"),
             Self::Forced => write!(formatter, "forced safepoint bailout"),
         }
     }
@@ -1231,6 +1258,7 @@ impl Tier1Region {
                     continue;
                 }
                 Guard::Int32 { source, .. }
+                | Guard::Numeric { source, .. }
                 | Guard::OwnInt32Property { source, .. }
                 | Guard::OwnProperty { source, .. }
                 | Guard::OwnBooleanProperty { source, .. }
@@ -1428,6 +1456,19 @@ impl<'gc> Interp<'gc> {
             LeafResult::Guard(index) => *results
                 .get(value::u32_as_usize(index))
                 .ok_or_else(|| host("tier-1 result guard is out of range"))?,
+            LeafResult::NegatedGuard(index) => {
+                let operand = *results
+                    .get(value::u32_as_usize(index))
+                    .ok_or_else(|| host("tier-1 negated guard is out of range"))?;
+                // Spec: ECMA-262 §13.5.5 — negate in the operand's own type.
+                match self.as_bigint(operand) {
+                    Some(bigint) => self.new_bigint(bigint.neg()),
+                    None => match self.as_number(operand) {
+                        Some(number) => Val::number(-number),
+                        None => return Err(host("negated guard is not numeric")),
+                    },
+                }
+            }
         };
         for site in &plan.stores {
             let index = usize::try_from(site.guard).unwrap_or(usize::MAX);
@@ -1763,6 +1804,16 @@ impl<'gc> Interp<'gc> {
                     return Ok(Err(BailoutReason::NotNumber { source: *source }));
                 };
                 Ok(Ok((value, GuardArgs::One(*arg, number.to_bits()))))
+            }
+            Guard::Numeric { source, arg } => {
+                let value = match self.guard_value(*source)? {
+                    Ok(value) => value,
+                    Err(reason) => return Ok(Err(reason)),
+                };
+                if self.as_number(value).is_none() && self.as_bigint(value).is_none() {
+                    return Ok(Err(BailoutReason::NotNumeric { source: *source }));
+                }
+                Ok(Ok((value, GuardArgs::One(*arg, value.raw_bits()))))
             }
             Guard::OwnBooleanProperty { source, key, arg } => {
                 let object = match self.guard_value(*source)? {
@@ -2496,6 +2547,7 @@ fn property_site(guard: &Guard) -> Option<(PropertySiteKind, Option<&str>)> {
         | Guard::OwnProperty { key, .. } => Some((PropertySiteKind::Load, Some(key.as_str()))),
         Guard::WritableOwnProperty { .. } => Some((PropertySiteKind::Store, None)),
         Guard::Int32 { .. }
+        | Guard::Numeric { .. }
         | Guard::IsUndefined { .. }
         | Guard::Float64 { .. }
         | Guard::StrictEquality { .. }

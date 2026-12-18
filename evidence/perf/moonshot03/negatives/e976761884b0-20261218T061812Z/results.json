@@ -1,0 +1,147 @@
+{
+  "schema": "aux-engine/moonshot03-negatives@1",
+  "base_sha": "e976761884b01303831f952e371f4a83e4907a24",
+  "results": [
+    {
+      "test": "frozen_page",
+      "result": "fail",
+      "checks": [
+        {
+          "check": "scheduled_wait_not_stretched",
+          "ok": false,
+          "detail": "wait_ms 300 at step 2 took 2503.5 ms (slack 2203.5 ms, limit 60.0 ms)"
+        },
+        {
+          "check": "chrome_echo_within_limit",
+          "ok": false,
+          "detail": "chrome input-to-present p95=72590.0 us (limit 50000.0 us)"
+        },
+        {
+          "check": "page_represented_while_blocked",
+          "ok": true,
+          "detail": "6 page frame(s) inside the blocked window"
+        }
+      ],
+      "evidence": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/negatives/e976761884b0-20261218T061812Z/frozen_page",
+      "base_sha": "e976761884b01303831f952e371f4a83e4907a24"
+    },
+    {
+      "test": "early_exit",
+      "result": "pass",
+      "checks": [
+        {
+          "check": "exit_zero",
+          "ok": true,
+          "detail": "exit=0"
+        },
+        {
+          "check": "terminal_close_receipt",
+          "ok": true,
+          "detail": "close_reason='user-closed'"
+        },
+        {
+          "check": "declared_step_count",
+          "ok": true,
+          "detail": "10 steps observed of 10 declared"
+        },
+        {
+          "check": "ordered_complete_sequence",
+          "ok": true,
+          "detail": "steps wait_idle:ok,wait_ms:250,wait_ms:250,scroll_down:300,wait_ms:250,wait_ms:250,wait_ms:250,wait_ms:250"
+        },
+        {
+          "check": "span_covers_declared_waits",
+          "ok": true,
+          "detail": "wall=3990 ms vs declared waits 1500 ms"
+        },
+        {
+          "check": "frame_after_last_input",
+          "ok": true,
+          "detail": "1 frame(s) after the last input"
+        },
+        {
+          "check": "detects_forced_early_exit",
+          "ok": true,
+          "detail": "forced SIGKILL at 700 ms is reported as a failure"
+        }
+      ],
+      "evidence": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/negatives/e976761884b0-20261218T061812Z/early_exit",
+      "base_sha": "e976761884b01303831f952e371f4a83e4907a24"
+    },
+    {
+      "test": "stale_frame",
+      "result": "fail",
+      "checks": [
+        {
+          "check": "child_killed",
+          "ok": true,
+          "detail": "kill at 1079914042 ns"
+        },
+        {
+          "check": "death_observed",
+          "ok": false,
+          "detail": "crashed='false'"
+        },
+        {
+          "check": "frames_rejected_after_death",
+          "ok": false,
+          "detail": "0 frame_rejected event(s)"
+        },
+        {
+          "check": "post_death_frames_marked",
+          "ok": false,
+          "detail": "3 frame(s) presented after death, 0 of them classified"
+        }
+      ],
+      "evidence": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/negatives/e976761884b0-20261218T061812Z/stale_frame",
+      "base_sha": "e976761884b01303831f952e371f4a83e4907a24"
+    },
+    {
+      "test": "ignored_input",
+      "result": "fail",
+      "checks": [
+        {
+          "check": "wheel_reached_host",
+          "ok": true,
+          "detail": "1 scroll input event(s)"
+        },
+        {
+          "check": "scroll_caused_present",
+          "ok": false,
+          "detail": "no upload within 100.0 ms of any scroll"
+        },
+        {
+          "check": "scroll_changed_pixels",
+          "ok": false,
+          "detail": "0 px changed (floor 200 of 2232000) max delta 0"
+        },
+        {
+          "check": "receipt_scroll_reflects_input",
+          "ok": false,
+          "detail": "scroll_y='0'"
+        }
+      ],
+      "evidence": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/negatives/e976761884b0-20261218T061812Z/ignored_input",
+      "base_sha": "e976761884b01303831f952e371f4a83e4907a24"
+    },
+    {
+      "test": "duplicate_commit",
+      "result": "fail",
+      "checks": [
+        {
+          "check": "one_commit_per_navigation",
+          "ok": true,
+          "detail": "commits per nav={'1': 1}"
+        },
+        {
+          "check": "no_duplicate_present_of_identical_content",
+          "ok": false,
+          "detail": "identical captures (0 px changed) with 2 full upload(s) between them"
+        }
+      ],
+      "evidence": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/negatives/e976761884b0-20261218T061812Z/duplicate_commit",
+      "base_sha": "e976761884b01303831f952e371f4a83e4907a24"
+    }
+  ],
+  "self_test": "rerun with --self-test"
+}

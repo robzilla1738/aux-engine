@@ -1,0 +1,7 @@
+wait_idle 8000
+wait_ms 700
+screenshot evidence/perf/moonshot03/baseline/post-extraction2-000551/paint-warm-18/shots/a.png
+click_reload_or_stop
+wait_ms 1200
+screenshot evidence/perf/moonshot03/baseline/post-extraction2-000551/paint-warm-18/shots/b.png
+close

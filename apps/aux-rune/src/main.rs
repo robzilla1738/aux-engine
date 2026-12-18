@@ -19,6 +19,7 @@ mod objc;
 mod page_view;
 mod pages;
 mod shell;
+mod timing;
 
 use rune::{AppSpec, Tx};
 
@@ -45,7 +46,12 @@ fn die(message: &str) -> ! {
 
 fn poll(state: &mut App, _dt: f64, tx: &mut Tx) -> bool {
     let dirty = state.pump(tx);
-    if state.needs_frame() {
+    if state.shell().work_immediate() {
+        tx.request_poll();
+    } else if state.shell().wants_display_frame() {
+        // A shown page steps its own animation from the display frame, not a timer.
+        tx.wake_after(std::time::Duration::ZERO);
+    } else if !state.driver_finished() {
         tx.request_poll();
     }
     if state.driver_mut().finished() {

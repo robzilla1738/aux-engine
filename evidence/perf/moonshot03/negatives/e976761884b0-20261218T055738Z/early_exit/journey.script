@@ -1,0 +1,10 @@
+wait_idle 6000
+wait_ms 250
+wait_ms 250
+scroll_down 300
+wait_ms 250
+wait_ms 250
+wait_ms 250
+wait_ms 250
+screenshot /Volumes/1TB/aux-engine/evidence/perf/moonshot03/negatives/e976761884b0-20261218T055738Z/early_exit/shots/end.png
+close

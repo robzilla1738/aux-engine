@@ -63,6 +63,19 @@ const PAGE_B: &str = r#"<!doctype html><html><head><style>
   }
 </script></body></html>"#;
 
+/// Page for the interaction scenario: one focusable control, one link, text.
+const PAGE_C: &str = r#"<!doctype html><html><head><style>
+  html, body { margin:0; } body { min-height:600px; background:#ffffff; }
+  #q { position:absolute; left:20px; top:20px; width:200px; }
+  #go { position:absolute; left:20px; top:80px; }
+</style></head><body>
+<p id="intro">typed pages</p>
+<input id="q" value="">
+<a id="go" href="https://site-a.test/next">next</a>
+<script>window.__hits = 0;
+  document.getElementById('go').addEventListener('click', function () { window.__hits++; });</script>
+</body></html>"#;
+
 const WIDTH: u32 = 800;
 const HEIGHT: u32 = 600;
 
@@ -189,6 +202,7 @@ fn run(args: &[String]) -> Result<(), String> {
         "terminate" => terminate(&binary, &out_dir, &mut trace),
         "version-mismatch" => version_mismatch(&binary, &mut trace),
         "legacy-handshake" => legacy_handshake(&binary, &mut trace),
+        "interaction" => interaction(&binary, out_dir.as_path(), &mut trace),
         other => Err(format!("unknown scenario {other}")),
     };
     let counters = trace.counters();
@@ -595,6 +609,221 @@ fn terminate(binary: &Path, out: &Path, trace: &mut Trace) -> Result<(), String>
         "surviving root {root_pid} presented frame {}",
         sibling.frame_seq.raw()
     );
+    session.shutdown().map_err(|err| err.to_string())?;
+    Ok(())
+}
+
+/// Queries and input over IPC: eval, hit test, focus, text, pointer, key, IME,
+/// and a stale generation refused after a reload.
+#[allow(clippy::too_many_lines)]
+fn interaction(binary: &Path, out: &Path, trace: &mut Trace) -> Result<(), String> {
+    use ae_ipc_schema::{ImeKind, KeyKind, PointerKind};
+
+    let mut session = session(binary)?;
+    let frame = session.root_frame();
+    let outcome = session
+        .load_in_frame(frame, "https://site-a.test/form", PAGE_C, trace)
+        .map_err(|err| err.to_string())?;
+    let (view, nav) = (outcome.view, outcome.nav);
+    println!("loaded view {} nav {}", view.raw(), nav.raw());
+    let os_pid = outcome.os_process_id.unwrap_or(0);
+
+    let count = session
+        .eval_in_frame(
+            frame,
+            view,
+            nav,
+            "String(document.querySelectorAll('p').length)",
+            trace,
+        )
+        .map_err(|err| err.to_string())?;
+    println!(
+        "eval document.querySelectorAll('p').length = {}",
+        count.value
+    );
+    if count.value != "1" {
+        return Err(format!("unexpected element count {}", count.value));
+    }
+
+    let hit = session
+        .hit_test_in_frame(frame, view, nav, 60.0, 30.0, trace)
+        .map_err(|err| err.to_string())?;
+    println!(
+        "hit at (60,30): found={} tag={:?} id={:?} bounds={:?}",
+        hit.found, hit.tag, hit.dom_id, hit.bounds
+    );
+    if !hit.found || hit.dom_id != "q" {
+        return Err(format!("hit test missed the input: {hit:?}"));
+    }
+
+    let stops = session
+        .focusables_in_frame(frame, view, nav, trace)
+        .map_err(|err| err.to_string())?;
+    println!("focus stops: {stops:?}");
+    if stops.len() < 2 {
+        return Err(format!(
+            "expected the input and the link, saw {}",
+            stops.len()
+        ));
+    }
+
+    let text = session
+        .visible_text_in_frame(frame, view, nav, trace)
+        .map_err(|err| err.to_string())?;
+    println!("visible text: {:?}", text.replace('\n', " "));
+
+    let down = session
+        .pointer_in_frame(
+            frame,
+            view,
+            nav,
+            PointerKind::Down,
+            60.0,
+            30.0,
+            0.0,
+            0.0,
+            0,
+            1,
+            0,
+            trace,
+        )
+        .map_err(|err| err.to_string())?;
+    let up = session
+        .pointer_in_frame(
+            frame,
+            view,
+            nav,
+            PointerKind::Up,
+            60.0,
+            30.0,
+            0.0,
+            0.0,
+            0,
+            1,
+            0,
+            trace,
+        )
+        .map_err(|err| err.to_string())?;
+    println!(
+        "pointer down changed={} up changed={}",
+        down.changed, up.changed
+    );
+
+    for ch in ["o", "k"] {
+        session
+            .key_in_frame(
+                frame,
+                view,
+                nav,
+                KeyKind::Down,
+                ch,
+                "KeyO",
+                ch,
+                0,
+                false,
+                trace,
+            )
+            .map_err(|err| err.to_string())?;
+        session
+            .key_in_frame(
+                frame,
+                view,
+                nav,
+                KeyKind::Up,
+                ch,
+                "KeyO",
+                "",
+                0,
+                false,
+                trace,
+            )
+            .map_err(|err| err.to_string())?;
+    }
+    session
+        .ime_in_frame(frame, view, nav, ImeKind::Commit, "日", trace)
+        .map_err(|err| err.to_string())?;
+    let value = session
+        .eval_in_frame(
+            frame,
+            view,
+            nav,
+            "document.getElementById('q').value",
+            trace,
+        )
+        .map_err(|err| err.to_string())?;
+    println!("typed value after keys and IME commit: {:?}", value.value);
+    if value.value != "ok日" {
+        return Err(format!("typing lost characters: {:?}", value.value));
+    }
+    if let Some(frame_out) = value.frame.as_ref() {
+        let mut surface = Surface::new(WIDTH, HEIGHT);
+        surface.present(frame_out).map_err(|err| err.to_string())?;
+        session
+            .note_presented(frame_out, trace)
+            .map_err(|err| err.to_string())?;
+        surface
+            .write_ppm(&out.join("interaction.ppm"))
+            .map_err(|err| err.to_string())?;
+    }
+
+    // A click on the link runs the page's own listener in the child.
+    let link = session
+        .hit_test_in_frame(frame, view, nav, 30.0, 90.0, trace)
+        .map_err(|err| err.to_string())?;
+    if link.dom_id == "go" {
+        session
+            .pointer_in_frame(
+                frame,
+                view,
+                nav,
+                PointerKind::Down,
+                30.0,
+                90.0,
+                0.0,
+                0.0,
+                0,
+                1,
+                0,
+                trace,
+            )
+            .map_err(|err| err.to_string())?;
+        session
+            .pointer_in_frame(
+                frame,
+                view,
+                nav,
+                PointerKind::Up,
+                30.0,
+                90.0,
+                0.0,
+                0.0,
+                0,
+                1,
+                0,
+                trace,
+            )
+            .map_err(|err| err.to_string())?;
+        let hits = session
+            .eval_in_frame(frame, view, nav, "String(window.__hits)", trace)
+            .map_err(|err| err.to_string())?;
+        println!("link click handler ran {hits:?} time(s)");
+        if hits.value != "1" {
+            return Err(format!("link click did not dispatch: {:?}", hits.value));
+        }
+    }
+
+    // Reload, then re-use the retired generation.
+    let second = session
+        .load_in_frame(frame, "https://site-a.test/form2", PAGE_C, trace)
+        .map_err(|err| err.to_string())?;
+    println!("reloaded on nav {}", second.nav.raw());
+    match session.hit_test_in_frame(frame, view, nav, 60.0, 30.0, trace) {
+        Err(KernelError::Stale(why)) => println!("stale generation refused: {}", why.as_str()),
+        other => return Err(format!("stale generation accepted: {other:?}")),
+    }
+    trace
+        .event("cpu", Some(view.raw()), Some(os_pid), &[])
+        .map_err(|err| err.to_string())?;
     session.shutdown().map_err(|err| err.to_string())?;
     Ok(())
 }

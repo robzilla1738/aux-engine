@@ -65,6 +65,12 @@ pub const MAX_STRING_BYTES: usize = 4096;
 /// Maximum document markup carried by one `LoadDocument` message (256 KiB).
 pub const MAX_HTML_BYTES: usize = 256 * 1024;
 
+/// Maximum source or result text carried by an eval or text message (64 KiB).
+pub const MAX_EXPR_BYTES: usize = 64 * 1024;
+
+/// Maximum focus stops one scan may report.
+pub const MAX_FOCUS_STOPS: usize = 512;
+
 /// Maximum payload of one `FrameChunk` (64 KiB).
 pub const MAX_CHUNK_BYTES: usize = 64 * 1024;
 
@@ -131,6 +137,8 @@ pub enum ErrorCode {
     Cancelled,
     /// A command could not be parked in the bounded queue.
     QueueFull,
+    /// The command names a generation or navigation the view has left.
+    StaleGeneration,
 }
 
 impl ErrorCode {
@@ -145,6 +153,70 @@ impl ErrorCode {
             Self::PayloadTooLarge => 6,
             Self::Cancelled => 7,
             Self::QueueFull => 8,
+            Self::StaleGeneration => 9,
+        }
+    }
+}
+
+/// What a pointer message does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PointerKind {
+    /// Primary button pressed.
+    Down,
+    /// Primary button released.
+    Up,
+    /// Pointer moved with no button held.
+    Move,
+    /// Wheel or trackpad scroll by a delta.
+    Wheel,
+}
+
+impl PointerKind {
+    const fn as_byte(self) -> u8 {
+        match self {
+            Self::Down => 0,
+            Self::Up => 1,
+            Self::Move => 2,
+            Self::Wheel => 3,
+        }
+    }
+}
+
+/// Key transition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyKind {
+    /// Key pressed.
+    Down,
+    /// Key released.
+    Up,
+}
+
+impl KeyKind {
+    const fn as_byte(self) -> u8 {
+        match self {
+            Self::Down => 0,
+            Self::Up => 1,
+        }
+    }
+}
+
+/// IME composition step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImeKind {
+    /// Marked (uncommitted) text changed.
+    Preedit,
+    /// Marked text became committed text.
+    Commit,
+    /// Composition abandoned.
+    Cancel,
+}
+
+impl ImeKind {
+    const fn as_byte(self) -> u8 {
+        match self {
+            Self::Preedit => 0,
+            Self::Commit => 1,
+            Self::Cancel => 2,
         }
     }
 }
@@ -208,6 +280,9 @@ impl NavId {
 pub struct TaskId(u64);
 
 impl TaskId {
+    /// First task id a session uses.
+    pub const FIRST: Self = Self(1);
+
     /// Creates a task id from a non-zero raw id.
     #[must_use]
     pub const fn new(raw: u64) -> Option<Self> {
@@ -284,7 +359,9 @@ impl DamageRect {
 }
 
 /// Messages sent from the trusted browser kernel to a sandboxed renderer.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `PartialEq` only: several fields are `f32` positions.
+#[derive(Debug, Clone, PartialEq)]
 pub enum KernelToRenderer {
     /// First message: the version range this kernel speaks.
     Hello {
@@ -381,10 +458,101 @@ pub enum KernelToRenderer {
         /// Why the kernel is stopping the renderer.
         reason: ShutdownReason,
     },
+    /// Evaluates an expression inside the page realm.
+    Eval {
+        /// Target view.
+        view: ViewId,
+        /// Generation of the document the caller believes is current.
+        nav: NavId,
+        /// Cancellable task id.
+        task: TaskId,
+        /// Source text.
+        expr: String,
+    },
+    /// Hit-tests a viewport point in CSS pixels.
+    HitTest {
+        /// Target view.
+        view: ViewId,
+        /// Generation of the document the caller believes is current.
+        nav: NavId,
+        /// Horizontal position.
+        x: f32,
+        /// Vertical position.
+        y: f32,
+    },
+    /// Enumerates the document's sequential focus stops.
+    Focusables {
+        /// Target view.
+        view: ViewId,
+        /// Generation of the document the caller believes is current.
+        nav: NavId,
+    },
+    /// Returns the page's rendered text.
+    VisibleText {
+        /// Target view.
+        view: ViewId,
+        /// Generation of the document the caller believes is current.
+        nav: NavId,
+    },
+    /// Dispatches a pointer event.
+    Pointer {
+        /// Target view.
+        view: ViewId,
+        /// Generation of the document the caller believes is current.
+        nav: NavId,
+        /// What the pointer did.
+        pointer: PointerKind,
+        /// Horizontal position in CSS pixels.
+        x: f32,
+        /// Vertical position in CSS pixels.
+        y: f32,
+        /// Horizontal wheel delta.
+        dx: f32,
+        /// Vertical wheel delta.
+        dy: f32,
+        /// Button index for `Down`/`Up`.
+        button: u8,
+        /// Click count for `Down`/`Up`.
+        click_count: u8,
+        /// Modifier bit set (1 alt, 2 control, 4 meta, 8 shift).
+        modifiers: u8,
+    },
+    /// Dispatches a key transition to the focused element.
+    Key {
+        /// Target view.
+        view: ViewId,
+        /// Generation of the document the caller believes is current.
+        nav: NavId,
+        /// Pressed or released.
+        key: KeyKind,
+        /// DOM `key` value.
+        name: String,
+        /// DOM `code` value.
+        code: String,
+        /// Text the key inserts, when printable.
+        text: String,
+        /// Modifier bit set.
+        modifiers: u8,
+        /// Whether the key auto-repeated.
+        repeat: bool,
+    },
+    /// Advances an IME composition on the focused element.
+    Ime {
+        /// Target view.
+        view: ViewId,
+        /// Generation of the document the caller believes is current.
+        nav: NavId,
+        /// Which composition step.
+        ime: ImeKind,
+        /// Composition text, empty for `Cancel`.
+        text: String,
+    },
 }
 
 /// Messages sent from a sandboxed renderer to the browser kernel.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `PartialEq` only: several fields are `f32` geometry.
+#[derive(Debug, Clone, PartialEq)]
 pub enum RendererToKernel {
     /// Answer to `Hello`: the version both sides will use.
     HelloAck {
@@ -491,6 +659,73 @@ pub enum RendererToKernel {
     ShuttingDown {
         /// Reason echoed from `Shutdown`.
         reason: ShutdownReason,
+    },
+    /// An `Eval` finished.
+    EvalDone {
+        /// View generation.
+        view: ViewId,
+        /// Navigation.
+        nav: NavId,
+        /// Echoed task id.
+        task: TaskId,
+        /// DOM mutations the evaluation performed.
+        dom_mutations: u32,
+        /// Whether a frame follows.
+        painted: bool,
+        /// The expression's string value.
+        value: String,
+    },
+    /// A `HitTest` finished.
+    HitTestDone {
+        /// View generation.
+        view: ViewId,
+        /// Navigation.
+        nav: NavId,
+        /// Whether anything was hit.
+        found: bool,
+        /// Element tag name, empty when `found` is false.
+        tag: String,
+        /// Element `id`, when it has one.
+        dom_id: String,
+        /// Element `href`, when it has one.
+        href: String,
+        /// Border box left, in CSS pixels.
+        x: f32,
+        /// Border box top, in CSS pixels.
+        y: f32,
+        /// Border box width, in CSS pixels.
+        width: f32,
+        /// Border box height, in CSS pixels.
+        height: f32,
+    },
+    /// A `Focusables` scan finished.
+    FocusablesDone {
+        /// View generation.
+        view: ViewId,
+        /// Navigation.
+        nav: NavId,
+        /// Focus stops in tree order: opaque local id plus element description.
+        stops: Vec<(u32, String)>,
+    },
+    /// A `VisibleText` scan finished.
+    VisibleTextDone {
+        /// View generation.
+        view: ViewId,
+        /// Navigation.
+        nav: NavId,
+        /// Rendered text.
+        text: String,
+    },
+    /// A pointer, key or IME message was handled.
+    InputDone {
+        /// View generation.
+        view: ViewId,
+        /// Navigation.
+        nav: NavId,
+        /// Whether observable document state changed.
+        changed: bool,
+        /// Whether a frame follows.
+        painted: bool,
     },
 }
 
@@ -675,6 +910,91 @@ pub fn encode_kernel_message(msg: &KernelToRenderer) -> Result<Vec<u8>, WireErro
             out.push(11);
             out.push(reason.as_byte());
         }
+        KernelToRenderer::Eval {
+            view,
+            nav,
+            task,
+            expr,
+        } => {
+            out.push(12);
+            out.extend_from_slice(&view.raw().to_le_bytes());
+            out.extend_from_slice(&nav.raw().to_le_bytes());
+            out.extend_from_slice(&task.raw().to_le_bytes());
+            write_blob(&mut out, expr.as_bytes(), MAX_EXPR_BYTES)?;
+        }
+        KernelToRenderer::HitTest { view, nav, x, y } => {
+            out.push(13);
+            out.extend_from_slice(&view.raw().to_le_bytes());
+            out.extend_from_slice(&nav.raw().to_le_bytes());
+            write_f32(&mut out, *x);
+            write_f32(&mut out, *y);
+        }
+        KernelToRenderer::Focusables { view, nav }
+        | KernelToRenderer::VisibleText { view, nav } => {
+            out.push(if matches!(msg, KernelToRenderer::Focusables { .. }) {
+                14
+            } else {
+                15
+            });
+            out.extend_from_slice(&view.raw().to_le_bytes());
+            out.extend_from_slice(&nav.raw().to_le_bytes());
+        }
+        KernelToRenderer::Pointer {
+            view,
+            nav,
+            pointer,
+            x,
+            y,
+            dx,
+            dy,
+            button,
+            click_count,
+            modifiers,
+        } => {
+            out.push(16);
+            out.extend_from_slice(&view.raw().to_le_bytes());
+            out.extend_from_slice(&nav.raw().to_le_bytes());
+            out.push(pointer.as_byte());
+            write_f32(&mut out, *x);
+            write_f32(&mut out, *y);
+            write_f32(&mut out, *dx);
+            write_f32(&mut out, *dy);
+            out.push(*button);
+            out.push(*click_count);
+            out.push(*modifiers);
+        }
+        KernelToRenderer::Key {
+            view,
+            nav,
+            key,
+            name,
+            code,
+            text,
+            modifiers,
+            repeat,
+        } => {
+            out.push(17);
+            out.extend_from_slice(&view.raw().to_le_bytes());
+            out.extend_from_slice(&nav.raw().to_le_bytes());
+            out.push(key.as_byte());
+            write_str(&mut out, name)?;
+            write_str(&mut out, code)?;
+            write_str(&mut out, text)?;
+            out.push(*modifiers);
+            out.push(u8::from(*repeat));
+        }
+        KernelToRenderer::Ime {
+            view,
+            nav,
+            ime,
+            text,
+        } => {
+            out.push(18);
+            out.extend_from_slice(&view.raw().to_le_bytes());
+            out.extend_from_slice(&nav.raw().to_le_bytes());
+            out.push(ime.as_byte());
+            write_str(&mut out, text)?;
+        }
     }
 
     if out.len() > MAX_MESSAGE_BYTES {
@@ -687,6 +1007,7 @@ pub fn encode_kernel_message(msg: &KernelToRenderer) -> Result<Vec<u8>, WireErro
 ///
 /// # Errors
 /// Returns [`WireError`] on any malformed, truncated, or oversized input.
+#[allow(clippy::too_many_lines)]
 pub fn decode_kernel_message(bytes: &[u8]) -> Result<KernelToRenderer, WireError> {
     let (tag, mut reader) = Reader::begin(bytes, &KERNEL_HANDSHAKE_TAGS)?;
     let msg = match tag {
@@ -750,6 +1071,54 @@ pub fn decode_kernel_message(bytes: &[u8]) -> Result<KernelToRenderer, WireError
         },
         11 => KernelToRenderer::Shutdown {
             reason: decode_shutdown_reason(reader.read_u8()?)?,
+        },
+        12 => KernelToRenderer::Eval {
+            view: decode_view(reader.read_u64()?)?,
+            nav: NavId::new(reader.read_u64()?),
+            task: decode_task(reader.read_u64()?)?,
+            expr: reader.read_blob_str(MAX_EXPR_BYTES)?.to_owned(),
+        },
+        13 => KernelToRenderer::HitTest {
+            view: decode_view(reader.read_u64()?)?,
+            nav: NavId::new(reader.read_u64()?),
+            x: reader.read_f32()?,
+            y: reader.read_f32()?,
+        },
+        14 => KernelToRenderer::Focusables {
+            view: decode_view(reader.read_u64()?)?,
+            nav: NavId::new(reader.read_u64()?),
+        },
+        15 => KernelToRenderer::VisibleText {
+            view: decode_view(reader.read_u64()?)?,
+            nav: NavId::new(reader.read_u64()?),
+        },
+        16 => KernelToRenderer::Pointer {
+            view: decode_view(reader.read_u64()?)?,
+            nav: NavId::new(reader.read_u64()?),
+            pointer: decode_pointer_kind(reader.read_u8()?)?,
+            x: reader.read_f32()?,
+            y: reader.read_f32()?,
+            dx: reader.read_f32()?,
+            dy: reader.read_f32()?,
+            button: reader.read_u8()?,
+            click_count: reader.read_u8()?,
+            modifiers: reader.read_u8()?,
+        },
+        17 => KernelToRenderer::Key {
+            view: decode_view(reader.read_u64()?)?,
+            nav: NavId::new(reader.read_u64()?),
+            key: decode_key_kind(reader.read_u8()?)?,
+            name: reader.read_str()?.to_owned(),
+            code: reader.read_str()?.to_owned(),
+            text: reader.read_str()?.to_owned(),
+            modifiers: reader.read_u8()?,
+            repeat: reader.read_bool()?,
+        },
+        18 => KernelToRenderer::Ime {
+            view: decode_view(reader.read_u64()?)?,
+            nav: NavId::new(reader.read_u64()?),
+            ime: decode_ime_kind(reader.read_u8()?)?,
+            text: reader.read_str()?.to_owned(),
         },
         other => return Err(WireError::UnknownTag(other)),
     };
@@ -886,6 +1255,75 @@ pub fn encode_renderer_message(msg: &RendererToKernel) -> Result<Vec<u8>, WireEr
             out.push(12);
             out.push(reason.as_byte());
         }
+        RendererToKernel::EvalDone {
+            view,
+            nav,
+            task,
+            dom_mutations,
+            painted,
+            value,
+        } => {
+            out.push(13);
+            out.extend_from_slice(&view.raw().to_le_bytes());
+            out.extend_from_slice(&nav.raw().to_le_bytes());
+            out.extend_from_slice(&task.raw().to_le_bytes());
+            out.extend_from_slice(&dom_mutations.to_le_bytes());
+            out.push(u8::from(*painted));
+            write_blob(&mut out, value.as_bytes(), MAX_EXPR_BYTES)?;
+        }
+        RendererToKernel::HitTestDone {
+            view,
+            nav,
+            found,
+            tag,
+            dom_id,
+            href,
+            x,
+            y,
+            width,
+            height,
+        } => {
+            out.push(14);
+            out.extend_from_slice(&view.raw().to_le_bytes());
+            out.extend_from_slice(&nav.raw().to_le_bytes());
+            out.push(u8::from(*found));
+            write_str(&mut out, tag)?;
+            write_str(&mut out, dom_id)?;
+            write_str(&mut out, href)?;
+            write_f32(&mut out, *x);
+            write_f32(&mut out, *y);
+            write_f32(&mut out, *width);
+            write_f32(&mut out, *height);
+        }
+        RendererToKernel::FocusablesDone { view, nav, stops } => {
+            out.push(15);
+            out.extend_from_slice(&view.raw().to_le_bytes());
+            out.extend_from_slice(&nav.raw().to_le_bytes());
+            let count = u16::try_from(stops.len()).map_err(|_| WireError::BlobTooLong)?;
+            out.extend_from_slice(&count.to_le_bytes());
+            for (local, description) in stops {
+                out.extend_from_slice(&local.to_le_bytes());
+                write_str(&mut out, description)?;
+            }
+        }
+        RendererToKernel::VisibleTextDone { view, nav, text } => {
+            out.push(16);
+            out.extend_from_slice(&view.raw().to_le_bytes());
+            out.extend_from_slice(&nav.raw().to_le_bytes());
+            write_blob(&mut out, text.as_bytes(), MAX_EXPR_BYTES)?;
+        }
+        RendererToKernel::InputDone {
+            view,
+            nav,
+            changed,
+            painted,
+        } => {
+            out.push(17);
+            out.extend_from_slice(&view.raw().to_le_bytes());
+            out.extend_from_slice(&nav.raw().to_le_bytes());
+            out.push(u8::from(*changed));
+            out.push(u8::from(*painted));
+        }
     }
 
     if out.len() > MAX_MESSAGE_BYTES {
@@ -898,6 +1336,7 @@ pub fn encode_renderer_message(msg: &RendererToKernel) -> Result<Vec<u8>, WireEr
 ///
 /// # Errors
 /// Returns [`WireError`] on any malformed, truncated, or oversized input.
+#[allow(clippy::too_many_lines)]
 pub fn decode_renderer_message(bytes: &[u8]) -> Result<RendererToKernel, WireError> {
     let (tag, mut reader) = Reader::begin(bytes, &RENDERER_HANDSHAKE_TAGS)?;
     let msg = match tag {
@@ -969,6 +1408,47 @@ pub fn decode_renderer_message(bytes: &[u8]) -> Result<RendererToKernel, WireErr
         12 => RendererToKernel::ShuttingDown {
             reason: decode_shutdown_reason(reader.read_u8()?)?,
         },
+        13 => RendererToKernel::EvalDone {
+            view: decode_view(reader.read_u64()?)?,
+            nav: NavId::new(reader.read_u64()?),
+            task: decode_task(reader.read_u64()?)?,
+            dom_mutations: reader.read_u32()?,
+            painted: reader.read_bool()?,
+            value: reader.read_blob_str(MAX_EXPR_BYTES)?.to_owned(),
+        },
+        14 => RendererToKernel::HitTestDone {
+            view: decode_view(reader.read_u64()?)?,
+            nav: NavId::new(reader.read_u64()?),
+            found: reader.read_bool()?,
+            tag: reader.read_str()?.to_owned(),
+            dom_id: reader.read_str()?.to_owned(),
+            href: reader.read_str()?.to_owned(),
+            x: reader.read_f32()?,
+            y: reader.read_f32()?,
+            width: reader.read_f32()?,
+            height: reader.read_f32()?,
+        },
+        15 => {
+            let view = decode_view(reader.read_u64()?)?;
+            let nav = NavId::new(reader.read_u64()?);
+            let count = usize::from(reader.read_u16()?);
+            let mut stops = Vec::with_capacity(count);
+            for _ in 0..count {
+                stops.push((reader.read_u32()?, reader.read_str()?.to_owned()));
+            }
+            RendererToKernel::FocusablesDone { view, nav, stops }
+        }
+        16 => RendererToKernel::VisibleTextDone {
+            view: decode_view(reader.read_u64()?)?,
+            nav: NavId::new(reader.read_u64()?),
+            text: reader.read_blob_str(MAX_EXPR_BYTES)?.to_owned(),
+        },
+        17 => RendererToKernel::InputDone {
+            view: decode_view(reader.read_u64()?)?,
+            nav: NavId::new(reader.read_u64()?),
+            changed: reader.read_bool()?,
+            painted: reader.read_bool()?,
+        },
         other => return Err(WireError::UnknownTag(other)),
     };
     reader.finish()?;
@@ -979,6 +1459,37 @@ pub fn decode_renderer_message(bytes: &[u8]) -> Result<RendererToKernel, WireErr
         } if min_version > max_version => Err(WireError::EmptyVersionRange),
         _ => Ok(msg),
     }
+}
+
+fn decode_pointer_kind(byte: u8) -> Result<PointerKind, WireError> {
+    match byte {
+        0 => Ok(PointerKind::Down),
+        1 => Ok(PointerKind::Up),
+        2 => Ok(PointerKind::Move),
+        3 => Ok(PointerKind::Wheel),
+        other => Err(WireError::UnknownVariant(other)),
+    }
+}
+
+fn decode_key_kind(byte: u8) -> Result<KeyKind, WireError> {
+    match byte {
+        0 => Ok(KeyKind::Down),
+        1 => Ok(KeyKind::Up),
+        other => Err(WireError::UnknownVariant(other)),
+    }
+}
+
+fn decode_ime_kind(byte: u8) -> Result<ImeKind, WireError> {
+    match byte {
+        0 => Ok(ImeKind::Preedit),
+        1 => Ok(ImeKind::Commit),
+        2 => Ok(ImeKind::Cancel),
+        other => Err(WireError::UnknownVariant(other)),
+    }
+}
+
+fn write_f32(out: &mut Vec<u8>, value: f32) {
+    out.extend_from_slice(&value.to_bits().to_le_bytes());
 }
 
 fn decode_view(raw: u64) -> Result<ViewId, WireError> {
@@ -1014,6 +1525,7 @@ fn decode_error_code(byte: u8) -> Result<ErrorCode, WireError> {
         6 => Ok(ErrorCode::PayloadTooLarge),
         7 => Ok(ErrorCode::Cancelled),
         8 => Ok(ErrorCode::QueueFull),
+        9 => Ok(ErrorCode::StaleGeneration),
         other => Err(WireError::UnknownVariant(other)),
     }
 }
@@ -1133,6 +1645,10 @@ impl<'a> Reader<'a> {
     fn read_u32(&mut self) -> Result<u32, WireError> {
         let s = self.take(4)?;
         Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    }
+
+    fn read_f32(&mut self) -> Result<f32, WireError> {
+        Ok(f32::from_bits(self.read_u32()?))
     }
 
     fn read_i32(&mut self) -> Result<i32, WireError> {
@@ -1395,6 +1911,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn kernel_messages_round_trip() -> Result<(), Box<dyn std::error::Error>> {
         let samples = [
             KernelToRenderer::Hello {
@@ -1446,6 +1963,54 @@ mod tests {
             KernelToRenderer::Shutdown {
                 reason: ShutdownReason::Restart,
             },
+            KernelToRenderer::Eval {
+                view: view()?,
+                nav: NavId::new(3),
+                task: task()?,
+                expr: "document.title".to_owned(),
+            },
+            KernelToRenderer::HitTest {
+                view: view()?,
+                nav: NavId::new(3),
+                x: 12.5,
+                y: -3.25,
+            },
+            KernelToRenderer::Focusables {
+                view: view()?,
+                nav: NavId::new(3),
+            },
+            KernelToRenderer::VisibleText {
+                view: view()?,
+                nav: NavId::new(3),
+            },
+            KernelToRenderer::Pointer {
+                view: view()?,
+                nav: NavId::new(3),
+                pointer: PointerKind::Wheel,
+                x: 1.0,
+                y: 2.0,
+                dx: 0.0,
+                dy: -40.0,
+                button: 0,
+                click_count: 1,
+                modifiers: 8,
+            },
+            KernelToRenderer::Key {
+                view: view()?,
+                nav: NavId::new(3),
+                key: KeyKind::Down,
+                name: "a".to_owned(),
+                code: "KeyA".to_owned(),
+                text: "a".to_owned(),
+                modifiers: 0,
+                repeat: false,
+            },
+            KernelToRenderer::Ime {
+                view: view()?,
+                nav: NavId::new(3),
+                ime: ImeKind::Commit,
+                text: "日本".to_owned(),
+            },
         ];
 
         for msg in samples {
@@ -1457,6 +2022,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn renderer_messages_round_trip() -> Result<(), Box<dyn std::error::Error>> {
         let samples = vec![
             RendererToKernel::HelloAck {
@@ -1513,6 +2079,42 @@ mod tests {
             RendererToKernel::Pong { nonce: 99 },
             RendererToKernel::ShuttingDown {
                 reason: ShutdownReason::ParentExit,
+            },
+            RendererToKernel::EvalDone {
+                view: view()?,
+                nav: NavId::new(1),
+                task: task()?,
+                dom_mutations: 2,
+                painted: true,
+                value: "Example".to_owned(),
+            },
+            RendererToKernel::HitTestDone {
+                view: view()?,
+                nav: NavId::new(1),
+                found: true,
+                tag: "a".to_owned(),
+                dom_id: "next".to_owned(),
+                href: "https://example.org/".to_owned(),
+                x: 1.0,
+                y: 2.0,
+                width: 30.0,
+                height: 12.0,
+            },
+            RendererToKernel::FocusablesDone {
+                view: view()?,
+                nav: NavId::new(1),
+                stops: vec![(1, "a#next".to_owned()), (2, "input#q".to_owned())],
+            },
+            RendererToKernel::VisibleTextDone {
+                view: view()?,
+                nav: NavId::new(1),
+                text: "hello".to_owned(),
+            },
+            RendererToKernel::InputDone {
+                view: view()?,
+                nav: NavId::new(1),
+                changed: true,
+                painted: false,
             },
         ];
 

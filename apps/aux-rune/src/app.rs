@@ -26,6 +26,9 @@ pub struct App {
     scale: f64,
     driver: Driver,
     status: String,
+    refresh_hz: u32,
+    last_frame_us: u64,
+    poll_intervals: Vec<u64>,
     attach_errors: u64,
     paints: u64,
     idle_frames: u64,
@@ -46,6 +49,9 @@ impl App {
             scale: 2.0,
             driver: Driver::new(),
             status: "starting".to_owned(),
+            refresh_hz: 60,
+            last_frame_us: 0,
+            poll_intervals: Vec::new(),
             attach_errors: 0,
             paints: 0,
             idle_frames: 0,
@@ -111,7 +117,15 @@ impl App {
 
     /// Runs one frame.
     pub fn pump(&mut self, tx: &mut Tx) -> bool {
+        let now = crate::timing::now_us();
+        if self.last_frame_us != 0 {
+            self.poll_intervals.push(now.saturating_sub(self.last_frame_us));
+        }
+        self.last_frame_us = now;
         self.frames = self.frames.saturating_add(1);
+        if let Some((class, at)) = crate::page_view::take_input() {
+            self.shell.note_input(class, at);
+        }
         self.read_focus(tx);
         let mut driver = std::mem::take(&mut self.driver);
         driver.step(self, tx);
@@ -133,6 +147,12 @@ impl App {
             self.idle_frames = self.idle_frames.saturating_add(1);
         }
         stepped.dirty
+    }
+
+    /// Whether the scenario has finished.
+    #[must_use]
+    pub fn driver_finished(&self) -> bool {
+        self.driver.finished()
     }
 
     /// Whether the loop should keep running rather than rest.
@@ -253,6 +273,10 @@ impl App {
                         if let Some(window) = attachment.window() {
                             crate::host::make_key(window);
                             let _ = crate::host::set_backing_scale(window, scale);
+                            if let Some(hz) = crate::host::refresh_hz(window) {
+                                self.shell.set_refresh_us(1_000_000 / u64::from(hz));
+                                self.refresh_hz = hz;
+                            }
                         }
                         if let Some(content) =
                             self.shell.pane(tab).map(|pane| pane.content().clone())
@@ -322,6 +346,19 @@ impl App {
         ))
     }
 
+    /// Poll-loop interval percentiles `(p50, p99, samples)` in microseconds.
+    #[must_use]
+    pub fn poll_pacing(&self) -> (u64, u64, usize) {
+        let (p50, p99, _max) = crate::timing::percentiles(&self.poll_intervals).unwrap_or((0, 0, 0));
+        (p50, p99, self.poll_intervals.len())
+    }
+
+    /// Display refresh rate in hertz as the window reported it.
+    #[must_use]
+    pub fn refresh_hz(&self) -> u32 {
+        self.refresh_hz
+    }
+
     /// The backing scale in force.
     #[must_use]
     pub fn scale(&self) -> f64 {
@@ -329,11 +366,30 @@ impl App {
     }
 
     /// Types `text` into the focused target through AppKit.
+    ///
+    /// The arrival timestamp is taken here, before the synthetic event is built, so the chrome
+    /// latency receipt measures the same span Q does: event in, frame out.
     pub fn type_text(&mut self, text: &str) -> u32 {
+        let field_first = self.shell.field_focused();
+        let mut typed = 0_u32;
+        for character in text.chars() {
+            if field_first {
+                self.shell.note_chrome_input(crate::timing::now_us());
+            }
+            let mut buffer = [0_u8; 4];
+            typed = typed.saturating_add(self.type_one(character.encode_utf8(&mut buffer)));
+            let _ = buffer;
+        }
+        typed
+    }
+
+    fn type_one(&mut self, character: &str) -> u32 {
         let Some(tab) = self.shell.active() else {
             return 0;
         };
-        self.attachments.get(&tab).map_or(0, |a| a.type_text(text))
+        self.attachments
+            .get(&tab)
+            .map_or(0, |attachment| attachment.type_text(character))
     }
 
     /// Presses Return through AppKit (native key path, for the page).
@@ -341,7 +397,19 @@ impl App {
         let Some(tab) = self.shell.active() else {
             return false;
         };
+        if self.shell.field_focused() {
+            self.shell.note_chrome_input(crate::timing::now_us());
+        }
         self.attachments.get(&tab).is_some_and(|a| a.press_return())
+    }
+
+    /// Sends one key to the field, timestamping the arrival first.
+    pub fn send_field_key(&mut self, tx: &mut Tx, character: char) {
+        self.shell.note_chrome_input(crate::timing::now_us());
+        tx.send_key(rune::KeyEvent {
+            key: rune::Key::Text(character.to_string()),
+            mods: rune::Mods::default(),
+        });
     }
 
     /// Focuses the address field, handing AppKit's responder back from the page first.

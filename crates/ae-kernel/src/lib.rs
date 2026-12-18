@@ -17,9 +17,9 @@ use std::time::{Duration, Instant};
 use ae_base::{CapabilityToken, ProcessId, SiteKey, StoragePartitionId};
 use ae_ipc::{IpcError, KernelChannel, RendererChannel, channel_pair};
 use ae_ipc_schema::{
-    DamageRect, ErrorCode, FrameSeq, KernelToRenderer, MAX_FRAME_BYTES, NavId,
-    PROTOCOL_MAX_VERSION, PROTOCOL_MIN_VERSION, RendererToKernel, ShutdownReason, TaskId, ViewId,
-    negotiate_version,
+    DamageRect, ErrorCode, FrameSeq, ImeKind, KernelToRenderer, KeyKind, MAX_FRAME_BYTES, NavId,
+    PROTOCOL_MAX_VERSION, PROTOCOL_MIN_VERSION, PointerKind, RendererToKernel, ShutdownReason,
+    TaskId, ViewId, negotiate_version,
 };
 use ae_sandbox::{SandboxError, SandboxProfile, SandboxedChild, spawn_sandboxed_child};
 use ae_url::UrlError;
@@ -75,6 +75,8 @@ pub enum KernelError {
     Inbound(&'static str),
     /// A frame arrived for a retired generation, navigation or sequence.
     Stale(StaleReason),
+    /// The same navigation committed twice in one generation.
+    DuplicateCommit,
     /// The renderer reported a typed failure.
     Renderer {
         /// Reported code.
@@ -113,6 +115,7 @@ impl fmt::Display for KernelError {
             Self::Exited => f.write_str("renderer exited"),
             Self::Inbound(what) => write!(f, "invalid inbound frame: {what}"),
             Self::Stale(why) => write!(f, "stale frame: {}", why.as_str()),
+            Self::DuplicateCommit => f.write_str("navigation committed twice"),
             Self::Renderer { code, detail } => write!(f, "renderer error {code:?}: {detail}"),
             Self::Isolation(err) => write!(f, "site isolation error: {err}"),
             Self::Frame(err) => write!(f, "frame tree error: {err}"),
@@ -141,6 +144,7 @@ impl std::error::Error for KernelError {
             | Self::Exited
             | Self::Inbound(_)
             | Self::Stale(_)
+            | Self::DuplicateCommit
             | Self::Renderer { .. }
             | Self::MissingProcess(_)
             | Self::MissingView => None,
@@ -214,6 +218,30 @@ pub enum Reply {
     Failed {
         code: ErrorCode,
         detail: String,
+    },
+    EvalDone {
+        task: TaskId,
+        dom_mutations: u32,
+        painted: bool,
+        value: String,
+        frame: Option<InboundFrame>,
+    },
+    HitTestDone {
+        found: bool,
+        tag: String,
+        dom_id: String,
+        href: String,
+        bounds: (f32, f32, f32, f32),
+    },
+    FocusablesDone {
+        stops: Vec<(u32, String)>,
+    },
+    VisibleTextDone {
+        text: String,
+    },
+    InputDone {
+        changed: bool,
+        painted: bool,
     },
     Pong,
     SiteAssigned,
@@ -390,6 +418,159 @@ impl RendererHandle {
         self.exchange(deadline, &Expect::view(view, nav))
     }
 
+    /// Evaluates an expression in the page realm.
+    ///
+    /// # Errors
+    /// See [`Self::load_document`].
+    pub fn eval(
+        &mut self,
+        view: ViewId,
+        nav: NavId,
+        task: TaskId,
+        expr: &str,
+        deadline: Duration,
+    ) -> Result<Reply, KernelError> {
+        self.channel.send(&KernelToRenderer::Eval {
+            view,
+            nav,
+            task,
+            expr: expr.to_owned(),
+        })?;
+        self.exchange(deadline, &Expect::view(view, nav))
+    }
+
+    /// Hit-tests a viewport point.
+    ///
+    /// # Errors
+    /// See [`Self::load_document`].
+    pub fn hit_test(
+        &mut self,
+        view: ViewId,
+        nav: NavId,
+        x: f32,
+        y: f32,
+        deadline: Duration,
+    ) -> Result<Reply, KernelError> {
+        self.channel
+            .send(&KernelToRenderer::HitTest { view, nav, x, y })?;
+        self.exchange(deadline, &Expect::view(view, nav))
+    }
+
+    /// Lists the document's focus stops.
+    ///
+    /// # Errors
+    /// See [`Self::load_document`].
+    pub fn focusables(
+        &mut self,
+        view: ViewId,
+        nav: NavId,
+        deadline: Duration,
+    ) -> Result<Reply, KernelError> {
+        self.channel
+            .send(&KernelToRenderer::Focusables { view, nav })?;
+        self.exchange(deadline, &Expect::view(view, nav))
+    }
+
+    /// Returns the page's rendered text.
+    ///
+    /// # Errors
+    /// See [`Self::load_document`].
+    pub fn visible_text(
+        &mut self,
+        view: ViewId,
+        nav: NavId,
+        deadline: Duration,
+    ) -> Result<Reply, KernelError> {
+        self.channel
+            .send(&KernelToRenderer::VisibleText { view, nav })?;
+        self.exchange(deadline, &Expect::view(view, nav))
+    }
+
+    /// Dispatches a pointer event.
+    ///
+    /// # Errors
+    /// See [`Self::load_document`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn pointer(
+        &mut self,
+        view: ViewId,
+        nav: NavId,
+        pointer: PointerKind,
+        x: f32,
+        y: f32,
+        dx: f32,
+        dy: f32,
+        button: u8,
+        click_count: u8,
+        modifiers: u8,
+        deadline: Duration,
+    ) -> Result<Reply, KernelError> {
+        self.channel.send(&KernelToRenderer::Pointer {
+            view,
+            nav,
+            pointer,
+            x,
+            y,
+            dx,
+            dy,
+            button,
+            click_count,
+            modifiers,
+        })?;
+        self.exchange(deadline, &Expect::view(view, nav))
+    }
+
+    /// Dispatches a key transition.
+    ///
+    /// # Errors
+    /// See [`Self::load_document`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn key(
+        &mut self,
+        view: ViewId,
+        nav: NavId,
+        key: KeyKind,
+        name: &str,
+        code: &str,
+        text: &str,
+        modifiers: u8,
+        repeat: bool,
+        deadline: Duration,
+    ) -> Result<Reply, KernelError> {
+        self.channel.send(&KernelToRenderer::Key {
+            view,
+            nav,
+            key,
+            name: name.to_owned(),
+            code: code.to_owned(),
+            text: text.to_owned(),
+            modifiers,
+            repeat,
+        })?;
+        self.exchange(deadline, &Expect::view(view, nav))
+    }
+
+    /// Advances an IME composition.
+    ///
+    /// # Errors
+    /// See [`Self::load_document`].
+    pub fn ime(
+        &mut self,
+        view: ViewId,
+        nav: NavId,
+        ime: ImeKind,
+        text: &str,
+        deadline: Duration,
+    ) -> Result<Reply, KernelError> {
+        self.channel.send(&KernelToRenderer::Ime {
+            view,
+            nav,
+            ime,
+            text: text.to_owned(),
+        })?;
+        self.exchange(deadline, &Expect::view(view, nav))
+    }
+
     /// Cancels a task without waiting for its outcome.
     ///
     /// # Errors
@@ -443,6 +624,22 @@ impl RendererHandle {
                         frame: Some(frame),
                     })
                 }
+                Reply::EvalDone {
+                    task,
+                    dom_mutations,
+                    painted: true,
+                    value,
+                    frame: None,
+                } => {
+                    let frame = self.read_frame(remaining, expect)?;
+                    Ok(Reply::EvalDone {
+                        task,
+                        dom_mutations,
+                        painted: true,
+                        value,
+                        frame: Some(frame),
+                    })
+                }
                 other => Ok(other),
             }
         })
@@ -450,6 +647,7 @@ impl RendererHandle {
 
     /// Reads until a non-frame terminal message arrives.
     #[allow(clippy::never_loop)]
+    #[allow(clippy::too_many_lines)]
     fn read_terminal(&mut self, deadline: Duration, expect: &Expect) -> Result<Reply, KernelError> {
         let started = Instant::now();
         loop {
@@ -460,6 +658,61 @@ impl RendererHandle {
             let message = self.channel.recv_within(remaining)?;
             match message {
                 RendererToKernel::SiteAssigned { .. } => return Ok(Reply::SiteAssigned),
+                RendererToKernel::EvalDone {
+                    view,
+                    task,
+                    dom_mutations,
+                    painted,
+                    value,
+                    ..
+                } => {
+                    Self::check_view(expect, view)?;
+                    return Ok(Reply::EvalDone {
+                        task,
+                        dom_mutations,
+                        painted,
+                        value,
+                        frame: None,
+                    });
+                }
+                RendererToKernel::HitTestDone {
+                    view,
+                    found,
+                    tag,
+                    dom_id,
+                    href,
+                    x,
+                    y,
+                    width,
+                    height,
+                    ..
+                } => {
+                    Self::check_view(expect, view)?;
+                    return Ok(Reply::HitTestDone {
+                        found,
+                        tag,
+                        dom_id,
+                        href,
+                        bounds: (x, y, width, height),
+                    });
+                }
+                RendererToKernel::FocusablesDone { view, stops, .. } => {
+                    Self::check_view(expect, view)?;
+                    return Ok(Reply::FocusablesDone { stops });
+                }
+                RendererToKernel::VisibleTextDone { view, text, .. } => {
+                    Self::check_view(expect, view)?;
+                    return Ok(Reply::VisibleTextDone { text });
+                }
+                RendererToKernel::InputDone {
+                    view,
+                    changed,
+                    painted,
+                    ..
+                } => {
+                    Self::check_view(expect, view)?;
+                    return Ok(Reply::InputDone { changed, painted });
+                }
                 RendererToKernel::Pong { .. } => return Ok(Reply::Pong),
                 RendererToKernel::ShuttingDown { .. } => return Ok(Reply::ShuttingDown),
                 RendererToKernel::Cancelled { .. } => return Ok(Reply::Cancelled),
@@ -637,6 +890,19 @@ impl RendererHandle {
     }
 
     #[allow(clippy::unused_self)]
+    /// Reads the frame that follows a terminal reply.
+    ///
+    /// # Errors
+    /// Returns [`KernelError`] on transport failure or a malformed frame.
+    pub fn read_following_frame(
+        &mut self,
+        view: ViewId,
+        nav: NavId,
+        deadline: Duration,
+    ) -> Result<InboundFrame, KernelError> {
+        self.read_frame(deadline, &Expect::view(view, nav))
+    }
+
     /// Consumes one expired reply, discarding its frame, if anything is queued.
     ///
     /// # Errors
@@ -1014,8 +1280,28 @@ impl RendererPool {
     }
 }
 
+/// Answers a stale generation the way a real child does, returning whether the
+/// worker should keep running.
+fn stub_matches(
+    current: Option<&(ViewId, NavId)>,
+    view: ViewId,
+    nav: NavId,
+    channel: &mut RendererChannel,
+) -> bool {
+    if current == Some(&(view, nav)) {
+        return true;
+    }
+    channel
+        .send(&RendererToKernel::Error {
+            code: ErrorCode::StaleGeneration,
+            detail: "stub stale".to_owned(),
+        })
+        .is_ok()
+}
+
 /// In-process peer used by the socket-worker backend. Speaks the same protocol,
 /// including negotiation, but performs no document work.
+#[allow(clippy::too_many_lines)]
 fn run_socket_renderer_worker(mut channel: RendererChannel) -> bool {
     let accepted = match channel.recv() {
         Ok(KernelToRenderer::Hello {
@@ -1066,8 +1352,42 @@ fn run_socket_renderer_worker(mut channel: RendererChannel) -> bool {
     }
 
     let mut locked_site: Option<SiteKey> = None;
+    // The worker is a document-free stub: it answers every query so kernel
+    // paths can be tested without a sandboxed binary, and it still enforces the
+    // generation check a real child enforces.
+    let mut current: Option<(ViewId, NavId)> = None;
+    let mut seq = 0_u64;
+    let mut stub_frame = |channel: &mut RendererChannel, view: ViewId, nav: NavId| -> bool {
+        seq = seq.saturating_add(1);
+        let Some(frame) = FrameSeq::new(seq.max(1)) else {
+            return false;
+        };
+        channel
+            .send(&RendererToKernel::FrameHeader {
+                view,
+                nav,
+                frame,
+                width: 2,
+                height: 2,
+                stride: 8,
+                format: ae_ipc_schema::PixelFormat::Rgba8,
+                total_bytes: 16,
+                chunks: 1,
+                damage: DamageRect::full(2, 2),
+                paint_kind: 1,
+            })
+            .and_then(|()| {
+                channel.send(&RendererToKernel::FrameChunk {
+                    view,
+                    frame,
+                    index: 0,
+                    bytes: vec![9; 16],
+                })
+            })
+            .is_ok()
+    };
     loop {
-        match channel.recv() {
+        let () = match channel.recv() {
             Ok(KernelToRenderer::AssignSite { site, .. }) => {
                 if locked_site.is_some() {
                     return false;
@@ -1090,9 +1410,139 @@ fn run_socket_renderer_worker(mut channel: RendererChannel) -> bool {
                     .send(&RendererToKernel::ShuttingDown { reason })
                     .is_ok();
             }
+            Ok(KernelToRenderer::LoadDocument {
+                view, nav, html, ..
+            }) => {
+                current = Some((view, nav));
+                let mutations = u32::try_from(html.matches('<').count()).unwrap_or(0);
+                if channel
+                    .send(&RendererToKernel::DocLoaded {
+                        view,
+                        nav,
+                        dom_mutations: mutations,
+                        script_errors: 0,
+                        elapsed_us: 0,
+                    })
+                    .is_err()
+                    || !stub_frame(&mut channel, view, nav)
+                {
+                    return false;
+                }
+            }
+            Ok(KernelToRenderer::Eval { view, nav, .. }) => {
+                if !stub_matches(current.as_ref(), view, nav, &mut channel) {
+                    return false;
+                }
+                if channel
+                    .send(&RendererToKernel::EvalDone {
+                        view,
+                        nav,
+                        task: TaskId::FIRST,
+                        value: "stub".to_owned(),
+                        dom_mutations: 0,
+                        painted: false,
+                    })
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+            Ok(KernelToRenderer::HitTest { view, nav, x, y }) => {
+                if !stub_matches(current.as_ref(), view, nav, &mut channel) {
+                    return false;
+                }
+                if channel
+                    .send(&RendererToKernel::HitTestDone {
+                        view,
+                        nav,
+                        found: true,
+                        tag: "a".to_owned(),
+                        dom_id: "stub".to_owned(),
+                        href: String::new(),
+                        x,
+                        y,
+                        width: 10.0,
+                        height: 10.0,
+                    })
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+            Ok(KernelToRenderer::Focusables { view, nav }) => {
+                if !stub_matches(current.as_ref(), view, nav, &mut channel) {
+                    return false;
+                }
+                if channel
+                    .send(&RendererToKernel::FocusablesDone {
+                        view,
+                        nav,
+                        stops: vec![(1, "a#stub".to_owned())],
+                    })
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+            Ok(KernelToRenderer::VisibleText { view, nav }) => {
+                if !stub_matches(current.as_ref(), view, nav, &mut channel) {
+                    return false;
+                }
+                if channel
+                    .send(&RendererToKernel::VisibleTextDone {
+                        view,
+                        nav,
+                        text: "stub text".to_owned(),
+                    })
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+            Ok(
+                KernelToRenderer::Pointer { view, nav, .. }
+                | KernelToRenderer::Key { view, nav, .. }
+                | KernelToRenderer::Ime { view, nav, .. },
+            ) => {
+                if !stub_matches(current.as_ref(), view, nav, &mut channel) {
+                    return false;
+                }
+                if channel
+                    .send(&RendererToKernel::InputDone {
+                        view,
+                        nav,
+                        changed: true,
+                        painted: false,
+                    })
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+            Ok(KernelToRenderer::Scroll { view, .. }) => {
+                let Some((_, nav)) = current else {
+                    return false;
+                };
+                if !stub_frame(&mut channel, view, nav) {
+                    return false;
+                }
+            }
+            Ok(KernelToRenderer::Tick { view, task, .. }) => {
+                if channel
+                    .send(&RendererToKernel::TickDone {
+                        view,
+                        task,
+                        dom_mutations: 0,
+                        painted: false,
+                    })
+                    .is_err()
+                {
+                    return false;
+                }
+            }
             Ok(_) => {}
             Err(_) => return false,
-        }
+        };
     }
 }
 

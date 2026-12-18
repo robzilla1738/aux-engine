@@ -1132,3 +1132,68 @@ fn tier2_array_length_and_elements_read_natively() -> Test {
     assert_eq!(outcome.value, "undefined");
     Ok(())
 }
+
+#[test]
+fn tier2_negated_bigint_operand_completes_natively() -> Test {
+    // A BigInt negation is a single exact operation, but it is not an int32.
+    // The region proves the operand is *numeric* (`Guard::Numeric`) and the
+    // runtime negates it in its own type, so the case finishes natively
+    // instead of deoptimizing on the int32 guard.
+    for (source, expected) in [
+        ("function f(x) { return -x; } String(f(1n))", "-1"),
+        ("function f(x) { return -x; } String(f(0n))", "0"),
+        ("function f(x) { return -x; } String(f(-7n))", "7"),
+        ("function f(x) { return -x; } String(f(0x1234n))", "-4660"),
+        ("function f(x) { return -x; } String(f(BigInt(9)))", "-9"),
+    ] {
+        let run = tier2_run(source, Tier1Options::default())?;
+        assert!(run.completed >= 1, "{source}: {run:?}");
+        assert!(run.bailouts.is_empty(), "{source}: {:?}", run.bailouts);
+        let outcome = run.outcome?;
+        assert_eq!(outcome, tier0(source)?, "{source}");
+        assert_eq!(outcome.value, expected, "{source}");
+    }
+    Ok(())
+}
+
+#[test]
+fn tier2_negated_double_operand_keeps_ieee_signs() -> Test {
+    // The same template covers a runtime binary64 operand: `-x` is exact for
+    // every double, including `-0`, `Infinity`, and a NaN payload.
+    for (source, expected) in [
+        ("function f(x) { return -x; } String(f(1.5))", "-1.5"),
+        ("function f(x) { return -x; } 1 / f(0)", "-Infinity"),
+        ("function f(x) { return -x; } String(f(-0))", "0"),
+        ("function f(x) { return -x; } String(f(Infinity))", "-Infinity"),
+        ("function f(x) { return -x; } isNaN(f(NaN)) + ''", "true"),
+    ] {
+        let run = tier2_run(source, Tier1Options::default())?;
+        assert!(run.completed >= 1, "{source}: {run:?}");
+        let outcome = run.outcome?;
+        assert_eq!(outcome, tier0(source)?, "{source}");
+        assert_eq!(outcome.value, expected, "{source}");
+    }
+    Ok(())
+}
+
+#[test]
+fn tier2_negated_non_numeric_operand_bails_before_the_coercion() -> Test {
+    // The guard proves the value is already numeric, so a String or an object
+    // operand must bail *before* `ToNumeric` (§7.1.4): Tier 0 then runs the
+    // coercion — and any `valueOf` — exactly once.
+    let source = "var calls = 0; var o = { valueOf: function () { calls += 1; return 4; } };
+        function f(x) { return -x; }
+        (f(o) + f('5') + calls) + '';";
+    let run = tier2_run(source, Tier1Options::default())?;
+    let outcome = run.outcome?;
+    assert_eq!(outcome, tier0(source)?);
+    assert_eq!(outcome.value, "1");
+    assert!(
+        run.bailouts
+            .iter()
+            .any(|b| matches!(b.reason, BailoutReason::NotNumeric { .. })),
+        "{:?}",
+        run.bailouts
+    );
+    Ok(())
+}

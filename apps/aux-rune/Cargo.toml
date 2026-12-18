@@ -46,9 +46,9 @@ reduced = [
 ]
 
 [dependencies]
-# Contract 2 / ABI 3 is in flight on the sdk-contracts worktree; switch back to
-# "../../crates/ae-embed" once it lands on main.
-ae-embed = { path = "../../crates/ae-embed" }
+# Contract 2 / ABI 3 is not on main yet (main is contract 1 / ABI 2); it lives on the
+# sdk-contracts worktree. Switch back to "../../crates/ae-embed" once that lands.
+ae-embed = { path = "../../worktrees/sdk-contracts/crates/ae-embed" }
 rune = { git = "https://github.com/anomalyco/rune", rev = "4c14c01bdb1f54414f6956e2702d1a62677fbc49", default-features = false }
 
 [dev-dependencies]

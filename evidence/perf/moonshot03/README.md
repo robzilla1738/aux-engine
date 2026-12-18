@@ -12,11 +12,17 @@ concurrent rebuild invalidated half of the first baseline run.
 | `VERDICT.md` | Verdict template per milestone, thresholds copied from the plan, status filled from `verdict-state.json`. |
 | `conditions.json` | Frozen machine, display, refresh, power and thermal conditions. Every run asserts them. |
 | `DISPLAY.json` | Present-interval analysis, plus why a scripted scroll cannot yet judge a 60 Hz cadence. |
-| `cpu-trace-2-subset-qualification.json` | Real qualification run on two scenarios where the display and input gates now have numbers (`AUDIT.md` §6). Both fail. |
+| `cpu-trace-2-subset-qualification.json` | Pre-extraction qualification run where the display and input gates first had numbers. Both fail. |
+| `post-extraction2-subset-qualification.json` | The same two scenarios on the current pair. Both still fail, on-time unchanged. |
+| `endurance/` | Endurance scaffold runs; the first dies at the third `open_tab` (surface generation collision). |
 | `bin/pre-extraction-bf724ff7aee7/` | Pinned pair for the architecture "before" run. |
-| `bin/cpu-trace-2-bf724ff7aee7-102836/` | Pinned current pair; every §8 number came from it. |
+| `bin/cpu-trace-2-bf724ff7aee7-102836/` | Pinned pair for the pre-extraction `cpu-trace@2` run. |
+| `bin/post-extraction2-000551/` | Pinned current pair; every §9.1/§9.3 number came from it. |
+| `bin/post-extraction-e976761884b0/` | The earlier post-extraction pair that presented one frame then froze (§9.2). |
 | `baseline/pre-extraction-bf724ff7aee7/` | Run A: per-trial raw samples, host traces, frozen traces, window captures. |
-| `baseline/cpu-trace-2-bf724ff7aee7/` | Run B (current): same shape, 0 failed trials. |
+| `baseline/cpu-trace-2-bf724ff7aee7/` | Run B: same shape, 0 failed trials, still pre-extraction. |
+| `baseline/post-extraction2-000551/` | Run C (current): 0 failed trials, presentation restored. |
+| `baseline/post-extraction-e976761884b0/` | Run C0: 0 failed trials, one frame per run. |
 | `negatives/<sha>-<stamp>/` | Negative-test runs, including the forced-kill early-exit variant. |
 | `negatives/SELF-TEST.txt` | 12/12 detector self-test log. |
 

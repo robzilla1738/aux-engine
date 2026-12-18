@@ -33,6 +33,27 @@ thread_local! {
     static KEY_DOWNS: Cell<u32> = const { Cell::new(0) };
     static DRAWS: Cell<u32> = const { Cell::new(0) };
     static SCREENS: RefCell<BTreeMap<usize, Screen>> = const { RefCell::new(BTreeMap::new()) };
+    /// Arrival timestamp of the last page input the view received.
+    static INPUT: Cell<Option<(InputClass, u64)>> = const { Cell::new(None) };
+}
+
+/// Which kind of page input arrived.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputClass {
+    /// A pointer gesture.
+    Pointer,
+    /// A key.
+    Key,
+}
+
+/// Timestamps one page input at arrival, before anything else happens.
+pub fn note_input(class: InputClass) {
+    INPUT.with(|cell| cell.set(Some((class, crate::timing::now_us()))));
+}
+
+/// Takes the last arrival timestamp, if one has not been consumed.
+pub fn take_input() -> Option<(InputClass, u64)> {
+    INPUT.with(|cell| cell.take())
 }
 
 /// Per-view presentation state: the frame on screen and the accessibility children.
@@ -345,12 +366,14 @@ extern "C-unwind" fn page_dealloc(this: Id, _sel: Sel) {
 /// A click focuses the page and records that the page received it; the shell learns about focus
 /// through Rune's own responder routing, not through this counter.
 extern "C-unwind" fn page_mouse_down(this: Id, _sel: Sel, _event: Id) {
+    note_input(InputClass::Pointer);
     MOUSE_DOWNS.with(|c| c.set(c.get().saturating_add(1)));
     // SAFETY: `this` is a live `NSView`; `setNeedsDisplay:` takes a `BOOL`.
     unsafe { objc::send1::<(), i8>(this, objc::set_needs_display(), YES) };
 }
 
 extern "C-unwind" fn page_key_down(this: Id, _sel: Sel, _event: Id) {
+    note_input(InputClass::Key);
     KEY_DOWNS.with(|c| c.set(c.get().saturating_add(1)));
     // SAFETY: as above.
     unsafe { objc::send1::<(), i8>(this, objc::set_needs_display(), YES) };

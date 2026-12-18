@@ -2031,10 +2031,12 @@ impl Shape {
             ae_js_vm::jit::LeafResult::Undefined
             | ae_js_vm::jit::LeafResult::Null
             | ae_js_vm::jit::LeafResult::ConstantString(_) => func.iconst(0).ok()?,
-            ae_js_vm::jit::LeafResult::Guard(_) => match ret {
-                Sym::Arg(index) => func.arg(index).ok()?,
-                _ => func.iconst(0).ok()?,
-            },
+            ae_js_vm::jit::LeafResult::Guard(_) | ae_js_vm::jit::LeafResult::NegatedGuard(_) => {
+                match ret {
+                    Sym::Arg(index) => func.arg(index).ok()?,
+                    _ => func.iconst(0).ok()?,
+                }
+            }
             ae_js_vm::jit::LeafResult::Float => self.materialize_float(&mut func, ret, &values)?,
             ae_js_vm::jit::LeafResult::Boolean => Self::materialize_int(&mut func, ret, &values)?,
             ae_js_vm::jit::LeafResult::Integer => match self.known(ret) {
@@ -4168,7 +4170,8 @@ mod tests {
                     ae_js_vm::jit::LeafResult::Undefined
                     | ae_js_vm::jit::LeafResult::Null
                     | ae_js_vm::jit::LeafResult::ConstantString(_)
-                    | ae_js_vm::jit::LeafResult::Guard(_) => {
+                    | ae_js_vm::jit::LeafResult::Guard(_)
+                    | ae_js_vm::jit::LeafResult::NegatedGuard(_) => {
                         return Err(BaselineError::Bytecode(format!(
                             "numeric expression returned non-numeric value: {source}"
                         )));

@@ -1,0 +1,11 @@
+{"reason":"site-lock","host_pid":58041,"renderer_pid":58046,"schema":"aux-engine/moonshot03-trace/1","seq":1,"t_ns":2,"node":"Q","kind":"spawn","host":"preview"}
+{"commit":"e976761884b01303831f952e371f4a83e4907a24","toolchain":"rustc 1.99.0","rune_pin":"4c14c01bdb1f54414f6956e2702d1a62677fbc49","display":"900x620","refresh_hz":120,"profile":"local-fixture-origin","schema":"aux-engine/moonshot03-trace/1","seq":2,"t_ns":1000,"node":"Q","kind":"baseline","host":"preview"}
+{"view":"view-1.1","nav":1,"cycle":1,"scale":2.0,"schema":"aux-engine/moonshot03-trace/1","seq":3,"t_ns":79000,"node":"Q","kind":"attach","host":"preview"}
+{"rss_kb":12512,"source":"ps-parent","host_pid":58041,"renderer_pid":58046,"schema":"aux-engine/moonshot03-trace/1","seq":4,"t_ns":33212458,"node":"Q","kind":"memory","host":"preview"}
+{"tree_percent":0.0,"window_seconds":0.15,"host_pid":58041,"renderer_pid":58046,"schema":"aux-engine/moonshot03-trace/1","seq":5,"t_ns":33212458,"node":"Q","kind":"cpu","host":"preview"}
+{"rss_kb":67088,"source":"ps-parent","host_pid":58041,"renderer_pid":58046,"schema":"aux-engine/moonshot03-trace/1","seq":6,"t_ns":233809542,"node":"Q","kind":"memory","host":"preview"}
+{"tree_percent":0.0,"window_seconds":0.15,"host_pid":58041,"renderer_pid":58046,"schema":"aux-engine/moonshot03-trace/1","seq":7,"t_ns":233809542,"node":"Q","kind":"cpu","host":"preview"}
+{"rss_kb":98688,"source":"ps-parent","host_pid":58041,"renderer_pid":58046,"schema":"aux-engine/moonshot03-trace/1","seq":8,"t_ns":423440167,"node":"Q","kind":"memory","host":"preview"}
+{"tree_percent":0.0,"window_seconds":0.15,"host_pid":58041,"renderer_pid":58046,"schema":"aux-engine/moonshot03-trace/1","seq":9,"t_ns":423440167,"node":"Q","kind":"cpu","host":"preview"}
+{"rss_kb":116896,"source":"ps-parent","host_pid":58041,"renderer_pid":58046,"schema":"aux-engine/moonshot03-trace/1","seq":10,"t_ns":616108958,"node":"Q","kind":"memory","host":"preview"}
+{"tree_percent":0.0,"window_seconds":0.15,"host_pid":58041,"renderer_pid":58046,"schema":"aux-engine/moonshot03-trace/1","seq":11,"t_ns":616108958,"node":"Q","kind":"cpu","host":"preview"}

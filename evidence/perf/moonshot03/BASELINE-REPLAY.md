@@ -1,14 +1,18 @@
 # Moonshot 03 baseline replay — AppKit reference host (node Q)
 
-Two runs are recorded here:
+Three runs are recorded here. **Run C is current**; A and B are historical and
+labelled pre-extraction so they cannot be mistaken for today:
 
-- **A — pre-extraction pair** (14:30Z): page work in the trusted parent, child
-  process idle. Kept for the architecture "before" side.
-- **B — `cpu-trace@2` pair** (16:30Z, current): the tree after the kernel
-  negotiation and `cpu-trace@2` landed. This is the current baseline and the one
-  `VERDICT.md` quotes. §8 carries its numbers and the measured display gates.
+- **A — pre-extraction pair** (2026-12-17 14:30Z): page work in the trusted parent,
+  child process idle.
+- **B — `cpu-trace@2`, still pre-extraction** (2026-12-17 16:30Z): protocol
+  negotiation landed, `cpu-trace@2` landed, page work still in the parent.
+- **C — post-extraction pair** (2026-12-18 06:00Z, current): the child parses,
+  owns the DOM, runs page JavaScript, styles, lays out, paints and ships
+  damage-bounded chunks; the host validates generations, reassembles and presents.
+  §8 carries its numbers and what they do and do not cover.
 
-Both runs are complete, with every raw sample kept.
+All three runs are complete, with every raw sample kept.
 
 | Item | Value |
 | --- | --- |
@@ -191,3 +195,105 @@ p95 of 38 ms in the table above is the tighter estimate for the same host.
 - `presented` is still "handed to Core Animation", never scanout.
 - Input latency starts at the pump drain, not at `NSEvent.timestamp`.
 - Cold paint is `spawn → first frame`, so it includes window and engine startup.
+
+## 9. Run C — post-extraction pair (current)
+
+The working tree moved twice while this was being measured, so C is split:
+
+- **C0** (`ae-shell 5db214ad…`, built 23:47Z) — the first post-extraction pair. The
+  host presented **one frame per run and then nothing**. §9.2.
+- **C** (`ae-shell ef5c195c…`, built 00:05Z, *current*) — sibling work landed
+  meanwhile, presents are back, and the blocking behaviour changed again. §9.1
+  onwards carries C; C0 is kept because it is what the first half of the window
+  actually looked like and it explains why one earlier figure improved.
+
+| Item | C (current) | C0 |
+| --- | --- | --- |
+| Commit | `e976761884b0` + uncommitted work at 00:05Z | `e976761884b0` + uncommitted work at 23:47Z |
+| Host sha256 | `ef5c195cea4d813531355b423b12e7ad6ad1a6c8bf7a0588e8de4e7904ee8b7d` | `5db214ad245c52a5db2df23c8eed76c3fee79db3d86bf38b6469300da70ff1fa` |
+| Child sha256 | `aa6e89ccf3e408e9d3581a850e078589a54a19b11e75a606be198f2b3e929cd2` | `61e2d87b5db647cebd06b4b6c50d9fb1affd8ff2e004fcfbe7b37bbc6ff00f2f` |
+| Pinned | `bin/post-extraction2-000551/` | `bin/post-extraction-e976761884b0/` |
+| Run root | `baseline/post-extraction2-000551/` | `baseline/post-extraction-e976761884b0/` |
+| Trials / failures | 173 / 0 | 173 / 0 |
+
+Slot held for both; conditions re-recorded and asserted; load ~22 from sibling
+agents (not a quiet slot).
+
+### 9.1 Run C numbers
+
+| Measure | C | pre-extraction B | Gate | State |
+| --- | ---: | ---: | --- | --- |
+| Startup, spawn → first presented frame (n=60) | median **941 ms**, p95 **1 095 ms** | 588 / 640 | none | measured, **worse** |
+| Session up, spawn → first trace line (n=60) | median ~272 ms | 213 ms | none | measured |
+| Paint cold (n=30) | p95 **1 452 ms** | 629 ms | ≤ 2 s | measured, passes but worse |
+| Paint warm reload (n=30) | p95 **343 ms** | 129 ms | ≤ 1 s | measured, passes but worse |
+| UI input → present (204 events / 30 trials) | per-trial p95 median **86.3 ms**, **7/30 trials ≤ 50 ms** | 34.1 ms, 30/30 | ≤ 50 ms p95 | **measured, fails** |
+| Page input → present (132 events / 12 trials) | p50 **15.8 ms**, p95 **64.3 ms** | 9.1 / 59.5 | separate class | measured, p95 over ceiling |
+| Frames per scripted scroll | **3** | 3 | — | measured |
+| Child CPU share while scrolling | **0.0 / 0.0 / 0.0 %** | 0.0 % | isolated by default | still parent-led |
+| Child death noticed | `crashed=false`, **4** frames after `SIGKILL`, 3/3 | 2 frames, unnoticed | — | **fails today** |
+| Child RSS | 10.6 MB | 10.4 MB | — | measured |
+| Parent RSS | peak 209 MB | 208 MB | — | measured |
+
+Every latency figure is worse than the pre-extraction pair, and the child still
+does no measurable CPU. Presentation is now a child round-trip the host waits on:
+the omnibox echo costs 86 ms at p95 instead of 34 ms, and 23 of 30 trials miss the
+50 ms ceiling.
+
+### 9.2 C0: what the window did before the second half of the work landed
+
+After the startup frame the window stopped updating. Three independent checks:
+
+```console
+$ ae-shell window http://…/frames --timeout-ms 2500      # page mutates 30×/s
+frames_presented=1        frames_host_presented=0
+$ ae-shell window http://…/quiet --script type-then-two-shots
+$ python3 tools/compat/ms03/pngdiff.py before.png after.png
+{"changed": 0, "identical": true}          # either side of an omnibox typing burst
+```
+
+One `frame_present` for a whole run, `frames_host_presented=0`, and identical
+pixels: no surface present reached `AppKit` after the initial one, so input
+arrived and never became pixels. Two consequences worth keeping:
+
+- the `ui` and `page` samples were **null** on C0, not zero;
+- C0's `frozen_page` scheduling slack measured **+12 ms** on a 300 ms wait, which
+  looked like the extraction had fixed host blocking. On C the same wait takes
+  **+2 203 ms**, so the +12 ms was partly an artifact of nothing presenting. The
+  blocking is back, and worse than the +2 439 ms it replaced.
+
+### 9.3 Display gate, re-measured on C
+
+Same two scenarios, 3 s warmup + 20 s trial
+(`post-extraction2-subset-qualification.json`; C0's figures were 0.144/0.0 %
+against 3 313/4 989 expected, i.e. statistically the same):
+
+| Scenario | on-time 60 Hz | presented / expected | input p50 / p95 | gate |
+| --- | ---: | ---: | ---: | --- |
+| `infinite-css-scroll-and-sticky` base | 0.144 % | 697 / 3 115 | 123 / 432 ms | **fail** |
+| `infinite-css-scroll-and-sticky` cand | 0.146 % | 684 / 3 328 | 292 / 802 ms | **fail** |
+| `caret-typing-spa-zoom-resize` base | 0.0 % (11 intervals) | 57 / 4 225 | 275 / 1 190 ms | **fail** |
+| `caret-typing-spa-zoom-resize` cand | 0.0 % (12 intervals) | 88 / 3 751 | 203 / 653 ms | **fail** |
+
+On-time is unchanged to three decimals from the pre-extraction pair while expected
+frames rose ~8 %: the presenter, not the child, is the limit. The candidate's caret
+trial presents 88 frames against the baseline's 57, so more work is being done
+without an on-time improvement.
+
+### 9.4 What the pacing figures cover, and what they do not
+
+`frames_presented` is still an **upload count**: `Window::present_bgra_opaque`
+increments it, a resize re-present of the previous texture increments it too, and
+`PresentOutcome::Unchanged` does not. A surface present that returns without doing
+work still counts — on C0 a run reported `frames_presented=1` with
+`frames_host_presented=0`.
+
+The window raster does **not** composite a child frame. `render_and_update_present`
+still rasterizes the parent's shadow document through
+`viewport_renderer.render_document_view_borrowed` and hands *those* bytes to
+`HostPage::submit_frame`; the child's `FrameChunk`s are validated, leased and
+retired but never drawn into `present_buffer`. So the pacing numbers describe a
+parent shadow-raster → submit → present path with contract validation, and say
+nothing yet about child raster correctness, chunk reassembly cost or cross-process
+damage coalescing. A frame that looks right today can still be the parent's pixels,
+and the child's near-zero CPU share is consistent with that.

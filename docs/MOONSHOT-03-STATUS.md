@@ -142,16 +142,34 @@ fresh view with stale frames rejected, 121+ idle frames with zero paints.
 focus while AppKit's responder stayed on the page, so typing leaked into the
 page; the app hands the responder back.
 
+## Independent verdict after extraction (C pair `ef5c195c` / `aa6e89cc`)
+
+The verification owner re-baselined on a post-extraction pair with the slot held
+and conditions asserted. Read it as a correction of the previous figures:
+
+- The earlier post-extraction numbers flattered the tree. They presented one
+  frame and then stopped, so scheduling slack looked fixed and `duplicate_commit`
+  "passed" only because nothing was left to duplicate. On the current pair the
+  host blocks again at +2.2 s and duplicates are back.
+- `frozen_page`: the page now keeps presenting while chrome is blocked (real
+  progress) but the chrome echo is 72.6 ms, so the row still fails.
+- `early_exit` passes, and the forced-kill variant still fires.
+- Startup 941 ms median / 1 095 p95; cold paint p95 1 452 ms and warm 343 ms both
+  stay inside their gates while getting worse.
+
 ## Open gates
 
 | Gate | State | Owner |
 | --- | --- | --- |
 | Reference host wired to the contract | in progress; `ae-shell` does not compile yet | host wiring |
 | Page execution inside the assigned child | transport landed in `ae-ipc*`/`ae-kernel`/`ae-renderer`; not yet presenting child frames | P |
-| ≥99 % on-time 60 Hz | **0.14 %** (scroll) and **0.0 %** (caret); about 29 ms median present against an 8.33 ms period, 696/697 frames missed at 120 Hz | D |
-| ≤50 ms input-to-visible | **275 ms p95** on the pump clock (648–1 117 ms on the scripted clock). The same re-run gives UI p95 34.1 ms against the ≤50 ms gate, so the page path is the gap, not the input plumbing | D, J |
+| ≥99 % on-time 60 Hz | **0.14 %** (scroll) and **0.0 %** (caret); re-measured unchanged while expected frames rose ~8 % | D |
+| ≤50 ms input-to-visible | **86.3 ms** UI p95 (7/30 trials ≤ 50 ms), regressed from 34.1 ms; page p50 15.8 / p95 64.3 ms. The pump's child round trip is synchronous on the UI thread | P, D |
 | Four negative detectors (frozen page, stale frame, ignored input, duplicate commit) | 4 of 5 still red; `early_exit` passes and bites under a forced `SIGKILL` | P |
 | `frames_presented` is an upload count, not scanout | measured; no scanout confirmation exists | D + P |
+| The window draws the parent shadow, never the child's chunks | child chunks are validated and leased but unused; child CPU stays 0.0 % | shell |
+| Per-tab surface generations collide | each tab numbers surfaces from 1 and the layer table keys by generation alone: 0/4 endurance runs at 12 tabs, 6/6 with one tab | shell |
+| Endurance (12 tabs, 1 h, ≥100 ops, 10 % drift) | scaffold written, cannot pass until the surface collision is fixed | Q + shell |
 | VoiceOver, fullscreen, cross-window tab move, IME on the Rune host | unmeasured | H → U |
 | `ae-appkit` unsafe budget | 29 recorded, 37 already used before this work; needs an approved re-baseline | integrator |
 | Rune-hosted browser controls (`U`) | tranche 1 and 2 done: 432/432 checks over four runs, pixels from `frame_request`, a11y subtree once per commit, typed recovery; VoiceOver/IME/fullscreen/cross-window still unmeasured | U |

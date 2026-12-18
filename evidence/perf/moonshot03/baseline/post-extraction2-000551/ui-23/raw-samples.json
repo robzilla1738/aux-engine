@@ -1,0 +1,370 @@
+{
+  "label": "ui-23",
+  "url": "http://127.0.0.1:50304/loading",
+  "script": "wait_ms 250\nclick_omnibox\ntype u0\ntype u1\ntype u2\nwait_ms 600\nclose\n",
+  "host_pid": 54194,
+  "killed_child": null,
+  "killed_self": null,
+  "killed_at_ms": null,
+  "frames_presented_after_kill": 0,
+  "samples": [
+    {
+      "t_ns": 4745959,
+      "pid": 54194,
+      "ppid": 39044,
+      "rss_kb": 6352,
+      "cpu_s": 0.01,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/post-extraction2-000551/ae-shell"
+    },
+    {
+      "t_ns": 146672292,
+      "pid": 54194,
+      "ppid": 39044,
+      "rss_kb": 68032,
+      "cpu_s": 0.09,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/post-extraction2-000551/ae-shell"
+    },
+    {
+      "t_ns": 146672292,
+      "pid": 54197,
+      "ppid": 54194,
+      "rss_kb": 10512,
+      "cpu_s": 0.02,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/post-extraction2-000551/ae-renderer"
+    },
+    {
+      "t_ns": 296639417,
+      "pid": 54194,
+      "ppid": 39044,
+      "rss_kb": 99632,
+      "cpu_s": 0.18,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/post-extraction2-000551/ae-shell"
+    },
+    {
+      "t_ns": 296639417,
+      "pid": 54197,
+      "ppid": 54194,
+      "rss_kb": 10512,
+      "cpu_s": 0.02,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/post-extraction2-000551/ae-renderer"
+    },
+    {
+      "t_ns": 296639417,
+      "pid": 54200,
+      "ppid": 54194,
+      "rss_kb": 10432,
+      "cpu_s": 0.01,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/post-extraction2-000551/ae-renderer"
+    },
+    {
+      "t_ns": 445924750,
+      "pid": 54194,
+      "ppid": 39044,
+      "rss_kb": 137440,
+      "cpu_s": 0.31,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/post-extraction2-000551/ae-shell"
+    },
+    {
+      "t_ns": 445924750,
+      "pid": 54197,
+      "ppid": 54194,
+      "rss_kb": 10512,
+      "cpu_s": 0.02,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/post-extraction2-000551/ae-renderer"
+    },
+    {
+      "t_ns": 445924750,
+      "pid": 54200,
+      "ppid": 54194,
+      "rss_kb": 10432,
+      "cpu_s": 0.01,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/post-extraction2-000551/ae-renderer"
+    },
+    {
+      "t_ns": 598972625,
+      "pid": 54194,
+      "ppid": 39044,
+      "rss_kb": 204896,
+      "cpu_s": 0.44,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/post-extraction2-000551/ae-shell"
+    },
+    {
+      "t_ns": 598972625,
+      "pid": 54197,
+      "ppid": 54194,
+      "rss_kb": 10512,
+      "cpu_s": 0.02,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/post-extraction2-000551/ae-renderer"
+    },
+    {
+      "t_ns": 598972625,
+      "pid": 54200,
+      "ppid": 54194,
+      "rss_kb": 10432,
+      "cpu_s": 0.01,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/post-extraction2-000551/ae-renderer"
+    },
+    {
+      "t_ns": 755491917,
+      "pid": 54194,
+      "ppid": 39044,
+      "rss_kb": 199200,
+      "cpu_s": 0.49,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/post-extraction2-000551/ae-shell"
+    },
+    {
+      "t_ns": 755491917,
+      "pid": 54197,
+      "ppid": 54194,
+      "rss_kb": 10512,
+      "cpu_s": 0.02,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/post-extraction2-000551/ae-renderer"
+    },
+    {
+      "t_ns": 755491917,
+      "pid": 54200,
+      "ppid": 54194,
+      "rss_kb": 10432,
+      "cpu_s": 0.01,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/post-extraction2-000551/ae-renderer"
+    },
+    {
+      "t_ns": 908459917,
+      "pid": 54194,
+      "ppid": 39044,
+      "rss_kb": 200400,
+      "cpu_s": 0.58,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/post-extraction2-000551/ae-shell"
+    },
+    {
+      "t_ns": 908459917,
+      "pid": 54197,
+      "ppid": 54194,
+      "rss_kb": 10512,
+      "cpu_s": 0.02,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/post-extraction2-000551/ae-renderer"
+    },
+    {
+      "t_ns": 908459917,
+      "pid": 54200,
+      "ppid": 54194,
+      "rss_kb": 10432,
+      "cpu_s": 0.01,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/post-extraction2-000551/ae-renderer"
+    },
+    {
+      "t_ns": 1060615917,
+      "pid": 54194,
+      "ppid": 39044,
+      "rss_kb": 202496,
+      "cpu_s": 0.73,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/post-extraction2-000551/ae-shell"
+    },
+    {
+      "t_ns": 1060615917,
+      "pid": 54197,
+      "ppid": 54194,
+      "rss_kb": 10512,
+      "cpu_s": 0.02,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/post-extraction2-000551/ae-renderer"
+    },
+    {
+      "t_ns": 1060615917,
+      "pid": 54200,
+      "ppid": 54194,
+      "rss_kb": 10432,
+      "cpu_s": 0.01,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/post-extraction2-000551/ae-renderer"
+    },
+    {
+      "t_ns": 1210157125,
+      "pid": 54194,
+      "ppid": 39044,
+      "rss_kb": 202528,
+      "cpu_s": 0.81,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/post-extraction2-000551/ae-shell"
+    },
+    {
+      "t_ns": 1210157125,
+      "pid": 54197,
+      "ppid": 54194,
+      "rss_kb": 10512,
+      "cpu_s": 0.02,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/post-extraction2-000551/ae-renderer"
+    },
+    {
+      "t_ns": 1210157125,
+      "pid": 54200,
+      "ppid": 54194,
+      "rss_kb": 10432,
+      "cpu_s": 0.01,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/post-extraction2-000551/ae-renderer"
+    },
+    {
+      "t_ns": 1363543042,
+      "pid": 54194,
+      "ppid": 39044,
+      "rss_kb": 202576,
+      "cpu_s": 0.84,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/post-extraction2-000551/ae-shell"
+    },
+    {
+      "t_ns": 1363543042,
+      "pid": 54197,
+      "ppid": 54194,
+      "rss_kb": 10512,
+      "cpu_s": 0.02,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/post-extraction2-000551/ae-renderer"
+    },
+    {
+      "t_ns": 1363543042,
+      "pid": 54200,
+      "ppid": 54194,
+      "rss_kb": 10432,
+      "cpu_s": 0.01,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/post-extraction2-000551/ae-renderer"
+    },
+    {
+      "t_ns": 1513321417,
+      "pid": 54194,
+      "ppid": 39044,
+      "rss_kb": 202592,
+      "cpu_s": 0.89,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/post-extraction2-000551/ae-shell"
+    },
+    {
+      "t_ns": 1513321417,
+      "pid": 54197,
+      "ppid": 54194,
+      "rss_kb": 10512,
+      "cpu_s": 0.02,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/post-extraction2-000551/ae-renderer"
+    },
+    {
+      "t_ns": 1513321417,
+      "pid": 54200,
+      "ppid": 54194,
+      "rss_kb": 10432,
+      "cpu_s": 0.01,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/post-extraction2-000551/ae-renderer"
+    },
+    {
+      "t_ns": 1666312000,
+      "pid": 54194,
+      "ppid": 39044,
+      "rss_kb": 210224,
+      "cpu_s": 0.94,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/post-extraction2-000551/ae-shell"
+    },
+    {
+      "t_ns": 1666312000,
+      "pid": 54197,
+      "ppid": 54194,
+      "rss_kb": 10512,
+      "cpu_s": 0.02,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/post-extraction2-000551/ae-renderer"
+    },
+    {
+      "t_ns": 1666312000,
+      "pid": 54200,
+      "ppid": 54194,
+      "rss_kb": 10432,
+      "cpu_s": 0.01,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/post-extraction2-000551/ae-renderer"
+    }
+  ],
+  "children": [
+    {
+      "t_ns": 1666312000,
+      "pid": 54197,
+      "ppid": 54194,
+      "rss_kb": 10512,
+      "cpu_s": 0.02,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/post-extraction2-000551/ae-renderer"
+    },
+    {
+      "t_ns": 1666312000,
+      "pid": 54200,
+      "ppid": 54194,
+      "rss_kb": 10432,
+      "cpu_s": 0.01,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/post-extraction2-000551/ae-renderer"
+    }
+  ],
+  "receipt": {
+    "window": "created 900x620 title=loading chrome=78",
+    "final_url": "http://127.0.0.1:50304/loading",
+    "visible_words": "0",
+    "scroll_y": "0",
+    "crashed": "false",
+    "error_page": "false",
+    "tabs": "1",
+    "frames_presented": "16",
+    "close_reason": "user-closed",
+    "events_handled": "0",
+    "clicks": "0",
+    "keys": "0",
+    "resizes": "0",
+    "typed_refused": "0",
+    "navigations": "0",
+    "navigations_stopped": "0",
+    "navigation_failure": "",
+    "scripts_executed": "0",
+    "script_errors": "0",
+    "backing_scale": "2",
+    "surfaces_attached": "1",
+    "surfaces_reattached": "0",
+    "surfaces_suspended": "0",
+    "surfaces_detached": "1",
+    "frames_submitted": "16",
+    "frames_host_presented": "0",
+    "frames_coalesced": "0",
+    "frames_in_flight": "0",
+    "frame_bytes_in_flight": "0",
+    "layers_live": "0",
+    "stale_surface_frames": "0",
+    "views_closed": "1",
+    "views_replaced": "0",
+    "host_errors": "0",
+    "host_stale": "0",
+    "inputs_delivered": "0",
+    "host_error_log": "",
+    "journey_steps": "7",
+    "journey_log": "wait_ms:250 | click_omnibox | type:u0 | type:u1 | type:u2 | wait_ms:600 | close"
+  },
+  "steps": [
+    {
+      "index": 1,
+      "step": "wait_ms:250"
+    },
+    {
+      "index": 2,
+      "step": "click_omnibox"
+    },
+    {
+      "index": 3,
+      "step": "type:u0"
+    },
+    {
+      "index": 4,
+      "step": "type:u1"
+    },
+    {
+      "index": 5,
+      "step": "type:u2"
+    },
+    {
+      "index": 6,
+      "step": "wait_ms:600"
+    },
+    {
+      "index": 7,
+      "step": "close"
+    }
+  ],
+  "stdout": "window=created 900x620 title=loading chrome=78\nfinal_url=http://127.0.0.1:50304/loading\nvisible_words=0\nscroll_y=0\ncrashed=false\nerror_page=false\ntabs=1\nframes_presented=16\nclose_reason=user-closed\nevents_handled=0\nclicks=0\nkeys=0\nresizes=0\ntyped_refused=0\nnavigations=0\nnavigations_stopped=0\nnavigation_failure=\nscripts_executed=0\nscript_errors=0\nbacking_scale=2\nsurfaces_attached=1\nsurfaces_reattached=0\nsurfaces_suspended=0\nsurfaces_detached=1\nframes_submitted=16\nframes_host_presented=0\nframes_coalesced=0\nframes_in_flight=0\nframe_bytes_in_flight=0\nlayers_live=0\nstale_surface_frames=0\nviews_closed=1\nviews_replaced=0\nhost_errors=0\nhost_stale=0\ninputs_delivered=0\nhost_error_log=\njourney_steps=7\njourney_log=wait_ms:250 | click_omnibox | type:u0 | type:u1 | type:u2 | wait_ms:600 | close\n",
+  "stderr": "",
+  "exit_code": 0,
+  "timed_out": false,
+  "wall_ms": 1772.345125
+}

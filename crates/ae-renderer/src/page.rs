@@ -16,7 +16,9 @@ use ae_base::NodeSlot;
 use ae_dom::Document;
 use ae_embed::DocumentView;
 use ae_embed::Embed;
-use ae_ipc_schema::{DamageRect, ErrorCode, FrameSeq, NavId, PixelFormat, ViewId};
+use ae_ipc_schema::{
+    DamageRect, ErrorCode, FrameSeq, ImeKind, KeyKind, NavId, PixelFormat, PointerKind, ViewId,
+};
 use ae_js_vm::DomHostError;
 use ae_raster::LinearColor;
 use ae_render_tree::StyleMap;
@@ -320,6 +322,227 @@ impl Page {
         Ok((mutations, frame))
     }
 
+    /// Runs an expression and returns its string value.
+    ///
+    /// # Errors
+    /// Returns [`PageError`] when the realm rejects the expression.
+    pub(crate) fn evaluate(&mut self, expr: &str) -> Result<String, PageError> {
+        self.embed
+            .eval_js(expr)
+            .map_err(|err| PageError::new(err.to_string()))
+    }
+
+    /// Evaluates `expr` and reports the DOM mutations it caused.
+    ///
+    /// # Errors
+    /// Returns [`PageError`] when the expression fails.
+    pub(crate) fn mutate(&mut self, expr: &str) -> Result<(String, u32), PageError> {
+        let before = fingerprint(&self.embed)?;
+        let value = self.evaluate(expr)?;
+        let after = fingerprint(&self.embed)?;
+        Ok((value, before.delta(after)))
+    }
+
+    /// Hit-tests a viewport point, returning the element under it.
+    ///
+    /// Uses the runtime's own `document.elementFromPoint`, so flat-tree order,
+    /// clipping and transforms are the engine's, not a reimplementation.
+    ///
+    /// # Errors
+    /// Returns [`PageError`] when the expression fails.
+    pub(crate) fn hit_test(&mut self, x: f32, y: f32) -> Result<Option<HitDescriptor>, PageError> {
+        let json = self.evaluate(&format!(
+            "(function(){{var e=document.elementFromPoint({x},{y});if(!e)return '';\
+             var r=e.getBoundingClientRect();var a=e.closest('a');\
+             return JSON.stringify({{tag:e.tagName,id:e.id||'',href:(a&&a.href)||'',\
+             x:r.left,y:r.top,w:r.width,h:r.height}});}})()"
+        ))?;
+        if json.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(HitDescriptor {
+            tag: json_field(&json, "tag"),
+            dom_id: json_field(&json, "id"),
+            href: json_field(&json, "href"),
+            x: json_number(&json, "x"),
+            y: json_number(&json, "y"),
+            width: json_number(&json, "w"),
+            height: json_number(&json, "h"),
+        }))
+    }
+
+    /// Lists the document's sequential focus stops in tree order.
+    ///
+    /// Positive `tabindex` ordering and shadow boundaries are not re-ordered
+    /// here; the list is document order, which is what the parent's tree needs.
+    ///
+    /// # Errors
+    /// Returns [`PageError`] when the expression fails.
+    pub(crate) fn focusables(&mut self) -> Result<Vec<(u32, String)>, PageError> {
+        let listed = self.evaluate(
+            "(function(){var out=[];var nodes=document.querySelectorAll(\
+             'a[href],button,input,select,textarea,[tabindex]');\
+             for(var i=0;i<nodes.length;i++){var n=nodes[i];\
+             if(n.disabled)continue;var r=n.getBoundingClientRect();\
+             if(r.width<=0||r.height<=0)continue;\
+             out.push(n.tagName.toLowerCase()+'#'+(n.id||''));}return out.join('\\n');})()",
+        )?;
+        let mut stops = Vec::new();
+        for description in listed.lines().filter(|line| !line.is_empty()) {
+            let local =
+                u32::try_from(stops.len()).map_err(|_| PageError::new("focus stop overflow"))?;
+            stops.push((local.saturating_add(1), description.to_owned()));
+        }
+        Ok(stops)
+    }
+
+    /// Rendered text of the document.
+    ///
+    /// # Errors
+    /// Returns [`PageError`] when the expression fails.
+    pub(crate) fn visible_text(&mut self) -> Result<String, PageError> {
+        self.evaluate("(document.body&&(document.body.innerText||document.body.textContent))||''")
+    }
+
+    /// Dispatches a pointer event and reports whether the DOM changed.
+    ///
+    /// `Down` focuses the hit element (and places the caret at the end of a text
+    /// control), `Up` with `click_count == 1` also fires `click`. Events are
+    /// script-dispatched, so `isTrusted` is false until trusted dispatch is
+    /// bridged; focus, caret and activation behaviour are restored explicitly.
+    ///
+    /// # Errors
+    /// Returns [`PageError`] when the expression fails.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn pointer(
+        &mut self,
+        pointer: PointerKind,
+        x: f32,
+        y: f32,
+        dx: f32,
+        dy: f32,
+        button: u8,
+        click_count: u8,
+    ) -> Result<u32, PageError> {
+        let action = match pointer {
+            PointerKind::Down => "if(e.focus)e.focus();var v=e.value;\
+                 if(e.setSelectionRange&&typeof v==='string'){{e.setSelectionRange(v.length,v.length);}}\
+                 f('pointerdown');f('mousedown');"
+                .to_owned(),
+            PointerKind::Up => {
+                if click_count >= 1 {
+                    "f('pointerup');f('mouseup');f('click');".to_owned()
+                } else {
+                    "f('pointerup');f('mouseup');".to_owned()
+                }
+            }
+            PointerKind::Move => "f('pointermove');f('mousemove');".to_owned(),
+            PointerKind::Wheel => "f('wheel');".to_owned(),
+        };
+        let script = format!(
+            "(function(){{var before=document.activeElement;\
+             var e=document.elementFromPoint({x},{y});if(!e)return 0;\
+             function f(t){{e.dispatchEvent(new MouseEvent(t,{{clientX:{x},clientY:{y},\
+             button:{button},bubbles:true,cancelable:true}}));}}\
+             {action}return document.activeElement!==before?2:1;}})()"
+        );
+        let (value, mutations) = self.mutate(&script)?;
+        // `value` is 2 when focus moved, which is a visible state change even
+        // when no node or attribute changed.
+        let mut changed = mutations.saturating_add(u32::from(value == "2"));
+        if pointer == PointerKind::Wheel && (dx != 0.0 || dy != 0.0) {
+            changed = changed.saturating_add(self.scroll_by(dx, dy)?);
+        }
+        let _ = value;
+        Ok(changed)
+    }
+
+    /// Scrolls by a delta, clamped by the runtime.
+    fn scroll_by(&mut self, dx: f32, dy: f32) -> Result<u32, PageError> {
+        let (ax, ay) = self
+            .embed
+            .document()
+            .map_or((0, 0), |document| document.scroll_offset());
+        let nx = ax.saturating_add(round_i32(dx));
+        let ny = ay.saturating_add(round_i32(dy));
+        let before = (ax, ay);
+        self.scroll(nx, ny)?;
+        Ok(u32::from((nx, ny) != before))
+    }
+
+    /// Dispatches a key transition to the focused element.
+    ///
+    /// Printable text on a text control is inserted, with `input` fired after.
+    ///
+    /// # Errors
+    /// Returns [`PageError`] when the expression fails.
+    pub(crate) fn key(
+        &mut self,
+        kind: KeyKind,
+        name: &str,
+        code: &str,
+        text: &str,
+        modifiers: u8,
+        repeat: bool,
+    ) -> Result<u32, PageError> {
+        let event = if kind == KeyKind::Down {
+            "keydown"
+        } else {
+            "keyup"
+        };
+        let insert = if kind == KeyKind::Down && !text.is_empty() {
+            format!(
+                "if(e&&typeof e.value==='string'){{e.value=e.value+{text:?};\
+                 e.dispatchEvent(new Event('input',{{bubbles:true}}));}}"
+            )
+        } else {
+            String::new()
+        };
+        let script = format!(
+            "(function(){{var e=document.activeElement;\
+             var ev=new KeyboardEvent({event:?},{{key:{name:?},code:{code:?},\
+             modifiers:{modifiers},repeat:{repeat},bubbles:true,cancelable:true}});\
+             (e||document).dispatchEvent(ev);{insert}return 1;}})()"
+        );
+        let (_, mutations) = self.mutate(&script)?;
+        Ok(mutations)
+    }
+
+    /// Advances an IME composition on the focused text control.
+    ///
+    /// # Errors
+    /// Returns [`PageError`] when the expression fails.
+    pub(crate) fn ime(&mut self, ime: ImeKind, text: &str) -> Result<u32, PageError> {
+        let script = match ime {
+            ImeKind::Preedit => format!(
+                "(function(){{var e=document.activeElement;if(!e)return 0;\
+                 e.setAttribute('data-ime-preedit',{text:?});\
+                 e.dispatchEvent(new CompositionEvent('compositionupdate',\
+                 {{data:{text:?},bubbles:true}}));return 1;}})()"
+            ),
+            ImeKind::Commit => format!(
+                "(function(){{var e=document.activeElement;if(!e)return 0;\
+                 e.removeAttribute('data-ime-preedit');\
+                 if(typeof e.value==='string'){{e.value=e.value+{text:?};\
+                 e.dispatchEvent(new Event('input',{{bubbles:true}}));}}\
+                 e.dispatchEvent(new CompositionEvent('compositionend',\
+                 {{data:{text:?},bubbles:true}}));return 1;}})()"
+            ),
+            ImeKind::Cancel => "(function(){var e=document.activeElement;                 if(e)e.removeAttribute('data-ime-preedit');return 1;})()"
+                .to_owned(),
+        };
+        let (_, mutations) = self.mutate(&script)?;
+        Ok(mutations)
+    }
+
+    /// Re-renders and returns the frame (used by input and eval paths).
+    ///
+    /// # Errors
+    /// Returns [`PageError`] when rasterization fails.
+    pub(crate) fn render_now(&mut self) -> Result<Image, PageError> {
+        self.render()
+    }
+
     /// Lays out and rasterizes the viewport.
     fn render(&mut self) -> Result<Image, PageError> {
         let mut options = render_options(self.width, self.height, self.scale_milli);
@@ -461,4 +684,73 @@ mod tests {
         // Shrinking the tree counts the same as growing it.
         assert_eq!(before.delta(print(1, 10, 0xAA)), 3);
     }
+}
+
+/// One hit-test result.
+#[derive(Debug)]
+pub(crate) struct HitDescriptor {
+    pub(crate) tag: String,
+    pub(crate) dom_id: String,
+    pub(crate) href: String,
+    pub(crate) x: f32,
+    pub(crate) y: f32,
+    pub(crate) width: f32,
+    pub(crate) height: f32,
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn round_i32(value: f32) -> i32 {
+    let rounded = value.round();
+    if rounded.is_finite() {
+        rounded as i32
+    } else {
+        0
+    }
+}
+
+/// Reads a string member out of a flat JSON object produced by the page.
+///
+/// The hit-test script is ours, so a strict parser is overkill; scanning for the
+/// key and honouring backslash escapes is enough and stays total.
+fn json_field(json: &str, key: &str) -> String {
+    let needle = format!("\"{key}\"");
+    let Some(start) = json.find(&needle) else {
+        return String::new();
+    };
+    let rest = json.get(start + needle.len()..).unwrap_or("");
+    let rest = rest.trim_start().strip_prefix(':').unwrap_or(rest);
+    let rest = rest.trim_start().strip_prefix('"').unwrap_or(rest);
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => break,
+            '\\' => {
+                if let Some(next) = chars.next() {
+                    out.push(next);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Reads a numeric member, defaulting to `0.0`.
+fn json_number(json: &str, key: &str) -> f32 {
+    let needle = format!("\"{key}\"");
+    let Some(start) = json.find(&needle) else {
+        return 0.0;
+    };
+    let rest = json.get(start + needle.len()..).unwrap_or("");
+    let rest = rest
+        .trim_start()
+        .strip_prefix(':')
+        .unwrap_or(rest)
+        .trim_start();
+    let literal: String = rest
+        .chars()
+        .take_while(|ch| ch.is_ascii_digit() || matches!(ch, '.' | '-' | '+' | 'e' | 'E'))
+        .collect();
+    literal.parse::<f32>().unwrap_or(0.0)
 }

@@ -11,7 +11,8 @@ use super::{
 };
 
 pub(crate) fn fail_gc<'gc>(err: GcError) -> Fail<'gc> {
-    host(err.to_string())
+    // Temporary diagnosis aid.
+    host(format!("{err}\n{}", std::backtrace::Backtrace::force_capture()))
 }
 
 pub(crate) fn write_slot<'a>(token: &GcBarrierToken<'a>, slot: &mut Slot, val: Val<'a>) {

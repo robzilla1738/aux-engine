@@ -48,6 +48,7 @@ enum Step {
     CheckA11y,
     ClickPage,
     CheckPageFocus,
+    CheckLatency,
     LoseRenderer,
     CheckLost,
     RetrySecond,
@@ -69,12 +70,15 @@ enum Step {
     AwaitRevokedRecovery,
     CheckRevokedRecovered,
     Dwell,
+    LoadBusyForPacing,
+    CheckPacingBudget,
+    CheckPacing,
     Idle,
     CheckIdle,
     Done,
 }
 
-const SCRIPT: [Step; 46] = [
+const SCRIPT: [Step; 50] = [
     Step::AwaitFirstAttach,
     Step::AwaitLive,
     Step::CheckPageOne,
@@ -97,6 +101,7 @@ const SCRIPT: [Step; 46] = [
     Step::CheckA11y,
     Step::ClickPage,
     Step::CheckPageFocus,
+    Step::CheckLatency,
     Step::LoseRenderer,
     Step::CheckLost,
     Step::RetrySecond,
@@ -118,6 +123,9 @@ const SCRIPT: [Step; 46] = [
     Step::AwaitRevokedRecovery,
     Step::CheckRevokedRecovered,
     Step::Dwell,
+    Step::LoadBusyForPacing,
+    Step::CheckPacingBudget,
+    Step::CheckPacing,
     Step::Idle,
     Step::CheckIdle,
     Step::Done,
@@ -164,6 +172,7 @@ pub struct Driver {
     cycle: usize,
     cycle_stage: u8,
     idle_start_paints: u64,
+    idle_start_requests: u64,
     idle_start_frames: u64,
     idle_deadline: u32,
     footprint_start: u64,
@@ -191,6 +200,7 @@ impl Driver {
             cycle: 0,
             cycle_stage: 0,
             idle_start_paints: 0,
+            idle_start_requests: 0,
             idle_start_frames: 0,
             idle_deadline: 0,
             footprint_start: 0,
@@ -575,8 +585,8 @@ impl Driver {
                     self.beats_at_typing = self.beats(app, first);
                     self.keys_before_typing = app.page_key_downs();
                 }
-                type_field(tx, "https://beta");
-                type_field(tx, ".aux.example/static");
+                type_field(app, tx, "https://beta");
+                type_field(app, tx, ".aux.example/static");
             }
             Step::CheckTyping => {
                 let typed = app.shell().field().text.clone();
@@ -617,6 +627,107 @@ impl Driver {
                     "0 new page keys".to_owned(),
                     format!("{page_keys} new page keys"),
                     page_keys == 0,
+                );
+            }
+            Step::LoadBusyForPacing => {
+                let Some(first) = self.first else {
+                    return;
+                };
+                if self.stuck == 1 {
+                    let html = crate::pages::lookup(BUSY_URL);
+                    let _ = app.shell_mut().select(first);
+                    let _ = app.shell_mut().navigate(BUSY_URL, html);
+                    self.wait_with(step, 2);
+                    return;
+                }
+                if !self.live(app, self.first) {
+                    self.wait_with(step, self.stuck + 1);
+                }
+            }
+            Step::CheckPacingBudget => {
+                // Let the paced clock run so the sample set is the steady state of this run.
+                self.wait_with(step, 900);
+            }
+            Step::CheckPacing => {
+                let Some(first) = self.first else {
+                    return;
+                };
+                let (p50, p99, dropped, samples) = app.shell().pacing(first);
+                let display = 1_000_000 / u64::from(app.refresh_hz().max(1));
+                let period = display.max(16_667);
+                self.check(
+                    "pacing",
+                    "present intervals are measured per pane",
+                    ">= 20 samples".to_owned(),
+                    format!("{samples} samples"),
+                    samples >= 20,
+                );
+                let (loop_p50, loop_p99, loop_samples) = app.poll_pacing();
+                self.check(
+                    "pacing",
+                    "poll loop cadence (the ceiling for presents)",
+                    "measured".to_owned(),
+                    format!("p50 {loop_p50} us / p99 {loop_p99} us / {loop_samples} samples"),
+                    loop_samples > 0,
+                );
+                self.check(
+                    "pacing",
+                    "p50 present interval at or under the budget",
+                    "<= budget".to_owned(),
+                    format!("p50 {p50} us (display {display} us, budget {period} us)"),
+                    p50 > 0 && p50 <= 16_667,
+                );
+                self.check(
+                    "pacing",
+                    "intervals are paced, not free-running",
+                    format!(">= {} us p50-floor", display / 2),
+                    format!("p50 {p50} us / p99 {p99} us"),
+                    p50 >= display / 2,
+                );
+                let on_time = 100 - (dropped * 100 / samples.max(1) as u64);
+                self.check(
+                    "pacing",
+                    "on-time share against a 60 Hz budget",
+                    ">= 90 % on time".to_owned(),
+                    format!("{on_time} % on time, {dropped} dropped / {samples}"),
+                    on_time >= 90,
+                );
+                let (_, _, requests) = (0, 0, app.shell().frame_requests());
+                self.check(
+                    "pacing",
+                    "one request per presented frame or fewer",
+                    "requests <= frames + coalesced".to_owned(),
+                    format!(
+                        "{requests} requests / {} frames / {} coalesced",
+                        app.shell().paints(),
+                        app.shell().coalesced()
+                    ),
+                    requests <= app.shell().paints() + app.shell().coalesced(),
+                );
+                self.check(
+                    "pacing",
+                    "refresh rate came from the window",
+                    ">= 30 Hz".to_owned(),
+                    format!("{} Hz", app.refresh_hz()),
+                    app.refresh_hz() >= 30,
+                );
+            }
+            Step::CheckLatency => {
+                let (page_p50, page_p99, page_samples) = app.shell().input_latency();
+                let (chrome_p50, chrome_p99, chrome_samples) = app.shell().chrome_latency();
+                self.check(
+                    "latency",
+                    "page input reaches a presented frame",
+                    "p99 < 50 ms".to_owned(),
+                    format!("p50 {page_p50} us / p99 {page_p99} us / {page_samples} samples"),
+                    page_samples > 0 && page_p99 < 50_000,
+                );
+                self.check(
+                    "latency",
+                    "chrome input reaches a presented frame",
+                    "p99 < 50 ms".to_owned(),
+                    format!("p50 {chrome_p50} us / p99 {chrome_p99} us / {chrome_samples} samples"),
+                    chrome_samples > 0 && chrome_p99 < 50_000,
                 );
             }
             Step::SubmitTyped => {
@@ -878,7 +989,7 @@ impl Driver {
             }
             Step::TypePendingBeforeLoss => {
                 if self.stuck == 1 {
-                    type_field(tx, "still typing");
+                    type_field(app, tx, "still typing");
                     self.wait_with(step, 2);
                     return;
                 }
@@ -1125,7 +1236,7 @@ impl Driver {
                 if self.cycle >= CYCLES {
                     self.cursor = SCRIPT
                         .iter()
-                        .position(|step| *step == Step::Idle)
+                        .position(|step| *step == Step::CheckPacing)
                         .unwrap_or(self.cursor);
                     self.stuck = 0;
                     return;
@@ -1140,9 +1251,20 @@ impl Driver {
                     app.shell_mut().set_animation(first, false);
                     app.shell_mut().select(first);
                     self.idle_start_paints = app.shell().paints();
+                    self.idle_start_requests = app.shell().frame_requests();
                     self.idle_start_frames = app.frames();
                     self.idle_deadline = IDLE_FRAMES;
                     self.stuck = 1;
+                }
+                if std::env::var_os("AUX_RUNE_TRACE").is_some() && self.idle_deadline % 20 == 0 {
+                    let pane = self.first.and_then(|tab| app.shell().pane(tab));
+                    eprintln!(
+                        "  idle: pending={:?} in_flight={:?} anim={:?} dirty_needs={}",
+                        pane.map(|pane| pane.paint_pending()),
+                        pane.and_then(|pane| pane.in_flight()),
+                        pane.map(|pane| pane.animation()),
+                        format!("{:#?}", app.shell().needs_frame_parts())
+                    );
                 }
                 if self.idle_deadline > 0 {
                     self.idle_deadline -= 1;
@@ -1158,6 +1280,14 @@ impl Driver {
                     "0 paints".to_owned(),
                     format!("{painted} paints over {frames} frames"),
                     painted == 0,
+                );
+                let requested = app.shell().frame_requests().saturating_sub(self.idle_start_requests);
+                self.check(
+                    "idle",
+                    "no frame_request is issued while idle",
+                    "0 requests".to_owned(),
+                    format!("{requested} requests"),
+                    requested == 0,
                 );
                 self.check(
                     "idle",
@@ -1640,13 +1770,14 @@ impl Driver {
             ));
         }
         out.push_str(&format!(
-            "\ncontract: {}\nstale events: {}\nrejected frames: {}\nstale frames: {}\napplied damage: {}\npresented frames: {}\npaints: {}\nattach errors: {}\nidle frames: {}\nframes: {}\n",
+            "\ncontract: {}\nstale events: {}\nrejected frames: {}\nstale frames: {}\napplied damage: {}\npresented frames: {}\nframe requests: {}\nblits: {}\nattach errors: {}\nidle frames: {}\nframes: {}\n",
             app.shell().contract_version(),
             app.shell().stale_events(),
             app.shell().rejected_frames(),
             app.shell().stale_paints(),
             app.shell().applied_damage(),
             app.shell().paints(),
+            app.shell().frame_requests(),
             app.paints(),
             app.attach_errors(),
             app.idle_frames(),
@@ -1664,13 +1795,10 @@ fn csv(cell: &str) -> String {
     }
 }
 
-/// Types into the field through Rune's own key routing, one key event per character.
-fn type_field(tx: &mut Tx, text: &str) {
+/// Types into the field through Rune's own key routing, one timestamped key per character.
+fn type_field(app: &mut App, tx: &mut Tx, text: &str) {
     for character in text.chars() {
-        tx.send_key(KeyEvent {
-            key: Key::Text(character.to_string()),
-            mods: Mods::default(),
-        });
+        app.send_field_key(tx, character);
     }
 }
 

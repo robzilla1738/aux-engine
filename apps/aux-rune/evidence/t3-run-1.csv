@@ -1,0 +1,799 @@
+step,check,expected,actual,result
+window,window can become key (clicks route either way),can_become_key,"Some((true, true))",pass
+window,binding scale is the window's own backing scale,2.0,2,pass
+first tab,live document on its own view,"doc>0, ready",gen=1 view=1 doc=1 phase=ready,pass
+first tab,committed origin came from nav.committed,https://alpha.aux.example/busy,https://alpha.aux.example/busy,pass
+first tab,engine holds the committed document URL,https://alpha.aux.example/busy,https://alpha.aux.example/busy,pass
+first tab,engine exposes the page's accessible names,>0 names,10 names,pass
+first tab,engine committed a document identity,some,Some(1),pass
+pixels,engine frames presented for the pane,>0 frames,3,pass
+pixels,last applied frame carried damage,a damage rect,"Some(DamageRect { x: 0, y: 0, width: 1280, height: 840 })",pass
+pixels,frames are counted per pane,second pane still 0,first=3 second=0,pass
+two tabs,independent view identities,different view,first view=1 gen=1 / second view=2 gen=1,pass
+two tabs,second tab committed its own origin,https://gamma.aux.example/second,https://gamma.aux.example/second,pass
+two tabs,second tab is live,phase=ready,phase=ready doc=1,pass
+background tab,surface detached; document kept,binding none; doc>0,binding=none doc=1,pass
+background tab,detached document keeps its script realm,beats>0,window.beats=7,pass
+background tab,its slot binding was released,slot free,owner=None,pass
+background tab,exactly one native view in the window,1,1,pass
+reattach,binding re-minted on return,binding some,binding=some,pass
+reattach,surface generation advanced,newer than the detached one,old=Some(1) new=Some(2),pass
+stale frame,a superseded surface frame is rejected,rejected,rejected(frame_reject),pass
+stale frame,rejection repainted nothing,paints unchanged,6 -> 6,pass
+stale frame,rejection is counted as stale, not as an error,>0 stale,1,pass
+damage,a patch is applied inside its rect and nothing outside it,honoured,"Some((20, 20, true))",pass
+focus,field takes focus,field focused,focused=true,pass
+typing,typed text stays out of the committed origin,field != committed,field=https://beta.aux.example/static committed=https://alpha.aux.example/busy,pass
+typing,busy page is still marked interactive,animation running,true,pass
+typing,busy page kept painting under typed text,frames grew,6 -> 6,FAIL
+routing,page received no keys while the field had focus,0 new page keys,0 new page keys,pass
+navigation,Return submitted the typed address,field differs from origin at submit,https://beta.aux.example/static,pass
+navigation,committed origin follows the view's own event,https://beta.aux.example/static,https://beta.aux.example/static,pass
+navigation,field shows the committed origin after blur,https://beta.aux.example/static,https://beta.aux.example/static,pass
+accessibility,subtree rebuilt from the engine's handles,>0 handles,6 handles,pass
+accessibility,built once per commit, not per frame,one build per commit,3 builds / 3 commits,pass
+damage,the engine's next request names the live surface,a request,Some(2),pass
+accessibility,the view exposes exactly one child list,6 children,6 children,pass
+accessibility,hit targets cleared at the commit,cache empty,0 entries,pass
+focus,click reaches the page view,delivered,true,pass
+focus,page holds the first responder after a click,page focused,page=true field=false,pass
+routing,typing reaches the page while it holds focus,2 keys (k + Return),"2 keys, return sent=true",pass
+routing,field lost focus to the page,field unfocused,focused=false,pass
+latency,page input reaches a presented frame,p99 < 50 ms,p50 407 us / p99 407 us / 1 samples,pass
+latency,chrome input reaches a presented frame,p99 < 50 ms,p50 4883 us / p99 4883 us / 1 samples,pass
+typed recovery,engine health reports the loss,RendererLost,"Some(RendererLost(LossState { pid: 62373, since_us: 396068, navigation_generation: 1 }))",pass
+typed recovery,tab becomes recoverable, window keeps running,recovering,renderer_lost,pass
+typed recovery,owner pid cleared by the loss,none,None,pass
+typed recovery,other tab still attached,>=1 native view,1,pass
+renderer recovery,retry created a fresh view generation,different generation,old=Some(1) new=2,pass
+renderer recovery,recovered tab loaded again,live on its own origin,phase=ready origin=https://gamma.aux.example/second,pass
+renderer recovery,pre-crash frame is rejected,rejected,rejected(revoked),pass
+history controls,Reload enabled with a stored document,enabled,can_reload=true,pass
+history controls,Back enabled after two commits,enabled,can_back=true,pass
+history controls,Forward refused with NoForwardEntry, no error line,error count unchanged,"0 -> 0, can_forward=false",pass
+typed recovery,pending text differs from the committed origin,differs,still typing,pass
+failed navigation,indicator enters the recoverable state,recovering,renderer_lost,pass
+failed navigation,field restored to the committed origin,https://beta.aux.example/static,https://beta.aux.example/static,pass
+failed navigation,committed origin unchanged by the failure,https://beta.aux.example/static,https://beta.aux.example/static,pass
+typed recovery,recovery went through recover_view,>=1 recover_view call,2,pass
+typed recovery,recovered tab loaded again,live with its origin,phase=ready origin=https://beta.aux.example/static,pass
+typed recovery,same slot, new generation,generation advanced,pane generation 2 vs bound view 2,pass
+typed recovery,health is live again,Live,Some(Live),pass
+revoked view,tab becomes recoverable,view_revoked,view_revoked,pass
+revoked view,handle is gone from the pane,view none,view=None,pass
+revoked recovery,retry built a fresh view and committed,ready,ready,pass
+revoked recovery,pre-revoke frame is rejected,rejected,rejected(revoked),pass
+window,window never restarted,1 process,62373,pass
+cycle,active tab holds a binding at cycle start,some,Some(7),pass
+cycle,document survived the cycle,doc>0,doc=1,pass
+cycle,detach then reattach mints a new binding generation,generation advances,Some(7) -> Some(8),pass
+cycle,native view fills its container,640x420,640x420,pass
+cycle,container has a positive frame,>0,640x420,pass
+cycle,hit test reaches the page view,host,host,pass
+cycle,click is delivered to the page view,delivered,true,pass
+cycle,page view takes the first responder,accepted and held,accepted=true holds=true,pass
+cycle,key loop reaches the page view,reached,true,pass
+cycle,container holds exactly one app child view,1,1,pass
+cycle,page view is layer-backed,has a layer,true,pass
+cycle,attached page is visible,visible,visible,pass
+cycle,painted content carries the pane's logical generation,Some(2),Some(2),pass
+cycle,page view painted through its own draw path,>0 draws so far,11 draws,pass
+cycle,key event reaches the focused page view,delivered,true,pass
+cycle,binding scale matches the window backing scale,2,2,pass
+cycle,one live page view per attached pane (one may lag dealloc),<=2,1,pass
+cycle,no frame is left in flight,0,0,pass
+cycle,active tab holds a binding at cycle start,some,Some(8),pass
+cycle,document survived the cycle,doc>0,doc=1,pass
+cycle,detach then reattach mints a new binding generation,generation advances,Some(8) -> Some(9),pass
+cycle,native view fills its container,640x420,640x420,pass
+cycle,container has a positive frame,>0,640x420,pass
+cycle,hit test reaches the page view,host,host,pass
+cycle,click is delivered to the page view,delivered,true,pass
+cycle,page view takes the first responder,accepted and held,accepted=true holds=true,pass
+cycle,key loop reaches the page view,reached,true,pass
+cycle,container holds exactly one app child view,1,1,pass
+cycle,page view is layer-backed,has a layer,true,pass
+cycle,attached page is visible,visible,visible,pass
+cycle,painted content carries the pane's logical generation,Some(2),Some(2),pass
+cycle,page view painted through its own draw path,>0 draws so far,13 draws,pass
+cycle,key event reaches the focused page view,delivered,true,pass
+cycle,binding scale matches the window backing scale,2,2,pass
+cycle,one live page view per attached pane (one may lag dealloc),<=2,1,pass
+cycle,no frame is left in flight,0,0,pass
+cycle,active tab holds a binding at cycle start,some,Some(9),pass
+cycle,document survived the cycle,doc>0,doc=1,pass
+cycle,detach then reattach mints a new binding generation,generation advances,Some(9) -> Some(10),pass
+cycle,native view fills its container,640x420,640x420,pass
+cycle,container has a positive frame,>0,640x420,pass
+cycle,hit test reaches the page view,host,host,pass
+cycle,click is delivered to the page view,delivered,true,pass
+cycle,page view takes the first responder,accepted and held,accepted=true holds=true,pass
+cycle,key loop reaches the page view,reached,true,pass
+cycle,container holds exactly one app child view,1,1,pass
+cycle,page view is layer-backed,has a layer,true,pass
+cycle,attached page is visible,visible,visible,pass
+cycle,painted content carries the pane's logical generation,Some(2),Some(2),pass
+cycle,page view painted through its own draw path,>0 draws so far,15 draws,pass
+cycle,key event reaches the focused page view,delivered,true,pass
+cycle,binding scale matches the window backing scale,2,2,pass
+cycle,one live page view per attached pane (one may lag dealloc),<=2,1,pass
+cycle,no frame is left in flight,0,0,pass
+cycle,active tab holds a binding at cycle start,some,Some(10),pass
+cycle,document survived the cycle,doc>0,doc=1,pass
+cycle,detach then reattach mints a new binding generation,generation advances,Some(10) -> Some(11),pass
+cycle,native view fills its container,640x420,640x420,pass
+cycle,container has a positive frame,>0,640x420,pass
+cycle,hit test reaches the page view,host,host,pass
+cycle,click is delivered to the page view,delivered,true,pass
+cycle,page view takes the first responder,accepted and held,accepted=true holds=true,pass
+cycle,key loop reaches the page view,reached,true,pass
+cycle,container holds exactly one app child view,1,1,pass
+cycle,page view is layer-backed,has a layer,true,pass
+cycle,attached page is visible,visible,visible,pass
+cycle,painted content carries the pane's logical generation,Some(2),Some(2),pass
+cycle,page view painted through its own draw path,>0 draws so far,17 draws,pass
+cycle,key event reaches the focused page view,delivered,true,pass
+cycle,binding scale matches the window backing scale,2,2,pass
+cycle,one live page view per attached pane (one may lag dealloc),<=2,1,pass
+cycle,no frame is left in flight,0,0,pass
+cycle,active tab holds a binding at cycle start,some,Some(11),pass
+cycle,document survived the cycle,doc>0,doc=1,pass
+cycle,detach then reattach mints a new binding generation,generation advances,Some(11) -> Some(12),pass
+cycle,native view fills its container,640x420,640x420,pass
+cycle,container has a positive frame,>0,640x420,pass
+cycle,hit test reaches the page view,host,host,pass
+cycle,click is delivered to the page view,delivered,true,pass
+cycle,page view takes the first responder,accepted and held,accepted=true holds=true,pass
+cycle,key loop reaches the page view,reached,true,pass
+cycle,container holds exactly one app child view,1,1,pass
+cycle,page view is layer-backed,has a layer,true,pass
+cycle,attached page is visible,visible,visible,pass
+cycle,painted content carries the pane's logical generation,Some(2),Some(2),pass
+cycle,page view painted through its own draw path,>0 draws so far,19 draws,pass
+cycle,key event reaches the focused page view,delivered,true,pass
+cycle,binding scale matches the window backing scale,2,2,pass
+cycle,one live page view per attached pane (one may lag dealloc),<=2,1,pass
+cycle,no frame is left in flight,0,0,pass
+cycle,active tab holds a binding at cycle start,some,Some(12),pass
+cycle,document survived the cycle,doc>0,doc=1,pass
+cycle,detach then reattach mints a new binding generation,generation advances,Some(12) -> Some(13),pass
+cycle,native view fills its container,640x420,640x420,pass
+cycle,container has a positive frame,>0,640x420,pass
+cycle,hit test reaches the page view,host,host,pass
+cycle,click is delivered to the page view,delivered,true,pass
+cycle,page view takes the first responder,accepted and held,accepted=true holds=true,pass
+cycle,key loop reaches the page view,reached,true,pass
+cycle,container holds exactly one app child view,1,1,pass
+cycle,page view is layer-backed,has a layer,true,pass
+cycle,attached page is visible,visible,visible,pass
+cycle,painted content carries the pane's logical generation,Some(2),Some(2),pass
+cycle,page view painted through its own draw path,>0 draws so far,21 draws,pass
+cycle,key event reaches the focused page view,delivered,true,pass
+cycle,binding scale matches the window backing scale,2,2,pass
+cycle,one live page view per attached pane (one may lag dealloc),<=2,1,pass
+cycle,no frame is left in flight,0,0,pass
+cycle,active tab holds a binding at cycle start,some,Some(13),pass
+cycle,document survived the cycle,doc>0,doc=1,pass
+cycle,detach then reattach mints a new binding generation,generation advances,Some(13) -> Some(14),pass
+cycle,native view fills its container,640x420,640x420,pass
+cycle,container has a positive frame,>0,640x420,pass
+cycle,hit test reaches the page view,host,host,pass
+cycle,click is delivered to the page view,delivered,true,pass
+cycle,page view takes the first responder,accepted and held,accepted=true holds=true,pass
+cycle,key loop reaches the page view,reached,true,pass
+cycle,container holds exactly one app child view,1,1,pass
+cycle,page view is layer-backed,has a layer,true,pass
+cycle,attached page is visible,visible,visible,pass
+cycle,painted content carries the pane's logical generation,Some(2),Some(2),pass
+cycle,page view painted through its own draw path,>0 draws so far,23 draws,pass
+cycle,key event reaches the focused page view,delivered,true,pass
+cycle,binding scale matches the window backing scale,2,2,pass
+cycle,one live page view per attached pane (one may lag dealloc),<=2,1,pass
+cycle,no frame is left in flight,0,0,pass
+cycle,active tab holds a binding at cycle start,some,Some(14),pass
+cycle,document survived the cycle,doc>0,doc=1,pass
+cycle,detach then reattach mints a new binding generation,generation advances,Some(14) -> Some(15),pass
+cycle,native view fills its container,640x420,640x420,pass
+cycle,container has a positive frame,>0,640x420,pass
+cycle,hit test reaches the page view,host,host,pass
+cycle,click is delivered to the page view,delivered,true,pass
+cycle,page view takes the first responder,accepted and held,accepted=true holds=true,pass
+cycle,key loop reaches the page view,reached,true,pass
+cycle,container holds exactly one app child view,1,1,pass
+cycle,page view is layer-backed,has a layer,true,pass
+cycle,attached page is visible,visible,visible,pass
+cycle,painted content carries the pane's logical generation,Some(2),Some(2),pass
+cycle,page view painted through its own draw path,>0 draws so far,25 draws,pass
+cycle,key event reaches the focused page view,delivered,true,pass
+cycle,binding scale matches the window backing scale,2,2,pass
+cycle,one live page view per attached pane (one may lag dealloc),<=2,1,pass
+cycle,no frame is left in flight,0,0,pass
+cycle,active tab holds a binding at cycle start,some,Some(15),pass
+cycle,document survived the cycle,doc>0,doc=1,pass
+cycle,detach then reattach mints a new binding generation,generation advances,Some(15) -> Some(16),pass
+cycle,native view fills its container,640x420,640x420,pass
+cycle,container has a positive frame,>0,640x420,pass
+cycle,hit test reaches the page view,host,host,pass
+cycle,click is delivered to the page view,delivered,true,pass
+cycle,page view takes the first responder,accepted and held,accepted=true holds=true,pass
+cycle,key loop reaches the page view,reached,true,pass
+cycle,container holds exactly one app child view,1,1,pass
+cycle,page view is layer-backed,has a layer,true,pass
+cycle,attached page is visible,visible,visible,pass
+cycle,painted content carries the pane's logical generation,Some(2),Some(2),pass
+cycle,page view painted through its own draw path,>0 draws so far,27 draws,pass
+cycle,key event reaches the focused page view,delivered,true,pass
+cycle,binding scale matches the window backing scale,2,2,pass
+cycle,one live page view per attached pane (one may lag dealloc),<=2,1,pass
+cycle,no frame is left in flight,0,0,pass
+cycle,active tab holds a binding at cycle start,some,Some(16),pass
+cycle,document survived the cycle,doc>0,doc=1,pass
+cycle,detach then reattach mints a new binding generation,generation advances,Some(16) -> Some(17),pass
+cycle,native view fills its container,640x420,640x420,pass
+cycle,container has a positive frame,>0,640x420,pass
+cycle,hit test reaches the page view,host,host,pass
+cycle,click is delivered to the page view,delivered,true,pass
+cycle,page view takes the first responder,accepted and held,accepted=true holds=true,pass
+cycle,key loop reaches the page view,reached,true,pass
+cycle,container holds exactly one app child view,1,1,pass
+cycle,page view is layer-backed,has a layer,true,pass
+cycle,attached page is visible,visible,visible,pass
+cycle,painted content carries the pane's logical generation,Some(2),Some(2),pass
+cycle,page view painted through its own draw path,>0 draws so far,29 draws,pass
+cycle,key event reaches the focused page view,delivered,true,pass
+cycle,binding scale matches the window backing scale,2,2,pass
+cycle,one live page view per attached pane (one may lag dealloc),<=2,1,pass
+cycle,no frame is left in flight,0,0,pass
+cycle,active tab holds a binding at cycle start,some,Some(17),pass
+cycle,document survived the cycle,doc>0,doc=1,pass
+cycle,detach then reattach mints a new binding generation,generation advances,Some(17) -> Some(18),pass
+cycle,native view fills its container,640x420,640x420,pass
+cycle,container has a positive frame,>0,640x420,pass
+cycle,hit test reaches the page view,host,host,pass
+cycle,click is delivered to the page view,delivered,true,pass
+cycle,page view takes the first responder,accepted and held,accepted=true holds=true,pass
+cycle,key loop reaches the page view,reached,true,pass
+cycle,container holds exactly one app child view,1,1,pass
+cycle,page view is layer-backed,has a layer,true,pass
+cycle,attached page is visible,visible,visible,pass
+cycle,painted content carries the pane's logical generation,Some(2),Some(2),pass
+cycle,page view painted through its own draw path,>0 draws so far,31 draws,pass
+cycle,key event reaches the focused page view,delivered,true,pass
+cycle,binding scale matches the window backing scale,2,2,pass
+cycle,one live page view per attached pane (one may lag dealloc),<=2,1,pass
+cycle,no frame is left in flight,0,0,pass
+cycle,active tab holds a binding at cycle start,some,Some(18),pass
+cycle,document survived the cycle,doc>0,doc=1,pass
+cycle,detach then reattach mints a new binding generation,generation advances,Some(18) -> Some(19),pass
+cycle,native view fills its container,640x420,640x420,pass
+cycle,container has a positive frame,>0,640x420,pass
+cycle,hit test reaches the page view,host,host,pass
+cycle,click is delivered to the page view,delivered,true,pass
+cycle,page view takes the first responder,accepted and held,accepted=true holds=true,pass
+cycle,key loop reaches the page view,reached,true,pass
+cycle,container holds exactly one app child view,1,1,pass
+cycle,page view is layer-backed,has a layer,true,pass
+cycle,attached page is visible,visible,visible,pass
+cycle,painted content carries the pane's logical generation,Some(2),Some(2),pass
+cycle,page view painted through its own draw path,>0 draws so far,33 draws,pass
+cycle,key event reaches the focused page view,delivered,true,pass
+cycle,binding scale matches the window backing scale,2,2,pass
+cycle,one live page view per attached pane (one may lag dealloc),<=2,1,pass
+cycle,no frame is left in flight,0,0,pass
+cycle,active tab holds a binding at cycle start,some,Some(19),pass
+cycle,document survived the cycle,doc>0,doc=1,pass
+cycle,detach then reattach mints a new binding generation,generation advances,Some(19) -> Some(20),pass
+cycle,native view fills its container,640x420,640x420,pass
+cycle,container has a positive frame,>0,640x420,pass
+cycle,hit test reaches the page view,host,host,pass
+cycle,click is delivered to the page view,delivered,true,pass
+cycle,page view takes the first responder,accepted and held,accepted=true holds=true,pass
+cycle,key loop reaches the page view,reached,true,pass
+cycle,container holds exactly one app child view,1,1,pass
+cycle,page view is layer-backed,has a layer,true,pass
+cycle,attached page is visible,visible,visible,pass
+cycle,painted content carries the pane's logical generation,Some(2),Some(2),pass
+cycle,page view painted through its own draw path,>0 draws so far,35 draws,pass
+cycle,key event reaches the focused page view,delivered,true,pass
+cycle,binding scale matches the window backing scale,2,2,pass
+cycle,one live page view per attached pane (one may lag dealloc),<=2,1,pass
+cycle,no frame is left in flight,0,0,pass
+cycle,active tab holds a binding at cycle start,some,Some(20),pass
+cycle,document survived the cycle,doc>0,doc=1,pass
+cycle,detach then reattach mints a new binding generation,generation advances,Some(20) -> Some(21),pass
+cycle,native view fills its container,640x420,640x420,pass
+cycle,container has a positive frame,>0,640x420,pass
+cycle,hit test reaches the page view,host,host,pass
+cycle,click is delivered to the page view,delivered,true,pass
+cycle,page view takes the first responder,accepted and held,accepted=true holds=true,pass
+cycle,key loop reaches the page view,reached,true,pass
+cycle,container holds exactly one app child view,1,1,pass
+cycle,page view is layer-backed,has a layer,true,pass
+cycle,attached page is visible,visible,visible,pass
+cycle,painted content carries the pane's logical generation,Some(2),Some(2),pass
+cycle,page view painted through its own draw path,>0 draws so far,37 draws,pass
+cycle,key event reaches the focused page view,delivered,true,pass
+cycle,binding scale matches the window backing scale,2,2,pass
+cycle,one live page view per attached pane (one may lag dealloc),<=2,1,pass
+cycle,no frame is left in flight,0,0,pass
+cycle,active tab holds a binding at cycle start,some,Some(21),pass
+cycle,document survived the cycle,doc>0,doc=1,pass
+cycle,detach then reattach mints a new binding generation,generation advances,Some(21) -> Some(22),pass
+cycle,native view fills its container,640x420,640x420,pass
+cycle,container has a positive frame,>0,640x420,pass
+cycle,hit test reaches the page view,host,host,pass
+cycle,click is delivered to the page view,delivered,true,pass
+cycle,page view takes the first responder,accepted and held,accepted=true holds=true,pass
+cycle,key loop reaches the page view,reached,true,pass
+cycle,container holds exactly one app child view,1,1,pass
+cycle,page view is layer-backed,has a layer,true,pass
+cycle,attached page is visible,visible,visible,pass
+cycle,painted content carries the pane's logical generation,Some(2),Some(2),pass
+cycle,page view painted through its own draw path,>0 draws so far,39 draws,pass
+cycle,key event reaches the focused page view,delivered,true,pass
+cycle,binding scale matches the window backing scale,2,2,pass
+cycle,one live page view per attached pane (one may lag dealloc),<=2,1,pass
+cycle,no frame is left in flight,0,0,pass
+cycle,active tab holds a binding at cycle start,some,Some(22),pass
+cycle,document survived the cycle,doc>0,doc=1,pass
+cycle,detach then reattach mints a new binding generation,generation advances,Some(22) -> Some(23),pass
+cycle,native view fills its container,640x420,640x420,pass
+cycle,container has a positive frame,>0,640x420,pass
+cycle,hit test reaches the page view,host,host,pass
+cycle,click is delivered to the page view,delivered,true,pass
+cycle,page view takes the first responder,accepted and held,accepted=true holds=true,pass
+cycle,key loop reaches the page view,reached,true,pass
+cycle,container holds exactly one app child view,1,1,pass
+cycle,page view is layer-backed,has a layer,true,pass
+cycle,attached page is visible,visible,visible,pass
+cycle,painted content carries the pane's logical generation,Some(2),Some(2),pass
+cycle,page view painted through its own draw path,>0 draws so far,41 draws,pass
+cycle,key event reaches the focused page view,delivered,true,pass
+cycle,binding scale matches the window backing scale,2,2,pass
+cycle,one live page view per attached pane (one may lag dealloc),<=2,1,pass
+cycle,no frame is left in flight,0,0,pass
+cycle,active tab holds a binding at cycle start,some,Some(23),pass
+cycle,document survived the cycle,doc>0,doc=1,pass
+cycle,detach then reattach mints a new binding generation,generation advances,Some(23) -> Some(24),pass
+cycle,native view fills its container,640x420,640x420,pass
+cycle,container has a positive frame,>0,640x420,pass
+cycle,hit test reaches the page view,host,host,pass
+cycle,click is delivered to the page view,delivered,true,pass
+cycle,page view takes the first responder,accepted and held,accepted=true holds=true,pass
+cycle,key loop reaches the page view,reached,true,pass
+cycle,container holds exactly one app child view,1,1,pass
+cycle,page view is layer-backed,has a layer,true,pass
+cycle,attached page is visible,visible,visible,pass
+cycle,painted content carries the pane's logical generation,Some(2),Some(2),pass
+cycle,page view painted through its own draw path,>0 draws so far,43 draws,pass
+cycle,key event reaches the focused page view,delivered,true,pass
+cycle,binding scale matches the window backing scale,2,2,pass
+cycle,one live page view per attached pane (one may lag dealloc),<=2,1,pass
+cycle,no frame is left in flight,0,0,pass
+cycle,active tab holds a binding at cycle start,some,Some(24),pass
+cycle,document survived the cycle,doc>0,doc=1,pass
+cycle,detach then reattach mints a new binding generation,generation advances,Some(24) -> Some(25),pass
+cycle,native view fills its container,640x420,640x420,pass
+cycle,container has a positive frame,>0,640x420,pass
+cycle,hit test reaches the page view,host,host,pass
+cycle,click is delivered to the page view,delivered,true,pass
+cycle,page view takes the first responder,accepted and held,accepted=true holds=true,pass
+cycle,key loop reaches the page view,reached,true,pass
+cycle,container holds exactly one app child view,1,1,pass
+cycle,page view is layer-backed,has a layer,true,pass
+cycle,attached page is visible,visible,visible,pass
+cycle,painted content carries the pane's logical generation,Some(2),Some(2),pass
+cycle,page view painted through its own draw path,>0 draws so far,44 draws,pass
+cycle,key event reaches the focused page view,delivered,true,pass
+cycle,binding scale matches the window backing scale,2,2,pass
+cycle,one live page view per attached pane (one may lag dealloc),<=2,1,pass
+cycle,no frame is left in flight,0,0,pass
+cycle,active tab holds a binding at cycle start,some,Some(25),pass
+cycle,document survived the cycle,doc>0,doc=1,pass
+cycle,detach then reattach mints a new binding generation,generation advances,Some(25) -> Some(26),pass
+cycle,native view fills its container,640x420,640x420,pass
+cycle,container has a positive frame,>0,640x420,pass
+cycle,hit test reaches the page view,host,host,pass
+cycle,click is delivered to the page view,delivered,true,pass
+cycle,page view takes the first responder,accepted and held,accepted=true holds=true,pass
+cycle,key loop reaches the page view,reached,true,pass
+cycle,container holds exactly one app child view,1,1,pass
+cycle,page view is layer-backed,has a layer,true,pass
+cycle,attached page is visible,visible,visible,pass
+cycle,painted content carries the pane's logical generation,Some(2),Some(2),pass
+cycle,page view painted through its own draw path,>0 draws so far,46 draws,pass
+cycle,key event reaches the focused page view,delivered,true,pass
+cycle,binding scale matches the window backing scale,2,2,pass
+cycle,one live page view per attached pane (one may lag dealloc),<=2,1,pass
+cycle,no frame is left in flight,0,0,pass
+cycle,active tab holds a binding at cycle start,some,Some(26),pass
+cycle,document survived the cycle,doc>0,doc=1,pass
+cycle,detach then reattach mints a new binding generation,generation advances,Some(26) -> Some(27),pass
+cycle,native view fills its container,640x420,640x420,pass
+cycle,container has a positive frame,>0,640x420,pass
+cycle,hit test reaches the page view,host,host,pass
+cycle,click is delivered to the page view,delivered,true,pass
+cycle,page view takes the first responder,accepted and held,accepted=true holds=true,pass
+cycle,key loop reaches the page view,reached,true,pass
+cycle,container holds exactly one app child view,1,1,pass
+cycle,page view is layer-backed,has a layer,true,pass
+cycle,attached page is visible,visible,visible,pass
+cycle,painted content carries the pane's logical generation,Some(2),Some(2),pass
+cycle,page view painted through its own draw path,>0 draws so far,48 draws,pass
+cycle,key event reaches the focused page view,delivered,true,pass
+cycle,binding scale matches the window backing scale,2,2,pass
+cycle,one live page view per attached pane (one may lag dealloc),<=2,1,pass
+cycle,no frame is left in flight,0,0,pass
+pacing,present intervals are measured per pane,>= 20 samples,27 samples,pass
+pacing,poll loop cadence (the ceiling for presents),measured,p50 823 us / p99 24065 us / 264 samples,pass
+pacing,p50 present interval at or under the budget,<= budget,"p50 11092 us (display 8333 us, budget 16667 us)",pass
+pacing,intervals are paced, not free-running,>= 4166 us p50-floor,p50 11092 us / p99 53760 us,pass
+pacing,on-time share against a 60 Hz budget,>= 95 % on time,"93 % on time, 2 dropped / 27",FAIL
+pacing,one request per presented frame or fewer,requests <= frames + coalesced,59 requests / 59 frames / 0 coalesced,pass
+pacing,refresh rate came from the window,>= 30 Hz,120 Hz,pass
+idle,no page repaint while nothing changes,0 paints,0 paints over 121 frames,pass
+idle,no frame_request is issued while idle,0 requests,0 requests,pass
+idle,no frame request is left in flight,0,None,pass
+idle,surface stayed bound (idle, not detached),binding some,1,pass
+lifetime,one page view for the one attached tab at exit,1,1,pass
+engine,frames accepted by the engine,>0,59,pass
+engine,stale rejections recorded by the host,>=1,2,pass
+window,no native attach failures,0,0,pass
+engine,host errors are counted separately from model errors,counted,0 model / 2 host,pass
+footprint,resident growth across the run,< 60 MB,138035200 -> 161906688 (23871488 B),pass
+
+checks: 440 pass, 2 fail
+event,correlation,ui change
+view.created,v:1/1 nav: cmd: doc: frame: task: layout: present:,
+nav.started,v:1/1 nav: cmd:1 doc: frame: task: layout: present:,indicator -> loading (same_document=false)
+host.a11y,v:1/1.,accessibility subtree rebuilt once: 10 handles
+nav.committed,v:1/1 nav: cmd:1 doc:1 frame: task: layout: present:,committed origin -> https://alpha.aux.example/busy; field follows committed origin
+surface,v:1/1 nav: cmd: doc:1 frame: task: layout: present:,
+command.terminal,v:1/1 nav: cmd:2 doc: frame: task: layout: present:,
+frame.accepted,v:1/1 nav: cmd: doc:1 frame: task: layout: present:,
+frame.presented,v:1/1 nav: cmd: doc:1 frame:1 task: layout: present:1,presented frame 1
+nav.first_paint,v:1/1 nav: cmd:1 doc:1 frame: task: layout: present:,first paint (frame 1)
+nav.terminal,v:1/1 nav: cmd:1 doc:1 frame: task: layout: present:,indicator -> ready (painted)
+frame.released,v:1/1 nav: cmd: doc: frame:1 task: layout: present:,
+command.terminal,v:1/1 nav: cmd:3 doc: frame: task: layout: present:,
+frame.accepted,v:1/1 nav: cmd: doc:1 frame: task: layout: present:,
+frame.presented,v:1/1 nav: cmd: doc:1 frame:2 task: layout: present:2,presented frame 2
+frame.released,v:1/1 nav: cmd: doc: frame:2 task: layout: present:,
+command.terminal,v:1/1 nav: cmd:4 doc: frame: task: layout: present:,
+command.terminal,v:1/1 nav: cmd:5 doc: frame: task: layout: present:,
+command.terminal,v:1/1 nav: cmd:6 doc: frame: task: layout: present:,
+frame.accepted,v:1/1 nav: cmd: doc:1 frame: task: layout: present:,
+frame.presented,v:1/1 nav: cmd: doc:1 frame:3 task: layout: present:3,presented frame 3
+frame.released,v:1/1 nav: cmd: doc: frame:3 task: layout: present:,
+command.terminal,v:1/1 nav: cmd:7 doc: frame: task: layout: present:,
+command.terminal,v:1/1 nav: cmd:8 doc: frame: task: layout: present:,
+view.created,v:2/1 nav: cmd: doc: frame: task: layout: present:,
+frame.retired,v:1/1 nav: cmd: doc:1 frame: task: layout: present:,
+surface,v:1/1 nav: cmd: doc:1 frame: task: layout: present:,
+nav.started,v:2/1 nav: cmd:9 doc: frame: task: layout: present:,indicator -> loading (same_document=false)
+host.a11y,v:2/1.,accessibility subtree rebuilt once: 6 handles
+nav.committed,v:2/1 nav: cmd:9 doc:1 frame: task: layout: present:,committed origin -> https://gamma.aux.example/second; field follows committed origin
+surface,v:2/1 nav: cmd: doc:1 frame: task: layout: present:,
+command.terminal,v:2/1 nav: cmd:10 doc: frame: task: layout: present:,
+frame.accepted,v:2/1 nav: cmd: doc:1 frame: task: layout: present:,
+frame.presented,v:2/1 nav: cmd: doc:1 frame:1 task: layout: present:4,presented frame 1
+nav.first_paint,v:2/1 nav: cmd:1 doc:1 frame: task: layout: present:,first paint (frame 1)
+nav.terminal,v:2/1 nav: cmd:9 doc:1 frame: task: layout: present:,indicator -> ready (painted)
+frame.released,v:2/1 nav: cmd: doc: frame:1 task: layout: present:,
+page.evaluated,v:1/1 nav: cmd:11 doc:1 frame: task: layout: present:,evaluated
+command.terminal,v:1/1 nav: cmd:11 doc: frame: task: layout: present:,
+command.terminal,v:2/1 nav: cmd:12 doc: frame: task: layout: present:,
+frame.accepted,v:2/1 nav: cmd: doc:1 frame: task: layout: present:,
+frame.presented,v:2/1 nav: cmd: doc:1 frame:2 task: layout: present:5,presented frame 2
+frame.released,v:2/1 nav: cmd: doc: frame:2 task: layout: present:,
+frame.retired,v:2/1 nav: cmd: doc:1 frame: task: layout: present:,
+surface,v:2/1 nav: cmd: doc:1 frame: task: layout: present:,
+surface,v:1/1 nav: cmd: doc:1 frame: task: layout: present:,
+command.terminal,v:1/1 nav: cmd:13 doc: frame: task: layout: present:,
+frame.stale,v:1/1.,"probe rejected as stale, no repaint"
+frame.accepted,v:1/1 nav: cmd: doc:1 frame: task: layout: present:,
+frame.presented,v:1/1 nav: cmd: doc:1 frame:4 task: layout: present:6,presented frame 4
+frame.released,v:1/1 nav: cmd: doc: frame:4 task: layout: present:,
+frame.rejected,v:1/1 nav: cmd: doc:1 frame: task: layout: present:,frame rejected: surface generation 1 superseded by Some(SurfaceGeneration(2))
+command.terminal,v:1/1 nav: cmd:14 doc: frame: task: layout: present:,
+frame.accepted,v:1/1 nav: cmd: doc:1 frame: task: layout: present:,
+frame.presented,v:1/1 nav: cmd: doc:1 frame:5 task: layout: present:7,presented frame 5
+frame.released,v:1/1 nav: cmd: doc: frame:5 task: layout: present:,
+command.terminal,v:1/1 nav: cmd:15 doc: frame: task: layout: present:,
+command.terminal,v:1/1 nav: cmd:16 doc: frame: task: layout: present:,
+command.terminal,v:1/1 nav: cmd:17 doc: frame: task: layout: present:,
+command.terminal,v:1/1 nav: cmd:18 doc: frame: task: layout: present:,
+command.terminal,v:1/1 nav: cmd:19 doc: frame: task: layout: present:,
+frame.accepted,v:1/1 nav: cmd: doc:1 frame: task: layout: present:,
+frame.presented,v:1/1 nav: cmd: doc:1 frame:6 task: layout: present:8,presented frame 6
+frame.released,v:1/1 nav: cmd: doc: frame:6 task: layout: present:,
+command.terminal,v:1/1 nav: cmd:20 doc: frame: task: layout: present:,
+command.terminal,v:1/1 nav: cmd:21 doc: frame: task: layout: present:,
+command.terminal,v:1/1 nav: cmd:22 doc: frame: task: layout: present:,
+nav.started,v:1/1 nav: cmd:23 doc:1 frame: task: layout: present:,indicator -> loading (same_document=false)
+host.a11y,v:1/1.,accessibility subtree rebuilt once: 6 handles
+nav.committed,v:1/1 nav: cmd:23 doc:2 frame: task: layout: present:,committed origin -> https://beta.aux.example/static; field keeps typed text (focused)
+command.terminal,v:1/1 nav: cmd:24 doc: frame: task: layout: present:,
+frame.accepted,v:1/1 nav: cmd: doc:2 frame: task: layout: present:,
+frame.presented,v:1/1 nav: cmd: doc:2 frame:7 task: layout: present:9,presented frame 7
+nav.first_paint,v:1/1 nav: cmd:2 doc:2 frame: task: layout: present:,first paint (frame 7)
+nav.terminal,v:1/1 nav: cmd:23 doc:2 frame: task: layout: present:,indicator -> ready (painted)
+frame.released,v:1/1 nav: cmd: doc: frame:7 task: layout: present:,
+frame.accepted,v:1/1 nav: cmd: doc:2 frame: task: layout: present:,
+frame.presented,v:1/1 nav: cmd: doc:2 frame:8 task: layout: present:10,presented frame 8
+frame.released,v:1/1 nav: cmd: doc: frame:8 task: layout: present:,
+frame.accepted,v:1/1 nav: cmd: doc:2 frame: task: layout: present:,
+frame.presented,v:1/1 nav: cmd: doc:2 frame:9 task: layout: present:11,presented frame 9
+frame.released,v:1/1 nav: cmd: doc: frame:9 task: layout: present:,
+view.renderer,v:2/1 nav: cmd: doc: frame: task: layout: present:,renderer 62373 owns the document
+frame.retired,v:2/1 nav: cmd: doc:1 frame: task: layout: present:,
+view.renderer_lost,v:2/1 nav: cmd: doc:1 frame: task: layout: present:,view.health -> renderer_lost(62373); recoverable
+host.recover,v:2/2.,recover_view -> generation 2 (surface 2)
+frame.retired,v:1/1 nav: cmd: doc:2 frame: task: layout: present:,
+surface,v:1/1 nav: cmd: doc:2 frame: task: layout: present:,
+view.recovered,v:2/2 nav: cmd: doc: frame: task: layout: present:,"view.recovered (pid 62373, surface 2); caches cleared"
+nav.started,v:2/2 nav: cmd:25 doc: frame: task: layout: present:,indicator -> loading (same_document=false)
+host.a11y,v:2/2.,accessibility subtree rebuilt once: 6 handles
+nav.committed,v:2/2 nav: cmd:25 doc:1 frame: task: layout: present:,committed origin -> https://gamma.aux.example/second; field follows committed origin
+surface,v:2/2 nav: cmd: doc:1 frame: task: layout: present:,
+surface,v:2/2 nav: cmd: doc:1 frame: task: layout: present:,
+command.terminal,v:2/2 nav: cmd:26 doc: frame: task: layout: present:,
+frame.stale,v:2/1.,"probe rejected as stale, no repaint"
+frame.accepted,v:2/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.presented,v:2/2 nav: cmd: doc:1 frame:1 task: layout: present:12,presented frame 1
+nav.first_paint,v:2/2 nav: cmd:1 doc:1 frame: task: layout: present:,first paint (frame 1)
+nav.terminal,v:2/2 nav: cmd:25 doc:1 frame: task: layout: present:,indicator -> ready (painted)
+frame.released,v:2/2 nav: cmd: doc: frame:1 task: layout: present:,
+command.terminal,v:2/2 nav: cmd:27 doc: frame: task: layout: present:,
+frame.accepted,v:2/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.presented,v:2/2 nav: cmd: doc:1 frame:2 task: layout: present:13,presented frame 2
+frame.released,v:2/2 nav: cmd: doc: frame:2 task: layout: present:,
+command.terminal,v:2/2 nav: cmd:28 doc: frame: task: layout: present:,
+command.terminal,v:2/2 nav: cmd:29 doc: frame: task: layout: present:,
+command.terminal,v:2/2 nav: cmd:30 doc: frame: task: layout: present:,
+command.terminal,v:2/2 nav: cmd:31 doc: frame: task: layout: present:,
+nav.started,v:2/2 nav: cmd:32 doc:1 frame: task: layout: present:,indicator -> loading (same_document=false)
+nav.terminal,v:2/2 nav: cmd:32 doc:1 frame: task: layout: present:,"no_forward_entry: control disabled, no error"
+command.terminal,v:2/2 nav: cmd:33 doc: frame: task: layout: present:,
+command.terminal,v:2/2 nav: cmd:34 doc: frame: task: layout: present:,
+command.terminal,v:2/2 nav: cmd:35 doc: frame: task: layout: present:,
+command.terminal,v:2/2 nav: cmd:36 doc: frame: task: layout: present:,
+frame.accepted,v:2/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.presented,v:2/2 nav: cmd: doc:1 frame:3 task: layout: present:14,presented frame 3
+frame.released,v:2/2 nav: cmd: doc: frame:3 task: layout: present:,
+command.terminal,v:2/2 nav: cmd:37 doc: frame: task: layout: present:,
+frame.retired,v:1/1 nav: cmd: doc:2 frame: task: layout: present:,
+view.renderer_lost,v:1/1 nav: cmd: doc:2 frame: task: layout: present:,view.health -> renderer_lost(62373); recoverable
+command.terminal,v:2/2 nav: cmd:38 doc: frame: task: layout: present:,
+command.terminal,v:2/2 nav: cmd:39 doc: frame: task: layout: present:,
+nav.started,v:2/2 nav: cmd:40 doc:1 frame: task: layout: present:,indicator -> loading (same_document=false)
+host.a11y,v:2/2.,accessibility subtree rebuilt once: 6 handles
+nav.committed,v:2/2 nav: cmd:40 doc:2 frame: task: layout: present:,committed origin -> https://beta.aux.example/static; field keeps typed text (focused)
+command.terminal,v:2/2 nav: cmd:41 doc: frame: task: layout: present:,
+frame.accepted,v:2/2 nav: cmd: doc:2 frame: task: layout: present:,
+frame.presented,v:2/2 nav: cmd: doc:2 frame:4 task: layout: present:15,presented frame 4
+nav.first_paint,v:2/2 nav: cmd:2 doc:2 frame: task: layout: present:,first paint (frame 4)
+nav.terminal,v:2/2 nav: cmd:40 doc:2 frame: task: layout: present:,indicator -> ready (painted)
+frame.released,v:2/2 nav: cmd: doc: frame:4 task: layout: present:,
+host.recover,v:1/2.,recover_view -> generation 2 (surface 3)
+frame.accepted,v:2/2 nav: cmd: doc:2 frame: task: layout: present:,
+frame.presented,v:2/2 nav: cmd: doc:2 frame:5 task: layout: present:16,presented frame 5
+frame.released,v:2/2 nav: cmd: doc: frame:5 task: layout: present:,
+view.recovered,v:1/2 nav: cmd: doc: frame: task: layout: present:,"view.recovered (pid 62373, surface 3); caches cleared"
+nav.started,v:1/2 nav: cmd:42 doc: frame: task: layout: present:,indicator -> loading (same_document=false)
+host.a11y,v:1/2.,accessibility subtree rebuilt once: 6 handles
+nav.committed,v:1/2 nav: cmd:42 doc:1 frame: task: layout: present:,committed origin -> https://beta.aux.example/static; field follows committed origin
+view.destroyed,v:2/2 nav: cmd: doc: frame: task: layout: present:,view destroyed (destroyed); retry offered
+view.created,v:3/1 nav: cmd: doc: frame: task: layout: present:,
+nav.started,v:3/1 nav: cmd:43 doc: frame: task: layout: present:,indicator -> loading (same_document=false)
+host.a11y,v:3/1.,accessibility subtree rebuilt once: 6 handles
+nav.committed,v:3/1 nav: cmd:43 doc:1 frame: task: layout: present:,committed origin -> https://beta.aux.example/static; field follows committed origin
+surface,v:3/1 nav: cmd: doc:1 frame: task: layout: present:,
+frame.accepted,v:3/1 nav: cmd: doc:1 frame: task: layout: present:,
+frame.presented,v:3/1 nav: cmd: doc:1 frame:1 task: layout: present:17,presented frame 1
+nav.first_paint,v:3/1 nav: cmd:1 doc:1 frame: task: layout: present:,first paint (frame 1)
+nav.terminal,v:3/1 nav: cmd:43 doc:1 frame: task: layout: present:,indicator -> ready (painted)
+frame.released,v:3/1 nav: cmd: doc: frame:1 task: layout: present:,
+frame.retired,v:3/1 nav: cmd: doc:1 frame: task: layout: present:,
+surface,v:3/1 nav: cmd: doc:1 frame: task: layout: present:,
+surface,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.accepted,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.presented,v:1/2 nav: cmd: doc:1 frame:1 task: layout: present:18,presented frame 1
+nav.first_paint,v:1/2 nav: cmd:1 doc:1 frame: task: layout: present:,first paint (frame 1)
+nav.terminal,v:1/2 nav: cmd:42 doc:1 frame: task: layout: present:,indicator -> ready (painted)
+frame.released,v:1/2 nav: cmd: doc: frame:1 task: layout: present:,
+frame.accepted,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.presented,v:1/2 nav: cmd: doc:1 frame:2 task: layout: present:19,presented frame 2
+frame.released,v:1/2 nav: cmd: doc: frame:2 task: layout: present:,
+frame.retired,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+surface,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+surface,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.accepted,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.presented,v:1/2 nav: cmd: doc:1 frame:3 task: layout: present:20,presented frame 3
+frame.released,v:1/2 nav: cmd: doc: frame:3 task: layout: present:,
+frame.accepted,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.presented,v:1/2 nav: cmd: doc:1 frame:4 task: layout: present:21,presented frame 4
+frame.released,v:1/2 nav: cmd: doc: frame:4 task: layout: present:,
+frame.retired,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+surface,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+surface,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.accepted,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.presented,v:1/2 nav: cmd: doc:1 frame:5 task: layout: present:22,presented frame 5
+frame.released,v:1/2 nav: cmd: doc: frame:5 task: layout: present:,
+frame.accepted,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.presented,v:1/2 nav: cmd: doc:1 frame:6 task: layout: present:23,presented frame 6
+frame.released,v:1/2 nav: cmd: doc: frame:6 task: layout: present:,
+frame.retired,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+surface,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+surface,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.accepted,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.presented,v:1/2 nav: cmd: doc:1 frame:7 task: layout: present:24,presented frame 7
+frame.released,v:1/2 nav: cmd: doc: frame:7 task: layout: present:,
+frame.accepted,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.presented,v:1/2 nav: cmd: doc:1 frame:8 task: layout: present:25,presented frame 8
+frame.released,v:1/2 nav: cmd: doc: frame:8 task: layout: present:,
+frame.retired,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+surface,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+surface,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.accepted,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.presented,v:1/2 nav: cmd: doc:1 frame:9 task: layout: present:26,presented frame 9
+frame.released,v:1/2 nav: cmd: doc: frame:9 task: layout: present:,
+frame.accepted,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.presented,v:1/2 nav: cmd: doc:1 frame:10 task: layout: present:27,presented frame 10
+frame.released,v:1/2 nav: cmd: doc: frame:10 task: layout: present:,
+frame.retired,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+surface,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+surface,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.accepted,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.presented,v:1/2 nav: cmd: doc:1 frame:11 task: layout: present:28,presented frame 11
+frame.released,v:1/2 nav: cmd: doc: frame:11 task: layout: present:,
+frame.accepted,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.presented,v:1/2 nav: cmd: doc:1 frame:12 task: layout: present:29,presented frame 12
+frame.released,v:1/2 nav: cmd: doc: frame:12 task: layout: present:,
+frame.retired,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+surface,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+surface,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.accepted,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.presented,v:1/2 nav: cmd: doc:1 frame:13 task: layout: present:30,presented frame 13
+frame.released,v:1/2 nav: cmd: doc: frame:13 task: layout: present:,
+frame.accepted,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.presented,v:1/2 nav: cmd: doc:1 frame:14 task: layout: present:31,presented frame 14
+frame.released,v:1/2 nav: cmd: doc: frame:14 task: layout: present:,
+frame.retired,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+surface,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+surface,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.accepted,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.presented,v:1/2 nav: cmd: doc:1 frame:15 task: layout: present:32,presented frame 15
+frame.released,v:1/2 nav: cmd: doc: frame:15 task: layout: present:,
+frame.accepted,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.presented,v:1/2 nav: cmd: doc:1 frame:16 task: layout: present:33,presented frame 16
+frame.released,v:1/2 nav: cmd: doc: frame:16 task: layout: present:,
+frame.retired,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+surface,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+surface,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.accepted,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.presented,v:1/2 nav: cmd: doc:1 frame:17 task: layout: present:34,presented frame 17
+frame.released,v:1/2 nav: cmd: doc: frame:17 task: layout: present:,
+frame.accepted,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.presented,v:1/2 nav: cmd: doc:1 frame:18 task: layout: present:35,presented frame 18
+frame.released,v:1/2 nav: cmd: doc: frame:18 task: layout: present:,
+frame.retired,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+surface,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+surface,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.accepted,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.presented,v:1/2 nav: cmd: doc:1 frame:19 task: layout: present:36,presented frame 19
+frame.released,v:1/2 nav: cmd: doc: frame:19 task: layout: present:,
+frame.accepted,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.presented,v:1/2 nav: cmd: doc:1 frame:20 task: layout: present:37,presented frame 20
+frame.released,v:1/2 nav: cmd: doc: frame:20 task: layout: present:,
+frame.retired,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+surface,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+surface,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.accepted,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.presented,v:1/2 nav: cmd: doc:1 frame:21 task: layout: present:38,presented frame 21
+frame.released,v:1/2 nav: cmd: doc: frame:21 task: layout: present:,
+frame.accepted,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.presented,v:1/2 nav: cmd: doc:1 frame:22 task: layout: present:39,presented frame 22
+frame.released,v:1/2 nav: cmd: doc: frame:22 task: layout: present:,
+frame.retired,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+surface,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+surface,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.accepted,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.presented,v:1/2 nav: cmd: doc:1 frame:23 task: layout: present:40,presented frame 23
+frame.released,v:1/2 nav: cmd: doc: frame:23 task: layout: present:,
+frame.accepted,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.presented,v:1/2 nav: cmd: doc:1 frame:24 task: layout: present:41,presented frame 24
+frame.released,v:1/2 nav: cmd: doc: frame:24 task: layout: present:,
+frame.retired,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+surface,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+surface,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.accepted,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.presented,v:1/2 nav: cmd: doc:1 frame:25 task: layout: present:42,presented frame 25
+frame.released,v:1/2 nav: cmd: doc: frame:25 task: layout: present:,
+frame.accepted,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.presented,v:1/2 nav: cmd: doc:1 frame:26 task: layout: present:43,presented frame 26
+frame.released,v:1/2 nav: cmd: doc: frame:26 task: layout: present:,
+frame.retired,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+surface,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+surface,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.accepted,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.presented,v:1/2 nav: cmd: doc:1 frame:27 task: layout: present:44,presented frame 27
+frame.released,v:1/2 nav: cmd: doc: frame:27 task: layout: present:,
+frame.accepted,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.presented,v:1/2 nav: cmd: doc:1 frame:28 task: layout: present:45,presented frame 28
+frame.released,v:1/2 nav: cmd: doc: frame:28 task: layout: present:,
+frame.retired,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+surface,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+surface,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.accepted,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.presented,v:1/2 nav: cmd: doc:1 frame:29 task: layout: present:46,presented frame 29
+frame.released,v:1/2 nav: cmd: doc: frame:29 task: layout: present:,
+frame.accepted,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.presented,v:1/2 nav: cmd: doc:1 frame:30 task: layout: present:47,presented frame 30
+frame.released,v:1/2 nav: cmd: doc: frame:30 task: layout: present:,
+frame.retired,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+surface,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+surface,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.accepted,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.presented,v:1/2 nav: cmd: doc:1 frame:31 task: layout: present:48,presented frame 31
+frame.released,v:1/2 nav: cmd: doc: frame:31 task: layout: present:,
+frame.accepted,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.presented,v:1/2 nav: cmd: doc:1 frame:32 task: layout: present:49,presented frame 32
+frame.released,v:1/2 nav: cmd: doc: frame:32 task: layout: present:,
+frame.retired,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+surface,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+surface,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.accepted,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.presented,v:1/2 nav: cmd: doc:1 frame:33 task: layout: present:50,presented frame 33
+frame.released,v:1/2 nav: cmd: doc: frame:33 task: layout: present:,
+frame.accepted,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.presented,v:1/2 nav: cmd: doc:1 frame:34 task: layout: present:51,presented frame 34
+frame.released,v:1/2 nav: cmd: doc: frame:34 task: layout: present:,
+frame.retired,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+surface,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+surface,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.accepted,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.presented,v:1/2 nav: cmd: doc:1 frame:35 task: layout: present:52,presented frame 35
+frame.released,v:1/2 nav: cmd: doc: frame:35 task: layout: present:,
+frame.accepted,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.presented,v:1/2 nav: cmd: doc:1 frame:36 task: layout: present:53,presented frame 36
+frame.released,v:1/2 nav: cmd: doc: frame:36 task: layout: present:,
+frame.retired,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+surface,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+surface,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.accepted,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.presented,v:1/2 nav: cmd: doc:1 frame:37 task: layout: present:54,presented frame 37
+frame.released,v:1/2 nav: cmd: doc: frame:37 task: layout: present:,
+frame.accepted,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.presented,v:1/2 nav: cmd: doc:1 frame:38 task: layout: present:55,presented frame 38
+frame.released,v:1/2 nav: cmd: doc: frame:38 task: layout: present:,
+frame.retired,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+surface,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+surface,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.accepted,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.presented,v:1/2 nav: cmd: doc:1 frame:39 task: layout: present:56,presented frame 39
+frame.released,v:1/2 nav: cmd: doc: frame:39 task: layout: present:,
+frame.accepted,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.presented,v:1/2 nav: cmd: doc:1 frame:40 task: layout: present:57,presented frame 40
+frame.released,v:1/2 nav: cmd: doc: frame:40 task: layout: present:,
+frame.retired,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+surface,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+surface,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.accepted,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.presented,v:1/2 nav: cmd: doc:1 frame:41 task: layout: present:58,presented frame 41
+frame.released,v:1/2 nav: cmd: doc: frame:41 task: layout: present:,
+frame.accepted,v:1/2 nav: cmd: doc:1 frame: task: layout: present:,
+frame.presented,v:1/2 nav: cmd: doc:1 frame:42 task: layout: present:59,presented frame 42
+frame.released,v:1/2 nav: cmd: doc: frame:42 task: layout: present:,
+
+contract: 2
+stale events: 0
+rejected frames: 1
+stale frames: 2
+applied damage: 59
+presented frames: 59
+frame requests: 59
+blits: 16
+attach errors: 0
+idle frames: 238
+frames: 389

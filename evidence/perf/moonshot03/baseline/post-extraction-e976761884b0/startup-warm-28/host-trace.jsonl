@@ -1,0 +1,6 @@
+{"schema":"aux-engine/trace@1","seq":1,"ts_us":1,"kind":"session_start","viewport_pts":[900,620],"backing_scale":2.00}
+{"schema":"aux-engine/trace@1","seq":2,"ts_us":73,"kind":"tab_open","tab_id":1,"document_id":1,"navigation_generation":1,"request_id":1,"url":"http://127.0.0.1:49354/quiet"}
+{"schema":"aux-engine/trace@1","seq":3,"ts_us":337665,"kind":"frame_present","tab_id":1,"document_id":1,"navigation_generation":1,"request_id":1,"presented_frame_id":1,"outcome":"full","pixels_uploaded":2232000,"present_us":918,"visible":true}
+{"schema":"aux-engine/trace@1","seq":4,"ts_us":402140,"kind":"nav_commit","tab_id":1,"document_id":1,"navigation_generation":1,"request_id":1,"url":"http://127.0.0.1:49354/quiet","same_document":false,"restored_from_bfcache":false}
+{"schema":"aux-engine/trace@1","seq":5,"ts_us":592382,"kind":"frame_present","tab_id":1,"document_id":1,"navigation_generation":1,"request_id":1,"presented_frame_id":2,"outcome":"full","pixels_uploaded":2232000,"present_us":915,"visible":true}
+{"schema":"aux-engine/trace@1","seq":6,"ts_us":747196,"kind":"session_end","tab_id":1,"document_id":1,"navigation_generation":1,"request_id":1,"reason":"timeout","tabs":1,"navigations":1,"frames_presented":2}

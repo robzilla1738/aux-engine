@@ -191,6 +191,8 @@ selectors! {
     accessibility_ignored => "accessibilityIsIgnored",
     a11y_element => "accessibilityElementWithRole:frame:label:parent:",
     current_context => "currentContext",
+    screen => "screen",
+    maximum_frames_per_second => "maximumFramesPerSecond",
     cg_context => "CGContext",
 }
 

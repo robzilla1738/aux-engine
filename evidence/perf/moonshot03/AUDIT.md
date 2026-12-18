@@ -282,3 +282,81 @@ python3 tools/compat/ms03/lock.py run --purpose "relink" -- \
 A lock left by a dead process is reclaimed and the reclaim is reported in the
 record, so a crashed run cannot wedge the slot. This replaces the earlier
 "note the contention" convention that §1.2 shows failing.
+
+## 8. Post-extraction state (2026-12-18)
+
+The pre-extraction findings above stand as history. On the post-extraction pair
+(`ae-shell 5db214ad…`, `ae-renderer 61e2d87b…`) the picture is:
+
+**The tree did not build at HEAD.** `ae-ipc-schema` gained seven ratified commands
+the renderer never matched (`E0004` non-exhaustive). Q added one arm per variant
+replying with a typed `UnexpectedMessage`; that hunk is uncommitted and every
+number below is built from it.
+
+**C0: the host presented one frame per run and then stopped** (pair `5db214ad…`,
+23:47Z; §9.2 of BASELINE-REPLAY). Verified three ways:
+one `frame_present` for a whole run on a page that mutates 30×/s,
+`frames_host_presented=0` in the receipt, and two byte-identical window captures
+either side of an omnibox typing burst. Input still arrives and the model still
+changes (`scroll_y=400`), so this is a presentation regression, not an input one:
+the parent schedules frames from its own shadow document, which no longer mutates
+because the page runs in the child, and the chrome path's `present()` reports
+`Unchanged` for a real text change. Consequences for the gates in §4:
+
+Then the tree moved again (`ef5c195c…`, 00:05Z) and presentation returned. On the
+pair current at hand-off:
+
+| Gate | Pre-extraction | C0 (frozen) | Current |
+| --- | --- | --- | --- |
+| UI input latency p95 median | 34.1 ms, 30/30 ≤ 50 ms | null | **86.3 ms, 7/30 ≤ 50 ms — worse** |
+| Page input latency p95 | 59.5 ms | null | 64.3 ms |
+| Warm paint p95 | 129 ms | null | 343 ms |
+| Host blocked by page JS (300 ms wait) | +2 439 ms | +12 ms (artifact) | **+2 203 ms — unchanged in practice** |
+| On-time 60 Hz | 0.144 % | 0.144 % | 0.144 % |
+| Duplicate present on a static page | yes | no (nothing presented) | **yes, two uploads** |
+| Dead child noticed | no | no | no |
+
+**The +12 ms in C0 was an artifact.** It looked like the extraction had removed
+host blocking; on the current pair the same wait takes +2 203 ms again. Presentation
+is now a child round-trip the host waits on synchronously, which is also why the
+omnibox echo doubled to 86 ms at p95 and 23/30 trials now miss the ceiling.
+
+**`frames_presented` over-reports.** It counts window_ui's intent;
+`present_surface_frame` returning without work still counts. A run that presents
+one frame reports `frames_presented=1` with `frames_host_presented=0`. Until the
+presenter returns, any pacing figure derived from the counter is measuring the
+schedule, not the display.
+
+**Child frames are not on screen.** `render_and_update_present` still rasterizes
+the parent's shadow through `render_document_view_borrowed` and submits those
+bytes; child `FrameChunk`s are validated and leased but never composited into
+`present_buffer`. Pacing numbers cover parent shadow-raster → submit → present,
+not child raster, reassembly or cross-process coalescing.
+
+**Multi-tab opening collides.** `open_tab` intermittently fails with
+`surface: surface generation 1 is already installed` — 0/4 at 12 tabs, ~0/6 at 4
+tabs under harness load, 6/6 clean at 4 tabs standalone. Each tab's `HostPage`
+numbers surfaces from 1 and the platform window keys installs by generation, so a
+second tab's generation 1 can collide with the first's still-installed surface.
+This blocks the endurance gate (§9).
+
+## 9. Endurance gate — scaffold and first result
+
+`tools/compat/ms03/endurance.py` implements the plan's endurance row as written:
+12 tabs, `--duration-s` (3600), ≥100 mixed operations, zero crashes, stall
+detection from trace silence, wrong-view commit detection (a commit landing while
+another tab is active), and footprint drift between the first warmed window and
+the last one against a 10 % ceiling. Footprint is whole-tree RSS at 1 Hz, medians
+per window, warm-up excluded. It holds the slot.
+
+It cannot pass yet, and the failure is not the scaffold's:
+
+| Run | Tabs | Result |
+| --- | --- | --- |
+| `endurance/e976761884b0-20261218T060100Z` | 12 | fails at the third `open_tab`, `tabs_final=0`, no ops |
+| `/tmp/endurance-4b` | 4 | same failure under harness load |
+| manual, 4 tabs, 6 runs | 4 | 6/6 pass — so it is load-sensitive, not deterministic |
+
+Because the run dies at ~3 s, the footprint comparator has a single window and
+reports `no-comparable-footprint-window` rather than a number. That is the correct
+null; relaxing the tab count would hide the blocker.

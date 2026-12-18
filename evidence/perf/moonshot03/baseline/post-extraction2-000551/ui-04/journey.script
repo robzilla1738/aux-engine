@@ -1,0 +1,7 @@
+wait_ms 250
+click_omnibox
+type u0
+type u1
+type u2
+wait_ms 600
+close

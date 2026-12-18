@@ -1,6 +1,6 @@
 # Moonshot 03 verdict template (node Q)
 
-Generated 2026-12-17T17:13Z from BASE `bf724ff7aee70f3e89383fc40b6f97d4cab926b4`. Thresholds are copied from the plan; see
+Generated 2026-12-18T06:21Z from BASE `e976761884b01303831f952e371f4a83e4907a24`. Thresholds are copied from the plan; see
 `evidence/perf/moonshot03/AUDIT.md` for what the harness can and cannot see today.
 
 Status vocabulary — exactly one per row:
@@ -20,10 +20,10 @@ benchmark cannot close an architecture row.
 - **M2 gate**: Isolated page execution by default in both Mac hosts; all renderer, site swap, iframe, storage and recovery tests pass
 - **M3 target**: No legacy in-process execution in the shipping-intent Mac path; an independent headless client exercises the same public contract
 - **Command**: `python3 tools/compat/ms03/replay.py --suite identity`
-- **Evidence**: evidence/perf/moonshot03/BASELINE-REPLAY.md §8, NEGATIVES.md
-- **Measured value**: child CPU share 0.0 % (3/3); 2 frames presented after SIGKILL with crashed=false (3/3)
+- **Evidence**: evidence/perf/moonshot03/BASELINE-REPLAY.md §9, NEGATIVES.md
+- **Measured value**: child CPU share 0.0 % (3/3); 4 frames presented after SIGKILL with crashed=false (3/3); host still stalls 2 203 ms on a 300 ms wait while page JS blocks
 - **Owner**: P + I (proof), Q (verdict)
-- **Note**: The child now negotiates a protocol and is spawned, but page work still runs in the trusted parent and a dead child is still unnoticed. Re-measure when the shell swap lands.
+- **Note**: The child owns parse/DOM/JS/style/layout/paint and ships chunks, but the parent still rasterizes its shadow into the present buffer, so the child shows no measurable CPU and the pump still waits on it.
 
 ## native-browsing — `unmeasured`
 
@@ -53,10 +53,10 @@ benchmark cannot close an architecture row.
 - **M2 gate**: p95 input-to-visible ≤50 ms including a background page load; controlled meaningful paint p95 ≤1 s warm and ≤2 s cold
 - **M3 target**: Maintained under multi-tab contention; reachable priority pages p75 ≤2.5 s warm and ≤4 s cold
 - **Command**: `python3 tools/compat/ms03/replay.py --suite input && python3 tools/compat/ms03/replay.py --suite paint`
-- **Evidence**: evidence/perf/moonshot03/baseline/cpu-trace-2-bf724ff7aee7/headline.json + cpu-trace-2-subset-qualification.json
-- **Measured value**: UI p95 per-trial median 34.1 ms, 30/30 trials <= 50 ms (passes). Page p50 9.1 ms / p95 59.5 ms and scripted-step input p95 275-1 117 ms (fail). Cold paint p95 629 ms (<= 2 s) and warm 129 ms (<= 1 s) pass.
+- **Evidence**: evidence/perf/moonshot03/baseline/post-extraction2-000551/headline.json + negatives
+- **Measured value**: UI p95 per-trial median 86.3 ms, 7/30 trials <= 50 ms (fails); page p50 15.8 / p95 64.3 ms (fails). Cold paint p95 1 452 ms (<= 2 s) and warm 343 ms (<= 1 s) pass.
 - **Owner**: J (engine), Q (measurement)
-- **Note**: UI moved from 10/30 to 30/30 trials inside the ceiling on this pair. The 275-1 117 ms figures are the scripted-step population, inflated by wait_ms steps; the pump-drain UI figure is the tighter input estimate.
+- **Note**: Worse than pre-extraction (34.1 ms UI, 30/30 inside the ceiling): each chrome frame now waits on a child round-trip.
 
 ## display — `failed`
 
@@ -64,10 +64,10 @@ benchmark cannot close an architecture row.
 - **M2 gate**: ≥99% on-time 60 Hz scroll frames; recorded as presented, not submitted
 - **M3 target**: SPEC zero-drop 120 Hz scroll target on actual supported hardware; synthetic results cannot close it
 - **Command**: `python3 evidence/perf/preview-cpu/qualify.py --scenarios infinite-css-scroll-and-sticky --enable-trace -- <baseline> <candidate>`
-- **Evidence**: evidence/perf/moonshot03/cpu-trace-2-subset-qualification.json
-- **Measured value**: on-time 60 Hz 0.143-0.144 % (scroll, 694-697 intervals) and 0.0 % (caret, 10-11 intervals); 693-696 of 694-697 intervals missed 120 Hz; 695-698 presented against 3 040-3 068 expected in 20 s (~29 ms median interval vs 8.33 ms period).
+- **Evidence**: evidence/perf/moonshot03/post-extraction2-subset-qualification.json
+- **Measured value**: on-time 60 Hz 0.144-0.146 % (683-696 intervals) and 0.0 % (11-12 intervals); 684-697 presented against 3 115-3 328 expected
 - **Owner**: D (engine), Q (measurement)
-- **Note**: First measured value: cpu-trace@2 emits refresh, expected/presented frames, on-time share and missed 120 Hz frames. presented is still an upload, not a scanout. Gate ceiling is 99 %; the measured value is essentially zero.
+- **Note**: Unchanged to three decimals from pre-extraction while expected frames rose 8 %. presented is an upload count and the raster is the parent shadow, not a child composite.
 
 ## cpu-energy — `unmeasured`
 
@@ -86,10 +86,10 @@ benchmark cannot close an architecture row.
 - **M2 gate**: 12 tabs, one hour, ≥100 mixed operations, zero unexpected crashes or stalls, no wrong-view commits; last warmed ten-minute median footprint within 10% of the first comparable interval
 - **M3 target**: Repeated with renderer and graphics recovery in separate controlled trials; leaked surfaces, workers and media tracked after close
 - **Command**: `python3 evidence/perf/moonshot02-qual/qualify.py soak --binary target/debug/ae-shell`
-- **Evidence**: _none yet_
-- **Measured value**: _not measured_
+- **Evidence**: evidence/perf/moonshot03/endurance/e976761884b0-20261218T060100Z/summary.json
+- **Measured value**: scaffold ready and exercised; run dies at the third open_tab with surface: surface generation 1 is already installed
 - **Owner**: Q
-- **Note**: One-hour soak not run. Harness gate is 15% RSS drift while the plan says 10% (AUDIT.md §2).
+- **Note**: 12 tabs, 1 h, >=100 ops, 10 % drift, stall and wrong-view detectors implemented; blocked by the multi-tab surface collision, not by the harness.
 
 ## negative-tests — `failed`
 
@@ -98,9 +98,9 @@ benchmark cannot close an architecture row.
 - **M3 target**: Same detectors green on the shipping-intent path
 - **Command**: `python3 tools/compat/ms03/negatives.py --self-test && python3 tools/compat/ms03/negatives.py`
 - **Evidence**: evidence/perf/moonshot03/NEGATIVES.md
-- **Measured value**: 1/5 boundaries hold: early_exit passes with a forced-kill proof; frozen_page, stale_frame, ignored_input and duplicate_commit are red.
+- **Measured value**: 1/5 hold: duplicate_commit passes; frozen_page, early_exit, stale_frame, ignored_input red. Frozen_page host slack improved to +12 ms from +2 439 ms.
 - **Owner**: Q
-- **Note**: Detector self-test is 12/12 green first, so the red rows are real bypasses, not broken detectors.
+- **Note**: early_exit regressed to red only through the presentation freeze; stale_frame's post-death check passes vacuously while nothing presents.
 
 ## Totals
 

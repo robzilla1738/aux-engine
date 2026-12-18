@@ -1,6 +1,6 @@
 {
   "schema": "aux-engine/moonshot03-conditions/1",
-  "recorded_at": "2026-12-17T16:29:25Z",
+  "recorded_at": "2026-12-18T06:06:15Z",
   "machine": {
     "model": "MacBookPro18,1",
     "chip": "Apple M1 Pro",
@@ -39,50 +39,20 @@
     "raw": "Note: No thermal warning level has been recorded\nNote: No performance warning level has been recorded\nNote: No CPU power status has been recorded"
   },
   "measurement_slot": {
-    "declared": "slot held by Q; cpu-trace@2 pair; other agents may still compile",
+    "declared": "slot held by Q; post-extraction pair 00:05 build; sibling agents active",
     "concurrent_cargo": [
-      "33306",
-      "57529",
-      "58623",
-      "60939",
-      "61641",
-      "61642",
-      "63002",
-      "63006",
-      "63011",
-      "63034",
-      "63035",
-      "65378",
-      "65954",
-      "65956",
-      "66022",
-      "66277",
-      "66516",
-      "66517",
-      "66761",
-      "66762",
-      "66948",
-      "66949",
-      "67311",
-      "67313",
-      "67646",
-      "67647",
-      "69618",
-      "71397",
-      "71398",
-      "71416",
-      "71418",
-      "71423",
-      "71639",
-      "71641",
-      "71871",
-      "79442",
-      "79443"
+      "35551",
+      "35553",
+      "38818",
+      "38820",
+      "38825",
+      "38880",
+      "39003"
     ],
     "load_avg": [
-      5.580078125,
-      6.392578125,
-      6.12451171875
+      24.71435546875,
+      19.7294921875,
+      16.35791015625
     ]
   },
   "toolchain": {
@@ -92,7 +62,7 @@
     "corpus_pins_sha256": "fe34a8883b8f720e9c1caadee3c4a7632ba7d83f178136d398dbe61df31fe363"
   },
   "git": {
-    "head": "bf724ff7aee70f3e89383fc40b6f97d4cab926b4",
-    "dirty_paths": 92
+    "head": "e976761884b01303831f952e371f4a83e4907a24",
+    "dirty_paths": 41
   }
 }

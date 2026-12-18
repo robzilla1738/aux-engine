@@ -1,0 +1,9 @@
+wait_idle 6000
+wait_ms 300
+wait_ms 300
+wait_ms 300
+click_omnibox
+type echo
+wait_ms 60
+screenshot /Volumes/1TB/aux-engine/evidence/perf/moonshot03/negatives/e976761884b0-20261218T055738Z/frozen_page/shots/echo.png
+close

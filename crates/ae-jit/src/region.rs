@@ -415,6 +415,53 @@ fn build_float_arg_return_plan(
     })
 }
 
+/// `-reg; Return reg` over a runtime operand.
+///
+/// The int32 template publishes an `Int32` guard, which every non-int32
+/// operand fails at run time — a BigInt negation and a double negation are the
+/// two shapes that reach this. Both are single, exact operations, so the region
+/// proves the operand is *numeric* instead and lets the runtime negate it in the
+/// operand's own type: `Number::unaryMinus` is IEEE-754 `-x` (exact for `-0`
+/// and `NaN`) and `BigInt::unaryMinus` is `BigInt::neg` (ECMA-262 §13.5.5).
+/// Nothing is coerced here: a non-numeric operand fails the guard and Tier 0
+/// runs `ToNumeric` (§7.1.4) exactly once.
+fn negated_numeric_return(function: u32, func: &ByteFunc, start_pc: usize) -> Option<RegionPlan> {
+    let [Op::Un { dst, op, src }, Op::Return { src: returned }] =
+        *func.ops.get(start_pc..start_pc.checked_add(2)?)?
+    else {
+        return None;
+    };
+    if op != ae_js_bytecode::UN_MINUS || dst != returned {
+        return None;
+    }
+    let mut leaf_fn = ae_codegen::Function::new(1).ok()?;
+    let arg0 = leaf_fn.arg(0).ok()?;
+    leaf_fn.set_return(arg0).ok()?;
+    Some(RegionPlan {
+        region: Tier1Region {
+            function,
+            start_pc: pc_of(start_pc),
+            return_pc: pc_of(start_pc.checked_add(1)?),
+            return_register: dst,
+            result: ae_js_vm::jit::LeafResult::NegatedGuard(0),
+            args: 1,
+            guards: vec![GuardSite {
+                pc: pc_of(start_pc),
+                guard: Guard::Numeric {
+                    source: ValueSource::Register(src),
+                    arg: 0,
+                },
+                slots: Vec::new(),
+            }],
+            stores: Vec::new(),
+        },
+        leaf: Leaf {
+            func: leaf_fn,
+            blinded: false,
+        },
+    })
+}
+
 fn build_own_bool_prop_return_plan(
     function: u32,
     start_pc: usize,
@@ -923,6 +970,16 @@ pub(crate) fn plan_for(
             }
             Err(reason) => reason,
         };
+        // A negation over a runtime operand has no int32 lowering when the
+        // operand is a BigInt or a double, yet it is a single exact operation.
+        // This template replaces the int32 one for the bare `-x; Return x`
+        // shape: the guard proves the operand is numeric and the runtime
+        // negates it in its own type, so no operand type bails the region.
+        if goal == Goal::AnyResume
+            && let Some(plan) = negated_numeric_return(function, func, start)
+        {
+            return Ok(plan);
+        }
         // Prefixes resume before a binding write or argument construction.
         if goal == Goal::AnyResume
             && let Ok(plan) = prefix(function, func, constants, start)

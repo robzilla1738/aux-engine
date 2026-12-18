@@ -25,6 +25,7 @@ presented frames, on-time share, missed 120 Hz frames, input percentiles split
 chrome/page) is what `evidence/perf/preview-cpu/qualify.py` gates on. See
 `evidence/perf/moonshot03/AUDIT.md` §6 for the semantics and the remaining asks.
 | `lock.py` | The exclusive measurement slot: `status`, `acquire`, `release`, and `run -- <command>` so a rebuild honours the slot. |
+| `endurance.py` | The endurance gate: 12 tabs, one hour, ≥100 mixed ops, stall and wrong-view detection, 10 % footprint drift on whole-tree RSS. |
 
 `fixtures/ms03/` holds three `file://` smoke pages (`static`, `tall`, `form`) used for
 the early experiments. The measured runs use `serve.py` routes instead, because
@@ -46,6 +47,8 @@ python3 tools/compat/ms03/lock.py run --purpose "baseline replay" -- \
     --out-dir evidence/perf/moonshot03 --label "baseline-$(git rev-parse --short=12 HEAD)"
 python3 tools/compat/ms03/latency.py \
     --run evidence/perf/moonshot03/baseline-<label> --suite scroll
+
+python3 tools/compat/ms03/endurance.py --duration-s 3600
 
 python3 tools/compat/ms03/verdict.py \
     --out evidence/perf/moonshot03/VERDICT.md --sha "$(git rev-parse HEAD)"

@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use ae_base::{FrameId, ProcessId, StoragePartitionId};
-use ae_ipc_schema::{ErrorCode, NavId, TaskId, ViewId};
+use ae_ipc_schema::{ErrorCode, ImeKind, KeyKind, NavId, PointerKind, TaskId, ViewId};
 use ae_url::Url;
 
 use crate::assign::{AgentClusterKey, IsolationError, IsolationMode};
@@ -63,6 +63,41 @@ pub struct NavigationOutcome {
     pub child_elapsed_us: u64,
     /// Pixels.
     pub pixels: Vec<u8>,
+}
+
+/// One hit-test answer from a child.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HitTargetInfo {
+    /// Whether anything was under the point.
+    pub found: bool,
+    /// Element tag name, empty when `found` is false.
+    pub tag: String,
+    /// Element id, when it has one.
+    pub dom_id: String,
+    /// Nearest `href`, when the hit is inside a link.
+    pub href: String,
+    /// Border box in CSS pixels: left, top, width, height.
+    pub bounds: (f32, f32, f32, f32),
+}
+
+/// Result of an expression evaluated inside a child.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvalOutcome {
+    /// The expression's string value.
+    pub value: String,
+    /// DOM mutations the evaluation performed.
+    pub dom_mutations: u32,
+    /// Frame the child produced because the document changed.
+    pub frame: Option<NavigationOutcome>,
+}
+
+/// Result of an input dispatched into a child.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputOutcome {
+    /// Whether observable document state changed.
+    pub changed: bool,
+    /// Frame the child produced because the document changed.
+    pub frame: Option<NavigationOutcome>,
 }
 
 /// A child death observed by the kernel.
@@ -244,6 +279,8 @@ pub struct IsolatedSession {
     extent: Extent,
     request_deadline: Duration,
     killed: Vec<FrameId>,
+    /// Last navigation each frame committed, for duplicate-commit detection.
+    commits: HashMap<FrameId, NavId>,
 }
 
 impl IsolatedSession {
@@ -326,6 +363,7 @@ impl IsolatedSession {
             extent: Extent::new(800, 600, 2000),
             request_deadline: DEFAULT_REQUEST_TIMEOUT,
             killed: Vec::new(),
+            commits: HashMap::new(),
         })
     }
 
@@ -483,6 +521,24 @@ impl IsolatedSession {
         let Some((view, nav)) = self.views.open(frame, process_id) else {
             return Err(KernelError::MissingView);
         };
+        self.load_in_frame_at(frame, url, html, view, nav, trace)
+    }
+
+    /// [`Self::load_in_frame`] with an explicit generation, so a caller can
+    /// re-issue the same navigation and observe duplicate-commit handling.
+    ///
+    /// # Errors
+    /// See [`Self::load_in_frame`].
+    pub fn load_in_frame_at(
+        &mut self,
+        frame: FrameId,
+        url: &str,
+        html: &str,
+        view: ViewId,
+        nav: NavId,
+        trace: &mut Trace,
+    ) -> Result<NavigationOutcome, KernelError> {
+        let process_id = self.frame_process(frame)?;
         let task = self.alloc_task()?;
         let extent = self.extent;
         let handle = self.processes.handle(process_id)?;
@@ -536,16 +592,28 @@ impl IsolatedSession {
                 script_errors,
                 elapsed_us,
                 frame: Some(frame_pixels),
-            } => self.finish_frame(
-                frame,
-                view,
-                nav,
-                dom_mutations,
-                script_errors,
-                elapsed_us,
-                frame_pixels,
-                trace,
-            ),
+            } => {
+                if self.commits.get(&frame) == Some(&nav) {
+                    trace.counted(
+                        CounterKind::Error,
+                        Some(view.raw()),
+                        os_pid,
+                        &[("what", Val::Str("duplicate-commit".to_owned()))],
+                    )?;
+                    return Err(KernelError::DuplicateCommit);
+                }
+                self.commits.insert(frame, nav);
+                self.finish_frame(
+                    frame,
+                    view,
+                    nav,
+                    dom_mutations,
+                    script_errors,
+                    elapsed_us,
+                    frame_pixels,
+                    trace,
+                )
+            }
             Reply::Cancelled => {
                 trace.counted(
                     CounterKind::Cancelled,
@@ -801,6 +869,350 @@ impl IsolatedSession {
                 Ok(reason)
             }
         }
+    }
+
+    /// Current generation of `frame`, or a stale error when the caller's
+    /// generation has already been retired.
+    fn live(
+        &self,
+        frame: FrameId,
+        view: ViewId,
+        nav: NavId,
+        trace: &mut Trace,
+    ) -> Result<(), KernelError> {
+        match self.views.current(frame) {
+            None => Err(KernelError::MissingView),
+            Some((live_view, live_nav, process)) => {
+                if live_view != view || live_nav != nav {
+                    let os_pid = self.processes.os_process_id(process);
+                    trace.counted(
+                        CounterKind::FrameMiss,
+                        Some(view.raw()),
+                        os_pid,
+                        &[("why_stale", Val::Str("guarded-before-send".to_owned()))],
+                    )?;
+                    return Err(KernelError::Stale(StaleReason::OlderNavigation));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn map_child_stale(
+        &self,
+        frame: FrameId,
+        view: ViewId,
+        err: KernelError,
+        trace: &mut Trace,
+    ) -> KernelError {
+        if let KernelError::Renderer {
+            code: ErrorCode::StaleGeneration,
+            ..
+        } = &err
+        {
+            let os_pid = self
+                .frame_process(frame)
+                .ok()
+                .and_then(|process| self.processes.os_process_id(process));
+            let _ = trace.counted(
+                CounterKind::FrameMiss,
+                Some(view.raw()),
+                os_pid,
+                &[("why_stale", Val::Str("child-rejected".to_owned()))],
+            );
+            return KernelError::Stale(StaleReason::OlderNavigation);
+        }
+        err
+    }
+
+    /// Evaluates `expr` inside `frame`.
+    ///
+    /// # Errors
+    /// Returns [`KernelError::Stale`] when the caller's generation is retired.
+    pub fn eval_in_frame(
+        &mut self,
+        frame: FrameId,
+        view: ViewId,
+        nav: NavId,
+        expr: &str,
+        trace: &mut Trace,
+    ) -> Result<EvalOutcome, KernelError> {
+        self.live(frame, view, nav, trace)?;
+        let process_id = self.frame_process(frame)?;
+        let task = self.alloc_task()?;
+        let handle = self.processes.handle(process_id)?;
+        let reply = handle
+            .eval(view, nav, task, expr, self.request_deadline)
+            .map_err(|err| self.map_child_stale(frame, view, err, trace))?;
+        match reply {
+            Reply::EvalDone {
+                dom_mutations,
+                value,
+                frame: Some(pixels),
+                ..
+            } => {
+                let frame_out = Some(self.finish_frame(
+                    frame,
+                    view,
+                    nav,
+                    dom_mutations,
+                    0,
+                    0,
+                    pixels,
+                    trace,
+                )?);
+                Ok(EvalOutcome {
+                    value,
+                    dom_mutations,
+                    frame: frame_out,
+                })
+            }
+            Reply::EvalDone {
+                dom_mutations,
+                value,
+                ..
+            } => Ok(EvalOutcome {
+                value,
+                dom_mutations,
+                frame: None,
+            }),
+            Reply::Failed { code, detail } => Err(KernelError::Renderer { code, detail }),
+            Reply::Cancelled => Err(KernelError::Exited),
+            _ => Err(KernelError::ProtocolViolation("unexpected eval reply")),
+        }
+    }
+
+    /// Hit-tests a point inside `frame`.
+    ///
+    /// # Errors
+    /// See [`Self::eval_in_frame`].
+    pub fn hit_test_in_frame(
+        &mut self,
+        frame: FrameId,
+        view: ViewId,
+        nav: NavId,
+        x: f32,
+        y: f32,
+        trace: &mut Trace,
+    ) -> Result<HitTargetInfo, KernelError> {
+        self.live(frame, view, nav, trace)?;
+        let process_id = self.frame_process(frame)?;
+        let handle = self.processes.handle(process_id)?;
+        let reply = handle
+            .hit_test(view, nav, x, y, self.request_deadline)
+            .map_err(|err| self.map_child_stale(frame, view, err, trace))?;
+        match reply {
+            Reply::HitTestDone {
+                found,
+                tag,
+                dom_id,
+                href,
+                bounds,
+            } => Ok(HitTargetInfo {
+                found,
+                tag,
+                dom_id,
+                href,
+                bounds,
+            }),
+            Reply::Failed { code, detail } => Err(KernelError::Renderer { code, detail }),
+            _ => Err(KernelError::ProtocolViolation("unexpected hit-test reply")),
+        }
+    }
+
+    /// Lists `frame`'s focus stops.
+    ///
+    /// # Errors
+    /// See [`Self::eval_in_frame`].
+    pub fn focusables_in_frame(
+        &mut self,
+        frame: FrameId,
+        view: ViewId,
+        nav: NavId,
+        trace: &mut Trace,
+    ) -> Result<Vec<(u32, String)>, KernelError> {
+        self.live(frame, view, nav, trace)?;
+        let process_id = self.frame_process(frame)?;
+        let handle = self.processes.handle(process_id)?;
+        let reply = handle
+            .focusables(view, nav, self.request_deadline)
+            .map_err(|err| self.map_child_stale(frame, view, err, trace))?;
+        match reply {
+            Reply::FocusablesDone { stops } => Ok(stops),
+            Reply::Failed { code, detail } => Err(KernelError::Renderer { code, detail }),
+            _ => Err(KernelError::ProtocolViolation(
+                "unexpected focusables reply",
+            )),
+        }
+    }
+
+    /// Returns `frame`'s rendered text.
+    ///
+    /// # Errors
+    /// See [`Self::eval_in_frame`].
+    pub fn visible_text_in_frame(
+        &mut self,
+        frame: FrameId,
+        view: ViewId,
+        nav: NavId,
+        trace: &mut Trace,
+    ) -> Result<String, KernelError> {
+        self.live(frame, view, nav, trace)?;
+        let process_id = self.frame_process(frame)?;
+        let handle = self.processes.handle(process_id)?;
+        let reply = handle
+            .visible_text(view, nav, self.request_deadline)
+            .map_err(|err| self.map_child_stale(frame, view, err, trace))?;
+        match reply {
+            Reply::VisibleTextDone { text } => Ok(text),
+            Reply::Failed { code, detail } => Err(KernelError::Renderer { code, detail }),
+            _ => Err(KernelError::ProtocolViolation(
+                "unexpected visible-text reply",
+            )),
+        }
+    }
+
+    /// Sends a pointer event into `frame`.
+    ///
+    /// # Errors
+    /// See [`Self::eval_in_frame`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn pointer_in_frame(
+        &mut self,
+        frame: FrameId,
+        view: ViewId,
+        nav: NavId,
+        pointer: PointerKind,
+        x: f32,
+        y: f32,
+        dx: f32,
+        dy: f32,
+        button: u8,
+        click_count: u8,
+        modifiers: u8,
+        trace: &mut Trace,
+    ) -> Result<InputOutcome, KernelError> {
+        self.live(frame, view, nav, trace)?;
+        let process_id = self.frame_process(frame)?;
+        let handle = self.processes.handle(process_id)?;
+        let reply = handle
+            .pointer(
+                view,
+                nav,
+                pointer,
+                x,
+                y,
+                dx,
+                dy,
+                button,
+                click_count,
+                modifiers,
+                self.request_deadline,
+            )
+            .map_err(|err| self.map_child_stale(frame, view, err, trace))?;
+        self.finish_input(frame, view, nav, reply, trace)
+    }
+
+    /// Sends a key transition into `frame`.
+    ///
+    /// # Errors
+    /// See [`Self::eval_in_frame`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn key_in_frame(
+        &mut self,
+        frame: FrameId,
+        view: ViewId,
+        nav: NavId,
+        key: KeyKind,
+        name: &str,
+        code: &str,
+        text: &str,
+        modifiers: u8,
+        repeat: bool,
+        trace: &mut Trace,
+    ) -> Result<InputOutcome, KernelError> {
+        self.live(frame, view, nav, trace)?;
+        let process_id = self.frame_process(frame)?;
+        let handle = self.processes.handle(process_id)?;
+        let reply = handle
+            .key(
+                view,
+                nav,
+                key,
+                name,
+                code,
+                text,
+                modifiers,
+                repeat,
+                self.request_deadline,
+            )
+            .map_err(|err| self.map_child_stale(frame, view, err, trace))?;
+        self.finish_input(frame, view, nav, reply, trace)
+    }
+
+    /// Advances an IME composition in `frame`.
+    ///
+    /// # Errors
+    /// See [`Self::eval_in_frame`].
+    pub fn ime_in_frame(
+        &mut self,
+        frame: FrameId,
+        view: ViewId,
+        nav: NavId,
+        ime: ImeKind,
+        text: &str,
+        trace: &mut Trace,
+    ) -> Result<InputOutcome, KernelError> {
+        self.live(frame, view, nav, trace)?;
+        let process_id = self.frame_process(frame)?;
+        let handle = self.processes.handle(process_id)?;
+        let reply = handle
+            .ime(view, nav, ime, text, self.request_deadline)
+            .map_err(|err| self.map_child_stale(frame, view, err, trace))?;
+        self.finish_input(frame, view, nav, reply, trace)
+    }
+
+    fn finish_input(
+        &mut self,
+        frame: FrameId,
+        view: ViewId,
+        nav: NavId,
+        reply: Reply,
+        trace: &mut Trace,
+    ) -> Result<InputOutcome, KernelError> {
+        match reply {
+            Reply::InputDone { changed, painted } => {
+                let produced = if painted {
+                    self.take_frame(frame, view, nav, trace)?
+                } else {
+                    None
+                };
+                Ok(InputOutcome {
+                    changed,
+                    frame: produced,
+                })
+            }
+            Reply::Failed { code, detail } => Err(KernelError::Renderer { code, detail }),
+            Reply::Cancelled => Err(KernelError::Exited),
+            _ => Err(KernelError::ProtocolViolation("unexpected input reply")),
+        }
+    }
+
+    /// Reads the frame that trails a painted reply.
+    fn take_frame(
+        &mut self,
+        frame_id: FrameId,
+        view: ViewId,
+        nav: NavId,
+        trace: &mut Trace,
+    ) -> Result<Option<NavigationOutcome>, KernelError> {
+        let process_id = self.frame_process(frame_id)?;
+        let pixels = {
+            let handle = self.processes.handle(process_id)?;
+            handle.read_following_frame(view, nav, self.request_deadline)?
+        };
+        self.finish_frame(frame_id, view, nav, 0, 0, 0, pixels, trace)
+            .map(Some)
     }
 
     /// Records a presented frame (host-side copy) in the trace and counters.
@@ -1077,5 +1489,182 @@ pub fn error_code_name(code: ErrorCode) -> &'static str {
         ErrorCode::PayloadTooLarge => "payload-too-large",
         ErrorCode::Cancelled => "cancelled",
         ErrorCode::QueueFull => "queue-full",
+        ErrorCode::StaleGeneration => "stale-generation",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ae_base::StoragePartitionId;
+
+    use super::IsolatedSession;
+    use crate::{FrameBox, IsolationMode, KernelError, StaleReason};
+    use ae_ipc_schema::PointerKind;
+
+    fn trace(name: &str) -> Result<crate::Trace, KernelError> {
+        let dir = std::env::temp_dir().join("ae-kernel-session-tests");
+        let path = dir.join(format!("{name}.jsonl"));
+        let _ = std::fs::remove_file(&path);
+        Ok(crate::Trace::create(&path, "P", "headless")?)
+    }
+
+    fn stub_session() -> Result<IsolatedSession, KernelError> {
+        IsolatedSession::in_process_ipc(
+            StoragePartitionId::new(1),
+            "https://app.example.com/",
+            IsolationMode::Site,
+        )
+    }
+
+    #[test]
+    fn socket_ipc_session_isolates_sites_and_restarts_crashed_child()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut session = stub_session()?;
+        session.warm_spare()?;
+        let root_pid = session.root_process()?;
+        let same_site =
+            session.process_for_url("https://sub.example.com/page", IsolationMode::Site)?;
+        assert_eq!(same_site, root_pid);
+
+        let cross = session.open_child(
+            session.root_frame(),
+            "https://widget.other.test/embed",
+            IsolationMode::Site,
+            FrameBox::new(20.0, 40.0, 240.0, 120.0)?,
+        )?;
+        assert_ne!(cross.process_id, root_pid);
+        assert_eq!(session.hit_test(40.0, 60.0)?.process_id, cross.process_id);
+        assert_eq!(session.hit_test(5.0, 5.0)?.process_id, root_pid);
+
+        session.warm_spare()?;
+        let crashed = cross.process_id;
+        let (restarted_pid, affected) = session.restart_process(crashed, 0xCAFE_1234)?;
+        assert_ne!(restarted_pid, crashed);
+        assert_ne!(restarted_pid, root_pid);
+        assert_eq!(affected, vec![cross.frame_id]);
+        assert_eq!(session.frame_process(cross.frame_id)?, restarted_pid);
+        assert!(session.ping_process(crashed, 1).is_err());
+        session.ping_process(root_pid, 2)?;
+        session.ping_process(restarted_pid, 3)?;
+
+        let (next_root_pid, detached) =
+            session.navigate_root("https://second.example/home", IsolationMode::Site)?;
+        assert_ne!(next_root_pid, root_pid);
+        assert_ne!(next_root_pid, restarted_pid);
+        assert_eq!(detached, vec![cross.frame_id]);
+        assert_eq!(session.hit_test(40.0, 60.0)?.process_id, next_root_pid);
+
+        session.shutdown()?;
+        Ok(())
+    }
+
+    #[test]
+    fn queries_and_input_answer_from_the_child() -> Result<(), Box<dyn std::error::Error>> {
+        let mut session = stub_session()?;
+        let mut trace = trace("queries")?;
+        let frame = session.root_frame();
+        session.load_in_frame(frame, "https://app.example.com/", "<p>x", &mut trace)?;
+        let (view, nav) = session.frame_view(frame).ok_or(KernelError::MissingView)?;
+
+        assert_eq!(
+            session
+                .eval_in_frame(frame, view, nav, "document.title", &mut trace)?
+                .value,
+            "stub"
+        );
+        let hit = session.hit_test_in_frame(frame, view, nav, 4.0, 5.0, &mut trace)?;
+        assert!(hit.found);
+        assert_eq!(hit.bounds, (4.0, 5.0, 10.0, 10.0));
+        assert_eq!(
+            session
+                .focusables_in_frame(frame, view, nav, &mut trace)?
+                .len(),
+            1
+        );
+        assert_eq!(
+            session.visible_text_in_frame(frame, view, nav, &mut trace)?,
+            "stub text"
+        );
+        let input = session.pointer_in_frame(
+            frame,
+            view,
+            nav,
+            PointerKind::Down,
+            1.0,
+            2.0,
+            0.0,
+            0.0,
+            0,
+            1,
+            0,
+            &mut trace,
+        )?;
+        assert!(input.changed);
+        session.shutdown()?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_superseded_generation_is_rejected_before_send() -> Result<(), Box<dyn std::error::Error>> {
+        let mut session = stub_session()?;
+        let mut trace = trace("stale")?;
+        let frame = session.root_frame();
+        session.load_in_frame(frame, "https://app.example.com/one", "<p>1", &mut trace)?;
+        let (old_view, old_nav) = session.frame_view(frame).ok_or(KernelError::MissingView)?;
+        session.load_in_frame(frame, "https://app.example.com/two", "<p>2", &mut trace)?;
+        let (new_view, new_nav) = session.frame_view(frame).ok_or(KernelError::MissingView)?;
+        assert_ne!(old_nav, new_nav);
+
+        assert!(matches!(
+            session.eval_in_frame(frame, old_view, old_nav, "1", &mut trace),
+            Err(KernelError::Stale(StaleReason::OlderNavigation))
+        ));
+        assert!(matches!(
+            session.hit_test_in_frame(frame, old_view, old_nav, 0.0, 0.0, &mut trace),
+            Err(KernelError::Stale(_))
+        ));
+        assert!(matches!(
+            session.pointer_in_frame(
+                frame,
+                old_view,
+                old_nav,
+                PointerKind::Up,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0,
+                1,
+                0,
+                &mut trace
+            ),
+            Err(KernelError::Stale(_))
+        ));
+        session.eval_in_frame(frame, new_view, new_nav, "2", &mut trace)?;
+        assert!(trace.counters().frame_misses >= 3);
+        session.shutdown()?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_second_commit_for_one_navigation_is_a_duplicate() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut session = stub_session()?;
+        let mut trace = trace("duplicate")?;
+        let frame = session.root_frame();
+        let first = session.load_in_frame(frame, "https://app.example.com/", "<p>", &mut trace)?;
+        assert!(matches!(
+            session.load_in_frame_at(
+                frame,
+                "https://app.example.com/",
+                "<p>",
+                first.view,
+                first.nav,
+                &mut trace
+            ),
+            Err(KernelError::DuplicateCommit)
+        ));
+        session.shutdown()?;
+        Ok(())
     }
 }

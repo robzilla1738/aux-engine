@@ -1,0 +1,22 @@
+[
+  {
+    "t_s": 0.004,
+    "tree_rss_kb": 6160,
+    "processes": 1
+  },
+  {
+    "t_s": 1.046,
+    "tree_rss_kb": 248768,
+    "processes": 3
+  },
+  {
+    "t_s": 2.155,
+    "tree_rss_kb": 277024,
+    "processes": 5
+  },
+  {
+    "t_s": 3.488,
+    "tree_rss_kb": 294528,
+    "processes": 5
+  }
+]

@@ -1,0 +1,15 @@
+{"schema":"aux-engine/trace@1","seq":1,"ts_us":1,"kind":"session_start","viewport_pts":[900,620],"backing_scale":2.00}
+{"schema":"aux-engine/trace@1","seq":2,"ts_us":85,"kind":"tab_open","tab_id":1,"document_id":1,"navigation_generation":1,"request_id":1,"url":"http://127.0.0.1:50941/quiet"}
+{"schema":"aux-engine/trace@1","seq":3,"ts_us":675996,"kind":"frame_present","tab_id":1,"document_id":1,"navigation_generation":1,"request_id":1,"presented_frame_id":1,"outcome":"full","pixels_uploaded":2232000,"present_us":957,"visible":true}
+{"schema":"aux-engine/trace@1","seq":4,"ts_us":905933,"kind":"nav_commit","tab_id":1,"document_id":1,"navigation_generation":1,"request_id":1,"url":"http://127.0.0.1:50941/quiet","same_document":false,"restored_from_bfcache":false}
+{"schema":"aux-engine/trace@1","seq":5,"ts_us":906146,"kind":"journey_step","tab_id":1,"document_id":1,"navigation_generation":1,"request_id":1,"step_index":1,"command":"wait_idle","ok":true}
+{"schema":"aux-engine/trace@1","seq":6,"ts_us":1123099,"kind":"frame_present","tab_id":1,"document_id":1,"navigation_generation":1,"request_id":1,"presented_frame_id":2,"outcome":"full","pixels_uploaded":2232000,"present_us":1087,"visible":true}
+{"schema":"aux-engine/trace@1","seq":7,"ts_us":1534518,"kind":"journey_step","tab_id":1,"document_id":1,"navigation_generation":1,"request_id":1,"step_index":2,"command":"wait_ms","ok":true}
+{"schema":"aux-engine/trace@1","seq":8,"ts_us":1985837,"kind":"journey_step","tab_id":1,"document_id":1,"navigation_generation":1,"request_id":1,"step_index":3,"command":"screenshot","ok":true}
+{"schema":"aux-engine/trace@1","seq":9,"ts_us":1986049,"kind":"input_pointer","tab_id":1,"document_id":1,"navigation_generation":1,"request_id":1,"input_event_id":1,"action":"wheel","button":"none","region":"page","click_count":0}
+{"schema":"aux-engine/trace@1","seq":10,"ts_us":1986068,"kind":"journey_step","tab_id":1,"document_id":1,"navigation_generation":1,"request_id":1,"input_event_id":1,"step_index":4,"command":"scroll_down","ok":true}
+{"schema":"aux-engine/trace@1","seq":11,"ts_us":1986331,"kind":"frame_present","tab_id":1,"document_id":1,"navigation_generation":1,"request_id":1,"input_event_id":1,"outcome":"unchanged","pixels_uploaded":0,"present_us":0,"visible":true}
+{"schema":"aux-engine/trace@1","seq":12,"ts_us":2243585,"kind":"journey_step","tab_id":1,"document_id":1,"navigation_generation":1,"request_id":1,"input_event_id":1,"step_index":5,"command":"wait_ms","ok":true}
+{"schema":"aux-engine/trace@1","seq":13,"ts_us":2770780,"kind":"journey_step","tab_id":1,"document_id":1,"navigation_generation":1,"request_id":1,"input_event_id":1,"step_index":6,"command":"screenshot","ok":true}
+{"schema":"aux-engine/trace@1","seq":14,"ts_us":2770949,"kind":"journey_step","tab_id":1,"document_id":1,"navigation_generation":1,"request_id":1,"input_event_id":1,"step_index":7,"command":"close","ok":true}
+{"schema":"aux-engine/trace@1","seq":15,"ts_us":2774225,"kind":"session_end","tab_id":1,"document_id":1,"navigation_generation":1,"request_id":1,"input_event_id":1,"reason":"user-closed","tabs":1,"navigations":1,"frames_presented":2}

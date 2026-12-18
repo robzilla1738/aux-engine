@@ -242,6 +242,16 @@ pub struct Pane {
     bitmap_extent: PixelExtent,
     /// Damage carried by `bitmap`, applied on the next blit.
     bitmap_damage: Option<DamageRect>,
+    /// Earliest moment the page clock may run again.
+    next_tick_us: u64,
+    /// Present intervals in microseconds, for the pacing receipt.
+    present_intervals: Vec<u64>,
+    /// Timestamp of the previous presented frame.
+    last_present_us: Option<u64>,
+    /// Intervals still to skip because they span a structural change (attach, recovery, commit).
+    skip_intervals: u8,
+    /// Presentations that missed the refresh period by more than half a period.
+    dropped: u64,
     committed_origin: String,
     last_url: String,
     pending: Option<CommandId>,
@@ -337,6 +347,18 @@ impl Pane {
     #[must_use]
     pub fn health(&self) -> ViewHealth {
         self.health
+    }
+
+    /// Whether a paint is pending.
+    #[must_use]
+    pub fn paint_pending(&self) -> bool {
+        self.paint_pending
+    }
+
+    /// Whether the page clock is running.
+    #[must_use]
+    pub fn animation(&self) -> bool {
+        self.animation
     }
 
     /// Whether a frame request is outstanding.
@@ -439,7 +461,24 @@ pub struct Shell {
     rejected_frames: u64,
     stale_paints: u64,
     applied_damage: u64,
+    /// `frame_request` calls issued, so idle can prove none happen.
+    frame_requests: u64,
+    /// Pending page-input arrivals waiting for the frame that shows them.
+    latency_pending: Vec<(crate::page_view::InputClass, u64)>,
+    /// Page input-to-present latencies in microseconds.
+    input_latency: Vec<u64>,
+    /// Chrome input-to-present latencies in microseconds.
+    chrome_latency: Vec<u64>,
+    /// Field text at the previous frame, to detect a chrome edit.
+    last_field_text: String,
+    /// Arrival timestamp of the chrome edit being measured, if one is pending.
+    chrome_arrival: Option<u64>,
+    /// Display refresh period in microseconds.
+    refresh_us: u64,
+    /// Present budget in microseconds: the display period, floored at 60 Hz.
+    pace_us: u64,
     paints: u64,
+    coalesced: u64,
     errors: u64,
     attach_errors: u64,
     dirty: bool,
@@ -479,7 +518,16 @@ impl Shell {
             rejected_frames: 0,
             stale_paints: 0,
             applied_damage: 0,
+            frame_requests: 0,
+            latency_pending: Vec::new(),
+            input_latency: Vec::new(),
+            chrome_latency: Vec::new(),
+            last_field_text: String::new(),
+            chrome_arrival: None,
+            refresh_us: 16_667,
+            pace_us: 16_667,
             paints: 0,
+            coalesced: 0,
             errors: 0,
             attach_errors: 0,
             dirty: true,
@@ -571,6 +619,12 @@ impl Shell {
         self.paints
     }
 
+    /// Submissions absorbed by an in-flight frame.
+    #[must_use]
+    pub fn coalesced(&self) -> u64 {
+        self.coalesced
+    }
+
     /// Frames rejected as stale, never applied.
     #[must_use]
     pub fn stale_paints(&self) -> u64 {
@@ -581,6 +635,67 @@ impl Shell {
     #[must_use]
     pub fn applied_damage(&self) -> u64 {
         self.applied_damage
+    }
+
+    /// `frame_request` calls issued so far.
+    #[must_use]
+    pub fn frame_requests(&self) -> u64 {
+        self.frame_requests
+    }
+
+    /// Sets the display refresh period used to judge dropped presentations.
+    pub fn set_refresh_us(&mut self, refresh_us: u64) {
+        self.refresh_us = refresh_us.max(1);
+        // CPU-presented pane: never paint faster than 60 Hz even on a faster display.
+        self.pace_us = self.refresh_us.max(16_667);
+    }
+
+    /// Records a chrome-input arrival for the latency receipt.
+    pub fn note_chrome_input(&mut self, at_us: u64) {
+        // Keep the earliest unresolved arrival: that is the one the user waited on.
+        self.chrome_arrival = Some(match self.chrome_arrival {
+            Some(existing) => existing.min(at_us),
+            None => at_us,
+        });
+        if let Some(id) = self.active {
+            self.mark_paint(id);
+        }
+    }
+
+    /// Records a page-input arrival for the latency receipt.
+    pub fn note_input(&mut self, class: crate::page_view::InputClass, at_us: u64) {
+        self.latency_pending.push((class, at_us));
+        // An input is a reason to present: the host repaints focus, caret and click feedback.
+        if let Some(id) = self.active {
+            self.mark_paint(id);
+        }
+    }
+
+    /// Per-pane pacing: `(p50_us, p99_us, dropped, samples)`.
+    #[must_use]
+    pub fn pacing(&self, id: TabId) -> (u64, u64, u64, usize) {
+        let Some(pane) = self.pane(id) else {
+            return (0, 0, 0, 0);
+        };
+        let (p50, p99, _max) = crate::timing::percentiles(&pane.present_intervals)
+            .unwrap_or((0, 0, 0));
+        (p50, p99, pane.dropped, pane.present_intervals.len())
+    }
+
+    /// Page and chrome input latency percentiles: `(p50_us, p99_us, samples)`.
+    #[must_use]
+    pub fn input_latency(&self) -> (u64, u64, usize) {
+        let (p50, p99, _max) = crate::timing::percentiles(&self.input_latency)
+            .unwrap_or((0, 0, 0));
+        (p50, p99, self.input_latency.len())
+    }
+
+    /// Chrome input latency percentiles: `(p50_us, p99_us, samples)`.
+    #[must_use]
+    pub fn chrome_latency(&self) -> (u64, u64, usize) {
+        let (p50, p99, _max) = crate::timing::percentiles(&self.chrome_latency)
+            .unwrap_or((0, 0, 0));
+        (p50, p99, self.chrome_latency.len())
     }
 
     /// Errors seen from the engine.
@@ -607,6 +722,28 @@ impl Shell {
         self.active_pane().is_some_and(|pane| pane.can_reload)
     }
 
+    /// Debug view of what keeps the loop awake.
+    #[must_use]
+    pub fn needs_frame_parts(&self) -> (bool, usize, usize, bool) {
+        (
+            self.dirty,
+            self.effects.len(),
+            self.tabs.iter().filter(|pane| pane.paint_pending).count(),
+            self.active_pane().is_some_and(|pane| pane.animation && pane.binding.is_some()),
+        )
+    }
+
+    /// Whether anything needs the loop *now*, as opposed to at the next paced tick.
+    #[must_use]
+    pub fn work_immediate(&self) -> bool {
+        self.dirty
+            || !self.effects.is_empty()
+            || self
+                .tabs
+                .iter()
+                .any(|pane| pane.paint_pending || pane.phase.is_recovering())
+    }
+
     /// Whether anything needs a frame right now.
     #[must_use]
     pub fn needs_frame(&self) -> bool {
@@ -616,9 +753,13 @@ impl Shell {
                 .tabs
                 .iter()
                 .any(|pane| pane.paint_pending || pane.phase.is_recovering())
-            || self
-                .active_pane()
-                .is_some_and(|pane| pane.animation && pane.binding.is_some())
+    }
+
+    /// Whether an animated page wants the next display frame (a zero-duration wake).
+    #[must_use]
+    pub fn wants_display_frame(&self) -> bool {
+        self.active_pane()
+            .is_some_and(|pane| pane.phase.is_live() && pane.animation && pane.binding.is_some())
     }
 
     /// Adds a tab, navigates it and selects it.
@@ -658,6 +799,11 @@ impl Shell {
             bitmap: Vec::new(),
             bitmap_extent: PixelExtent::new(0, 0),
             bitmap_damage: None,
+            next_tick_us: 0,
+            present_intervals: Vec::new(),
+            last_present_us: None,
+            skip_intervals: 2,
+            dropped: 0,
             committed_origin: String::new(),
             last_url: String::new(),
             pending: None,
@@ -962,6 +1108,7 @@ impl Shell {
             pane.can_reload = false;
             pane.phase = Phase::Empty;
             pane.paint_pending = true;
+            pane.skip_intervals = 2;
             pane.last_url = url.to_owned();
         }
         self.trace.push(TraceLine {
@@ -1075,6 +1222,7 @@ impl Shell {
                 scale,
             });
             pane.paint_pending = true;
+            pane.skip_intervals = 2;
         }
         self.dirty = true;
         Ok(())
@@ -1246,6 +1394,7 @@ impl Shell {
         if let Some(id) = self.active {
             self.run_page_clock(id, clock);
         }
+        self.last_field_text.clone_from(&self.field.text);
         for event in self.engine.drain_events() {
             self.apply(&event);
         }
@@ -1267,7 +1416,12 @@ impl Shell {
         if !pane.phase.is_live() || !pane.animation || pane.binding.is_none() {
             return;
         }
-        let Some(view) = pane.view else {
+        // Never queue page work while a frame is still in flight: the next present decides.
+        if pane.in_flight.is_some() {
+            return;
+        }
+        let view = pane.view;
+        let Some(view) = view else {
             return;
         };
         match self.engine.tick(view, now_ms) {
@@ -1297,12 +1451,25 @@ impl Shell {
         let Some(pane) = self.pane(id) else {
             return;
         };
-        let (Some(view), Some(document)) = (pane.view, pane.document) else {
-            return;
-        };
         if !pane.paint_pending || pane.in_flight.is_some() {
             return;
         }
+        if pane.binding.is_none() {
+            // Nothing to paint into until the pane is attached again.
+            if let Some(pane) = self.tabs.iter_mut().find(|pane| pane.id == id) {
+                pane.paint_pending = false;
+            }
+            return;
+        }
+        // Hold the frame until the next slot in the present budget; the first frame of a new
+        // binding or document is presented at once so a change is never delayed by the clock.
+        if crate::timing::now_us() < pane.next_tick_us && pane.skip_intervals == 0 {
+            return;
+        }
+        let (Some(view), Some(document)) = (pane.view, pane.document) else {
+            return;
+        };
+        self.frame_requests = self.frame_requests.saturating_add(1);
         let request = match self.engine.frame_request(view) {
             Ok(request) => request,
             Err(error) => {
@@ -1314,18 +1481,59 @@ impl Shell {
                 return;
             }
         };
-        // The pane paints its own semantic tree into the buffer the engine asked for.
-        let mut bytes = vec![0_u8; request.required_len()];
+        // The pane paints its own semantic tree into the buffer the engine asked for, reusing the
+        // pane's allocation so a frame costs no heap round trip.
         let extent = request.extent;
         let damage = request.damage;
+        let mut bytes = match self.tabs.iter_mut().find(|pane| pane.id == id) {
+            Some(pane) => std::mem::take(&mut pane.bitmap),
+            None => Vec::new(),
+        };
+        bytes.resize(request.required_len(), 0);
+        let render_at = crate::timing::now_us();
         self.render_into(&mut bytes, extent, damage, document, id);
-        match self.engine.present_request(view, &request, &bytes) {
+        let submit_at = crate::timing::now_us();
+        let outcome = self.engine.present_request(view, &request, &bytes);
+        if std::env::var_os("AUX_RUNE_TRACE").is_some() {
+            let done = crate::timing::now_us();
+            let render = submit_at.saturating_sub(render_at);
+            let submit = done.saturating_sub(submit_at);
+            if render + submit > 4_000 {
+                eprintln!("  paint cost: render {render} us, submit {submit} us");
+            }
+        }
+        match outcome {
             Ok(Presented::Presented(frame)) => {
                 if let Some(pane) = self.tabs.iter_mut().find(|pane| pane.id == id) {
                     let _ = frame;
                     pane.in_flight = None;
                     pane.paint_pending = false;
                     pane.frames = pane.frames.saturating_add(1);
+                    let now = crate::timing::now_us();
+                    if pane.skip_intervals > 0 {
+                        pane.skip_intervals -= 1;
+                    }
+                    if let Some(previous) = pane.last_present_us
+                        && pane.skip_intervals == 0
+                    {
+                        let interval = now.saturating_sub(previous);
+                        pane.present_intervals.push(interval);
+                        if interval > self.pace_us + self.pace_us / 2 {
+                            pane.dropped = pane.dropped.saturating_add(1);
+                            if std::env::var_os("AUX_RUNE_TRACE").is_some() {
+                                eprintln!(
+                                    "  late present: {interval} us (extent {}x{}, a11y {}, effects {})",
+                                    extent.width,
+                                    extent.height,
+                                    pane.a11y.len(),
+                                    self.effects.len()
+                                );
+                            }
+                        }
+                    }
+                    pane.last_present_us = Some(now);
+                    // Pace the next tick from this present, so the cadence is the period.
+                    pane.next_tick_us = now.saturating_add(self.pace_us);
                     pane.last_damage = Some(damage);
                     pane.bitmap = bytes;
                     pane.bitmap_extent = extent;
@@ -1333,10 +1541,24 @@ impl Shell {
                 }
                 self.paints = self.paints.saturating_add(1);
                 self.applied_damage = self.applied_damage.saturating_add(1);
+                // The blit effect carries this frame; the loop can wait for the next display one
+                // instead of asking for an immediate round.
+                // This frame is the first that can show every input that arrived before it.
+                let present_us = crate::timing::now_us();
+                for (class, arrival) in std::mem::take(&mut self.latency_pending) {
+                    let latency = present_us.saturating_sub(arrival);
+                    match class {
+                        crate::page_view::InputClass::Pointer
+                        | crate::page_view::InputClass::Key => self.input_latency.push(latency),
+                    }
+                }
+                if let Some(arrival) = self.chrome_arrival.take() {
+                    self.chrome_latency.push(present_us.saturating_sub(arrival));
+                }
                 self.effects.push(Effect::Blit { tab: id });
-                self.dirty = true;
             }
             Ok(Presented::Coalesced) => {
+                self.coalesced = self.coalesced.saturating_add(1);
                 if let Some(pane) = self.tabs.iter_mut().find(|pane| pane.id == id) {
                     pane.paint_pending = false;
                 }
@@ -1497,6 +1719,7 @@ impl Shell {
                         pane.owner_pid = None;
                         pane.animation = crate::pages::animated(url_redacted);
                         pane.sequence = 0;
+                        pane.skip_intervals = 2;
                         // A commit is a new document: hit targets are only valid for the document
                         // they came from, so the cache starts empty here.
                         pane.hits.clear();

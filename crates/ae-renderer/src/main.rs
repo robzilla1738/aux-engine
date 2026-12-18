@@ -27,9 +27,9 @@ use ae_base::{ProcessId, SiteKey};
 use ae_ipc::{IpcError, RendererChannel};
 use ae_ipc_schema::{
     ErrorCode, FrameSeq, KernelToRenderer, MAX_CHUNK_BYTES, MAX_LIVE_VIEWS, MAX_PENDING_COMMANDS,
-    PROTOCOL_LEGACY_VERSION, PROTOCOL_MAX_VERSION, PROTOCOL_MIN_VERSION, PROTOCOL_MISMATCH_EXIT,
-    PROTOCOL_VERSION, PixelFormat, RendererToKernel, ShutdownReason, TaskId, ViewId,
-    negotiate_version,
+    NavId, PROTOCOL_LEGACY_VERSION, PROTOCOL_MAX_VERSION, PROTOCOL_MIN_VERSION,
+    PROTOCOL_MISMATCH_EXIT, PROTOCOL_VERSION, PixelFormat, RendererToKernel, ShutdownReason,
+    TaskId, ViewId, negotiate_version,
 };
 use ae_sandbox::{SandboxProfile, apply_current_process_sandbox};
 use page::{FRAME_FORMAT, Page, stride};
@@ -64,6 +64,12 @@ impl std::fmt::Display for Fail {
 impl From<ae_ipc_schema::WireError> for Fail {
     fn from(err: ae_ipc_schema::WireError) -> Self {
         Self::new(ErrorCode::UnexpectedMessage, err.to_string())
+    }
+}
+
+impl From<page::PageError> for Fail {
+    fn from(err: page::PageError) -> Self {
+        Self::new(err.code, err.detail)
     }
 }
 
@@ -490,13 +496,319 @@ impl State {
                 send(channel, wire, &RendererToKernel::Pong { nonce })?;
             }
             KernelToRenderer::Shutdown { reason } => return Ok(Some(reason)),
+            KernelToRenderer::Eval {
+                view,
+                nav,
+                task,
+                expr,
+            } => {
+                let Some(page) = self.page_at(channel, wire, view, nav)? else {
+                    return Ok(None);
+                };
+                match page.mutate(&expr) {
+                    Ok((value, mutations)) => {
+                        let painted = mutations > 0;
+                        send(
+                            channel,
+                            wire,
+                            &RendererToKernel::EvalDone {
+                                view,
+                                nav,
+                                task,
+                                dom_mutations: mutations,
+                                painted,
+                                value,
+                            },
+                        )?;
+                        if painted {
+                            repaint(channel, wire, page, mutations)?;
+                        }
+                    }
+                    Err(err) => {
+                        send(
+                            channel,
+                            wire,
+                            &RendererToKernel::Error {
+                                code: err.code,
+                                detail: err.detail,
+                            },
+                        )?;
+                    }
+                }
+            }
+            KernelToRenderer::HitTest { view, nav, x, y } => {
+                let Some(page) = self.page_at(channel, wire, view, nav)? else {
+                    return Ok(None);
+                };
+                match page.hit_test(x, y) {
+                    Ok(hit) => {
+                        let (found, tag, dom_id, href, hx, hy, hw, hh) = match &hit {
+                            Some(hit) => (
+                                true,
+                                hit.tag.clone(),
+                                hit.dom_id.clone(),
+                                hit.href.clone(),
+                                hit.x,
+                                hit.y,
+                                hit.width,
+                                hit.height,
+                            ),
+                            None => (
+                                false,
+                                String::new(),
+                                String::new(),
+                                String::new(),
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                            ),
+                        };
+                        send(
+                            channel,
+                            wire,
+                            &RendererToKernel::HitTestDone {
+                                view,
+                                nav,
+                                found,
+                                tag,
+                                dom_id,
+                                href,
+                                x: hx,
+                                y: hy,
+                                width: hw,
+                                height: hh,
+                            },
+                        )?;
+                    }
+                    Err(err) => {
+                        send(
+                            channel,
+                            wire,
+                            &RendererToKernel::Error {
+                                code: err.code,
+                                detail: err.detail,
+                            },
+                        )?;
+                    }
+                }
+            }
+            KernelToRenderer::Focusables { view, nav } => {
+                let Some(page) = self.page_at(channel, wire, view, nav)? else {
+                    return Ok(None);
+                };
+                match page.focusables() {
+                    Ok(stops) => {
+                        send(
+                            channel,
+                            wire,
+                            &RendererToKernel::FocusablesDone { view, nav, stops },
+                        )?;
+                    }
+                    Err(err) => {
+                        send(
+                            channel,
+                            wire,
+                            &RendererToKernel::Error {
+                                code: err.code,
+                                detail: err.detail,
+                            },
+                        )?;
+                    }
+                }
+            }
+            KernelToRenderer::VisibleText { view, nav } => {
+                let Some(page) = self.page_at(channel, wire, view, nav)? else {
+                    return Ok(None);
+                };
+                match page.visible_text() {
+                    Ok(text) => {
+                        send(
+                            channel,
+                            wire,
+                            &RendererToKernel::VisibleTextDone { view, nav, text },
+                        )?;
+                    }
+                    Err(err) => {
+                        send(
+                            channel,
+                            wire,
+                            &RendererToKernel::Error {
+                                code: err.code,
+                                detail: err.detail,
+                            },
+                        )?;
+                    }
+                }
+            }
+            KernelToRenderer::Pointer {
+                view,
+                nav,
+                pointer,
+                x,
+                y,
+                dx,
+                dy,
+                button,
+                click_count,
+                modifiers,
+            } => {
+                let _ = modifiers;
+                let Some(page) = self.page_at(channel, wire, view, nav)? else {
+                    return Ok(None);
+                };
+                match page.pointer(pointer, x, y, dx, dy, button, click_count) {
+                    Ok(changed) => {
+                        send(
+                            channel,
+                            wire,
+                            &RendererToKernel::InputDone {
+                                view,
+                                nav,
+                                changed: changed > 0,
+                                painted: changed > 0,
+                            },
+                        )?;
+                        if changed > 0 {
+                            repaint(channel, wire, page, changed)?;
+                        }
+                    }
+                    Err(err) => {
+                        send(
+                            channel,
+                            wire,
+                            &RendererToKernel::Error {
+                                code: err.code,
+                                detail: err.detail,
+                            },
+                        )?;
+                    }
+                }
+            }
+            KernelToRenderer::Key {
+                view,
+                nav,
+                key,
+                name,
+                code,
+                text,
+                modifiers,
+                repeat,
+            } => {
+                let Some(page) = self.page_at(channel, wire, view, nav)? else {
+                    return Ok(None);
+                };
+                match page.key(key, &name, &code, &text, modifiers, repeat) {
+                    Ok(changed) => {
+                        send(
+                            channel,
+                            wire,
+                            &RendererToKernel::InputDone {
+                                view,
+                                nav,
+                                changed: changed > 0,
+                                painted: changed > 0,
+                            },
+                        )?;
+                        if changed > 0 {
+                            repaint(channel, wire, page, changed)?;
+                        }
+                    }
+                    Err(err) => {
+                        send(
+                            channel,
+                            wire,
+                            &RendererToKernel::Error {
+                                code: err.code,
+                                detail: err.detail,
+                            },
+                        )?;
+                    }
+                }
+            }
+            KernelToRenderer::Ime {
+                view,
+                nav,
+                ime,
+                text,
+            } => {
+                let Some(page) = self.page_at(channel, wire, view, nav)? else {
+                    return Ok(None);
+                };
+                match page.ime(ime, &text) {
+                    Ok(changed) => {
+                        send(
+                            channel,
+                            wire,
+                            &RendererToKernel::InputDone {
+                                view,
+                                nav,
+                                changed: changed > 0,
+                                painted: changed > 0,
+                            },
+                        )?;
+                        if changed > 0 {
+                            repaint(channel, wire, page, changed)?;
+                        }
+                    }
+                    Err(err) => {
+                        send(
+                            channel,
+                            wire,
+                            &RendererToKernel::Error {
+                                code: err.code,
+                                detail: err.detail,
+                            },
+                        )?;
+                    }
+                }
+            }
             // Handled before the loop body.
             KernelToRenderer::Hello { .. } | KernelToRenderer::InitRenderer { .. } => {}
         }
         Ok(None)
     }
 
-    #[allow(clippy::unused_self)]
+    /// Looks up the view and enforces that `nav` is still the live generation.
+    ///
+    /// Sends the matching error and returns `None` when the caller should stop.
+    fn page_at<'a>(
+        &'a mut self,
+        channel: &mut RendererChannel,
+        wire: Wire,
+        view: ViewId,
+        nav: NavId,
+    ) -> Result<Option<&'a mut Page>, Fail> {
+        let Some(page) = self.views.get_mut(&view) else {
+            send(
+                channel,
+                wire,
+                &RendererToKernel::Error {
+                    code: ErrorCode::UnknownView,
+                    detail: format!("view {}", view.raw()),
+                },
+            )?;
+            return Ok(None);
+        };
+        if page.nav() != nav {
+            send(
+                channel,
+                wire,
+                &RendererToKernel::Error {
+                    code: ErrorCode::StaleGeneration,
+                    detail: format!(
+                        "view {} at nav {}, asked {}",
+                        view.raw(),
+                        page.nav().raw(),
+                        nav.raw()
+                    ),
+                },
+            )?;
+            return Ok(None);
+        }
+        Ok(Some(page))
+    }
+
     fn fail_view(
         channel: &mut RendererChannel,
         wire: Wire,
@@ -573,6 +885,24 @@ impl<'a> Pump<'a> {
         }
         Ok(self.cancelled)
     }
+}
+
+/// Re-renders after a command that changed the document, sending a frame.
+///
+/// Returns whether a frame was sent.
+fn repaint(
+    channel: &mut RendererChannel,
+    wire: Wire,
+    page: &mut Page,
+    changed: u32,
+) -> Result<bool, Fail> {
+    if changed == 0 {
+        return Ok(false);
+    }
+    let image = page.render_now()?;
+    let seq = page.take_frame_seq();
+    send_frame(channel, wire, page, seq.raw(), &image)?;
+    Ok(true)
 }
 
 /// Sends one frame as a header plus bounded chunks.

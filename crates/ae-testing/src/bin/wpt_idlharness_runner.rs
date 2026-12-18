@@ -8,7 +8,7 @@
 //!
 //! Usage:
 //! `wpt_idlharness_runner --tests <dir-or-file> --corpus-root <wpt-root> --out <json>`
-//! `                      [--filter <substring>] [--limit N]`
+//! `                      [--filter <substring>] [--limit N] [--fuel N]`
 //!
 //! `--help` prints that usage and exits zero. `--tests` points at a directory of
 //! `*.idlharness.*.js` files or at one file; `--corpus-root` must be the pinned
@@ -25,7 +25,7 @@ use ae_testing::idlharness::{RunOptions, report_json, run};
 
 const USAGE: &str = "\
 usage: wpt_idlharness_runner --tests <dir-or-file> --corpus-root <wpt-root> --out <json>
-                             [--filter <substring>] [--limit N] [--help]
+                             [--filter <substring>] [--limit N] [--fuel N] [--help]
 
 Runs WPT `.idlharness.*.js` documents against the engine DOM bridge and writes
 `aux-engine/wpt-idlharness/1` JSON evidence. Exit status is zero when the run
@@ -45,6 +45,7 @@ struct RunnerArgs {
     out: PathBuf,
     filter: Option<String>,
     limit: Option<usize>,
+    fuel: Option<u64>,
 }
 
 enum Parsed {
@@ -58,6 +59,7 @@ fn parse_args(args: &[String]) -> Result<Parsed, String> {
     let mut out = None;
     let mut filter = None;
     let mut limit = None;
+    let mut fuel = None;
     let mut index = 1;
     while index < args.len() {
         match args[index].as_str() {
@@ -90,6 +92,15 @@ fn parse_args(args: &[String]) -> Result<Parsed, String> {
                         .map_err(|_| "--limit must be a non-negative integer")?,
                 );
             }
+            "--fuel" => {
+                index += 1;
+                fuel = Some(
+                    args.get(index)
+                        .ok_or("missing --fuel value")?
+                        .parse::<u64>()
+                        .map_err(|_| "--fuel must be a non-negative integer")?,
+                );
+            }
             "--help" | "-h" => return Ok(Parsed::Help),
             other => return Err(format!("unknown argument '{other}'\n\n{USAGE}")),
         }
@@ -101,6 +112,7 @@ fn parse_args(args: &[String]) -> Result<Parsed, String> {
         out: out.ok_or("missing --out")?,
         filter,
         limit,
+        fuel,
     }))
 }
 
@@ -124,6 +136,7 @@ fn execute() -> Result<(), String> {
         corpus_root: parsed.corpus_root,
         filter: parsed.filter,
         limit: parsed.limit,
+        fuel: parsed.fuel,
     })
     .map_err(|error| error.to_string())?;
     write_json(&parsed.out, &report_json(&report))?;

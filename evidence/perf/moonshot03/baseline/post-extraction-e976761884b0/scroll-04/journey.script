@@ -1,0 +1,7 @@
+wait_ms 400
+screenshot evidence/perf/moonshot03/baseline/post-extraction-e976761884b0/scroll-04/shots/before.png
+scroll_down 500
+wait_ms 300
+screenshot evidence/perf/moonshot03/baseline/post-extraction-e976761884b0/scroll-04/shots/after.png
+wait_ms 120
+close

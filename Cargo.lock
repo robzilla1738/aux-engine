@@ -27,6 +27,9 @@ dependencies = [
 [[package]]
 name = "ae-appkit"
 version = "0.1.0"
+dependencies = [
+ "ae-embed",
+]
 
 [[package]]
 name = "ae-audio"
@@ -316,9 +319,18 @@ name = "ae-renderer"
 version = "0.1.0"
 dependencies = [
  "ae-base",
+ "ae-dom",
+ "ae-embed",
  "ae-ipc",
  "ae-ipc-schema",
+ "ae-js-vm",
+ "ae-layout",
+ "ae-raster",
+ "ae-render-tree",
+ "ae-runtime",
  "ae-sandbox",
+ "ae-shell-headless",
+ "ae-url",
 ]
 
 [[package]]
@@ -451,6 +463,7 @@ dependencies = [
  "ae-specgen",
  "ae-url",
  "ae-wasm",
+ "ae-webidl",
 ]
 
 [[package]]

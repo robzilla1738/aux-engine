@@ -42,13 +42,15 @@ use ae_shell_headless::render::{
 use ae_url::Url;
 
 pub use geometry::{
-    A11yBounds, ClickNavigation, ClickOutcome, DomHit, FrameRenderReceipt, StitchedA11yNode,
+    A11yBounds, ClickNavigation, ClickOutcome, DomHit, FrameRaster, FrameRenderReceipt,
+    StitchedA11yNode,
 };
 pub use input_edit::CaretMove;
 pub use replay::{
-    A11yLandmarkSummary, HitTargetSummary, InteractionDigest, InteractionStep,
-    InteractionTelemetry, InteractionTrace, IsolationVerdicts, MemorySnapshot,
-    replay_canonical_journey,
+    A11yLandmarkSummary, CHILD_OOPIF_HTML, CHILD_OOPIF_RECOVERED_HTML, CHILD_OOPIF_URL,
+    HitTargetSummary, InteractionDigest, InteractionStep, InteractionTelemetry, InteractionTrace,
+    IsolationVerdicts, MemorySnapshot, ROOT_PAGE_HTML, ROOT_PAGE_URL, SECOND_SITE_HTML,
+    SECOND_SITE_URL, replay_canonical_journey,
 };
 
 const TARGET_REFRESH_HZ: u32 = 120;
@@ -1888,8 +1890,10 @@ impl InteractiveBrowser {
     /// # Errors
     /// Returns [`InteractionError`] when the root frame has no live document.
     pub fn set_focus_visible(&mut self, visible: bool) -> Result<(), InteractionError> {
-        let root = self.root_frame();
-        let frame = self.frame_mut(root)?;
+        // The flag belongs to the document that owns the focused element, which
+        // for a cross-process `Tab` stop is the child frame, not the root.
+        let focused = self.kernel.focused();
+        let frame = self.frame_mut(focused.frame_id)?;
         frame.view.embed_mut().with_document_mut(|document| {
             document.set_focus_visible(visible);
             Ok(())
@@ -3015,6 +3019,172 @@ impl InteractiveBrowser {
             stitched.append(&mut frame_nodes);
         }
         Ok(stitched)
+    }
+
+    /// The focused frame and the focused element's border box in that frame's
+    /// own viewport CSS pixels, if an element holds focus.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] when the focused frame is unknown, has no
+    /// live document, or layout fails.
+    pub fn focused_local_bounds(&self) -> Result<Option<(FrameId, A11yBounds)>, InteractionError> {
+        let focused = self.kernel.focused();
+        let frame = self.frame_ref(focused.frame_id)?;
+        let Some(document) = frame.view.embed().document() else {
+            return Ok(None);
+        };
+        let Some(slot) = document.focused_element() else {
+            return Ok(None);
+        };
+        let laid = self.frame_layout(focused.frame_id)?;
+        Ok(
+            geometry::node_bounds_in_frame(&laid.tree.root, &document, slot)?
+                .map(|bounds| (focused.frame_id, bounds)),
+        )
+    }
+
+    /// Rasterizes one frame's live document at its own viewport and returns the
+    /// pixels with paint metrics.
+    ///
+    /// [`Self::composite_frame`] is bypassed for window-presented sessions
+    /// (`open_for_window`), so this is how a caller still gets real per-frame
+    /// paint counts and pixels for a frame, including a cross-site child that
+    /// the window's root raster does not composite.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] when `frame_id` is unknown, has no live
+    /// document, or paint fails.
+    pub fn frame_raster(&mut self, frame_id: FrameId) -> Result<FrameRaster, InteractionError> {
+        let (width, height) = {
+            let frame = self.frame_ref(frame_id)?;
+            (frame.viewport_width, frame.viewport_height)
+        };
+        let document = {
+            let frame = self.frame_ref(frame_id)?;
+            frame.view.embed().document().ok_or_else(|| {
+                InteractionError::InvalidState("frame has no live document".into())
+            })?
+        };
+        let laid = self.frame_layout(frame_id)?;
+        let (pixels, metrics) =
+            geometry::paint_live_document_raster(&document, &laid, width, height)?;
+        Ok(FrameRaster {
+            width: metrics.width,
+            height: metrics.height,
+            non_background_pixels: metrics.non_background_pixels,
+            selected_fragments: metrics.selected_fragments,
+            pixels,
+        })
+    }
+
+    /// The DOM `id` of the element that currently holds keyboard focus, if
+    /// focus is attached to an element with an `id`.
+    ///
+    /// Read from the focused frame's own document, so it reports what focus
+    /// actually landed on rather than what a caller asked for.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] when the focused frame is unknown or the
+    /// document read fails.
+    pub fn focused_dom_id(&self) -> Result<Option<String>, InteractionError> {
+        let focused = self.kernel.focused();
+        let frame = self.frame_ref(focused.frame_id)?;
+        let Some(document) = frame.view.embed().document() else {
+            return Ok(None);
+        };
+        let Some(slot) = document.focused_element() else {
+            return Ok(None);
+        };
+        Ok(document.attribute(slot, "id")?.map(str::to_owned))
+    }
+
+    /// The focused frame and the focused element's border box in root-viewport
+    /// CSS pixels, if an element holds focus.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] when the focused frame is unknown, has no
+    /// live document, or layout fails.
+    pub fn focused_element_bounds(
+        &self,
+    ) -> Result<Option<(FrameId, A11yBounds)>, InteractionError> {
+        let focused = self.kernel.focused();
+        let frame = self.frame_ref(focused.frame_id)?;
+        let Some(document) = frame.view.embed().document() else {
+            return Ok(None);
+        };
+        let Some(slot) = document.focused_element() else {
+            return Ok(None);
+        };
+        let laid = self.frame_layout(focused.frame_id)?;
+        let origin = self.kernel.viewport_to_root(focused.frame_id, 0.0, 0.0)?;
+        Ok(
+            geometry::node_bounds_in_frame(&laid.tree.root, &document, slot)?
+                .map(|bounds| (focused.frame_id, bounds.offset(origin.x, origin.y))),
+        )
+    }
+
+    /// The DOM slot and root-viewport bounds of the accessible node named
+    /// `name` inside `frame_id`, computed from
+    /// [`Embed::accessibility_tree_with_slots`](ae_embed::Embed::accessibility_tree_with_slots)
+    /// and the frame's live layout.
+    ///
+    /// This is an independent second path to the same geometry the stitched
+    /// tree produces, so a caller can cross-check the stitched accessibility
+    /// bounds against another source instead of trusting one.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] when `frame_id` is unknown, has no live
+    /// document, or layout/snapshot construction fails.
+    pub fn slot_a11y_target(
+        &self,
+        frame_id: FrameId,
+        name: &str,
+    ) -> Result<Option<(NodeSlot, A11yBounds)>, InteractionError> {
+        let frame = self.frame_ref(frame_id)?;
+        let (roots, slots) = frame.view.embed().accessibility_tree_with_slots()?;
+        let mut stack: Vec<&ae_a11y::AccessibleNode> = roots.iter().rev().collect();
+        let mut matched = None;
+        while let Some(node) = stack.pop() {
+            if node.name == name
+                && let Some(slot) = slots.get(&node.id).copied()
+            {
+                matched = Some(slot);
+                break;
+            }
+            stack.extend(node.children.iter().rev());
+        }
+        let Some(slot) = matched else {
+            return Ok(None);
+        };
+        let Some(document) = frame.view.embed().document() else {
+            return Err(InteractionError::InvalidState(
+                "frame has no live document".to_owned(),
+            ));
+        };
+        let laid = self.frame_layout(frame_id)?;
+        let origin = self.kernel.viewport_to_root(frame_id, 0.0, 0.0)?;
+        Ok(
+            geometry::node_bounds_in_frame(&laid.tree.root, &document, slot)?
+                .map(|bounds| (slot, bounds.offset(origin.x, origin.y))),
+        )
+    }
+
+    /// Proves that two frames' JavaScript realms do not share `window` globals:
+    /// a marker installed in each realm is `undefined` in the other.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] when either frame is unknown or evaluation
+    /// throws.
+    pub fn verify_realm_isolation(
+        &mut self,
+        root_frame: FrameId,
+        child_frame: FrameId,
+    ) -> Result<bool, InteractionError> {
+        let _ = self.evaluate_in_frame(root_frame, "window.__rootSecret = 'alpha-only'")?;
+        let _ = self.evaluate_in_frame(child_frame, "window.__childSecret = 'partner-only'")?;
+        let child_sees_root = self.evaluate_in_frame(child_frame, "typeof window.__rootSecret")?;
+        let root_sees_child = self.evaluate_in_frame(root_frame, "typeof window.__childSecret")?;
+        Ok(child_sees_root == "undefined" && root_sees_child == "undefined")
     }
 
     /// Exercises and verifies top-level site cookie jar and double-keyed HTTP

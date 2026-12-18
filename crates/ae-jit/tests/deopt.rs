@@ -989,3 +989,146 @@ fn tier2_declare_duplicate_root_conflict_and_gc_pressure_match_tier0() -> Test {
     assert_eq!(outcome.value, "43");
     Ok(())
 }
+
+#[test]
+fn tier2_guarded_value_property_publishes_any_value() -> Test {
+    // A run with no arithmetic publishes whatever the guarded read produced:
+    // `Guard::OwnProperty` proves the slot and the guard's own value is the
+    // result (`LeafResult::Guard`), so a function value, an object identity,
+    // and a string all cross the region without an integer ABI word.
+    for (source, expected) in [
+        // A prototype-inherited builtin: the chain walk reaches
+        // `Array.prototype` and `every` is a plain data property there.
+        (
+            "var a = [11]; var g = a.every; g.call([1], function (v) { return v > 0; })",
+            "true",
+        ),
+        (
+            "var o = { m: 1 }; var r = o.m; typeof r + ':' + r",
+            "number:1",
+        ),
+        ("var o = { s: 'text' }; o.s + '!'", "text!"),
+        (
+            "var shared = {}; var a = { p: shared }; var b = a.p; b === shared",
+            "true",
+        ),
+        (
+            "function f(o) { var v; v = o.k; return v + 1; } f({ k: 41 })",
+            "42",
+        ),
+    ] {
+        let run = tier2_run(source, Tier1Options::default())?;
+        assert!(run.completed >= 1, "{source}: {run:?}");
+        let outcome = run.outcome?;
+        assert_eq!(outcome, tier0(source)?, "{source}");
+        assert_eq!(outcome.value, expected, "{source}");
+    }
+    Ok(())
+}
+
+#[test]
+fn tier2_guarded_value_property_walks_the_prototype_chain() -> Test {
+    // Spec: ECMA-262 §10.1.8.1 (`[[Get]]`) stops at the first hit while
+    // walking `[[Prototype]]`. The chain is re-walked on every evaluation, so
+    // shadowing and a replaced prototype between two calls are both observed.
+    let source = "function read(o, k) { var v; v = o[k]; return v; } read({}, 'x')";
+    let run = tier2_run(source, Tier1Options::default())?;
+    assert_eq!(run.outcome?, tier0(source)?);
+
+    let source = "var proto = { x: 1 }; var o = Object.create(proto);
+        function read() { var v; v = o.x; return v; }
+        read();
+        var first = read();
+        proto.x = 2;
+        var second = read();
+        o.x = 3;
+        first + second + read();
+        read() + ':' + o.x;";
+    let run = tier2_run(source, Tier1Options::default())?;
+    let outcome = run.outcome?;
+    assert_eq!(outcome, tier0(source)?);
+    assert_eq!(outcome.value, "3:3");
+    Ok(())
+}
+
+#[test]
+fn tier2_guarded_value_property_bails_on_an_accessor_without_running_it() -> Test {
+    // An accessor anywhere on the chain needs the real getter, so the guard
+    // bails before any observable step and Tier 0 runs the getter exactly
+    // once per evaluation.
+    let source = "var reads = 0; var proto = { get x() { reads += 1; return 7; } };
+        var o = Object.create(proto);
+        function read() { var v; v = o.x; return v; }
+        read() + ':' + read() + ':' + reads;";
+    let run = tier2_run(source, Tier1Options::default())?;
+    let outcome = run.outcome?;
+    assert_eq!(outcome, tier0(source)?);
+    assert_eq!(outcome.value, "7:7:2");
+    assert!(
+        run.bailouts
+            .iter()
+            .any(|b| matches!(b.reason, BailoutReason::AccessorProperty { .. })),
+        "{:?}",
+        run.bailouts
+    );
+    Ok(())
+}
+
+#[test]
+fn tier2_guarded_value_property_bails_on_a_missing_or_primitive_receiver() -> Test {
+    // A `null`-prototype object ends the chain (the property is missing), and a
+    // primitive receiver is not an object at all: both bail to Tier 0, which
+    // answers `undefined` and the wrapper's own value respectively.
+    for (source, expected, reason) in [
+        (
+            "var o = Object.create(null); function read() { var v; v = o.x; return String(v); } read()",
+            "undefined",
+            "missing",
+        ),
+        (
+            "function f(s) { var v; v = s.length; return v; } f('abcd') + '!'",
+            "4!",
+            "primitive",
+        ),
+    ] {
+        let run = tier2_run(source, Tier1Options::default())?;
+        let outcome = run.outcome?;
+        assert_eq!(outcome, tier0(source)?, "{source}");
+        assert_eq!(outcome.value, expected, "{source}");
+        let matched = run.bailouts.iter().any(|b| match reason {
+            "missing" => matches!(b.reason, BailoutReason::MissingOwnProperty { .. }),
+            _ => matches!(b.reason, BailoutReason::NotAnObject),
+        });
+        assert!(matched, "{source}: {:?}", run.bailouts);
+    }
+    Ok(())
+}
+
+#[test]
+fn tier2_array_length_and_elements_read_natively() -> Test {
+    // Spec: ECMA-262 §10.4.2. An array's own `length` and index properties are
+    // resolved by the exotic step before the property list, so the published
+    // value is the element itself rather than a property slot.
+    for (source, expected) in [
+        ("var a = [1, 2, 3]; var n = a.length; n + 1", "4"),
+        ("var a = [1, 2, 3]; var v = a[1]; v + 1", "3"),
+        (
+            "var a = [1, 2, 3]; a.length = 1; var n = a.length; n + 1",
+            "2",
+        ),
+    ] {
+        let run = tier2_run(source, Tier1Options::default())?;
+        assert!(run.completed >= 1, "{source}: {run:?}");
+        let outcome = run.outcome?;
+        assert_eq!(outcome, tier0(source)?, "{source}");
+        assert_eq!(outcome.value, expected, "{source}");
+    }
+    // A hole falls through the element table, so the read bails rather than
+    // inventing a value.
+    let source = "var a = [1, , 3]; function f() { var v; v = a[1]; return String(v); } f()";
+    let run = tier2_run(source, Tier1Options::default())?;
+    let outcome = run.outcome?;
+    assert_eq!(outcome, tier0(source)?);
+    assert_eq!(outcome.value, "undefined");
+    Ok(())
+}

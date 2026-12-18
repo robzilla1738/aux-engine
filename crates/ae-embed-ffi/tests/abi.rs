@@ -10,14 +10,62 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use aux_engine::{
-    AUX_ENGINE_EVAL_ERROR, AUX_ENGINE_INVALID_LENGTH, AUX_ENGINE_INVALID_UTF8,
-    AUX_ENGINE_NULL_POINTER, AUX_ENGINE_OK, AUX_ENGINE_TRUNCATED, aux_engine_abi_version,
-    aux_engine_eval,
+    AUX_ENGINE_CONTRACT_ERROR, AUX_ENGINE_EVAL_ERROR, AUX_ENGINE_INVALID_LENGTH,
+    AUX_ENGINE_INVALID_UTF8, AUX_ENGINE_NULL_POINTER, AUX_ENGINE_OK, AUX_ENGINE_TRUNCATED,
+    aux_engine_abi_version, aux_engine_contract_version, aux_engine_eval,
+    aux_engine_host_roundtrip,
 };
 
 #[test]
-fn abi_version_is_one() {
-    assert_eq!(aux_engine_abi_version(), 1);
+fn abi_version_is_three() {
+    assert_eq!(aux_engine_abi_version(), 2);
+}
+
+#[test]
+fn contract_version_matches_the_rust_contract() {
+    assert_eq!(
+        aux_engine_contract_version(),
+        ae_embed::host::CONTRACT_VERSION
+    );
+}
+
+#[test]
+fn host_roundtrip_drives_the_contract_from_c() -> Result<(), String> {
+    let mut out = vec![0_u8; 256];
+    let mut out_len = 0_usize;
+    let status = aux_engine_host_roundtrip(out.as_mut_ptr(), out.len(), &raw mut out_len);
+    if status != AUX_ENGINE_OK {
+        return Err(format!("status {status}"));
+    }
+    out.truncate(out_len);
+    let text = String::from_utf8(out).map_err(|e| e.to_string())?;
+    for needle in [
+        "\"value\":\"3\"",
+        "\"stale_rejected\":true",
+        "\"revoked\":true",
+    ] {
+        if !text.contains(needle) {
+            return Err(format!("missing {needle} in {text}"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn host_roundtrip_reports_null_and_truncation() {
+    let mut out_len = usize::MAX;
+    assert_eq!(
+        aux_engine_host_roundtrip(std::ptr::null_mut(), 4, &raw mut out_len),
+        AUX_ENGINE_NULL_POINTER
+    );
+    let mut out = [0_u8; 4];
+    let mut out_len = usize::MAX;
+    assert_eq!(
+        aux_engine_host_roundtrip(out.as_mut_ptr(), out.len(), &raw mut out_len),
+        AUX_ENGINE_TRUNCATED
+    );
+    assert!(out_len > 4);
+    assert_ne!(AUX_ENGINE_CONTRACT_ERROR, AUX_ENGINE_OK);
 }
 
 #[test]
@@ -116,13 +164,17 @@ fn header_matches_the_abi() -> Result<(), String> {
         "uint8_t *out",
         "size_t capacity",
         "size_t *out_len",
-        "#define AUX_ENGINE_ABI_VERSION 1",
+        "#define AUX_ENGINE_ABI_VERSION 3",
         "#define AUX_ENGINE_OK 0",
         "#define AUX_ENGINE_NULL_POINTER 1",
         "#define AUX_ENGINE_INVALID_UTF8 2",
         "#define AUX_ENGINE_TRUNCATED 3",
         "#define AUX_ENGINE_EVAL_ERROR 4",
         "#define AUX_ENGINE_INVALID_LENGTH 5",
+        "#define AUX_ENGINE_CONTRACT_VERSION 2",
+        "#define AUX_ENGINE_CONTRACT_ERROR 6",
+        "uint16_t aux_engine_contract_version(void);",
+        "int32_t aux_engine_host_roundtrip(",
     ] {
         if !text.contains(needle) {
             return Err(format!("header missing {needle}"));
@@ -151,7 +203,7 @@ fn python_ctypes_loads_the_cdylib() -> Result<(), String> {
     if !output.status.success() {
         return Err(format!("python smoke failed: {stdout}{stderr}"));
     }
-    if !stdout.contains("version=1") || !stdout.contains("value=3") {
+    if !stdout.contains("version=2") || !stdout.contains("value=3") {
         return Err(format!("python smoke output: {stdout}{stderr}"));
     }
     Ok(())

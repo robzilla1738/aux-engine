@@ -1,0 +1,12 @@
+{"schema":"aux-engine/trace@1","seq":1,"ts_us":6,"kind":"session_start","viewport_pts":[900,620],"backing_scale":2.00}
+{"schema":"aux-engine/trace@1","seq":2,"ts_us":78,"kind":"tab_open","tab_id":1,"document_id":1,"navigation_generation":1,"request_id":1,"url":"http://127.0.0.1:50858/quiet"}
+{"schema":"aux-engine/trace@1","seq":3,"ts_us":373165,"kind":"frame_present","tab_id":1,"document_id":1,"navigation_generation":1,"request_id":1,"presented_frame_id":1,"outcome":"full","pixels_uploaded":2232000,"present_us":885,"visible":true}
+{"schema":"aux-engine/trace@1","seq":4,"ts_us":445459,"kind":"nav_commit","tab_id":1,"document_id":1,"navigation_generation":1,"request_id":1,"url":"http://127.0.0.1:50858/quiet","same_document":false,"restored_from_bfcache":false}
+{"schema":"aux-engine/trace@1","seq":5,"ts_us":445513,"kind":"journey_step","tab_id":1,"document_id":1,"navigation_generation":1,"request_id":1,"step_index":1,"command":"wait_idle","ok":true}
+{"schema":"aux-engine/trace@1","seq":6,"ts_us":560658,"kind":"frame_present","tab_id":1,"document_id":1,"navigation_generation":1,"request_id":1,"presented_frame_id":2,"outcome":"full","pixels_uploaded":2232000,"present_us":830,"visible":true}
+{"schema":"aux-engine/trace@1","seq":7,"ts_us":966905,"kind":"journey_step","tab_id":1,"document_id":1,"navigation_generation":1,"request_id":1,"step_index":2,"command":"wait_ms","ok":true}
+{"schema":"aux-engine/trace@1","seq":8,"ts_us":1254082,"kind":"journey_step","tab_id":1,"document_id":1,"navigation_generation":1,"request_id":1,"step_index":3,"command":"screenshot","ok":true}
+{"schema":"aux-engine/trace@1","seq":9,"ts_us":1763242,"kind":"journey_step","tab_id":1,"document_id":1,"navigation_generation":1,"request_id":1,"step_index":4,"command":"wait_ms","ok":true}
+{"schema":"aux-engine/trace@1","seq":10,"ts_us":2018417,"kind":"journey_step","tab_id":1,"document_id":1,"navigation_generation":1,"request_id":1,"step_index":5,"command":"screenshot","ok":true}
+{"schema":"aux-engine/trace@1","seq":11,"ts_us":2018542,"kind":"journey_step","tab_id":1,"document_id":1,"navigation_generation":1,"request_id":1,"step_index":6,"command":"close","ok":true}
+{"schema":"aux-engine/trace@1","seq":12,"ts_us":2023663,"kind":"session_end","tab_id":1,"document_id":1,"navigation_generation":1,"request_id":1,"reason":"user-closed","tabs":1,"navigations":1,"frames_presented":2}

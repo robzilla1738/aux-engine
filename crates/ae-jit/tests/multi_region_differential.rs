@@ -259,7 +259,11 @@ fn callback_exceptions_preserve_native_completions_and_exact_side_effects() -> T
             &source,
             Tier1Options::default(),
         );
-        assert_eq!(t2.completed, 2);
+        // One more native completion than Tier 1/3: Tier 2 also publishes the
+        // main-script `[...].map` property read as a guarded-value region, and
+        // it completes once before the callback throws. The callback's own
+        // return region still completes exactly twice (idx 0 and 1).
+        assert_eq!(t2.completed, 3);
         assert_eq!(
             t2.outcome.err().ok_or("Tier 2 must propagate RangeError")?,
             tier0_err

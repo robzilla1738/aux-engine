@@ -1,0 +1,6 @@
+wait_idle 6000
+screenshot shots/a.png
+scroll_down 400
+wait_ms 250
+screenshot shots/b.png
+close

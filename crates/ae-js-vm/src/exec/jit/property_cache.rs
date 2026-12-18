@@ -32,7 +32,7 @@
 //! `[[Get]]` / `[[Set]]`, so an inherited value or an accessor is never
 //! substituted for the own property the compiled path expected.
 
-use crate::cell::{JsCell, KIND_ORDINARY, Key};
+use crate::cell::{JsCell, KIND_ARGUMENTS, KIND_ARRAY, KIND_FUNCTION, KIND_ORDINARY, Key};
 use crate::exec::exec_run::canonical_index;
 
 /// Receiver layouts one property site caches before it reports megamorphic.
@@ -62,6 +62,23 @@ pub(crate) struct OwnSlot {
     /// Raw compressed pointer of the value's object edge, or zero for an
     /// immediate value.
     pub(crate) edge: u32,
+}
+
+/// Which receiver kinds a property site may serve.
+///
+/// A compiled site reads `props[slot]` directly. That is the interpreter's
+/// answer for an ordinary object, and for a callable as well: a function's
+/// `[[GetOwnProperty]]` is the ordinary one over its property list, so nothing
+/// (elements, a mapped parameter, a proxy trap) is consulted before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OwnReceiver {
+    /// Ordinary objects only. Every site, including stores.
+    Ordinary,
+    /// Also arrays and `arguments` objects, for a *load* whose caller resolved
+    /// `length` and every index name through the exotic own-property path
+    /// first, so the property list is the interpreter's answer for whatever
+    /// name is left.
+    IndexedLoad,
 }
 
 /// Why a property site's cache could not serve an entry.
@@ -170,6 +187,7 @@ impl PropertyCache {
         object: &JsCell,
         key: &str,
         kind: PropertySiteKind,
+        receiver: OwnReceiver,
     ) -> Result<OwnSlot, CacheMiss> {
         // Both compiled accesses model the *ordinary* own-property algorithm:
         // they read `props[slot]` directly. Every other kind may consult
@@ -180,7 +198,14 @@ impl PropertyCache {
         // compiled store additionally writes `props[slot].value` directly, which
         // is the ordinary `[[Set]]` outcome only for the same kinds, and an
         // array-index name is resolved before the property list even there.
-        if object.kind != KIND_ORDINARY {
+        let servable = match receiver {
+            OwnReceiver::Ordinary => object.kind == KIND_ORDINARY,
+            OwnReceiver::IndexedLoad => matches!(
+                object.kind,
+                KIND_ORDINARY | KIND_FUNCTION | KIND_ARRAY | KIND_ARGUMENTS
+            ),
+        };
+        if !servable {
             self.resolved = None;
             return Err(CacheMiss::NotPlainObject);
         }
@@ -330,7 +355,8 @@ fn probe(
 #[cfg(test)]
 mod tests {
     use super::{
-        CacheMiss, POLYMORPHIC_LIMIT, PropertyCache, PropertyCacheState, PropertySiteKind,
+        CacheMiss, OwnReceiver, POLYMORPHIC_LIMIT, PropertyCache, PropertyCacheState,
+        PropertySiteKind,
     };
     use crate::cell::{JsCell, Key, Prop};
     use crate::value;
@@ -354,12 +380,12 @@ mod tests {
     fn first_access_records_and_later_hits_reuse_the_slot() {
         let mut cache = PropertyCache::new();
         let first = object(&[("y", 7.0), ("x", 1.0)]);
-        let resolved = cache.resolve(&first, "x", PropertySiteKind::Load);
+        let resolved = cache.resolve(&first, "x", PropertySiteKind::Load, OwnReceiver::Ordinary);
         assert_eq!(resolved.map(value_of), Ok(1.0));
         assert_eq!(resolved.map(|slot| slot.index), Ok(1));
         for _ in 0..4 {
             let second = object(&[("y", 7.0), ("x", 2.0)]);
-            let hit = cache.resolve(&second, "x", PropertySiteKind::Load);
+            let hit = cache.resolve(&second, "x", PropertySiteKind::Load, OwnReceiver::Ordinary);
             assert_eq!(hit.map(value_of), Ok(2.0));
         }
         let report = cache.report(0, PropertySiteKind::Load, Some("x"));
@@ -376,26 +402,26 @@ mod tests {
         let wide = object(&[("a", 0.0), ("x", 2.0)]);
         assert_eq!(
             cache
-                .resolve(&narrow, "x", PropertySiteKind::Load)
+                .resolve(&narrow, "x", PropertySiteKind::Load, OwnReceiver::Ordinary)
                 .map(value_of),
             Ok(1.0)
         );
         assert_eq!(
             cache
-                .resolve(&wide, "x", PropertySiteKind::Load)
+                .resolve(&wide, "x", PropertySiteKind::Load, OwnReceiver::Ordinary)
                 .map(value_of),
             Ok(2.0)
         );
         // Both layouts are cached: the second visit to either one is a hit.
         assert_eq!(
             cache
-                .resolve(&narrow, "x", PropertySiteKind::Load)
+                .resolve(&narrow, "x", PropertySiteKind::Load, OwnReceiver::Ordinary)
                 .map(value_of),
             Ok(1.0)
         );
         assert_eq!(
             cache
-                .resolve(&wide, "x", PropertySiteKind::Load)
+                .resolve(&wide, "x", PropertySiteKind::Load, OwnReceiver::Ordinary)
                 .map(value_of),
             Ok(2.0)
         );
@@ -418,16 +444,20 @@ mod tests {
                 ));
             }
             cell.push_prop(Prop::data(Key::Str("x".to_owned()), value::float_bits(1.0)));
-            assert!(cache.resolve(&cell, "x", PropertySiteKind::Load).is_ok());
+            assert!(
+                cache
+                    .resolve(&cell, "x", PropertySiteKind::Load, OwnReceiver::Ordinary)
+                    .is_ok()
+            );
         }
         let third = object(&[("q", 0.0), ("x", 3.0)]);
         assert_eq!(
-            cache.resolve(&third, "x", PropertySiteKind::Load),
+            cache.resolve(&third, "x", PropertySiteKind::Load, OwnReceiver::Ordinary),
             Err(CacheMiss::Megamorphic)
         );
         // A site that gave up stays given up, even for a cached layout.
         assert_eq!(
-            cache.resolve(&third, "x", PropertySiteKind::Load),
+            cache.resolve(&third, "x", PropertySiteKind::Load, OwnReceiver::Ordinary),
             Err(CacheMiss::Megamorphic)
         );
         let report = cache.report(0, PropertySiteKind::Load, Some("x"));
@@ -446,7 +476,7 @@ mod tests {
         // for the cache to refuse it.
         cell.props[0].accessor = true;
         assert_eq!(
-            cache.resolve(&cell, "x", PropertySiteKind::Load),
+            cache.resolve(&cell, "x", PropertySiteKind::Load, OwnReceiver::Ordinary),
             Err(CacheMiss::Accessor)
         );
         assert!(cache.entries.is_empty(), "an accessor is never cached");
@@ -458,10 +488,14 @@ mod tests {
         let mut cell = object(&[("x", 1.0)]);
         cell.props[0].writable = false;
         assert_eq!(
-            cache.resolve(&cell, "x", PropertySiteKind::Store),
+            cache.resolve(&cell, "x", PropertySiteKind::Store, OwnReceiver::Ordinary),
             Err(CacheMiss::ReadOnly)
         );
-        assert!(cache.resolve(&cell, "x", PropertySiteKind::Load).is_ok());
+        assert!(
+            cache
+                .resolve(&cell, "x", PropertySiteKind::Load, OwnReceiver::Ordinary)
+                .is_ok()
+        );
     }
 
     #[test]
@@ -472,23 +506,32 @@ mod tests {
             .props
             .push(Prop::data(Key::Str("x".to_owned()), value::float_bits(1.0)));
         assert_eq!(
-            cache.resolve(&array, "x", PropertySiteKind::Store),
+            cache.resolve(&array, "x", PropertySiteKind::Store, OwnReceiver::Ordinary),
             Err(CacheMiss::NotPlainObject)
         );
         // The same receiver cannot serve a load either: an array's `[[Get]]`
         // consults its elements before the property list.
         assert_eq!(
-            cache.resolve(&array, "x", PropertySiteKind::Load),
+            cache.resolve(&array, "x", PropertySiteKind::Load, OwnReceiver::Ordinary),
             Err(CacheMiss::NotPlainObject)
         );
         // `0` is an array index, so `[[Set]]` resolves it before the property
         // list; the guard must not write the property list slot.
         let indexed = object(&[("0", 1.0)]);
         assert_eq!(
-            cache.resolve(&indexed, "0", PropertySiteKind::Store),
+            cache.resolve(
+                &indexed,
+                "0",
+                PropertySiteKind::Store,
+                OwnReceiver::Ordinary
+            ),
             Err(CacheMiss::StoreUnsupported)
         );
-        assert!(cache.resolve(&indexed, "0", PropertySiteKind::Load).is_ok());
+        assert!(
+            cache
+                .resolve(&indexed, "0", PropertySiteKind::Load, OwnReceiver::Ordinary)
+                .is_ok()
+        );
     }
 
     #[test]
@@ -496,7 +539,7 @@ mod tests {
         let mut cache = PropertyCache::new();
         let cell = object(&[("y", 1.0)]);
         assert_eq!(
-            cache.resolve(&cell, "x", PropertySiteKind::Load),
+            cache.resolve(&cell, "x", PropertySiteKind::Load, OwnReceiver::Ordinary),
             Err(CacheMiss::Missing)
         );
         assert_eq!(

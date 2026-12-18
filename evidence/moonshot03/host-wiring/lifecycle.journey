@@ -1,0 +1,12 @@
+# Host lifecycle: attach, navigate, commit, frames, detach (a)
+click_omnibox
+type file:///Volumes/1TB/aux-engine/evidence/moonshot03/host-wiring/page.html
+key Return
+wait_idle 30000
+assert_visible_words_gte 2
+wait_ms 900
+assert_host_clean
+screenshot /tmp/host-wiring-lifecycle.png
+wait_ms 300
+assert_host_clean
+close

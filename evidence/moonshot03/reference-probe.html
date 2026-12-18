@@ -1,0 +1,7 @@
+<!doctype html><title>probe</title><body style="margin:0;font:16px sans-serif">
+<div id=a style="height:60px;background:#0a0">idle</div>
+<script>
+let n=0; const el=document.getElementById('a');
+setInterval(()=>{ n++; el.textContent='moves '+n; }, 16);
+document.title='probe';
+</script>

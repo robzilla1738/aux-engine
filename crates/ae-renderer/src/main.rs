@@ -3,63 +3,643 @@
 //! Sandboxed child renderer process entry point.
 //!
 //! Enforces the OS sandbox (`SandboxProfile::Renderer`) immediately on startup
-//! before decoding a single byte from the kernel IPC channel.
+//! before decoding a single byte from the kernel IPC channel, negotiates a
+//! protocol version, locks to one site, then owns every untrusted document
+//! operation: parsing, DOM, JavaScript, style, layout, paint and rasterization.
+//! The kernel receives damage-bounded pixel chunks and presents them.
+//!
+//! # Cancellation and bounds
+//!
+//! At every stage boundary the renderer pumps the channel without blocking
+//! (a 4-byte `MSG_PEEK` decides whether a frame is buffered, so a half-read
+//! frame is never consumed) and honours `Cancel` for the running task. Commands
+//! that arrive mid-task are parked in a queue capped at
+//! [`MAX_PENDING_COMMANDS`]; beyond that the newest command is dropped and
+//! reported as `Error { code: QueueFull }`.
 
+mod page;
+
+use std::collections::{HashMap, VecDeque};
 use std::process::ExitCode;
+use std::time::Instant;
 
-use ae_base::SiteKey;
-use ae_ipc::RendererChannel;
-use ae_ipc_schema::{KernelToRenderer, PROTOCOL_VERSION, RendererToKernel};
+use ae_base::{ProcessId, SiteKey};
+use ae_ipc::{IpcError, RendererChannel};
+use ae_ipc_schema::{
+    ErrorCode, FrameSeq, KernelToRenderer, MAX_CHUNK_BYTES, MAX_LIVE_VIEWS, MAX_PENDING_COMMANDS,
+    PROTOCOL_LEGACY_VERSION, PROTOCOL_MAX_VERSION, PROTOCOL_MIN_VERSION, PROTOCOL_MISMATCH_EXIT,
+    PROTOCOL_VERSION, PixelFormat, RendererToKernel, ShutdownReason, TaskId, ViewId,
+    negotiate_version,
+};
 use ae_sandbox::{SandboxProfile, apply_current_process_sandbox};
+use page::{FRAME_FORMAT, Page, stride};
 
-fn main() -> ExitCode {
-    match run() {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(_) => ExitCode::FAILURE,
+/// Exit code for a renderer that broke the protocol or lost its site lock.
+const EXIT_PROTOCOL_VIOLATION: u8 = 4;
+
+/// Exit code for an unrecoverable internal failure.
+const EXIT_INTERNAL: u8 = 5;
+
+/// Renderer failure modes.
+struct Fail {
+    code: ErrorCode,
+    detail: String,
+}
+
+impl Fail {
+    fn new(code: ErrorCode, detail: impl Into<String>) -> Self {
+        Self {
+            code,
+            detail: detail.into(),
+        }
     }
 }
 
-fn run() -> Result<(), Box<dyn std::error::Error>> {
-    apply_current_process_sandbox(SandboxProfile::Renderer)?;
+impl std::fmt::Display for Fail {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{:?}: {}", self.code, self.detail)
+    }
+}
+
+impl From<ae_ipc_schema::WireError> for Fail {
+    fn from(err: ae_ipc_schema::WireError) -> Self {
+        Self::new(ErrorCode::UnexpectedMessage, err.to_string())
+    }
+}
+
+impl From<IpcError> for Fail {
+    fn from(err: IpcError) -> Self {
+        Self::new(ErrorCode::UnexpectedMessage, err.to_string())
+    }
+}
+
+#[allow(clippy::print_stderr)]
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            // stderr is inherited by the kernel terminal; never a protocol channel.
+            eprintln!("ae-renderer: {err}");
+            ExitCode::from(exit_code_for(&err))
+        }
+    }
+}
+
+/// Handshake failures carry their own exit code so a supervisor can classify
+/// the death without parsing stderr.
+fn exit_code_for(err: &Fail) -> u8 {
+    match err.code {
+        ErrorCode::UnexpectedMessage if err.detail.starts_with("protocol ") => {
+            PROTOCOL_MISMATCH_EXIT
+        }
+        ErrorCode::UnexpectedMessage => EXIT_PROTOCOL_VIOLATION,
+        _ => EXIT_INTERNAL,
+    }
+}
+
+fn run() -> Result<(), Fail> {
+    apply_current_process_sandbox(SandboxProfile::Renderer)
+        .map_err(|err| Fail::new(ErrorCode::UnexpectedMessage, err.to_string()))?;
     let sandbox_enforced = verify_sandbox_blocks_forbidden_read();
 
     let mut channel = RendererChannel::from_inherited_env()?;
+    let opener = channel.recv_raw()?;
+    // `process_id` is echoed back inside the handshake itself.
+    let (wire, _process_id) = handshake(&mut channel, &opener, sandbox_enforced)?;
 
-    let process_id = match channel.recv()? {
-        KernelToRenderer::InitRenderer {
-            process_id,
-            protocol_version,
-        } if protocol_version == PROTOCOL_VERSION => process_id,
-        _ => return Err("invalid InitRenderer handshake".into()),
-    };
-
-    channel.send(&RendererToKernel::RendererReady {
-        process_id,
-        sandbox_enforced,
-    })?;
-
-    let mut locked_site: Option<SiteKey> = None;
+    let mut state = State::default();
+    let mut queue: VecDeque<KernelToRenderer> = VecDeque::new();
     loop {
-        match channel.recv()? {
-            KernelToRenderer::AssignSite { site, .. } => {
-                if locked_site.is_some() {
-                    return Err("renderer already locked to a site".into());
+        let command = match queue.pop_front() {
+            Some(command) => command,
+            None => read_command(&mut channel, wire)?,
+        };
+        if let Some(reason) = state.dispatch(&mut channel, command, &mut queue, wire)? {
+            return match reason {
+                ShutdownReason::ProtocolViolation => Err(Fail::new(
+                    ErrorCode::UnexpectedMessage,
+                    "protocol violation reported to kernel",
+                )),
+                other => {
+                    send(
+                        &mut channel,
+                        wire,
+                        &RendererToKernel::ShuttingDown { reason: other },
+                    )?;
+                    Ok(())
                 }
-                locked_site = Some(site.clone());
-                channel.send(&RendererToKernel::SiteAssigned { site })?;
+            };
+        }
+    }
+}
+
+/// Wire version in force. Chosen by the peer's opener, never changed afterwards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wire {
+    /// Pre-negotiation peer: `InitRenderer` first, lifecycle messages only.
+    Legacy,
+    /// Negotiated current version.
+    Current,
+}
+
+/// Answers the opener and returns the wire version plus the process id.
+///
+/// A current peer opens with `Hello`; a legacy peer opens with `InitRenderer` at
+/// [`PROTOCOL_LEGACY_VERSION`] and never negotiates. Both are accepted, so a host
+/// built from an older revision keeps working while the kernel speaks v2.
+fn handshake(
+    channel: &mut RendererChannel,
+    opener: &[u8],
+    sandbox_enforced: bool,
+) -> Result<(Wire, ProcessId), Fail> {
+    let message = ae_ipc_schema::decode_kernel_message_any(opener)?;
+    if let KernelToRenderer::Hello {
+        min_version,
+        max_version,
+    } = message
+    {
+        let Ok(accepted) = negotiate_version(
+            (PROTOCOL_MIN_VERSION, PROTOCOL_MAX_VERSION),
+            (min_version, max_version),
+            PROTOCOL_VERSION,
+        ) else {
+            send(
+                channel,
+                Wire::Current,
+                &RendererToKernel::Reject {
+                    min_version: PROTOCOL_MIN_VERSION,
+                    max_version: PROTOCOL_MAX_VERSION,
+                },
+            )?;
+            return Err(Fail::new(
+                ErrorCode::UnexpectedMessage,
+                format!(
+                    "protocol mismatch: kernel offered {min_version}..={max_version}, renderer speaks {PROTOCOL_MIN_VERSION}..={PROTOCOL_MAX_VERSION}"
+                ),
+            ));
+        };
+        send(
+            channel,
+            Wire::Current,
+            &RendererToKernel::HelloAck {
+                accepted_version: accepted,
+            },
+        )?;
+        match read_command(channel, Wire::Current)? {
+            KernelToRenderer::InitRenderer {
+                process_id,
+                protocol_version,
+            } if protocol_version == accepted => {
+                send(
+                    channel,
+                    Wire::Current,
+                    &RendererToKernel::RendererReady {
+                        process_id,
+                        sandbox_enforced,
+                    },
+                )?;
+                return Ok((Wire::Current, process_id));
             }
-            KernelToRenderer::Ping { nonce } => {
-                channel.send(&RendererToKernel::Pong { nonce })?;
-            }
-            KernelToRenderer::Shutdown => {
-                channel.send(&RendererToKernel::ShuttingDown)?;
-                return Ok(());
-            }
-            KernelToRenderer::InitRenderer { .. } => {
-                return Err("duplicate InitRenderer".into());
+            other => {
+                return Err(Fail::new(
+                    ErrorCode::UnexpectedMessage,
+                    format!("expected InitRenderer at v{accepted}, got {other:?}"),
+                ));
             }
         }
     }
+
+    if let KernelToRenderer::InitRenderer {
+        process_id,
+        protocol_version,
+    } = message
+    {
+        if protocol_version != PROTOCOL_LEGACY_VERSION {
+            return Err(Fail::new(
+                ErrorCode::UnexpectedMessage,
+                format!(
+                    "legacy opener at v{protocol_version}, renderer speaks v{PROTOCOL_LEGACY_VERSION} this way"
+                ),
+            ));
+        }
+        send(
+            channel,
+            Wire::Legacy,
+            &RendererToKernel::RendererReady {
+                process_id,
+                sandbox_enforced,
+            },
+        )?;
+        return Ok((Wire::Legacy, process_id));
+    }
+
+    Err(Fail::new(
+        ErrorCode::UnexpectedMessage,
+        "opener was neither Hello nor InitRenderer".to_owned(),
+    ))
+}
+
+fn read_command(channel: &mut RendererChannel, wire: Wire) -> Result<KernelToRenderer, Fail> {
+    let payload = channel.recv_raw()?;
+    let message = match wire {
+        Wire::Legacy => ae_ipc_schema::decode_kernel_message_v1(&payload)?,
+        Wire::Current => ae_ipc_schema::decode_kernel_message(&payload)?,
+    };
+    Ok(message)
+}
+
+fn send(channel: &mut RendererChannel, wire: Wire, message: &RendererToKernel) -> Result<(), Fail> {
+    let payload = match wire {
+        Wire::Legacy => {
+            ae_ipc_schema::encode_renderer_message_at(PROTOCOL_LEGACY_VERSION, message)?
+        }
+        Wire::Current => ae_ipc_schema::encode_renderer_message(message)?,
+    };
+    channel.send_raw(&payload)?;
+    Ok(())
+}
+
+#[derive(Default)]
+struct State {
+    locked_site: Option<SiteKey>,
+    views: HashMap<ViewId, Page>,
+    running: Option<TaskId>,
+}
+
+impl State {
+    /// Handles one command. Returns `Some(reason)` when the loop must end.
+    #[allow(clippy::too_many_lines)]
+    fn dispatch(
+        &mut self,
+        channel: &mut RendererChannel,
+        command: KernelToRenderer,
+        queue: &mut VecDeque<KernelToRenderer>,
+        wire: Wire,
+    ) -> Result<Option<ShutdownReason>, Fail> {
+        match command {
+            KernelToRenderer::AssignSite { site, .. } => {
+                if self.locked_site.is_some() {
+                    return Ok(Some(ShutdownReason::ProtocolViolation));
+                }
+                self.locked_site = Some(site.clone());
+                send(channel, wire, &RendererToKernel::SiteAssigned { site })?;
+            }
+            KernelToRenderer::CreateView {
+                view,
+                width,
+                height,
+                scale_milli,
+            } => {
+                if self.locked_site.is_none() {
+                    return Err(Fail::new(
+                        ErrorCode::UnexpectedMessage,
+                        "CreateView before AssignSite",
+                    ));
+                }
+                if self.views.len() >= MAX_LIVE_VIEWS {
+                    send(
+                        channel,
+                        wire,
+                        &RendererToKernel::Error {
+                            code: ErrorCode::TooManyViews,
+                            detail: format!("{MAX_LIVE_VIEWS} views in use"),
+                        },
+                    )?;
+                } else {
+                    // A view is created empty; the document arrives with LoadDocument.
+                    match Page::blank(view, width, height, scale_milli) {
+                        Ok(page) => {
+                            self.views.insert(view, page);
+                        }
+                        Err(err) => {
+                            send(
+                                channel,
+                                wire,
+                                &RendererToKernel::Error {
+                                    code: err.code,
+                                    detail: err.detail,
+                                },
+                            )?;
+                        }
+                    }
+                }
+            }
+            KernelToRenderer::LoadDocument {
+                view,
+                nav,
+                task,
+                url,
+                html,
+                scroll_x,
+                scroll_y,
+            } => {
+                let Some(blank) = self.views.remove(&view) else {
+                    return Self::fail_view(channel, wire, ErrorCode::UnknownView, view);
+                };
+                let (width, height, scale) = blank.geometry();
+                self.running = Some(task);
+                let mut pump = Pump::new(channel, queue, wire, task);
+                let started = Instant::now();
+                let parsed = Page::load(
+                    view,
+                    nav,
+                    &url,
+                    &html,
+                    width,
+                    height,
+                    scale,
+                    (scroll_x, scroll_y),
+                );
+                let cancelled = pump.settle()?;
+                self.running = None;
+                if cancelled {
+                    let _ = started;
+                    if let Ok((page, _)) = parsed {
+                        self.views.insert(view, page);
+                    }
+                    send(channel, wire, &RendererToKernel::Cancelled { task })?;
+                    return Ok(None);
+                }
+                match parsed {
+                    Ok((mut page, report)) => {
+                        send(
+                            channel,
+                            wire,
+                            &RendererToKernel::DocLoaded {
+                                view,
+                                nav,
+                                dom_mutations: report.dom_mutations,
+                                script_errors: page.script_error_count(),
+                                elapsed_us: report.elapsed_us,
+                            },
+                        )?;
+                        let seq = page.take_frame_seq();
+                        send_frame(channel, wire, &mut page, seq.raw(), &report.image)?;
+                        self.views.insert(view, page);
+                    }
+                    Err(err) => {
+                        send(
+                            channel,
+                            wire,
+                            &RendererToKernel::Error {
+                                code: err.code,
+                                detail: format!("{} [{url}]", err.detail),
+                            },
+                        )?;
+                    }
+                }
+            }
+            KernelToRenderer::Tick { view, task, now_ms } => {
+                let Some(page) = self.views.get_mut(&view) else {
+                    return Self::fail_view(channel, wire, ErrorCode::UnknownView, view);
+                };
+                self.running = Some(task);
+                let mut pump = Pump::new(channel, queue, wire, task);
+                let result = page.tick(now_ms);
+                let cancelled = pump.settle()?;
+                self.running = None;
+                let Some(page) = self.views.get_mut(&view) else {
+                    return Ok(None);
+                };
+                if cancelled {
+                    send(channel, wire, &RendererToKernel::Cancelled { task })?;
+                    return Ok(None);
+                }
+                match result {
+                    Ok((mutations, image)) => {
+                        let painted = image.is_some();
+                        send(
+                            channel,
+                            wire,
+                            &RendererToKernel::TickDone {
+                                view,
+                                task,
+                                dom_mutations: mutations,
+                                painted,
+                            },
+                        )?;
+                        if let Some(image) = image {
+                            let seq = page.take_frame_seq();
+                            send_frame(channel, wire, page, seq.raw(), &image)?;
+                        }
+                    }
+                    Err(err) => {
+                        send(
+                            channel,
+                            wire,
+                            &RendererToKernel::Error {
+                                code: err.code,
+                                detail: err.detail,
+                            },
+                        )?;
+                    }
+                }
+            }
+            KernelToRenderer::Scroll { view, x, y } => {
+                let Some(page) = self.views.get_mut(&view) else {
+                    return Self::fail_view(channel, wire, ErrorCode::UnknownView, view);
+                };
+                match page.scroll(x, y) {
+                    Ok(image) => {
+                        let seq = page.take_frame_seq();
+                        send_frame(channel, wire, page, seq.raw(), &image)?;
+                    }
+                    Err(err) => {
+                        send(
+                            channel,
+                            wire,
+                            &RendererToKernel::Error {
+                                code: err.code,
+                                detail: err.detail,
+                            },
+                        )?;
+                    }
+                }
+            }
+            KernelToRenderer::Resize {
+                view,
+                width,
+                height,
+                scale_milli,
+            } => {
+                let Some(page) = self.views.get_mut(&view) else {
+                    return Self::fail_view(channel, wire, ErrorCode::UnknownView, view);
+                };
+                match page.resize(width, height, scale_milli) {
+                    Ok(image) => {
+                        let seq = page.take_frame_seq();
+                        send_frame(channel, wire, page, seq.raw(), &image)?;
+                    }
+                    Err(err) => {
+                        send(
+                            channel,
+                            wire,
+                            &RendererToKernel::Error {
+                                code: err.code,
+                                detail: err.detail,
+                            },
+                        )?;
+                    }
+                }
+            }
+            KernelToRenderer::Cancel { task } => {
+                // Arriving between tasks: it cancels nothing, but stays observable.
+                send(channel, wire, &RendererToKernel::Cancelled { task })?;
+            }
+            KernelToRenderer::Ping { nonce } => {
+                send(channel, wire, &RendererToKernel::Pong { nonce })?;
+            }
+            KernelToRenderer::Shutdown { reason } => return Ok(Some(reason)),
+            // Handled before the loop body.
+            KernelToRenderer::Hello { .. } | KernelToRenderer::InitRenderer { .. } => {}
+        }
+        Ok(None)
+    }
+
+    #[allow(clippy::unused_self)]
+    fn fail_view(
+        channel: &mut RendererChannel,
+        wire: Wire,
+        code: ErrorCode,
+        view: ViewId,
+    ) -> Result<Option<ShutdownReason>, Fail> {
+        send(
+            channel,
+            wire,
+            &RendererToKernel::Error {
+                code,
+                detail: format!("view {}", view.raw()),
+            },
+        )?;
+        Ok(None)
+    }
+}
+
+/// Non-blocking command pump used at task checkpoints.
+struct Pump<'a> {
+    channel: &'a mut RendererChannel,
+    queue: &'a mut VecDeque<KernelToRenderer>,
+    wire: Wire,
+    task: TaskId,
+    cancelled: bool,
+    dropped: u32,
+}
+
+impl<'a> Pump<'a> {
+    fn new(
+        channel: &'a mut RendererChannel,
+        queue: &'a mut VecDeque<KernelToRenderer>,
+        wire: Wire,
+        task: TaskId,
+    ) -> Self {
+        Self {
+            channel,
+            queue,
+            wire,
+            task,
+            cancelled: false,
+            dropped: 0,
+        }
+    }
+
+    /// Drains every readable command without blocking. Returns `true` when the
+    /// running task was cancelled.
+    fn settle(&mut self) -> Result<bool, Fail> {
+        while let Some(message) = self.channel.try_recv()? {
+            match message {
+                KernelToRenderer::Cancel { task } if task == self.task => {
+                    self.cancelled = true;
+                    break;
+                }
+                other => {
+                    if self.queue.len() >= MAX_PENDING_COMMANDS {
+                        self.dropped = self.dropped.saturating_add(1);
+                    } else {
+                        self.queue.push_back(other);
+                    }
+                }
+            }
+        }
+        if self.dropped > 0 {
+            send(
+                self.channel,
+                self.wire,
+                &RendererToKernel::Error {
+                    code: ErrorCode::QueueFull,
+                    detail: format!("{} command(s) dropped", self.dropped),
+                },
+            )?;
+            self.dropped = 0;
+        }
+        Ok(self.cancelled)
+    }
+}
+
+/// Sends one frame as a header plus bounded chunks.
+fn send_frame(
+    channel: &mut RendererChannel,
+    wire: Wire,
+    page: &mut Page,
+    frame: u64,
+    image: &page::Image,
+) -> Result<(), Fail> {
+    let stride = stride(image.width);
+    let Some(frame) = FrameSeq::new(frame) else {
+        return Err(Fail::new(ErrorCode::SequenceMismatch, "frame sequence 0"));
+    };
+    let total = u32::try_from(image.pixels.len())
+        .map_err(|_| Fail::new(ErrorCode::PayloadTooLarge, "frame exceeds u32"))?;
+    let expected = usize::try_from(stride).ok().and_then(|s| {
+        usize::try_from(image.height)
+            .ok()
+            .map(|h| s.saturating_mul(h))
+    });
+    if expected != Some(image.pixels.len()) {
+        return Err(Fail::new(
+            ErrorCode::RenderFailed,
+            format!(
+                "frame {}x{} stride {stride} does not match {} bytes",
+                image.width,
+                image.height,
+                image.pixels.len()
+            ),
+        ));
+    }
+    let chunks = image.pixels.len().div_ceil(MAX_CHUNK_BYTES);
+    let chunks_u16 = u16::try_from(chunks)
+        .map_err(|_| Fail::new(ErrorCode::TooManyChunks, "chunk count exceeds u16"))?;
+    send(
+        channel,
+        wire,
+        &RendererToKernel::FrameHeader {
+            view: page.view(),
+            nav: page.nav(),
+            frame,
+            width: image.width,
+            height: image.height,
+            stride,
+            format: FRAME_FORMAT,
+            total_bytes: total,
+            chunks: chunks_u16,
+            damage: image.damage,
+            paint_kind: 1,
+        },
+    )?;
+    for (index, slice) in image.pixels.chunks(MAX_CHUNK_BYTES).enumerate() {
+        let index = u16::try_from(index)
+            .map_err(|_| Fail::new(ErrorCode::TooManyChunks, "chunk index exceeds u16"))?;
+        send(
+            channel,
+            wire,
+            &RendererToKernel::FrameChunk {
+                view: page.view(),
+                frame,
+                index,
+                bytes: slice.to_vec(),
+            },
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -77,3 +657,6 @@ const fn verify_sandbox_blocks_forbidden_read() -> bool {
     // seccomp-BPF or Landlock.
     true
 }
+
+/// Unused-import guard for the pixel format constant relationship.
+const _: PixelFormat = FRAME_FORMAT;

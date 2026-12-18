@@ -895,11 +895,12 @@ fn resolve_include(root: &Path, test_dir: &Path, reference: &ExternalReference) 
     let requested = base.join(target.trim_start_matches('/'));
     // Current WPT checkouts ship the parser implementation as
     // `resources/webidl2/lib/webidl2.js`, while many tests still include the
-    // historical `/resources/WebIDLParser.js` compatibility path. Map that
-    // resource name to the vendored parser in the pinned corpus without
-    // modifying the corpus itself.
-    let mapped = if target.trim_start_matches('/') == "resources/WebIDLParser.js" {
-        root.join("resources/webidl2/lib/webidl2.js")
+    // historical `/resources/WebIDLParser.js` compatibility path (see
+    // [`corpus_server_rewrite`]).
+    let mapped = if target.starts_with('/') {
+        corpus_server_rewrite(target).map_or(requested, |rewritten| {
+            root.join(rewritten.trim_start_matches('/'))
+        })
     } else {
         requested
     };
@@ -949,6 +950,9 @@ fn is_remote_reference(path: &str) -> bool {
                 .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.'))
     })
 }
+
+/// The corpus file that marks a WPT server root, next to the harness resources.
+const HARNESS_ANCHOR: &str = "resources/testharness.js";
 
 /// WPT harness files that [`HARNESS_PRELUDE`] stands in for.
 fn is_harness_resource(path: &Path) -> bool {
@@ -1000,13 +1004,28 @@ fn normalize_under(boundary: &Path, path: &Path) -> Option<PathBuf> {
 }
 
 /// The directory that bounds `/`-leading include URLs and every `..` traversal.
+///
+/// Without an explicit `--corpus-root`, the WPT server root is inferred: the nearest
+/// directory at or above the suite that ships `resources/testharness.js`. WPT treats
+/// `src="/css/support/…"` as root-relative, so bounding them at the suite directory
+/// itself would resolve `/css/support/parsing-testcommon.js` (and every other shared
+/// support script) as missing. A suite outside any checkout keeps the old bounding.
 fn corpus_root(tests: &Path) -> PathBuf {
-    if tests.is_file() {
-        return tests
+    let suite = if tests.is_file() {
+        tests
             .parent()
-            .map_or_else(|| tests.to_path_buf(), Path::to_path_buf);
+            .map_or_else(|| tests.to_path_buf(), Path::to_path_buf)
+    } else {
+        tests.to_path_buf()
+    };
+    let mut candidate = Some(suite.as_path());
+    while let Some(directory) = candidate {
+        if directory.join(HARNESS_ANCHOR).is_file() {
+            return directory.to_path_buf();
+        }
+        candidate = directory.parent();
     }
-    tests.to_path_buf()
+    suite
 }
 
 fn resolve_corpus_root(tests: &Path, explicit: Option<&Path>) -> Result<PathBuf, WptDomError> {
@@ -1186,7 +1205,11 @@ fn is_supported_test(path: &Path) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case("html"))
 }
 
-fn run_file(path: &Path, label: &str, root: &Path) -> FileResult {
+/// Executes one test file in a fresh realm and returns its rows.
+///
+/// The idlharness runner reuses this executor so both runners agree on script
+/// extraction, include resolution, the harness prelude, and status policy.
+pub fn run_file(path: &Path, label: &str, root: &Path) -> FileResult {
     let mut result = FileResult {
         path: label.to_owned(),
         executed_scripts: 0,
@@ -1356,8 +1379,16 @@ fn install_corpus_fetch(window: &mut WindowProxy, path: &Path, root: &Path) -> R
         .is_some_and(|name| name.to_string_lossy().contains(".https."));
     let mut base = ae_url::Url::parse(if secure { HTTPS_ORIGIN } else { HTTP_ORIGIN })
         .map_err(|e| e.to_string())?;
-    let relative = path.strip_prefix(root).map_err(|e| e.to_string())?;
-    base.set_pathname(&relative.to_string_lossy().replace('%', "%25"));
+    let relative = path.strip_prefix(root).map_or_else(
+        |_| {
+            format!(
+                "/{}",
+                path.file_name().unwrap_or_default().to_string_lossy()
+            )
+        },
+        |relative| relative.to_string_lossy().into_owned(),
+    );
+    base.set_pathname(&relative.replace('%', "%25"));
     window
         .set_url_base(&base.href())
         .map_err(|e| e.to_string())?;
@@ -1374,6 +1405,7 @@ fn install_corpus_fetch(window: &mut WindowProxy, path: &Path, root: &Path) -> R
         {
             return Err("Unsupported offline dynamic WPT handler".to_owned());
         }
+        let name = corpus_server_rewrite(&name).map_or(name, str::to_owned);
         let file = normalize_under(&root, &root.join(name.trim_start_matches('/')))
             .and_then(|path| fs::canonicalize(path).ok())
             .filter(|path| path.starts_with(&root) && path.is_file());
@@ -1404,12 +1436,26 @@ fn install_corpus_fetch(window: &mut WindowProxy, path: &Path, root: &Path) -> R
     Ok(())
 }
 
+/// WPT `serve` rewrites applied before a fetch touches the corpus.
+///
+/// `.idlharness.*.js` files still import `/resources/WebIDLParser.js`, but the
+/// pinned corpus ships the parser only as `resources/webidl2/lib/webidl2.js`.
+/// The WPT server aliases the old URL onto the new one
+/// (`tools/serve/serve.py`, `rewrites`), so the offline bridge must do the same
+/// or every idlharness test loads no parser at all.
+fn corpus_server_rewrite(path: &str) -> Option<&'static str> {
+    if path == "/resources/WebIDLParser.js" {
+        return Some("/resources/webidl2/lib/webidl2.js");
+    }
+    None
+}
+
 fn corpus_content_type(path: &Path) -> Option<&'static str> {
     let ext = path.extension()?.to_str()?;
     match ext.to_ascii_lowercase().as_str() {
         "json" => Some("application/json"),
         "html" | "htm" => Some("text/html;charset=utf-8"),
-        "txt" => Some("text/plain;charset=utf-8"),
+        "txt" | "idl" => Some("text/plain;charset=utf-8"),
         "js" | "mjs" => Some("text/javascript;charset=utf-8"),
         "css" => Some("text/css;charset=utf-8"),
         "xml" => Some("application/xml"),
@@ -2601,6 +2647,34 @@ test(function () { assert_true(true); }, "upper case tag");
     }
 
     #[test]
+    fn corpus_root_infers_the_directory_above_the_harness_resources()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Root-relative WPT includes (`src="/css/support/…"`) are served from the
+        // checkout root, not from the suite directory, so the inferred root is the
+        // nearest ancestor that ships `resources/testharness.js`.
+        let scratch = std::env::temp_dir().join("ae-wpt-corpus-root");
+        let suite = scratch.join("css/css-shadow");
+        std::fs::create_dir_all(scratch.join("resources"))?;
+        std::fs::create_dir_all(&suite)?;
+        std::fs::write(scratch.join(HARNESS_ANCHOR), "// harness")?;
+
+        assert_eq!(corpus_root(&suite), scratch);
+        // A single file resolves through its directory.
+        let file = suite.join("case.html");
+        std::fs::write(&file, "<!doctype html>")?;
+        assert_eq!(corpus_root(&file), scratch);
+
+        // Without any harness resource the suite directory stays the boundary.
+        let orphan = std::env::temp_dir().join("ae-wpt-corpus-root-orphan/suite");
+        std::fs::create_dir_all(&orphan)?;
+        assert_eq!(corpus_root(&orphan), orphan);
+
+        std::fs::remove_dir_all(&scratch)?;
+        std::fs::remove_dir_all(std::env::temp_dir().join("ae-wpt-corpus-root-orphan"))?;
+        Ok(())
+    }
+
+    #[test]
     fn include_urls_lose_query_strings_and_fragments() {
         assert_eq!(script_url_path(" a.js?cache=1 "), Some("a.js"));
         assert_eq!(script_url_path("a.js#frag"), Some("a.js"));
@@ -3497,6 +3571,7 @@ test(function () { assert_true(true); }, "upper case tag");
             "window.test_driver_internal = test_driver_internal",
             "function unsupported_hook(",
             "function test_driver_call(",
+            "bless: function (description, callback)",
             "click: function (element)",
             "send_keys: function (element, keys)",
             "get_computed_label: function (element)",

@@ -1,0 +1,10 @@
+# 100 attach/detach cycles on a live animated page (d)
+wait_idle 30000
+assert_visible_words_gte 2
+attach_cycles 100
+assert_host_clean
+# Still alive and animating after the cycles.
+wait_ms 400
+assert_visible_words_gte 2
+assert_host_clean
+close

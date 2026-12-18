@@ -1,4 +1,4 @@
-/** Kotlin/JNI binding for `libaux_engine` (C ABI version 1).
+/** Kotlin/JNI binding for `libaux_engine` (C ABI version 3).
  *
  * The two C symbols come from `bindings/c/aux_engine.h` and are implemented
  * by the `ae-embed-ffi` crate. Status codes mirror the header exactly; the
@@ -21,7 +21,8 @@ enum class AuxEngineStatus(val code: Int) {
     INVALID_UTF8(2),
     TRUNCATED(3),
     EVAL_ERROR(4),
-    INVALID_LENGTH(5);
+    INVALID_LENGTH(5),
+    CONTRACT_ERROR(6);
 
     companion object {
         /** Maps a C status code to its enum value, or null when unknown. */

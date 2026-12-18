@@ -30,6 +30,11 @@ use ae_shell::clipboard;
 use ae_shell::cpu_trace::{
     CpuTraceCollector, DamageRect, FrameRequest, RenderPath, WakeReason, WindowVisibility,
 };
+use ae_shell::host_page::HostPage;
+use ae_shell::live_replay::{
+    A11yRecord, BfcacheVerdict, ClickRecord, FocusCause, FocusRecord, FrameStats, IsolationVerdict,
+    LiveReplayReport, RssSample, StepVerdict,
+};
 use ae_shell::trace::{RedactedTextMeta, RedactedUrl, SessionTrace, TraceEvent, TraceIds};
 use ae_shell::window_chrome::{
     CHROME_HEIGHT, ChromeHit, ChromeState, ChromeTab, ContextMenuAction, ContextMenuItem,
@@ -40,8 +45,9 @@ use ae_shell::window_chrome::{
     scrollbar_offset_for_click, scrollbar_thumb, truncate,
 };
 use ae_shell::{
-    CaretMove, ClickNavigation, InteractionError, InteractiveBrowser, ProcessLauncher,
-    ViewportRenderer, locate_renderer_binary,
+    CHILD_OOPIF_HTML, CHILD_OOPIF_RECOVERED_HTML, CHILD_OOPIF_URL, CaretMove, ClickNavigation,
+    InteractionError, InteractiveBrowser, ProcessLauncher, ROOT_PAGE_HTML, ROOT_PAGE_URL,
+    SECOND_SITE_HTML, SECOND_SITE_URL, ViewportRenderer, locate_renderer_binary,
 };
 use ae_shell_headless::net_loader::NetworkPolicy;
 use ae_shell_headless::progressive::{
@@ -60,6 +66,8 @@ const BUILD_COMMIT: &str = match option_env!("AE_BUILD_COMMIT") {
     None => "preview",
 };
 const MAX_CLOSED_TABS: usize = 16;
+/// Bound on retained host rejections reported at session end.
+const MAX_HOST_ERRORS: usize = 8;
 
 /// Initial tab target passed on the CLI or from app launch.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -257,6 +265,9 @@ struct Tab {
     /// Stable monotonic tab identifier (`aux-engine/trace@1` `tab_id`).
     id: u64,
     browser: InteractiveBrowser,
+    /// The tab's whole page lifecycle, in `ae_embed::host` terms: view handle,
+    /// surface generation, frame leases, and input delivery.
+    page: HostPage,
     /// Per-tab single-winner navigation coordinator (history preservation,
     /// typed failures, and non-idempotent POST retry protection).
     nav: NavigationCoordinator,
@@ -292,6 +303,7 @@ impl Tab {
     fn new(
         id: u64,
         mut browser: InteractiveBrowser,
+        page: HostPage,
         url: String,
         base_dir: Option<PathBuf>,
         initial_failure: Option<NavigationFailure>,
@@ -316,6 +328,7 @@ impl Tab {
         Self {
             id,
             browser,
+            page,
             nav,
             url,
             pending_reload_url,
@@ -335,7 +348,12 @@ impl Tab {
         }
     }
 
-    fn new_progressive_http(id: u64, mut browser: InteractiveBrowser, url: String) -> Self {
+    fn new_progressive_http(
+        id: u64,
+        mut browser: InteractiveBrowser,
+        page: HostPage,
+        url: String,
+    ) -> Self {
         let mut nav = NavigationCoordinator::new(id);
         let subresource_cache = SharedSubresourceCache::new();
         browser.set_subresource_cache(subresource_cache.clone());
@@ -365,6 +383,7 @@ impl Tab {
         Self {
             id,
             browser,
+            page,
             nav,
             url,
             pending_reload_url: None,
@@ -467,6 +486,43 @@ impl Tab {
     }
 }
 
+/// One click as the page path saw it (live-replay instrumentation).
+#[derive(Debug, Clone)]
+struct ClickProbe {
+    page_point: (f64, f64),
+    hit_tag: Option<String>,
+    hit_id: Option<String>,
+    frame_id: ae_base::FrameId,
+    bounds: Option<ae_shell::A11yBounds>,
+    focus_id: Option<String>,
+}
+
+/// One focus stop as the page path saw it (live-replay instrumentation).
+#[derive(Debug, Clone)]
+struct FocusProbe {
+    element: Option<String>,
+    frame_id: ae_base::FrameId,
+}
+
+/// Live-replay instrumentation carried by a [`Session`].
+///
+/// `None` for the plain `window` command, so the browser path pays one
+/// `Option` check per present and nothing else.
+#[derive(Debug, Default)]
+struct Probe {
+    /// Uploaded present duration of every present, in microseconds.
+    frames_us: std::cell::RefCell<Vec<u64>>,
+    /// Presents that reached the window (a non-zero upload).
+    frames_uploaded: std::cell::Cell<u64>,
+    /// Raw `locationInWindow` of the last handled mouse-down. `AppKit` may
+    /// round a synthesized location through screen coordinates; the caller
+    /// calibrates its posted points against this and reports the offset.
+    last_content_point: std::cell::Cell<Option<(f64, f64)>>,
+    last_click: std::cell::RefCell<Option<ClickProbe>>,
+    last_focus: std::cell::RefCell<Option<FocusProbe>>,
+}
+
+/// Per-run counters and status, shared with the receipt.
 #[derive(Debug, Default)]
 struct Counters {
     refused_chars: u64,
@@ -475,6 +531,25 @@ struct Counters {
     navigation_failures: Vec<String>,
     journey_steps: u64,
     journey_log: Vec<String>,
+    /// Surface lifecycle counts. Every bind has a detach; a leak shows as a
+    /// positive difference at session end.
+    surfaces_attached: u64,
+    surfaces_reattached: u64,
+    surfaces_suspended: u64,
+    surfaces_detached: u64,
+    /// Frames the host accepted, presented, and refused as stale.
+    frames_submitted: u64,
+    frames_presented: u64,
+    frames_stale: u64,
+    frames_coalesced: u64,
+    /// Host rejections turned into values instead of panics.
+    host_errors: u64,
+    /// Input events delivered through the host contract.
+    inputs_delivered: u64,
+    pointer_captures: u64,
+    /// Views revoked by tab close / tab replace.
+    views_closed: u64,
+    views_replaced: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -594,6 +669,12 @@ struct Session {
     next_presented_frame_id: u64,
     /// Set by `Cmd+Q` / closing last tab.
     should_close: bool,
+    /// Host rejections, newest last, bounded.
+    host_errors: Vec<String>,
+    /// Layer count and stale-frame count sampled at teardown.
+    surface_counters: Option<(usize, u64)>,
+    /// Live-replay instrumentation, present only in `replay --window`.
+    probe: Option<Probe>,
 }
 
 impl Session {
@@ -845,6 +926,7 @@ impl Session {
 
     fn present(&mut self, window: &mut Window) -> Result<(), String> {
         self.sync_tab_pacers();
+        self.sync_tab_surfaces(window)?;
         if !self.visibility.should_paint() {
             self.active_mut().schedule.dirty_while_hidden = true;
             return Ok(());
@@ -896,14 +978,37 @@ impl Session {
         self.content_height.set(meta.content_height * zoom);
         self.animated.set(meta.has_active_animations);
 
+        // Host frame path: submit → layer copy (upload) → release → present. The
+        // bytes retire on the release, which happens only once the layer holds
+        // its own copy; the presented frame retires on the next present, so
+        // in-flight stays bounded and bytes always return to zero.
+        let frame = self.submit_host_frame(outcome);
         let present_started = Instant::now();
         let present_res = self.upload_present_outcome(window, outcome);
         if pacer_submitted && let Some(pacer) = self.active_mut().schedule.pacer.as_mut() {
             let _ = pacer.complete_frame();
         }
         let uploaded_px = present_res?;
+        self.active_mut().page.release_lease();
+        if let Some(frame) = frame {
+            match self.active_mut().page.present_frame(frame) {
+                Ok(()) => {
+                    self.counters.frames_presented =
+                        self.counters.frames_presented.saturating_add(1);
+                }
+                Err(error) => self.record_host_error("frame present", &error),
+            }
+        }
         let present_us = u64::try_from(present_started.elapsed().as_micros()).unwrap_or(u64::MAX);
         self.record_present_telemetry(outcome, uploaded_px, present_us, queue_depth);
+        if let Some(probe) = &self.probe {
+            probe.frames_us.borrow_mut().push(present_us);
+            if uploaded_px > 0 {
+                probe
+                    .frames_uploaded
+                    .set(probe.frames_uploaded.get().saturating_add(1));
+            }
+        }
         let tab_mut = self.active_mut();
         tab_mut.schedule.dirty_while_hidden = false;
         tab_mut.schedule.pending_damage = None;
@@ -958,33 +1063,103 @@ impl Session {
         }
     }
 
+    /// Submits the composed window buffer to the host as one frame.
+    ///
+    /// The document id and surface generation come from the host, so a frame
+    /// produced before a commit or for a superseded binding is refused rather
+    /// than shown against the wrong page. Returns the frame to present.
+    fn submit_host_frame(&mut self, outcome: PresentOutcome) -> Option<ae_embed::host::FrameId> {
+        let (width, height) = (self.present_buffer.width, self.present_buffer.height);
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let stride = usize::try_from(width).ok()?.saturating_mul(4);
+        let active = self.active;
+        let (bytes, damage, replaceable) = match outcome {
+            PresentOutcome::Unchanged => return None,
+            PresentOutcome::Full => (
+                &self.present_buffer.bgra,
+                vec![ae_embed::host::DamageRect::new(0, 0, width, height)],
+                false,
+            ),
+            PresentOutcome::Patch((x, y, w, h)) => (
+                &self.present_buffer.patch_scratch,
+                vec![ae_embed::host::DamageRect::new(
+                    x,
+                    y,
+                    w.min(width.saturating_sub(x)),
+                    h.min(height.saturating_sub(y)),
+                )],
+                true,
+            ),
+        };
+        let submitted = self.tabs.get_mut(active)?.page.submit_frame(
+            width,
+            height,
+            stride,
+            bytes,
+            &damage,
+            replaceable,
+        );
+        match submitted {
+            Ok(frame) => {
+                self.counters.frames_submitted = self.counters.frames_submitted.saturating_add(1);
+                frame
+            }
+            Err(error) => {
+                if error.is_frame_reject() {
+                    self.counters.frames_stale = self.counters.frames_stale.saturating_add(1);
+                }
+                self.record_host_error("frame submit", &error);
+                // A rejected frame still leaves the last presented one valid.
+                None
+            }
+        }
+    }
+
     fn upload_present_outcome(
         &self,
         window: &mut Window,
         outcome: PresentOutcome,
     ) -> Result<u64, String> {
+        let generation = self.active().page.surface_generation();
         match outcome {
             PresentOutcome::Unchanged => Ok(0),
             PresentOutcome::Full => {
-                window
-                    .present_bgra_opaque(
+                let presented = match generation {
+                    Some(generation) => window.present_surface_frame(
+                        generation,
                         &self.present_buffer.bgra,
                         self.present_buffer.width,
                         self.present_buffer.height,
-                    )
-                    .map_err(|error| error.to_string())?;
+                    ),
+                    None => window.present_bgra_opaque(
+                        &self.present_buffer.bgra,
+                        self.present_buffer.width,
+                        self.present_buffer.height,
+                    ),
+                };
+                presented.map_err(|error| error.to_string())?;
                 Ok(u64::from(self.present_buffer.width)
                     .saturating_mul(u64::from(self.present_buffer.height)))
             }
             PresentOutcome::Patch(rect_px) => {
-                window
-                    .present_bgra_opaque_patch(
+                let presented = match generation {
+                    Some(generation) => window.present_surface_patch(
+                        generation,
                         &self.present_buffer.patch_scratch,
                         rect_px,
                         self.present_buffer.width,
                         self.present_buffer.height,
-                    )
-                    .map_err(|error| error.to_string())?;
+                    ),
+                    None => window.present_bgra_opaque_patch(
+                        &self.present_buffer.patch_scratch,
+                        rect_px,
+                        self.present_buffer.width,
+                        self.present_buffer.height,
+                    ),
+                };
+                presented.map_err(|error| error.to_string())?;
                 Ok(u64::from(rect_px.2).saturating_mul(u64::from(rect_px.3)))
             }
         }
@@ -1030,6 +1205,160 @@ impl Session {
         }
     }
 
+    /// Records a host rejection as a value on the status line and the receipt.
+    fn record_host_error(&mut self, what: &str, error: &ae_embed::host::HostError) {
+        self.record_host_error_msg(&format!("{what}: {error}"));
+    }
+
+    /// Records an already-formatted host-side rejection.
+    fn record_host_error_msg(&mut self, message: &str) {
+        self.host_errors.push(message.to_owned());
+        if self.host_errors.len() > MAX_HOST_ERRORS {
+            let _ = self.host_errors.remove(0);
+        }
+        if self.counters.host_errors == 0 {
+            self.status = truncate(message, 64);
+        }
+        self.counters.host_errors = self.counters.host_errors.saturating_add(1);
+    }
+
+    /// Opens a composition (when none is live) and records the marked text.
+    fn record_host_marked_text(&mut self, text: &str) {
+        let tab = self.active_mut();
+        match tab.page.ime_update(text) {
+            Ok(_) => {}
+            Err(ae_embed::host::HostError::Input(ae_embed::host::InputReject::NoComposition)) => {
+                let _ = tab.page.ime_start();
+                let _ = tab.page.ime_update(text);
+            }
+            Err(error) => self.record_host_error("ime preedit", &error),
+        }
+    }
+
+    /// Binds or re-wakes the surface of tab `idx` from the live window geometry.
+    ///
+    /// The descriptor is built by `ae-appkit` from `backingScaleFactor` and the
+    /// content rect in points; `ae-embed` mints the generation and `ae-appkit`
+    /// keys the layer table by it.
+    fn attach_tab_surface(&mut self, idx: usize, window: &mut Window) -> Result<(), String> {
+        let descriptor = window
+            .surface_descriptor(
+                ae_embed::host::ColourSpace::Srgb,
+                self.visibility.should_paint(),
+            )
+            .map_err(|error| error.to_string())?;
+        let Some(page) = self.tabs.get(idx).map(|tab| &tab.page) else {
+            return Ok(());
+        };
+        let previous = page.surface_generation();
+        if page.surface_state() == "active" {
+            return Ok(());
+        }
+        let reviving = previous.is_some() && page.surface_state() == "suspended";
+        if reviving {
+            self.counters.surfaces_reattached = self.counters.surfaces_reattached.saturating_add(1);
+        } else {
+            self.counters.surfaces_attached = self.counters.surfaces_attached.saturating_add(1);
+        }
+        let bound = match self.tabs.get_mut(idx) {
+            Some(tab) if reviving => tab.page.reattach_surface(descriptor),
+            Some(tab) => tab.page.bind_surface(descriptor),
+            None => return Ok(()),
+        };
+        let generation = match bound {
+            Ok(generation) => generation,
+            Err(error) => {
+                self.record_host_error("surface attach", &error);
+                return Ok(());
+            }
+        };
+        let installed = match previous {
+            Some(from) if reviving => window.reattach_surface(from, generation, descriptor),
+            _ => window.install_surface(generation, descriptor),
+        };
+        match installed {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                if let Some(tab) = self.tabs.get_mut(idx) {
+                    let _ = tab.page.detach_surface();
+                }
+                Err(error.to_string())
+            }
+        }
+    }
+
+    /// Puts the surface of tab `idx` to sleep (occluded, ordered out, background).
+    fn suspend_tab_surface(&mut self, idx: usize, window: &mut Window) {
+        let Some(page) = self.tabs.get(idx).map(|tab| &tab.page) else {
+            return;
+        };
+        if page.surface_state() != "active" {
+            return;
+        }
+        let generation = page.surface_generation();
+        let suspended = match self.tabs.get_mut(idx) {
+            Some(tab) => tab.page.suspend_surface(),
+            None => return,
+        };
+        match suspended {
+            Ok(()) => {
+                self.counters.surfaces_suspended =
+                    self.counters.surfaces_suspended.saturating_add(1);
+                if let Some(generation) = generation
+                    && let Err(error) = window.suspend_surface(generation)
+                {
+                    self.record_host_error_msg(&error.to_string());
+                    if let Some(tab) = self.tabs.get_mut(idx) {
+                        let _ = tab.page.detach_surface();
+                    }
+                }
+            }
+            Err(error) => self.record_host_error("surface suspend", &error),
+        }
+    }
+
+    /// Drops the surface of tab `idx` for good (tab close, tab replace).
+    fn detach_tab_surface(&mut self, idx: usize, window: &mut Window) {
+        let Some(generation) = self
+            .tabs
+            .get(idx)
+            .and_then(|tab| tab.page.surface_generation())
+        else {
+            return;
+        };
+        if let Some(tab) = self.tabs.get_mut(idx)
+            && tab.page.detach_surface().is_ok()
+        {
+            self.counters.surfaces_detached = self.counters.surfaces_detached.saturating_add(1);
+        }
+        if let Err(error) = window.detach_surface(generation) {
+            self.record_host_error_msg(&error.to_string());
+        }
+    }
+
+    /// Keeps exactly one awake surface: the active tab's, and only while the
+    /// window paints. Idempotent, so every present can call it.
+    fn sync_tab_surfaces(&mut self, window: &mut Window) -> Result<(), String> {
+        let active = self.active;
+        let want_awake = self.visibility.should_paint();
+        let states: Vec<(usize, &str)> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(idx, tab)| (idx, tab.page.surface_state()))
+            .collect();
+        for (idx, state) in states {
+            let awake = state == "active";
+            let target = idx == active && want_awake;
+            if target && !awake {
+                self.attach_tab_surface(idx, window)?;
+            } else if !target && awake {
+                self.suspend_tab_surface(idx, window);
+            }
+        }
+        Ok(())
+    }
+
     fn sync_tab_pacers(&mut self) {
         let active_idx = self.active;
         let active_vis = map_pacer_visibility(self.visibility);
@@ -1051,10 +1380,37 @@ impl Session {
 
     fn sync_window_title(&mut self, window: &mut Window) {
         let title = format!("{} — Aux Engine Preview", self.active().title());
+
         if title != self.last_window_title {
             let _ = window.set_title(&title);
             self.last_window_title = title;
         }
+    }
+
+    /// Appearance notice forwarded to every tab's host.
+    fn appearance_notice(&self) -> ae_embed::host::AppearanceNotice {
+        ae_embed::host::AppearanceNotice {
+            dark: self.theme == ThemeMode::Dark,
+            accent: String::new(),
+            translucent: true,
+            auto_dark: !self.theme_locked,
+        }
+    }
+
+    /// Closes every tab view and detaches every surface at session end.
+    fn teardown_host_views(&mut self, window: &mut Window) {
+        for tab in &mut self.tabs {
+            let generation = tab.page.surface_generation();
+            if tab.page.close().is_ok() {
+                self.counters.views_closed = self.counters.views_closed.saturating_add(1);
+            }
+            if let Some(generation) = generation
+                && window.detach_surface(generation).is_ok()
+            {
+                self.counters.surfaces_detached = self.counters.surfaces_detached.saturating_add(1);
+            }
+        }
+        self.surface_counters = window.surface_counters().ok();
     }
 
     fn ensure_active_tab_visible(&mut self) {
@@ -1230,13 +1586,10 @@ impl Session {
             self.page_height_pts(),
         )?;
         let tab_id = self.alloc_tab_id();
-        self.tabs.push(Tab::new(
-            tab_id,
-            browser,
-            "about:newtab".to_owned(),
-            None,
-            None,
-        ));
+        let page = HostPage::open(false).map_err(|error| error.to_string())?;
+        let mut tab = Tab::new(tab_id, browser, page, "about:newtab".to_owned(), None, None);
+        let _ = tab.page.navigate_html("about:newtab", &html);
+        self.tabs.push(tab);
         self.active = self.tabs.len().saturating_sub(1);
         self.focus = InputFocus::Omnibox;
         self.omnibox.focus_and_select_all("");
@@ -1265,7 +1618,8 @@ impl Session {
             self.page_height_pts(),
         )?;
         let tab_id = self.alloc_tab_id();
-        let mut tab = Tab::new(tab_id, browser, "about:newtab".to_owned(), None, None);
+        let page = HostPage::open(false).map_err(|error| error.to_string())?;
+        let mut tab = Tab::new(tab_id, browser, page, "about:newtab".to_owned(), None, None);
         tab.replace_placeholder_history = true;
         self.tabs.push(tab);
         self.active = self.tabs.len().saturating_sub(1);
@@ -1296,6 +1650,33 @@ impl Session {
         let closed_url = RedactedUrl::from_raw(&tab.url);
         let cancelled = tab.cancel_pending_nav("tab_closed");
         tab.nav.mark_tab_closed();
+        // Surface first (the view's surface is revoked by `close`), then the
+        // view itself: both revocations are values, neither panics.
+        self.detach_tab_surface(index, window);
+        match tab.page.close() {
+            Ok(()) => self.counters.views_closed = self.counters.views_closed.saturating_add(1),
+            Err(error) => self.record_host_error("view close", &error),
+        }
+        // Revoke the tab's view and surface: every handle the executor and the
+        // layer held stops matching, and pending frames retire. The tab is
+        // still in place here so the helper can reach its page.
+        {
+            let page = &mut tab.page;
+            let generation = page.surface_generation();
+            match page.close() {
+                Ok(()) => self.counters.views_closed = self.counters.views_closed.saturating_add(1),
+                Err(error) => self.record_host_error("view close", &error),
+            }
+            if let Some(generation) = generation {
+                match window.detach_surface(generation) {
+                    Ok(()) => {
+                        self.counters.surfaces_detached =
+                            self.counters.surfaces_detached.saturating_add(1);
+                    }
+                    Err(error) => self.record_host_error_msg(&error.to_string()),
+                }
+            }
+        }
         if self.trace.is_some() {
             if let Some((token, pending_url)) = cancelled {
                 let mut cancel_ids = pre_close_ids;
@@ -1343,13 +1724,17 @@ impl Session {
             self.page_height_pts(),
         )?;
         let tab_id = self.alloc_tab_id();
-        self.tabs.push(Tab::new(
+        let page = HostPage::open(false).map_err(|error| error.to_string())?;
+        let mut tab = Tab::new(
             tab_id,
             browser,
+            page,
             "about:newtab".to_owned(),
             closed.base_dir,
             None,
-        ));
+        );
+        let _ = tab.page.navigate_html("about:newtab", &html);
+        self.tabs.push(tab);
         self.active = self.tabs.len().saturating_sub(1);
         self.ensure_active_tab_visible();
         if self.trace.is_some() {
@@ -1369,16 +1754,24 @@ impl Session {
             "about:aux" => about_page_html(APP_VERSION, BUILD_COMMIT, self.theme),
             _ => new_tab_html(self.theme, BUILD_COMMIT),
         };
+        let host_failure = {
+            let tab = self.active_mut();
+            let token = tab
+                .nav
+                .begin(url, NavigationMethod::Get)
+                .map_err(|error| error.to_string())?;
+            tab.last_request_id = Some(token.request_id);
+            tab.browser
+                .navigate_root(url, &html)
+                .map_err(|error| error.to_string())?;
+            let failure = tab.page.navigate_html(url, &html).err();
+            let _ = tab.nav.commit(token, url, 200, NavigationMethod::Get);
+            failure
+        };
+        if let Some(error) = host_failure {
+            self.record_host_error("navigate", &error);
+        }
         let tab = self.active_mut();
-        let token = tab
-            .nav
-            .begin(url, NavigationMethod::Get)
-            .map_err(|error| error.to_string())?;
-        tab.last_request_id = Some(token.request_id);
-        tab.browser
-            .navigate_root(url, &html)
-            .map_err(|error| error.to_string())?;
-        let _ = tab.nav.commit(token, url, 200, NavigationMethod::Get);
         url.clone_into(&mut tab.url);
         tab.pending_reload_url = None;
         tab.base_dir = None;
@@ -1409,9 +1802,11 @@ impl Session {
     ) {
         let summary = failure.to_string();
         let html = error_page_html(target_url, &summary, self.theme);
+        let mut host_failure = None;
         if let Some(tab) = self.tabs.get_mut(tab_idx) {
             tab.progressive = None;
             let _ = tab.browser.navigate_root("about:error", &html);
+            host_failure = tab.page.navigate_html("about:error", &html).err();
             target_url.clone_into(&mut tab.url);
             tab.pending_reload_url = Some(target_url.to_owned());
             tab.crashed = false;
@@ -1432,6 +1827,9 @@ impl Session {
                 );
             }
         }
+        if let Some(error) = host_failure {
+            self.record_host_error("navigate", &error);
+        }
         if tab_idx == self.active {
             self.status = truncate(&summary, 64);
         }
@@ -1446,6 +1844,9 @@ impl Session {
     ) {
         let reason = failure.to_string();
         let html = crash_page_html(url, &reason, self.theme);
+        let mut replaced_ok = false;
+        let mut replaced_err = None;
+        let mut navigated_err = None;
         if let Ok(fresh) = new_browser(
             &self.launcher,
             "about:crash",
@@ -1458,6 +1859,13 @@ impl Session {
             tab.progressive = None;
             let old = std::mem::replace(&mut tab.browser, fresh);
             let _ = old.shutdown();
+            // The surface belonged to the old view: revoke the old generation,
+            // keep this view's slot, then install the crash page.
+            let replaced = tab.page.replace();
+            let navigated = tab.page.navigate_html("about:crash", &html);
+            replaced_ok = replaced.is_ok();
+            replaced_err = replaced.err();
+            navigated_err = navigated.err();
             url.clone_into(&mut tab.url);
             tab.pending_reload_url = Some(url.to_owned());
             tab.crashed = true;
@@ -1477,6 +1885,15 @@ impl Session {
                     },
                 );
             }
+        }
+        if replaced_ok {
+            self.counters.views_replaced = self.counters.views_replaced.saturating_add(1);
+        }
+        if let Some(error) = replaced_err {
+            self.record_host_error("view replace", &error);
+        }
+        if let Some(error) = navigated_err {
+            self.record_host_error("navigate", &error);
         }
         if tab_idx == self.active {
             self.status = truncate(&reason, 64);
@@ -1932,6 +2349,7 @@ impl Session {
             self.find_matches = FindMatches::default();
         }
         let final_url = ready.final_url.clone();
+        let mut host_failure = None;
         match tab.browser.navigate_root_preloaded(
             &ready.final_url,
             &ready.html,
@@ -1949,6 +2367,9 @@ impl Session {
                     self.record_stale_discard(ready.token, &final_url);
                     return false;
                 }
+                // Same document the browser just installed, same URL: the host
+                // owns the document id every frame will carry from here.
+                host_failure = tab.page.navigate_html(&final_url, &ready.html).err();
                 if let Some(prog) = tab.progressive.as_mut()
                     && prog.token == ready.token
                 {
@@ -1989,13 +2410,24 @@ impl Session {
                 self.handle_navigation_failure_in_tab(idx, &failure);
             }
         }
+        if let Some(error) = host_failure {
+            self.record_host_error("navigate", &error);
+        }
         true
     }
 
     fn navigate_active_to(&mut self, navigation: ClickNavigation) -> Result<(), InteractionError> {
+        let failure = {
+            let tab = self.active_mut();
+            tab.browser.navigate(navigation)?;
+            tab.url = tab.browser.current_url();
+            let url = tab.url.clone();
+            tab.page.navigate(&url).err()
+        };
+        if let Some(error) = failure {
+            self.record_host_error("navigate", &error);
+        }
         let tab = self.active_mut();
-        tab.browser.navigate(navigation)?;
-        tab.url = tab.browser.current_url();
         tab.pending_reload_url = None;
         tab.base_dir = base_dir_for_url(&tab.url);
         tab.crashed = false;
@@ -2024,12 +2456,14 @@ impl Session {
         self.find_matches = FindMatches::default();
         let tab = self.active_mut();
         let was_error_page = tab.pending_reload_url.is_some() || tab.crashed;
+        let mut back_failure = None;
         match tab.browser.go_back() {
             Ok((restored, _, _)) => {
                 let delta = if was_error_page { 0 } else { -1 };
                 if let Ok(Some(committed)) = tab.nav.traverse_history(delta) {
                     tab.last_request_id = Some(committed.token.request_id);
                 }
+                back_failure = tab.page.back().err();
                 tab.url = tab.browser.current_url();
                 tab.pending_reload_url = None;
                 tab.base_dir = base_dir_for_url(&tab.url);
@@ -2052,6 +2486,9 @@ impl Session {
             }
             Err(error) => self.status = truncate(&format!("back: {error}"), 64),
         }
+        if let Some(error) = back_failure {
+            self.record_host_error("back", &error);
+        }
         self.present(window)
     }
 
@@ -2059,11 +2496,13 @@ impl Session {
         let _ = self.cancel_active_pending_nav("superseded");
         self.find_matches = FindMatches::default();
         let tab = self.active_mut();
+        let mut forward_failure = None;
         match tab.browser.go_forward() {
             Ok((restored, _, _)) => {
                 if let Ok(Some(committed)) = tab.nav.traverse_history(1) {
                     tab.last_request_id = Some(committed.token.request_id);
                 }
+                forward_failure = tab.page.forward().err();
                 tab.url = tab.browser.current_url();
                 tab.pending_reload_url = None;
                 tab.base_dir = base_dir_for_url(&tab.url);
@@ -2085,6 +2524,9 @@ impl Session {
                 }
             }
             Err(error) => self.status = truncate(&format!("forward: {error}"), 64),
+        }
+        if let Some(error) = forward_failure {
+            self.record_host_error("forward", &error);
         }
         self.present(window)
     }
@@ -2357,7 +2799,51 @@ impl Session {
         if outcome.selection_changed || outcome.hit.element.is_some() {
             self.active_mut().invalidate_cache();
         }
+        // The hit target the engine just produced is a node slot, which is
+        // exactly what the host's `HitTarget` names: the pointer event goes
+        // through the contract, not through the document.
+        if let Some(slot) = outcome.hit.element {
+            let target = ae_embed::host::HitTarget::new(slot.raw_index(), slot.generation());
+            let zoom_x = lx.round();
+            let zoom_y = ly.round();
+            #[allow(clippy::cast_possible_truncation)]
+            let (px, py) = (zoom_x as i32, zoom_y as i32);
+            match self.active_mut().page.pointer_down(target, px, py) {
+                Ok(report) => {
+                    self.counters.inputs_delivered =
+                        self.counters.inputs_delivered.saturating_add(1);
+                    if report.capture_held {
+                        self.counters.pointer_captures =
+                            self.counters.pointer_captures.saturating_add(1);
+                    }
+                }
+                Err(error) => self.record_host_error("pointer down", &error),
+            }
+            let _ = &self.active;
+        }
+        if let Some(probe) = &self.probe {
+            let focus_id = self.active().browser.focused_dom_id().ok().flatten();
+            *probe.last_click.borrow_mut() = Some(ClickProbe {
+                page_point: (f64::from(lx), f64::from(ly)),
+                hit_tag: outcome.hit.tag_name.clone(),
+                hit_id: outcome.hit.element_id.clone(),
+                frame_id: outcome.hit.frame_id,
+                bounds: outcome.hit.bounds_in_root,
+                focus_id,
+            });
+        }
         self.present(window)
+    }
+
+    /// Records the focus stop an interaction just produced, when probed.
+    fn record_focus_probe(&self) {
+        let Some(probe) = &self.probe else {
+            return;
+        };
+        let browser = &self.active().browser;
+        let element = browser.focused_dom_id().ok().flatten();
+        let frame_id = browser.focused_target().frame_id;
+        *probe.last_focus.borrow_mut() = Some(FocusProbe { element, frame_id });
     }
 
     fn handle_page_pointer_move(
@@ -2921,6 +3407,10 @@ impl Session {
                     .ime_preedit_in_focused(text, selection_utf16)
                     .is_ok()
                 {
+                    // Marked text ownership is the composition's, not the
+                    // page's: the host records the same marked string, and an
+                    // `ImeStart` is opened when none is active yet.
+                    self.record_host_marked_text(text);
                     self.active_mut().invalidate_cache();
                     return self.present(window);
                 }
@@ -2961,6 +3451,7 @@ impl Session {
                     .ime_commit_in_focused(Some(text))
                     .is_ok()
                 {
+                    let _ = self.active_mut().page.ime_commit();
                     self.active_mut().invalidate_cache();
                     return self.present(window);
                 }
@@ -3005,6 +3496,7 @@ impl Session {
                     .ime_cancel_in_focused()
                     .unwrap_or(false)
                 {
+                    let _ = self.active_mut().page.ime_cancel();
                     self.active_mut().invalidate_cache();
                     return self.present(window);
                 }
@@ -3194,6 +3686,7 @@ impl Session {
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)]
     fn handle_page_key(
         &mut self,
         text: &str,
@@ -3292,10 +3785,29 @@ impl Session {
                 .type_into_focused(&printable)
                 .is_ok()
         {
+            // Printable text is the host's `Text` event; the modifiers travel
+            // with non-printing keys only.
+            match self.active_mut().page.text(&printable) {
+                Ok(_) => {
+                    self.counters.inputs_delivered =
+                        self.counters.inputs_delivered.saturating_add(1);
+                }
+                Err(error) => self.record_host_error("text", &error),
+            }
             self.active_mut().invalidate_cache();
             return self.present(window);
         }
 
+        if let Some(name) = host_key_name(key_code) {
+            let host_mods = host_modifiers(modifiers);
+            match self.active_mut().page.key(name, host_mods) {
+                Ok(_) => {
+                    self.counters.inputs_delivered =
+                        self.counters.inputs_delivered.saturating_add(1);
+                }
+                Err(error) => self.record_host_error("key", &error),
+            }
+        }
         self.handle_page_scroll_key(key_code, modifiers, window)
     }
 
@@ -3404,7 +3916,37 @@ impl Session {
             .map_err(|error| error.to_string())?;
         self.active_mut().invalidate_cache();
         self.ensure_active_tab_visible();
+        self.resize_active_surface(window)?;
         self.present(window)
+    }
+
+    /// Re-binds the active surface at the new content geometry.
+    ///
+    /// The host mints a new generation, so a frame produced for the old extent
+    /// is rejected as stale instead of stretched over the new one.
+    fn resize_active_surface(&mut self, window: &mut Window) -> Result<(), String> {
+        let Some(previous) = self.active().page.surface_generation() else {
+            return Ok(());
+        };
+        let descriptor = window
+            .surface_descriptor(
+                ae_embed::host::ColourSpace::Srgb,
+                self.visibility.should_paint(),
+            )
+            .map_err(|error| error.to_string())?;
+        let tab = self.active_mut();
+        match tab.page.resize_surface(descriptor) {
+            Ok(generation) => {
+                self.counters.surfaces_attached = self.counters.surfaces_attached.saturating_add(1);
+                window
+                    .resize_surface(previous, generation, descriptor)
+                    .map_err(|error| error.to_string())
+            }
+            Err(error) => {
+                self.record_host_error("surface resize", &error);
+                Ok(())
+            }
+        }
     }
 }
 
@@ -4392,7 +4934,10 @@ fn open_initial_tabs(
                 let base_dir = path.parent().map(Path::to_path_buf);
                 let browser =
                     new_browser(launcher, &url, &html, base_dir.clone(), width, page_height)?;
-                tabs.push(Tab::new(tab_id, browser, url, base_dir, None));
+                let page = HostPage::open(false).map_err(|error| error.to_string())?;
+                let mut tab = Tab::new(tab_id, browser, page, url.clone(), base_dir, None);
+                let _ = tab.page.navigate_html(&url, &html);
+                tabs.push(tab);
             }
             LaunchTarget::Url(url) => {
                 let placeholder = "<!doctype html><html><body style=\"margin:0;background:#ffffff\"></body></html>";
@@ -4404,19 +4949,23 @@ fn open_initial_tabs(
                     width,
                     page_height,
                 )?;
-                tabs.push(Tab::new_progressive_http(tab_id, browser, url.clone()));
+                let page = HostPage::open(false).map_err(|error| error.to_string())?;
+                tabs.push(Tab::new_progressive_http(
+                    tab_id,
+                    browser,
+                    page,
+                    url.clone(),
+                ));
             }
             LaunchTarget::NewTab => {
                 let html = new_tab_html(theme, BUILD_COMMIT);
                 let browser =
                     new_browser(launcher, "about:newtab", &html, None, width, page_height)?;
-                tabs.push(Tab::new(
-                    tab_id,
-                    browser,
-                    "about:newtab".to_owned(),
-                    None,
-                    None,
-                ));
+                let page = HostPage::open(false).map_err(|error| error.to_string())?;
+                let mut tab =
+                    Tab::new(tab_id, browser, page, "about:newtab".to_owned(), None, None);
+                let _ = tab.page.navigate_html("about:newtab", &html);
+                tabs.push(tab);
             }
         }
     }
@@ -4538,6 +5087,9 @@ fn build_session(
         last_input_event_id: None,
         next_presented_frame_id: 1,
         should_close: false,
+        host_errors: Vec::new(),
+        surface_counters: None,
+        probe: None,
     }
 }
 
@@ -4596,6 +5148,7 @@ impl JourneyRunner {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn step(
         &mut self,
         session: &mut Session,
@@ -4657,7 +5210,90 @@ impl JourneyRunner {
                 let _ = handle.request_close();
                 Ok(())
             }
+            JourneyStep::OpenTab(url) => {
+                session.open_url_in_new_tab(&url, handle)?;
+                self.advance(session, &format!("open_tab:{}", session.tabs.len()));
+                Ok(())
+            }
+            JourneyStep::CloseTab => {
+                let before = session.tabs.len();
+                session.close_tab(session.active, handle)?;
+                self.advance(
+                    session,
+                    &format!("close_tab:{before}->{}", session.tabs.len()),
+                );
+                Ok(())
+            }
+            JourneyStep::Resize(width, height) => {
+                session.resize(width, height, handle)?;
+                self.advance(session, &format!("resize:{width}x{height}"));
+                Ok(())
+            }
+            JourneyStep::AttachCycles(count) => {
+                self.step_attach_cycles(count, session, handle)?;
+                Ok(())
+            }
+            JourneyStep::AssertHostClean => {
+                let (layers, _) = handle
+                    .surface_counters()
+                    .map_err(|error| error.to_string())?;
+                let in_flight: usize = session
+                    .tabs
+                    .iter()
+                    .map(|tab| tab.page.frames_in_flight())
+                    .sum();
+                let bytes: usize = session
+                    .tabs
+                    .iter()
+                    .map(|tab| tab.page.frame_bytes_in_flight())
+                    .sum();
+                if layers > session.tabs.len() || in_flight > 0 || bytes > 0 {
+                    return Err(format!(
+                        "assert_host_clean failed: layers={layers} tabs={} in_flight={in_flight} bytes={bytes}",
+                        session.tabs.len()
+                    ));
+                }
+                self.advance(session, &format!("assert_host_clean:layers={layers}"));
+                Ok(())
+            }
         }
+    }
+
+    /// Suspends and re-attaches the active surface `count` times and records
+    /// the layer and lease accounting after each half-cycle.
+    fn step_attach_cycles(
+        &mut self,
+        count: u32,
+        session: &mut Session,
+        handle: &mut Window,
+    ) -> Result<(), String> {
+        let (layers_before, _) = handle
+            .surface_counters()
+            .map_err(|error| error.to_string())?;
+        let started = Instant::now();
+        for cycle in 0..count {
+            session.suspend_tab_surface(session.active, handle);
+            session.attach_tab_surface(session.active, handle)?;
+            if session.active().page.frames_in_flight() > 0 {
+                return Err(format!(
+                    "cycle {cycle}: frame still in flight after reattach"
+                ));
+            }
+        }
+        let (layers_after, _) = handle
+            .surface_counters()
+            .map_err(|error| error.to_string())?;
+        if layers_after > layers_before {
+            return Err(format!(
+                "attach cycles leaked layers: {layers_before} -> {layers_after}"
+            ));
+        }
+        let elapsed_ms = started.elapsed().as_millis();
+        self.advance(
+            session,
+            &format!("attach_cycles:{count}:layers={layers_after}:{elapsed_ms}ms"),
+        );
+        Ok(())
     }
 
     fn step_wait(&mut self, step: &JourneyStep, session: &mut Session) -> Result<(), String> {
@@ -4780,6 +5416,7 @@ impl JourneyRunner {
                     unmodified,
                     key_code,
                     modifiers,
+                    at: None,
                 };
                 let _ = handle_rich_event(session, event, handle, pending_scroll)?;
                 self.advance(session, &format!("key:{key_code:?}"));
@@ -4799,6 +5436,7 @@ impl JourneyRunner {
                         dx: 0.0,
                         dy,
                         modifiers: Modifiers::NONE,
+                        at: None,
                     },
                     handle,
                     pending_scroll,
@@ -5049,6 +5687,7 @@ fn dispatch_type_text(
             text: s.clone(),
             unmodified: s,
             modifiers: Modifiers::NONE,
+            at: None,
         };
         let _ = handle_rich_event(session, event, handle, pending_scroll)?;
     }
@@ -5114,6 +5753,7 @@ fn dispatch_right_click_link(
             button: MouseButton::Right,
             click_count: 1,
             modifiers: Modifiers::NONE,
+            at: None,
         },
         handle,
         pending_scroll,
@@ -5527,6 +6167,7 @@ fn dispatch_click(
             button: MouseButton::Left,
             click_count: 1,
             modifiers: Modifiers::NONE,
+            at: None,
         },
         handle,
         pending_scroll,
@@ -5537,6 +6178,7 @@ fn dispatch_click(
             point,
             button: MouseButton::Left,
             modifiers: Modifiers::NONE,
+            at: None,
         },
         handle,
         pending_scroll,
@@ -5641,6 +6283,7 @@ pub(crate) fn run(config: &WindowLaunchConfig) -> Result<String, String> {
     let mut session = session.borrow_mut();
     record_session_end_trace(&mut session, &pump_receipt);
     flush_session_cpu_trace(&mut session, backing_scale);
+    session.teardown_host_views(&mut window);
     Ok(format_receipt(&session, backing_scale, &pump_receipt))
 }
 
@@ -5842,6 +6485,9 @@ fn handle_pointer_rich_event(
             click_count,
             ..
         } => {
+            if let Some(probe) = &session.probe {
+                probe.last_content_point.set(Some((point.x, point.y)));
+            }
             session.active_mut().schedule.note_activity();
             let (x, y) = ae_appkit::content_point_to_css(point, total_h);
             if session.handle_context_menu_click(x, y, handle)? {
@@ -5937,9 +6583,11 @@ fn handle_rich_event(
             unmodified,
             key_code,
             modifiers,
+            ..
         } => {
             session.active_mut().schedule.note_activity();
             session.handle_key_down(&text, &unmodified, key_code, modifiers, handle)?;
+            session.record_focus_probe();
             Ok(EventDisposition::Handled)
         }
         RichEvent::ImePreedit {
@@ -5991,6 +6639,10 @@ fn handle_appearance_changed(
     };
     if new_theme != session.theme {
         session.theme = new_theme;
+        let notice = session.appearance_notice();
+        for tab in &mut session.tabs {
+            tab.page.set_appearance(notice.clone());
+        }
         if matches!(session.active().url.as_str(), "about:newtab" | "about:aux") {
             let url = session.active().url.clone();
             let _ = session.load_internal_page(&url);
@@ -6018,6 +6670,36 @@ fn handle_visibility_changed(
         }
     }
     Ok(())
+}
+
+/// `KeyboardEvent.key` value for a non-printing key, as the host expects it.
+fn host_key_name(key_code: KeyCode) -> Option<&'static str> {
+    match key_code {
+        KeyCode::Backspace => Some("Backspace"),
+        KeyCode::ForwardDelete => Some("Delete"),
+        KeyCode::Tab => Some("Tab"),
+        KeyCode::Enter => Some("Enter"),
+        KeyCode::Escape => Some("Escape"),
+        KeyCode::Left => Some("ArrowLeft"),
+        KeyCode::Right => Some("ArrowRight"),
+        KeyCode::Up => Some("ArrowUp"),
+        KeyCode::Down => Some("ArrowDown"),
+        KeyCode::Home => Some("Home"),
+        KeyCode::End => Some("End"),
+        KeyCode::PageUp => Some("PageUp"),
+        KeyCode::PageDown => Some("PageDown"),
+        KeyCode::Space | KeyCode::Character(_) | KeyCode::Unknown => None,
+    }
+}
+
+/// Host modifiers from `AppKit` modifier flags.
+fn host_modifiers(modifiers: Modifiers) -> ae_embed::host::Modifiers {
+    ae_embed::host::Modifiers {
+        shift: modifiers.shift(),
+        control: modifiers.control(),
+        alt: modifiers.option(),
+        meta: modifiers.command(),
+    }
 }
 
 fn map_visibility(visibility: Visibility) -> WindowVisibility {
@@ -6374,6 +7056,7 @@ fn run_scheduled_browser_tick(
     )
 }
 
+#[allow(clippy::too_many_lines)]
 fn format_receipt(
     session: &Session,
     backing_scale: f64,
@@ -6426,6 +7109,76 @@ fn format_receipt(
         format!("script_errors={script_errors}"),
         format!("backing_scale={backing_scale}"),
     ];
+    // Host contract counters. `frames_in_flight` and `frame_bytes_in_flight`
+    // must reach zero after teardown: a non-zero value is a leaked frame.
+    let (layers, stale_layers) = session.surface_counters.unwrap_or((0, 0));
+    let host_frames: usize = session
+        .tabs
+        .iter()
+        .map(|tab| tab.page.frames_in_flight())
+        .sum();
+    let host_bytes: usize = session
+        .tabs
+        .iter()
+        .map(|tab| tab.page.frame_bytes_in_flight())
+        .sum();
+    let host_errors: u64 = session
+        .tabs
+        .iter()
+        .map(|tab| tab.page.counters().errors)
+        .sum();
+    let host_stale: u64 = session
+        .tabs
+        .iter()
+        .map(|tab| tab.page.counters().stale)
+        .sum();
+    lines.push(format!(
+        "surfaces_attached={}",
+        session.counters.surfaces_attached
+    ));
+    lines.push(format!(
+        "surfaces_reattached={}",
+        session.counters.surfaces_reattached
+    ));
+    lines.push(format!(
+        "surfaces_suspended={}",
+        session.counters.surfaces_suspended
+    ));
+    lines.push(format!(
+        "surfaces_detached={}",
+        session.counters.surfaces_detached
+    ));
+    lines.push(format!(
+        "frames_submitted={}",
+        session.counters.frames_submitted
+    ));
+    lines.push(format!(
+        "frames_host_presented={}",
+        session.counters.frames_presented
+    ));
+    lines.push(format!(
+        "frames_coalesced={}",
+        session.counters.frames_coalesced
+    ));
+    lines.push(format!("frames_in_flight={host_frames}"));
+    lines.push(format!("frame_bytes_in_flight={host_bytes}"));
+    lines.push(format!("layers_live={layers}"));
+    lines.push(format!("stale_surface_frames={stale_layers}"));
+    lines.push(format!("views_closed={}", session.counters.views_closed));
+    lines.push(format!(
+        "views_replaced={}",
+        session.counters.views_replaced
+    ));
+    lines.push(format!("host_errors={host_errors}"));
+    lines.push(format!("host_stale={host_stale}"));
+    lines.push(format!(
+        "inputs_delivered={}",
+        session.counters.inputs_delivered
+    ));
+    lines.push(format!(
+        "host_error_log={}",
+        session.host_errors.join(" | ")
+    ));
     if session.counters.journey_steps > 0 {
         lines.push(format!("journey_steps={}", session.counters.journey_steps));
         lines.push(format!(
@@ -6447,6 +7200,1364 @@ fn pts_to_u32(value: f64) -> u32 {
         return 1;
     }
     (value.round().clamp(1.0, 16_384.0) as u32).max(1)
+}
+
+/// Names of the accessible landmarks the journey touches, in traversal order.
+const JOURNEY_LANDMARKS: [&str; 6] = [
+    "Workspace Search",
+    "Aux Interactive Shell",
+    "Notes Editor",
+    "Save Workspace",
+    "Partner Token",
+    "Apply Widget",
+];
+
+/// Width in CSS pixels of the band scanned around a focused element's border
+/// box when measuring whether the UA focus ring painted. The UA outline is 2px
+/// wide with zero offset, so 4px covers it with margin.
+const RING_BAND_PX: f32 = 4.0;
+
+/// `rgb(26, 115, 232)`, the UA `:focus-visible` outline colour.
+const FOCUS_RING_RGB: [u8; 3] = [26, 115, 232];
+
+/// Per-channel tolerance when matching UA focus-ring pixels (antialiasing and
+/// subpixel edges shift the exact value).
+const RING_TOLERANCE: u8 = 12;
+
+/// Hard cap on the ring scan area, so a pathological box never scans a whole
+/// frame per focus.
+const RING_SCAN_CAP: usize = 400_000;
+
+/// Pump slices to wait after posting events before reading the result. A
+/// posted event wakes the pump immediately, so three slices deliver a posted
+/// down/up pair with slack.
+const POST_WAIT_SLICES: u8 = 3;
+
+/// Pump slices without progress after which the journey declares itself stalled
+/// and fails the step it is on.
+const STALL_SLICES: u32 = 400;
+
+/// Hard wall-clock cap on a live replay.
+const LIVE_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// Page CSS point used to discover whether `AppKit` round-trips a synthesized
+/// `locationInWindow` unchanged. It sits on empty page background, so the click
+/// changes nothing.
+const CALIBRATION_POINT: (f64, f64) = (600.0, 300.0);
+
+/// Largest accepted calibration offset in points. Anything bigger means the
+/// posting path is not delivering the coordinates it was given.
+const CALIBRATION_LIMIT: f64 = 8.0;
+
+/// One click the journey posts.
+#[derive(Debug, Clone, Copy)]
+struct ClickPlan {
+    /// Page CSS pixel the click aims at.
+    css: (f64, f64),
+    /// Element `id` the click must land on.
+    expected_id: &'static str,
+    /// Whether the element is inside the cross-site child frame.
+    child: bool,
+}
+
+/// Where typed text must land and what it must produce.
+#[derive(Debug, Clone, Copy)]
+enum TypeTarget {
+    /// `#search`'s `value` must equal this.
+    SearchValue(&'static str),
+    /// The cross-site `#widget-input`'s `value` must equal this.
+    ChildValue(&'static str),
+    /// `#editor`'s text content must equal this.
+    NotesText(&'static str),
+}
+
+/// One `Tab` the journey posts, optionally followed by typing.
+#[derive(Debug, Clone, Copy)]
+struct TabPlan {
+    /// Element `id` that must take focus.
+    expected_id: &'static str,
+    /// Whether the element is inside the cross-site child frame.
+    child: bool,
+    /// Text to type after the focus is verified, and what it must produce.
+    then_type: Option<(&'static str, TypeTarget)>,
+}
+
+/// A posted action awaiting verification.
+#[derive(Debug, Clone, Copy)]
+enum Posted {
+    /// Post-synthesis calibration click, with the content point it posted.
+    Calibrate { content_point: (f64, f64) },
+    /// A page click.
+    Click {
+        index: u32,
+        plan: ClickPlan,
+        content_point: (f64, f64),
+    },
+    /// A `Tab` keypress.
+    Tab { index: u32, plan: TabPlan },
+    /// Typed text.
+    Text { target: TypeTarget },
+}
+
+/// One stage of the replay plan.
+#[derive(Debug, Clone)]
+enum Stage {
+    /// Post a click and verify where it landed.
+    Click { step: &'static str, plan: ClickPlan },
+    /// Post a `Tab` and verify focus.
+    Tab { step: &'static str, plan: TabPlan },
+    /// Post typed text and verify the live value.
+    Type {
+        step: &'static str,
+        text: &'static str,
+        target: TypeTarget,
+    },
+    /// Post a calibration click and adopt the measured posting offset.
+    Calibrate { step: &'static str },
+    /// Run a step body that does not go through the input queue.
+    Run {
+        step: &'static str,
+        body: fn(&mut LiveDriver) -> Result<String, String>,
+    },
+}
+
+/// Drives the canonical journey through a live native window.
+///
+/// The driver is the pump's schedule callback: every input step is a
+/// synthesized `NSEvent` posted into the application queue, and verification
+/// reads what the pump's classification actually delivered (the page hit test,
+/// the attached focus, the presented frame). Non-input steps run against the
+/// same live [`InteractiveBrowser`] the window is showing.
+struct LiveDriver {
+    window: Window,
+    session: Rc<RefCell<Session>>,
+    page_height: u32,
+    refresh_hz: u32,
+    window_number: usize,
+    location_offset: (f64, f64),
+    plan: Vec<Stage>,
+    position: usize,
+    posted: Option<Posted>,
+    wait: u8,
+    stalls: u32,
+    finished: bool,
+    current_step: Option<&'static str>,
+    step_notes: Vec<String>,
+    step_failures: Vec<String>,
+    steps: Vec<StepVerdict>,
+    clicks: Vec<ClickRecord>,
+    focuses: Vec<FocusRecord>,
+    a11y: Vec<A11yRecord>,
+    click_index: u32,
+    focus_index: u32,
+    click_points: std::collections::BTreeMap<String, (f64, f64)>,
+    isolation: IsolationVerdict,
+    bfcache: BfcacheVerdict,
+    startup_us: u64,
+    close_reason: String,
+    rss_start: Option<RssSample>,
+    rss_end: Option<RssSample>,
+    child_frame: Option<ae_base::FrameId>,
+    root_pid: Option<ae_base::ProcessId>,
+    events_handled: u64,
+    launcher_label: &'static str,
+}
+
+impl LiveDriver {
+    /// Runs `f` against the probe, when the session has one.
+    fn with_probe<R>(&self, f: impl FnOnce(&Probe) -> R) -> Option<R> {
+        let session = self.session.try_borrow().ok()?;
+        let probe = session.probe.as_ref()?;
+        Some(f(probe))
+    }
+
+    /// Posts one click as a mouse-down/mouse-up pair at `css` page pixels.
+    fn post_click(&mut self, css: (f64, f64)) -> Result<(f64, f64), String> {
+        let (total_h, chrome_h) = match self.session.try_borrow() {
+            Ok(session) => (f64::from(session.height), session.chrome_height_pts()),
+            Err(_) => return Err("session busy".to_owned()),
+        };
+        let content = (
+            css.0 + self.location_offset.0,
+            total_h - (chrome_h + css.1) + self.location_offset.1,
+        );
+        let point = ae_appkit::ContentPoint {
+            x: content.0,
+            y: content.1,
+        };
+        self.window
+            .post_mouse_event(ae_appkit::EVENT_TYPE_LEFT_MOUSE_DOWN, point, 1)
+            .map_err(|error| error.to_string())?;
+        self.window
+            .post_mouse_event(ae_appkit::EVENT_TYPE_LEFT_MOUSE_UP, point, 1)
+            .map_err(|error| error.to_string())?;
+        Ok(content)
+    }
+
+    /// Posts each character of `text` as its own key-down event, which is what
+    /// a keyboard produces; the pump classifies each one.
+    fn post_text(&mut self, text: &str) -> Result<(), String> {
+        for ch in text.chars() {
+            let mut buffer = [0_u8; 4];
+            let encoded = ch.encode_utf8(&mut buffer);
+            self.window
+                .post_key_down(encoded, key_code_for(ch))
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// Opens a step's assertion accumulator, closing the previous step when the
+    /// name changes (stages of one step keep accumulating).
+    fn begin_step(&mut self, step: &'static str) {
+        if self.current_step == Some(step) {
+            return;
+        }
+        self.flush_step();
+        self.current_step = Some(step);
+    }
+
+    /// Closes the current step into a verdict.
+    fn flush_step(&mut self) {
+        let Some(step) = self.current_step.take() else {
+            return;
+        };
+        let notes = std::mem::take(&mut self.step_notes);
+        let failures = std::mem::take(&mut self.step_failures);
+        if failures.is_empty() {
+            self.steps.push(StepVerdict::pass(step, notes.join("; ")));
+        } else {
+            self.steps
+                .push(StepVerdict::fail(step, failures.join("; ")));
+        }
+    }
+
+    /// Records one assertion: a pass adds a note, a failure is kept.
+    fn assert(&mut self, condition: bool, note: impl Into<String>) {
+        let note = note.into();
+        if condition {
+            self.step_notes.push(note);
+        } else {
+            self.step_failures.push(note);
+        }
+    }
+
+    /// Runs one schedule tick: verify what the pump delivered, or post the next
+    /// input action.
+    fn tick(&mut self) {
+        if self.finished {
+            return;
+        }
+        if self.wait > 0 {
+            self.wait = self.wait.saturating_sub(1);
+            return;
+        }
+        if let Some(posted) = self.posted.take() {
+            self.verify(posted);
+            self.stalls = 0;
+            return;
+        }
+        if self.position >= self.plan.len() {
+            self.finish();
+            return;
+        }
+        self.stalls = self.stalls.saturating_add(1);
+        if self.stalls > STALL_SLICES {
+            if let Some(step) = self.current_step {
+                self.step_failures
+                    .push(format!("no progress for {STALL_SLICES} pump slices"));
+                self.flush_step();
+                self.current_step = Some(step);
+            }
+            self.finish();
+            return;
+        }
+        let stage = self.plan[self.position].clone();
+        self.position = self.position.saturating_add(1);
+        match stage {
+            Stage::Click { step, plan } => {
+                self.begin_step(step);
+                match self.post_click(plan.css) {
+                    Ok(content_point) => {
+                        let index = self.click_index.saturating_add(1);
+                        self.click_index = index;
+                        self.posted = Some(Posted::Click {
+                            index,
+                            plan,
+                            content_point,
+                        });
+                        self.wait = POST_WAIT_SLICES;
+                    }
+                    Err(error) => self.step_failures.push(error),
+                }
+            }
+            Stage::Tab { step, plan } => {
+                self.begin_step(step);
+                match self.post_text("\t") {
+                    Ok(()) => {
+                        let index = self.focus_index.saturating_add(1);
+                        self.focus_index = index;
+                        self.posted = Some(Posted::Tab { index, plan });
+                        self.wait = POST_WAIT_SLICES;
+                    }
+                    Err(error) => self.step_failures.push(error),
+                }
+            }
+            Stage::Type { step, text, target } => {
+                self.begin_step(step);
+                match self.post_text(text) {
+                    Ok(()) => {
+                        self.posted = Some(Posted::Text { target });
+                        let chars = u8::try_from(text.chars().count()).unwrap_or(u8::MAX);
+                        self.wait = POST_WAIT_SLICES.saturating_add(chars);
+                    }
+                    Err(error) => self.step_failures.push(error),
+                }
+            }
+            Stage::Calibrate { step } => {
+                self.begin_step(step);
+                match self.post_click(CALIBRATION_POINT) {
+                    Ok(content_point) => {
+                        self.posted = Some(Posted::Calibrate { content_point });
+                        self.wait = POST_WAIT_SLICES;
+                    }
+                    Err(error) => self.step_failures.push(error),
+                }
+            }
+            Stage::Run { step, body } => {
+                self.begin_step(step);
+                match body(self) {
+                    Ok(note) => self.step_notes.push(note),
+                    Err(error) => self.step_failures.push(error),
+                }
+            }
+        }
+    }
+
+    /// Verifies the action the pump just delivered.
+    fn verify(&mut self, posted: Posted) {
+        match posted {
+            Posted::Calibrate { content_point } => self.verify_calibration(content_point),
+            Posted::Click {
+                index,
+                plan,
+                content_point,
+            } => self.verify_click(index, plan, content_point),
+            Posted::Tab { index, plan } => self.verify_tab(index, plan),
+            Posted::Text { target } => self.verify_text(target),
+        }
+    }
+
+    /// Compares what the pump read back from the calibration click with what was
+    /// posted, and adopts the difference as a posting offset.
+    fn verify_calibration(&mut self, posted: (f64, f64)) {
+        let observed = self.with_probe(|probe| probe.last_content_point.get());
+        let Some(observed) = observed.flatten() else {
+            self.step_failures
+                .push("calibration click never reached the handler".to_owned());
+            return;
+        };
+        let offset = (posted.0 - observed.0, posted.1 - observed.1);
+        let within = offset.0.is_finite()
+            && offset.1.is_finite()
+            && offset.0.abs() <= CALIBRATION_LIMIT
+            && offset.1.abs() <= CALIBRATION_LIMIT;
+        let note = format!(
+            "posted=({:.1},{:.1}) read_back=({:.1},{:.1}) offset=({:.1},{:.1})",
+            posted.0, posted.1, observed.0, observed.1, offset.0, offset.1
+        );
+        self.assert(within, note);
+        self.location_offset = if within { offset } else { (0.0, 0.0) };
+    }
+
+    /// Checks a click's recorded hit test, its focus, and its own hit bounds.
+    fn verify_click(&mut self, index: u32, plan: ClickPlan, content_point: (f64, f64)) {
+        let record = self.with_probe(|probe| probe.last_click.borrow_mut().take());
+        let Some(record) = record.flatten() else {
+            self.step_failures
+                .push(format!("click {index} reached no page hit test"));
+            return;
+        };
+        let is_child = Some(record.frame_id) == self.child_frame;
+        let hit_ok = record.hit_id.as_deref() == Some(plan.expected_id) && is_child == plan.child;
+        let bounds_ok = record.bounds.is_some_and(|bounds| {
+            #[allow(clippy::cast_possible_truncation)]
+            bounds.contains(record.page_point.0 as f32, record.page_point.1 as f32)
+        });
+        let focus_ok = record.focus_id.as_deref() == Some(plan.expected_id);
+        self.click_points
+            .insert(plan.expected_id.to_owned(), record.page_point);
+        let note = format!(
+            "hit {}#{} child={is_child}",
+            record.hit_tag.as_deref().unwrap_or("-"),
+            record.hit_id.as_deref().unwrap_or("-")
+        );
+        self.clicks.push(ClickRecord {
+            index,
+            expected_id: plan.expected_id,
+            expected_child_frame: plan.child,
+            content_point,
+            page_point: record.page_point,
+            hit_tag: record.hit_tag.clone(),
+            hit_id: record.hit_id.clone(),
+            in_child_frame: is_child,
+            hit_bounds: record.bounds,
+            passed: hit_ok && bounds_ok && focus_ok,
+        });
+        self.assert(hit_ok, format!("click {index} {note}"));
+        self.assert(
+            bounds_ok,
+            format!("click {index} point lies inside its own hit bounds"),
+        );
+        self.assert(
+            focus_ok,
+            format!(
+                "click {index} focused {}",
+                record.focus_id.as_deref().unwrap_or("nothing")
+            ),
+        );
+        // A pointer focus does not match `:focus-visible`, so no ring paints.
+        self.record_focus(
+            index,
+            FocusCause::Click,
+            plan.expected_id,
+            record.focus_id.clone(),
+            is_child,
+        );
+    }
+
+    /// Checks that a posted `Tab` moved focus to the expected element and that
+    /// the UA focus ring painted around it, then types any follow-up text.
+    fn verify_tab(&mut self, index: u32, plan: TabPlan) {
+        let observed = self.with_probe(|probe| probe.last_focus.borrow_mut().take());
+        let Some(observed) = observed.flatten() else {
+            self.step_failures
+                .push(format!("tab {index} produced no focus stop"));
+            return;
+        };
+        let is_child = Some(observed.frame_id) == self.child_frame;
+        let element_ok =
+            observed.element.as_deref() == Some(plan.expected_id) && is_child == plan.child;
+        self.assert(
+            element_ok,
+            format!(
+                "tab {index} focused {} child={is_child}",
+                observed.element.as_deref().unwrap_or("nothing")
+            ),
+        );
+        self.record_focus(
+            index,
+            FocusCause::Tab,
+            plan.expected_id,
+            observed.element,
+            is_child,
+        );
+        if let Some((text, target)) = plan.then_type {
+            match self.post_text(text) {
+                Ok(()) => {
+                    self.posted = Some(Posted::Text { target });
+                    let chars = u8::try_from(text.chars().count()).unwrap_or(u8::MAX);
+                    self.wait = POST_WAIT_SLICES.saturating_add(chars);
+                }
+                Err(error) => self.step_failures.push(error),
+            }
+        }
+    }
+
+    /// Records one focus stop and whether its ring painted.
+    fn record_focus(
+        &mut self,
+        index: u32,
+        cause: FocusCause,
+        expected: &'static str,
+        element: Option<String>,
+        in_child: bool,
+    ) {
+        let ring_pixels = self.measure_ring_pixels();
+        let ring_painted = ring_pixels > 0;
+        let ring_ok = cause.expects_ring() == ring_painted;
+        let passed = element.is_some() && ring_ok;
+        let note = format!("focus {index} ring_painted={ring_painted} pixels={ring_pixels}");
+        self.focuses.push(FocusRecord {
+            index,
+            cause,
+            expected_id: expected,
+            element,
+            in_child_frame: in_child,
+            ring_pixels,
+            ring_painted,
+            passed,
+        });
+        self.assert(passed, note);
+    }
+
+    /// Counts the UA focus-ring pixels around the focused element.
+    ///
+    /// The UA sheet paints `:focus-visible { outline: 2px solid #1a73e8 }`; the
+    /// scan rasterizes the focused frame's own live document and looks for that
+    /// colour in the band just outside the element's border box. The window's
+    /// root raster does not composite a cross-site child, so measuring the
+    /// owning frame is the only honest place to look.
+    fn measure_ring_pixels(&mut self) -> usize {
+        let Ok(mut session) = self.session.try_borrow_mut() else {
+            return 0;
+        };
+        let Ok(Some((frame, bounds))) = session.active().browser.focused_local_bounds() else {
+            return 0;
+        };
+        let Ok(raster) = session.active_mut().browser.frame_raster(frame) else {
+            return 0;
+        };
+        count_ring_pixels(&raster.pixels, raster.width, raster.height, bounds)
+    }
+
+    /// Reads the value typed text must have produced.
+    fn verify_text(&mut self, target: TypeTarget) {
+        let (expression, expected, label) = match target {
+            TypeTarget::SearchValue(expected) => (
+                "document.getElementById('search').value",
+                expected,
+                "search value",
+            ),
+            TypeTarget::ChildValue(expected) => (
+                "document.getElementById('widget-input').value",
+                expected,
+                "child value",
+            ),
+            TypeTarget::NotesText(expected) => (
+                "document.getElementById('editor').textContent",
+                expected,
+                "notes text",
+            ),
+        };
+        let Ok(mut session) = self.session.try_borrow_mut() else {
+            return;
+        };
+        let root = session.active().browser.root_frame();
+        let frame = match target {
+            TypeTarget::ChildValue(_) => self.child_frame.unwrap_or(root),
+            TypeTarget::SearchValue(_) | TypeTarget::NotesText(_) => root,
+        };
+        let actual = session
+            .active_mut()
+            .browser
+            .evaluate_in_frame(frame, expression);
+        drop(session);
+        match actual {
+            Ok(actual) => self.assert(actual == expected, format!("{label}={actual:?}")),
+            Err(error) => self.step_failures.push(format!("{label}: {error}")),
+        }
+    }
+
+    /// Ends the run: flushes the last step, samples RSS, and closes the window.
+    fn finish(&mut self) {
+        self.flush_step();
+        self.rss_end = ae_appkit::process_resident_memory().map(|memory| RssSample {
+            resident_bytes: memory.resident_bytes,
+            peak_resident_bytes: memory.peak_resident_bytes,
+        });
+        self.finished = true;
+        if let Err(error) = self.window.request_close() {
+            self.step_failures.push(error.to_string());
+        }
+    }
+
+    /// Builds the receipt from everything recorded.
+    fn report(&self) -> LiveReplayReport {
+        let failed: Vec<&'static str> = self
+            .steps
+            .iter()
+            .filter(|step| !step.passed)
+            .map(|step| step.step)
+            .collect();
+        let frames = self
+            .with_probe(|probe| probe.frames_us.borrow().clone())
+            .unwrap_or_default();
+        let (width, height) = self
+            .session
+            .try_borrow()
+            .map_or((DEFAULT_WIDTH, DEFAULT_HEIGHT), |session| {
+                (session.width, session.height)
+            });
+        LiveReplayReport {
+            surface: format!("macos:layer-{}", self.window_number),
+            launcher: self.launcher_label.to_owned(),
+            window_number: isize::try_from(self.window_number).unwrap_or(0),
+            content_pts: (width, height),
+            page_px: (width, self.page_height),
+            location_offset: self.location_offset,
+            steps: self.steps.clone(),
+            clicks: self.clicks.clone(),
+            focuses: self.focuses.clone(),
+            a11y: self.a11y.clone(),
+            isolation: self.isolation,
+            bfcache: self.bfcache.clone(),
+            rss_start: self.rss_start,
+            rss_end: self.rss_end,
+            startup_us: self.startup_us,
+            frames: FrameStats::new(frames, self.refresh_hz),
+            close_reason: self.close_reason.clone(),
+            events_handled: self.events_handled,
+            failed_steps: failed,
+        }
+    }
+}
+
+/// Counts UA focus-ring pixels in the band just outside `bounds`.
+///
+/// `rgba` is a tightly packed RGBA8 raster of `width` x `height`. The band is
+/// `bounds` grown by [`RING_BAND_PX`] minus the box interior, so a ring drawn
+/// outside the border box is counted and the element's own fill is not.
+fn count_ring_pixels(rgba: &[u8], width: u32, height: u32, bounds: ae_shell::A11yBounds) -> usize {
+    if width == 0 || height == 0 || !bounds.x.is_finite() || !bounds.width.is_finite() {
+        return 0;
+    }
+    let max_x = (f64::from(width) - 1.0).max(0.0);
+    let max_y = (f64::from(height) - 1.0).max(0.0);
+    let left = f64::from(bounds.x - RING_BAND_PX).round().clamp(0.0, max_x);
+    let top = f64::from(bounds.y - RING_BAND_PX).round().clamp(0.0, max_y);
+    let right = f64::from(bounds.x + bounds.width + RING_BAND_PX)
+        .round()
+        .clamp(0.0, max_x);
+    let bottom = f64::from(bounds.y + bounds.height + RING_BAND_PX)
+        .round()
+        .clamp(0.0, max_y);
+    let mut count = 0;
+    let mut y = top;
+    while y <= bottom && count < RING_SCAN_CAP {
+        let mut x = left;
+        while x <= right && count < RING_SCAN_CAP {
+            let inside = f64::from(bounds.x) <= x
+                && x < f64::from(bounds.x + bounds.width)
+                && f64::from(bounds.y) <= y
+                && y < f64::from(bounds.y + bounds.height);
+            if !inside && pixel_is_ring(rgba, width, height, x, y) {
+                count = count.saturating_add(1);
+            }
+            x += 1.0;
+        }
+        y += 1.0;
+    }
+    count
+}
+
+/// Whether the pixel at `(x, y)` matches the UA focus-ring colour.
+fn pixel_is_ring(rgba: &[u8], width: u32, height: u32, x: f64, y: f64) -> bool {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let (px, py) = (x as usize, y as usize);
+    let row = usize::try_from(width).unwrap_or(0);
+    let rows = usize::try_from(height).unwrap_or(0);
+    if px >= row || py >= rows {
+        return false;
+    }
+    let Some(index) = py
+        .checked_mul(row)
+        .and_then(|start| start.checked_add(px))
+        .and_then(|pixel| pixel.checked_mul(4))
+    else {
+        return false;
+    };
+    let Some(chunk) = rgba.get(index..index.saturating_add(3)) else {
+        return false;
+    };
+    chunk[0].abs_diff(FOCUS_RING_RGB[0]) <= RING_TOLERANCE
+        && chunk[1].abs_diff(FOCUS_RING_RGB[1]) <= RING_TOLERANCE
+        && chunk[2].abs_diff(FOCUS_RING_RGB[2]) <= RING_TOLERANCE
+}
+
+/// Virtual key code to record on a synthesized key event: Tab, Return, and
+/// minus get their `AppKit` codes; other keys carry 0 because the pump
+/// classifies on `characters`, not on the code.
+const fn key_code_for(ch: char) -> u16 {
+    match ch {
+        '\t' => 48,
+        '\r' | '\n' => 36,
+        '-' => 27,
+        _ => 0,
+    }
+}
+
+/// Builds the journey's stage list.
+#[allow(clippy::too_many_lines)]
+fn journey_plan() -> Vec<Stage> {
+    const CLICK: &str = "hit_test_focus_and_type";
+    vec![
+        Stage::Run {
+            step: "navigate_root_initial",
+            body: step_root_ready,
+        },
+        Stage::Calibrate {
+            step: "navigate_root_initial",
+        },
+        Stage::Run {
+            step: "attach_cross_site_oopif",
+            body: step_attach_child,
+        },
+        Stage::Click {
+            step: CLICK,
+            plan: ClickPlan {
+                css: (30.0, 26.0),
+                expected_id: "search",
+                child: false,
+            },
+        },
+        Stage::Type {
+            step: CLICK,
+            text: "-engine",
+            target: TypeTarget::SearchValue("aux-engine"),
+        },
+        Stage::Click {
+            step: CLICK,
+            plan: ClickPlan {
+                css: (450.0, 40.0),
+                expected_id: "widget-input",
+                child: true,
+            },
+        },
+        Stage::Type {
+            step: CLICK,
+            text: "-42",
+            target: TypeTarget::ChildValue("init-42"),
+        },
+        Stage::Tab {
+            step: CLICK,
+            plan: TabPlan {
+                expected_id: "widget-btn",
+                child: true,
+                then_type: None,
+            },
+        },
+        Stage::Tab {
+            step: CLICK,
+            plan: TabPlan {
+                expected_id: "search",
+                child: false,
+                then_type: None,
+            },
+        },
+        Stage::Tab {
+            step: CLICK,
+            plan: TabPlan {
+                expected_id: "editor",
+                child: false,
+                then_type: Some(("ready", TypeTarget::NotesText("Draft: ready"))),
+            },
+        },
+        Stage::Tab {
+            step: CLICK,
+            plan: TabPlan {
+                expected_id: "save-btn",
+                child: false,
+                then_type: None,
+            },
+        },
+        Stage::Tab {
+            step: CLICK,
+            plan: TabPlan {
+                expected_id: "widget-input",
+                child: true,
+                then_type: None,
+            },
+        },
+        Stage::Run {
+            step: "select_copy_and_highlight",
+            body: step_selection,
+        },
+        Stage::Run {
+            step: "stitched_accessibility_bounds",
+            body: step_accessibility,
+        },
+        Stage::Run {
+            step: "verify_state_and_partition_isolation",
+            body: step_isolation,
+        },
+        Stage::Run {
+            step: "crash_and_restart_oopif_renderer",
+            body: step_recovery,
+        },
+        Stage::Run {
+            step: "history_bfcache_back_and_forward",
+            body: step_bfcache,
+        },
+    ]
+}
+
+/// Borrows the session through a cloned `Rc`, so the driver's own fields stay
+/// usable while the borrow is held.
+fn session_of(driver: &LiveDriver) -> Rc<RefCell<Session>> {
+    Rc::clone(&driver.session)
+}
+
+/// Step 1: the root document is loaded and one frame is on screen.
+fn step_root_ready(driver: &mut LiveDriver) -> Result<String, String> {
+    let session = session_of(driver);
+    let s = session
+        .try_borrow()
+        .map_err(|_| "session busy".to_owned())?;
+    let url = s.active().url.clone();
+    let uploaded = driver
+        .with_probe(|probe| probe.frames_uploaded.get())
+        .unwrap_or(0);
+    let root_pid = s
+        .active()
+        .browser
+        .frame_process(s.active().browser.root_frame())
+        .ok();
+    let ok = url == ROOT_PAGE_URL && uploaded >= 1;
+    drop(s);
+    driver.root_pid = root_pid;
+    driver.assert(ok, format!("url={url} frames_before_replay={uploaded}"));
+    if !ok {
+        return Err(format!("root document not on screen (url={url})"));
+    }
+    Ok(format!("url={url} root_frame=1"))
+}
+
+/// Step 2: attach the cross-site child `OOPIF` in its own process.
+fn step_attach_child(driver: &mut LiveDriver) -> Result<String, String> {
+    let session = session_of(driver);
+    let mut s = session
+        .try_borrow_mut()
+        .map_err(|_| "session busy".to_owned())?;
+    let root = s.active().browser.root_frame();
+    let root_pid = s
+        .active()
+        .browser
+        .frame_process(root)
+        .map_err(|error| error.to_string())?;
+    let rect =
+        ae_kernel::FrameBox::new(420.0, 20.0, 320.0, 140.0).map_err(|error| error.to_string())?;
+    let (child, _receipt) = s
+        .active_mut()
+        .browser
+        .attach_child_frame(root, CHILD_OOPIF_URL, CHILD_OOPIF_HTML, rect)
+        .map_err(|error| error.to_string())?;
+    driver.child_frame = Some(child.frame_id);
+    driver.root_pid = Some(root_pid);
+    let distinct = child.process_id != root_pid;
+    let painted = s
+        .active_mut()
+        .browser
+        .frame_raster(child.frame_id)
+        .map_err(|error| error.to_string())?
+        .non_background_pixels;
+    s.present(&mut driver.window)?;
+    drop(s);
+    driver.assert(
+        painted > 0 && distinct,
+        format!("child_url={CHILD_OOPIF_URL} painted_pixels={painted} distinct_pid={distinct}"),
+    );
+    if painted == 0 {
+        return Err("cross-site child painted zero non-background pixels".to_owned());
+    }
+    Ok(format!("child_painted={painted} distinct_pid={distinct}"))
+}
+
+/// Step 4: select, copy, highlight, and scroll the root document.
+fn step_selection(driver: &mut LiveDriver) -> Result<String, String> {
+    let session = session_of(driver);
+    let mut s = session
+        .try_borrow_mut()
+        .map_err(|_| "session busy".to_owned())?;
+    let root = s.active().browser.root_frame();
+    let selection = s
+        .active_mut()
+        .browser
+        .select_and_copy_text(root, "headline", 4, 15)
+        .map_err(|error| error.to_string())?;
+    let highlights = s
+        .active_mut()
+        .browser
+        .frame_raster(root)
+        .map_err(|error| error.to_string())?
+        .selected_fragments;
+    let highlighted = highlights > 0;
+    let scrolled = s
+        .active_mut()
+        .browser
+        .scroll_at(20.0, 20.0, 0.0, 16.0)
+        .map_err(|error| error.to_string())?;
+    let _ = s.active_mut().browser.scroll_at(20.0, 20.0, 0.0, -16.0);
+    s.present(&mut driver.window)?;
+    drop(s);
+    let copied = selection.copied_text.clone();
+    let right_frame = scrolled == root;
+    driver.assert(right_frame, format!("scroll frame={scrolled:?}"));
+    driver.assert(highlighted, format!("highlight fragments={highlights}"));
+    driver.assert(
+        copied == "Interactive",
+        format!("copied={copied:?} selected={:?}", selection.selected_text),
+    );
+    if !(highlighted && right_frame && copied == "Interactive") {
+        return Err(format!("selection round trip failed (copied={copied:?})"));
+    }
+    Ok(format!("copied={copied:?}"))
+}
+
+/// Step 5: stitched accessibility bounds, cross-checked two ways.
+fn step_accessibility(driver: &mut LiveDriver) -> Result<String, String> {
+    let session = session_of(driver);
+    let s = session
+        .try_borrow()
+        .map_err(|_| "session busy".to_owned())?;
+    let browser = &s.active().browser;
+    let Some(child) = driver.child_frame else {
+        return Err("child frame missing".to_owned());
+    };
+    let rect =
+        ae_kernel::FrameBox::new(420.0, 20.0, 320.0, 140.0).map_err(|error| error.to_string())?;
+    let stitched = browser
+        .stitched_accessibility_tree()
+        .map_err(|error| error.to_string())?;
+    let mut records = Vec::with_capacity(JOURNEY_LANDMARKS.len());
+    for name in JOURNEY_LANDMARKS {
+        let node = stitched
+            .iter()
+            .find(|node| node.name == name && node.role != ae_a11y::Role::Document)
+            .ok_or_else(|| format!("missing accessible landmark {name:?}"))?;
+        let in_child = node.frame_id == child;
+        let stitched_bounds = node.bounds_in_root;
+        let slot = browser
+            .slot_a11y_target(node.frame_id, name)
+            .map_err(|error| error.to_string())?;
+        let slot_bounds = slot.map(|(_, bounds)| bounds);
+        let delta = ae_shell::live_replay::bounds_delta(Some(stitched_bounds), slot_bounds);
+        // Probe just inside the node's own top-left corner: a root node whose
+        // centre sits under the child frame box still hit-tests to itself
+        // there, so the probe compares hit testing with the bounds rather than
+        // with the stacking order.
+        let probe = (stitched_bounds.x + 2.0, stitched_bounds.y + 2.0);
+        let hit = browser
+            .hit_test_point(probe.0, probe.1)
+            .map_err(|error| error.to_string())?;
+        let hit_agrees = Some(hit.frame_id) == Some(node.frame_id)
+            && hit.element.is_some()
+            && hit.element == slot.map(|(slot, _)| slot);
+        let hit_point = driver.click_points.get(name).copied();
+        let point_inside = hit_point.is_none_or(|point| {
+            #[allow(clippy::cast_possible_truncation)]
+            let (x, y) = (point.0 as f32, point.1 as f32);
+            stitched_bounds.contains(x, y) || (!in_child && rect.contains(x, y))
+        });
+        let nonzero = stitched_bounds.area() > 0.0;
+        let agree = delta <= 0.5;
+        let passed = nonzero && agree && hit_agrees && point_inside;
+        records.push(A11yRecord {
+            name: name.to_owned(),
+            role: format!("{:?}", node.role),
+            in_child_frame: in_child,
+            stitched_bounds,
+            slot_bounds,
+            slot_delta_px: if delta.is_finite() { delta } else { -1.0 },
+            hit_point,
+            hit_agrees: hit_agrees && point_inside,
+            passed,
+        });
+    }
+    drop(s);
+    let mut failed = Vec::new();
+    for record in &records {
+        if !record.passed {
+            failed.push(record.name.clone());
+        }
+    }
+    let count = records.len();
+    driver.a11y = records;
+    driver.assert(
+        failed.is_empty(),
+        format!("landmarks={count} failed={}", failed.join(",")),
+    );
+    if !failed.is_empty() {
+        return Err(format!(
+            "accessibility bounds disagreed for {}",
+            failed.join(",")
+        ));
+    }
+    Ok(format!("landmarks={count}"))
+}
+
+/// Step 6: JS realm and storage-partition isolation.
+fn step_isolation(driver: &mut LiveDriver) -> Result<String, String> {
+    let session = session_of(driver);
+    let mut s = session
+        .try_borrow_mut()
+        .map_err(|_| "session busy".to_owned())?;
+    let child = driver
+        .child_frame
+        .ok_or_else(|| "child frame missing".to_owned())?;
+    let root = s.active().browser.root_frame();
+    let run = s
+        .active_mut()
+        .browser
+        .verify_realm_isolation(root, child)
+        .map_err(|error| error.to_string())?;
+    let receipt = s
+        .active_mut()
+        .browser
+        .verify_partition_isolation(CHILD_OOPIF_URL)
+        .map_err(|error| error.to_string())?;
+    drop(s);
+    let state = run
+        && receipt.root_site_cookies == 1
+        && receipt.cross_site_visible_root_cookies == 0
+        && receipt.cross_jar_write_rejected
+        && receipt.cache_double_keyed;
+    driver.isolation.strict_state_isolation = state;
+    driver.assert(
+        run,
+        "root and child realms do not share window globals".to_owned(),
+    );
+    driver.assert(
+        receipt.cross_jar_write_rejected && receipt.cache_double_keyed,
+        format!(
+            "cookies visible={} jar_write_rejected={} cache_double_keyed={}",
+            receipt.cross_site_visible_root_cookies,
+            receipt.cross_jar_write_rejected,
+            receipt.cache_double_keyed
+        ),
+    );
+    if !state {
+        return Err("state isolation did not hold".to_owned());
+    }
+    Ok(format!("state_isolated={state}"))
+}
+
+/// Step 7: crash the child renderer, restart it, and prove the root survived.
+fn step_recovery(driver: &mut LiveDriver) -> Result<String, String> {
+    let session = session_of(driver);
+    let mut s = session
+        .try_borrow_mut()
+        .map_err(|_| "session busy".to_owned())?;
+    let child = driver
+        .child_frame
+        .ok_or_else(|| "child frame missing".to_owned())?;
+    let root = s.active().browser.root_frame();
+    let (receipt, _render) = s
+        .active_mut()
+        .browser
+        .crash_and_restart_child_frame(child, CHILD_OOPIF_RECOVERED_HTML)
+        .map_err(|error| error.to_string())?;
+    let repainted = s
+        .active_mut()
+        .browser
+        .frame_raster(child)
+        .map_err(|error| error.to_string())?
+        .non_background_pixels;
+    let secret = s
+        .active_mut()
+        .browser
+        .evaluate_in_frame(root, "window.__rootSecret")
+        .map_err(|error| error.to_string())?;
+    driver.child_frame = Some(child);
+    s.present(&mut driver.window)?;
+    drop(s);
+    let root_pid = driver.root_pid.unwrap_or(ae_base::ProcessId::new(0));
+    driver.isolation.clean_crash_recovery = receipt.replacement_pid != receipt.crashed_pid
+        && receipt.replacement_pid != root_pid
+        && receipt.crashed_ping_failed
+        && receipt.survivors_responsive
+        && !receipt.delegate_crash_reports.is_empty()
+        && repainted > 0
+        && secret == "alpha-only";
+    let recovered = driver.isolation.clean_crash_recovery;
+    driver.assert(
+        recovered,
+        format!(
+            "crashed={} replacement={} root={} ping_failed={} survivors_ok={} reports={} repainted={} secret={secret:?}",
+            receipt.crashed_pid.raw(),
+            receipt.replacement_pid.raw(),
+            root_pid.raw(),
+            receipt.crashed_ping_failed,
+            receipt.survivors_responsive,
+            receipt.delegate_crash_reports.len(),
+            repainted
+        ),
+    );
+    if !recovered {
+        return Err("crash recovery did not hold".to_owned());
+    }
+    Ok(format!(
+        "crashed={} replacement={}",
+        receipt.crashed_pid.raw(),
+        receipt.replacement_pid.raw()
+    ))
+}
+
+/// Step 8: cross-site navigation, `BFCache` back restore, and forward return.
+#[allow(clippy::too_many_lines)]
+fn step_bfcache(driver: &mut LiveDriver) -> Result<String, String> {
+    let session = session_of(driver);
+    let mut s = session
+        .try_borrow_mut()
+        .map_err(|_| "session busy".to_owned())?;
+    let root_pid = driver.root_pid.unwrap_or(ae_base::ProcessId::new(0));
+    let root = s.active().browser.root_frame();
+    let (second_pid, _second_receipt) = s
+        .active_mut()
+        .browser
+        .navigate_root(SECOND_SITE_URL, SECOND_SITE_HTML)
+        .map_err(|error| error.to_string())?;
+    let second_painted = s
+        .active_mut()
+        .browser
+        .frame_raster(root)
+        .map_err(|error| error.to_string())?
+        .non_background_pixels;
+    let (restored_back, back_pid, _back_receipt) = s
+        .active_mut()
+        .browser
+        .go_back()
+        .map_err(|error| error.to_string())?;
+    let back_painted = s
+        .active_mut()
+        .browser
+        .frame_raster(root)
+        .map_err(|error| error.to_string())?
+        .non_background_pixels;
+    let back_url = s.active().browser.current_url();
+    let restored_html = s
+        .active_mut()
+        .browser
+        .checkpoint_root_document()
+        .map_err(|error| error.to_string())?;
+    let edits_preserved =
+        restored_html.contains("aux-engine") && restored_html.contains("Draft: ready");
+    let persisted = s.active().browser.saw_bfcache_restore();
+    let (restored_forward, forward_pid, _forward_receipt) = s
+        .active_mut()
+        .browser
+        .go_forward()
+        .map_err(|error| error.to_string())?;
+    let forward_painted = s
+        .active_mut()
+        .browser
+        .frame_raster(root)
+        .map_err(|error| error.to_string())?
+        .non_background_pixels;
+    let forward_url = s.active().browser.current_url();
+    s.present(&mut driver.window)?;
+    drop(s);
+    let child_pid = driver.child_frame.and_then(|frame| {
+        session
+            .try_borrow()
+            .ok()
+            .and_then(|s| s.active().browser.frame_process(frame).ok())
+    });
+    let process = second_pid != root_pid && child_pid != Some(second_pid);
+    let passed = process
+        && second_painted > 0
+        && restored_back
+        && edits_preserved
+        && persisted
+        && back_pid == root_pid
+        && back_url == ROOT_PAGE_URL
+        && back_painted > 0
+        && restored_forward
+        && forward_pid == second_pid
+        && forward_url == SECOND_SITE_URL
+        && forward_painted > 0;
+    driver.bfcache = BfcacheVerdict {
+        restored_back,
+        persisted,
+        restored_forward,
+        passed,
+    };
+    driver.isolation.strict_process_isolation = process;
+    driver.assert(
+        process,
+        format!(
+            "second_site_pid={} root_pid={}",
+            second_pid.raw(),
+            root_pid.raw()
+        ),
+    );
+    driver.assert(
+        restored_back && edits_preserved && persisted,
+        format!("back restored={restored_back} edits={edits_preserved} persisted={persisted}"),
+    );
+    driver.assert(
+        restored_forward && forward_url == SECOND_SITE_URL,
+        format!("forward restored={restored_forward} url={forward_url}"),
+    );
+    if !passed {
+        return Err("BFCache round trip did not hold".to_owned());
+    }
+    Ok(format!(
+        "restored_back={restored_back} persisted={persisted} restored_forward={restored_forward}"
+    ))
+}
+
+/// Runs the canonical journey on a live window and returns its receipt.
+///
+/// # Errors
+/// A missing renderer binary, window creation failure, first present failure,
+/// or a typed framework failure from the pump. A journey whose steps do not
+/// hold is *not* an error here: the receipt names them and
+/// [`LiveReplayReport::passed`] reports it, so the caller can print every
+/// measurement before failing.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn run_live_replay(
+    launcher: ProcessLauncher,
+    emit_json: bool,
+) -> Result<String, String> {
+    let started = Instant::now();
+    let width = DEFAULT_WIDTH;
+    let height = DEFAULT_HEIGHT;
+    let mut window =
+        Window::open(width, height, "Aux Engine live replay").map_err(|error| error.to_string())?;
+    let dpr = window
+        .backing_scale_factor()
+        .map_err(|error| error.to_string())?
+        .clamp(1.0, 4.0);
+    let theme = ThemeMode::Light;
+    let page_height = height
+        .saturating_sub(ae_shell::window_chrome::CHROME_HEIGHT_PX)
+        .max(1);
+    let launcher_label = launcher.label();
+    let browser = new_browser(
+        &launcher,
+        ROOT_PAGE_URL,
+        ROOT_PAGE_HTML,
+        None,
+        width,
+        page_height,
+    )?;
+    // The tab's reference-host page is not what the journey drives (it drives
+    // the `InteractiveBrowser`), but every tab owns one.
+    let page = HostPage::open(false).map_err(|error| error.to_string())?;
+    let mut tab = Tab::new(1, browser, page, ROOT_PAGE_URL.to_owned(), None, None);
+    let _ = tab.page.navigate_html(ROOT_PAGE_URL, ROOT_PAGE_HTML);
+    let session = Rc::new(RefCell::new(build_session(
+        vec![tab],
+        launcher,
+        width,
+        height,
+        dpr,
+        theme,
+        false,
+    )));
+    {
+        let mut s = session
+            .try_borrow_mut()
+            .map_err(|_| "session busy".to_owned())?;
+        s.probe = Some(Probe::default());
+        s.present(&mut window)?;
+    }
+    let startup_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let refresh_hz = window.display_refresh_hz();
+    let window_number = window.window_number().map_err(|error| error.to_string())?;
+    let rss_start = ae_appkit::process_resident_memory().map(|memory| RssSample {
+        resident_bytes: memory.resident_bytes,
+        peak_resident_bytes: memory.peak_resident_bytes,
+    });
+
+    let driver = Rc::new(RefCell::new(LiveDriver {
+        window,
+        session: Rc::clone(&session),
+        page_height,
+        refresh_hz,
+        window_number,
+        location_offset: (0.0, 0.0),
+        plan: journey_plan(),
+        position: 0,
+        posted: None,
+        wait: 0,
+        stalls: 0,
+        finished: false,
+        current_step: None,
+        step_notes: Vec::new(),
+        step_failures: Vec::new(),
+        steps: Vec::new(),
+        clicks: Vec::new(),
+        focuses: Vec::new(),
+        a11y: Vec::new(),
+        click_index: 0,
+        focus_index: 0,
+        click_points: std::collections::BTreeMap::new(),
+        isolation: IsolationVerdict {
+            strict_process_isolation: false,
+            strict_state_isolation: false,
+            clean_crash_recovery: false,
+        },
+        bfcache: BfcacheVerdict {
+            restored_back: false,
+            persisted: false,
+            restored_forward: false,
+            passed: false,
+        },
+        startup_us,
+        close_reason: "running".to_owned(),
+        rss_start,
+        rss_end: None,
+        child_frame: None,
+        root_pid: None,
+        events_handled: 0,
+        launcher_label,
+    }));
+
+    let mut parked = driver.borrow().window.clone();
+    let pending_scroll: PendingScroll = Rc::new(Cell::new(None));
+    let error: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+
+    let handler_session = Rc::clone(&session);
+    let handler_scroll = Rc::clone(&pending_scroll);
+    let handler_error = Rc::clone(&error);
+    let mut handle = parked.clone();
+    let mut handler = move |event: RichEvent| -> EventDisposition {
+        let Ok(mut state) = handler_session.try_borrow_mut() else {
+            return EventDisposition::Handled;
+        };
+        match handle_rich_event(&mut state, event, &mut handle, &handler_scroll) {
+            Ok(disposition) => disposition,
+            Err(problem) => {
+                if let Ok(mut slot) = handler_error.try_borrow_mut()
+                    && slot.is_none()
+                {
+                    *slot = Some(problem);
+                }
+                EventDisposition::Handled
+            }
+        }
+    };
+
+    let idle_driver = Rc::clone(&driver);
+    let mut schedule = move |_wake: PumpWake| -> Option<Duration> {
+        if let Ok(mut state) = idle_driver.try_borrow_mut() {
+            state.tick();
+            if state.finished {
+                return None;
+            }
+        }
+        Some(Duration::from_millis(16))
+    };
+
+    let receipt = parked
+        .run_rich_with_schedule(Some(LIVE_TIMEOUT), &mut handler, &mut schedule)
+        .map_err(|error| error.to_string())?;
+    if let Ok(problem) = error.try_borrow()
+        && let Some(problem) = problem.clone()
+    {
+        return Err(format!("live replay input failed: {problem}"));
+    }
+    if let Ok(mut state) = driver.try_borrow_mut() {
+        state.events_handled = receipt.events_handled;
+        state.close_reason = receipt.close_reason.to_string();
+        if !state.finished {
+            state
+                .step_failures
+                .push("pump ended before the plan finished".to_owned());
+            state.flush_step();
+        }
+    }
+
+    let driver = driver.borrow();
+    let report = driver.report();
+    let text = if emit_json {
+        report.to_json()
+    } else {
+        report.to_lines()
+    };
+    if report.passed() { Ok(text) } else { Err(text) }
 }
 
 #[cfg(test)]
@@ -6798,5 +8909,95 @@ mod tests {
             "https://example.com/guide"
         ));
         Ok(())
+    }
+
+    #[test]
+    fn ring_scan_counts_the_outline_colour_only_outside_the_box() {
+        let mut pixels = vec![255_u8; 16 * 16 * 4];
+        // Paint "the element" white in the box and its outline dark blue one
+        // pixel outside.
+        let set = |pixels: &mut Vec<u8>, x: u32, y: u32, color: [u8; 4]| {
+            let index = ((y * 16 + x) * 4) as usize;
+            pixels[index..index + 4].copy_from_slice(&color);
+        };
+        for y in 6..10 {
+            for x in 6..10 {
+                set(&mut pixels, x, y, [255, 255, 255, 255]);
+            }
+        }
+        for x in 5..11 {
+            set(&mut pixels, x, 5, [26, 115, 232, 255]);
+            set(&mut pixels, x, 10, [26, 115, 232, 255]);
+        }
+        let bounds = ae_shell::A11yBounds {
+            x: 6.0,
+            y: 6.0,
+            width: 4.0,
+            height: 4.0,
+        };
+        assert_eq!(super::count_ring_pixels(&pixels, 16, 16, bounds), 12);
+        // The interior colour is not counted, so an unpainted band reads zero.
+        let empty = vec![255_u8; 16 * 16 * 4];
+        assert_eq!(super::count_ring_pixels(&empty, 16, 16, bounds), 0);
+        assert_eq!(super::count_ring_pixels(&[], 0, 0, bounds), 0);
+    }
+
+    #[test]
+    fn journey_plan_covers_the_eight_steps_in_order() {
+        let plan = super::journey_plan();
+        let mut steps: Vec<&'static str> = Vec::new();
+        for stage in &plan {
+            let step = match stage {
+                super::Stage::Click { step, .. }
+                | super::Stage::Tab { step, .. }
+                | super::Stage::Type { step, .. }
+                | super::Stage::Calibrate { step }
+                | super::Stage::Run { step, .. } => *step,
+            };
+            if steps.last() != Some(&step) {
+                steps.push(step);
+            }
+        }
+        assert_eq!(
+            steps,
+            vec![
+                "navigate_root_initial",
+                "attach_cross_site_oopif",
+                "hit_test_focus_and_type",
+                "select_copy_and_highlight",
+                "stitched_accessibility_bounds",
+                "verify_state_and_partition_isolation",
+                "crash_and_restart_oopif_runner",
+                "history_bfcache_back_and_forward",
+            ]
+            .into_iter()
+            .map(|step| if step == "crash_and_restart_oopif_runner" {
+                "crash_and_restart_oopif_renderer"
+            } else {
+                step
+            })
+            .collect::<Vec<_>>()
+        );
+        // Five tab stops plus two clicks are the journey's posted input.
+        assert_eq!(
+            plan.iter()
+                .filter(|stage| matches!(stage, super::Stage::Tab { .. }))
+                .count(),
+            5
+        );
+        assert_eq!(
+            plan.iter()
+                .filter(|stage| matches!(stage, super::Stage::Click { .. }))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn key_codes_match_the_appkit_virtual_keys() {
+        assert_eq!(super::key_code_for('\t'), 48);
+        assert_eq!(super::key_code_for('\r'), 36);
+        assert_eq!(super::key_code_for('-'), 27);
+        assert_eq!(super::key_code_for('a'), 0);
     }
 }

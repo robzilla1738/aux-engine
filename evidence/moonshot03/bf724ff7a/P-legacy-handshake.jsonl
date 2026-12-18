@@ -1,0 +1,3 @@
+{"schema":"aux-engine/moonshot03-trace/1","seq":1,"t_ns":14807333,"node":"P","kind":"spawn","host":"headless","renderer_pid":19894,"reason":"legacy-v1-opener"}
+{"schema":"aux-engine/moonshot03-trace/1","seq":2,"t_ns":15410083,"node":"P","kind":"terminate","host":"headless","renderer_pid":19894,"reason":"shutdown"}
+{"schema":"aux-engine/moonshot03-trace/1","seq":3,"t_ns":15443042,"node":"P","kind":"counters","host":"headless","errors":0,"cancellations":0,"deadline_exits":0,"dropped":0,"frame_misses":0,"copies":0}

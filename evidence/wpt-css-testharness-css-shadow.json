@@ -1,11 +1,27 @@
 {
   "directories": {
     ".": {
-      "error": 1,
-      "fail": 4,
-      "files": 174,
-      "pass": 218,
-      "subtests": 223,
+      "error": 0,
+      "fail": 0,
+      "files": 175,
+      "pass": 222,
+      "subtests": 222,
+      "unsupported": 0
+    },
+    "part": {
+      "error": 0,
+      "fail": 0,
+      "files": 58,
+      "pass": 185,
+      "subtests": 185,
+      "unsupported": 0
+    },
+    "reference": {
+      "error": 0,
+      "fail": 0,
+      "files": 2,
+      "pass": 0,
+      "subtests": 0,
       "unsupported": 0
     }
   },
@@ -1067,8 +1083,8 @@
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 1,
-        "PASS": 0,
+        "FAIL": 0,
+        "PASS": 1,
         "UNSUPPORTED": 0
       },
       "executed_externals": 1,
@@ -1106,18 +1122,17 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected \"rgb(0, 255, 0)\" but got \"rgb(255, 0, 255)\"",
+          "message": "",
           "name": "<unnamed test>",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 1,
-        "PASS": 0,
+        "FAIL": 0,
+        "PASS": 1,
         "UNSUPPORTED": 0
       },
       "executed_externals": 1,
@@ -1155,18 +1170,17 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected \"rgb(0, 255, 0)\" but got \"rgb(255, 0, 255)\"",
+          "message": "",
           "name": "<unnamed test>",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 1,
-        "PASS": 0,
+        "FAIL": 0,
+        "PASS": 1,
         "UNSUPPORTED": 0
       },
       "executed_externals": 1,
@@ -1204,18 +1218,17 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected \"rgb(0, 255, 0)\" but got \"rgb(255, 0, 255)\"",
+          "message": "",
           "name": "<unnamed test>",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 1,
-        "PASS": 0,
+        "FAIL": 0,
+        "PASS": 1,
         "UNSUPPORTED": 0
       },
       "executed_externals": 1,
@@ -1253,10 +1266,9 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected \"rgb(0, 255, 0)\" but got \"rgb(255, 0, 255)\"",
+          "message": "",
           "name": "<unnamed test>",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
@@ -2755,6 +2767,2611 @@
           "status": "PASS"
         }
       ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 2,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 2,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "css/css-shadow/part/support/shadow-helper.js",
+          "status": "LOADED",
+          "url": "support/shadow-helper.js"
+        }
+      ],
+      "notes": [],
+      "path": "part/all-hosts.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "::part with host selector styles in first host",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "::part with host selector styles in second host",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "part/animation-part-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "part/animation-part.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "part/both-part-and-exportparts.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "::part() rules match elements having both @part and @exportparts",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 2,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 3,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "css/css-shadow/part/support/shadow-helper.js",
+          "status": "LOADED",
+          "url": "support/shadow-helper.js"
+        }
+      ],
+      "notes": [],
+      "path": "part/chaining-invalid-selector.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "::part cannot be chained to reach elements in the inner host",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Chained ::part selectors are dropped",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 2,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "css/css-shadow/part/support/shadow-helper.js",
+          "status": "LOADED",
+          "url": "support/shadow-helper.js"
+        }
+      ],
+      "notes": [],
+      "path": "part/complex-matching.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Complex selector for host works",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 2,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "css/css-shadow/part/support/shadow-helper.js",
+          "status": "LOADED",
+          "url": "support/shadow-helper.js"
+        }
+      ],
+      "notes": [],
+      "path": "part/complex-non-matching.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Non-matching complex selector for host does not style",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 2,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "css/css-shadow/part/support/shadow-helper.js",
+          "status": "LOADED",
+          "url": "support/shadow-helper.js"
+        }
+      ],
+      "notes": [],
+      "path": "part/different-host.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Part is not styled when host is not selected",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 4,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "css/css-shadow/part/support/shadow-helper.js",
+          "status": "LOADED",
+          "url": "support/shadow-helper.js"
+        }
+      ],
+      "notes": [],
+      "path": "part/double-forward.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Part in inner host is forwarded through the middle host for styling by document style sheet",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "part/exportparts-different-scope-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "part/exportparts-different-scope.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "part/exportparts-layered.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "part/exportparts-layered.ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "part/exportparts-multiple.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Forwarding part under multiple names should work",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 4,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "part/grouping-with-checked.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Styles applied to ::part(...)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Styles applied to ::part(...):checked",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Styles applied via grouped selector including matched ::part(...):checked",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Styles applied via grouped selector including unmatched ::part(...):checked",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 4,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "part/grouping-with-disabled.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Styles applied to ::part(...)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Styles applied to ::part(...):disabled",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Styles applied via grouped selector including matched ::part(...):disabled",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Styles applied via grouped selector including unmatched ::part(...):disabled",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "part/host-part-001.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": ":host::part works",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "part/host-part-002.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": ":host::part has correct cascading behavior",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "part/host-part-003.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": ":host::part() should only match when the part is in the same tree as the rule",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "part/host-part-nesting.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": ":host::part works in nesting",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 2,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "css/css-shadow/part/support/shadow-helper.js",
+          "status": "LOADED",
+          "url": "support/shadow-helper.js"
+        }
+      ],
+      "notes": [],
+      "path": "part/host-stylesheet.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Part in selected host is not styled by ::part in a stylesheet inside the host",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 2,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 3,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "css/css-shadow/part/support/shadow-helper.js",
+          "status": "LOADED",
+          "url": "support/shadow-helper.js"
+        }
+      ],
+      "notes": [],
+      "path": "part/inner-host.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Part in outer host is styled by document style sheet",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Part in inner host is not styled by document style sheet",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "part/interaction-with-nested-pseudo-class-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "path": "common/reftest-wait.js",
+          "status": "LOADED",
+          "url": "/common/reftest-wait.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        }
+      ],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "part/interaction-with-nested-pseudo-class.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "part/interaction-with-placeholder-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "path": "css/css-shadow/part/support/shadow-helper.js",
+          "status": "LOADED",
+          "url": "support/shadow-helper.js"
+        }
+      ],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "part/interaction-with-placeholder.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 6,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 2,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "css/css-shadow/part/support/shadow-helper.js",
+          "status": "LOADED",
+          "url": "support/shadow-helper.js"
+        }
+      ],
+      "notes": [],
+      "path": "part/interaction-with-pseudo-elements.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "::before in selected host is styled",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "::after in selected host is styled",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "::placeholder in selected host is styled",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "::selection in selected host is styled",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "::first-line in selected host is styled",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "::first-letter in selected host is styled",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 3,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "css/css-shadow/part/support/shadow-helper.js",
+          "status": "LOADED",
+          "url": "support/shadow-helper.js"
+        }
+      ],
+      "notes": [],
+      "path": "part/invalidation-change-exportparts-forward.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Part in selected host changed color",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 3,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "css/css-shadow/part/support/shadow-helper.js",
+          "status": "LOADED",
+          "url": "support/shadow-helper.js"
+        }
+      ],
+      "notes": [],
+      "path": "part/invalidation-change-part-name-forward.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Part in selected host changed color",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 2,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "css/css-shadow/part/support/shadow-helper.js",
+          "status": "LOADED",
+          "url": "support/shadow-helper.js"
+        }
+      ],
+      "notes": [],
+      "path": "part/invalidation-change-part-name-idl-domtokenlist.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Part in selected host changed color via part IDL DOMTokenList attribute.",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 2,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "css/css-shadow/part/support/shadow-helper.js",
+          "status": "LOADED",
+          "url": "support/shadow-helper.js"
+        }
+      ],
+      "notes": [],
+      "path": "part/invalidation-change-part-name-idl-setter.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Part in selected host changed color via part IDL attribute setter.",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 2,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "css/css-shadow/part/support/shadow-helper.js",
+          "status": "LOADED",
+          "url": "support/shadow-helper.js"
+        }
+      ],
+      "notes": [],
+      "path": "part/invalidation-change-part-name.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Part in selected host changed color",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 3,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "css/css-shadow/part/support/shadow-helper.js",
+          "status": "LOADED",
+          "url": "support/shadow-helper.js"
+        }
+      ],
+      "notes": [],
+      "path": "part/invalidation-complex-selector-forward.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Part in selected host changed color",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 2,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "css/css-shadow/part/support/shadow-helper.js",
+          "status": "LOADED",
+          "url": "support/shadow-helper.js"
+        }
+      ],
+      "notes": [],
+      "path": "part/invalidation-complex-selector.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Part in selected host changed color",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        },
+        {
+          "ordinal": 5,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        }
+      ],
+      "notes": [],
+      "path": "part/invalidation-part-pseudo.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Invalidation of nested part on hover",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 3,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 2,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "css/css-shadow/part/support/shadow-helper.js",
+          "status": "LOADED",
+          "url": "support/shadow-helper.js"
+        }
+      ],
+      "notes": [],
+      "path": "part/multiple-parts.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Double-part in selected host is styled",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Single-part-1 in selected host is not styled",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Single-part-2 in selected host is not styled",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 10,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "part/multiple-scopes.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "successful test setup",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "exported part selector matches from outer scope",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "non-exported part selector does not match from outer scope",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "pseudo-element selector alone does not match from outer scope",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "exported part selector (for outer scope) does not match from middle scope",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "correct part selector matches from middle scope",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "pseudo-element selector alone does not match from middle scope",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "selector with ::part(exported name) does not match from inner scope that exports the part",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "selector with ::part(original name) does not match from inner scope that exports the part",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "pseudo-element selector alone matches from inner scope",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "part/part-after-combinator-invalidation-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "part/part-after-combinator-invalidation.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "part/part-details-content-before-invalidation.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Stylesheet rule mutation invalidates ::part()::details-content::before",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 3,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "part/part-details-content-invalidation.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Stylesheet rule mutation invalidates ::part()::details-content",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Mutating part attribute invalidates ::part()::details-content",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Mutating exportparts attribute invalidates ::part()::details-content",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 2,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "css/css-shadow/part/support/shadow-helper.js",
+          "status": "LOADED",
+          "url": "support/shadow-helper.js"
+        }
+      ],
+      "notes": [],
+      "path": "part/part-mutation-pseudo.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Part in selected host changed color",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 4,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "css/css-shadow/part/support/shadow-helper.js",
+          "status": "LOADED",
+          "url": "support/shadow-helper.js"
+        }
+      ],
+      "notes": [],
+      "path": "part/part-name-idl.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Access to .part returns an empty DOMTokenList.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Multiple names give a DOMTokenList with multiple entries.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMTokenList created by access is persisted.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Changes in DOMTokenList are refected in attribute.",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "part/part-nested-pseudo-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "part/part-nested-pseudo.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 3,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "css/css-shadow/part/support/shadow-helper.js",
+          "status": "LOADED",
+          "url": "support/shadow-helper.js"
+        }
+      ],
+      "notes": [],
+      "path": "part/precedence-part-vs-part.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Style from document overrides style from outer CE",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 67,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "css/support/parsing-testcommon.js",
+          "status": "LOADED",
+          "url": "/css/support/parsing-testcommon.js"
+        }
+      ],
+      "notes": [],
+      "path": "part/pseudo-classes-after-part.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "\"::part(mypart):active\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):active-view-transition\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):active-view-transition-type(mytype)\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):any-link\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):autofill\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):checked\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):default\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):defined\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):dir(ltr)\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):disabled\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):enabled\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):focus\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):focus-visible\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):focus-within\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):fullscreen\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):future\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):hover\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):indeterminate\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):in-range\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):invalid\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):lang(en)\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):link\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):modal\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):open\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):optional\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):out-of-range\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):past\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):paused\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):picture-in-picture\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):placeholder-shown\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):playing\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):popover-open\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):read-only\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):read-write\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):required\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):state(mystate)\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):target\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):user-invalid\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):user-valid\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):valid\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):visited\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):xr-overlay\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):left\" should be an invalid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):right\" should be an invalid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):first\" should be an invalid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):empty\" should be an invalid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):first-child\" should be an invalid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):first-of-type\" should be an invalid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):last-child\" should be an invalid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):last-of-type\" should be an invalid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):nth-child(1)\" should be an invalid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):nth-last-child(1)\" should be an invalid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):nth-last-of-type(1)\" should be an invalid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):nth-of-type(1)\" should be an invalid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):only-child\" should be an invalid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):only-of-type\" should be an invalid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):host\" should be an invalid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):host-context(:hover)\" should be an invalid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):has(p)\" should be an invalid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):has(:hover)\" should be an invalid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):scope\" should be an invalid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):not(:hover)\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):is(:hover)\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):where(:hover)\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):not(:first-child)\" should be an invalid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):is(:first-child)\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart):where(:first-child)\" should be a valid selector",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 44,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 2,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "html/resources/common.js",
+          "status": "LOADED",
+          "url": "/html/resources/common.js"
+        },
+        {
+          "ordinal": 4,
+          "path": "css/support/parsing-testcommon.js",
+          "status": "LOADED",
+          "url": "/css/support/parsing-testcommon.js"
+        }
+      ],
+      "notes": [],
+      "path": "part/pseudo-elements-after-part.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "\"::part(mypart)::part(anotherpart)\" should be an invalid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart)::notarealpseudoelement\" should be an invalid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart)::after\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart)::backdrop\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart)::before\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart)::cue\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart)::details-content\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart)::file-selector-button\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart)::first-letter\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart)::first-line\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart)::grammar-error\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart)::highlight(myhighlight)\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart)::marker\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart)::placeholder\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart)::search-text\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart)::selection\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart)::spelling-error\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart)::target-text\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart)::view-transition\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart)::view-transition-group(*)\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart)::view-transition-image-pair(*)\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart)::view-transition-new(*)\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "\"::part(mypart)::view-transition-old(*)\" should be a valid selector",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "computed style for ::part()::after",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "computed style for ::part()::backdrop",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "computed style for ::part()::before",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "computed style for ::part()::details-content",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "computed style for ::part()::file-selector-button",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "computed style for ::part()::first-letter",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "computed style for ::part()::first-line",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "computed style for ::part()::grammar-error",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "computed style for ::part()::highlight(myhighlight)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "computed style for ::part()::placeholder",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "computed style for ::part()::search-text",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "computed style for ::part()::selection",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "computed style for ::part()::spelling-error",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "computed style for ::part()::target-text",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "::part styles with ::part(mypart)::after {\n                  display: block;\n                  content: \"\";\n                  height: 77px;\n                } and <div part='mypart'></div>",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "::part styles with ::part(mypart)::before {\n                  display: block;\n                  content: \"\";\n                  height: 46px;\n                } and <div part='mypart'></div>",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "::part styles with ::part(mypart)::details-content {\n                  height: 371px;\n                } and <details part='mypart'><summary style=\"height:47px\">summary</summary>details</details>",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "::part styles with ::part(mypart)::file-selector-button {\n                  height: 94px;\n                  padding: 0;\n                  margin: 0;\n                  border: none;\n                  appearance: none;\n                } and <input type=file part=mypart>",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "::part styles with ::part(mypart) {\n                  font: 20px/1 Ahem;\n                }\n                ::part(mypart)::first-letter {\n                  font-size: 86px;\n                } and <div part=mypart>X<br>X</div>",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "::part styles with ::part(mypart) {\n                  font: 20px/1 Ahem;\n                }\n                ::part(mypart)::first-line {\n                  font-size: 86px;\n                } and <div part=mypart>X<br>X</div>",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "::part styles with ::part(mypart)::marker {\n                  font: 63px/1.0 Ahem;\n                  content: \"X\";\n                } and <li style=\"list-style-position: inside\" part=\"mypart\"></li>",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 3,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "part/serialization.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Escape start parenthesis in ::part name.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Escape start space in ::part name.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Collapse spaces in ::part names list.",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 3,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "css/css-shadow/part/support/shadow-helper.js",
+          "status": "LOADED",
+          "url": "support/shadow-helper.js"
+        }
+      ],
+      "notes": [],
+      "path": "part/simple-forward-shorthand.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Part in inner host is forwarded, under the same name, for styling by document style sheet",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 3,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "css/css-shadow/part/support/shadow-helper.js",
+          "status": "LOADED",
+          "url": "support/shadow-helper.js"
+        }
+      ],
+      "notes": [],
+      "path": "part/simple-forward.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Part in inner host is forwarded for styling by document style sheet",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 2,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "css/css-shadow/part/support/shadow-helper.js",
+          "status": "LOADED",
+          "url": "support/shadow-helper.js"
+        }
+      ],
+      "notes": [],
+      "path": "part/simple-important-important.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Part in selected host is styled",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 2,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "css/css-shadow/part/support/shadow-helper.js",
+          "status": "LOADED",
+          "url": "support/shadow-helper.js"
+        }
+      ],
+      "notes": [],
+      "path": "part/simple-important-inline.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Part in selected host is not styled",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 2,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "css/css-shadow/part/support/shadow-helper.js",
+          "status": "LOADED",
+          "url": "support/shadow-helper.js"
+        }
+      ],
+      "notes": [],
+      "path": "part/simple-important.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Part in selected host is styled",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 2,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "css/css-shadow/part/support/shadow-helper.js",
+          "status": "LOADED",
+          "url": "support/shadow-helper.js"
+        }
+      ],
+      "notes": [],
+      "path": "part/simple-inline.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Part in selected host is styled",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 2,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "css/css-shadow/part/support/shadow-helper.js",
+          "status": "LOADED",
+          "url": "support/shadow-helper.js"
+        }
+      ],
+      "notes": [],
+      "path": "part/simple.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Part in selected host is styled",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "part/slotted-and-part-invalidation.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Mutating a shadow stylesheet containing both ::slotted() and ::part() invalidates ::part()",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "part/style-sharing.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Part in selected host does not incorrectly share style with non-part",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "reference/green-box.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "reference/green-text.html",
+      "skipped_external": [],
+      "subtests": []
     },
     {
       "counts": {
@@ -4627,7 +7244,7 @@
     },
     {
       "counts": {
-        "ERROR": 1,
+        "ERROR": 0,
         "FAIL": 0,
         "PASS": 0,
         "UNSUPPORTED": 0
@@ -4635,16 +7252,12 @@
       "executed_externals": 0,
       "executed_scripts": 1,
       "externals": [],
-      "notes": [],
+      "notes": [
+        "no-subtests"
+      ],
       "path": "slotted-text-with-flex.html",
       "skipped_external": [],
-      "subtests": [
-        {
-          "message": "TypeError: Cannot read properties of null or undefined",
-          "name": "<script #1 line 21>",
-          "status": "ERROR"
-        }
-      ]
+      "subtests": []
     },
     {
       "counts": {
@@ -4794,6 +7407,50 @@
       "path": "whitespace-crash-001.html",
       "skipped_external": [],
       "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 2,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        },
+        {
+          "ordinal": 5,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        }
+      ],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "zz-probe.html",
+      "skipped_external": [],
+      "subtests": []
     }
   ],
   "filter": null,
@@ -4803,14 +7460,14 @@
   "schema": 1,
   "tests": ".corpora/wpt/css/css-shadow",
   "totals": {
-    "error": 1,
-    "fail": 4,
-    "files_executed": 130,
-    "files_selected": 174,
-    "files_with_subtests": 57,
-    "pass": 218,
-    "skipped_by_extension": 2,
-    "subtests": 223,
+    "error": 0,
+    "fail": 0,
+    "files_executed": 181,
+    "files_selected": 235,
+    "files_with_subtests": 100,
+    "pass": 407,
+    "skipped_by_extension": 6,
+    "subtests": 407,
     "unresolved_unsupported": 0,
     "unsupported": 0
   }

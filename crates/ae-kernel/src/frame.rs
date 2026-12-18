@@ -266,6 +266,19 @@ impl FrameTree {
         Ok(detached)
     }
 
+    /// Frames currently owned by `process_id`, ascending.
+    #[must_use]
+    pub fn frames_for_process(&self, process_id: ProcessId) -> Vec<FrameId> {
+        let mut owned: Vec<FrameId> = self
+            .frames
+            .iter()
+            .filter(|(_, record)| record.process_id == process_id)
+            .map(|(frame_id, _)| *frame_id)
+            .collect();
+        owned.sort();
+        owned
+    }
+
     /// Replaces `old_process_id` with `new_process_id` across every frame owned
     /// by a crashed renderer without disturbing parent or sibling processes.
     pub fn replace_process(

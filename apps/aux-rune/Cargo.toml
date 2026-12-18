@@ -1,0 +1,74 @@
+[workspace]
+members = ["."]
+resolver = "2"
+
+[package]
+name = "aux-rune"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT"
+rust-version = "1.99"
+
+[lints]
+workspace = true
+
+[features]
+default = ["reduced"]
+# Everything Rune's own `default` turns on, for the size and dependency delta.
+full = ["rune/default"]
+# The measured browser-shell set: Metal presentation, accessibility, native menus, text editing,
+# and native view hosting stay; non-Mac backends, media, devtools and the software rasterizer go.
+reduced = [
+    "rune/full-runtime",
+    "rune/desktop-shell",
+    "rune/metal-backend",
+    "rune/layer-effects",
+    "rune/accessibility",
+    "rune/a11y-tree",
+    "rune/macos-standard-menus",
+    "rune/text-full",
+    "rune/text-edit",
+    "rune/text-selection",
+    "rune/virtual-list",
+    "rune/icons",
+    "rune/svg",
+    "rune/png",
+    "rune/jpeg",
+    "rune/gif",
+    "rune/webp",
+    "rune/icc",
+    "rune/spellcheck",
+    "rune/partial-damage",
+    "rune/retained-paint",
+    "rune/headless",
+    "rune/json",
+]
+
+[dependencies]
+# Contract 2 / ABI 3 is in flight on the sdk-contracts worktree; switch back to
+# "../../crates/ae-embed" once it lands on main.
+ae-embed = { path = "../../crates/ae-embed" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "4c14c01bdb1f54414f6956e2702d1a62677fbc49", default-features = false }
+
+[dev-dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "4c14c01bdb1f54414f6956e2702d1a62677fbc49", default-features = false, features = ["test-support"] }
+rune-el = { git = "https://github.com/anomalyco/rune", rev = "4c14c01bdb1f54414f6956e2702d1a62677fbc49", default-features = false }
+
+[workspace.lints.rust]
+missing_debug_implementations = "warn"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+dbg_macro = "deny"
+panic = "deny"
+todo = "deny"
+undocumented_unsafe_blocks = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = "debuginfo"

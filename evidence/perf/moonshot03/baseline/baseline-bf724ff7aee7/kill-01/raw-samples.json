@@ -1,0 +1,36 @@
+{
+  "label": "kill-01",
+  "url": "http://127.0.0.1:51007/tall",
+  "script": "wait_ms 300\nscroll_down 300\nwait_ms 400\nscroll_down 300\nwait_ms 400\nscroll_down 300\nwait_ms 120\nclose\n",
+  "host_pid": 75692,
+  "killed_child": null,
+  "killed_self": null,
+  "killed_at_ms": null,
+  "frames_presented_after_kill": 0,
+  "samples": [
+    {
+      "t_ns": 3131750,
+      "pid": 75692,
+      "ppid": 56074,
+      "rss_kb": 6448,
+      "cpu_s": 0.01,
+      "comm": "/Volumes/1TB/aux-engine/target/debug/ae-shell"
+    },
+    {
+      "t_ns": 132515000,
+      "pid": 75692,
+      "ppid": 56074,
+      "rss_kb": 66864,
+      "cpu_s": 0.08,
+      "comm": "/Volumes/1TB/aux-engine/target/debug/ae-shell"
+    }
+  ],
+  "children": [],
+  "receipt": {},
+  "steps": [],
+  "stdout": "",
+  "stderr": "ae-renderer: UnexpectedMessage: kernel error: kernel IPC error: IPC I/O error: failed to fill whole buffer\n",
+  "exit_code": 1,
+  "timed_out": false,
+  "wall_ms": 193.411292
+}

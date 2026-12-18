@@ -7,11 +7,24 @@
 // SHA-256 digest verification, and emits deterministic JSON evidence. A
 // corpus checkout whose HEAD does not match the pin is a hard failure:
 // floating checkouts are never silently accepted.
+//
+// A corpus may nonetheless carry intentional local patches (a reference a
+// shipping engine cannot match, an expectation the pinned revision never
+// rebaselined). `corpus-local-patches.toml` declares every such path with its
+// sha256 and a written reason: a dirty path that is undeclared, or declared at
+// a different digest, still fails, so a slip is never absorbed silently.
 
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { dirname, join, resolve } from "node:path";
+
+interface LocalPatch {
+  corpus: string;
+  path: string;
+  sha256: string;
+  reason: string;
+}
 
 interface CorpusPin {
   name: string;
@@ -137,20 +150,76 @@ function run(cmd: string, args: string[], cwd?: string): CommandResult {
   };
 }
 
-function provisionCorpus(pin: CorpusPin, root: string, verifyOnly: boolean): CorpusEvidence {
+/// Reads the declared local patches, keyed by corpus and repository-relative path.
+function parseLocalPatches(path: string): Map<string, LocalPatch> {
+  const patches = new Map<string, LocalPatch>();
+  if (!existsSync(path)) return patches;
+  const text = readFileSync(path, "utf8");
+  for (const block of text.split("[[patch]]").slice(1)) {
+    const field = (name: string): string => {
+      const match = new RegExp(`^${name} = "([^"]*)"$`, "m").exec(block);
+      return match ? match[1] : "";
+    };
+    const corpus = field("corpus");
+    const relPath = field("path");
+    const sha256 = field("sha256");
+    const reason = field("reason");
+    if (corpus === "" || relPath === "" || sha256 === "" || reason === "") {
+      throw new Error(`incomplete local patch block for ${corpus || "?"}:${relPath || "?"}`);
+    }
+    patches.set(`${corpus}:${relPath}`, { corpus, path: relPath, sha256, reason });
+  }
+  return patches;
+}
+
+/// Accepts a dirty corpus only when every dirty path is declared at its digest.
+function verifyLocalPatches(
+  pin: CorpusPin,
+  target: string,
+  statusOutput: string,
+  patches: Map<string, LocalPatch>,
+): string | null {
+  const dirty = statusOutput
+    .split("\n")
+    .map((line) => line.slice(3).trim())
+    .filter((line) => line.length > 0);
+  const accepted: string[] = [];
+  for (const relPath of dirty) {
+    const declared = patches.get(`${pin.name}:${relPath}`);
+    if (!declared) return `undeclared local change: ${relPath}`;
+    const actual = sha256File(join(target, relPath));
+    if (actual !== declared.sha256) {
+      return `declared local change drifted: ${relPath} (sha256 ${actual})`;
+    }
+    accepted.push(relPath);
+  }
+  return accepted.length === 0 ? "clean checkout" : `declared local patches: ${accepted.join(", ")}`;
+}
+
+function provisionCorpus(pin: CorpusPin, root: string, verifyOnly: boolean, patches: Map<string, LocalPatch>): CorpusEvidence {
   const target = join(root, pin.name);
   if (existsSync(join(target, ".git"))) {
     const head = run("git", ["-C", target, "rev-parse", "HEAD"]);
     const revision = head.stdout.trim();
     const changes = run("git", ["--no-optional-locks", "-C", target, "status", "--porcelain=v1", "--untracked-files=normal"]);
-    if (changes.status !== 0 || changes.stdout.length > 0) {
-      const detail = changes.status === 0
-        ? `corpus has local changes: ${changes.stdout.slice(0, 200)}`
-        : `cannot inspect corpus: ${changes.stderr.slice(0, 200)}`;
-      return { name: pin.name, revision, path: target, status: "failed", detail };
+    if (changes.status !== 0) {
+      return { name: pin.name, revision, path: target, status: "failed", detail: `cannot inspect corpus: ${changes.stderr.slice(0, 200)}` };
+    }
+    const patchVerdict = verifyLocalPatches(pin, target, changes.stdout, patches);
+    if (patchVerdict !== null && patchVerdict.startsWith("undeclared")) {
+      return { name: pin.name, revision, path: target, status: "failed", detail: `corpus has ${patchVerdict}` };
+    }
+    if (patchVerdict !== null && patchVerdict.startsWith("declared local change drifted")) {
+      return { name: pin.name, revision, path: target, status: "failed", detail: patchVerdict };
     }
     if (head.status === 0 && revision === pin.revision) {
-      return { name: pin.name, revision, path: target, status: "verified", detail: "clean checkout at pinned revision" };
+      return {
+        name: pin.name,
+        revision,
+        path: target,
+        status: "verified",
+        detail: `pinned revision; ${patchVerdict ?? "clean checkout"}`,
+      };
     }
     if (verifyOnly) {
       return {
@@ -289,6 +358,7 @@ function main(): void {
   const outPath = resolve(args[outIndex + 1]);
   const manifestPath = resolve("corpus-pins.toml");
   const pins = parsePins(readFileSync(manifestPath, "utf8"));
+  const localPatches = parseLocalPatches(join(dirname(manifestPath), "corpus-local-patches.toml"));
   if (workspaceTests || test262Only) {
     const names = test262Only ? ["test262"] : ["wpt", "html5lib-tests"];
     pins.corpora = names.map((name) => {
@@ -300,7 +370,7 @@ function main(): void {
   }
 
   if (!verifyOnly) mkdirSync(corporaRoot, { recursive: true });
-  const corpusEvidence = pins.corpora.map((pin) => provisionCorpus(pin, corporaRoot, verifyOnly));
+  const corpusEvidence = pins.corpora.map((pin) => provisionCorpus(pin, corporaRoot, verifyOnly, localPatches));
   for (const row of corpusEvidence) {
     if (row.status === "failed") console.error(`${row.name}: ${row.detail}`);
   }

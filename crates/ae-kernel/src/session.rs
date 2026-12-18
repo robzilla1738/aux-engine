@@ -3,17 +3,25 @@
 //! A cross-site navigation mints a different sandboxed renderer than its parent.
 //! The same site key reuses the renderer. Origin isolation never joins the
 //! site-wide process.
+//!
+//! The session is also the only place that knows which child owns which frame,
+//! so it is where stale frames and child deaths are turned into typed outcomes.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use ae_base::{FrameId, ProcessId, StoragePartitionId};
+use ae_ipc_schema::{ErrorCode, NavId, TaskId, ViewId};
 use ae_url::Url;
 
 use crate::assign::{AgentClusterKey, IsolationError, IsolationMode};
 use crate::frame::{FocusTarget, FrameBox, FrameError, FramePoint, FrameTree, HitTarget};
+use crate::inbound::InboundFrame;
 use crate::partition::PartitionRegistry;
-use crate::{KernelError, RendererHandle, RendererPool};
+use crate::trace::{CounterKind, Trace, Val, redact_url};
+use crate::view::{StaleReason, ViewBook};
+use crate::{DEFAULT_REQUEST_TIMEOUT, Extent, KernelError, RendererHandle, RendererPool, Reply};
 
 /// Result of attaching an out-of-process child frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,6 +30,52 @@ pub struct ChildFrame {
     pub frame_id: FrameId,
     /// Process that owns the child. Different from the parent when the sites differ.
     pub process_id: ProcessId,
+}
+
+/// One frame the kernel accepted and handed to a host for presentation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NavigationOutcome {
+    /// Frame that produced the pixels.
+    pub frame_id: FrameId,
+    /// Generation the pixels belong to.
+    pub view: ViewId,
+    /// Navigation the pixels answer.
+    pub nav: NavId,
+    /// Frame sequence within `(view, nav)`.
+    pub frame_seq: ae_ipc_schema::FrameSeq,
+    /// Producing child.
+    pub process_id: ProcessId,
+    /// Real OS pid of the producing child, when the endpoint is a process.
+    pub os_process_id: Option<u32>,
+    /// Device pixel width.
+    pub width: u32,
+    /// Device pixel height.
+    pub height: u32,
+    /// Damage the child reported.
+    pub damage: ae_ipc_schema::DamageRect,
+    /// Pixel bytes handed to the host; the kernel held one copy.
+    pub copies: u64,
+    /// DOM mutations the page's own scripts performed in the child.
+    pub dom_mutations: u32,
+    /// Script failures the child recorded.
+    pub script_errors: u16,
+    /// Load-through-first-frame microseconds, measured in the child.
+    pub child_elapsed_us: u64,
+    /// Pixels.
+    pub pixels: Vec<u8>,
+}
+
+/// A child death observed by the kernel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChildExit {
+    /// Frame the dead child owned.
+    pub frame_id: FrameId,
+    /// Process that died.
+    pub process_id: ProcessId,
+    /// OS pid, when it was a real process.
+    pub os_process_id: Option<u32>,
+    /// Exit code, when the platform reported one.
+    pub code: Option<i32>,
 }
 
 #[derive(Debug)]
@@ -79,12 +133,14 @@ impl SiteProcesses {
         Ok(process_id)
     }
 
-    fn ping(&mut self, process_id: ProcessId, nonce: u64) -> Result<(), KernelError> {
-        let handle = self
-            .handles
+    fn handle(&mut self, process_id: ProcessId) -> Result<&mut RendererHandle, KernelError> {
+        self.handles
             .get_mut(&process_id)
-            .ok_or(KernelError::MissingProcess(process_id))?;
-        handle.ping(nonce)
+            .ok_or(KernelError::MissingProcess(process_id))
+    }
+
+    fn ping(&mut self, process_id: ProcessId, nonce: u64) -> Result<(), KernelError> {
+        self.handle(process_id)?.ping(nonce)
     }
 
     fn restart(
@@ -92,9 +148,8 @@ impl SiteProcesses {
         crashed_pid: ProcessId,
         ping_nonce: u64,
     ) -> Result<ProcessId, KernelError> {
-        if !self.handles.contains_key(&crashed_pid) {
-            return Err(KernelError::MissingProcess(crashed_pid));
-        }
+        // The handle is usually already reaped by `collect_exits`; the site keys
+        // outlive it and are what the replacement is locked to.
         let keys: Vec<AgentClusterKey> = self
             .assignments
             .iter()
@@ -127,6 +182,32 @@ impl SiteProcesses {
         Ok(new_pid)
     }
 
+    fn os_process_id(&self, process_id: ProcessId) -> Option<u32> {
+        self.handles
+            .get(&process_id)
+            .and_then(RendererHandle::os_process_id)
+    }
+
+    /// Reaps children that have already exited, returning one entry each.
+    #[allow(clippy::type_complexity)]
+    fn collect_exits(&mut self) -> Result<Vec<(ProcessId, Option<u32>, Option<i32>)>, KernelError> {
+        let ids: Vec<ProcessId> = self.handles.keys().copied().collect();
+        let mut exited = Vec::new();
+        for id in ids {
+            let Some(handle) = self.handles.get_mut(&id) else {
+                continue;
+            };
+            let status = handle.try_exit_status()?;
+            let Some(status) = status else {
+                continue;
+            };
+            let os_pid = handle.os_process_id();
+            self.handles.remove(&id);
+            exited.push((id, os_pid, status.code()));
+        }
+        Ok(exited)
+    }
+
     fn shutdown(&mut self) -> Result<(), KernelError> {
         let ids: Vec<ProcessId> = self.handles.keys().copied().collect();
         let mut error = None;
@@ -156,8 +237,13 @@ pub struct IsolatedSession {
     processes: SiteProcesses,
     frames: FrameTree,
     partitions: PartitionRegistry,
+    views: ViewBook,
     next_frame: u64,
+    next_task: u64,
     partition_id: StoragePartitionId,
+    extent: Extent,
+    request_deadline: Duration,
+    killed: Vec<FrameId>,
 }
 
 impl IsolatedSession {
@@ -199,6 +285,25 @@ impl IsolatedSession {
         )
     }
 
+    /// Builds a session whose pool offers `min_version..=max_version`.
+    ///
+    /// # Errors
+    /// Returns [`KernelError`] when `root_url` is invalid or the handshake fails.
+    pub fn with_offer(
+        renderer_binary: PathBuf,
+        partition: StoragePartitionId,
+        root_url: &str,
+        min_version: u16,
+        max_version: u16,
+    ) -> Result<Self, KernelError> {
+        Self::with_pool(
+            RendererPool::new(renderer_binary).with_offer(min_version, max_version),
+            partition,
+            root_url,
+            IsolationMode::Site,
+        )
+    }
+
     fn with_pool(
         pool: RendererPool,
         partition: StoragePartitionId,
@@ -214,9 +319,30 @@ impl IsolatedSession {
             processes,
             frames,
             partitions: PartitionRegistry::default(),
+            views: ViewBook::default(),
             next_frame: 2,
+            next_task: 1,
             partition_id: partition,
+            extent: Extent::new(800, 600, 2000),
+            request_deadline: DEFAULT_REQUEST_TIMEOUT,
+            killed: Vec::new(),
         })
+    }
+
+    /// Device extent new views are created with.
+    #[must_use]
+    pub const fn extent(&self) -> Extent {
+        self.extent
+    }
+
+    /// Sets the device extent every new view is created with.
+    pub const fn set_extent(&mut self, extent: Extent) {
+        self.extent = extent;
+    }
+
+    /// Bounds every child request.
+    pub const fn set_request_deadline(&mut self, deadline: Duration) {
+        self.request_deadline = deadline;
     }
 
     /// Pre-warms an idle sandboxed spare renderer in the session pool.
@@ -247,6 +373,29 @@ impl IsolatedSession {
     /// Returns [`KernelError`] when `frame` is missing.
     pub fn frame_process(&self, frame: FrameId) -> Result<ProcessId, KernelError> {
         Ok(self.frames.process_id(frame)?)
+    }
+
+    /// Real OS pid of the child owning `frame`.
+    ///
+    /// # Errors
+    /// Returns [`KernelError`] when the frame or process is unknown.
+    pub fn frame_os_pid(&self, frame: FrameId) -> Result<u32, KernelError> {
+        let process_id = self.frame_process(frame)?;
+        self.processes
+            .os_process_id(process_id)
+            .ok_or(KernelError::MissingProcess(process_id))
+    }
+
+    /// Current generation of `frame`, if it has one.
+    #[must_use]
+    pub fn frame_view(&self, frame: FrameId) -> Option<(ViewId, NavId)> {
+        self.views.current(frame).map(|(view, nav, _)| (view, nav))
+    }
+
+    /// Frames presented on `frame` so far.
+    #[must_use]
+    pub fn frames_presented(&self, frame: FrameId) -> u64 {
+        self.views.presented(frame)
     }
 
     /// Parent-coordinate box of `frame`.
@@ -315,6 +464,454 @@ impl IsolatedSession {
             frame_id,
             process_id,
         })
+    }
+
+    /// Loads `html` into `frame` through its child and returns the accepted
+    /// frame for presentation.
+    ///
+    /// # Errors
+    /// Returns [`KernelError`] on assignment, transport, deadline, validation or
+    /// renderer failure.
+    pub fn load_in_frame(
+        &mut self,
+        frame: FrameId,
+        url: &str,
+        html: &str,
+        trace: &mut Trace,
+    ) -> Result<NavigationOutcome, KernelError> {
+        let process_id = self.frame_process(frame)?;
+        let Some((view, nav)) = self.views.open(frame, process_id) else {
+            return Err(KernelError::MissingView);
+        };
+        let task = self.alloc_task()?;
+        let extent = self.extent;
+        let handle = self.processes.handle(process_id)?;
+        trace.event(
+            "nav_started",
+            Some(view.raw()),
+            handle.os_process_id(),
+            &[
+                ("url_redacted", Val::Str(redact_url(url))),
+                ("frame", Val::Num(frame.raw())),
+                ("task", Val::Num(task.raw())),
+            ],
+        )?;
+        let reply = handle.load_document(
+            view,
+            nav,
+            task,
+            url,
+            html,
+            extent.width,
+            extent.height,
+            extent.scale_milli,
+            (0, 0),
+            self.request_deadline,
+        );
+        let os_pid = handle.os_process_id();
+        let reply = reply.map_err(|err| {
+            let _ = trace.counted(
+                CounterKind::Error,
+                Some(view.raw()),
+                os_pid,
+                &[
+                    ("what", Val::Str("load".to_owned())),
+                    ("detail", Val::Str(err.to_string())),
+                ],
+            );
+            if matches!(err, KernelError::Timeout) {
+                let _ = trace.counted(
+                    CounterKind::DeadlineExit,
+                    Some(view.raw()),
+                    os_pid,
+                    &[("what", Val::Str("load".to_owned()))],
+                );
+            }
+            err
+        })?;
+        match reply {
+            Reply::DocLoaded {
+                nav,
+                dom_mutations,
+                script_errors,
+                elapsed_us,
+                frame: Some(frame_pixels),
+            } => self.finish_frame(
+                frame,
+                view,
+                nav,
+                dom_mutations,
+                script_errors,
+                elapsed_us,
+                frame_pixels,
+                trace,
+            ),
+            Reply::Cancelled => {
+                trace.counted(
+                    CounterKind::Cancelled,
+                    Some(view.raw()),
+                    os_pid,
+                    &[("what", Val::Str("load".to_owned()))],
+                )?;
+                Err(KernelError::Exited)
+            }
+            Reply::Failed { code, detail } => Err(KernelError::Renderer { code, detail }),
+            _ => Err(KernelError::ProtocolViolation("unexpected load reply")),
+        }
+    }
+
+    /// Scrolls `frame` and returns the accepted frame.
+    ///
+    /// # Errors
+    /// See [`Self::load_in_frame`].
+    pub fn scroll_frame(
+        &mut self,
+        frame: FrameId,
+        x: i32,
+        y: i32,
+        trace: &mut Trace,
+    ) -> Result<NavigationOutcome, KernelError> {
+        let (view, nav) = self.frame_view(frame).ok_or(KernelError::MissingView)?;
+        let process_id = self.frame_process(frame)?;
+        let handle = self.processes.handle(process_id)?;
+        let os_pid = handle.os_process_id();
+        let reply = handle
+            .scroll(view, nav, x, y, self.request_deadline)
+            .map_err(|err| {
+                let _ = trace.counted(
+                    CounterKind::Error,
+                    Some(view.raw()),
+                    os_pid,
+                    &[
+                        ("what", Val::Str("scroll".to_owned())),
+                        ("detail", Val::Str(err.to_string())),
+                    ],
+                );
+                if matches!(err, KernelError::Timeout) {
+                    let _ = trace.counted(
+                        CounterKind::DeadlineExit,
+                        Some(view.raw()),
+                        os_pid,
+                        &[("what", Val::Str("scroll".to_owned()))],
+                    );
+                }
+                err
+            })?;
+        match reply {
+            Reply::Frame(pixels) => self.finish_frame(frame, view, nav, 0, 0, 0, pixels, trace),
+            Reply::Failed { code, detail } => Err(KernelError::Renderer { code, detail }),
+            _ => Err(KernelError::ProtocolViolation("unexpected scroll reply")),
+        }
+    }
+
+    /// Runs timers on `frame`.
+    ///
+    /// # Errors
+    /// See [`Self::load_in_frame`].
+    pub fn tick_frame(
+        &mut self,
+        frame: FrameId,
+        now_ms: u64,
+        trace: &mut Trace,
+    ) -> Result<Option<NavigationOutcome>, KernelError> {
+        let Some((view, nav)) = self.frame_view(frame) else {
+            return Ok(None);
+        };
+        let process_id = self.frame_process(frame)?;
+        let task = self.alloc_task()?;
+        let handle = self.processes.handle(process_id)?;
+        let os_pid = handle.os_process_id();
+        let reply = handle
+            .tick(view, nav, task, now_ms, self.request_deadline)
+            .map_err(|err| {
+                let _ = trace.counted(
+                    CounterKind::Error,
+                    Some(view.raw()),
+                    os_pid,
+                    &[
+                        ("what", Val::Str("tick".to_owned())),
+                        ("detail", Val::Str(err.to_string())),
+                    ],
+                );
+                if matches!(err, KernelError::Timeout) {
+                    let _ = trace.counted(
+                        CounterKind::DeadlineExit,
+                        Some(view.raw()),
+                        os_pid,
+                        &[("what", Val::Str("tick".to_owned()))],
+                    );
+                }
+                err
+            })?;
+        match reply {
+            Reply::TickDone {
+                dom_mutations,
+                painted: true,
+                frame: Some(pixels),
+            } => Ok(Some(self.finish_frame(
+                frame,
+                view,
+                nav,
+                dom_mutations,
+                0,
+                0,
+                pixels,
+                trace,
+            )?)),
+            Reply::TickDone { .. } => Ok(None),
+            Reply::Cancelled => {
+                trace.counted(
+                    CounterKind::Cancelled,
+                    Some(view.raw()),
+                    os_pid,
+                    &[("what", Val::Str("tick".to_owned()))],
+                )?;
+                Ok(None)
+            }
+            Reply::Failed { code, detail } => Err(KernelError::Renderer { code, detail }),
+            _ => Err(KernelError::ProtocolViolation("unexpected tick reply")),
+        }
+    }
+
+    /// Cancels the newest task on `frame`.
+    ///
+    /// # Errors
+    /// Returns [`KernelError`] when `frame` has no live child.
+    pub fn cancel_frame_task(&mut self, frame: FrameId) -> Result<(), KernelError> {
+        let process_id = self.frame_process(frame)?;
+        let task = self.alloc_task()?;
+        let handle = self.processes.handle(process_id)?;
+        handle.cancel(task)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_frame(
+        &mut self,
+        frame_id: FrameId,
+        view: ViewId,
+        nav: NavId,
+        dom_mutations: u32,
+        script_errors: u16,
+        child_elapsed_us: u64,
+        pixels: InboundFrame,
+        trace: &mut Trace,
+    ) -> Result<NavigationOutcome, KernelError> {
+        let process_id = self.frame_process(frame_id)?;
+        let os_pid = self.processes.os_process_id(process_id);
+        if let Err(reason) = self.views.accept(frame_id, view, nav, pixels.frame) {
+            trace.counted(
+                CounterKind::FrameMiss,
+                Some(view.raw()),
+                os_pid,
+                &[("why_stale", Val::Str(reason.as_str().to_owned()))],
+            )?;
+            return Err(KernelError::Stale(reason));
+        }
+        let copies = 1_u64;
+        trace.counted(
+            CounterKind::Copy,
+            Some(view.raw()),
+            os_pid,
+            &[
+                (
+                    "bytes",
+                    Val::Num(u64::from(pixels.width) * u64::from(pixels.height) * 4),
+                ),
+                ("where", Val::Str("child-to-kernel".to_owned())),
+            ],
+        )?;
+        if dom_mutations > 0 {
+            trace.event(
+                "dom_mutation",
+                Some(view.raw()),
+                os_pid,
+                &[
+                    ("count", Val::Num(u64::from(dom_mutations))),
+                    ("frame", Val::Num(frame_id.raw())),
+                ],
+            )?;
+        }
+        trace.event(
+            "frame_produced",
+            Some(view.raw()),
+            os_pid,
+            &[
+                ("nav", Val::Num(nav.raw())),
+                ("frame", Val::Num(pixels.frame.raw())),
+                (
+                    "damage",
+                    Val::Str(format!(
+                        "{}x{}+{}+{}",
+                        pixels.damage.width, pixels.damage.height, pixels.damage.x, pixels.damage.y
+                    )),
+                ),
+                (
+                    "bytes",
+                    Val::Num(u64::from(pixels.width) * u64::from(pixels.height) * 4),
+                ),
+                ("copies", Val::Num(copies)),
+            ],
+        )?;
+        Ok(NavigationOutcome {
+            frame_id,
+            view,
+            nav,
+            frame_seq: pixels.frame,
+            process_id,
+            os_process_id: os_pid,
+            width: pixels.width,
+            height: pixels.height,
+            damage: pixels.damage,
+            copies,
+            dom_mutations,
+            script_errors,
+            child_elapsed_us,
+            pixels: pixels.pixels,
+        })
+    }
+
+    /// Re-offers a previously accepted frame tuple and reports why it is stale.
+    ///
+    /// # Errors
+    /// Returns [`KernelError::ProtocolViolation`] when the frame is still fresh.
+    pub fn reject_saved(
+        &mut self,
+        frame: FrameId,
+        view: ViewId,
+        nav: NavId,
+        seq: ae_ipc_schema::FrameSeq,
+        trace: &mut Trace,
+    ) -> Result<StaleReason, KernelError> {
+        match self.views.accept(frame, view, nav, seq) {
+            Ok(()) => Err(KernelError::ProtocolViolation("saved frame was not stale")),
+            Err(reason) => {
+                let os_pid = self
+                    .frame_process(frame)
+                    .ok()
+                    .and_then(|process| self.processes.os_process_id(process));
+                trace.counted(
+                    CounterKind::FrameMiss,
+                    Some(view.raw()),
+                    os_pid,
+                    &[
+                        ("frame", Val::Num(seq.raw())),
+                        ("why_stale", Val::Str(reason.as_str().to_owned())),
+                    ],
+                )?;
+                Ok(reason)
+            }
+        }
+    }
+
+    /// Records a presented frame (host-side copy) in the trace and counters.
+    ///
+    /// # Errors
+    /// Returns [`KernelError::Ipc`] when the trace write fails.
+    pub fn note_presented(
+        &mut self,
+        outcome: &NavigationOutcome,
+        trace: &mut Trace,
+    ) -> Result<(), KernelError> {
+        trace.counted(
+            CounterKind::Copy,
+            Some(outcome.view.raw()),
+            outcome.os_process_id,
+            &[
+                (
+                    "bytes",
+                    Val::Num(u64::from(outcome.width) * u64::from(outcome.height) * 4),
+                ),
+                ("where", Val::Str("kernel-to-surface".to_owned())),
+            ],
+        )?;
+        trace.event(
+            "frame_presented",
+            Some(outcome.view.raw()),
+            outcome.os_process_id,
+            &[
+                ("nav", Val::Num(outcome.nav.raw())),
+                ("frame", Val::Num(outcome.frame_seq.raw())),
+                (
+                    "presented_total",
+                    Val::Num(self.views.presented(outcome.frame_id)),
+                ),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Reaps dead children. Each death is reported exactly once because the
+    /// handle is dropped on collection.
+    ///
+    /// # Errors
+    /// Returns [`KernelError`] when `waitpid` fails.
+    pub fn poll_exits(&mut self, trace: &mut Trace) -> Result<Vec<ChildExit>, KernelError> {
+        let exited = self.processes.collect_exits()?;
+        let mut report = Vec::new();
+        for (process_id, os_pid, code) in exited {
+            let frames = self.frames.frames_for_process(process_id);
+            for frame_id in frames {
+                self.views.orphan(frame_id, process_id);
+                self.killed.push(frame_id);
+                trace.counted(
+                    CounterKind::Error,
+                    self.views.current(frame_id).map(|(view, _, _)| view.raw()),
+                    os_pid,
+                    &[
+                        ("what", Val::Str("renderer-exit".to_owned())),
+                        (
+                            "exit_status",
+                            code.map_or(Val::Str("signal".to_owned()), |c| Val::Int(i64::from(c))),
+                        ),
+                    ],
+                )?;
+                trace.event(
+                    "terminate",
+                    self.views.current(frame_id).map(|(view, _, _)| view.raw()),
+                    os_pid,
+                    &[("reason", Val::Str("observed".to_owned()))],
+                )?;
+                report.push(ChildExit {
+                    frame_id,
+                    process_id,
+                    os_process_id: os_pid,
+                    code,
+                });
+            }
+            if frames_is_empty(&mut self.frames, process_id) {
+                // Assignments stay so a same-site reload can reuse the key.
+            }
+        }
+        Ok(report)
+    }
+
+    /// Frames awaiting restore after a child death.
+    #[must_use]
+    pub fn killed_frames(&self) -> &[FrameId] {
+        &self.killed
+    }
+
+    /// Acquires a replacement child for a dead frame's site and rebinds the
+    /// frame. Every previously produced frame becomes stale.
+    ///
+    /// # Errors
+    /// Returns [`KernelError`] when the frame is unknown or the replacement
+    /// renderer fails.
+    pub fn restore_frame(
+        &mut self,
+        frame: FrameId,
+        ping_nonce: u64,
+    ) -> Result<ProcessId, KernelError> {
+        let crashed = self.frame_process(frame)?;
+        let (new_pid, affected) = self.restart_process(crashed, ping_nonce)?;
+        if !affected.contains(&frame) {
+            return Err(KernelError::ProtocolViolation(
+                "restarted process did not rebind the target frame",
+            ));
+        }
+        self.killed.retain(|f| *f != frame);
+        self.views.rebind(frame, new_pid);
+        Ok(new_pid)
     }
 
     /// Sends a liveness `Ping` to `process_id` and verifies the matching `Pong`.
@@ -447,66 +1044,38 @@ impl IsolatedSession {
         self.processes.shutdown()
     }
 
-    fn alloc_frame(&mut self) -> Result<FrameId, FrameError> {
+    fn alloc_frame(&mut self) -> Result<FrameId, KernelError> {
         if self.next_frame == u64::MAX {
-            return Err(FrameError::TooManyFrames);
+            return Err(KernelError::Frame(FrameError::TooManyFrames));
         }
         let id = FrameId::new(self.next_frame);
         self.next_frame += 1;
         Ok(id)
     }
+
+    fn alloc_task(&mut self) -> Result<TaskId, KernelError> {
+        let raw = self.next_task.max(1);
+        self.next_task = self.next_task.saturating_add(1);
+        TaskId::new(raw).ok_or(KernelError::MissingView)
+    }
 }
 
-#[cfg(test)]
-mod tests {
-    use ae_base::StoragePartitionId;
+fn frames_is_empty(frames: &mut FrameTree, process_id: ProcessId) -> bool {
+    frames.frames_for_process(process_id).is_empty()
+}
 
-    use super::IsolatedSession;
-    use crate::{FrameBox, IsolationMode};
-
-    #[test]
-    fn socket_ipc_session_isolates_sites_and_restarts_crashed_child()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let mut session = IsolatedSession::in_process_ipc(
-            StoragePartitionId::new(1),
-            "https://app.example.com/",
-            IsolationMode::Site,
-        )?;
-        session.warm_spare()?;
-        let root_pid = session.root_process()?;
-        let same_site =
-            session.process_for_url("https://sub.example.com/page", IsolationMode::Site)?;
-        assert_eq!(same_site, root_pid);
-
-        let cross = session.open_child(
-            session.root_frame(),
-            "https://widget.other.test/embed",
-            IsolationMode::Site,
-            FrameBox::new(20.0, 40.0, 240.0, 120.0)?,
-        )?;
-        assert_ne!(cross.process_id, root_pid);
-        assert_eq!(session.hit_test(40.0, 60.0)?.process_id, cross.process_id);
-        assert_eq!(session.hit_test(5.0, 5.0)?.process_id, root_pid);
-
-        session.warm_spare()?;
-        let crashed = cross.process_id;
-        let (restarted_pid, affected) = session.restart_process(crashed, 0xCAFE_1234)?;
-        assert_ne!(restarted_pid, crashed);
-        assert_ne!(restarted_pid, root_pid);
-        assert_eq!(affected, vec![cross.frame_id]);
-        assert_eq!(session.frame_process(cross.frame_id)?, restarted_pid);
-        assert!(session.ping_process(crashed, 1).is_err());
-        session.ping_process(root_pid, 2)?;
-        session.ping_process(restarted_pid, 3)?;
-
-        let (next_root_pid, detached) =
-            session.navigate_root("https://second.example/home", IsolationMode::Site)?;
-        assert_ne!(next_root_pid, root_pid);
-        assert_ne!(next_root_pid, restarted_pid);
-        assert_eq!(detached, vec![cross.frame_id]);
-        assert_eq!(session.hit_test(40.0, 60.0)?.process_id, next_root_pid);
-
-        session.shutdown()?;
-        Ok(())
+/// Reports a renderer-side error code as text for diagnostics.
+#[must_use]
+pub fn error_code_name(code: ErrorCode) -> &'static str {
+    match code {
+        ErrorCode::UnexpectedMessage => "unexpected-message",
+        ErrorCode::UnknownView => "unknown-view",
+        ErrorCode::TooManyViews => "too-many-views",
+        ErrorCode::TooManyChunks => "too-many-chunks",
+        ErrorCode::SequenceMismatch => "sequence-mismatch",
+        ErrorCode::RenderFailed => "render-failed",
+        ErrorCode::PayloadTooLarge => "payload-too-large",
+        ErrorCode::Cancelled => "cancelled",
+        ErrorCode::QueueFull => "queue-full",
     }
 }

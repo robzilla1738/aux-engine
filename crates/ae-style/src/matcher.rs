@@ -666,9 +666,21 @@ fn matches_pseudo_class<E: Element>(
                 ..ctx.clone()
             },
         ),
-        // CSS Shadow 1 §3.2.5. A functional argument selects only elements,
-        // in their own tree. The slot's ancestor bloom and scope do not apply.
+        // Spec: CSS Shadow 1 §3.2.5 — `:has-slotted` matches a `slot` whose
+        // flattened slottable list is non-empty; even a single whitespace text node
+        // is enough, which is why `:has-slotted` is not `:has-slotted(*)`. The
+        // functional form matches when a *slotted element* matches the argument, so
+        // text slottables never satisfy it (same reason as `::slotted()`). The
+        // slot's own fallback content is not an assignment. `:not()` around either
+        // form is plain negation, so an empty slot satisfies `:not(:has-slotted(…))`
+        // while a matching slotted element defeats it.
+        //
+        // The argument selects only elements, in their own tree: the slot's
+        // ancestor bloom and scope do not apply.
         PseudoClass::HasSlotted(argument) => {
+            if element.tag_name() != "slot" {
+                return false;
+            }
             let light = MatchingContext {
                 pseudo: None,
                 scope: None,
@@ -1357,6 +1369,135 @@ mod tests {
         assert!(matches("em:nth-child(2 of .x)", &el, &ns));
         // plain nth-child still counts all siblings.
         assert!(matches("em:nth-child(2)", &el, &ns));
+    }
+
+    #[test]
+    fn has_slotted_matches_only_slots_with_flattened_slottables() {
+        // Spec: CSS Shadow 1 §3.2.5 — the bare form matches any non-empty
+        // flattened slottable list, including a whitespace-only text node, and it
+        // matches nothing on a non-slot element or on fallback-only content.
+        let (tree, ns) = setup();
+        let host = tree.add("div", None);
+        let slot = tree.add("slot", Some(host));
+        let filled = tree.add("slot", Some(host));
+        let empty_text = tree.add("slot", Some(host));
+        let item = tree.add("span", Some(host));
+        tree.assign(slot, &[None]);
+        tree.assign(filled, &[Some(item)]);
+        tree.assign(empty_text, &[]);
+        assert!(matches(":has-slotted", &tree.element(slot), &ns));
+        assert!(matches(":has-slotted", &tree.element(filled), &ns));
+        assert!(!matches(":has-slotted", &tree.element(empty_text), &ns));
+        assert!(!matches(
+            "slot:not(:has-slotted)",
+            &tree.element(filled),
+            &ns
+        ));
+        assert!(matches(
+            "slot:not(:has-slotted)",
+            &tree.element(empty_text),
+            &ns
+        ));
+        // A non-slot element never matches, even with an assignment list.
+        tree.assign(host, &[Some(item)]);
+        assert!(!matches(":has-slotted", &tree.element(host), &ns));
+    }
+
+    #[test]
+    fn has_slotted_argument_selects_elements_never_text() {
+        // Spec: CSS Shadow 1 §3.2.5 — the functional form needs a slotted *element*
+        // that matches the argument. A text slottable cannot satisfy it, so an
+        // element-only slot defeats `:not(:has-slotted(div))` while a text-only slot
+        // satisfies it.
+        let (tree, ns) = setup();
+        let host = tree.add("div", None);
+        let with_div = tree.add("slot", Some(host));
+        let with_text = tree.add("slot", Some(host));
+        let div = tree.add("div", Some(host));
+        tree.assign(with_div, &[Some(div)]);
+        tree.assign(with_text, &[None]);
+        assert!(matches(":has-slotted(div)", &tree.element(with_div), &ns));
+        assert!(matches(
+            "slot:not(:has-slotted(div))",
+            &tree.element(with_text),
+            &ns
+        ));
+        assert!(!matches(":has-slotted(div)", &tree.element(with_text), &ns));
+        tree.element(div).add_class("slotted");
+        assert!(matches(
+            ":has-slotted(.slotted)",
+            &tree.element(with_div),
+            &ns
+        ));
+        assert!(!matches(
+            ":has-slotted(.other)",
+            &tree.element(with_div),
+            &ns
+        ));
+    }
+
+    #[test]
+    fn has_slotted_argument_matches_siblings_in_the_assigned_elements_tree() {
+        // Spec: CSS Shadow 1 §3.2.5 — a complex argument is matched with the slotted
+        // element as subject, so two consecutive slotted elements satisfy `div + div`
+        // for the slot holding the first one.
+        let (tree, ns) = setup();
+        let host = tree.add("div", None);
+        let first = tree.add("slot", Some(host));
+        let second = tree.add("slot", Some(host));
+        let a = tree.add("div", Some(host));
+        let b = tree.add("div", Some(host));
+        tree.assign(first, &[Some(a)]);
+        tree.assign(second, &[Some(b)]);
+        assert!(matches(
+            ":has-slotted(div + div)",
+            &tree.element(second),
+            &ns
+        ));
+        assert!(!matches(
+            ":has-slotted(div + div)",
+            &tree.element(first),
+            &ns
+        ));
+        assert!(matches(
+            ":has-slotted(*) + :has-slotted(*)",
+            &tree.element(second),
+            &ns
+        ));
+        assert!(!matches(
+            ":has-slotted(*) + :has-slotted(*)",
+            &tree.element(first),
+            &ns
+        ));
+    }
+
+    #[test]
+    fn has_slotted_flattens_nested_slots_and_ignores_fallback() {
+        // Spec: CSS Shadow 1 §3.2.5 with WHATWG DOM §4.2.2.3 — a slottable that is
+        // itself a slot is replaced by its flattened contents, and an empty nested
+        // slot contributes nothing. The queried slot's own fallback is not an
+        // assignment.
+        let (tree, ns) = setup();
+        let outer_host = tree.add("div", None);
+        let inner_host = tree.add("div", Some(outer_host));
+        let projection = tree.add("slot", Some(inner_host));
+        let inner = tree.add("slot", Some(inner_host));
+        let fallback_only = tree.add("slot", Some(outer_host));
+        let nested_item = tree.add("em", Some(outer_host));
+        let fallback_child = tree.add("i", Some(fallback_only));
+        tree.assign(projection, &[Some(inner)]);
+        tree.assign(inner, &[Some(nested_item)]);
+        tree.assign(fallback_only, &[]);
+        let _ = fallback_child;
+        assert!(matches(":has-slotted", &tree.element(inner), &ns));
+        assert!(matches(":has-slotted(em)", &tree.element(inner), &ns));
+        assert!(!matches(":has-slotted", &tree.element(fallback_only), &ns));
+        // An assigned slot with no flattened content is not itself a slottable.
+        let empty_inner = tree.add("slot", Some(outer_host));
+        let wrapper = tree.add("slot", Some(outer_host));
+        tree.assign(wrapper, &[Some(empty_inner)]);
+        tree.assign(empty_inner, &[]);
+        assert!(!matches(":has-slotted", &tree.element(wrapper), &ns));
     }
 
     #[test]

@@ -71,13 +71,13 @@ evidence = ["live Metal compute test", "live Metal render-pass pixel test", "liv
 [[crate]]
 name = "ae-embed-ffi"
 tier = 1
-max_unsafe_blocks = 5
-justification = "C ABI for libaux_engine. Two unsafe no_mangle exports, one validated read of the expression bytes, one write of the caller length, and one write of the result bytes. Null pointers, short buffers, and invalid UTF-8 return status codes."
-evidence = ["Rust ABI tests for version, integer eval, null, UTF-8, truncation, and length", "Python ctypes smoke test of the cdylib", "SAFETY review"]
+max_unsafe_blocks = 7
+justification = "C ABI for libaux_engine. Four unsafe no_mangle exports (version, contract version, eval, host round trip), one validated read of the expression bytes, one write of the caller length, and one write of the result bytes. Null pointers, short buffers, invalid UTF-8, and contract failures return status codes."
+evidence = ["Rust ABI tests for version, contract version, host round trip, integer eval, null, UTF-8, truncation, and length", "Python ctypes smoke test of the cdylib", "SAFETY review"]
 
 [[crate]]
 name = "ae-appkit"
 tier = 1
-max_unsafe_blocks = 29
-justification = "Native macOS window (SPEC S21 headed ae-shell, S1 window requirement): exact non-variadic arm64 Objective-C sends for NSApplication/NSWindow/NSThread/NSDate, the NSApp and NSDefaultRunLoopMode anchor globals, and CoreGraphics CGImage upload from copied CFData; plus, under the owner-delegated scoped exception for the window-input v2 slice (coordinator ledger decision, swarm board #126), four input wrappers — send_usize0 (NSEvent type / NSString length), send_point0 (locationInWindow), send_f64_0 (backingScaleFactor / scrolling deltas), send_u16_1_usize (characterAtIndex:). Five extern blocks and twenty-four single-operation wrappers; every result null-checked into typed AppKitError before use."
-evidence = ["ae-appkit unit tests (validation, typed errors, classification/coordinate mapping, off-main-thread rejection)", "manual macOS GUI smoke via ae-shell window --timeout-ms (ignored cli test)", "SAFETY review"]
+max_unsafe_blocks = 37
+justification = "Native macOS window (SPEC S21 headed ae-shell, S1 window requirement): exact non-variadic arm64 Objective-C sends for NSApplication/NSWindow/NSThread/NSDate, the NSApp and NSDefaultRunLoopMode anchor globals, and CoreGraphics CGImage upload from copied CFData; plus, under the owner-delegated scoped exception for the window-input v2 slice (coordinator ledger decision, swarm board #126), four input wrappers — send_usize0 (NSEvent type / NSString length), send_point0 (locationInWindow), send_f64_0 (backingScaleFactor / scrolling deltas), send_u16_1_usize (characterAtIndex:). Twenty-four single-operation wrappers so far. Moonshot 03 live-replay work adds eight: the two synthesized-event initializers `+[NSEvent mouseEventWithType:location:...]` and `+[NSEvent keyEventWithType:location:...]` (seven and eleven ABI positions, each proven against the arm64 signature), `[NSApplication postEvent:atStart:]`, `-[NSWindow windowNumber]` as a signed send, and a `task_info`+`mach_task_self_` read of `mach_task_basic_info` for RSS and peak RSS. Seven extern blocks; every result null-checked into typed AppKitError before use."
+evidence = ["ae-appkit unit tests (validation, typed errors, classification/coordinate mapping, off-main-thread rejection, synthesized-event construction)", "manual macOS GUI smoke via ae-shell window --timeout-ms (ignored cli test) and the live replay gate", "SAFETY review"]

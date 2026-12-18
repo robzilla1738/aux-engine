@@ -1,0 +1,36 @@
+{
+  "label": "identity-00",
+  "url": "http://127.0.0.1:51007/tall",
+  "script": "wait_ms 300\nscroll_down 400\nwait_ms 400\nscroll_down 400\nwait_ms 400\nwait_ms 120\nclose\n",
+  "host_pid": 75633,
+  "killed_child": null,
+  "killed_self": null,
+  "killed_at_ms": null,
+  "frames_presented_after_kill": 0,
+  "samples": [
+    {
+      "t_ns": 3332541,
+      "pid": 75633,
+      "ppid": 56074,
+      "rss_kb": 6160,
+      "cpu_s": 0.01,
+      "comm": "/Volumes/1TB/aux-engine/target/debug/ae-shell"
+    },
+    {
+      "t_ns": 142425541,
+      "pid": 75633,
+      "ppid": 56074,
+      "rss_kb": 68112,
+      "cpu_s": 0.08,
+      "comm": "/Volumes/1TB/aux-engine/target/debug/ae-shell"
+    }
+  ],
+  "children": [],
+  "receipt": {},
+  "steps": [],
+  "stdout": "",
+  "stderr": "ae-renderer: UnexpectedMessage: IPC wire error: unexpected trailing bytes in IPC frame\nkernel error: kernel IPC error: IPC I/O error: failed to fill whole buffer\n",
+  "exit_code": 1,
+  "timed_out": false,
+  "wall_ms": 198.917708
+}

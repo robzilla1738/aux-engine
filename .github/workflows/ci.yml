@@ -140,7 +140,7 @@ jobs:
       - name: Check WPT rendering against the recorded cases
         run: |
           python3 -B -m unittest discover -s tools/evidence
-          python3 -B -m unittest discover -s tools/ci -p test_provision.py
+          python3 -B -m unittest discover -s tools/ci -p 'test_*.py'
           for baseline in evidence/reftests/*.json; do
             suite=$(basename "$baseline" .json)
             report="target/reftests/$suite.json"

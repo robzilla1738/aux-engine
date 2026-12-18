@@ -266,3 +266,138 @@ impl SlotAssignments {
         false
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use ae_base::NodeSlot;
+    use ae_html::{ShadowRootMode, SlotAssignmentMode};
+
+    use super::SlotAssignments;
+    use crate::{Document, DomError, ShadowOptions};
+
+    fn open_shadow() -> ShadowOptions {
+        ShadowOptions {
+            mode: ShadowRootMode::Open,
+            delegates_focus: false,
+            slot_assignment: SlotAssignmentMode::Named,
+            clonable: false,
+            serializable: false,
+        }
+    }
+
+    /// Host with a shadow tree containing `slot`; returns `(host, root, slot)`.
+    fn host_with_slot(document: &mut Document) -> Result<(NodeSlot, NodeSlot, NodeSlot), DomError> {
+        let host = document.create_element("div")?;
+        let root = document.attach_shadow(host, open_shadow())?;
+        let slot = document.create_element("slot")?;
+        document.append_child(root, slot)?;
+        Ok((host, root, slot))
+    }
+
+    #[test]
+    fn flattened_visits_assigned_text_and_ignores_fallback() -> Result<(), DomError> {
+        // Spec: CSS Shadow 1 §3.2.5 — the slot's own fallback content is not an
+        // assignment, and a text slottable (even a whitespace and even an empty one)
+        // is a flattened slottable.
+        let mut document = Document::new()?;
+        let (host, _root, slot) = host_with_slot(&mut document)?;
+        let assignments = SlotAssignments::collect(&document, slot)?;
+        assert!(!assignments.any_flattened(slot, |_| true));
+
+        let fallback = document.create_element("span")?;
+        document.append_child(slot, fallback)?;
+        let assignments = SlotAssignments::collect(&document, slot)?;
+        assert!(!assignments.any_flattened(slot, |_| true));
+
+        let empty_text = document.create_text("")?;
+        document.append_child(host, empty_text)?;
+        let assignments = SlotAssignments::collect(&document, slot)?;
+        let mut visited = Vec::new();
+        assert!(assignments.any_flattened(slot, |node| {
+            visited.push(node);
+            true
+        }));
+        assert_eq!(visited, vec![empty_text]);
+        Ok(())
+    }
+
+    #[test]
+    fn flattened_skips_an_empty_nested_slot_and_keeps_its_host_a_slottable() -> Result<(), DomError>
+    {
+        // Spec: CSS Shadow 1 §3.2.5 with WHATWG DOM §4.2.2.3 — a slottable that is
+        // itself a slot flattens to its own assigned nodes (or fallback). An empty
+        // nested slot therefore contributes nothing to the projecting slot, while the
+        // element that hosts it stays an ordinary slottable.
+        let mut document = Document::new()?;
+        let outer = document.create_element("div")?;
+        let outer_root = document.attach_shadow(outer, open_shadow())?;
+        let projection = document.create_element("slot")?;
+        document.append_child(outer_root, projection)?;
+
+        let inner = document.create_element("div")?;
+        document.append_child(outer, inner)?;
+        let inner_root = document.attach_shadow(inner, open_shadow())?;
+        let inner_slot = document.create_element("slot")?;
+        document.append_child(inner_root, inner_slot)?;
+
+        // The inner slot has nothing assigned and no fallback: `:has-slotted` is false.
+        let assignments = SlotAssignments::collect(&document, inner_slot)?;
+        assert!(!assignments.any_flattened(inner_slot, |_| true));
+
+        // The projecting slot still exposes the inner host, which is a slottable.
+        let assignments = SlotAssignments::collect(&document, projection)?;
+        let mut visited = Vec::new();
+        assert!(assignments.any_flattened(projection, |node| {
+            visited.push(node);
+            true
+        }));
+        assert_eq!(visited, vec![inner]);
+
+        // A `<slot>` in the *light* tree carries no assignments of its own, so it is
+        // an ordinary leaf slottable rather than a projection point.
+        let nested = document.create_element("slot")?;
+        document.append_child(inner, nested)?;
+        let item = document.create_element("em")?;
+        document.append_child(nested, item)?;
+        let assignments = SlotAssignments::collect(&document, inner_slot)?;
+        let mut visited = Vec::new();
+        assert!(assignments.any_flattened(inner_slot, |node| {
+            visited.push(node);
+            true
+        }));
+        assert_eq!(visited, vec![nested]);
+        Ok(())
+    }
+
+    #[test]
+    fn flattened_is_empty_for_a_manual_slot_until_assign_is_called() -> Result<(), DomError> {
+        // Spec: WHATWG HTML §4.12.4 — in manual mode the host's children are not
+        // candidates until `assign()` lists them, so `:has-slotted` stays false.
+        let mut document = Document::new()?;
+        let host = document.create_element("div")?;
+        let root = document.attach_shadow(
+            host,
+            ShadowOptions {
+                slot_assignment: SlotAssignmentMode::Manual,
+                ..open_shadow()
+            },
+        )?;
+        let slot = document.create_element("slot")?;
+        document.append_child(root, slot)?;
+        let child = document.create_element("span")?;
+        document.append_child(host, child)?;
+
+        let assignments = SlotAssignments::collect(&document, slot)?;
+        assert!(!assignments.any_flattened(slot, |_| true));
+
+        document.assign_slot(slot, &[child])?;
+        let assignments = SlotAssignments::collect(&document, slot)?;
+        let mut visited = Vec::new();
+        assert!(assignments.any_flattened(slot, |node| {
+            visited.push(node);
+            true
+        }));
+        assert_eq!(visited, vec![child]);
+        Ok(())
+    }
+}

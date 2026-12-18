@@ -3,23 +3,35 @@
 //! Trusted UI-free browser kernel broker: process lifecycle, pre-warmed spare
 //! renderer pool, site-per-process assignment, out-of-process frames,
 //! site-scoped storage, capability minting, and fail-closed IPC coordination.
+//!
+//! The kernel owns no document. It negotiates a protocol version with each
+//! child, hands it one site and one document at a time, validates the frames
+//! that come back, and rejects anything stale before a host can present it.
 
 use std::fmt;
 use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use ae_base::{CapabilityToken, ProcessId, SiteKey, StoragePartitionId};
 use ae_ipc::{IpcError, KernelChannel, RendererChannel, channel_pair};
-use ae_ipc_schema::{KernelToRenderer, PROTOCOL_VERSION, RendererToKernel};
+use ae_ipc_schema::{
+    DamageRect, ErrorCode, FrameSeq, KernelToRenderer, MAX_FRAME_BYTES, NavId,
+    PROTOCOL_MAX_VERSION, PROTOCOL_MIN_VERSION, RendererToKernel, ShutdownReason, TaskId, ViewId,
+    negotiate_version,
+};
 use ae_sandbox::{SandboxError, SandboxProfile, SandboxedChild, spawn_sandboxed_child};
 use ae_url::UrlError;
 
 mod assign;
 mod frame;
 mod history;
+mod inbound;
 mod partition;
 mod session;
+mod trace;
+mod view;
 
 pub use assign::{AgentClusterKey, IsolationError, IsolationMode};
 pub use frame::{FocusTarget, FrameBox, FrameError, FramePoint, FrameTree, HitTarget};
@@ -27,8 +39,17 @@ pub use history::{
     BfcachePolicy, DocumentSnapshot, HistoryError, HistoryEvent, HistoryOutcome,
     NavigateDisposition, NavigationEntry, NavigationType, SessionHistory,
 };
+pub use inbound::{Assembly, InboundFrame};
 pub use partition::{PartitionError, PartitionRegistry, StoragePartition, StoragePartitionKey};
-pub use session::{ChildFrame, IsolatedSession};
+pub use session::{ChildExit, ChildFrame, IsolatedSession, NavigationOutcome, error_code_name};
+pub use trace::{CounterKind, Counters, SCHEMA, Trace, Val, redact_url};
+pub use view::{StaleReason, ViewBook};
+
+/// Default time a renderer has to answer one request before the call fails.
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Time allowed for the version handshake. The child does no work before it.
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Errors produced by kernel process lifecycle operations.
 #[derive(Debug)]
@@ -39,6 +60,28 @@ pub enum KernelError {
     Ipc(IpcError),
     /// Child violated protocol or failed to confirm OS sandbox enforcement.
     ProtocolViolation(&'static str),
+    /// The child and the kernel share no protocol version.
+    Negotiation {
+        /// Range the kernel offered.
+        offered: (u16, u16),
+        /// Range the child reported.
+        spoke: (u16, u16),
+    },
+    /// A bounded wait expired. The child may still be healthy.
+    Timeout,
+    /// The child exited or closed the channel.
+    Exited,
+    /// A frame failed header or reassembly validation.
+    Inbound(&'static str),
+    /// A frame arrived for a retired generation, navigation or sequence.
+    Stale(StaleReason),
+    /// The renderer reported a typed failure.
+    Renderer {
+        /// Reported code.
+        code: ErrorCode,
+        /// Reported detail.
+        detail: String,
+    },
     /// Site or origin key could not be formed.
     Isolation(IsolationError),
     /// Frame tree rejected the operation.
@@ -49,6 +92,10 @@ pub enum KernelError {
     Url(UrlError),
     /// No active renderer exists with the requested process id.
     MissingProcess(ProcessId),
+    /// The frame has no live renderer (never loaded, or its child died).
+    MissingView,
+    /// The trace file could not be written.
+    Trace(std::io::Error),
 }
 
 impl fmt::Display for KernelError {
@@ -57,11 +104,23 @@ impl fmt::Display for KernelError {
             Self::Sandbox(err) => write!(f, "kernel sandbox error: {err}"),
             Self::Ipc(err) => write!(f, "kernel IPC error: {err}"),
             Self::ProtocolViolation(reason) => write!(f, "renderer protocol violation: {reason}"),
+            Self::Negotiation { offered, spoke } => write!(
+                f,
+                "no shared protocol version: kernel offers {}..={}, renderer speaks {}..={}",
+                offered.0, offered.1, spoke.0, spoke.1
+            ),
+            Self::Timeout => f.write_str("renderer deadline expired"),
+            Self::Exited => f.write_str("renderer exited"),
+            Self::Inbound(what) => write!(f, "invalid inbound frame: {what}"),
+            Self::Stale(why) => write!(f, "stale frame: {}", why.as_str()),
+            Self::Renderer { code, detail } => write!(f, "renderer error {code:?}: {detail}"),
             Self::Isolation(err) => write!(f, "site isolation error: {err}"),
             Self::Frame(err) => write!(f, "frame tree error: {err}"),
             Self::Partition(err) => write!(f, "storage partition error: {err}"),
             Self::Url(err) => write!(f, "navigation URL error: {err}"),
             Self::MissingProcess(pid) => write!(f, "unknown renderer process {pid:?}"),
+            Self::MissingView => f.write_str("frame has no live renderer view"),
+            Self::Trace(err) => write!(f, "trace write failed: {err}"),
         }
     }
 }
@@ -71,11 +130,20 @@ impl std::error::Error for KernelError {
         match self {
             Self::Sandbox(err) => Some(err),
             Self::Ipc(err) => Some(err),
-            Self::ProtocolViolation(_) | Self::MissingProcess(_) => None,
             Self::Isolation(err) => Some(err),
             Self::Frame(err) => Some(err),
             Self::Partition(err) => Some(err),
             Self::Url(err) => Some(err),
+            Self::Trace(err) => Some(err),
+            Self::ProtocolViolation(_)
+            | Self::Negotiation { .. }
+            | Self::Timeout
+            | Self::Exited
+            | Self::Inbound(_)
+            | Self::Stale(_)
+            | Self::Renderer { .. }
+            | Self::MissingProcess(_)
+            | Self::MissingView => None,
         }
     }
 }
@@ -110,10 +178,46 @@ impl From<SandboxError> for KernelError {
     }
 }
 
+impl From<std::io::Error> for KernelError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Trace(err)
+    }
+}
+
 impl From<IpcError> for KernelError {
     fn from(err: IpcError) -> Self {
-        Self::Ipc(err)
+        match err {
+            IpcError::Timeout => Self::Timeout,
+            IpcError::Closed => Self::Exited,
+            other => Self::Ipc(other),
+        }
     }
+}
+
+/// The terminal answer to one kernel request.
+#[derive(Debug)]
+pub enum Reply {
+    DocLoaded {
+        nav: NavId,
+        dom_mutations: u32,
+        script_errors: u16,
+        elapsed_us: u64,
+        frame: Option<InboundFrame>,
+    },
+    TickDone {
+        dom_mutations: u32,
+        painted: bool,
+        frame: Option<InboundFrame>,
+    },
+    Frame(InboundFrame),
+    Cancelled,
+    Failed {
+        code: ErrorCode,
+        detail: String,
+    },
+    Pong,
+    SiteAssigned,
+    ShuttingDown,
 }
 
 #[derive(Debug)]
@@ -135,6 +239,10 @@ pub struct RendererHandle {
     assigned_site: Option<SiteKey>,
     endpoint: RendererEndpoint,
     channel: KernelChannel,
+    accepted_version: u16,
+    /// A request timed out, so its reply is still in flight and must be
+    /// consumed before the next request can be trusted.
+    pending_reply: bool,
 }
 
 impl RendererHandle {
@@ -148,6 +256,21 @@ impl RendererHandle {
     #[must_use]
     pub fn assigned_site(&self) -> Option<&SiteKey> {
         self.assigned_site.as_ref()
+    }
+
+    /// Negotiated protocol version.
+    #[must_use]
+    pub const fn protocol_version(&self) -> u16 {
+        self.accepted_version
+    }
+
+    /// OS process id, when the endpoint is a real child.
+    #[must_use]
+    pub fn os_process_id(&self) -> Option<u32> {
+        match &self.endpoint {
+            RendererEndpoint::Child(child) => Some(child.id()),
+            RendererEndpoint::SocketWorker(_) => None,
+        }
     }
 
     /// Locks a spare renderer to exactly one `(StoragePartitionId, SiteKey)` pair.
@@ -173,18 +296,14 @@ impl RendererHandle {
             capability_token,
         })?;
 
-        match self.channel.recv()? {
-            RendererToKernel::SiteAssigned { site: ack } if ack == site => {
-                self.assigned_site = Some(site);
-                Ok(())
-            }
-            _ => {
-                self.kill_and_reap();
-                Err(KernelError::ProtocolViolation(
-                    "unexpected response to AssignSite",
-                ))
-            }
+        if let Reply::SiteAssigned = self.read_terminal(HANDSHAKE_TIMEOUT, &Expect::default())? {
+            self.assigned_site = Some(site);
+            return Ok(());
         }
+        self.kill_and_reap();
+        Err(KernelError::ProtocolViolation(
+            "unexpected response to AssignSite",
+        ))
     }
 
     /// Sends a liveness `Ping` and verifies the matching `Pong` nonce.
@@ -193,13 +312,386 @@ impl RendererHandle {
     /// Returns [`KernelError`] on IPC error or mismatched nonce (terminating the child).
     pub fn ping(&mut self, nonce: u64) -> Result<(), KernelError> {
         self.channel.send(&KernelToRenderer::Ping { nonce })?;
-        match self.channel.recv()? {
-            RendererToKernel::Pong { nonce: reply } if reply == nonce => Ok(()),
-            _ => {
-                self.kill_and_reap();
-                Err(KernelError::ProtocolViolation("mismatched Pong nonce"))
+        if let Reply::Pong = self.read_terminal(DEFAULT_REQUEST_TIMEOUT, &Expect::default())? {
+            return Ok(());
+        }
+        self.kill_and_reap();
+        Err(KernelError::ProtocolViolation("mismatched Pong nonce"))
+    }
+
+    /// Creates a view generation and loads a document into it.
+    ///
+    /// # Errors
+    /// Returns [`KernelError`] on IPC failure, a deadline exit or a renderer
+    /// error. A failed load leaves no view bound.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_document(
+        &mut self,
+        view: ViewId,
+        nav: NavId,
+        task: TaskId,
+        url: &str,
+        html: &str,
+        width: u32,
+        height: u32,
+        scale_milli: u32,
+        scroll: (i32, i32),
+        deadline: Duration,
+    ) -> Result<Reply, KernelError> {
+        self.channel.send(&KernelToRenderer::CreateView {
+            view,
+            width,
+            height,
+            scale_milli,
+        })?;
+        self.channel.send(&KernelToRenderer::LoadDocument {
+            view,
+            nav,
+            task,
+            url: url.to_owned(),
+            html: html.to_owned(),
+            scroll_x: scroll.0,
+            scroll_y: scroll.1,
+        })?;
+        self.exchange(deadline, &Expect::view(view, nav))
+    }
+
+    /// Runs timers on a view.
+    ///
+    /// # Errors
+    /// See [`Self::load_document`].
+    pub fn tick(
+        &mut self,
+        view: ViewId,
+        nav: NavId,
+        task: TaskId,
+        now_ms: u64,
+        deadline: Duration,
+    ) -> Result<Reply, KernelError> {
+        self.channel
+            .send(&KernelToRenderer::Tick { view, task, now_ms })?;
+        self.exchange(deadline, &Expect::view(view, nav))
+    }
+
+    /// Scrolls a view.
+    ///
+    /// # Errors
+    /// See [`Self::load_document`].
+    pub fn scroll(
+        &mut self,
+        view: ViewId,
+        nav: NavId,
+        x: i32,
+        y: i32,
+        deadline: Duration,
+    ) -> Result<Reply, KernelError> {
+        self.channel
+            .send(&KernelToRenderer::Scroll { view, x, y })?;
+        self.exchange(deadline, &Expect::view(view, nav))
+    }
+
+    /// Cancels a task without waiting for its outcome.
+    ///
+    /// # Errors
+    /// Returns [`KernelError`] when the command cannot be written.
+    pub fn cancel(&mut self, task: TaskId) -> Result<(), KernelError> {
+        Ok(self.channel.send(&KernelToRenderer::Cancel { task })?)
+    }
+
+    /// Sends a request and reads until its terminal reply, assembling any frame.
+    fn exchange(&mut self, deadline: Duration, expect: &Expect) -> Result<Reply, KernelError> {
+        if self.pending_reply {
+            // A previous request expired; its reply is still queued. Consume it
+            // so this one does not read the wrong frame.
+            self.drain_inflight(Duration::from_millis(500))?;
+        }
+        let outcome = self.collect_reply(deadline, expect);
+        self.pending_reply = matches!(outcome, Err(KernelError::Timeout));
+        outcome
+    }
+
+    fn collect_reply(&mut self, deadline: Duration, expect: &Expect) -> Result<Reply, KernelError> {
+        let started = Instant::now();
+        self.read_terminal(deadline, expect).and_then(|reply| {
+            let remaining = deadline.saturating_sub(started.elapsed());
+            match reply {
+                Reply::DocLoaded {
+                    nav,
+                    dom_mutations,
+                    script_errors,
+                    elapsed_us,
+                    frame: None,
+                } => {
+                    let frame = self.read_frame(remaining, expect)?;
+                    Ok(Reply::DocLoaded {
+                        nav,
+                        dom_mutations,
+                        script_errors,
+                        elapsed_us,
+                        frame: Some(frame),
+                    })
+                }
+                Reply::TickDone {
+                    dom_mutations,
+                    painted: true,
+                    frame: None,
+                } => {
+                    let frame = self.read_frame(remaining, expect)?;
+                    Ok(Reply::TickDone {
+                        dom_mutations,
+                        painted: true,
+                        frame: Some(frame),
+                    })
+                }
+                other => Ok(other),
+            }
+        })
+    }
+
+    /// Reads until a non-frame terminal message arrives.
+    #[allow(clippy::never_loop)]
+    fn read_terminal(&mut self, deadline: Duration, expect: &Expect) -> Result<Reply, KernelError> {
+        let started = Instant::now();
+        loop {
+            let remaining = deadline.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Err(KernelError::Timeout);
+            }
+            let message = self.channel.recv_within(remaining)?;
+            match message {
+                RendererToKernel::SiteAssigned { .. } => return Ok(Reply::SiteAssigned),
+                RendererToKernel::Pong { .. } => return Ok(Reply::Pong),
+                RendererToKernel::ShuttingDown { .. } => return Ok(Reply::ShuttingDown),
+                RendererToKernel::Cancelled { .. } => return Ok(Reply::Cancelled),
+                RendererToKernel::Error { code, detail } => {
+                    return Ok(Reply::Failed { code, detail });
+                }
+                RendererToKernel::DocLoaded {
+                    view,
+                    nav,
+                    dom_mutations,
+                    script_errors,
+                    elapsed_us,
+                } => {
+                    Self::check_generation(expect, view, nav)?;
+                    return Ok(Reply::DocLoaded {
+                        nav,
+                        dom_mutations,
+                        script_errors,
+                        elapsed_us,
+                        frame: None,
+                    });
+                }
+                RendererToKernel::TickDone {
+                    view,
+                    task: _,
+                    dom_mutations,
+                    painted,
+                } => {
+                    Self::check_view(expect, view)?;
+                    return Ok(Reply::TickDone {
+                        dom_mutations,
+                        painted,
+                        frame: None,
+                    });
+                }
+                RendererToKernel::FrameHeader {
+                    view, nav, frame, ..
+                } => {
+                    let assembly = self.open_assembly(view, nav, frame, &message)?;
+                    return Ok(Reply::Frame(
+                        self.finish_assembly(assembly, deadline, expect)?,
+                    ));
+                }
+                other => {
+                    return Err(KernelError::ProtocolViolation(match other {
+                        RendererToKernel::FrameChunk { .. } => "chunk without a header",
+                        RendererToKernel::RendererReady { .. } => "duplicate handshake",
+                        RendererToKernel::HelloAck { .. } | RendererToKernel::Reject { .. } => {
+                            "handshake after InitRenderer"
+                        }
+                        _ => "unexpected renderer message",
+                    }));
+                }
             }
         }
+    }
+
+    /// Reads one whole frame for `expect`.
+    #[allow(clippy::never_loop)]
+    fn read_frame(
+        &mut self,
+        deadline: Duration,
+        expect: &Expect,
+    ) -> Result<InboundFrame, KernelError> {
+        let started = Instant::now();
+        let header = loop {
+            let remaining = deadline.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Err(KernelError::Timeout);
+            }
+            match self.channel.recv_within(remaining)? {
+                message @ RendererToKernel::FrameHeader { .. } => break message,
+                RendererToKernel::Error { code, detail } => {
+                    return Err(KernelError::Renderer { code, detail });
+                }
+                RendererToKernel::Cancelled { .. } => return Err(KernelError::Exited),
+                other => {
+                    return Err(KernelError::ProtocolViolation(match other {
+                        RendererToKernel::FrameChunk { .. } => "chunk without a header",
+                        _ => "expected a frame header",
+                    }));
+                }
+            }
+        };
+        let RendererToKernel::FrameHeader {
+            view, nav, frame, ..
+        } = header
+        else {
+            return Err(KernelError::Inbound("expected a frame header"));
+        };
+        let assembly = self.open_assembly(view, nav, frame, &header)?;
+        self.finish_assembly(assembly, deadline, expect)
+    }
+
+    #[allow(clippy::unused_self)]
+    fn open_assembly(
+        &mut self,
+        view: ViewId,
+        nav: NavId,
+        frame: FrameSeq,
+        header: &RendererToKernel,
+    ) -> Result<Assembly, KernelError> {
+        let RendererToKernel::FrameHeader {
+            width,
+            height,
+            stride,
+            format,
+            total_bytes,
+            chunks,
+            damage,
+            paint_kind,
+            ..
+        } = header
+        else {
+            return Err(KernelError::Inbound("not a header"));
+        };
+        Assembly::begin(
+            view,
+            nav,
+            frame,
+            *width,
+            *height,
+            *stride,
+            *format,
+            *total_bytes,
+            *chunks,
+            *damage,
+            *paint_kind,
+        )
+    }
+
+    fn finish_assembly(
+        &mut self,
+        assembly: Assembly,
+        deadline: Duration,
+        expect: &Expect,
+    ) -> Result<InboundFrame, KernelError> {
+        let frame = self.read_chunks(assembly, deadline)?;
+        Self::check_generation(expect, frame.view, frame.nav)?;
+        Ok(frame)
+    }
+
+    fn read_chunks(
+        &mut self,
+        mut assembly: Assembly,
+        deadline: Duration,
+    ) -> Result<InboundFrame, KernelError> {
+        let started = Instant::now();
+        loop {
+            if assembly.complete() {
+                return assembly.finish();
+            }
+            let remaining = deadline.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Err(KernelError::Timeout);
+            }
+            match self.channel.recv_within(remaining)? {
+                RendererToKernel::FrameChunk {
+                    frame,
+                    index,
+                    bytes,
+                    ..
+                } => assembly.push(frame, index, &bytes)?,
+                RendererToKernel::Error { code, detail } => {
+                    return Err(KernelError::Renderer { code, detail });
+                }
+                other => {
+                    return Err(KernelError::ProtocolViolation(match other {
+                        RendererToKernel::FrameHeader { .. } => "header inside a frame",
+                        _ => "expected a frame chunk",
+                    }));
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::unused_self)]
+    /// Consumes one expired reply, discarding its frame, if anything is queued.
+    ///
+    /// # Errors
+    /// Returns [`KernelError`] on a transport failure or protocol violation.
+    fn drain_inflight(&mut self, deadline: Duration) -> Result<(), KernelError> {
+        let started = Instant::now();
+        let mut chunks_left: Option<u16> = None;
+        loop {
+            if chunks_left == Some(0) {
+                return Ok(());
+            }
+            let remaining = deadline.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Err(KernelError::Timeout);
+            }
+            match self.channel.recv_within(remaining) {
+                Err(IpcError::Timeout) => return Ok(()),
+                Err(err) => return Err(KernelError::from(err)),
+                Ok(RendererToKernel::FrameHeader { chunks, .. }) => chunks_left = Some(chunks),
+                Ok(RendererToKernel::FrameChunk { .. }) => match chunks_left {
+                    Some(left) => chunks_left = Some(left.saturating_sub(1)),
+                    None => return Ok(()),
+                },
+                Ok(RendererToKernel::Error { code, detail }) => {
+                    return Err(KernelError::Renderer { code, detail });
+                }
+                // A non-frame terminal without a frame ends the expired reply.
+                Ok(_) => {
+                    if chunks_left.is_none() {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+
+    fn check_view(expect: &Expect, view: ViewId) -> Result<(), KernelError> {
+        match expect.view {
+            Some(expected) if expected != view => {
+                Err(KernelError::ProtocolViolation("reply names another view"))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn check_generation(expect: &Expect, view: ViewId, nav: NavId) -> Result<(), KernelError> {
+        Self::check_view(expect, view)?;
+        if let Some(expected) = expect.nav
+            && expected != nav
+        {
+            return Err(KernelError::ProtocolViolation(
+                "reply names another navigation",
+            ));
+        }
+        Ok(())
     }
 
     /// Requests graceful shutdown and waits for child exit.
@@ -207,32 +699,65 @@ impl RendererHandle {
     /// # Errors
     /// Returns [`KernelError`] if the child fails to acknowledge shutdown cleanly.
     pub fn shutdown(mut self) -> Result<std::process::ExitStatus, KernelError> {
-        self.channel.send(&KernelToRenderer::Shutdown)?;
-        let reply = self.channel.recv()?;
-        if reply != RendererToKernel::ShuttingDown {
-            self.kill_and_reap();
-            return Err(KernelError::ProtocolViolation(
-                "unexpected response to Shutdown",
-            ));
+        // An expired reply may still be queued; discard it before the ack.
+        if self.pending_reply {
+            let _ = self.drain_inflight(Duration::from_millis(500));
+        }
+        self.channel.send(&KernelToRenderer::Shutdown {
+            reason: ShutdownReason::Clean,
+        })?;
+        let started = Instant::now();
+        loop {
+            let remaining = HANDSHAKE_TIMEOUT.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                self.kill_and_reap();
+                return Err(KernelError::Timeout);
+            }
+            match self.channel.recv_within(remaining) {
+                Ok(RendererToKernel::ShuttingDown { .. }) | Err(IpcError::Closed) => break,
+                // A late frame from a task that already expired.
+                Ok(RendererToKernel::FrameHeader { .. } | RendererToKernel::FrameChunk { .. }) => {}
+                Ok(_) => {
+                    self.kill_and_reap();
+                    return Err(KernelError::ProtocolViolation(
+                        "unexpected response to Shutdown",
+                    ));
+                }
+                Err(err) => {
+                    self.kill_and_reap();
+                    return Err(KernelError::from(err));
+                }
+            }
         }
         match &mut self.endpoint {
-            RendererEndpoint::Child(child) => {
-                let status = child.wait().map_err(IpcError::from)?;
-                Ok(status)
-            }
+            RendererEndpoint::Child(child) => Ok(child.wait().map_err(IpcError::from)?),
             RendererEndpoint::SocketWorker(worker) => {
-                if let Some(join) = worker.take() {
-                    match join.join() {
-                        Ok(true) => {}
-                        _ => {
-                            return Err(KernelError::ProtocolViolation(
-                                "socket renderer worker exited abnormally",
-                            ));
-                        }
-                    }
+                if let Some(join) = worker.take()
+                    && !matches!(join.join(), Ok(true))
+                {
+                    return Err(KernelError::ProtocolViolation(
+                        "socket renderer worker exited abnormally",
+                    ));
                 }
                 Ok(zero_exit_status())
             }
+        }
+    }
+
+    /// Whether the child has already exited.
+    ///
+    /// # Errors
+    /// Returns [`KernelError::Ipc`] when `waitpid` fails.
+    pub fn try_exit_status(&mut self) -> Result<Option<std::process::ExitStatus>, KernelError> {
+        match &mut self.endpoint {
+            RendererEndpoint::Child(child) => Ok(child.try_wait().map_err(IpcError::from)?),
+            RendererEndpoint::SocketWorker(worker) => match worker {
+                Some(join) if join.is_finished() => {
+                    let finished = worker.take().is_some();
+                    Ok(finished.then_some(zero_exit_status()))
+                }
+                _ => Ok(None),
+            },
         }
     }
 
@@ -267,6 +792,22 @@ fn zero_exit_status() -> std::process::ExitStatus {
     std::process::ExitStatus::from_raw(0)
 }
 
+/// Which generation an expected reply must name.
+#[derive(Debug, Default, Clone, Copy)]
+struct Expect {
+    view: Option<ViewId>,
+    nav: Option<NavId>,
+}
+
+impl Expect {
+    const fn view(view: ViewId, nav: NavId) -> Self {
+        Self {
+            view: Some(view),
+            nav: Some(nav),
+        }
+    }
+}
+
 /// Manages sandboxed renderer processes and a pre-warmed spare pool for sub-5ms launch.
 #[derive(Debug)]
 pub struct RendererPool {
@@ -274,6 +815,7 @@ pub struct RendererPool {
     next_process_id: u64,
     next_capability_seed: u64,
     spare: Option<RendererHandle>,
+    offer: (u16, u16),
 }
 
 impl RendererPool {
@@ -285,6 +827,7 @@ impl RendererPool {
             next_process_id: 1,
             next_capability_seed: 0x1000_0001,
             spare: None,
+            offer: (PROTOCOL_MIN_VERSION, PROTOCOL_MAX_VERSION),
         }
     }
 
@@ -298,7 +841,23 @@ impl RendererPool {
             next_process_id: 1,
             next_capability_seed: 0x1000_0001,
             spare: None,
+            offer: (PROTOCOL_MIN_VERSION, PROTOCOL_MAX_VERSION),
         }
+    }
+
+    /// Overrides the version range this pool offers during handshake.
+    ///
+    /// Used to prove that a version the renderer does not speak fails cleanly.
+    #[must_use]
+    pub const fn with_offer(mut self, min_version: u16, max_version: u16) -> Self {
+        self.offer = (min_version, max_version);
+        self
+    }
+
+    /// Version range this pool offers.
+    #[must_use]
+    pub const fn offer(&self) -> (u16, u16) {
+        self.offer
     }
 
     /// Pre-warms a sandboxed idle renderer if none is currently parked in the pool.
@@ -348,9 +907,26 @@ impl RendererPool {
             }
         };
 
+        let negotiation = Self::negotiate(&mut channel, self.offer);
+        let accepted = match negotiation {
+            Ok(accepted) => accepted,
+            Err(err) => {
+                let mut handle = RendererHandle {
+                    process_id,
+                    assigned_site: None,
+                    endpoint,
+                    channel,
+                    accepted_version: PROTOCOL_MIN_VERSION,
+                    pending_reply: false,
+                };
+                handle.kill_and_reap();
+                return Err(err);
+            }
+        };
+
         channel.send(&KernelToRenderer::InitRenderer {
             process_id,
-            protocol_version: PROTOCOL_VERSION,
+            protocol_version: accepted,
         })?;
 
         let mut handle = RendererHandle {
@@ -358,28 +934,69 @@ impl RendererPool {
             assigned_site: None,
             endpoint,
             channel,
+            accepted_version: accepted,
+            pending_reply: false,
         };
 
-        match handle.channel.recv()? {
-            RendererToKernel::RendererReady {
+        match handle.channel.recv_within(HANDSHAKE_TIMEOUT) {
+            Ok(RendererToKernel::RendererReady {
                 process_id: ready_pid,
                 sandbox_enforced: true,
-            } if ready_pid == process_id => Ok(handle),
-            RendererToKernel::RendererReady {
+            }) if ready_pid == process_id => Ok(handle),
+            Ok(RendererToKernel::RendererReady {
                 sandbox_enforced: false,
                 ..
-            } => {
+            }) => {
                 handle.kill_and_reap();
                 Err(KernelError::ProtocolViolation(
                     "renderer failed to enforce OS sandbox",
                 ))
             }
-            _ => {
+            Ok(_) => {
                 handle.kill_and_reap();
                 Err(KernelError::ProtocolViolation(
                     "unexpected renderer handshake response",
                 ))
             }
+            Err(err) => {
+                handle.kill_and_reap();
+                Err(KernelError::from(err))
+            }
+        }
+    }
+
+    /// Runs the version handshake. `Reject` and an out-of-range acceptance both
+    /// fail closed.
+    fn negotiate(channel: &mut KernelChannel, offer: (u16, u16)) -> Result<u16, KernelError> {
+        let local = (PROTOCOL_MIN_VERSION, PROTOCOL_MAX_VERSION);
+        channel.send(&KernelToRenderer::Hello {
+            min_version: offer.0,
+            max_version: offer.1,
+        })?;
+        match channel.recv_within(HANDSHAKE_TIMEOUT)? {
+            RendererToKernel::HelloAck { accepted_version } => {
+                if accepted_version < local.0
+                    || accepted_version > local.1
+                    || accepted_version < offer.0
+                    || accepted_version > offer.1
+                {
+                    return Err(KernelError::Negotiation {
+                        offered: offer,
+                        spoke: local,
+                    });
+                }
+                Ok(accepted_version)
+            }
+            RendererToKernel::Reject {
+                min_version,
+                max_version,
+            } => Err(KernelError::Negotiation {
+                offered: offer,
+                spoke: (min_version, max_version),
+            }),
+            _ => Err(KernelError::ProtocolViolation(
+                "renderer did not answer the handshake",
+            )),
         }
     }
 
@@ -389,14 +1006,53 @@ impl RendererPool {
         let non_zero = NonZeroU64::new(raw).unwrap_or(NonZeroU64::MIN);
         CapabilityToken::from_non_zero(non_zero)
     }
+
+    /// Maximum usable frame byte length, for hosts sizing surfaces.
+    #[must_use]
+    pub const fn max_frame_bytes() -> usize {
+        MAX_FRAME_BYTES
+    }
 }
 
+/// In-process peer used by the socket-worker backend. Speaks the same protocol,
+/// including negotiation, but performs no document work.
 fn run_socket_renderer_worker(mut channel: RendererChannel) -> bool {
+    let accepted = match channel.recv() {
+        Ok(KernelToRenderer::Hello {
+            min_version,
+            max_version,
+        }) => match negotiate_version(
+            (PROTOCOL_MIN_VERSION, PROTOCOL_MAX_VERSION),
+            (min_version, max_version),
+            PROTOCOL_MAX_VERSION,
+        ) {
+            Ok(accepted) => {
+                if channel
+                    .send(&RendererToKernel::HelloAck {
+                        accepted_version: accepted,
+                    })
+                    .is_err()
+                {
+                    return false;
+                }
+                accepted
+            }
+            Err(_) => {
+                return channel
+                    .send(&RendererToKernel::Reject {
+                        min_version: PROTOCOL_MIN_VERSION,
+                        max_version: PROTOCOL_MAX_VERSION,
+                    })
+                    .is_ok();
+            }
+        },
+        _ => return false,
+    };
     let process_id = match channel.recv() {
         Ok(KernelToRenderer::InitRenderer {
             process_id,
             protocol_version,
-        }) if protocol_version == PROTOCOL_VERSION => process_id,
+        }) if protocol_version == accepted => process_id,
         _ => return false,
     };
     if channel
@@ -429,12 +1085,39 @@ fn run_socket_renderer_worker(mut channel: RendererChannel) -> bool {
                     return false;
                 }
             }
-            Ok(KernelToRenderer::Shutdown) => {
-                return channel.send(&RendererToKernel::ShuttingDown).is_ok();
+            Ok(KernelToRenderer::Shutdown { reason }) => {
+                return channel
+                    .send(&RendererToKernel::ShuttingDown { reason })
+                    .is_ok();
             }
-            Ok(KernelToRenderer::InitRenderer { .. }) | Err(_) => {
-                return false;
-            }
+            Ok(_) => {}
+            Err(_) => return false,
         }
     }
 }
+
+/// Frame geometry a host asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Extent {
+    /// Device pixel width.
+    pub width: u32,
+    /// Device pixel height.
+    pub height: u32,
+    /// Device scale in thousandths.
+    pub scale_milli: u32,
+}
+
+impl Extent {
+    /// Creates an extent.
+    #[must_use]
+    pub const fn new(width: u32, height: u32, scale_milli: u32) -> Self {
+        Self {
+            width,
+            height,
+            scale_milli,
+        }
+    }
+}
+
+/// Damage rectangle alias kept for host-side signatures.
+pub type Damage = DamageRect;

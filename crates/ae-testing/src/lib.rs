@@ -8,6 +8,7 @@ pub mod energy;
 pub mod frame;
 pub mod html5lib;
 pub mod html5lib_reconciliation;
+pub mod idlharness;
 pub mod ipc_fuzz;
 pub mod memory;
 pub mod oracle;

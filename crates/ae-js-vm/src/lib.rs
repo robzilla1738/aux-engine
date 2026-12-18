@@ -4822,7 +4822,8 @@ probe(function() {
             (
                 "let d = Object.getOwnPropertyDescriptor(Temporal.PlainDate.prototype, 'year'); \
                  [typeof d.get, d.set, d.enumerable, d.configurable, d.get.name].join()",
-                "function,,false,true,get year",
+                // Web IDL §3.7.3: interface members are enumerable.
+                "function,,true,true,get year",
             ),
             (
                 "Temporal.ZonedDateTime.prototype[Symbol.toStringTag]",
@@ -11274,11 +11275,12 @@ mod dom_tests {
         )?;
 
         for source in [
-            // WHATWG DOM §4.6: `innerHTML` is a get/set accessor, non-enumerable
-            // and configurable on the prototype like every other Web IDL member.
+            // WHATWG DOM §4.6: `innerHTML` is a get/set accessor, configurable on
+            // the prototype like every other Web IDL member. Web IDL §3.7.3 makes
+            // interface members enumerable, unlike ECMA-262 built-ins.
             "typeof innerHtml.get === 'function'",
             "typeof innerHtml.set === 'function'",
-            "innerHtml.enumerable === false",
+            "innerHtml.enumerable === true",
             "innerHtml.configurable === true",
             "innerHtml.get.length === 0",
             "innerHtml.set.length === 1",

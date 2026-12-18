@@ -70,6 +70,16 @@ pub(crate) enum JourneyStep {
     AssertNoErrorPage,
     Screenshot(PathBuf),
     Close,
+    /// Opens `url` in a new tab through the address-bar load path.
+    OpenTab(String),
+    /// Closes the active tab.
+    CloseTab,
+    /// Resizes the window to the given point size through the resize handler.
+    Resize(u32, u32),
+    /// Suspends and re-attaches the active surface `n` times.
+    AttachCycles(u32),
+    /// Asserts no surface layer, frame, or lease was leaked.
+    AssertHostClean,
 }
 
 /// Loads and parses a journey script file from disk.
@@ -143,6 +153,28 @@ pub(crate) fn parse_script(input: &str) -> Result<Vec<JourneyStep>, String> {
                 JourneyStep::Screenshot(PathBuf::from(rest))
             }
             "close" => JourneyStep::Close,
+            "open_tab" => {
+                if rest.is_empty() {
+                    return Err(format!("line {line_no}: `open_tab` requires a url"));
+                }
+                JourneyStep::OpenTab(rest.to_owned())
+            }
+            "close_tab" => JourneyStep::CloseTab,
+            "resize" => {
+                let mut parts = rest.split_whitespace();
+                let width = parts
+                    .next()
+                    .ok_or_else(|| format!("line {line_no}: `resize` requires <w> <h>"))?;
+                let height = parts
+                    .next()
+                    .ok_or_else(|| format!("line {line_no}: `resize` requires <w> <h>"))?;
+                JourneyStep::Resize(
+                    parse_u32(line_no, cmd, width)?,
+                    parse_u32(line_no, cmd, height)?,
+                )
+            }
+            "attach_cycles" => JourneyStep::AttachCycles(parse_u32(line_no, cmd, rest)?),
+            "assert_host_clean" => JourneyStep::AssertHostClean,
             other => parse_assert_command(line_no, other, rest)?,
         };
         steps.push(step);
@@ -258,6 +290,12 @@ fn parse_u64(line_no: usize, cmd: &str, value: &str) -> Result<u64, String> {
 fn parse_i32(line_no: usize, cmd: &str, value: &str) -> Result<i32, String> {
     value
         .parse::<i32>()
+        .map_err(|_| format!("line {line_no}: `{cmd}` expects integer, got {value:?}"))
+}
+
+fn parse_u32(line_no: usize, cmd: &str, value: &str) -> Result<u32, String> {
+    value
+        .parse::<u32>()
         .map_err(|_| format!("line {line_no}: `{cmd}` expects integer, got {value:?}"))
 }
 

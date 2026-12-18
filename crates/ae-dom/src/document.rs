@@ -3555,7 +3555,11 @@ impl Document {
         Err(DomError::InvalidNode)
     }
 
-    pub(crate) fn html_local_name(&self, node: NodeSlot) -> Result<Option<&str>, DomError> {
+    /// Local name of an HTML element, or `None` for any other node.
+    ///
+    /// # Errors
+    /// Returns [`DomError::InvalidNode`] when `node` is not a live node.
+    pub fn html_local_name(&self, node: NodeSlot) -> Result<Option<&str>, DomError> {
         let index = self.must(node)?;
         if self.columns.kind[index] != NodeKind::Element
             || self.columns.namespace[index] != Some(Namespace::Html)

@@ -15,6 +15,10 @@ and DPR with:
   - 10-minute (600s) repeated navigation + scroll + tab-switch soak
   - Built-in --self-verify proving detection of BOTH deliberate redundant redraws
     and frozen animations
+  - Display-cadence and input-latency gates read from `cpu-trace@2`: on-time
+    present share against the observed refresh, missed 120 Hz frames, and input
+    p50/p95 split chrome/page. A key the producer never emitted is reported as
+    unmeasured; a key that contradicts its own population counter fails loudly.
 """
 
 from __future__ import annotations
@@ -37,8 +41,13 @@ from typing import Any
 from fixture_server import start_fixture_server
 
 QUALIFY_SCHEMA = "aux-engine/preview-cpu-qualification@1"
-CPU_TRACE_SCHEMA = "aux-engine/cpu-trace@1"
+CPU_TRACE_SCHEMA = "aux-engine/cpu-trace@2"
+# Still accepted so an older producer keeps working; the new keys are optional there.
+CPU_TRACE_SCHEMAS = ("aux-engine/cpu-trace@1", "aux-engine/cpu-trace@2")
 CPU_TRACE_ENV_VAR = "AUX_CPU_TRACE_JSON"
+# The window owns the authoritative refresh rate, but no scoped caller passes it
+# into the trace yet, so the runner probes the display once and hands it over.
+CPU_TRACE_REFRESH_ENV_VAR = "AUX_CPU_TRACE_REFRESH_HZ"
 DEFAULT_MANIFEST = Path(__file__).with_name("journeys-manifest.json")
 
 
@@ -47,8 +56,13 @@ def extract_cpu_trace_metrics(
     receipt: dict[str, Any],
     initial_load_render_budget: int = 3,
 ) -> dict[str, Any]:
-    """Extracts standardized counters from frozen `aux-engine/cpu-trace@1` (`AUX_CPU_TRACE_JSON`)."""
-    is_frozen_trace = trace_data.get("schema") == CPU_TRACE_SCHEMA
+    """Extracts standardized counters from frozen `aux-engine/cpu-trace@1|@2` (`AUX_CPU_TRACE_JSON`).
+
+    `@2` adds the cadence and input-latency block; those keys are copied only when
+    the producer emitted them, so `key in result` means "measured by the producer"
+    rather than "asked for by the consumer".
+    """
+    is_frozen_trace = trace_data.get("schema") in CPU_TRACE_SCHEMAS
     page_renders = int(trace_data.get("page_renders", 0))
     presents = int(trace_data.get("presents", receipt.get("frames_presented", 0)))
     hidden_paints = int(
@@ -91,7 +105,102 @@ def extract_cpu_trace_metrics(
         "active_frames_delta": int(
             trace_data.get("active_frames_delta", max(presents, int(receipt.get("frames_presented", 0))))
         ),
+        # @2 cadence and input-latency block. Only keys the producer actually
+        # emitted are copied, so `key in metrics` distinguishes "producer predates
+        # @2" from "producer emitted a value".
+        **{
+            key: trace_data[key]
+            for key in (
+                "refresh_hz",
+                "refresh_source",
+                "expected_frames",
+                "presented_frames",
+                "present_intervals",
+                "on_time_frames",
+                "on_time_60hz_pct",
+                "missed_120hz_frames",
+                "present_interval_ms_p50",
+                "present_interval_ms_p95",
+                "input_samples",
+                "input_samples_from_os",
+                "input_superseded",
+                "input_unanswered",
+                "input_latency_ms_p50",
+                "input_latency_ms_p95",
+                "present_intervals_all",
+                "on_time_60hz_pct_all",
+                "step_latency_samples",
+                "step_latency_ms_p50",
+                "step_latency_ms_p95",
+                "input_latency_chrome_ms_p50",
+                "input_latency_chrome_ms_p95",
+                "input_latency_page_ms_p50",
+                "input_latency_page_ms_p95",
+            )
+            if key in trace_data
+        },
     }
+
+
+def validate_produced_metrics(metrics: dict[str, Any]) -> list[str]:
+    """Reports self-contradictory producer output instead of yielding a silent `null`.
+
+    Shape only: "a gate was declared but its measurement is missing" is judged by
+    the gate itself, so the two never double-report the same defect. A key that is
+    simply absent is an older producer and stays unmeasured.
+    """
+    problems: list[str] = []
+
+    def count(key: str) -> int | None:
+        value = metrics.get(key)
+        return None if value is None else int(value)
+
+    presents = count("presents")
+    intervals = count("present_intervals")
+    on_time_frames = count("on_time_frames")
+
+    if intervals is not None and presents is not None and intervals > presents:
+        problems.append(
+            f"producer-consumer-mismatch:present_intervals={intervals}>presents={presents}"
+        )
+    if intervals is not None and on_time_frames is not None and on_time_frames > intervals:
+        problems.append(
+            f"producer-consumer-mismatch:on_time_frames={on_time_frames}"
+            f">present_intervals={intervals}"
+        )
+
+    pct = metrics.get("on_time_60hz_pct")
+    if pct is not None and not 0.0 <= float(pct) <= 100.0:
+        problems.append(f"producer-consumer-mismatch:on_time_60hz_pct-out-of-range:{pct}")
+
+    refresh = count("refresh_hz")
+    expected = count("expected_frames") or 0
+    if refresh is not None and refresh == 0 and expected > 0:
+        problems.append("producer-consumer-mismatch:expected_frames-without-refresh_hz")
+
+    samples = count("input_samples")
+    if samples is not None and samples > 0:
+        for key in ("input_latency_ms_p50", "input_latency_ms_p95"):
+            if key not in metrics:
+                problems.append(f"producer-consumer-mismatch:{key}-missing-with-input_samples")
+    if samples == 0 and "input_latency_ms_p95" in metrics:
+        problems.append("producer-consumer-mismatch:input-latency-without-samples")
+
+    return problems
+
+
+def display_refresh_hz() -> int | None:
+    """Current main-display refresh rate, or `None` when the probe is unavailable."""
+    try:
+        import Quartz  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    try:
+        mode = Quartz.CGDisplayCopyDisplayMode(Quartz.CGMainDisplayID())
+        hz = int(round(float(Quartz.CGDisplayModeGetRefreshRate(mode))))
+    except (AttributeError, RuntimeError, ValueError):
+        return None
+    return hz if 24 <= hz <= 480 else None
 
 
 def parse_ps_cputime_secs(raw: str) -> float:
@@ -430,15 +539,26 @@ def evaluate_trial_gate(
         if active_frames_delta <= 0 and not visual_diff_detected:
             reasons.append("frozen-animation-detected:zero_frames_and_zero_visual_progress")
 
-    if "min60HzOnTimePct" in gates and on_time_60hz_pct is not None:
-        min_pct = float(gates["min60HzOnTimePct"])
-        if float(on_time_60hz_pct) < min_pct:
-            reasons.append(f"60hz_on_time_pct={float(on_time_60hz_pct):.2f}<{min_pct:.2f}")
+    reasons.extend(validate_produced_metrics(trial_metrics))
 
-    if "maxInputP95Ms" in gates and input_p95_ms is not None:
+    if "min60HzOnTimePct" in gates:
+        min_pct = float(gates["min60HzOnTimePct"])
+        if on_time_60hz_pct is not None:
+            if float(on_time_60hz_pct) < min_pct:
+                reasons.append(f"60hz_on_time_pct={float(on_time_60hz_pct):.2f}<{min_pct:.2f}")
+        elif "present_intervals" in trial_metrics:
+            if int(trial_metrics["present_intervals"]) > 0:
+                reasons.append("60hz_on_time_unmeasured:intervals-present-without-percentage")
+            else:
+                reasons.append("gates-unmeasured:no-present-intervals")
+
+    if "maxInputP95Ms" in gates:
         max_ms = float(gates["maxInputP95Ms"])
-        if float(input_p95_ms) > max_ms:
-            reasons.append(f"input_p95_ms={float(input_p95_ms):.2f}>{max_ms:.2f}")
+        if input_p95_ms is not None:
+            if float(input_p95_ms) > max_ms:
+                reasons.append(f"input_p95_ms={float(input_p95_ms):.2f}>{max_ms:.2f}")
+        elif "input_samples" in trial_metrics and int(trial_metrics["input_samples"]) > 0:
+            reasons.append("input_p95_unmeasured:samples-present-without-percentile")
 
     return {
         "passed": len(reasons) == 0,
@@ -683,6 +803,9 @@ def run_single_trial(
     env["AUX_ENGINE_PROFILE_DIR"] = str(profile_dir)
     if enable_trace:
         env[CPU_TRACE_ENV_VAR] = str(trace_path)
+        probe_hz = display_refresh_hz()
+        if probe_hz:
+            env[CPU_TRACE_REFRESH_ENV_VAR] = str(probe_hz)
 
     total_timeout_s = warmup_secs + trial_secs + 60
     proc = subprocess.Popen(
@@ -806,7 +929,21 @@ def run_single_trial(
         "cpu_trace": trace_metrics,
         "on_time_60hz_pct": trace_data.get("on_time_60hz_pct"),
         "missed_120hz_frames": trace_data.get("missed_120hz_frames"),
-        "input_p95_ms": trace_data.get("input_p95_ms"),
+        "input_p95_ms": trace_data.get(
+            "input_p95_ms", trace_data.get("input_latency_ms_p95")
+        ),
+        **{
+            key: trace_metrics[key]
+            for key in (
+                "present_intervals",
+                "on_time_frames",
+                "input_samples",
+                "refresh_hz",
+                "input_latency_ms_p50",
+                "input_latency_ms_p95",
+            )
+            if key in trace_metrics
+        },
         "receipt": receipt,
         "stderr_tail": stderr.strip()[-240:] if stderr.strip() else "",
         "raw_samples_1s": raw_samples,

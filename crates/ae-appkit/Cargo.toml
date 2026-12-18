@@ -34,3 +34,4 @@ cast_lossless = "deny"
 checked_conversions = "deny"
 
 [dependencies]
+ae-embed = { workspace = true }

@@ -1933,6 +1933,14 @@ impl Shape {
     }
 
     pub(crate) fn build(&self, ret: Sym) -> Option<Leaf> {
+        self.build_as(ret, self.result_kind(ret))
+    }
+
+    /// Builds the leaf while the caller names the result kind. A guarded value
+    /// region is [`ae_js_vm::jit::LeafResult::Guard`]: the guard produced the
+    /// language value, so the leaf only has to hand the same argument words
+    /// through and the VM ignores `x0`.
+    pub(crate) fn build_as(&self, ret: Sym, result: ae_js_vm::jit::LeafResult) -> Option<Leaf> {
         let (arg_count, live) = self.plan(ret)?;
         let mut func = Function::new(arg_count).ok()?;
         let mut values = vec![None; self.nodes.len()];
@@ -2016,12 +2024,17 @@ impl Shape {
             };
             *values.get_mut(index)? = Some(value);
         }
-        let value = match self.result_kind(ret) {
-            // The VM decodes `Undefined`, `Null`, and `ConstantString` directly
-            // and ignores x0; the leaf still returns a word so the ABI holds.
+        let value = match result {
+            // The VM decodes `Undefined`, `Null`, `ConstantString`, and
+            // `Guard` directly and ignores x0; the leaf still returns a word
+            // so the ABI holds.
             ae_js_vm::jit::LeafResult::Undefined
             | ae_js_vm::jit::LeafResult::Null
             | ae_js_vm::jit::LeafResult::ConstantString(_) => func.iconst(0).ok()?,
+            ae_js_vm::jit::LeafResult::Guard(_) => match ret {
+                Sym::Arg(index) => func.arg(index).ok()?,
+                _ => func.iconst(0).ok()?,
+            },
             ae_js_vm::jit::LeafResult::Float => self.materialize_float(&mut func, ret, &values)?,
             ae_js_vm::jit::LeafResult::Boolean => Self::materialize_int(&mut func, ret, &values)?,
             ae_js_vm::jit::LeafResult::Integer => match self.known(ret) {
@@ -4150,9 +4163,12 @@ mod tests {
                             "numeric expression returned a Boolean: {source}"
                         )));
                     }
+                    // A numeric expression always contains arithmetic, so a
+                    // guarded-value result only appears for non-numeric shapes.
                     ae_js_vm::jit::LeafResult::Undefined
                     | ae_js_vm::jit::LeafResult::Null
-                    | ae_js_vm::jit::LeafResult::ConstantString(_) => {
+                    | ae_js_vm::jit::LeafResult::ConstantString(_)
+                    | ae_js_vm::jit::LeafResult::Guard(_) => {
                         return Err(BaselineError::Bytecode(format!(
                             "numeric expression returned non-numeric value: {source}"
                         )));

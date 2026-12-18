@@ -5,7 +5,9 @@
 #include <stdint.h>
 
 /* ABI version returned by aux_engine_abi_version. */
-#define AUX_ENGINE_ABI_VERSION 1
+#define AUX_ENGINE_ABI_VERSION 3
+/* Host contract version returned by aux_engine_contract_version. */
+#define AUX_ENGINE_CONTRACT_VERSION 2
 
 /* Status codes returned by aux_engine_eval. */
 #define AUX_ENGINE_OK 0
@@ -14,6 +16,8 @@
 #define AUX_ENGINE_TRUNCATED 3
 #define AUX_ENGINE_EVAL_ERROR 4
 #define AUX_ENGINE_INVALID_LENGTH 5
+/* The host contract round trip failed its self-check. */
+#define AUX_ENGINE_CONTRACT_ERROR 6
 
 #ifdef __cplusplus
 extern "C" {
@@ -21,6 +25,20 @@ extern "C" {
 
 /* Returns AUX_ENGINE_ABI_VERSION. */
 uint32_t aux_engine_abi_version(void);
+
+/* Returns AUX_ENGINE_CONTRACT_VERSION of the ae_embed host contract. */
+uint16_t aux_engine_contract_version(void);
+
+/*
+ * Drive the ae_embed host contract once from C: create a host, a view and a
+ * surface, navigate, evaluate, submit and present a frame, then tear down.
+ *
+ * out and capacity are the caller buffer; *out_len receives the byte count.
+ * This is the contract gate for a binding, not a page API. It returns
+ * AUX_ENGINE_CONTRACT_ERROR when the self-check fails and the same pointer
+ * and length statuses as aux_engine_eval.
+ */
+int32_t aux_engine_host_roundtrip(uint8_t *out, size_t capacity, size_t *out_len);
 
 /*
  * Evaluate one UTF-8 JavaScript expression in a fresh realm.

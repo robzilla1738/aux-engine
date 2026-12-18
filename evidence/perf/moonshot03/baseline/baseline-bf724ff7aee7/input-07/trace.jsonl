@@ -1,0 +1,4 @@
+{"rss_kb":6160,"source":"ps-parent","host_pid":75458,"schema":"aux-engine/moonshot03-trace/1","seq":1,"t_ns":3300416,"node":"Q","kind":"memory","host":"preview"}
+{"tree_percent":51.3967,"window_seconds":0.1,"host_pid":75458,"schema":"aux-engine/moonshot03-trace/1","seq":2,"t_ns":3300416,"node":"Q","kind":"cpu","host":"preview"}
+{"rss_kb":66784,"source":"ps-parent","host_pid":75458,"schema":"aux-engine/moonshot03-trace/1","seq":3,"t_ns":139495916,"node":"Q","kind":"memory","host":"preview"}
+{"tree_percent":51.3967,"window_seconds":0.1,"host_pid":75458,"schema":"aux-engine/moonshot03-trace/1","seq":4,"t_ns":139495916,"node":"Q","kind":"cpu","host":"preview"}

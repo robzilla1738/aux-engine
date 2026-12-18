@@ -28,9 +28,14 @@ mod platform_impl {
         content_point_inside,
     };
     use std::cell::{Cell, RefCell};
+    use std::collections::BTreeMap;
     use std::ffi::{CStr, c_void};
     use std::ptr;
     use std::time::Instant;
+
+    use ae_embed::host::{
+        ColourSpace, PixelExtent, SurfaceDescriptor, SurfaceGeneration, ViewportPoints,
+    };
 
     /// `kCGBitmapByteOrder32Big | kCGImageAlphaLastNonPremult`: interprets
     /// tightly packed bytes as straight (non-premultiplied) R, G, B, A.
@@ -73,6 +78,26 @@ mod platform_impl {
         patch_layer: Id,
         current_patch_image: Id,
         last_seen_size: (f64, f64),
+        /// Installed surface layers keyed by the engine's surface generation.
+        ///
+        /// The descriptor is pure data, so a frame can be checked against the
+        /// binding it was produced for without any native object crossing into
+        /// `ae-embed`. Layers are retained by their superlayer; the table only
+        /// borrows the identifier.
+        surfaces: BTreeMap<SurfaceGeneration, SurfaceLayer>,
+        /// Frames refused because their generation was not installed.
+        stale_surface_frames: u64,
+    }
+
+    /// One installed surface layer record.
+    #[derive(Debug)]
+    pub(crate) struct SurfaceLayer {
+        /// Sublayer of the content view that receives this generation's frames.
+        layer: Id,
+        /// Descriptor the shell bound the surface with.
+        descriptor: SurfaceDescriptor,
+        /// Whether the surface is awake.
+        awake: bool,
     }
 
     impl Drop for PlatformWindow {
@@ -514,6 +539,8 @@ mod platform_impl {
             patch_layer: ptr::null_mut(),
             current_patch_image: ptr::null_mut(),
             last_seen_size: content_size(window)?,
+            surfaces: BTreeMap::new(),
+            stale_surface_frames: 0,
         })
     }
 
@@ -629,8 +656,293 @@ mod platform_impl {
         )
     }
 
+    // ---- surface lifecycle ------------------------------------------------
+
+    /// Content-view bounds in points, as the surface geometry origin.
+    fn surface_bounds(platform: &PlatformWindow) -> Result<NsRect, AppKitError> {
+        let bounds = ffi::send_rect0(platform.layer, required_selector(c"bounds", "bounds")?);
+        if !(bounds.width.is_finite() && bounds.height.is_finite())
+            || bounds.width <= 0.0
+            || bounds.height <= 0.0
+        {
+            return Err(AppKitError::Surface(format!(
+                "content view has no positive bounds ({}x{})",
+                bounds.width, bounds.height
+            )));
+        }
+        Ok(bounds)
+    }
+
+    /// Builds the binding descriptor from live geometry and backing scale.
+    pub(crate) fn surface_descriptor(
+        platform: &RefCell<PlatformWindow>,
+        colour_space: ColourSpace,
+        visible: bool,
+    ) -> Result<SurfaceDescriptor, AppKitError> {
+        let borrowed = platform.try_borrow().map_err(|_| AppKitError::WindowBusy)?;
+        let bounds = surface_bounds(&borrowed)?;
+        let scale = ffi::send_f64_0(
+            borrowed.window,
+            required_selector(c"backingScaleFactor", "backingScaleFactor")?,
+        );
+        if !(scale.is_finite() && scale > 0.0) {
+            return Err(AppKitError::Surface(format!(
+                "backing scale {scale} is not usable"
+            )));
+        }
+        let viewport = ViewportPoints::new(bounds.width, bounds.height);
+        let (pixel_width, pixel_height) = viewport.to_pixels(scale);
+        Ok(SurfaceDescriptor::new(
+            scale,
+            viewport,
+            PixelExtent::new(pixel_width, pixel_height),
+            colour_space,
+            visible,
+        ))
+    }
+
+    /// Checks that `descriptor` still describes the live view.
+    fn check_descriptor(
+        platform: &PlatformWindow,
+        descriptor: &SurfaceDescriptor,
+    ) -> Result<(), AppKitError> {
+        let bounds = surface_bounds(platform)?;
+        let scale = ffi::send_f64_0(
+            platform.window,
+            required_selector(c"backingScaleFactor", "backingScaleFactor")?,
+        );
+        let live = SurfaceDescriptor::new(
+            scale,
+            ViewportPoints::new(bounds.width, bounds.height),
+            descriptor.pixel_extent,
+            descriptor.colour_space,
+            descriptor.visible,
+        );
+        live.validate()
+            .map_err(|reject| AppKitError::Surface(reject.to_string()))
+    }
+
+    pub(crate) fn install_surface(
+        platform: &RefCell<PlatformWindow>,
+        generation: SurfaceGeneration,
+        descriptor: SurfaceDescriptor,
+    ) -> Result<(), AppKitError> {
+        let mut borrowed = platform
+            .try_borrow_mut()
+            .map_err(|_| AppKitError::WindowBusy)?;
+        if borrowed.surfaces.contains_key(&generation) {
+            return Err(AppKitError::Surface(format!(
+                "surface generation {} is already installed",
+                generation.raw()
+            )));
+        }
+        check_descriptor(&borrowed, &descriptor)?;
+        let bounds = surface_bounds(&borrowed)?;
+        let cls = required_class(c"CALayer")?;
+        let layer = ffi::send_id0(cls, required_selector(c"layer", "layer")?);
+        if layer.is_null() {
+            return Err(AppKitError::NullReturn("CALayer layer"));
+        }
+        ffi::send_void1_bool(layer, required_selector(c"setOpaque:", "setOpaque:")?, true);
+        ffi::send_void1_rect(layer, required_selector(c"setFrame:", "setFrame:")?, bounds);
+        ffi::send_void1_bool(
+            layer,
+            required_selector(c"setHidden:", "setHidden:")?,
+            !descriptor.visible,
+        );
+        let superlayer = borrowed.layer;
+        ffi::send_void1_id(
+            superlayer,
+            required_selector(c"addSublayer:", "addSublayer:")?,
+            layer,
+        );
+        borrowed.surfaces.insert(
+            generation,
+            SurfaceLayer {
+                layer,
+                descriptor,
+                awake: descriptor.visible,
+            },
+        );
+        Ok(())
+    }
+
+    /// Re-keys `from` as `to` for a resize, reattach, or replacement.
+    pub(crate) fn rekey_surface(
+        platform: &RefCell<PlatformWindow>,
+        from: SurfaceGeneration,
+        to: SurfaceGeneration,
+        descriptor: SurfaceDescriptor,
+    ) -> Result<(), AppKitError> {
+        let mut borrowed = platform
+            .try_borrow_mut()
+            .map_err(|_| AppKitError::WindowBusy)?;
+        if borrowed.surfaces.contains_key(&to) {
+            return Err(AppKitError::Surface(format!(
+                "surface generation {} is already installed",
+                to.raw()
+            )));
+        }
+        if !borrowed.surfaces.contains_key(&from) {
+            return Err(AppKitError::Surface(format!(
+                "surface generation {} is not installed",
+                from.raw()
+            )));
+        }
+        check_descriptor(&borrowed, &descriptor)?;
+        let bounds = surface_bounds(&borrowed)?;
+        let Some(previous) = borrowed.surfaces.remove(&from) else {
+            return Err(AppKitError::Surface(format!(
+                "surface generation {} is not installed",
+                from.raw()
+            )));
+        };
+        ffi::send_void1_rect(
+            previous.layer,
+            required_selector(c"setFrame:", "setFrame:")?,
+            bounds,
+        );
+        ffi::send_void1_bool(
+            previous.layer,
+            required_selector(c"setHidden:", "setHidden:")?,
+            !descriptor.visible,
+        );
+        borrowed.surfaces.insert(
+            to,
+            SurfaceLayer {
+                layer: previous.layer,
+                descriptor,
+                awake: descriptor.visible,
+            },
+        );
+        Ok(())
+    }
+
+    pub(crate) fn suspend_surface(
+        platform: &RefCell<PlatformWindow>,
+        generation: SurfaceGeneration,
+    ) -> Result<(), AppKitError> {
+        let mut borrowed = platform
+            .try_borrow_mut()
+            .map_err(|_| AppKitError::WindowBusy)?;
+        let Some(entry) = borrowed.surfaces.get_mut(&generation) else {
+            return Err(AppKitError::Surface(format!(
+                "surface generation {} is not installed",
+                generation.raw()
+            )));
+        };
+        if !entry.awake {
+            return Err(AppKitError::Surface("surface already suspended".to_owned()));
+        }
+        let layer = entry.layer;
+        entry.awake = false;
+        ffi::send_void1_bool(layer, required_selector(c"setHidden:", "setHidden:")?, true);
+        Ok(())
+    }
+
+    pub(crate) fn detach_surface(
+        platform: &RefCell<PlatformWindow>,
+        generation: SurfaceGeneration,
+    ) -> Result<(), AppKitError> {
+        let mut borrowed = platform
+            .try_borrow_mut()
+            .map_err(|_| AppKitError::WindowBusy)?;
+        let Some(entry) = borrowed.surfaces.remove(&generation) else {
+            return Err(AppKitError::Surface(format!(
+                "surface generation {} is not installed",
+                generation.raw()
+            )));
+        };
+        ffi::send_void0(
+            entry.layer,
+            required_selector(c"removeFromSuperlayer", "removeFromSuperlayer")?,
+        );
+        Ok(())
+    }
+
+    pub(crate) fn surface_counters(
+        platform: &RefCell<PlatformWindow>,
+    ) -> Result<(usize, u64), AppKitError> {
+        let borrowed = platform.try_borrow().map_err(|_| AppKitError::WindowBusy)?;
+        Ok((borrowed.surfaces.len(), borrowed.stale_surface_frames))
+    }
+
+    /// Resolves the presentation target. A frame for an uninstalled generation
+    /// is counted and presented against the content view, so it stays harmless.
+    fn deliver_target(
+        platform: &mut PlatformWindow,
+        generation: SurfaceGeneration,
+    ) -> (Id, Option<SurfaceDescriptor>) {
+        if let Some(entry) = platform.surfaces.get(&generation) {
+            (entry.layer, Some(entry.descriptor))
+        } else {
+            platform.stale_surface_frames = platform.stale_surface_frames.saturating_add(1);
+            (platform.layer, None)
+        }
+    }
+
+    pub(crate) fn present_surface_frame(
+        platform: &mut PlatformWindow,
+        generation: SurfaceGeneration,
+        pixels: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<(), AppKitError> {
+        let (target, descriptor) = deliver_target(platform, generation);
+        if let Some(descriptor) = descriptor
+            && (width > descriptor.pixel_extent.width || height > descriptor.pixel_extent.height)
+        {
+            return Err(AppKitError::Surface(format!(
+                "frame {width}x{height} outside surface {}x{}",
+                descriptor.pixel_extent.width, descriptor.pixel_extent.height
+            )));
+        }
+        present_platform_into(
+            platform,
+            Some(target),
+            pixels,
+            width,
+            height,
+            BGRA_OPAQUE_BITMAP_INFO,
+            true,
+        )
+    }
+
+    pub(crate) fn present_surface_patch(
+        platform: &mut PlatformWindow,
+        generation: SurfaceGeneration,
+        pixels: &[u8],
+        rect_px: (u32, u32, u32, u32),
+        full_width: u32,
+        full_height: u32,
+    ) -> Result<(), AppKitError> {
+        let (target, descriptor) = deliver_target(platform, generation);
+        if let Some(descriptor) = descriptor
+            && (full_width > descriptor.pixel_extent.width
+                || full_height > descriptor.pixel_extent.height)
+        {
+            return Err(AppKitError::Surface(format!(
+                "patch surface {full_width}x{full_height} outside {}x{}",
+                descriptor.pixel_extent.width, descriptor.pixel_extent.height
+            )));
+        }
+        present_patch_into(platform, target, pixels, rect_px, full_width, full_height)
+    }
+
     pub(crate) fn present_platform_bgra_opaque_patch(
         platform: &mut PlatformWindow,
+        pixels: &[u8],
+        rect_px: (u32, u32, u32, u32),
+        full_width: u32,
+        full_height: u32,
+    ) -> Result<(), AppKitError> {
+        let target = platform.layer;
+        present_patch_into(platform, target, pixels, rect_px, full_width, full_height)
+    }
+
+    fn present_patch_into(
+        platform: &mut PlatformWindow,
+        target: Id,
         pixels: &[u8],
         rect_px: (u32, u32, u32, u32),
         full_width: u32,
@@ -654,7 +966,7 @@ mod platform_impl {
             }
             ffi::send_void1_bool(sub, required_selector(c"setOpaque:", "setOpaque:")?, true);
             ffi::send_void1_id(
-                platform.layer,
+                target,
                 required_selector(c"addSublayer:", "addSublayer:")?,
                 sub,
             );
@@ -663,9 +975,9 @@ mod platform_impl {
         } else {
             platform.patch_layer
         };
-        let bounds = ffi::send_rect0(platform.layer, required_selector(c"bounds", "bounds")?);
+        let bounds = ffi::send_rect0(target, required_selector(c"bounds", "bounds")?);
         let is_flipped = ffi::send_bool0(
-            platform.layer,
+            target,
             required_selector(c"isGeometryFlipped", "isGeometryFlipped")?,
         );
         let sx = bounds.width / f64::from(full_width);
@@ -709,6 +1021,27 @@ mod platform_impl {
         bitmap_info: u32,
         use_window_color_space: bool,
     ) -> Result<(), AppKitError> {
+        let target = platform.layer;
+        present_platform_into(
+            platform,
+            Some(target),
+            pixels,
+            width,
+            height,
+            bitmap_info,
+            use_window_color_space,
+        )
+    }
+
+    fn present_platform_into(
+        platform: &mut PlatformWindow,
+        target: Option<Id>,
+        pixels: &[u8],
+        width: u32,
+        height: u32,
+        bitmap_info: u32,
+        use_window_color_space: bool,
+    ) -> Result<(), AppKitError> {
         let image = create_window_cg_image(
             platform.window,
             pixels,
@@ -719,9 +1052,10 @@ mod platform_impl {
         )?;
         let set_contents_sel = required_selector(c"setContents:", "setContents:")?;
         let set_hidden_sel = required_selector(c"setHidden:", "setHidden:")?;
+        let layer = target.unwrap_or(platform.layer);
         let patch_layer = platform.patch_layer;
         let commit_res = with_disabled_ca_actions(|| {
-            ffi::send_void1_id(platform.layer, set_contents_sel, image);
+            ffi::send_void1_id(layer, set_contents_sel, image);
             if !patch_layer.is_null() {
                 ffi::send_void1_bool(patch_layer, set_hidden_sel, true);
                 ffi::send_void1_id(patch_layer, set_contents_sel, ptr::null_mut());
@@ -895,6 +1229,7 @@ mod platform_impl {
             EVENT_TYPE_RIGHT_MOUSE_UP, EVENT_TYPE_SCROLL_WHEEL,
         };
         let mut raw = RichRawEvent::new(event_type);
+        raw.timestamp = ffi::send_f64_0(event, required_selector(c"timestamp", "timestamp")?);
         raw.modifier_flags =
             ffi::send_usize0(event, required_selector(c"modifierFlags", "modifierFlags")?);
         match event_type {
@@ -1114,8 +1449,8 @@ mod platform_impl {
                 let raw = extract_raw_event(event, event_type)?;
                 if let Some(classified) = classify_raw_event(&raw) {
                     let inside = match &classified {
-                        WindowEvent::MouseDown { point }
-                        | WindowEvent::MouseUp { point }
+                        WindowEvent::MouseDown { point, .. }
+                        | WindowEvent::MouseUp { point, .. }
                         | WindowEvent::ScrollWheel { point, .. } => {
                             content_point_inside(*point, content)
                         }
@@ -1284,6 +1619,138 @@ mod platform_impl {
             }
         }
         Ok(events_drained)
+    }
+
+    /// Posts one synthesized mouse button event into the application's queue,
+    /// behind any already-queued event, so a burst of posted events arrives in
+    /// posting order.
+    pub(crate) fn post_mouse_event(
+        platform: &RefCell<PlatformWindow>,
+        event_type: usize,
+        point: crate::ContentPoint,
+        click_count: usize,
+    ) -> Result<(), AppKitError> {
+        let (app, _window) = {
+            let borrowed = platform.try_borrow().map_err(|_| AppKitError::WindowBusy)?;
+            (borrowed.app, borrowed.window)
+        };
+        let event_class = required_class(c"NSEvent")?;
+        let build = required_selector(
+            c"mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:",
+            "mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:",
+        )?;
+        let number = isize::try_from(window_number(platform)?).unwrap_or(0);
+        let timestamp = ffi::process_info_uptime().unwrap_or(0.0);
+        #[allow(clippy::cast_possible_truncation)]
+        let clicks = isize::try_from(click_count).unwrap_or(isize::MAX).max(1);
+        let event = ffi::mouse_event(
+            event_class,
+            build,
+            event_type,
+            ffi::NsPoint {
+                x: point.x,
+                y: point.y,
+            },
+            0,
+            timestamp,
+            number,
+            clicks,
+        );
+        if event.is_null() {
+            return Err(AppKitError::NullReturn("NSEvent mouseEventWithType"));
+        }
+        ffi::post_event(
+            app,
+            required_selector(c"postEvent:atStart:", "postEvent:atStart:")?,
+            event,
+            false,
+        );
+        Ok(())
+    }
+
+    /// Posts one synthesized key-down event carrying `characters` (also used as
+    /// `charactersIgnoringModifiers`) into the application's queue.
+    pub(crate) fn post_key_down(
+        platform: &RefCell<PlatformWindow>,
+        characters: &str,
+        key_code: u16,
+    ) -> Result<(), AppKitError> {
+        let app = {
+            let borrowed = platform.try_borrow().map_err(|_| AppKitError::WindowBusy)?;
+            borrowed.app
+        };
+        let event_class = required_class(c"NSEvent")?;
+        let build = required_selector(
+            c"keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:",
+            "keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:",
+        )?;
+        let string_class = required_class(c"NSString")?;
+        let alloc = ffi::send_id0(string_class, required_selector(c"alloc", "alloc")?);
+        if alloc.is_null() {
+            return Err(AppKitError::NullReturn("NSString alloc"));
+        }
+        let text = ffi::send_id2_ptr_usize_usize(
+            alloc,
+            required_selector(
+                c"initWithBytes:length:encoding:",
+                "initWithBytes:length:encoding:",
+            )?,
+            characters.as_ptr().cast(),
+            characters.len(),
+            NS_UTF8_STRING_ENCODING,
+        );
+        if text.is_null() {
+            ffi::release_object(alloc);
+            return Err(AppKitError::NullReturn("NSString initWithBytes"));
+        }
+        let number = isize::try_from(window_number(platform)?).unwrap_or(0);
+        let timestamp = ffi::process_info_uptime().unwrap_or(0.0);
+        let event = ffi::key_event(
+            event_class,
+            build,
+            crate::EVENT_TYPE_KEY_DOWN,
+            timestamp,
+            number,
+            text,
+            text,
+            key_code,
+        );
+        ffi::release_object(text);
+        if event.is_null() {
+            return Err(AppKitError::NullReturn("NSEvent keyEventWithType"));
+        }
+        ffi::post_event(
+            app,
+            required_selector(c"postEvent:atStart:", "postEvent:atStart:")?,
+            event,
+            false,
+        );
+        Ok(())
+    }
+
+    /// The refresh rate of the display showing the window
+    /// (`NSScreen maximumFramesPerSecond`), floored at 1 Hz. A display that
+    /// does not answer reports 60 Hz, the pre-`ProMotion` `AppKit` default.
+    pub(crate) fn display_refresh_hz(platform: &RefCell<PlatformWindow>) -> u32 {
+        let fallback = 60;
+        let Ok(ids) = window_ids(platform) else {
+            return fallback;
+        };
+        let Ok(screen_sel) = required_selector(c"screen", "screen") else {
+            return fallback;
+        };
+        let screen = ffi::send_id0(ids.window, screen_sel);
+        if screen.is_null() {
+            return fallback;
+        }
+        let Ok(rate_sel) = required_selector(c"maximumFramesPerSecond", "maximumFramesPerSecond")
+        else {
+            return fallback;
+        };
+        u32::try_from(ffi::send_isize0(screen, rate_sel))
+            .ok()
+            .filter(|hz| *hz > 0)
+            .unwrap_or(fallback)
     }
 
     pub(crate) fn run_rich_platform_with_schedule(
@@ -1525,6 +1992,27 @@ mod platform_impl {
         Err(AppKitError::UnsupportedPlatform)
     }
 
+    pub(crate) fn post_mouse_event(
+        _platform: &RefCell<PlatformWindow>,
+        _event_type: usize,
+        _point: crate::ContentPoint,
+        _click_count: usize,
+    ) -> Result<(), AppKitError> {
+        Err(AppKitError::UnsupportedPlatform)
+    }
+
+    pub(crate) fn post_key_down(
+        _platform: &RefCell<PlatformWindow>,
+        _characters: &str,
+        _key_code: u16,
+    ) -> Result<(), AppKitError> {
+        Err(AppKitError::UnsupportedPlatform)
+    }
+
+    pub(crate) fn display_refresh_hz(_platform: &RefCell<PlatformWindow>) -> u32 {
+        60
+    }
+
     pub(crate) fn run_rich_platform_with_schedule(
         _platform: &RefCell<PlatformWindow>,
         _timeout: Option<Duration>,
@@ -1534,12 +2022,80 @@ mod platform_impl {
     ) -> Result<(CloseReason, EventCounts), AppKitError> {
         Err(AppKitError::UnsupportedPlatform)
     }
+
+    pub(crate) fn surface_descriptor(
+        _platform: &RefCell<PlatformWindow>,
+        _colour_space: ae_embed::host::ColourSpace,
+        _visible: bool,
+    ) -> Result<ae_embed::host::SurfaceDescriptor, AppKitError> {
+        Err(AppKitError::UnsupportedPlatform)
+    }
+
+    pub(crate) fn install_surface(
+        _platform: &RefCell<PlatformWindow>,
+        _generation: ae_embed::host::SurfaceGeneration,
+        _descriptor: ae_embed::host::SurfaceDescriptor,
+    ) -> Result<(), AppKitError> {
+        Err(AppKitError::UnsupportedPlatform)
+    }
+
+    pub(crate) fn rekey_surface(
+        _platform: &RefCell<PlatformWindow>,
+        _from: ae_embed::host::SurfaceGeneration,
+        _to: ae_embed::host::SurfaceGeneration,
+        _descriptor: ae_embed::host::SurfaceDescriptor,
+    ) -> Result<(), AppKitError> {
+        Err(AppKitError::UnsupportedPlatform)
+    }
+
+    pub(crate) fn suspend_surface(
+        _platform: &RefCell<PlatformWindow>,
+        _generation: ae_embed::host::SurfaceGeneration,
+    ) -> Result<(), AppKitError> {
+        Err(AppKitError::UnsupportedPlatform)
+    }
+
+    pub(crate) fn detach_surface(
+        _platform: &RefCell<PlatformWindow>,
+        _generation: ae_embed::host::SurfaceGeneration,
+    ) -> Result<(), AppKitError> {
+        Err(AppKitError::UnsupportedPlatform)
+    }
+
+    pub(crate) fn surface_counters(
+        _platform: &RefCell<PlatformWindow>,
+    ) -> Result<(usize, u64), AppKitError> {
+        Err(AppKitError::UnsupportedPlatform)
+    }
+
+    pub(crate) fn present_surface_frame(
+        _platform: &mut PlatformWindow,
+        _generation: ae_embed::host::SurfaceGeneration,
+        _pixels: &[u8],
+        _width: u32,
+        _height: u32,
+    ) -> Result<(), AppKitError> {
+        Err(AppKitError::UnsupportedPlatform)
+    }
+
+    pub(crate) fn present_surface_patch(
+        _platform: &mut PlatformWindow,
+        _generation: ae_embed::host::SurfaceGeneration,
+        _pixels: &[u8],
+        _rect_px: (u32, u32, u32, u32),
+        _full_width: u32,
+        _full_height: u32,
+    ) -> Result<(), AppKitError> {
+        Err(AppKitError::UnsupportedPlatform)
+    }
 }
 
 pub(crate) use platform_impl::{
-    PlatformWindow, backing_scale_factor, close_window, deminiaturize_window, ensure_main_thread,
-    hide_app, miniaturize_window, open_about_panel, open_platform, present_platform,
-    present_platform_bgra_opaque, present_platform_bgra_opaque_patch, run_platform_with,
-    run_rich_platform_with_schedule, set_window_title, window_appearance, window_number,
-    window_visibility,
+    PlatformWindow, backing_scale_factor, close_window, deminiaturize_window, detach_surface,
+    display_refresh_hz, ensure_main_thread, hide_app, install_surface, miniaturize_window,
+    open_about_panel, open_platform, post_key_down, post_mouse_event, present_platform,
+    present_platform_bgra_opaque, present_platform_bgra_opaque_patch, present_surface_frame,
+    present_surface_patch, rekey_surface, run_platform_with, run_rich_platform_with_schedule,
+    set_window_title, surface_counters, surface_descriptor, suspend_surface, window_appearance,
+    window_number, window_visibility,
 };

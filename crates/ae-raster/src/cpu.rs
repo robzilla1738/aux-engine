@@ -1851,6 +1851,11 @@ fn draw_solid_rect(
     if rect.is_empty() || color.a <= 0.0 {
         return;
     }
+    // A solid box is a browser background/border rectangle: snap it to the
+    // device pixel grid so its edges are hard instead of blended (see
+    // [`Rect::pixel_snap`]). Clips stay analytic, so `effective` still carries
+    // fractional edges when a fractional clip cuts the box.
+    let rect = rect.pixel_snap();
     let effective = if let Some(clip) = clip {
         let Some(intersection) = rect.intersection(clip) else {
             return;
@@ -1923,6 +1928,12 @@ fn draw_solid_rect(
     }
 }
 
+/// Draws one axis-aligned solid or gradient box.
+///
+/// The box snaps to the device pixel grid first ([`Rect::pixel_snap`]), so the
+/// coverage test below only ever returns `0.0` or `1.0` for the box edges and a
+/// flat box paints hard-edged pixels exactly like a browser background. Clips
+/// stay analytic so a fractional overflow clip keeps its sub-pixel edge.
 fn rasterize_rect(
     framebuffer: &mut LayerSurface,
     width: u32,
@@ -1934,13 +1945,14 @@ fn rasterize_rect(
     if rect.is_empty() {
         return;
     }
+    let snapped = rect.pixel_snap();
     let effective = if let Some(clip) = clip {
-        let Some(intersection) = rect.intersection(clip) else {
+        let Some(intersection) = snapped.intersection(clip) else {
             return;
         };
         intersection
     } else {
-        rect
+        snapped
     };
     let Some((x0, y0, x1, y1)) = effective.pixel_bounds(width, height) else {
         return;
@@ -3318,6 +3330,9 @@ fn composite_srgb(src: PremulLinearColor, dst: PremulLinearColor) -> PremulLinea
 /// Conservative pixel footprint overlap for an axis-aligned rectangle.
 ///
 /// `center_x`/`center_y` are the center coordinates of a unit square pixel.
+/// This is the analytic area test: box edges are snapped to whole pixels before
+/// it runs ([`Rect::pixel_snap`]), so it returns `1.0` or `0.0` for them, while
+/// a fractional clip edge or a transformed rectangle still gets real coverage.
 #[must_use]
 pub fn rect_coverage(rect: Rect, center_x: f32, center_y: f32) -> f32 {
     let overlap_x = axis_coverage(rect.x0, rect.x1, center_x);
@@ -3609,6 +3624,105 @@ mod tests {
         assert_eq!(image.pixel(1, 1), Some([255, 0, 0, 255]));
         assert_eq!(image.pixel(2, 2), Some([255, 0, 0, 255]));
         assert_eq!(image.pixel(3, 3), Some([0, 0, 0, 0]));
+        Ok(())
+    }
+
+    /// A flat box edge snaps to the nearest pixel boundary, so the boundary
+    /// pixels are fully covered instead of blended: `1.4..2.6` covers exactly
+    /// pixels 1 and 2 and nothing is left half-covered.
+    ///
+    /// Spec: CSS Backgrounds 3 §2.4; a translucent color must paint like its
+    /// pre-composited opaque equivalent, which only holds under full coverage.
+    #[test]
+    fn fractional_rect_snaps_its_edges_to_whole_pixels() -> Result<(), RasterError> {
+        let scene = DisplayScene::new(
+            4,
+            4,
+            LinearColor::WHITE,
+            vec![DisplayCommand::SolidRect {
+                rect: Rect::new(1.4, 1.4, 2.6, 2.6)?,
+                color: LinearColor::new(1.0, 0.0, 0.0, 0.5)?,
+                clip: None,
+            }],
+        )?;
+        let image = CpuRasterizer::new().rasterize(&scene)?;
+        // 0.5 red over white in sRGB space is 255 red, 127 green and blue.
+        let ink = Some([255, 127, 127, 255]);
+        for (x, y) in [(1, 1), (2, 1), (1, 2), (2, 2)] {
+            assert_eq!(image.pixel(x, y), ink, "covered pixel ({x},{y})");
+        }
+        for (x, y) in [(0, 1), (3, 1), (1, 0), (1, 3)] {
+            assert_eq!(image.pixel(x, y), Some([255, 255, 255, 255]), "({x},{y})");
+        }
+        Ok(())
+    }
+
+    /// A sub-pixel box must still paint: snapping widens the zero-width span to
+    /// one whole pixel rather than dropping the box.
+    ///
+    /// Spec: CSS Backgrounds 3 §2.4 and CSS 2.2 §8.5.3 (a hairline border is
+    /// painted, never discarded).
+    #[test]
+    fn sub_pixel_rect_still_paints_one_pixel() -> Result<(), RasterError> {
+        let scene = DisplayScene::new(
+            4,
+            4,
+            LinearColor::WHITE,
+            vec![
+                DisplayCommand::SolidRect {
+                    rect: Rect::new(1.6, 0.0, 1.9, 4.0)?,
+                    color: LinearColor::BLACK,
+                    clip: None,
+                },
+                DisplayCommand::SolidRect {
+                    rect: Rect::new(0.0, 2.1, 4.0, 2.2)?,
+                    color: LinearColor::BLACK,
+                    clip: None,
+                },
+            ],
+        )?;
+        let image = CpuRasterizer::new().rasterize(&scene)?;
+        // Both spans round onto a single row/column and cover it fully.
+        assert_eq!(image.pixel(2, 0), Some([0, 0, 0, 255]));
+        assert_eq!(image.pixel(2, 3), Some([0, 0, 0, 255]));
+        assert_eq!(image.pixel(0, 2), Some([0, 0, 0, 255]));
+        assert_eq!(image.pixel(3, 2), Some([0, 0, 0, 255]));
+        assert_eq!(image.pixel(2, 2), Some([0, 0, 0, 255]));
+        // And they do not smear over their neighbours.
+        assert_eq!(image.pixel(1, 0), Some([255, 255, 255, 255]));
+        assert_eq!(image.pixel(3, 0), Some([255, 255, 255, 255]));
+        assert_eq!(image.pixel(0, 1), Some([255, 255, 255, 255]));
+        assert_eq!(image.pixel(3, 1), Some([255, 255, 255, 255]));
+        assert_eq!(image.pixel(0, 3), Some([255, 255, 255, 255]));
+        Ok(())
+    }
+
+    /// Snapping is per box, so two abutting boxes that share a fractional edge
+    /// agree on it: no seam of the backdrop shows between them and neither box
+    /// bleeds into the other.
+    #[test]
+    fn abutting_fractional_rects_share_one_snapped_edge() -> Result<(), RasterError> {
+        let scene = DisplayScene::new(
+            6,
+            1,
+            LinearColor::WHITE,
+            vec![
+                DisplayCommand::SolidRect {
+                    rect: Rect::new(0.0, 0.0, 2.7, 1.0)?,
+                    color: LinearColor::new(1.0, 0.0, 0.0, 0.5)?,
+                    clip: None,
+                },
+                DisplayCommand::SolidRect {
+                    rect: Rect::new(2.7, 0.0, 6.0, 1.0)?,
+                    color: LinearColor::new(0.0, 0.0, 1.0, 0.5)?,
+                    clip: None,
+                },
+            ],
+        )?;
+        let image = CpuRasterizer::new().rasterize(&scene)?;
+        assert_eq!(image.pixel(2, 0), Some([255, 127, 127, 255]));
+        assert_eq!(image.pixel(3, 0), Some([127, 127, 255, 255]));
+        assert_ne!(image.pixel(2, 0), Some([255, 255, 255, 255]));
         Ok(())
     }
 

@@ -1,0 +1,160 @@
+{
+  "schema": "aux-engine/moonshot03-display@1",
+  "run": "evidence/perf/moonshot03/baseline/pre-extraction-bf724ff7aee7",
+  "suite": "scroll",
+  "trials": 5,
+  "pooled_interval_ms": {
+    "count": 10,
+    "p50": 473.811,
+    "p95": 634.429
+  },
+  "pooled_share_within_60hz_period": 0.0,
+  "on_time_60hz_gate": 0.99,
+  "caveat": "intervals are present-call to present-call, not scanout",
+  "cadence_note": "a scripted scroll_down is a discrete jump: one wheel event, one upload. Intervals therefore measure the scripted step rate, not a 60 Hz cadence. A 60 Hz judgement needs an animated scroll.",
+  "per_trial": [
+    {
+      "trace": "evidence/perf/moonshot03/baseline/pre-extraction-bf724ff7aee7/scroll-00/trace.jsonl",
+      "wheel_events": 1,
+      "frames_in_window": 1,
+      "frames_with_pixels": 1,
+      "interval_ms": {
+        "count": 0,
+        "p50": null,
+        "p95": null,
+        "max": null
+      },
+      "share_within_60hz_period": null,
+      "share_within_120hz_period": null,
+      "ui_latency_us": {
+        "count": 0,
+        "p50": null,
+        "p95": null,
+        "max": null
+      },
+      "page_latency_us": {
+        "count": 1,
+        "p50": 99546.0,
+        "p95": 99546.0,
+        "max": 99546.0
+      },
+      "duplicate_presented": 0,
+      "unmatched_inputs": 0
+    },
+    {
+      "trace": "evidence/perf/moonshot03/baseline/pre-extraction-bf724ff7aee7/scroll-01/trace.jsonl",
+      "wheel_events": 1,
+      "frames_in_window": 1,
+      "frames_with_pixels": 1,
+      "interval_ms": {
+        "count": 0,
+        "p50": null,
+        "p95": null,
+        "max": null
+      },
+      "share_within_60hz_period": null,
+      "share_within_120hz_period": null,
+      "ui_latency_us": {
+        "count": 0,
+        "p50": null,
+        "p95": null,
+        "max": null
+      },
+      "page_latency_us": {
+        "count": 1,
+        "p50": 105648.0,
+        "p95": 105648.0,
+        "max": 105648.0
+      },
+      "duplicate_presented": 0,
+      "unmatched_inputs": 0
+    },
+    {
+      "trace": "evidence/perf/moonshot03/baseline/pre-extraction-bf724ff7aee7/scroll-02/trace.jsonl",
+      "wheel_events": 1,
+      "frames_in_window": 1,
+      "frames_with_pixels": 1,
+      "interval_ms": {
+        "count": 0,
+        "p50": null,
+        "p95": null,
+        "max": null
+      },
+      "share_within_60hz_period": null,
+      "share_within_120hz_period": null,
+      "ui_latency_us": {
+        "count": 0,
+        "p50": null,
+        "p95": null,
+        "max": null
+      },
+      "page_latency_us": {
+        "count": 1,
+        "p50": 109129.0,
+        "p95": 109129.0,
+        "max": 109129.0
+      },
+      "duplicate_presented": 0,
+      "unmatched_inputs": 0
+    },
+    {
+      "trace": "evidence/perf/moonshot03/baseline/pre-extraction-bf724ff7aee7/scroll-03/trace.jsonl",
+      "wheel_events": 1,
+      "frames_in_window": 1,
+      "frames_with_pixels": 1,
+      "interval_ms": {
+        "count": 0,
+        "p50": null,
+        "p95": null,
+        "max": null
+      },
+      "share_within_60hz_period": null,
+      "share_within_120hz_period": null,
+      "ui_latency_us": {
+        "count": 0,
+        "p50": null,
+        "p95": null,
+        "max": null
+      },
+      "page_latency_us": {
+        "count": 1,
+        "p50": 105080.0,
+        "p95": 105080.0,
+        "max": 105080.0
+      },
+      "duplicate_presented": 0,
+      "unmatched_inputs": 0
+    },
+    {
+      "trace": "evidence/perf/moonshot03/baseline/pre-extraction-bf724ff7aee7/scroll-04/trace.jsonl",
+      "wheel_events": 1,
+      "frames_in_window": 1,
+      "frames_with_pixels": 1,
+      "interval_ms": {
+        "count": 0,
+        "p50": null,
+        "p95": null,
+        "max": null
+      },
+      "share_within_60hz_period": null,
+      "share_within_120hz_period": null,
+      "ui_latency_us": {
+        "count": 0,
+        "p50": null,
+        "p95": null,
+        "max": null
+      },
+      "page_latency_us": {
+        "count": 1,
+        "p50": 102079.0,
+        "p95": 102079.0,
+        "max": 102079.0
+      },
+      "duplicate_presented": 0,
+      "unmatched_inputs": 0
+    }
+  ],
+  "ui_latency_pooled_p95_us": null,
+  "page_latency_pooled_p95_us": 109129.0,
+  "median_frames_in_window": 1
+}

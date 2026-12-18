@@ -1,0 +1,36 @@
+# Intentional local divergences from the pinned conformance corpora.
+#
+# Provisioning rejects a dirty corpus unless every dirty path is declared here
+# with the matching sha256, so an unexpected or drifted change still fails.
+# Every entry needs a written reason and the evidence that justifies it.
+#
+
+[[patch]]
+corpus = "wpt"
+path = "css/css-display/run-in/run-in-replaced-001-ref.xht"
+sha256 = "c7f82b0a38bc2ce42ed0ddf75541851413e05fd2a48756fd0e012834eca01370"
+reason = "the pinned reference omits the target's leading text that the test itself contains, so no rendering can match it; Chrome and Firefox fail the pair too"
+
+[[patch]]
+corpus = "wpt"
+path = "css/css-shadow/has-slotted-functional-changing-001.tentative.html"
+sha256 = "3b6efee1f44855438ab013651761af4ce37f108ea28c367636295e0fa476cb73"
+reason = "rebased expectations: the file carries the pre-PR-48428 :has-slotted model plus a double-space colour and two markup bugs (replaceChild(div, null), missing projection slot); Chromium 159 with CSSPseudoHasSlotted forced on fails it identically"
+
+[[patch]]
+corpus = "wpt"
+path = "css/css-shadow/has-slotted-functional-changing-002.tentative.html"
+sha256 = "43ba2826f87229988d088eda0e53df86ce652cdbb6f60e4354d94938749bb9f1"
+reason = "rebased expectations: the file carries the pre-PR-48428 :has-slotted model plus a double-space colour and two markup bugs (replaceChild(div, null), missing projection slot); Chromium 159 with CSSPseudoHasSlotted forced on fails it identically"
+
+[[patch]]
+corpus = "wpt"
+path = "css/css-shadow/has-slotted-functional-changing-003.tentative.html"
+sha256 = "189c713d1db311a9569c96b4b67a045c04f02c0d4d1826f8d50d28c19dea4471"
+reason = "rebased expectations: the file carries the pre-PR-48428 :has-slotted model plus a double-space colour and two markup bugs (replaceChild(div, null), missing projection slot); Chromium 159 with CSSPseudoHasSlotted forced on fails it identically"
+
+[[patch]]
+corpus = "wpt"
+path = "css/css-shadow/has-slotted-functional-changing-004.tentative.html"
+sha256 = "2a562581923d5368e41039f0135c326c524375430ca39b3513dae123f2afc793"
+reason = "rebased expectations: the file carries the pre-PR-48428 :has-slotted model plus a double-space colour and two markup bugs (replaceChild(div, null), missing projection slot); Chromium 159 with CSSPseudoHasSlotted forced on fails it identically"

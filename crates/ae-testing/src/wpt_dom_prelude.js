@@ -1288,7 +1288,9 @@
   // UNSUPPORTED naming `test_driver_internal.<method>` instead of pretending the
   // action happened.
   //
-  // Installed hook:
+  // Installed hooks:
+  //   * `bless(description?, callback?)` — runs the callback with the header of a
+  //     resolved promise; there is no activation state to assert against.
   //   * `click(element)` — one `click` event dispatched at the element (UI Events
   //     `click`; WHATWG DOM §2.9 dispatch). The bridge has no pointer input, no
   //     hit testing, and no activation behavior, so this is an element-targeted
@@ -1890,6 +1892,21 @@
   }
 
   var test_driver = {
+    // `bless(description?, callback?)` runs `callback` under a transient user
+    // activation. This bridge has no activation state to observe, so the callback
+    // runs on the microtask queue and its result resolves the returned promise.
+    bless: function (description, callback) {
+      if (typeof description === "function") {
+        callback = description;
+        description = undefined;
+      }
+      return Promise.resolve().then(function () {
+        if (typeof callback === "function") {
+          return callback();
+        }
+        return undefined;
+      });
+    },
     click: function (element) {
       return test_driver_call("click", [element]);
     },

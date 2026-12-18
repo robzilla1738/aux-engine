@@ -149,7 +149,14 @@ fn document_errors_fail_the_render() -> Result<(), TestError> {
 
 #[test]
 fn example_domain_renders_a_png() -> Result<(), TestError> {
-    let page = render_url("https://example.com/", &RenderOptions::new(800.0))?;
+    // The only live-network case here. `rustls-platform-verifier` reaches
+    // `SecPolicyCreateSSL`, whose first call in a process runs a Security.framework
+    // `dispatch_once` initializer; on a libtest worker thread that takes tens of
+    // seconds (the CLI, on the main thread, takes under a second). The document
+    // budget is raised for this case instead of hiding the cost behind a skip.
+    let mut options = RenderOptions::new(800.0);
+    options.network.document_timeout = std::time::Duration::from_secs(120);
+    let page = render_url("https://example.com/", &options)?;
     assert!(page.png.starts_with(b"\x89PNG\r\n\x1a\n"));
     assert!(page.width > 0 && page.height > 0);
     assert!(page.diagnostics.glyph_runs > 0);

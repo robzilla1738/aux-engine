@@ -316,9 +316,9 @@ fn run_in_does_not_cross_preserved_white_space() -> TestResult {
 }
 
 /// Intervening out-of-flow boxes do not inhibit running in. A trailing box
-/// stays in its original formatting position instead of shrinking the target's
-/// first line; separator white space does not become a rendered space before
-/// the target's own text.
+/// leaves the space in front of the target so it cannot shorten the line the
+/// run-in starts; separator white space does not become a rendered space
+/// before the target's own text.
 #[test]
 fn run_in_leaves_trailing_out_of_flow_without_separator_space() -> TestResult {
     let (_document, arena) = built(
@@ -363,6 +363,104 @@ fn run_in_leaves_trailing_out_of_flow_without_separator_space() -> TestResult {
         "the trailing float remains in the source flow"
     );
     arena.layout(&ConstraintSpace::horizontal(400.0))?;
+    Ok(())
+}
+
+/// A float the sequence jumps over is carried past the block the run-in joined.
+///
+/// Spec: CSS 2.1 §9.5.1 (rule 6 of float positioning: a float's outer top may
+/// not be higher than a line box an earlier element generated). Once the run-in
+/// starts the target's first line, the skipped float no longer precedes that
+/// line, so it must not shorten it.
+#[test]
+fn run_in_carries_a_jumped_float_past_the_target() -> TestResult {
+    let (document, arena) = built(
+        "<html><body><div class=run-in>Head</div><div class=float>F</div><div id=target>Text.</div></body></html>",
+        "div { display: block; } .run-in { display: run-in; } \
+         .float { float: right; width: 40px; height: 8px; } \
+         #target { border: 2px solid black; }",
+    )?;
+    let result = arena.layout(&ConstraintSpace::horizontal(400.0))?;
+    let mut all = Vec::new();
+    fragments(&result.fragment_tree.root, &mut all);
+    let target_slot = document
+        .get_element_by_id("target")?
+        .ok_or_else(|| missing("no target"))?;
+    let target = all
+        .iter()
+        .find(|fragment| fragment.node == Some(target_slot))
+        .ok_or_else(|| missing("target generated no box"))?;
+    let line = all
+        .iter()
+        .find(|fragment| matches!(fragment.kind, FragmentKind::Line))
+        .ok_or_else(|| missing("no line box"))?;
+    let floated = all
+        .iter()
+        .find(|fragment| matches!(fragment.kind, FragmentKind::Float { .. }))
+        .ok_or_else(|| missing("no float box"))?;
+    assert!(
+        near(line.rect.width, target.rect.width - 4.0),
+        "the first line keeps the target's content width: line {} target {}",
+        line.rect.width,
+        target.rect.width
+    );
+    assert!(
+        floated.rect.y >= target.rect.y + target.rect.height - 0.01,
+        "the float follows the target block: float {} target bottom {}",
+        floated.rect.y,
+        target.rect.y + target.rect.height
+    );
+    Ok(())
+}
+
+/// A reparented replaced run-in is formatted as if originally parented there.
+///
+/// Spec: CSS Display 3 §5 ("The reparented content is then formatted as if
+/// originally parented there", CSS 2.1 §10.2 percentage widths). The image's
+/// percentages therefore resolve against the target's content box, not the
+/// zero-size container it was written in.
+#[test]
+fn replaced_run_in_resolves_percentages_against_the_target() -> TestResult {
+    let (document, arena) = built(
+        "<html><body><div id=container><img class=run-in src=gone.png><div id=target>Text.</div></div></body></html>",
+        "div { display: block; } .run-in { display: run-in; width: 20%; height: 50%; } \
+         #container { width: 0; height: 0; } \
+         #target { width: 500px; height: 200px; }",
+    )?;
+    let result = arena.layout(&ConstraintSpace::horizontal(800.0))?;
+    let mut all = Vec::new();
+    fragments(&result.fragment_tree.root, &mut all);
+    let target_slot = document
+        .get_element_by_id("target")?
+        .ok_or_else(|| missing("no target"))?;
+    let target = all
+        .iter()
+        .find(|fragment| fragment.node == Some(target_slot))
+        .ok_or_else(|| missing("target generated no box"))?;
+    let image = all
+        .iter()
+        .find(|fragment| {
+            fragment.node.is_some_and(|slot| {
+                document
+                    .element_local_name(slot)
+                    .is_ok_and(|name| name == "img")
+            })
+        })
+        .ok_or_else(|| missing("the run-in image generated no box"))?;
+    assert_eq!(
+        image.rect.width, 100.0,
+        "20% of the target's 500px content box"
+    );
+    assert_eq!(
+        image.rect.height, 100.0,
+        "50% of the target's 200px content box"
+    );
+    assert!(
+        image.rect.y >= target.rect.y && image.rect.x >= target.rect.x,
+        "the image sits inside the target: image {:?} target {:?}",
+        image.rect,
+        target.rect
+    );
     Ok(())
 }
 

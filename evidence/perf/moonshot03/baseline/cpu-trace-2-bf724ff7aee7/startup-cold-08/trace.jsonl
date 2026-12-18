@@ -1,0 +1,21 @@
+{"reason":"site-lock","host_pid":14695,"renderer_pid":14702,"schema":"aux-engine/moonshot03-trace/1","seq":1,"t_ns":2,"node":"Q","kind":"spawn","host":"preview"}
+{"commit":"bf724ff7aee70f3e89383fc40b6f97d4cab926b4","toolchain":"rustc 1.99.0","rune_pin":"4c14c01bdb1f54414f6956e2702d1a62677fbc49","display":"900x620","refresh_hz":120,"profile":"local-fixture-origin","schema":"aux-engine/moonshot03-trace/1","seq":2,"t_ns":1000,"node":"Q","kind":"baseline","host":"preview"}
+{"view":"view-1.1","nav":1,"cycle":1,"scale":2.0,"schema":"aux-engine/moonshot03-trace/1","seq":3,"t_ns":97000,"node":"Q","kind":"attach","host":"preview"}
+{"rss_kb":6320,"source":"ps-parent","host_pid":14695,"renderer_pid":14702,"schema":"aux-engine/moonshot03-trace/1","seq":4,"t_ns":3623167,"node":"Q","kind":"memory","host":"preview"}
+{"tree_percent":50.4755,"window_seconds":0.15,"host_pid":14695,"renderer_pid":14702,"schema":"aux-engine/moonshot03-trace/1","seq":5,"t_ns":3623167,"node":"Q","kind":"cpu","host":"preview"}
+{"rss_kb":66320,"source":"ps-parent","host_pid":14695,"renderer_pid":14702,"schema":"aux-engine/moonshot03-trace/1","seq":6,"t_ns":142304250,"node":"Q","kind":"memory","host":"preview"}
+{"tree_percent":50.4755,"window_seconds":0.15,"host_pid":14695,"renderer_pid":14702,"schema":"aux-engine/moonshot03-trace/1","seq":7,"t_ns":142304250,"node":"Q","kind":"cpu","host":"preview"}
+{"rss_kb":95936,"source":"ps-parent","host_pid":14695,"renderer_pid":14702,"schema":"aux-engine/moonshot03-trace/1","seq":8,"t_ns":294652542,"node":"Q","kind":"memory","host":"preview"}
+{"tree_percent":0.0,"window_seconds":0.15,"host_pid":14695,"renderer_pid":14702,"schema":"aux-engine/moonshot03-trace/1","seq":9,"t_ns":294652542,"node":"Q","kind":"cpu","host":"preview"}
+{"view":"view-1.1","nav":1,"bytes":2232000,"copies":2,"outcome":"full","damage":{"x":0,"y":0,"w":900,"h":620},"schema":"aux-engine/moonshot03-trace/1","seq":10,"t_ns":406694000,"node":"Q","kind":"frame_presented","host":"preview"}
+{"rss_kb":100256,"source":"ps-parent","host_pid":14695,"renderer_pid":14702,"schema":"aux-engine/moonshot03-trace/1","seq":11,"t_ns":453487209,"node":"Q","kind":"memory","host":"preview"}
+{"tree_percent":0.0,"window_seconds":0.15,"host_pid":14695,"renderer_pid":14702,"schema":"aux-engine/moonshot03-trace/1","seq":12,"t_ns":453487209,"node":"Q","kind":"cpu","host":"preview"}
+{"view":"view-1.1","nav":1,"status":200,"same_document":false,"schema":"aux-engine/moonshot03-trace/1","seq":13,"t_ns":478254000,"node":"Q","kind":"nav_committed","host":"preview"}
+{"rss_kb":189808,"source":"ps-parent","host_pid":14695,"renderer_pid":14702,"schema":"aux-engine/moonshot03-trace/1","seq":14,"t_ns":665884167,"node":"Q","kind":"memory","host":"preview"}
+{"tree_percent":0.0,"window_seconds":0.15,"host_pid":14695,"renderer_pid":14702,"schema":"aux-engine/moonshot03-trace/1","seq":15,"t_ns":665884167,"node":"Q","kind":"cpu","host":"preview"}
+{"view":"view-1.1","nav":1,"bytes":2232000,"copies":2,"outcome":"full","damage":{"x":0,"y":0,"w":900,"h":620},"schema":"aux-engine/moonshot03-trace/1","seq":16,"t_ns":674147000,"node":"Q","kind":"frame_presented","host":"preview"}
+{"view":"view-1.1","nav":1,"reason":"timeout","schema":"aux-engine/moonshot03-trace/1","seq":17,"t_ns":811141000,"node":"Q","kind":"detach","host":"preview"}
+{"rss_kb":198336,"source":"ps-parent","host_pid":14695,"renderer_pid":14702,"schema":"aux-engine/moonshot03-trace/1","seq":18,"t_ns":826934792,"node":"Q","kind":"memory","host":"preview"}
+{"tree_percent":0.0,"window_seconds":0.15,"host_pid":14695,"renderer_pid":14702,"schema":"aux-engine/moonshot03-trace/1","seq":19,"t_ns":826934792,"node":"Q","kind":"cpu","host":"preview"}
+{"rss_kb":199584,"source":"ps-parent","host_pid":14695,"renderer_pid":14702,"schema":"aux-engine/moonshot03-trace/1","seq":20,"t_ns":977755834,"node":"Q","kind":"memory","host":"preview"}
+{"tree_percent":0.0,"window_seconds":0.15,"host_pid":14695,"renderer_pid":14702,"schema":"aux-engine/moonshot03-trace/1","seq":21,"t_ns":977755834,"node":"Q","kind":"cpu","host":"preview"}

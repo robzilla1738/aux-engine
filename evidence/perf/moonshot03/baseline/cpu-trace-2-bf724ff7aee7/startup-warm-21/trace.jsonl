@@ -1,0 +1,21 @@
+{"reason":"site-lock","host_pid":16628,"renderer_pid":16632,"schema":"aux-engine/moonshot03-trace/1","seq":1,"t_ns":2,"node":"Q","kind":"spawn","host":"preview"}
+{"commit":"bf724ff7aee70f3e89383fc40b6f97d4cab926b4","toolchain":"rustc 1.99.0","rune_pin":"4c14c01bdb1f54414f6956e2702d1a62677fbc49","display":"900x620","refresh_hz":120,"profile":"local-fixture-origin","schema":"aux-engine/moonshot03-trace/1","seq":2,"t_ns":1000,"node":"Q","kind":"baseline","host":"preview"}
+{"view":"view-1.1","nav":1,"cycle":1,"scale":2.0,"schema":"aux-engine/moonshot03-trace/1","seq":3,"t_ns":66000,"node":"Q","kind":"attach","host":"preview"}
+{"rss_kb":6192,"source":"ps-parent","host_pid":16628,"renderer_pid":16632,"schema":"aux-engine/moonshot03-trace/1","seq":4,"t_ns":4188416,"node":"Q","kind":"memory","host":"preview"}
+{"tree_percent":66.2242,"window_seconds":0.15,"host_pid":16628,"renderer_pid":16632,"schema":"aux-engine/moonshot03-trace/1","seq":5,"t_ns":4188416,"node":"Q","kind":"cpu","host":"preview"}
+{"rss_kb":67840,"source":"ps-parent","host_pid":16628,"renderer_pid":16632,"schema":"aux-engine/moonshot03-trace/1","seq":6,"t_ns":140090458,"node":"Q","kind":"memory","host":"preview"}
+{"tree_percent":66.2242,"window_seconds":0.15,"host_pid":16628,"renderer_pid":16632,"schema":"aux-engine/moonshot03-trace/1","seq":7,"t_ns":140090458,"node":"Q","kind":"cpu","host":"preview"}
+{"rss_kb":98496,"source":"ps-parent","host_pid":16628,"renderer_pid":16632,"schema":"aux-engine/moonshot03-trace/1","seq":8,"t_ns":290272458,"node":"Q","kind":"memory","host":"preview"}
+{"tree_percent":80.8847,"window_seconds":0.15,"host_pid":16628,"renderer_pid":16632,"schema":"aux-engine/moonshot03-trace/1","seq":9,"t_ns":290272458,"node":"Q","kind":"cpu","host":"preview"}
+{"view":"view-1.1","nav":1,"bytes":2232000,"copies":2,"outcome":"full","damage":{"x":0,"y":0,"w":900,"h":620},"schema":"aux-engine/moonshot03-trace/1","seq":10,"t_ns":361681000,"node":"Q","kind":"frame_presented","host":"preview"}
+{"view":"view-1.1","nav":1,"status":200,"same_document":false,"schema":"aux-engine/moonshot03-trace/1","seq":11,"t_ns":429549000,"node":"Q","kind":"nav_committed","host":"preview"}
+{"rss_kb":124208,"source":"ps-parent","host_pid":16628,"renderer_pid":16632,"schema":"aux-engine/moonshot03-trace/1","seq":12,"t_ns":438631750,"node":"Q","kind":"memory","host":"preview"}
+{"tree_percent":80.8847,"window_seconds":0.15,"host_pid":16628,"renderer_pid":16632,"schema":"aux-engine/moonshot03-trace/1","seq":13,"t_ns":438631750,"node":"Q","kind":"cpu","host":"preview"}
+{"rss_kb":201152,"source":"ps-parent","host_pid":16628,"renderer_pid":16632,"schema":"aux-engine/moonshot03-trace/1","seq":14,"t_ns":592271166,"node":"Q","kind":"memory","host":"preview"}
+{"tree_percent":0.0,"window_seconds":0.15,"host_pid":16628,"renderer_pid":16632,"schema":"aux-engine/moonshot03-trace/1","seq":15,"t_ns":592271166,"node":"Q","kind":"cpu","host":"preview"}
+{"view":"view-1.1","nav":1,"bytes":2232000,"copies":2,"outcome":"full","damage":{"x":0,"y":0,"w":900,"h":620},"schema":"aux-engine/moonshot03-trace/1","seq":16,"t_ns":625161000,"node":"Q","kind":"frame_presented","host":"preview"}
+{"rss_kb":198480,"source":"ps-parent","host_pid":16628,"renderer_pid":16632,"schema":"aux-engine/moonshot03-trace/1","seq":17,"t_ns":742440958,"node":"Q","kind":"memory","host":"preview"}
+{"tree_percent":0.0,"window_seconds":0.15,"host_pid":16628,"renderer_pid":16632,"schema":"aux-engine/moonshot03-trace/1","seq":18,"t_ns":742440958,"node":"Q","kind":"cpu","host":"preview"}
+{"view":"view-1.1","nav":1,"reason":"timeout","schema":"aux-engine/moonshot03-trace/1","seq":19,"t_ns":772054000,"node":"Q","kind":"detach","host":"preview"}
+{"rss_kb":199712,"source":"ps-parent","host_pid":16628,"renderer_pid":16632,"schema":"aux-engine/moonshot03-trace/1","seq":20,"t_ns":894145250,"node":"Q","kind":"memory","host":"preview"}
+{"tree_percent":0.0,"window_seconds":0.15,"host_pid":16628,"renderer_pid":16632,"schema":"aux-engine/moonshot03-trace/1","seq":21,"t_ns":894145250,"node":"Q","kind":"cpu","host":"preview"}

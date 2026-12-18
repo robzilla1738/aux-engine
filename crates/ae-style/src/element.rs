@@ -197,6 +197,11 @@ pub trait Element: Clone + PartialEq {
 pub struct TestTree {
     nodes: RefCell<Vec<TestNode>>,
     quirks_mode: Cell<bool>,
+    /// Flattened slottable list per slot element index, in assignment order. A
+    /// text node is `None`; a nested slot is an element index and flattens.
+    ///
+    /// Spec: WHATWG DOM §4.2.2.3–5 (`assignedNodes`), CSS Shadow 1 §3.2.5.
+    assignments: RefCell<HashMap<usize, Vec<Option<usize>>>>,
 }
 
 #[derive(Debug)]
@@ -228,7 +233,18 @@ impl TestTree {
         Self {
             nodes: RefCell::new(Vec::new()),
             quirks_mode: Cell::new(false),
+            assignments: RefCell::new(HashMap::new()),
         }
+    }
+
+    /// Assigns slottables to the slot element `slot`, replacing any previous list.
+    ///
+    /// Each entry is an element index or `None` for a text node, so a caller can
+    /// express the whitespace-text case without modelling text in the tree.
+    pub fn assign(&self, slot: usize, slottables: &[Option<usize>]) {
+        self.assignments
+            .borrow_mut()
+            .insert(slot, slottables.to_vec());
     }
 
     /// Toggles document quirks mode on this test tree.
@@ -421,6 +437,35 @@ impl Element for TestElement {
             tree: Rc::clone(&self.tree),
             idx: child,
         })
+    }
+
+    fn any_flattened_assignment(&self, mut test: impl FnMut(Option<Self>) -> bool) -> bool {
+        if self.tag_name() != "slot" {
+            return false;
+        }
+        // Spec: CSS Shadow 1 §3.2.5 — only an assignment list counts (fallback
+        // content is not an assignment), and a slottable that is itself a slot is
+        // replaced by its flattened contents.
+        let assignments = self.tree.assignments.borrow();
+        let Some(initial) = assignments.get(&self.idx) else {
+            return false;
+        };
+        let mut pending = vec![initial.iter()];
+        while let Some(nodes) = pending.last_mut() {
+            let Some(node) = nodes.next() else {
+                pending.pop();
+                continue;
+            };
+            if let Some(nested) = node.and_then(|index| assignments.get(&index)) {
+                pending.push(nested.iter());
+            } else if test(node.map(|idx| Self {
+                tree: Rc::clone(&self.tree),
+                idx,
+            })) {
+                return true;
+            }
+        }
+        false
     }
 
     fn is_empty_element(&self) -> bool {

@@ -150,6 +150,7 @@ fn run_verify(root: &Path) -> Result<(), String> {
     run_cargo_deny(root)?;
     run_ledger(root)?;
     run_oxlint(root)?;
+    run_binding_parity(root)?;
 
     println!("All Aux Engine verification gates passed.");
     Ok(())
@@ -394,6 +395,19 @@ fn run_oxlint(root: &Path) -> Result<(), String> {
     }
     run_step(root, "pnpm", &["lint"])?;
     run_step(root, "pnpm", &["check:wpt-exclusions"])
+}
+
+/// Cross-language binding parity for the versioned `libaux_engine` C ABI.
+///
+/// Spec: SPEC §21 (versioned C ABI with generated bindings). The C header is the
+/// contract: every binding must carry the same status codes, the same symbols
+/// and the same ABI and host-contract versions, so a drifted binding fails here
+/// instead of at a consumer.
+fn run_binding_parity(root: &Path) -> Result<(), String> {
+    if !root.join("bindings/check.py").is_file() {
+        return Ok(());
+    }
+    run_step(root, "python3", &["bindings/check.py"])
 }
 
 fn run_step(root: &Path, program: &str, args: &[&str]) -> Result<(), String> {

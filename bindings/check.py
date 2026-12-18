@@ -25,6 +25,7 @@ CODES = [
     "TRUNCATED",
     "EVAL_ERROR",
     "INVALID_LENGTH",
+    "CONTRACT_ERROR",
 ]
 
 PYTHON_NAMES = {
@@ -34,6 +35,7 @@ PYTHON_NAMES = {
     "TRUNCATED": "TRUNCATED",
     "EVAL_ERROR": "EVAL_ERROR",
     "INVALID_LENGTH": "INVALID_LENGTH",
+    "CONTRACT_ERROR": "CONTRACT_ERROR",
 }
 
 SWIFT_NAMES = {
@@ -43,6 +45,7 @@ SWIFT_NAMES = {
     "TRUNCATED": "truncated",
     "EVAL_ERROR": "evalError",
     "INVALID_LENGTH": "invalidLength",
+    "CONTRACT_ERROR": "contractError",
 }
 
 KOTLIN_NAMES = PYTHON_NAMES
@@ -65,7 +68,19 @@ def main() -> int:
         if match is None:
             return fail(f"C header is missing AUX_ENGINE_{code}")
         expected[code] = int(match.group(1))
-    for symbol in ("aux_engine_abi_version", "aux_engine_eval"):
+    abi = re.search(r"#define AUX_ENGINE_ABI_VERSION (\d+)", header)
+    if abi is None:
+        return fail("C header is missing AUX_ENGINE_ABI_VERSION")
+    abi_version = int(abi.group(1))
+    contract = re.search(r"#define AUX_ENGINE_CONTRACT_VERSION (\d+)", header)
+    if contract is None:
+        return fail("C header is missing AUX_ENGINE_CONTRACT_VERSION")
+    contract_version = int(contract.group(1))
+    for symbol in (
+        "aux_engine_abi_version",
+        "aux_engine_contract_version",
+        "aux_engine_eval",
+    ):
         if symbol not in header:
             return fail(f"C header is missing {symbol}")
 
@@ -76,9 +91,17 @@ def main() -> int:
             return fail(f"TypeScript is missing AUX_ENGINE_{code}")
         if int(match.group(1)) != expected[code]:
             return fail(f"TypeScript AUX_ENGINE_{code} drifted from the C header")
-    for symbol in ("aux_engine_abi_version", "aux_engine_eval"):
+    for symbol in (
+        "aux_engine_abi_version",
+        "aux_engine_contract_version",
+        "aux_engine_eval",
+    ):
         if symbol not in typescript:
             return fail(f"TypeScript is missing {symbol}")
+    for name, expected_version in (("ABI_VERSION", abi_version), ("CONTRACT_VERSION", contract_version)):
+        match = re.search(rf"export const {name} = (\d+);", typescript)
+        if match is None or int(match.group(1)) != expected_version:
+            return fail(f"TypeScript {name} drifted from the C header")
 
     python = read("python/aux_engine.py")
     for code in CODES:
@@ -87,9 +110,17 @@ def main() -> int:
             return fail(f"Python is missing {PYTHON_NAMES[code]}")
         if int(match.group(1)) != expected[code]:
             return fail(f"Python {PYTHON_NAMES[code]} drifted from the C header")
-    for symbol in ("aux_engine_abi_version", "aux_engine_eval"):
+    for symbol in (
+        "aux_engine_abi_version",
+        "aux_engine_contract_version",
+        "aux_engine_eval",
+    ):
         if symbol not in python:
             return fail(f"Python is missing {symbol}")
+    for name, expected_version in (("ABI_VERSION", abi_version), ("CONTRACT_VERSION", contract_version)):
+        match = re.search(rf"^{name} = (\d+)$", python, re.MULTILINE)
+        if match is None or int(match.group(1)) != expected_version:
+            return fail(f"Python {name} drifted from the C header")
 
     swift = read("swift/AuxEngine.swift")
     for code in CODES:
@@ -110,7 +141,10 @@ def main() -> int:
         if symbol not in kotlin:
             return fail(f"Kotlin is missing {symbol}")
 
-    print("binding parity: C/TS/Python/Swift/Kotlin agree on ABI version 1")
+    print(
+        f"binding parity: C/TS/Python/Swift/Kotlin agree on ABI version {abi_version} "
+        f"and contract version {contract_version}"
+    )
     return 0
 
 

@@ -1,0 +1,21 @@
+{"reason":"site-lock","host_pid":60312,"renderer_pid":60315,"schema":"aux-engine/moonshot03-trace/1","seq":1,"t_ns":2,"node":"Q","kind":"spawn","host":"preview"}
+{"commit":"bf724ff7aee70f3e89383fc40b6f97d4cab926b4","toolchain":"rustc 1.99.0","rune_pin":"4c14c01bdb1f54414f6956e2702d1a62677fbc49","display":"900x620","refresh_hz":120,"profile":"local-fixture-origin","schema":"aux-engine/moonshot03-trace/1","seq":2,"t_ns":3000,"node":"Q","kind":"baseline","host":"preview"}
+{"view":"view-1.1","nav":1,"cycle":1,"scale":2.0,"schema":"aux-engine/moonshot03-trace/1","seq":3,"t_ns":64000,"node":"Q","kind":"attach","host":"preview"}
+{"rss_kb":6288,"source":"ps-parent","host_pid":60312,"renderer_pid":60315,"schema":"aux-engine/moonshot03-trace/1","seq":4,"t_ns":3394959,"node":"Q","kind":"memory","host":"preview"}
+{"tree_percent":74.5793,"window_seconds":0.1,"host_pid":60312,"renderer_pid":60315,"schema":"aux-engine/moonshot03-trace/1","seq":5,"t_ns":3394959,"node":"Q","kind":"cpu","host":"preview"}
+{"rss_kb":67424,"source":"ps-parent","host_pid":60312,"renderer_pid":60315,"schema":"aux-engine/moonshot03-trace/1","seq":6,"t_ns":137480459,"node":"Q","kind":"memory","host":"preview"}
+{"tree_percent":74.5793,"window_seconds":0.1,"host_pid":60312,"renderer_pid":60315,"schema":"aux-engine/moonshot03-trace/1","seq":7,"t_ns":137480459,"node":"Q","kind":"cpu","host":"preview"}
+{"rss_kb":96160,"source":"ps-parent","host_pid":60312,"renderer_pid":60315,"schema":"aux-engine/moonshot03-trace/1","seq":8,"t_ns":291018042,"node":"Q","kind":"memory","host":"preview"}
+{"tree_percent":80.543,"window_seconds":0.1,"host_pid":60312,"renderer_pid":60315,"schema":"aux-engine/moonshot03-trace/1","seq":9,"t_ns":291018042,"node":"Q","kind":"cpu","host":"preview"}
+{"view":"view-1.1","nav":1,"bytes":2232000,"copies":2,"outcome":"full","damage":{"x":0,"y":0,"w":900,"h":620},"schema":"aux-engine/moonshot03-trace/1","seq":10,"t_ns":407830000,"node":"Q","kind":"frame_presented","host":"preview"}
+{"rss_kb":115392,"source":"ps-parent","host_pid":60312,"renderer_pid":60315,"schema":"aux-engine/moonshot03-trace/1","seq":11,"t_ns":440006709,"node":"Q","kind":"memory","host":"preview"}
+{"tree_percent":80.543,"window_seconds":0.1,"host_pid":60312,"renderer_pid":60315,"schema":"aux-engine/moonshot03-trace/1","seq":12,"t_ns":440006709,"node":"Q","kind":"cpu","host":"preview"}
+{"view":"view-1.1","nav":1,"status":200,"same_document":false,"schema":"aux-engine/moonshot03-trace/1","seq":13,"t_ns":473274000,"node":"Q","kind":"nav_committed","host":"preview"}
+{"rss_kb":198224,"source":"ps-parent","host_pid":60312,"renderer_pid":60315,"schema":"aux-engine/moonshot03-trace/1","seq":14,"t_ns":599262209,"node":"Q","kind":"memory","host":"preview"}
+{"tree_percent":0.0,"window_seconds":0.1,"host_pid":60312,"renderer_pid":60315,"schema":"aux-engine/moonshot03-trace/1","seq":15,"t_ns":599262209,"node":"Q","kind":"cpu","host":"preview"}
+{"view":"view-1.1","nav":1,"bytes":2232000,"copies":2,"outcome":"full","damage":{"x":0,"y":0,"w":900,"h":620},"schema":"aux-engine/moonshot03-trace/1","seq":16,"t_ns":697689000,"node":"Q","kind":"frame_presented","host":"preview"}
+{"rss_kb":195472,"source":"ps-parent","host_pid":60312,"renderer_pid":60315,"schema":"aux-engine/moonshot03-trace/1","seq":17,"t_ns":750990125,"node":"Q","kind":"memory","host":"preview"}
+{"tree_percent":0.0,"window_seconds":0.1,"host_pid":60312,"renderer_pid":60315,"schema":"aux-engine/moonshot03-trace/1","seq":18,"t_ns":750990125,"node":"Q","kind":"cpu","host":"preview"}
+{"view":"view-1.1","nav":1,"reason":"timeout","schema":"aux-engine/moonshot03-trace/1","seq":19,"t_ns":818046000,"node":"Q","kind":"detach","host":"preview"}
+{"rss_kb":196912,"source":"ps-parent","host_pid":60312,"renderer_pid":60315,"schema":"aux-engine/moonshot03-trace/1","seq":20,"t_ns":925591000,"node":"Q","kind":"memory","host":"preview"}
+{"tree_percent":0.0,"window_seconds":0.1,"host_pid":60312,"renderer_pid":60315,"schema":"aux-engine/moonshot03-trace/1","seq":21,"t_ns":925591000,"node":"Q","kind":"cpu","host":"preview"}

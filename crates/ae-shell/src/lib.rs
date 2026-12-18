@@ -14,18 +14,23 @@
 pub mod chrome_icons;
 pub mod clipboard;
 pub mod cpu_trace;
+pub mod host_page;
 pub mod interactive;
+pub mod live_replay;
 pub mod trace;
 pub mod viewport_renderer;
 pub mod window_chrome;
 
+pub use host_page::HostPage;
+
 pub use interactive::{
-    A11yBounds, A11yLandmarkSummary, CaretMove, ClickNavigation, ClickOutcome,
-    ClipboardCopyOutcome, CrashRecoveryReceipt, DomHit, FrameRenderReceipt, HitTargetSummary,
-    HoverOutcome, InteractionDigest, InteractionError, InteractionStep, InteractionTelemetry,
-    InteractionTrace, InteractiveBrowser, IsolationVerdicts, MemorySnapshot,
-    PartitionIsolationReceipt, PointerDownOutcome, ProcessLauncher, SelectionOutcome,
-    StitchedA11yNode, TickOutcome, locate_renderer_binary, printable_key_text,
+    A11yBounds, A11yLandmarkSummary, CHILD_OOPIF_HTML, CHILD_OOPIF_RECOVERED_HTML, CHILD_OOPIF_URL,
+    CaretMove, ClickNavigation, ClickOutcome, ClipboardCopyOutcome, CrashRecoveryReceipt, DomHit,
+    FrameRaster, FrameRenderReceipt, HitTargetSummary, HoverOutcome, InteractionDigest,
+    InteractionError, InteractionStep, InteractionTelemetry, InteractionTrace, InteractiveBrowser,
+    IsolationVerdicts, MemorySnapshot, PartitionIsolationReceipt, PointerDownOutcome,
+    ProcessLauncher, ROOT_PAGE_HTML, ROOT_PAGE_URL, SECOND_SITE_HTML, SECOND_SITE_URL,
+    SelectionOutcome, StitchedA11yNode, TickOutcome, locate_renderer_binary, printable_key_text,
     replay_canonical_journey,
 };
 pub use viewport_renderer::{FrameRenderStats, ViewportRenderer};

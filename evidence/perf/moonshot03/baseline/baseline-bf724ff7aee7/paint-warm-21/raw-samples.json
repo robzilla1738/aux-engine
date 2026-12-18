@@ -1,0 +1,36 @@
+{
+  "label": "paint-warm-21",
+  "url": "http://127.0.0.1:51007/quiet",
+  "script": "wait_idle 8000\nscreenshot evidence/perf/moonshot03/baseline/baseline-bf724ff7aee7/paint-warm-21/shots/a.png\nclick_reload_or_stop\nwait_loading 8000\nwait_ms 900\nscreenshot evidence/perf/moonshot03/baseline/baseline-bf724ff7aee7/paint-warm-21/shots/b.png\nclose\n",
+  "host_pid": 75089,
+  "killed_child": null,
+  "killed_self": null,
+  "killed_at_ms": null,
+  "frames_presented_after_kill": 0,
+  "samples": [
+    {
+      "t_ns": 3226583,
+      "pid": 75089,
+      "ppid": 56074,
+      "rss_kb": 6192,
+      "cpu_s": 0.01,
+      "comm": "/Volumes/1TB/aux-engine/target/debug/ae-shell"
+    },
+    {
+      "t_ns": 140516375,
+      "pid": 75089,
+      "ppid": 56074,
+      "rss_kb": 66304,
+      "cpu_s": 0.07,
+      "comm": "/Volumes/1TB/aux-engine/target/debug/ae-shell"
+    }
+  ],
+  "children": [],
+  "receipt": {},
+  "steps": [],
+  "stdout": "",
+  "stderr": "ae-renderer: UnexpectedMessage: IPC wire error: unexpected trailing bytes in IPC frame\nkernel error: kernel IPC error: IPC I/O error: failed to fill whole buffer\n",
+  "exit_code": 1,
+  "timed_out": false,
+  "wall_ms": 209.873
+}

@@ -1602,16 +1602,19 @@ fn is_run_in_display(style: &ComputedStyle) -> bool {
     display_of_style(style).is_some_and(is_run_in_display_value)
 }
 
+fn is_floating(style: &ComputedStyle) -> bool {
+    matches!(
+        style.get("float"),
+        Some(PropertyValue::Keyword(float)) if matches!(float.as_str(), "left" | "right")
+    )
+}
+
 fn is_out_of_flow(style: &ComputedStyle) -> bool {
     let positioned = matches!(
         style.get("position"),
         Some(PropertyValue::Keyword(position)) if matches!(position.as_str(), "absolute" | "fixed")
     );
-    let floated = matches!(
-        style.get("float"),
-        Some(PropertyValue::Keyword(float)) if matches!(float.as_str(), "left" | "right")
-    );
-    positioned || floated
+    positioned || is_floating(style)
 }
 
 /// Display values that are block-level in flow layout and therefore prevent
@@ -1719,6 +1722,13 @@ fn is_intervening_out_of_flow(node: &OwnedNode) -> bool {
     }
 }
 
+fn is_intervening_float(node: &OwnedNode) -> bool {
+    match node {
+        OwnedNode::Element(element) | OwnedNode::Anonymous(element) => is_floating(&element.style),
+        OwnedNode::Text(_) => false,
+    }
+}
+
 /// Whether `style` continues its parent block formatting context instead of
 /// establishing a new one. This projection implements the properties that can
 /// appear in the run-in tests; unsupported values remain explicit elsewhere
@@ -1766,21 +1776,26 @@ fn is_run_in_box(node: &OwnedNode) -> bool {
     }
 }
 
-/// Finds the movable boxes of the sequence beginning at `start`, and the
-/// following target candidate. White-space-only text is ignored as a separator
-/// but is not moved: in the source block formatting context it collapses away
-/// between block-level siblings, and moving it would incorrectly add a space
-/// between the run-in and the target's first text. Trailing out-of-flow boxes
-/// are likewise ignored as separators but left behind in the source position.
+/// Finds the movable boxes of the sequence beginning at `start`, the following
+/// target candidate, and the floats jumped over on the way. White-space-only
+/// text is ignored as a separator but is not moved: in the source block
+/// formatting context it collapses away between block-level siblings, and
+/// moving it would incorrectly add a space between the run-in and the target's
+/// first text. Trailing out-of-flow boxes are likewise ignored as separators.
+///
+/// Floats are reported separately because they shorten line boxes: the run-in
+/// sequence reaches the target past them, so they can no longer be positioned
+/// ahead of the line the run-in now begins.
 fn run_in_sequence_and_target(
     children: &[OwnedNode],
     start: usize,
     parent_style: &ComputedStyle,
-) -> Option<(Vec<usize>, usize)> {
+) -> Option<(Vec<usize>, usize, Vec<usize>)> {
     if !is_run_in_box(&children[start]) {
         return None;
     }
     let indices = vec![start];
+    let mut jumped_floats = Vec::new();
     let mut cursor = start + 1;
     while cursor < children.len() {
         let node = &children[cursor];
@@ -1789,11 +1804,12 @@ fn run_in_sequence_and_target(
             continue;
         }
         if is_intervening_out_of_flow(node) {
-            // A trailing out-of-flow box is ignored when finding the target,
-            // but stays in its original formatting position. The legacy WPT
-            // behavior only reparents the run-in box itself; had this float or
-            // abspos box moved too, it would incorrectly shrink or otherwise
-            // affect the target's first line.
+            // The legacy WPT model only reparents the run-in box itself, so a
+            // skipped abspos or fixed box keeps the static position it would
+            // have had in the source flow.
+            if is_intervening_float(node) {
+                jumped_floats.push(cursor);
+            }
             cursor += 1;
             continue;
         }
@@ -1805,7 +1821,11 @@ fn run_in_sequence_and_target(
         }
         break;
     }
-    (cursor < children.len() && is_run_in_target(&children[cursor])).then_some((indices, cursor))
+    (cursor < children.len() && is_run_in_target(&children[cursor])).then_some((
+        indices,
+        cursor,
+        jumped_floats,
+    ))
 }
 
 fn clear_keyword(style: &ComputedStyle) -> &str {
@@ -1867,9 +1887,18 @@ fn target_begins_with_run_in(target: &OwnedElement) -> bool {
 
 /// Moves the first reparentable sequence in `children`. Repetition reaches a
 /// fixed point without recursively borrowing the child vector being edited.
+///
+/// Spec: CSS 2.1 §9.5.1 rule 6 (`float`'s outer top may be no higher than a
+/// line box an earlier element generated). A float that the sequence jumps
+/// over sits in source order after the run-in, so once the run-in begins the
+/// target's first line the float no longer precedes that line. The box tree
+/// expresses this by carrying the jumped floats past the block the run-in
+/// joined: layout then starts them where the source flow has moved to, and the
+/// line holding the run-in keeps its full width. Floats alone are carried —
+/// positioned boxes take no line space, so they keep their source position.
 fn move_one_run_in_sequence(children: &mut Vec<OwnedNode>, parent_style: &ComputedStyle) -> bool {
     for start in 0..children.len() {
-        let Some((indices, target_index)) =
+        let Some((indices, target_index, jumped_floats)) =
             run_in_sequence_and_target(children, start, parent_style)
         else {
             continue;
@@ -1879,7 +1908,11 @@ fn move_one_run_in_sequence(children: &mut Vec<OwnedNode>, parent_style: &Comput
             moved.push(children.remove(index));
         }
         moved.reverse();
-        let shifted_target = target_index - indices.len();
+        let mut carried = Vec::with_capacity(jumped_floats.len());
+        for (removed, &index) in jumped_floats.iter().enumerate() {
+            carried.push(children.remove(index - indices.len() - removed));
+        }
+        let shifted_target = target_index - indices.len() - jumped_floats.len();
         let (OwnedNode::Element(target) | OwnedNode::Anonymous(target)) =
             &mut children[shifted_target]
         else {
@@ -1898,6 +1931,9 @@ fn move_one_run_in_sequence(children: &mut Vec<OwnedNode>, parent_style: &Comput
                 }
             }
             target.children.insert(insertion + offset, node);
+        }
+        if !carried.is_empty() {
+            children.splice((shifted_target + 1)..=shifted_target, carried);
         }
         return true;
     }

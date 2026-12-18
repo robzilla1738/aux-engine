@@ -57,6 +57,14 @@ class ProvisionTests(unittest.TestCase):
             ["node", "-p", "process.platform + '-' + process.arch"], text=True,
         ).strip()
 
+    def declare_patch(self, rel_path, *, reason="documented divergence", digest=None):
+        target = self.corpus / rel_path
+        sha = digest or hashlib.sha256(target.read_bytes()).hexdigest()
+        (self.root / "corpus-local-patches.toml").write_text(
+            '[[patch]]\ncorpus = "sample"\npath = "%s"\nsha256 = "%s"\nreason = "%s"\n'
+            % (rel_path, sha, reason)
+        )
+
     def verify(self, oracles="", *, revision=None, corpus="sample", failures=0):
         (self.root / "corpus-pins.toml").write_text(
             f'[corpus.{corpus}]\nurl = "file:///unused"\nrevision = "{revision or self.revision}"\n'
@@ -120,4 +128,27 @@ class ProvisionTests(unittest.TestCase):
         self.assertIn("does not match", report["corpora"][0]["detail"])
         (self.corpus / "fixture").write_text("changed")
         report = self.verify(failures=1)
-        self.assertIn("local changes", report["corpora"][0]["detail"])
+        self.assertIn("undeclared local change", report["corpora"][0]["detail"])
+
+    def test_declared_local_patches_are_accepted_at_their_digest(self):
+        (self.corpus / "fixture").write_text("changed")
+        self.declare_patch("fixture")
+        report = self.verify()
+        self.assertEqual(report["corpora"][0]["status"], "verified")
+        self.assertIn("declared local patches: fixture", report["corpora"][0]["detail"])
+
+    def test_a_drifted_declared_patch_is_rejected(self):
+        (self.corpus / "fixture").write_text("changed")
+        self.declare_patch("fixture")
+        (self.corpus / "fixture").write_text("drifted again")
+        report = self.verify(failures=1)
+        self.assertIn("drifted", report["corpora"][0]["detail"])
+
+    def test_a_patch_declared_for_another_corpus_does_not_count(self):
+        (self.corpus / "fixture").write_text("changed")
+        self.declare_patch("fixture")
+        (self.root / "corpus-local-patches.toml").write_text(
+            (self.root / "corpus-local-patches.toml").read_text().replace('corpus = "sample"', 'corpus = "other"')
+        )
+        report = self.verify(failures=1)
+        self.assertIn("undeclared local change", report["corpora"][0]["detail"])

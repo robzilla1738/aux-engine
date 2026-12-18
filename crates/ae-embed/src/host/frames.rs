@@ -1,0 +1,746 @@
+//! Frame submission, validation, damage coalescing, and resource leases.
+//!
+//! A frame is validated against the live surface generation, the committed
+//! document, its own layout, and the in-flight bound before the engine touches
+//! it. Nothing is copied: the bytes stay the producer's and the
+//! [`FrameLease`] is the completion signal that keeps them alive.
+//!
+//! Retirement rule: a frame's bytes are released when the record is retired
+//! (presented and superseded, surface detached, view destroyed) **and** the last
+//! lease is dropped. A late frame for an old generation is simply rejected, so
+//! it is never presented against a newer geometry.
+//!
+//! Spec: Aux Engine SPEC §21; Moonshot 03 contract row "Frame delivery"
+//! (document and surface generation, frame sequence, damage, resource lease and
+//! completion signal; validate dimensions/format/stride/region/ownership; bound
+//! in-flight work; coalesce only replaceable updates while accumulating damage).
+
+use std::cell::Cell;
+use std::rc::Rc;
+
+use super::error::FrameReject;
+use super::ids::{FrameId, SurfaceGeneration, ViewHandle};
+use super::surface::{ColourSpace, PixelExtent, SurfaceDescriptor, SurfaceState};
+
+/// Pixel format of a submitted frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PixelFormat {
+    /// Straight (non-premultiplied) RGBA, 8 bits per channel.
+    Rgba8,
+    /// Premultiplied BGRA, 8 bits per channel (the macOS surface order).
+    Bgra8Premultiplied,
+    /// Linear-light RGBA, 16-bit floats four times.
+    Rgba16Float,
+}
+
+impl PixelFormat {
+    /// Bytes one pixel occupies.
+    #[must_use]
+    pub const fn bytes_per_pixel(self) -> usize {
+        match self {
+            Self::Rgba8 | Self::Bgra8Premultiplied => 4,
+            Self::Rgba16Float => 8,
+        }
+    }
+
+    /// Whether this format can represent `colour_space` without conversion.
+    #[must_use]
+    pub const fn represents(self, colour_space: ColourSpace) -> bool {
+        match (self, colour_space) {
+            (
+                Self::Rgba8 | Self::Bgra8Premultiplied,
+                ColourSpace::Srgb | ColourSpace::DisplayP3,
+            )
+            | (Self::Rgba16Float, ColourSpace::LinearSrgb) => true,
+            (Self::Rgba16Float, ColourSpace::Srgb | ColourSpace::DisplayP3)
+            | (Self::Rgba8 | Self::Bgra8Premultiplied, ColourSpace::LinearSrgb) => false,
+        }
+    }
+
+    /// Label for diagnostics.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Rgba8 => "rgba8",
+            Self::Bgra8Premultiplied => "bgra8-premultiplied",
+            Self::Rgba16Float => "rgba16-float",
+        }
+    }
+}
+
+/// One damaged rectangle in device pixels, clipped to the frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DamageRect {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+}
+
+impl DamageRect {
+    /// Builds a rectangle.
+    #[must_use]
+    pub const fn new(x: u32, y: u32, width: u32, height: u32) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    /// Full-frame damage for an extent.
+    #[must_use]
+    pub const fn full(extent: PixelExtent) -> Self {
+        Self::new(0, 0, extent.width, extent.height)
+    }
+
+    /// Left edge.
+    #[must_use]
+    pub const fn x(self) -> u32 {
+        self.x
+    }
+
+    /// Top edge.
+    #[must_use]
+    pub const fn y(self) -> u32 {
+        self.y
+    }
+
+    /// Width.
+    #[must_use]
+    pub const fn width(self) -> u32 {
+        self.width
+    }
+
+    /// Height.
+    #[must_use]
+    pub const fn height(self) -> u32 {
+        self.height
+    }
+
+    /// Whether the rectangle covers no pixels.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.width == 0 || self.height == 0
+    }
+
+    /// Whether the rectangle lies fully inside `extent`.
+    #[must_use]
+    pub const fn fits(self, extent: PixelExtent) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        // Saturating arithmetic keeps the test exact at `u32::MAX` edges.
+        let right = self.x.saturating_add(self.width);
+        let bottom = self.y.saturating_add(self.height);
+        right <= extent.width && bottom <= extent.height
+    }
+
+    /// Whether this rectangle touches or overlaps `other`.
+    #[must_use]
+    pub const fn touches(self, other: Self) -> bool {
+        let ax2 = self.x.saturating_add(self.width);
+        let ay2 = self.y.saturating_add(self.height);
+        let bx2 = other.x.saturating_add(other.width);
+        let by2 = other.y.saturating_add(other.height);
+        self.x <= bx2 && other.x <= ax2 && self.y <= by2 && other.y <= ay2
+    }
+
+    /// Whether `other` lies fully inside this rectangle.
+    #[must_use]
+    pub const fn contains(self, other: Self) -> bool {
+        other.x >= self.x
+            && other.y >= self.y
+            && other.x.saturating_add(other.width) <= self.x.saturating_add(self.width)
+            && other.y.saturating_add(other.height) <= self.y.saturating_add(self.height)
+    }
+}
+
+/// A frame the host wants presented.
+///
+/// Built with [`FrameDesc::new`] and the chainable setters; defaults are
+/// `Rgba8`, `replaceable = true`, and no damage (which is rejected).
+#[derive(Debug, Clone)]
+pub struct FrameDesc<'a> {
+    document: u64,
+    surface_generation: SurfaceGeneration,
+    sequence: u64,
+    format: PixelFormat,
+    extent: PixelExtent,
+    stride: usize,
+    damage: &'a [DamageRect],
+    bytes: &'a [u8],
+    replaceable: bool,
+}
+
+impl<'a> FrameDesc<'a> {
+    /// Starts a descriptor for `document` on `surface_generation`.
+    #[must_use]
+    pub const fn new(
+        document: u64,
+        surface_generation: SurfaceGeneration,
+        sequence: u64,
+        bytes: &'a [u8],
+    ) -> Self {
+        Self {
+            document,
+            surface_generation,
+            sequence,
+            format: PixelFormat::Rgba8,
+            extent: PixelExtent::new(0, 0),
+            stride: 0,
+            damage: &[],
+            bytes,
+            replaceable: true,
+        }
+    }
+
+    /// Sets the pixel extent and the row stride in bytes.
+    #[must_use]
+    pub const fn extent(mut self, width: u32, height: u32, stride: usize) -> Self {
+        self.extent = PixelExtent::new(width, height);
+        self.stride = stride;
+        self
+    }
+
+    /// Sets the pixel format.
+    #[must_use]
+    pub const fn format(mut self, format: PixelFormat) -> Self {
+        self.format = format;
+        self
+    }
+
+    /// Sets the damaged regions.
+    #[must_use]
+    pub const fn damage(mut self, damage: &'a [DamageRect]) -> Self {
+        self.damage = damage;
+        self
+    }
+
+    /// Replaces the producer sequence number.
+    #[must_use]
+    pub const fn sequence(mut self, sequence: u64) -> Self {
+        self.sequence = sequence;
+        self
+    }
+
+    /// Marks the frame replaceable (`true`, the default) or not.
+    ///
+    /// Replaceable frames may be coalesced into a newer frame with the damage
+    /// accumulated. A non-replaceable frame (for example the first paint of a new
+    /// document) always occupies its own in-flight slot.
+    #[must_use]
+    pub const fn replaceable(mut self, replaceable: bool) -> Self {
+        self.replaceable = replaceable;
+        self
+    }
+
+    /// Frame bytes.
+    #[must_use]
+    pub const fn bytes(&self) -> &'a [u8] {
+        self.bytes
+    }
+
+    /// Damaged regions.
+    #[must_use]
+    pub const fn damage_rects(&self) -> &'a [DamageRect] {
+        self.damage
+    }
+
+    /// Whether the frame may be coalesced into.
+    #[must_use]
+    pub const fn is_replaceable(&self) -> bool {
+        self.replaceable
+    }
+
+    /// Pixel extent.
+    #[must_use]
+    pub const fn pixel_extent(&self) -> PixelExtent {
+        self.extent
+    }
+
+    /// Document the frame was produced for.
+    #[must_use]
+    pub const fn document(&self) -> u64 {
+        self.document
+    }
+
+    /// Surface generation the frame was produced for.
+    #[must_use]
+    pub const fn surface_generation(&self) -> SurfaceGeneration {
+        self.surface_generation
+    }
+}
+
+/// Result of a successful submission.
+#[derive(Debug)]
+pub enum SubmitOutcome {
+    /// Accepted with a fresh frame ID.
+    Accepted(FrameLease),
+    /// Coalesced into an in-flight replaceable frame. Its damage grew; no new
+    /// slot was consumed.
+    Coalesced {
+        /// Frame that absorbed this update.
+        into: FrameId,
+        /// Damage rectangles now accumulated on it.
+        damage: usize,
+    },
+}
+
+/// The completion signal for one in-flight frame.
+///
+/// Dropping the lease without [`Host::release_frame`](super::Host::release_frame)
+/// leaks the accounting, so hosts release explicitly; `Drop` only records that
+/// it happened.
+#[derive(Debug)]
+pub struct FrameLease {
+    frame: FrameId,
+    view: ViewHandle,
+    counts: Rc<Cell<u32>>,
+    bytes: usize,
+    released: Cell<bool>,
+}
+
+impl FrameLease {
+    /// Frame this lease covers.
+    #[must_use]
+    pub const fn frame(&self) -> FrameId {
+        self.frame
+    }
+
+    /// View that produced the frame.
+    #[must_use]
+    pub const fn view(&self) -> ViewHandle {
+        self.view
+    }
+
+    /// Byte length of the frame.
+    #[must_use]
+    pub const fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// Whether [`Host::release_frame`](super::Host::release_frame) already ran.
+    #[must_use]
+    pub fn is_released(&self) -> bool {
+        self.released.get()
+    }
+
+    /// Number of consumers still holding the frame.
+    #[must_use]
+    pub fn consumers(&self) -> u32 {
+        self.counts.get()
+    }
+
+    /// Clones the completion signal for another consumer.
+    #[must_use]
+    pub fn share(&self) -> Self {
+        self.counts.set(self.counts.get().saturating_add(1));
+        Self {
+            frame: self.frame,
+            view: self.view,
+            counts: Rc::clone(&self.counts),
+            bytes: self.bytes,
+            released: Cell::new(false),
+        }
+    }
+}
+
+/// Lifecycle of one in-flight frame record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameLife {
+    /// Submitted, not yet presented.
+    InFlight,
+    /// Presented at least once; still lease-held.
+    Presented,
+    /// Retired by view destroy or surface detach; freed when leases drop.
+    Retired,
+}
+
+/// One in-flight frame.
+#[derive(Debug)]
+pub struct FrameRecord {
+    id: FrameId,
+    document: u64,
+    surface_generation: SurfaceGeneration,
+    sequence: u64,
+    extent: PixelExtent,
+    format: PixelFormat,
+    damage: Vec<DamageRect>,
+    replaceable: bool,
+    bytes: usize,
+    leases: Rc<Cell<u32>>,
+    life: FrameLife,
+}
+
+impl FrameRecord {
+    /// Frame identity.
+    #[must_use]
+    pub const fn id(&self) -> FrameId {
+        self.id
+    }
+
+    /// Document the frame belongs to.
+    #[must_use]
+    pub const fn document(&self) -> u64 {
+        self.document
+    }
+
+    /// Surface generation the frame was produced for.
+    #[must_use]
+    pub const fn surface_generation(&self) -> SurfaceGeneration {
+        self.surface_generation
+    }
+
+    /// Producer sequence number.
+    #[must_use]
+    pub const fn sequence(&self) -> u64 {
+        self.sequence
+    }
+
+    /// Damage accumulated on the frame.
+    #[must_use]
+    pub fn damage(&self) -> &[DamageRect] {
+        &self.damage
+    }
+
+    /// Pixel extent.
+    #[must_use]
+    pub const fn extent(&self) -> PixelExtent {
+        self.extent
+    }
+
+    /// Pixel format.
+    #[must_use]
+    pub const fn format(&self) -> PixelFormat {
+        self.format
+    }
+
+    /// Whether the frame could be coalesced into.
+    #[must_use]
+    pub const fn is_replaceable(&self) -> bool {
+        self.replaceable
+    }
+
+    /// Current lifecycle state.
+    #[must_use]
+    pub const fn life(&self) -> FrameLife {
+        self.life
+    }
+
+    /// Outstanding lease count.
+    #[must_use]
+    pub fn consumers(&self) -> u32 {
+        self.leases.get()
+    }
+}
+
+/// Maximum damage rectangles kept per frame before collapsing to full damage.
+const MAX_DAMAGE_RECTS: usize = 64;
+
+/// In-flight frame bookkeeping for one view.
+#[derive(Debug)]
+pub struct FrameTable {
+    frames: Vec<FrameRecord>,
+    newest_sequence: u64,
+    bytes_in_flight: usize,
+    next_frame: u64,
+    limit: u8,
+}
+
+impl FrameTable {
+    /// Builds a table bounded to `limit` in-flight frames.
+    #[must_use]
+    pub const fn new(limit: u8) -> Self {
+        Self {
+            frames: Vec::new(),
+            newest_sequence: 0,
+            bytes_in_flight: 0,
+            next_frame: 0,
+            limit,
+        }
+    }
+
+    /// Configured in-flight bound.
+    #[must_use]
+    pub const fn limit(&self) -> u8 {
+        self.limit
+    }
+
+    /// In-flight (not retired) frame count.
+    #[must_use]
+    pub fn in_flight(&self) -> usize {
+        self.frames
+            .iter()
+            .filter(|f| f.life != FrameLife::Retired)
+            .count()
+    }
+
+    /// Bytes held by live frames.
+    #[must_use]
+    pub const fn bytes_in_flight(&self) -> usize {
+        self.bytes_in_flight
+    }
+
+    /// Newest accepted sequence number.
+    #[must_use]
+    pub const fn newest_sequence(&self) -> u64 {
+        self.newest_sequence
+    }
+
+    /// Records, oldest first.
+    #[must_use]
+    pub fn records(&self) -> &[FrameRecord] {
+        &self.frames
+    }
+
+    /// Looks a record up by ID.
+    #[must_use]
+    pub fn get(&self, frame: FrameId) -> Option<&FrameRecord> {
+        self.frames.iter().find(|f| f.id == frame)
+    }
+
+    fn get_mut(&mut self, frame: FrameId) -> Option<&mut FrameRecord> {
+        self.frames.iter_mut().find(|f| f.id == frame)
+    }
+
+    /// Validates `desc` against the live surface and committed document.
+    ///
+    /// # Errors
+    /// Returns the first violated rule as [`FrameReject`].
+    pub fn validate(
+        &self,
+        desc: &FrameDesc<'_>,
+        binding: Option<&(SurfaceGeneration, SurfaceDescriptor, SurfaceState)>,
+        committed: Option<u64>,
+    ) -> Result<(), FrameReject> {
+        let Some((generation, descriptor, state)) = binding else {
+            return Err(FrameReject::SurfaceInactive {
+                state: SurfaceState::Unbound.label(),
+            });
+        };
+        if !state.accepts_frames() {
+            return Err(FrameReject::SurfaceInactive {
+                state: state.label(),
+            });
+        }
+        if desc.surface_generation != *generation {
+            return Err(FrameReject::StaleSurface {
+                used: desc.surface_generation,
+                live: Some(*generation),
+            });
+        }
+        if committed != Some(desc.document) {
+            return Err(FrameReject::StaleDocument {
+                document: desc.document,
+                committed,
+            });
+        }
+        if desc.extent.width == 0 || desc.extent.height == 0 {
+            return Err(FrameReject::EmptyExtent);
+        }
+        if desc.extent.width > descriptor.pixel_extent.width
+            || desc.extent.height > descriptor.pixel_extent.height
+        {
+            return Err(FrameReject::OutsideSurface {
+                width: desc.extent.width,
+                height: desc.extent.height,
+                surface_width: descriptor.pixel_extent.width,
+                surface_height: descriptor.pixel_extent.height,
+            });
+        }
+        if !desc.format.represents(descriptor.colour_space) {
+            return Err(FrameReject::FormatMismatch {
+                colour_space: descriptor.colour_space.label(),
+            });
+        }
+        let minimum = desc.extent.packed_stride(desc.format.bytes_per_pixel());
+        if desc.stride < minimum {
+            return Err(FrameReject::ShortStride {
+                stride: desc.stride,
+                minimum,
+            });
+        }
+        let required = desc.stride.saturating_mul(desc.extent.height as usize);
+        if desc.bytes.len() != required {
+            return Err(FrameReject::LengthMismatch {
+                length: desc.bytes.len(),
+                required,
+            });
+        }
+        if desc.damage.is_empty() {
+            return Err(FrameReject::EmptyDamage);
+        }
+        for (index, rect) in desc.damage.iter().enumerate() {
+            if !rect.fits(desc.extent) {
+                return Err(FrameReject::BadDamage { index });
+            }
+        }
+        if desc.sequence <= self.newest_sequence {
+            return Err(FrameReject::OutOfOrder {
+                newest: self.newest_sequence,
+                supplied: desc.sequence,
+            });
+        }
+        Ok(())
+    }
+
+    /// Accepts a validated frame, or coalesces it into the newest replaceable
+    /// in-flight frame when the bound is reached.
+    ///
+    /// Coalescing is only legal when both the in-flight target and the new frame
+    /// are replaceable and belong to the same document, generation, and extent;
+    /// the target's damage grows instead of being replaced.
+    ///
+    /// # Errors
+    /// [`FrameReject::InFlightLimit`] when the bound is reached and coalescing is
+    /// not legal.
+    pub fn push(
+        &mut self,
+        view: ViewHandle,
+        desc: &FrameDesc<'_>,
+    ) -> Result<SubmitOutcome, FrameReject> {
+        if self.in_flight() >= usize::from(self.limit) {
+            if desc.replaceable
+                && let Some(last) = self
+                    .frames
+                    .iter_mut()
+                    .rev()
+                    .find(|f| f.life == FrameLife::InFlight && f.replaceable)
+                && last.document == desc.document
+                && last.surface_generation == desc.surface_generation
+                && last.extent == desc.extent
+            {
+                accumulate(&mut last.damage, desc.damage, desc.extent);
+                self.newest_sequence = desc.sequence;
+                let damage = last.damage.len();
+                let into = last.id;
+                return Ok(SubmitOutcome::Coalesced { into, damage });
+            }
+            return Err(FrameReject::InFlightLimit { limit: self.limit });
+        }
+        self.next_frame = self.next_frame.saturating_add(1);
+        let id = FrameId::new(self.next_frame);
+        self.newest_sequence = desc.sequence;
+        let leases = Rc::new(Cell::new(1_u32));
+        let bytes = desc.bytes.len();
+        self.bytes_in_flight = self.bytes_in_flight.saturating_add(bytes);
+        self.frames.push(FrameRecord {
+            id,
+            document: desc.document,
+            surface_generation: desc.surface_generation,
+            sequence: desc.sequence,
+            extent: desc.extent,
+            format: desc.format,
+            damage: desc.damage.to_vec(),
+            replaceable: desc.replaceable,
+            bytes,
+            leases: Rc::clone(&leases),
+            life: FrameLife::InFlight,
+        });
+        Ok(SubmitOutcome::Accepted(FrameLease {
+            frame: id,
+            view,
+            counts: leases,
+            bytes,
+            released: Cell::new(false),
+        }))
+    }
+
+    /// Marks `frame` presented.
+    ///
+    /// # Errors
+    /// `None` when the frame is unknown; the caller turns that into a rejection.
+    pub fn presented(&mut self, frame: FrameId) -> Option<FrameLife> {
+        let record = self.get_mut(frame)?;
+        if record.life == FrameLife::InFlight {
+            record.life = FrameLife::Presented;
+        }
+        Some(record.life)
+    }
+
+    /// Drops one lease. Freed records leave the table and release their bytes.
+    ///
+    /// Returns `Some(freed_bytes)` when the record was freed.
+    pub fn release(&mut self, frame: FrameId) -> Option<usize> {
+        let record = self.get_mut(frame)?;
+        if record.leases.get() > 0 {
+            record.leases.set(record.leases.get() - 1);
+        }
+        if record.leases.get() > 0 || record.life != FrameLife::Retired {
+            return None;
+        }
+        let bytes = record.bytes;
+        self.bytes_in_flight = self.bytes_in_flight.saturating_sub(bytes);
+        self.frames.retain(|f| f.id != frame);
+        Some(bytes)
+    }
+
+    /// Retires presented frames, keeping lease-held ones alive.
+    ///
+    /// Returns how many records were retired.
+    pub fn retire_presented(&mut self) -> usize {
+        let mut retired = 0;
+        for record in &mut self.frames {
+            if record.life == FrameLife::Presented {
+                record.life = FrameLife::Retired;
+                retired += 1;
+            }
+        }
+        self.prune();
+        retired
+    }
+
+    /// Retires every frame and returns them; used on detach and destroy.
+    pub fn retire_all(&mut self) -> usize {
+        let count = self.frames.len();
+        for record in &mut self.frames {
+            record.life = FrameLife::Retired;
+        }
+        self.prune();
+        count
+    }
+
+    /// Removes retired records with no consumers left.
+    pub fn prune(&mut self) {
+        let mut freed = 0;
+        self.frames.retain(|f| {
+            let drop_now = f.life == FrameLife::Retired && f.leases.get() == 0;
+            if drop_now {
+                freed += f.bytes;
+            }
+            !drop_now
+        });
+        self.bytes_in_flight = self.bytes_in_flight.saturating_sub(freed);
+    }
+
+    /// All frames were retired or released; the surface generation advanced.
+    pub fn reset_sequence(&mut self) {
+        self.newest_sequence = 0;
+    }
+}
+
+impl Default for FrameTable {
+    fn default() -> Self {
+        Self::new(2)
+    }
+}
+
+/// Adds `new` rectangles to `into`, merging neighbours and collapsing to full
+/// damage once the rectangle budget is exhausted.
+fn accumulate(into: &mut Vec<DamageRect>, new: &[DamageRect], extent: PixelExtent) {
+    for rect in new {
+        if into.iter().any(|existing| existing.contains(*rect)) {
+            // Already invalidated: over-invalidating is legal, dropping a
+            // rectangle that is not covered is not.
+            continue;
+        }
+        if into.len() >= MAX_DAMAGE_RECTS {
+            into.clear();
+            into.push(DamageRect::full(extent));
+            return;
+        }
+        into.push(*rect);
+    }
+}

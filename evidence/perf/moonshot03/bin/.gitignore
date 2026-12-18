@@ -1,0 +1,3 @@
+# Debug binaries exceed the GitHub 100 MB limit; pinned by SHA-256 in README.md.
+cpu-trace-2-*/
+pre-extraction-*/

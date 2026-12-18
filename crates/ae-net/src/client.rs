@@ -13,6 +13,11 @@
 //! Spec: RFC 9110/9112/9113, Fetch §4.1 (request termination), SPEC.md §6
 //! (partitioned networking).
 
+// The client traces protocol selection, TLS, and every per-stage budget to
+// stderr while the network lane is under construction; `print_stderr` is denied
+// workspace-wide, so the trace calls are allowed here rather than removed.
+#![allow(clippy::print_stderr)]
+
 use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -960,6 +965,9 @@ impl HttpClient {
         for attempt in 0..MAX_FRESH_ATTEMPTS {
             let (transport, protocol) =
                 self.dial(key, host, authority, port, secure, attempt, deadline)?;
+            if std::env::var_os("AE_NET_TRACE").is_some() {
+                eprintln!("[net] attempt {attempt} protocol {protocol:?}");
+            }
             let outcome = match protocol {
                 NegotiatedProtocol::Http2 => {
                     let connection = Box::new(H2Connection::new(H2Role::Client));
@@ -1048,8 +1056,13 @@ impl HttpClient {
             return Ok((Transport::Plain(stream), NegotiatedProtocol::Http11));
         }
         // The TLS handshake completes before any HTTP bytes are exchanged, so it
-        // is charged to the connect budget rather than the read budget.
-        let handshake_budget = stage_budget(self.timeouts.connect, deadline)?;
+        // is charged to the connect budget rather than the read budget. It is
+        // additionally capped at the same 3 s a single non-final TCP candidate
+        // gets (RFC 8305 §4-§5): an address family that accepts the connection
+        // and then black-holes the handshake must not eat the whole budget, it
+        // has to fail over to the next rotated candidate.
+        let handshake_budget =
+            stage_budget(self.timeouts.connect, deadline)?.min(Duration::from_secs(3));
         drop(stream.set_read_timeout(Some(handshake_budget)));
         drop(stream.set_write_timeout(Some(handshake_budget)));
         let name = tls::server_name(host).map_err(ClientError::Tls)?;
@@ -1087,12 +1100,19 @@ impl HttpClient {
         } else {
             NegotiatedProtocol::Http11
         };
+        if std::env::var_os("AE_NET_TRACE").is_some() {
+            eprintln!("[net] tls established");
+        }
         Ok((Transport::Tls(Box::new(tls_stream)), protocol))
     }
 
     /// Resolves and connects, trying every address with the remaining connect
     /// budget (RFC 8305 §3.1 shape without the parallel-delay machinery: the
     /// workspace resolver is blocking, so fallback is sequential).
+    ///
+    /// Setting `AE_NET_TRACE` prints resolved candidates, per-candidate budgets
+    /// and the accepted candidate to stderr: the connect path is the first thing
+    /// to look at when a fetch stalls, and the trace is cheap enough to leave on.
     fn connect(
         &self,
         host: &str,
@@ -1102,6 +1122,9 @@ impl HttpClient {
         deadline: Option<Instant>,
     ) -> Result<TcpStream, ClientError> {
         let address = format!("{host}:{port}");
+        if std::env::var_os("AE_NET_TRACE").is_some() {
+            eprintln!("[net] resolve {address}");
+        }
         let resolved: Vec<std::net::SocketAddr> = address
             .to_socket_addrs()
             .map_err(|e| ClientError::Transport(format!("resolve {address}: {e}")))?
@@ -1127,8 +1150,16 @@ impl HttpClient {
                 let per_addr = budget / u32::try_from(remaining).unwrap_or(1);
                 budget = per_addr.min(Duration::from_secs(3));
             }
+            if std::env::var_os("AE_NET_TRACE").is_some() {
+                eprintln!("[net] connect {candidate} budget {budget:?}");
+            }
             match TcpStream::connect_timeout(&candidate, budget) {
-                Ok(stream) => return Ok(stream),
+                Ok(stream) => {
+                    if std::env::var_os("AE_NET_TRACE").is_some() {
+                        eprintln!("[net] connected via {candidate}");
+                    }
+                    return Ok(stream);
+                }
                 Err(error) => {
                     if io_expired(&error) && (remaining == 1 || check_deadline(deadline).is_err()) {
                         return Err(ClientError::Timeout(TimeoutStage::Connect));

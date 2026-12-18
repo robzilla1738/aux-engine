@@ -44,6 +44,8 @@ use std::time::Duration;
 
 use platform::PlatformWindow;
 
+use ae_embed::host::{ColourSpace, SurfaceDescriptor, SurfaceGeneration};
+
 /// Effective native window visibility state queried from `NSWindow`.
 ///
 /// Spec: `AppKit` `NSWindow` (`isVisible`, `isMiniaturized`, `occlusionState`).
@@ -203,11 +205,15 @@ pub enum WindowEvent {
     MouseDown {
         /// Location in content points (`locationInWindow`).
         point: ContentPoint,
+        /// `NSEvent.timestamp` (process uptime seconds), when OS-sourced.
+        at: Option<f64>,
     },
     /// A mouse button went up inside the content area (left or right).
     MouseUp {
         /// Location in content points (`locationInWindow`).
         point: ContentPoint,
+        /// `NSEvent.timestamp` (process uptime seconds), when OS-sourced.
+        at: Option<f64>,
     },
     /// A key went down; `text` is the event's `characters` string (possibly
     /// empty for keys with no characters, and possibly containing control
@@ -215,6 +221,8 @@ pub enum WindowEvent {
     KeyDown {
         /// The event's characters, UTF-16 decoded lossily.
         text: String,
+        /// `NSEvent.timestamp` (process uptime seconds), when OS-sourced.
+        at: Option<f64>,
     },
     /// The scroll wheel moved over the content area.
     ScrollWheel {
@@ -224,6 +232,8 @@ pub enum WindowEvent {
         dx: f64,
         /// Vertical scrolling delta (points).
         dy: f64,
+        /// `NSEvent.timestamp` (process uptime seconds), when OS-sourced.
+        at: Option<f64>,
     },
     /// The content area changed size (points).
     Resized {
@@ -420,6 +430,9 @@ pub enum RichEvent {
         click_count: usize,
         /// Active modifier keys.
         modifiers: Modifiers,
+        /// `NSEvent.timestamp` of the source event (process uptime seconds),
+        /// when the event came from the OS. Synthetic events carry `None`.
+        at: Option<f64>,
     },
     /// Mouse button went up in content bounds.
     MouseUp {
@@ -429,6 +442,8 @@ pub enum RichEvent {
         button: MouseButton,
         /// Active modifier keys.
         modifiers: Modifiers,
+        /// `NSEvent.timestamp` (process uptime seconds), when OS-sourced.
+        at: Option<f64>,
     },
     /// Pointer moved inside content bounds.
     MouseMoved {
@@ -452,6 +467,8 @@ pub enum RichEvent {
         key_code: KeyCode,
         /// Active modifier keys.
         modifiers: Modifiers,
+        /// `NSEvent.timestamp` (process uptime seconds), when OS-sourced.
+        at: Option<f64>,
     },
     /// Marked text (IME / dead-key) composition update.
     ImePreedit {
@@ -477,6 +494,8 @@ pub enum RichEvent {
         dy: f64,
         /// Active modifier keys.
         modifiers: Modifiers,
+        /// `NSEvent.timestamp` (process uptime seconds), when OS-sourced.
+        at: Option<f64>,
     },
     /// Content view resized (points).
     Resized {
@@ -493,6 +512,30 @@ pub enum RichEvent {
         /// New native window visibility.
         visibility: Visibility,
     },
+}
+
+impl RichEvent {
+    /// `NSEvent.timestamp` of the source event, in process-uptime seconds.
+    ///
+    /// Latency measured from here starts at OS arrival rather than at pump
+    /// drain. Synthetic and non-input events return `None`.
+    #[must_use]
+    pub const fn timestamp(&self) -> Option<f64> {
+        match self {
+            Self::MouseDown { at, .. }
+            | Self::MouseUp { at, .. }
+            | Self::KeyDown { at, .. }
+            | Self::ScrollWheel { at, .. } => *at,
+            Self::MouseMoved { .. }
+            | Self::MouseDragged { .. }
+            | Self::ImePreedit { .. }
+            | Self::ImeCommit { .. }
+            | Self::ImeCancel
+            | Self::Resized { .. }
+            | Self::AppearanceChanged { .. }
+            | Self::VisibilityChanged { .. } => None,
+        }
+    }
 }
 
 /// How the pump should treat the current rich event after the handler returns.
@@ -527,9 +570,17 @@ pub struct RichRawEvent {
     pub modifier_flags: usize,
     /// `clickCount` (for mouse down/up/drag).
     pub click_count: usize,
+    /// `NSEvent.timestamp` in process-uptime seconds (`0.0` when unset).
+    pub timestamp: f64,
 }
 
 impl RichRawEvent {
+    /// Source timestamp, or `None` when the extractor did not set one.
+    #[must_use]
+    pub fn stamp(&self) -> Option<f64> {
+        (self.timestamp > 0.0).then_some(self.timestamp)
+    }
+
     /// Zeroed rich raw event for `event_type`.
     #[must_use]
     pub fn new(event_type: usize) -> Self {
@@ -542,6 +593,7 @@ impl RichRawEvent {
             delta_y: 0.0,
             modifier_flags: 0,
             click_count: 1,
+            timestamp: 0.0,
         }
     }
 }
@@ -571,7 +623,8 @@ impl DeadKeyComposer {
                 unmodified,
                 key_code,
                 modifiers,
-            } => self.process_key_down(text, unmodified, key_code, modifiers),
+                at,
+            } => self.process_key_down(text, unmodified, key_code, modifiers, at),
             other => other,
         }
     }
@@ -582,6 +635,7 @@ impl DeadKeyComposer {
         unmodified: String,
         key_code: KeyCode,
         modifiers: Modifiers,
+        at: Option<f64>,
     ) -> RichEvent {
         if let Some(accent) = self.pending_accent {
             if modifiers.command() || modifiers.control() {
@@ -591,6 +645,7 @@ impl DeadKeyComposer {
                     unmodified,
                     key_code,
                     modifiers,
+                    at,
                 };
             }
             match key_code {
@@ -618,6 +673,7 @@ impl DeadKeyComposer {
                 unmodified,
                 key_code,
                 modifiers,
+                at,
             };
         }
         if modifiers.option()
@@ -638,6 +694,7 @@ impl DeadKeyComposer {
             unmodified,
             key_code,
             modifiers,
+            at,
         }
     }
 }
@@ -716,22 +773,26 @@ pub fn classify_rich_raw_event(raw: &RichRawEvent) -> Option<RichEvent> {
             button: MouseButton::Left,
             click_count: raw.click_count,
             modifiers,
+            at: raw.stamp(),
         }),
         EVENT_TYPE_RIGHT_MOUSE_DOWN => Some(RichEvent::MouseDown {
             point: raw.point,
             button: MouseButton::Right,
             click_count: raw.click_count,
             modifiers,
+            at: raw.stamp(),
         }),
         EVENT_TYPE_LEFT_MOUSE_UP => Some(RichEvent::MouseUp {
             point: raw.point,
             button: MouseButton::Left,
             modifiers,
+            at: raw.stamp(),
         }),
         EVENT_TYPE_RIGHT_MOUSE_UP => Some(RichEvent::MouseUp {
             point: raw.point,
             button: MouseButton::Right,
             modifiers,
+            at: raw.stamp(),
         }),
         EVENT_TYPE_MOUSE_MOVED => Some(RichEvent::MouseMoved { point: raw.point }),
         EVENT_TYPE_LEFT_MOUSE_DRAGGED => Some(RichEvent::MouseDragged {
@@ -743,12 +804,14 @@ pub fn classify_rich_raw_event(raw: &RichRawEvent) -> Option<RichEvent> {
             text: raw.text.clone(),
             unmodified: raw.unmodified.clone(),
             modifiers,
+            at: raw.stamp(),
         }),
         EVENT_TYPE_SCROLL_WHEEL => Some(RichEvent::ScrollWheel {
             point: raw.point,
             dx: raw.delta_x,
             dy: raw.delta_y,
             modifiers,
+            at: raw.stamp(),
         }),
         _ => None,
     }
@@ -772,6 +835,8 @@ pub struct RawEvent {
     pub delta_x: f64,
     /// `scrollingDeltaY` (only meaningful for scroll-wheel events).
     pub delta_y: f64,
+    /// `NSEvent.timestamp` in process-uptime seconds (`0.0` when unset).
+    pub timestamp: f64,
 }
 
 impl RawEvent {
@@ -785,8 +850,13 @@ impl RawEvent {
             text: String::new(),
             delta_x: 0.0,
             delta_y: 0.0,
+            timestamp: 0.0,
         }
     }
+}
+
+fn raw_stamp(timestamp: f64) -> Option<f64> {
+    (timestamp > 0.0).then_some(timestamp)
 }
 
 /// Classifies one raw event. Returns `None` for every type the pump does
@@ -795,19 +865,23 @@ impl RawEvent {
 #[must_use]
 pub fn classify_raw_event(raw: &RawEvent) -> Option<WindowEvent> {
     match raw.event_type {
-        EVENT_TYPE_LEFT_MOUSE_DOWN | EVENT_TYPE_RIGHT_MOUSE_DOWN => {
-            Some(WindowEvent::MouseDown { point: raw.point })
-        }
-        EVENT_TYPE_LEFT_MOUSE_UP | EVENT_TYPE_RIGHT_MOUSE_UP => {
-            Some(WindowEvent::MouseUp { point: raw.point })
-        }
+        EVENT_TYPE_LEFT_MOUSE_DOWN | EVENT_TYPE_RIGHT_MOUSE_DOWN => Some(WindowEvent::MouseDown {
+            point: raw.point,
+            at: raw_stamp(raw.timestamp),
+        }),
+        EVENT_TYPE_LEFT_MOUSE_UP | EVENT_TYPE_RIGHT_MOUSE_UP => Some(WindowEvent::MouseUp {
+            point: raw.point,
+            at: raw_stamp(raw.timestamp),
+        }),
         EVENT_TYPE_KEY_DOWN => Some(WindowEvent::KeyDown {
             text: raw.text.clone(),
+            at: raw_stamp(raw.timestamp),
         }),
         EVENT_TYPE_SCROLL_WHEEL => Some(WindowEvent::ScrollWheel {
             point: raw.point,
             dx: raw.delta_x,
             dy: raw.delta_y,
+            at: raw_stamp(raw.timestamp),
         }),
         _ => None,
     }
@@ -865,6 +939,11 @@ pub enum AppKitError {
     /// The native window is already borrowed (a present was attempted
     /// re-entrantly while the platform borrow was held).
     WindowBusy,
+    /// A synthesized-event helper got an `NSEvent` type it cannot build.
+    InvalidEventType(usize),
+    /// A surface lifecycle call was rejected (already installed, unknown
+    /// generation, or a descriptor that disagrees with the live view).
+    Surface(String),
 }
 
 impl fmt::Display for AppKitError {
@@ -889,6 +968,10 @@ impl fmt::Display for AppKitError {
             }
             Self::NullReturn(what) => write!(f, "{what} returned null"),
             Self::WindowBusy => f.write_str("native window is busy"),
+            Self::InvalidEventType(event_type) => {
+                write!(f, "NSEvent type {event_type} is not a mouse button event")
+            }
+            Self::Surface(reason) => write!(f, "surface: {reason}"),
         }
     }
 }
@@ -974,6 +1057,30 @@ pub fn validate_patch_rect(
         });
     }
     validate_rgba(pixels, rw, rh)
+}
+
+/// Resident and peak-resident bytes of this process, sampled from the kernel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResidentMemory {
+    /// `mach_task_basic_info.resident_size`: the process's current RSS.
+    pub resident_bytes: u64,
+    /// `mach_task_basic_info.resident_size_max`: the high-water RSS.
+    pub peak_resident_bytes: u64,
+}
+
+/// Samples this process's resident and peak-resident memory.
+///
+/// Reads `mach_task_basic_info` for the current task with `task_info`, which
+/// the kernel fills synchronously; no allocation and no panic path. Returns
+/// `None` when the kernel call fails or the platform has no `mach` port.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[must_use]
+pub fn process_resident_memory() -> Option<ResidentMemory> {
+    let info = ffi::task_resident_memory()?;
+    Some(ResidentMemory {
+        resident_bytes: info.resident_size,
+        peak_resident_bytes: info.resident_size_max,
+    })
 }
 
 /// A native window (macOS `NSWindow` with a layer-backed content view).
@@ -1117,6 +1224,158 @@ impl Window {
         platform::backing_scale_factor(&self.platform)
     }
 
+    // ---- surface lifecycle ------------------------------------------------
+
+    /// Builds the [`SurfaceDescriptor`] for the content view at its current
+    /// size and backing scale.
+    ///
+    /// The descriptor is pure data: viewport in points, pixel extent
+    /// `ceil(points × scale)`, colour space, and visibility. It deliberately
+    /// carries no pointer, so `ae-embed` can validate frames without this
+    /// crate ever handing over a native object. The shell passes descriptor
+    /// straight to `Host::bind_surface` and mirrors the minted generation
+    /// back with [`Self::install_surface`].
+    ///
+    /// # Errors
+    /// [`AppKitError::Surface`] when the content view has no positive size or
+    /// the live scale is unusable.
+    pub fn surface_descriptor(
+        &self,
+        colour_space: ColourSpace,
+        visible: bool,
+    ) -> Result<SurfaceDescriptor, AppKitError> {
+        platform::surface_descriptor(&self.platform, colour_space, visible)
+    }
+
+    /// Installs the layer that receives frames drawn for `generation`.
+    ///
+    /// # Errors
+    /// [`AppKitError::Surface`] when the generation is already installed or
+    /// the descriptor disagrees with the live view, or a typed framework
+    /// failure.
+    pub fn install_surface(
+        &mut self,
+        generation: SurfaceGeneration,
+        descriptor: SurfaceDescriptor,
+    ) -> Result<(), AppKitError> {
+        platform::install_surface(&self.platform, generation, descriptor)
+    }
+
+    /// Re-keys an installed layer for a resized binding.
+    ///
+    /// # Errors
+    /// [`AppKitError::Surface`] for unknown or already installed generations.
+    pub fn resize_surface(
+        &mut self,
+        from: SurfaceGeneration,
+        to: SurfaceGeneration,
+        descriptor: SurfaceDescriptor,
+    ) -> Result<(), AppKitError> {
+        platform::rekey_surface(&self.platform, from, to, descriptor)
+    }
+
+    /// Marks the surface asleep: frames stop reaching the layer until
+    /// [`Self::reattach_surface`].
+    ///
+    /// # Errors
+    /// [`AppKitError::Surface`] for an unknown generation.
+    pub fn suspend_surface(&mut self, generation: SurfaceGeneration) -> Result<(), AppKitError> {
+        platform::suspend_surface(&self.platform, generation)
+    }
+
+    /// Wakes the surface for a freshly minted generation.
+    ///
+    /// # Errors
+    /// [`AppKitError::Surface`] for an unknown or already installed generation.
+    pub fn reattach_surface(
+        &mut self,
+        from: SurfaceGeneration,
+        to: SurfaceGeneration,
+        descriptor: SurfaceDescriptor,
+    ) -> Result<(), AppKitError> {
+        platform::rekey_surface(&self.platform, from, to, descriptor)
+    }
+
+    /// Removes the layer for `generation`; frames for it are refused
+    /// afterwards.
+    ///
+    /// # Errors
+    /// [`AppKitError::Surface`] for an unknown generation.
+    pub fn detach_surface(&mut self, generation: SurfaceGeneration) -> Result<(), AppKitError> {
+        platform::detach_surface(&self.platform, generation)
+    }
+
+    /// Presents a full frame addressed to a live surface generation.
+    ///
+    /// A frame whose generation is not installed is counted as stale and
+    /// presented against the content view instead, so a late frame stays
+    /// harmless.
+    ///
+    /// # Errors
+    /// [`AppKitError::InvalidDimensions`] or [`AppKitError::InvalidPixelLength`]
+    /// for bad input, [`AppKitError::WindowBusy`] if called re-entrantly, or a
+    /// typed framework failure.
+    pub fn present_surface_frame(
+        &mut self,
+        generation: SurfaceGeneration,
+        pixels: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<(), AppKitError> {
+        validate_rgba(pixels, width, height)?;
+        {
+            let mut platform = self
+                .platform
+                .try_borrow_mut()
+                .map_err(|_| AppKitError::WindowBusy)?;
+            platform::present_surface_frame(&mut platform, generation, pixels, width, height)?;
+        }
+        self.frames_presented
+            .set(self.frames_presented.get().saturating_add(1));
+        Ok(())
+    }
+
+    /// Presents a dirty-rect patch addressed to a live surface generation.
+    ///
+    /// # Errors
+    /// Same as [`Self::present_surface_frame`].
+    pub fn present_surface_patch(
+        &mut self,
+        generation: SurfaceGeneration,
+        pixels: &[u8],
+        rect_px: (u32, u32, u32, u32),
+        full_width: u32,
+        full_height: u32,
+    ) -> Result<(), AppKitError> {
+        validate_patch_rect(pixels, rect_px, full_width, full_height)?;
+        {
+            let mut platform = self
+                .platform
+                .try_borrow_mut()
+                .map_err(|_| AppKitError::WindowBusy)?;
+            platform::present_surface_patch(
+                &mut platform,
+                generation,
+                pixels,
+                rect_px,
+                full_width,
+                full_height,
+            )?;
+        }
+        self.frames_presented
+            .set(self.frames_presented.get().saturating_add(1));
+        Ok(())
+    }
+
+    /// Installed surface layer count and frames refused for a stale
+    /// generation. Both are the leak and staleness counters the shell reports.
+    ///
+    /// # Errors
+    /// [`AppKitError::WindowBusy`] if the platform borrow is held.
+    pub fn surface_counters(&self) -> Result<(usize, u64), AppKitError> {
+        platform::surface_counters(&self.platform)
+    }
+
     /// The native `WindowServer` window number (`NSWindow windowNumber`),
     /// usable with macOS `screencapture -l <id>`.
     ///
@@ -1194,6 +1453,67 @@ impl Window {
     /// [`AppKitError::WindowBusy`] or a typed framework failure.
     pub fn request_close(&self) -> Result<(), AppKitError> {
         platform::close_window(&self.platform)
+    }
+
+    /// Posts one synthesized mouse button event at `point` (content points,
+    /// origin bottom-left) into the application's event queue.
+    ///
+    /// The event is a real `NSEvent` built with
+    /// `+[NSEvent mouseEventWithType:location:...]`, carrying this window's
+    /// number and a process-uptime timestamp, posted with
+    /// `[NSApplication postEvent:atStart:NO]`. The pump therefore classifies
+    /// and dispatches it exactly like a hardware event, which is what lets a
+    /// replayed journey exercise the native input path instead of a copy of it.
+    ///
+    /// `event_type` is one of the `EVENT_TYPE_*` mouse button constants and
+    /// `click_count` is the `NSEvent` `clickCount` (1 for a single click).
+    ///
+    /// # Errors
+    /// [`AppKitError::InvalidEventType`] for a type that is not a mouse button
+    /// event, [`AppKitError::WindowBusy`] while the platform borrow is held, or
+    /// a typed framework failure.
+    pub fn post_mouse_event(
+        &self,
+        event_type: usize,
+        point: ContentPoint,
+        click_count: usize,
+    ) -> Result<(), AppKitError> {
+        if !matches!(
+            event_type,
+            EVENT_TYPE_LEFT_MOUSE_DOWN
+                | EVENT_TYPE_LEFT_MOUSE_UP
+                | EVENT_TYPE_RIGHT_MOUSE_DOWN
+                | EVENT_TYPE_RIGHT_MOUSE_UP
+        ) {
+            return Err(AppKitError::InvalidEventType(event_type));
+        }
+        platform::post_mouse_event(&self.platform, event_type, point, click_count)
+    }
+
+    /// Posts one synthesized key-down event whose `characters` are `text` into
+    /// the application's event queue.
+    ///
+    /// The event is a real `NSEvent` built with
+    /// `+[NSEvent keyEventWithType:location:...]` and posted with
+    /// `[NSApplication postEvent:atStart:NO]`, so the pump's key
+    /// classification runs on it unchanged. `key_code` is the virtual key code
+    /// to record (`NSEvent.keyCode`); it never changes the characters.
+    ///
+    /// # Errors
+    /// [`AppKitError::WindowBusy`] while the platform borrow is held, or a
+    /// typed framework failure.
+    pub fn post_key_down(&self, text: &str, key_code: u16) -> Result<(), AppKitError> {
+        platform::post_key_down(&self.platform, text, key_code)
+    }
+
+    /// The refresh rate of the display showing this window, in Hz.
+    ///
+    /// Read from `NSScreen maximumFramesPerSecond`; 60 when the display does
+    /// not answer, which is the pre-`ProMotion` `AppKit` default. The value is
+    /// the deadline base a presenter measures dropped frames against.
+    #[must_use]
+    pub fn display_refresh_hz(&self) -> u32 {
+        platform::display_refresh_hz(&self.platform)
     }
 
     /// Pumps `AppKit` events until the user closes the window or `timeout`
@@ -1455,7 +1775,7 @@ mod tests {
             raw.point = point;
             assert_eq!(
                 classify_raw_event(&raw),
-                Some(WindowEvent::MouseDown { point })
+                Some(WindowEvent::MouseDown { point, at: None })
             );
         }
         for event_type in [
@@ -1466,7 +1786,7 @@ mod tests {
             raw.point = point;
             assert_eq!(
                 classify_raw_event(&raw),
-                Some(WindowEvent::MouseUp { point })
+                Some(WindowEvent::MouseUp { point, at: None })
             );
         }
         let mut key = RawEvent::new(super::EVENT_TYPE_KEY_DOWN);
@@ -1474,7 +1794,8 @@ mod tests {
         assert_eq!(
             classify_raw_event(&key),
             Some(WindowEvent::KeyDown {
-                text: "a".to_owned()
+                text: "a".to_owned(),
+                at: None
             })
         );
         // Zero/empty key text classifies cleanly (never a panic path).
@@ -1482,7 +1803,8 @@ mod tests {
         assert_eq!(
             classify_raw_event(&empty),
             Some(WindowEvent::KeyDown {
-                text: String::new()
+                text: String::new(),
+                at: None
             })
         );
         let mut scroll = RawEvent::new(super::EVENT_TYPE_SCROLL_WHEEL);
@@ -1494,7 +1816,8 @@ mod tests {
             Some(WindowEvent::ScrollWheel {
                 point,
                 dx: 1.5,
-                dy: -2.5
+                dy: -2.5,
+                at: None
             })
         );
     }
@@ -1570,15 +1893,17 @@ mod tests {
     fn event_counts_record_tallies_handled_events() {
         let point = ContentPoint { x: 1.0, y: 2.0 };
         let mut counts = super::EventCounts::default();
-        counts.record(&WindowEvent::MouseDown { point });
-        counts.record(&WindowEvent::MouseUp { point });
+        counts.record(&WindowEvent::MouseDown { point, at: None });
+        counts.record(&WindowEvent::MouseUp { point, at: None });
         counts.record(&WindowEvent::KeyDown {
             text: "x".to_owned(),
+            at: None,
         });
         counts.record(&WindowEvent::ScrollWheel {
             point,
             dx: 0.0,
             dy: 1.0,
+            at: None,
         });
         counts.record(&WindowEvent::Resized {
             content_pts: (800.0, 600.0),
@@ -1708,6 +2033,7 @@ mod tests {
             unmodified: "e".to_owned(),
             key_code: super::KeyCode::Character('e'),
             modifiers: opt,
+            at: None,
         });
         assert_eq!(
             start,
@@ -1723,6 +2049,7 @@ mod tests {
             unmodified: "e".to_owned(),
             key_code: super::KeyCode::Character('e'),
             modifiers: super::Modifiers::NONE,
+            at: None,
         });
         assert_eq!(
             commit,
@@ -1738,12 +2065,14 @@ mod tests {
             unmodified: "n".to_owned(),
             key_code: super::KeyCode::Character('n'),
             modifiers: opt,
+            at: None,
         });
         let cancelled = composer.process(super::RichEvent::KeyDown {
             text: "\u{1b}".to_owned(),
             unmodified: "\u{1b}".to_owned(),
             key_code: super::KeyCode::Escape,
             modifiers: super::Modifiers::NONE,
+            at: None,
         });
         assert_eq!(cancelled, super::RichEvent::ImeCancel);
         assert!(!composer.has_marked_text());

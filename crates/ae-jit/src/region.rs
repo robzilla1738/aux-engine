@@ -2411,11 +2411,14 @@ fn footprint(op: &Op, constants: &[Constant]) -> Footprint {
             footprint.reads.push(src);
             footprint.writes.push(dst);
         }
-        Op::GetProp { dst, obj, .. } => {
+        Op::GetProp { dst, obj, key } => {
             // The key register is not a value read: the region carries the
-            // key as compile-time text (like the suffix planner), so Tier 0
-            // never observes it. Only the base must be live at entry.
+            // key as compile-time text (like the suffix planner). The base is
+            // the value the guard proves, and the key register must survive the
+            // run: when the resume `pc` *is* this read, the interpreter loads
+            // the key from the frame, and the live-out rule has to see it.
             footprint.reads.push(obj);
+            footprint.reads.push(key);
             footprint.writes.push(dst);
             footprint.include = true;
         }
@@ -2971,11 +2974,18 @@ fn lower_value_region(
         return Err(UnsupportedReason::NoRegion);
     }
     let kept = keep_value_region(ops, start, bound, return_register)?;
-    if !ops
+    // A run with no arithmetic publishes whatever the guarded read produced,
+    // so the value never has to be an exact int32: the chain-walking property
+    // guard proves the lookup and the guard's own value is the leaf result
+    // (`LeafResult::Guard`). The int32-only heuristics below therefore do not
+    // apply here — a function-valued property, an inherited one, a non-plain
+    // receiver, and a value consumed as a callee, receiver, or property base
+    // are all fine.
+    let publish_guard_value = !ops
         .iter()
         .enumerate()
-        .any(|(off, op)| kept[off] && matches!(op, Op::Bin { .. } | Op::Un { .. }))
-    {
+        .any(|(off, op)| kept[off] && matches!(op, Op::Bin { .. } | Op::Un { .. }));
+    if !publish_guard_value {
         if func
             .ops
             .get(resume..)
@@ -3096,25 +3106,48 @@ fn lower_value_region(
                 if !in_bounds(*dst, bound) {
                     return Err(UnsupportedReason::RegisterOutOfRange { pc, register: *dst });
                 }
-                if defined[usize::try_from(*obj).unwrap_or(usize::MAX)] {
+                // A run whose own copies built the base guards the register the
+                // copies started from, never the destination they wrote: the
+                // entry frame holds the source, so guarding the destination
+                // would read whatever the previous execution left there.
+                let Some(object) = guarded_base(ops, &kept, offset, *obj) else {
                     return Err(UnsupportedReason::Lowering { pc });
-                }
+                };
                 let text = constant_key(*key, &strings, &string_pc, &mut used_key_load, bound, pc)?;
-                let arg =
-                    u8::try_from(next_arg).map_err(|_| UnsupportedReason::TooManyArguments)?;
-                next_arg = next_arg
-                    .checked_add(1)
-                    .ok_or(UnsupportedReason::TooManyArguments)?;
+                let object_slot = usize::try_from(object).unwrap_or(usize::MAX);
+                #[allow(clippy::single_match_else)]
+                let arg = match value_arg.get(object_slot).copied().flatten() {
+                    Some(arg) => arg,
+                    None => {
+                        let arg = u8::try_from(next_arg)
+                            .map_err(|_| UnsupportedReason::TooManyArguments)?;
+                        next_arg = next_arg
+                            .checked_add(1)
+                            .ok_or(UnsupportedReason::TooManyArguments)?;
+                        if let Some(cell) = value_arg.get_mut(object_slot) {
+                            *cell = Some(u32::from(arg));
+                        }
+                        u32::from(arg)
+                    }
+                };
                 guards.push(GuardSite {
                     pc: entry,
-                    guard: Guard::OwnInt32Property {
-                        source: ValueSource::Register(*obj),
-                        key: text,
-                        arg: u32::from(arg),
+                    guard: if publish_guard_value {
+                        Guard::OwnProperty {
+                            source: ValueSource::Register(object),
+                            key: text,
+                            arg,
+                        }
+                    } else {
+                        Guard::OwnInt32Property {
+                            source: ValueSource::Register(object),
+                            key: text,
+                            arg,
+                        }
                     },
                     slots: Vec::new(),
                 });
-                property_reads.push((index, u32::from(arg)));
+                property_reads.push((index, arg));
                 let slot = usize::try_from(*dst).unwrap_or(usize::MAX);
                 strings[slot] = None;
                 string_pc[slot] = None;
@@ -3230,10 +3263,28 @@ fn lower_value_region(
     let Some(symbol) = shape.read(return_register) else {
         return Err(UnsupportedReason::Lowering { pc: entry });
     };
-    let Some(leaf) = shape.build(symbol) else {
+    // The result of a guarded read is the guard's own value: no word has to be
+    // decoded, so the VM rebuilds it with its GC capability intact.
+    let guarded_result = if publish_guard_value {
+        match symbol {
+            Sym::Arg(arg) => guards.iter().position(|site| {
+                matches!(site.guard, Guard::OwnProperty { arg: site_arg, .. } if site_arg == u32::from(arg))
+            }),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let result = match guarded_result {
+        Some(guard) => {
+            let guard = u32::try_from(guard).map_err(|_| UnsupportedReason::TooManyArguments)?;
+            ae_js_vm::jit::LeafResult::Guard(guard)
+        }
+        None => shape.result_kind(symbol),
+    };
+    let Some(leaf) = shape.build_as(symbol, result) else {
         return Err(UnsupportedReason::Lowering { pc: entry });
     };
-    let result = shape.result_kind(symbol);
     Ok(RegionPlan {
         region: Tier1Region {
             function,
@@ -3249,10 +3300,10 @@ fn lower_value_region(
     })
 }
 
-/// Rejects bare-`GetProp` value regions whose live-out is immediately used as
-/// a call target (`assert.sameValue`), method receiver (`Array.prototype.map`),
-/// property base (`Array.prototype`), or `instanceof` constructor, where an
-/// `OwnInt32Property` guard cannot succeed.
+/// Rejects bare-`GetProp` value regions that carry arithmetic, whose live-out is
+/// immediately used as a call target (`assert.sameValue`), method receiver
+/// (`Array.prototype.map`), property base (`Array.prototype`), or `instanceof`
+/// constructor, where an `OwnInt32Property` guard cannot succeed.
 fn keep_value_region(
     ops: &[Op],
     base: usize,
@@ -3279,7 +3330,9 @@ fn keep_value_region(
             | Op::LoadArg { dst, .. } => (Some(*dst), &[], false),
             Op::Move { dst, src } => (Some(*dst), std::slice::from_ref(src), false),
             Op::GetName { dst, .. } => (Some(*dst), &[], true),
-            Op::GetProp { dst, key, .. } => (Some(*dst), std::slice::from_ref(key), true),
+            // The base stays a read: the guard proves it at entry, so a copy
+            // that builds it must stay in the run (`guarded_base` follows it).
+            Op::GetProp { dst, obj, key } => (Some(*dst), &[*obj, *key], true),
             Op::Un { dst, src, .. } => (Some(*dst), std::slice::from_ref(src), true),
             Op::Bin {
                 dst, left, right, ..
@@ -3326,6 +3379,35 @@ fn keep_value_region(
         }
     }
     Ok(kept)
+}
+
+/// Resolves the base register of a guarded property read through copies the run
+/// itself performs.
+///
+/// A `Move` into a base register is a rename, so the value the guard must prove
+/// is the one the copies started from: the entry frame holds the source, never
+/// the destination the run is about to write. Walking the run's own kept copies
+/// back to the first register no kept op writes therefore names the value both
+/// the guard and the leaf read. Any other in-run definition of the register (a
+/// literal, a name read, another property read, or a copy the run drops) leaves
+/// no integer ABI value behind and is refused by the caller.
+fn guarded_base(ops: &[Op], kept: &[bool], offset: usize, mut register: u32) -> Option<u32> {
+    for back in (0..offset).rev() {
+        if !kept.get(back).copied().unwrap_or(false) {
+            continue;
+        }
+        let op = ops.get(back)?;
+        if let Op::Move { dst, src } = *op
+            && dst == register
+        {
+            register = src;
+            continue;
+        }
+        if footprint(op, &[]).writes.contains(&register) {
+            return None;
+        }
+    }
+    Some(register)
 }
 
 fn bare_property_has_non_plain_receiver(

@@ -168,7 +168,10 @@ fn decode_kernel_total(bytes: &[u8]) -> DecodeTotality {
             | WireError::UnknownTag(_)
             | WireError::InvalidUtf8
             | WireError::InvalidDomainValue
-            | WireError::TrailingBytes,
+            | WireError::TrailingBytes
+            | WireError::BlobTooLong
+            | WireError::EmptyVersionRange
+            | WireError::UnknownVariant(_),
         )) => DecodeTotality::Rejected,
         Ok(Ok(msg)) => match encode_kernel_message(&msg) {
             Ok(encoded) if encoded == bytes => DecodeTotality::AcceptedCanonical,
@@ -191,7 +194,10 @@ fn decode_renderer_total(bytes: &[u8]) -> DecodeTotality {
             | WireError::UnknownTag(_)
             | WireError::InvalidUtf8
             | WireError::InvalidDomainValue
-            | WireError::TrailingBytes,
+            | WireError::TrailingBytes
+            | WireError::BlobTooLong
+            | WireError::EmptyVersionRange
+            | WireError::UnknownVariant(_),
         )) => DecodeTotality::Rejected,
         Ok(Ok(msg)) => match encode_renderer_message(&msg) {
             Ok(encoded) if encoded == bytes => DecodeTotality::AcceptedCanonical,
@@ -219,7 +225,9 @@ fn valid_seed_frames() -> Vec<Vec<u8>> {
                 capability_token: token,
             },
             KernelToRenderer::Ping { nonce: 99 },
-            KernelToRenderer::Shutdown,
+            KernelToRenderer::Shutdown {
+                reason: ae_ipc_schema::ShutdownReason::Clean,
+            },
         ];
         for msg in kernel {
             if let Ok(encoded) = encode_kernel_message(&msg) {
@@ -233,7 +241,9 @@ fn valid_seed_frames() -> Vec<Vec<u8>> {
             },
             RendererToKernel::SiteAssigned { site },
             RendererToKernel::Pong { nonce: 99 },
-            RendererToKernel::ShuttingDown,
+            RendererToKernel::ShuttingDown {
+                reason: ae_ipc_schema::ShutdownReason::Clean,
+            },
         ];
         for msg in renderer {
             if let Ok(encoded) = encode_renderer_message(&msg) {

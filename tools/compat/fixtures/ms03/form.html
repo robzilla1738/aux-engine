@@ -1,0 +1,8 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>MS03 form</title>
+<style>body{font:16px -apple-system,sans-serif;margin:0;padding:24px}
+input{font-size:20px;padding:8px;width:420px}</style></head>
+<body><h1>ms03 form</h1><input id="f" type="text" placeholder="type here">
+<p id="echo">echo:</p>
+<script>const f=document.getElementById('f');f.addEventListener('input',()=>{document.getElementById('echo').textContent='echo:'+f.value;});</script>
+</body></html>

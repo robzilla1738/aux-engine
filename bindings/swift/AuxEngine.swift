@@ -1,4 +1,4 @@
-/// Swift binding for `libaux_engine` (C ABI version 1).
+/// Swift binding for `libaux_engine` (C ABI version 3).
 ///
 /// The two C symbols come from `bindings/c/aux_engine.h` and are implemented
 /// by the `ae-embed-ffi` crate. Status codes mirror the header exactly; the
@@ -20,6 +20,7 @@ public enum AuxEngineStatus: Int32 {
     case truncated = 3
     case evalError = 4
     case invalidLength = 5
+    case contractError = 6
 }
 
 /// A failed `libaux_engine` call carrying its C status code.

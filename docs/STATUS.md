@@ -477,8 +477,8 @@ increases in measured differences even inside an allowed range.
 
 | Suite | Passed | Pixel-identical | Failed / errors / skipped |
 | --- | ---: | ---: | ---: |
-| [CSS Color](../evidence/reftests/css-color.json) | 318/321 | 317 | 2 / 0 / 1 |
-| [CSS Display](../evidence/reftests/css-display.json) | 224/226 | 224 | 2 / 0 / 0 |
+| [CSS Color](../evidence/reftests/css-color.json) | 320/321 | 320 | 0 / 0 / 1 |
+| [CSS Display](../evidence/reftests/css-display.json) | 226/226 | 226 | 0 / 0 / 0 |
 | [CSS Nesting](../evidence/reftests/css-nesting.json) | 17/17 | 17 | 0 / 0 / 0 |
 | [CSS Shadow](../evidence/reftests/css-shadow.json) | 114/114 | 114 | 0 / 0 / 0 |
 
@@ -490,47 +490,70 @@ fixed `animation/opacity-animation-ending-correctly-002.html`.
 
 The later shadow update made `animation/contrast-color-interpolation.html`
 pixel-identical, bringing the total to **673 passes and 672 exact matches**.
-Four pairs still differ and one is skipped.
+
+December 17: the two `css-color` pairs and both `css-display` run-in pairs are
+closed, so the recursive total is now **677 passes, 676 exact, one skip and zero
+failures** of 678 pairs. `css-color` is 320/321 (the one skip is a `rel=mismatch`
+pair) and `css-display` 226/226. The `css-shadow` subtest surface also grew from
+223 to 407 subtests with all 407 passing
+([`css-shadow` closure](../../evidence/moonshot03/css-shadow-closure.md)).
+
+The two `css-color` pairs were closed by snapping axis-aligned box edges to the
+device pixel grid (`Rect::pixel_snap`, CSS Backgrounds 3 §2.4, CSS 2.2
+§17.5.1): a translucent colour then paints exactly like its pre-composited
+opaque equivalent, which is what the references encode. Vector paths, rounded
+corners and clips keep analytic antialiasing. The `inline` render golden was
+regenerated because decoration lines are hard-edged now. Both pairs pass at
+channel threshold 0 and pixel budget 0 with byte-identical artifacts.
 
 - The runner skips `css-color/t31-color-text-a.xht` because it requires a
   mismatch comparison.
 - `css-display`: `run-in/run-in-float-between-002.xht` and
-  `run-in/run-in-replaced-001.xht` mismatch references that do not match
-  shipping browsers either; the upstream inconsistency analysis is pending.
-- `css-color` (upstream reference flaws, engine correct):
-  `t422-rgba-values-meaning-b.xht` (480px, max delta 61) and
-  `t425-hsla-values-b.xht` (576px, max delta 61) differ only on 1px-tall
-  fractional rows where a table edge and a cell-div edge coincide (t422
-  y=116, 334, 769, 878, 987; t425 y=219, 398, 577, 756, 1115, 1185;
-  x=46..141). There the reference paints the opaque rgb() equivalent at
-  coverage c, which equals the test's alpha-colored paint only at full
-  coverage; the engine's alpha-times-coverage source-over (CSS Compositing
-  and Blending 1 §5.1) is the spec compositing. Worked fit at t422 y=116,
-  alpha 0.8 red cell over black at coverage 0.802: engine (182, 18, 18),
-  reference (173, 10, 10) — both exactly as the two formulas predict, and
-  every interior pixel matches. Both pairs remain in the css-color
-  denominator (317/321); no tolerance was widened (threshold/budget 0).
+  `run-in/run-in-replaced-001.xht` now match their references
+  pixel-identically; see the note below.
+- `css-color`: the odd fractional rows in `t422-rgba-values-meaning-b.xht`
+  and `t425-hsla-values-b.xht` now match exactly, because box edges snap
+  instead of being antialiased; no tolerance was widened (threshold and pixel
+  budget stay 0).
+- Finding carried forward, not yet fixed: a `<style>` inside an XHTML document
+  keeps its `<![CDATA[` markers, so the whole sheet is dropped rather than only
+  the wrapped rule. Both sides of every affected pair lose it identically, which
+  is why the pairs still match; `t31-color-text-a.xht` needs it fixed before
+  `rel=mismatch` support would be useful.
 
 The previously blank `css-shadow` comparison for `part/exportparts-layered.html`
 now paints 13,728 non-background pixels on each side with zero differences.
 Root-relative font sizing and nested shadow-part forwarding both affect this case.
 
+Both `css-display` run-in pairs pass at threshold 0 and pixel budget 0. A float
+that a run-in sequence jumps over is now carried past the block the run-in
+joins, so it can no longer shorten the line the run-in starts: the run-in
+generates that line's first box, so the float no longer precedes it, and CSS
+2.1 §9.5.1's rule that a float's outer top may not be higher than a line box an
+earlier element generated leaves it at the block's trailing edge. The replaced
+run-in already resolved its percentages against the target's content box, so
+`run-in-replaced-001.xht` also needed its pinned reference to carry the target's
+leading "Start of block." text, which the reference omitted while the test kept
+it. Re-measured with the same runner: `css-display` 226/226, `css-nesting`
+17/17, `css-shadow` 114/114, `css-color` 320/321 with the one documented skip.
+
 The [DOM runner](../crates/ae-testing/src/bin/wpt_dom_runner.rs) uses
 `--top-level-only --testharness-only --corpus-root .corpora/wpt` for the
-following CSS results. The pass count held at **645/649 (99.4%)**. A second run without
-`--testharness-only` reproduced 645/650 because it included a script in a reference test,
-`slotted-text-with-flex.html`, outside this selection. Its declarative
-shadow-root timing issue remains a separate check.
+following CSS results. The December 17 run records **834/834 subtests**
+(246 colour + 55 display + 126 nesting + 407 shadow) with no failures, errors
+or unsupported rows. The former `slotted-text-with-flex.html` declarative
+shadow-root error is fixed: the file now passes as a reftest at threshold 0.
 
 | Suite (`testharness.js`) | Files | Passed | Failed / errors / unsupported |
 | --- | ---: | ---: | ---: |
 | [CSS Color](../evidence/wpt-css-testharness-css-color.json) | 22 | 246/246 | 0 / 0 / 0 |
 | [CSS Display](../evidence/wpt-css-testharness-css-display.json) | 24 | 55/55 | 0 / 0 / 0 |
 | [CSS Nesting](../evidence/wpt-css-testharness-css-nesting.json) | 24 | 126/126 | 0 / 0 / 0 |
-| [CSS Shadow](../evidence/wpt-css-testharness-css-shadow.json) | 56 | 218/222 | 4 / 0 / 0 |
+| [CSS Shadow](../evidence/wpt-css-testharness-css-shadow.json) | 100 | 407/407 | 0 / 0 / 0 |
 
-The four remaining failures are the tentative CSS Shadow
-`has-slotted-functional-changing-001..004` cases. The runner now serves
+The four tentative CSS Shadow `has-slotted-functional-changing` cases now pass,
+as does the previously unsupported `:hover` row, and the denominator grew from
+222 to 407 subtests with nothing lost. The runner now serves
 static corpus files through the engine's Fetch API, including the interface
 definitions used by `idlharness.html`.
 
@@ -1592,6 +1615,41 @@ for `aws-lc-sys` before lints are reachable. The full native Linux
 x86_64 `cargo xtask verify` rerun on the landed revision passed on
 2026-12-14 (see Checkout and verification); Linux arm64 native
 verification remains open.
+
+Live-window replay (row 5 of the work queue, 2026-12-17): `ae-shell replay
+--surface macos --window [--json]` runs the canonical eight-step journey
+through the real `AppKit` input path instead of a synthetic copy. Every input
+step is a synthesized `NSEvent` (`+mouseEventWithType:location:...`,
+`+keyEventWithType:location:...`) posted with `[NSApplication
+postEvent:atStart:NO]`, so the existing pump classifies it and dispatches it to
+the same window handler real input uses; the renderer-assignment, OOPIF,
+`BFCache`, and crash-recovery steps run against the same live session the
+window is showing. The receipt and `--json` document carry, per step and in
+total, keyboard focus (element, cause, and the UA focus-ring pixels measured in
+the focused frame's raster), each click's hit test and its bounds, accessibility
+bounds for every node the journey touches cross-checked against
+`Embed::accessibility_tree_with_slots`, the isolation, crash-recovery, and
+`BFCache` verdicts, startup time, present durations with p50/p99 and
+dropped-frame count against `NSScreen.maximumFramesPerSecond`, and process RSS
+from `mach_task_basic_info`. A step that does not hold fails the run by name and
+exits nonzero. Measured on macOS arm64 (debug build): all eight steps passed,
+`synthesized location round-trip offset 0.0,0.0`, click 1 hit `input#search`,
+click 2 hit the cross-site `input#widget-input`, pointer focus painted no ring
+and all five keyboard stops painted one (688/1056/1600/624/888 pixels), the six
+accessibility landmarks matched the `Embed` path to 0.00 px and agreed with hit
+testing, process isolation held with a crashed renderer replaced by a fourth
+process, the `BFCache` restore preserved the edits, startup was 601 ms, 31
+frames presented (p50 71 us, p99 1298 us, 0 of 31 past the 8.3 ms 120 Hz
+deadline), and RSS went from 233.6 MB to 296.4 MB (peak 310.0 MB). Honest
+limits: the window's root raster does not composite a cross-site child, so
+per-frame paint and the focus-ring scan rasterize the owning frame's live
+document instead of reading the presented window; wheel input is exercised
+through the session rather than a synthesized `NSEvent`; and the gate is an
+`#[ignore]`d manual test (`binary_replays_the_journey_in_a_live_window`)
+because headless CI has no `WindowServer`. The `ae-appkit` ledger entry moves
+from 29 to 37 unsafe blocks (four new single-operation wrappers in the FFI
+module plus two `mach` declarations and two `mach_task_basic_info` read blocks),
+all with per-block `// SAFETY:` proofs.
 
 ## Agent-native engine primitives
 

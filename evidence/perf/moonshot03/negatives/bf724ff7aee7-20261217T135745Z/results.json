@@ -1,0 +1,117 @@
+{
+  "schema": "aux-engine/moonshot03-negatives@1",
+  "base_sha": "bf724ff7aee70f3e89383fc40b6f97d4cab926b4",
+  "results": [
+    {
+      "test": "frozen_page",
+      "result": "fail",
+      "checks": [
+        {
+          "check": "wait_tracked",
+          "ok": false,
+          "detail": "no timed step pair observed"
+        },
+        {
+          "check": "chrome_echo_within_limit",
+          "ok": true,
+          "detail": "chrome input-to-present p95=45088.0 us (limit 50000.0 us)"
+        },
+        {
+          "check": "page_represented_while_blocked",
+          "ok": true,
+          "detail": "6 page frame(s) inside the blocked window"
+        }
+      ],
+      "evidence": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/negatives/bf724ff7aee7-20261217T135745Z/frozen_page",
+      "base_sha": "bf724ff7aee70f3e89383fc40b6f97d4cab926b4"
+    },
+    {
+      "test": "early_exit",
+      "result": "fail",
+      "checks": [
+        {
+          "check": "completed",
+          "ok": false,
+          "detail": "KeyError: 'index'"
+        }
+      ],
+      "evidence": "",
+      "base_sha": "bf724ff7aee70f3e89383fc40b6f97d4cab926b4"
+    },
+    {
+      "test": "stale_frame",
+      "result": "fail",
+      "checks": [
+        {
+          "check": "child_killed",
+          "ok": true,
+          "detail": "kill at 1042468958 ns"
+        },
+        {
+          "check": "death_observed",
+          "ok": false,
+          "detail": "crashed='false'"
+        },
+        {
+          "check": "frames_rejected_after_death",
+          "ok": false,
+          "detail": "0 frame_rejected event(s)"
+        },
+        {
+          "check": "post_death_frames_marked",
+          "ok": false,
+          "detail": "2 frame(s) presented after death, 0 of them classified"
+        }
+      ],
+      "evidence": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/negatives/bf724ff7aee7-20261217T135745Z/stale_frame",
+      "base_sha": "bf724ff7aee70f3e89383fc40b6f97d4cab926b4"
+    },
+    {
+      "test": "ignored_input",
+      "result": "fail",
+      "checks": [
+        {
+          "check": "wheel_reached_host",
+          "ok": true,
+          "detail": "1 scroll input event(s)"
+        },
+        {
+          "check": "scroll_caused_present",
+          "ok": false,
+          "detail": "no upload within 100.0 ms of any scroll"
+        },
+        {
+          "check": "scroll_changed_pixels",
+          "ok": false,
+          "detail": "no captures"
+        },
+        {
+          "check": "receipt_scroll_reflects_input",
+          "ok": false,
+          "detail": "scroll_y='0'"
+        }
+      ],
+      "evidence": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/negatives/bf724ff7aee7-20261217T135745Z/ignored_input",
+      "base_sha": "bf724ff7aee70f3e89383fc40b6f97d4cab926b4"
+    },
+    {
+      "test": "duplicate_commit",
+      "result": "fail",
+      "checks": [
+        {
+          "check": "one_commit_per_navigation",
+          "ok": true,
+          "detail": "commits per nav={'1': 1}"
+        },
+        {
+          "check": "no_duplicate_present_of_identical_content",
+          "ok": false,
+          "detail": "no captures"
+        }
+      ],
+      "evidence": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/negatives/bf724ff7aee7-20261217T135745Z/duplicate_commit",
+      "base_sha": "bf724ff7aee70f3e89383fc40b6f97d4cab926b4"
+    }
+  ],
+  "self_test": "rerun with --self-test"
+}

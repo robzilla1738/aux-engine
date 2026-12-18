@@ -49,7 +49,8 @@ mod window_ui;
 const USAGE: &str = "usage: ae-shell [open <html-file> [--headless] | demo-tabs <html-file>... | \
                      eval <expression> | snapshot <html-file> | \
                      window [<html-file|url>...] [--timeout-ms N] [--width N] [--height N] [--theme light|dark] [--script <path>] | \
-                     replay [--surface auto|macos|wayland|headless] [--renderer <bin> | --ipc-worker] [--json]]";
+                     replay [--surface auto|macos|wayland|headless] [--renderer <bin> | --ipc-worker] \
+                     [--window] [--json]]";
 
 fn main() -> ExitCode {
     match run(std::env::args_os().skip(1)) {
@@ -636,11 +637,20 @@ fn command_window(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
     }
 }
 
+/// `replay` arguments: which surface, how to launch renderers, and whether to
+/// drive a real native window.
+///
+/// `--window` runs the canonical journey through the real `AppKit` event loop
+/// (synthesized `NSEvent`s on a live `NSWindow`, `--surface macos` only) instead
+/// of the synthetic replay, and emits the per-step measurements described by
+/// `live_replay`. A live run whose steps do not hold prints its receipt to
+/// stderr and exits nonzero, naming every failing step.
 fn command_replay(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<String, String> {
     let mut surface = HostSurface::detect_or_headless(1024, 768);
     let mut renderer_override: Option<PathBuf> = None;
     let mut use_ipc_worker = false;
     let mut emit_json = false;
+    let mut live_window = false;
 
     let mut iter = args.into_iter();
     while let Some(raw) = iter.next() {
@@ -670,6 +680,9 @@ fn command_replay(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
             "--json" => {
                 emit_json = true;
             }
+            "--window" => {
+                live_window = true;
+            }
             other => {
                 return Err(format!("unexpected replay argument {other:?}\n{USAGE}"));
             }
@@ -689,6 +702,26 @@ fn command_replay(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
         let bin = locate_renderer_binary().map_err(|err| err.to_string())?;
         ProcessLauncher::SandboxedRenderer(bin)
     };
+
+    if live_window {
+        // The live path posts synthesized `NSEvent`s into a real `NSWindow` and
+        // needs a WindowServer session, so it never silently degrades to the
+        // synthetic journey.
+        if !matches!(surface, HostSurface::MacOS { .. }) {
+            return Err(format!(
+                "--window needs --surface macos; {surface:?} has no native event loop\n{USAGE}"
+            ));
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            return window_ui::run_live_replay(launcher, emit_json);
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        {
+            let _ = (launcher, emit_json);
+            return Err("native window unsupported here; drop --window".to_owned());
+        }
+    }
 
     let trace = replay_canonical_journey(surface, launcher).map_err(|err| err.to_string())?;
     if emit_json {
@@ -759,7 +792,7 @@ fn write_stderr(text: &str) -> Result<(), io::Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Address, ShellTabs, parse_address, parse_window_args, report, run};
+    use super::{ABI_VERSION, Address, ShellTabs, parse_address, parse_window_args, report, run};
     use ae_embed::sdk::{Engine, EngineConfig, HostSurface, PartitionSpec};
     use std::ffi::OsString;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -791,7 +824,7 @@ mod tests {
     #[test]
     fn prints_abi_version_and_aria_label() -> Result<(), String> {
         let text = report()?;
-        assert_eq!(text, "1\nSave");
+        assert_eq!(text, format!("{ABI_VERSION}\nSave"));
         Ok(())
     }
 

@@ -1,0 +1,7 @@
+# The engine pins 1.99.0 (../../rust-toolchain.toml) and this app is built with the engine's
+# compiler on purpose: the Rune pin builds and tests clean on it (see README, "Toolchain"). Rune's
+# own manifest asks for 1.99.1; that is verified too, as the fallback, not as the default.
+[toolchain]
+channel = "1.99.0"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

@@ -75,7 +75,7 @@ use crate::value;
 
 use super::JitState;
 use super::property_cache::{
-    CacheMiss, OwnSlot, PropertyCache, PropertyCacheReport, PropertySiteKind,
+    CacheMiss, OwnReceiver, OwnSlot, PropertyCache, PropertyCacheReport, PropertySiteKind,
 };
 
 /// Null property-value edge, used when a resolved slot's index is no longer in
@@ -158,6 +158,31 @@ pub enum Guard {
     /// distinct layout is a megamorphic bailout.
     OwnInt32Property {
         /// The value the guard inspects (it must be an object).
+        source: ValueSource,
+        /// Property name.
+        key: String,
+        /// Leaf argument position fed by this guard.
+        arg: u32,
+    },
+    /// `source` must be an object whose `[[Get]]` for `key` finds a data
+    /// property, and the guard publishes that property's value verbatim: no
+    /// numeric requirement, so a function, an object, a string, `undefined`,
+    /// or a `BigInt` all pass.
+    ///
+    /// The lookup is the real one: `[[GetOwnProperty]]` on the receiver, then
+    /// the same on each `[[Prototype]]` link in turn, stopping at the first
+    /// hit (ECMA-262 §10.1.8.1). The chain is re-walked on every evaluation, so
+    /// a mutated prototype, a deleted property, and a re-added accessor are all
+    /// observed instead of assumed. An accessor, a primitive receiver, and a
+    /// receiver of a kind whose own-property answer is not its property list
+    /// (a proxy, a typed array, a boxed primitive, a RegExp, a module
+    /// namespace) bail out, and Tier 0 performs the real `[[Get]]` exactly
+    /// once. Evaluating this guard never runs a getter.
+    ///
+    /// The published value carries its GC capability, so the region result is
+    /// [`LeafResult::Guard`] rather than a word re-tagged from raw bits.
+    OwnProperty {
+        /// The value the guard inspects (it must be an object or a callable).
         source: ValueSource,
         /// Property name.
         key: String,
@@ -280,6 +305,10 @@ pub enum LeafResult {
     Null,
     /// A constant-pool string literal (rebased with `constant_base`).
     ConstantString(u32),
+    /// The value produced by guard with this index. The leaf's `x0` word is
+    /// ignored: the guard already holds the exact language value with its GC
+    /// capability, so nothing has to be re-tagged from bits.
+    Guard(u32),
 }
 
 /// One register value at a safepoint.
@@ -1203,6 +1232,7 @@ impl Tier1Region {
                 }
                 Guard::Int32 { source, .. }
                 | Guard::OwnInt32Property { source, .. }
+                | Guard::OwnProperty { source, .. }
                 | Guard::OwnBooleanProperty { source, .. }
                 | Guard::IsUndefined { source }
                 | Guard::Float64 { source, .. }
@@ -1395,6 +1425,9 @@ impl<'gc> Interp<'gc> {
                     _ => return Err(host("tier-1 ConstantString does not index a string")),
                 }
             }
+            LeafResult::Guard(index) => *results
+                .get(value::u32_as_usize(index))
+                .ok_or_else(|| host("tier-1 result guard is out of range"))?,
         };
         for site in &plan.stores {
             let index = usize::try_from(site.guard).unwrap_or(usize::MAX);
@@ -1671,7 +1704,13 @@ impl<'gc> Interp<'gc> {
                 let value = match self.probe_exotic_own_property(cell, kind, key)? {
                     Some(Ok(value)) => value,
                     Some(Err(reason)) => return Ok(Err(reason)),
-                    None => match self.probe_property(cache, cell, key, PropertySiteKind::Load) {
+                    None => match self.probe_property(
+                        cache,
+                        cell,
+                        key,
+                        PropertySiteKind::Load,
+                        OwnReceiver::Ordinary,
+                    ) {
                         Ok(Ok((_, value))) => value,
                         Ok(Err(reason)) => return Ok(Err(reason)),
                         Err(fail) => return Err(fail),
@@ -1687,6 +1726,23 @@ impl<'gc> Interp<'gc> {
                     value,
                     GuardArgs::One(*arg, i64::from(integer).cast_unsigned()),
                 )))
+            }
+            Guard::OwnProperty { source, key, arg } => {
+                let object = match self.guard_value(*source)? {
+                    Ok(value) => value,
+                    Err(reason) => return Ok(Err(reason)),
+                };
+                let Some(cell) = self.receiver(object)? else {
+                    return Ok(Err(BailoutReason::NotAnObject));
+                };
+                let value = match self.probe_prototype_chain(cache, cell, key) {
+                    Ok(Ok(value)) => value,
+                    Ok(Err(reason)) => return Ok(Err(reason)),
+                    Err(fail) => return Err(fail),
+                };
+                // The guard's value is the language value itself, so the leaf
+                // argument only has to carry the same identity.
+                Ok(Ok((value, GuardArgs::One(*arg, value.raw_bits()))))
             }
             Guard::IsUndefined { source } => {
                 let value = match self.guard_value(*source)? {
@@ -1720,7 +1776,13 @@ impl<'gc> Interp<'gc> {
                 let value = match self.probe_exotic_own_property(cell, kind, key)? {
                     Some(Ok(value)) => value,
                     Some(Err(reason)) => return Ok(Err(reason)),
-                    None => match self.probe_property(cache, cell, key, PropertySiteKind::Load) {
+                    None => match self.probe_property(
+                        cache,
+                        cell,
+                        key,
+                        PropertySiteKind::Load,
+                        OwnReceiver::Ordinary,
+                    ) {
                         Ok(Ok((_, value))) => value,
                         Ok(Err(reason)) => return Ok(Err(reason)),
                         Err(fail) => return Err(fail),
@@ -1755,7 +1817,13 @@ impl<'gc> Interp<'gc> {
                 let Some(text) = self.primitive_string(key_value)? else {
                     return Ok(Err(BailoutReason::StoreKeyNotString));
                 };
-                match self.probe_property(cache, cell, &text, PropertySiteKind::Store) {
+                match self.probe_property(
+                    cache,
+                    cell,
+                    &text,
+                    PropertySiteKind::Store,
+                    OwnReceiver::Ordinary,
+                ) {
                     // A store guard feeds no leaf argument; the value it returns
                     // is the receiver, which no safepoint slot references.
                     Ok(Ok(_)) => Ok(Ok((object, GuardArgs::None))),
@@ -2013,10 +2081,11 @@ impl<'gc> Interp<'gc> {
         cell: Gc<'gc, JsCell>,
         key: &str,
         kind: PropertySiteKind,
+        receiver: OwnReceiver,
     ) -> Result<Result<(OwnSlot, Val<'gc>), BailoutReason>, Fail<'gc>> {
         let outcome = {
             let view = self.scope.get(cell).map_err(fail_gc)?;
-            cache.resolve(view, key, kind)
+            cache.resolve(view, key, kind, receiver)
         };
         let slot = match outcome {
             Ok(slot) => slot,
@@ -2077,6 +2146,105 @@ impl<'gc> Interp<'gc> {
             })
             .map_err(fail_gc)?;
         Ok(field.map_or_else(|| Val::bits(imm), Val::from_cell))
+    }
+
+    /// Resolves `key` for a load by walking `[[Get]]`'s prototype chain
+    /// (ECMA-262 §10.1.8.1, which succeeds through `[[GetOwnProperty]]`
+    /// §10.1.8.1 and stops at the first hit).
+    ///
+    /// The chain is re-walked on every evaluation, so a mutated `[[Prototype]]`,
+    /// a deleted property, and a re-added accessor are all observed rather than
+    /// assumed. A link may be an ordinary object, a callable, an array, or an
+    /// `arguments` object — kinds whose own-property answer is the exotic step
+    /// below plus the property list. Any other kind (a proxy, a typed array, a
+    /// boxed primitive, a RegExp, a module namespace) bails to Tier 0, as does
+    /// an accessor: no getter ever runs here.
+    fn probe_prototype_chain(
+        &mut self,
+        cache: &mut PropertyCache,
+        cell: Gc<'gc, JsCell>,
+        key: &str,
+    ) -> Result<Result<Val<'gc>, BailoutReason>, Fail<'gc>> {
+        let mut current = cell;
+        let mut receiver = true;
+        loop {
+            let kind = self.kind(current)?;
+            match self.probe_exotic_own_property(current, kind, key)? {
+                Some(Ok(value)) => return Ok(Ok(value)),
+                Some(Err(reason)) => return Ok(Err(reason)),
+                None => {}
+            }
+            if receiver {
+                // The receiver keeps the site's inline cache.
+                match self.probe_property(
+                    cache,
+                    current,
+                    key,
+                    PropertySiteKind::Load,
+                    OwnReceiver::IndexedLoad,
+                ) {
+                    Ok(Ok((_, value))) => return Ok(Ok(value)),
+                    Ok(Err(BailoutReason::MissingOwnProperty { .. })) => {}
+                    Ok(Err(reason)) => return Ok(Err(reason)),
+                    Err(fail) => return Err(fail),
+                }
+            } else {
+                match self.probe_list(current, key)? {
+                    Ok(value) => return Ok(Ok(value)),
+                    // A link without the name continues up the chain; an
+                    // accessor anywhere on it needs Tier 0's getter call.
+                    Err(BailoutReason::MissingOwnProperty { .. }) => {}
+                    Err(reason) => return Ok(Err(reason)),
+                }
+            }
+            let next = self
+                .scope
+                .read_field(current, |object| &object.proto)
+                .map_err(fail_gc)?;
+            let Some(next) = next else {
+                return Ok(Err(BailoutReason::MissingOwnProperty {
+                    key: key.to_owned(),
+                }));
+            };
+            current = next;
+            receiver = false;
+        }
+    }
+
+    /// The first own data property named `key` in `cell`'s property list,
+    /// without the inline cache. Used for the links above the receiver.
+    fn probe_list(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+        key: &str,
+    ) -> Result<Result<Val<'gc>, BailoutReason>, Fail<'gc>> {
+        let found = {
+            let object = self.scope.get(cell).map_err(fail_gc)?;
+            object
+                .props
+                .iter()
+                .enumerate()
+                .find(|(_, prop)| matches!(&prop.key, Key::Str(text) if text == key))
+                .map(|(index, prop)| {
+                    (
+                        index,
+                        prop.accessor,
+                        prop.value.imm,
+                        prop.value.edge.raw().raw(),
+                    )
+                })
+        };
+        let Some((index, accessor, imm, edge)) = found else {
+            return Ok(Err(BailoutReason::MissingOwnProperty {
+                key: key.to_owned(),
+            }));
+        };
+        if accessor {
+            return Ok(Err(BailoutReason::AccessorProperty {
+                key: key.to_owned(),
+            }));
+        }
+        Ok(Ok(self.prop_slot_value(cell, index, imm, edge)?))
     }
 
     /// Spec: ECMA-262 §10.4.2 (Array exotic own `length` and indexed elements) and
@@ -2323,9 +2491,9 @@ enum GuardArgs {
 /// plan has one.
 fn property_site(guard: &Guard) -> Option<(PropertySiteKind, Option<&str>)> {
     match guard {
-        Guard::OwnInt32Property { key, .. } | Guard::OwnBooleanProperty { key, .. } => {
-            Some((PropertySiteKind::Load, Some(key.as_str())))
-        }
+        Guard::OwnInt32Property { key, .. }
+        | Guard::OwnBooleanProperty { key, .. }
+        | Guard::OwnProperty { key, .. } => Some((PropertySiteKind::Load, Some(key.as_str()))),
         Guard::WritableOwnProperty { .. } => Some((PropertySiteKind::Store, None)),
         Guard::Int32 { .. }
         | Guard::IsUndefined { .. }

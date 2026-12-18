@@ -143,6 +143,9 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
     // geometry, then evaluate the area coverage of that one intersection.
     // Multiplying independent rectangle coverages is not equivalent for
     // fractional edges: overlap lengths are subadditive in fractional parts.
+    // The source rectangle was already snapped to the device pixel grid on the
+    // host (Rect::pixel_snap), so only a fractional clip can leave the coverage
+    // below one here.
     let effective_rect = vec4<f32>(
         max(input.rect.x, input.clip.x),
         max(input.rect.y, input.clip.y),
@@ -656,6 +659,7 @@ struct QuadInstanceData {
 
 impl QuadInstanceData {
     fn solid(rect: Rect, color: LinearColor, clip: Rect) -> Self {
+        let rect = rect.pixel_snap();
         let mut values = [0.0; 24];
         values[0..4].copy_from_slice(&[rect.x0, rect.y0, rect.x1, rect.y1]);
         values[4..8].copy_from_slice(&[color.r, color.g, color.b, color.a]);
@@ -667,6 +671,7 @@ impl QuadInstanceData {
     }
 
     fn gradient(rect: Rect, gradient: crate::scene::LinearGradient, clip: Rect) -> Self {
+        let rect = rect.pixel_snap();
         let mut values = [0.0; 24];
         values[0..4].copy_from_slice(&[rect.x0, rect.y0, rect.x1, rect.y1]);
         values[4..8].copy_from_slice(&[

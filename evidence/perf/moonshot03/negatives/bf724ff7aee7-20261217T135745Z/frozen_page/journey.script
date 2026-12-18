@@ -1,0 +1,9 @@
+wait_idle 6000
+wait_ms 300
+wait_ms 300
+wait_ms 300
+click_omnibox
+type echo
+wait_ms 60
+screenshot shots/echo.png
+close

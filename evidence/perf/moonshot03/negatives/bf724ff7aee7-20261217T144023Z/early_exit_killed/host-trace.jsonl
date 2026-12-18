@@ -1,0 +1,2 @@
+{"schema":"aux-engine/trace@1","seq":1,"ts_us":3,"kind":"session_start","viewport_pts":[900,620],"backing_scale":2.00}
+{"schema":"aux-engine/trace@1","seq":2,"ts_us":73,"kind":"tab_open","tab_id":1,"document_id":1,"navigation_generation":1,"request_id":1,"url":"http://127.0.0.1:52494/tall"}

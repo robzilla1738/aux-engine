@@ -56,7 +56,8 @@ fn binary_prints_version_and_name() -> Result<(), String> {
         return Err(format!("status {}: {stderr}", output.status));
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
-    if stdout.trim_end() != "1\nSave" {
+    let expected = format!("{}\nSave", ae_embed::ABI_VERSION);
+    if stdout.trim_end() != expected {
         return Err(stdout.into_owned());
     }
     Ok(())
@@ -232,6 +233,96 @@ fn binary_opens_native_window() -> Result<(), String> {
         }
         if !text.lines().any(|line| line.starts_with("backing_scale=")) {
             return Err(format!("missing backing_scale receipt line: {text}"));
+        }
+        Ok(())
+    }
+}
+
+/// Live-window replay gate (manual): needs a macOS `WindowServer` session, so
+/// it is ignored in CI like the other native-window gates. Run with:
+/// `cargo build -p ae-renderer && cargo test -p ae-shell --test cli binary_replays_the_journey_in_a_live_window -- --ignored`
+///
+/// The `ae-renderer` binary must exist because the live replay opens its
+/// `InteractiveBrowser` sessions through the sandboxed renderer, exactly like
+/// `window` and the synthetic `replay`.
+#[test]
+#[ignore = "needs a macOS WindowServer session"]
+fn binary_replays_the_journey_in_a_live_window() -> Result<(), String> {
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    {
+        Err("live-window replay only runs on macOS aarch64".to_owned())
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        let text = run(&["replay", "--surface", "macos", "--window"])?;
+        // Every step must pass and be named, so a failure says which one broke.
+        for step in [
+            "navigate_root_initial",
+            "attach_cross_site_oopif",
+            "hit_test_focus_and_type",
+            "select_copy_and_highlight",
+            "stitched_accessibility_bounds",
+            "verify_state_and_partition_isolation",
+            "crash_and_restart_oopif_renderer",
+            "history_bfcache_back_and_forward",
+        ] {
+            let needle = format!("name={step} verdict=pass");
+            if !text.contains(&needle) {
+                return Err(format!("step {step} did not pass: {text}"));
+            }
+        }
+        for needle in [
+            "result=pass steps=8 failed=0",
+            "click=1 expected=search",
+            "click=2 expected=widget-input",
+            "focus=1 by=tab expected=widget-btn",
+            "ring_painted=true",
+            "isolation=process:true state:true verdict=pass",
+            "recovery=verdict=pass",
+            "bfcache=",
+        ] {
+            if !text.contains(needle) {
+                return Err(format!("missing {needle} in live receipt: {text}"));
+            }
+        }
+        // Focus rings are only expected for keyboard focus.
+        if !text.contains("focus=1 by=click expected=search element=search child=false ring_pixels=0 ring_painted=false verdict=pass") {
+            return Err(format!("pointer focus painted a ring: {text}"));
+        }
+        // Measurements must be present and plausible.
+        for line in text.lines() {
+            for prefix in [
+                "startup_us=",
+                "rss=start:",
+                "frames=presented:",
+                "deadline_us:",
+                "p99_us:",
+            ] {
+                if line.starts_with(prefix) {
+                    let value = line
+                        .split_once(prefix)
+                        .map(|(_, value)| value)
+                        .unwrap_or_default();
+                    let first = value
+                        .split([' ', ':'].as_slice())
+                        .next()
+                        .unwrap_or_default();
+                    let parsed = first.parse::<u64>();
+                    if parsed.map_or(true, |number| number == 0) {
+                        return Err(format!("bad measurement line {line:?}: {text}"));
+                    }
+                }
+            }
+        }
+        if !text.contains("frames=presented:") || !text.contains("dropped:0") {
+            // Dropped frames may legitimately be non-zero on a loaded host; the
+            // line must still parse.
+            if !text
+                .lines()
+                .any(|line| line.starts_with("frames=presented:"))
+            {
+                return Err(format!("missing frame statistics: {text}"));
+            }
         }
         Ok(())
     }

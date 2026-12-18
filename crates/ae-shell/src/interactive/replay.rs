@@ -16,8 +16,11 @@ use super::{
     ProcessLauncher,
 };
 
-const ROOT_PAGE_URL: &str = "https://app.example.com/workspace";
-const ROOT_PAGE_HTML: &str = "\
+/// URL of the canonical journey's root document.
+pub const ROOT_PAGE_URL: &str = "https://app.example.com/workspace";
+/// Root document of the canonical journey: a toolbar search field, a
+/// headline, a `contenteditable` notes host, and a save button.
+pub const ROOT_PAGE_HTML: &str = "\
 <!doctype html><html><head><style>\
   html, body { margin: 0; padding: 0; font-size: 16px; line-height: 20px; }\
   #toolbar { padding: 12px; height: 56px; background-color: #eef2f7; }\
@@ -34,8 +37,10 @@ const ROOT_PAGE_HTML: &str = "\
   <button id=\"save-btn\" aria-label=\"Save Workspace\">Save</button>\
 </body></html>";
 
-const CHILD_OOPIF_URL: &str = "https://widget.partner.test/embed";
-const CHILD_OOPIF_HTML: &str = "\
+/// URL of the canonical journey's cross-site child `OOPIF`.
+pub const CHILD_OOPIF_URL: &str = "https://widget.partner.test/embed";
+/// Cross-site child document, embedded at `(420, 20, 320, 140)`.
+pub const CHILD_OOPIF_HTML: &str = "\
 <!doctype html><html><head><style>\
   html, body { margin: 0; padding: 8px; background-color: #f7f4ea; font-size: 16px; }\
   #widget-input { display: block; width: 180px; height: 26px; margin-bottom: 8px; }\
@@ -45,7 +50,8 @@ const CHILD_OOPIF_HTML: &str = "\
   <button id=\"widget-btn\" aria-label=\"Apply Widget\">Apply</button>\
 </body></html>";
 
-const CHILD_OOPIF_RECOVERED_HTML: &str = "\
+/// Document the crashed child renderer is restarted with.
+pub const CHILD_OOPIF_RECOVERED_HTML: &str = "\
 <!doctype html><html><head><style>\
   html, body { margin: 0; padding: 8px; background-color: #eef9f0; font-size: 16px; }\
   #widget-recovered { display: block; width: 180px; height: 28px; }\
@@ -53,8 +59,10 @@ const CHILD_OOPIF_RECOVERED_HTML: &str = "\
   <button id=\"widget-recovered\" aria-label=\"Widget Recovered\">Recovered</button>\
 </body></html>";
 
-const SECOND_SITE_URL: &str = "https://docs.second.example/guide";
-const SECOND_SITE_HTML: &str = "\
+/// Second top-level site the journey navigates to for the `BFCache` round trip.
+pub const SECOND_SITE_URL: &str = "https://docs.second.example/guide";
+/// Second-site document with one same-site link.
+pub const SECOND_SITE_HTML: &str = "\
 <!doctype html><html><head><style>\
   html, body { margin: 0; padding: 16px; font-size: 16px; }\
   #guide-link { display: block; width: 160px; height: 24px; }\

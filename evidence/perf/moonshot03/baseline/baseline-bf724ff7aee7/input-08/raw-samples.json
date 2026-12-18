@@ -1,0 +1,36 @@
+{
+  "label": "input-08",
+  "url": "http://127.0.0.1:51007/form",
+  "script": "wait_ms 400\nfocus_text_input\ntype k0\ntype k1\ntype k2\ntype k3\ntype k4\nwait_ms 120\nclose\n",
+  "host_pid": 75476,
+  "killed_child": null,
+  "killed_self": null,
+  "killed_at_ms": null,
+  "frames_presented_after_kill": 0,
+  "samples": [
+    {
+      "t_ns": 3947917,
+      "pid": 75476,
+      "ppid": 56074,
+      "rss_kb": 6464,
+      "cpu_s": 0.01,
+      "comm": "/Volumes/1TB/aux-engine/target/debug/ae-shell"
+    },
+    {
+      "t_ns": 145009208,
+      "pid": 75476,
+      "ppid": 56074,
+      "rss_kb": 58432,
+      "cpu_s": 0.06,
+      "comm": "/Volumes/1TB/aux-engine/target/debug/ae-shell"
+    }
+  ],
+  "children": [],
+  "receipt": {},
+  "steps": [],
+  "stdout": "",
+  "stderr": "ae-renderer: UnexpectedMessage: kernel error: kernel IPC error: IPC I/O error: failed to fill whole buffer\n",
+  "exit_code": 1,
+  "timed_out": false,
+  "wall_ms": 262.504417
+}

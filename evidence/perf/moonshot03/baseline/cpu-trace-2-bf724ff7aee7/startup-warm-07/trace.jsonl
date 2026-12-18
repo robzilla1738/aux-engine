@@ -1,0 +1,23 @@
+{"reason":"site-lock","host_pid":16030,"renderer_pid":16035,"schema":"aux-engine/moonshot03-trace/1","seq":1,"t_ns":2,"node":"Q","kind":"spawn","host":"preview"}
+{"commit":"bf724ff7aee70f3e89383fc40b6f97d4cab926b4","toolchain":"rustc 1.99.0","rune_pin":"4c14c01bdb1f54414f6956e2702d1a62677fbc49","display":"900x620","refresh_hz":120,"profile":"local-fixture-origin","schema":"aux-engine/moonshot03-trace/1","seq":2,"t_ns":1000,"node":"Q","kind":"baseline","host":"preview"}
+{"view":"view-1.1","nav":1,"cycle":1,"scale":2.0,"schema":"aux-engine/moonshot03-trace/1","seq":3,"t_ns":96000,"node":"Q","kind":"attach","host":"preview"}
+{"rss_kb":6096,"source":"ps-parent","host_pid":16030,"renderer_pid":16035,"schema":"aux-engine/moonshot03-trace/1","seq":4,"t_ns":3311708,"node":"Q","kind":"memory","host":"preview"}
+{"tree_percent":50.3937,"window_seconds":0.15,"host_pid":16030,"renderer_pid":16035,"schema":"aux-engine/moonshot03-trace/1","seq":5,"t_ns":3311708,"node":"Q","kind":"cpu","host":"preview"}
+{"rss_kb":65776,"source":"ps-parent","host_pid":16030,"renderer_pid":16035,"schema":"aux-engine/moonshot03-trace/1","seq":6,"t_ns":142217875,"node":"Q","kind":"memory","host":"preview"}
+{"tree_percent":57.9179,"window_seconds":0.15,"host_pid":16030,"renderer_pid":16035,"schema":"aux-engine/moonshot03-trace/1","seq":7,"t_ns":142217875,"node":"Q","kind":"cpu","host":"preview"}
+{"rss_kb":98080,"source":"ps-parent","host_pid":16030,"renderer_pid":16035,"schema":"aux-engine/moonshot03-trace/1","seq":8,"t_ns":279565000,"node":"Q","kind":"memory","host":"preview"}
+{"tree_percent":67.5653,"window_seconds":0.15,"host_pid":16030,"renderer_pid":16035,"schema":"aux-engine/moonshot03-trace/1","seq":9,"t_ns":279565000,"node":"Q","kind":"cpu","host":"preview"}
+{"view":"view-1.1","nav":1,"bytes":2232000,"copies":2,"outcome":"full","damage":{"x":0,"y":0,"w":900,"h":620},"schema":"aux-engine/moonshot03-trace/1","seq":10,"t_ns":363453000,"node":"Q","kind":"frame_presented","host":"preview"}
+{"rss_kb":105648,"source":"ps-parent","host_pid":16030,"renderer_pid":16035,"schema":"aux-engine/moonshot03-trace/1","seq":11,"t_ns":423427417,"node":"Q","kind":"memory","host":"preview"}
+{"tree_percent":69.5109,"window_seconds":0.15,"host_pid":16030,"renderer_pid":16035,"schema":"aux-engine/moonshot03-trace/1","seq":12,"t_ns":423427417,"node":"Q","kind":"cpu","host":"preview"}
+{"view":"view-1.1","nav":1,"status":200,"same_document":false,"schema":"aux-engine/moonshot03-trace/1","seq":13,"t_ns":433810000,"node":"Q","kind":"nav_committed","host":"preview"}
+{"rss_kb":189312,"source":"ps-parent","host_pid":16030,"renderer_pid":16035,"schema":"aux-engine/moonshot03-trace/1","seq":14,"t_ns":575230125,"node":"Q","kind":"memory","host":"preview"}
+{"tree_percent":48.0401,"window_seconds":0.15,"host_pid":16030,"renderer_pid":16035,"schema":"aux-engine/moonshot03-trace/1","seq":15,"t_ns":575230125,"node":"Q","kind":"cpu","host":"preview"}
+{"view":"view-1.1","nav":1,"bytes":2232000,"copies":2,"outcome":"full","damage":{"x":0,"y":0,"w":900,"h":620},"schema":"aux-engine/moonshot03-trace/1","seq":16,"t_ns":631232000,"node":"Q","kind":"frame_presented","host":"preview"}
+{"rss_kb":198192,"source":"ps-parent","host_pid":16030,"renderer_pid":16035,"schema":"aux-engine/moonshot03-trace/1","seq":17,"t_ns":720941583,"node":"Q","kind":"memory","host":"preview"}
+{"tree_percent":61.7198,"window_seconds":0.15,"host_pid":16030,"renderer_pid":16035,"schema":"aux-engine/moonshot03-trace/1","seq":18,"t_ns":720941583,"node":"Q","kind":"cpu","host":"preview"}
+{"view":"view-1.1","nav":1,"reason":"timeout","schema":"aux-engine/moonshot03-trace/1","seq":19,"t_ns":771612000,"node":"Q","kind":"detach","host":"preview"}
+{"rss_kb":208384,"source":"ps-parent","host_pid":16030,"renderer_pid":16035,"schema":"aux-engine/moonshot03-trace/1","seq":20,"t_ns":866870542,"node":"Q","kind":"memory","host":"preview"}
+{"tree_percent":37.6792,"window_seconds":0.15,"host_pid":16030,"renderer_pid":16035,"schema":"aux-engine/moonshot03-trace/1","seq":21,"t_ns":866870542,"node":"Q","kind":"cpu","host":"preview"}
+{"rss_kb":0,"source":"ps-parent","host_pid":16030,"renderer_pid":16035,"schema":"aux-engine/moonshot03-trace/1","seq":22,"t_ns":1012879958,"node":"Q","kind":"memory","host":"preview"}
+{"tree_percent":0.0,"window_seconds":0.15,"host_pid":16030,"renderer_pid":16035,"schema":"aux-engine/moonshot03-trace/1","seq":23,"t_ns":1012879958,"node":"Q","kind":"cpu","host":"preview"}

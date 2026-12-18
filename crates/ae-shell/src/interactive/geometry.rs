@@ -117,6 +117,22 @@ pub struct DomHit {
     pub frame_content_y: f32,
 }
 
+/// Rasterized live frame plus paint metrics, from
+/// [`InteractiveBrowser::frame_raster`](super::InteractiveBrowser::frame_raster).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrameRaster {
+    /// Canvas width in pixels.
+    pub width: u32,
+    /// Canvas height in pixels.
+    pub height: u32,
+    /// Pixels differing from the white canvas background.
+    pub non_background_pixels: usize,
+    /// Text fragments marked with active selection highlight in the display list.
+    pub selected_fragments: usize,
+    /// Tightly packed RGBA8 pixels.
+    pub pixels: Vec<u8>,
+}
+
 /// A navigation requested by an activation (click or implicit submission).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClickNavigation {
@@ -681,6 +697,16 @@ pub(super) fn paint_live_document(
     viewport_width: u32,
     viewport_height: u32,
 ) -> Result<LivePaintMetrics, InteractionError> {
+    Ok(paint_live_document_raster(document, laid, viewport_width, viewport_height)?.1)
+}
+
+/// [`paint_live_document`] keeping the rasterized pixels.
+pub(super) fn paint_live_document_raster(
+    document: &Document,
+    laid: &LaidDocument,
+    viewport_width: u32,
+    viewport_height: u32,
+) -> Result<(Vec<u8>, LivePaintMetrics), InteractionError> {
     let paint_styles = build_paint_styles(&laid.tree, &laid.styles);
     let selected = collect_selected_slots(&laid.tree.root, document)?;
     let selected_count = selected.len();
@@ -696,14 +722,18 @@ pub(super) fn paint_live_document(
         .map_err(|err| InteractionError::Render(err.to_string()))?;
     let non_background_pixels = count_non_white_pixels(&rendered.image.pixels);
 
-    Ok(LivePaintMetrics {
-        width: rendered.image.width,
-        height: rendered.image.height,
-        png_bytes: rendered.image.pixels.len(),
-        non_background_pixels,
-        display_items: display_list.items.len(),
-        selected_fragments: selected_count,
-    })
+    let png_bytes = rendered.image.pixels.len();
+    Ok((
+        rendered.image.pixels,
+        LivePaintMetrics {
+            width: rendered.image.width,
+            height: rendered.image.height,
+            png_bytes,
+            non_background_pixels,
+            display_items: display_list.items.len(),
+            selected_fragments: selected_count,
+        },
+    ))
 }
 
 pub(super) fn serialize_live_html(document: &Document) -> Result<String, DomError> {

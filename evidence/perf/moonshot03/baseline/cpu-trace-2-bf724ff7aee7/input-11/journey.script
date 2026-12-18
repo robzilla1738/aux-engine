@@ -1,0 +1,9 @@
+wait_ms 400
+focus_text_input
+type k0
+type k1
+type k2
+type k3
+type k4
+wait_ms 120
+close

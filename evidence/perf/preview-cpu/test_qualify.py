@@ -128,7 +128,8 @@ class PreviewCpuQualificationTests(unittest.TestCase):
 
     def test_extract_cpu_trace_metrics_consumes_frozen_node_p_schema(self) -> None:
         self.assertEqual(qualify.CPU_TRACE_ENV_VAR, "AUX_CPU_TRACE_JSON")
-        self.assertEqual(qualify.CPU_TRACE_SCHEMA, "aux-engine/cpu-trace@1")
+        self.assertEqual(qualify.CPU_TRACE_SCHEMA, "aux-engine/cpu-trace@2")
+        self.assertIn("aux-engine/cpu-trace@1", qualify.CPU_TRACE_SCHEMAS)
         frozen_sample = {
             "schema": "aux-engine/cpu-trace@1",
             "final_url": "https://withaux.com/",
@@ -165,6 +166,149 @@ class PreviewCpuQualificationTests(unittest.TestCase):
         # Default non-trace timing run must still derive settled_presents from receipt frames_presented.
         non_traced = qualify.extract_cpu_trace_metrics({}, {"frames_presented": 25})
         self.assertEqual(non_traced["settled_presents"], 22)
+
+    def _cadence_trial(self, **overrides: object) -> dict:
+        """One candidate trial shaped like the @2 producer output."""
+        trial = {
+            "tree_cpu_pct": 4.0,
+            "settled_page_renders": 0,
+            "settled_presents": 0,
+            "hidden_page_paints": 0,
+            "active_frames_delta": 120,
+            "visual_diff_detected": True,
+            "restore_first_frame_ok": True,
+            "refresh_hz": 120,
+            "presented_frames": 120,
+            "present_intervals": 119,
+            "on_time_frames": 118,
+            "on_time_60hz_pct": 99.16,
+            "input_samples": 40,
+            "input_latency_ms_p50": 11.2,
+            "input_latency_ms_p95": 18.4,
+            "input_p95_ms": 18.4,
+        }
+        trial.update(overrides)
+        return trial
+
+    def _animation_scenario(self) -> dict:
+        """Whole scenario (the gate function reads `gates` and `expectedMotion` from it)."""
+        scenarios = {s["id"]: s for s in self.manifest["scenarios"]}
+        return scenarios["infinite-css-scroll-and-sticky"]
+
+    def test_cadence_and_input_gates_are_measured_when_present(self) -> None:
+        res = qualify.evaluate_trial_gate(self._animation_scenario(), self._cadence_trial())
+        self.assertTrue(res["passed"], res["reasons"])
+
+        slow = qualify.evaluate_trial_gate(
+            self._animation_scenario(), self._cadence_trial(on_time_60hz_pct=97.5)
+        )
+        self.assertFalse(slow["passed"])
+        self.assertTrue(any(r.startswith("60hz_on_time_pct=97.50<99.00") for r in slow["reasons"]), slow)
+
+        laggy = qualify.evaluate_trial_gate(
+            self._animation_scenario(), self._cadence_trial(input_p95_ms=63.2)
+        )
+        self.assertFalse(laggy["passed"])
+        self.assertTrue(any(r.startswith("input_p95_ms=63.20>50.00") for r in laggy["reasons"]), laggy)
+
+    def test_legacy_producer_without_cadence_keys_stays_unmeasured(self) -> None:
+        legacy = {
+            "tree_cpu_pct": 4.0,
+            "active_frames_delta": 120,
+            "visual_diff_detected": True,
+        }
+        res = qualify.evaluate_trial_gate(self._animation_scenario(), legacy)
+        self.assertTrue(res["passed"], res["reasons"])
+        self.assertEqual(qualify.validate_produced_metrics(legacy), [])
+
+        extracted = qualify.extract_cpu_trace_metrics(
+            {"schema": "aux-engine/cpu-trace@1", "presents": 25}, {}
+        )
+        self.assertNotIn("present_intervals", extracted)
+        self.assertNotIn("on_time_60hz_pct", extracted)
+
+    def test_contradictory_producer_output_fails_loudly(self) -> None:
+        # Intervals counted, percentage missing: the old silent `null`.
+        missing_pct = self._cadence_trial()
+        del missing_pct["on_time_60hz_pct"]
+        res = qualify.evaluate_trial_gate(self._animation_scenario(), missing_pct)
+        self.assertFalse(res["passed"])
+        self.assertIn(
+            "60hz_on_time_unmeasured:intervals-present-without-percentage", res["reasons"]
+        )
+
+        # More on-time frames than intervals.
+        impossible = self._cadence_trial(on_time_frames=200, present_intervals=119)
+        res = qualify.evaluate_trial_gate(self._animation_scenario(), impossible)
+        self.assertFalse(res["passed"])
+        self.assertTrue(
+            any(r.startswith("producer-consumer-mismatch:on_time_frames=200>") for r in res["reasons"]),
+            res["reasons"],
+        )
+
+        # Percentage outside 0..100.
+        res = qualify.evaluate_trial_gate(
+            self._animation_scenario(), self._cadence_trial(on_time_60hz_pct=140.0)
+        )
+        self.assertFalse(res["passed"])
+
+        # Input samples counted, percentiles missing.
+        no_pct = self._cadence_trial()
+        del no_pct["input_latency_ms_p95"]
+        del no_pct["input_p95_ms"]
+        res = qualify.evaluate_trial_gate(self._animation_scenario(), no_pct)
+        self.assertFalse(res["passed"])
+        self.assertIn("input_p95_unmeasured:samples-present-without-percentile", res["reasons"])
+        self.assertIn(
+            "producer-consumer-mismatch:input_latency_ms_p95-missing-with-input_samples",
+            res["reasons"],
+        )
+
+        # Expected frames without a usable refresh rate.
+        res = qualify.evaluate_trial_gate(
+            self._animation_scenario(), self._cadence_trial(refresh_hz=0, expected_frames=7200)
+        )
+        self.assertFalse(res["passed"])
+        self.assertIn(
+            "producer-consumer-mismatch:expected_frames-without-refresh_hz", res["reasons"]
+        )
+
+    def test_gate_declared_but_frame_population_present_without_percentage(self) -> None:
+        trial = {
+            "tree_cpu_pct": 4.0,
+            "active_frames_delta": 120,
+            "visual_diff_detected": True,
+            "present_intervals": 119,
+            "on_time_frames": 119,
+            "refresh_hz": 120,
+        }
+        res = qualify.evaluate_trial_gate(self._animation_scenario(), trial)
+        self.assertFalse(res["passed"])
+        self.assertIn("60hz_on_time_unmeasured:intervals-present-without-percentage", res["reasons"])
+
+    def test_new_keys_are_copied_only_when_the_producer_emits_them(self) -> None:
+        full = {
+            "schema": "aux-engine/cpu-trace@2",
+            "presents": 2,
+            "present_intervals": 1,
+            "on_time_frames": 1,
+            "on_time_60hz_pct": 100.0,
+            "refresh_hz": 120,
+            "input_samples": 1,
+            "input_latency_ms_p50": 4.0,
+            "input_latency_ms_p95": 9.5,
+        }
+        extracted = qualify.extract_cpu_trace_metrics(full, {"frames_presented": 2})
+        self.assertEqual(extracted["present_intervals"], 1)
+        self.assertEqual(extracted["input_latency_ms_p95"], 9.5)
+        self.assertEqual(qualify.validate_produced_metrics(extracted), [])
+
+    def test_refresh_probe_is_plausible_or_absent(self) -> None:
+        hz = qualify.display_refresh_hz()
+        self.assertTrue(hz is None or 24 <= hz <= 480, hz)
+
+    def test_refresh_probe_is_passed_to_the_traced_child(self) -> None:
+        self.assertEqual(qualify.CPU_TRACE_REFRESH_ENV_VAR, "AUX_CPU_TRACE_REFRESH_HZ")
 
     def test_evaluate_scenario_trials_fails_when_lower_cpu_trial_crashes_or_freezes(self) -> None:
         by_id = {s["id"]: s for s in self.manifest["scenarios"]}

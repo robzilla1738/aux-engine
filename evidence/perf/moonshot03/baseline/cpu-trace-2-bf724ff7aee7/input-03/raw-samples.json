@@ -1,0 +1,305 @@
+{
+  "label": "input-03",
+  "url": "http://127.0.0.1:57558/form",
+  "script": "wait_ms 400\nfocus_text_input\ntype k0\ntype k1\ntype k2\ntype k3\ntype k4\nwait_ms 120\nclose\n",
+  "host_pid": 27334,
+  "killed_child": null,
+  "killed_self": null,
+  "killed_at_ms": null,
+  "frames_presented_after_kill": 0,
+  "samples": [
+    {
+      "t_ns": 3357791,
+      "pid": 27334,
+      "ppid": 14320,
+      "rss_kb": 6288,
+      "cpu_s": 0.01,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/cpu-trace-2-bf724ff7aee7-102836/ae-shell"
+    },
+    {
+      "t_ns": 138370291,
+      "pid": 27334,
+      "ppid": 14320,
+      "rss_kb": 65552,
+      "cpu_s": 0.07,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/cpu-trace-2-bf724ff7aee7-102836/ae-shell"
+    },
+    {
+      "t_ns": 285754500,
+      "pid": 27334,
+      "ppid": 14320,
+      "rss_kb": 98048,
+      "cpu_s": 0.15,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/cpu-trace-2-bf724ff7aee7-102836/ae-shell"
+    },
+    {
+      "t_ns": 285754500,
+      "pid": 27342,
+      "ppid": 27334,
+      "rss_kb": 10496,
+      "cpu_s": 0.02,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/cpu-trace-2-bf724ff7aee7-102836/ae-renderer"
+    },
+    {
+      "t_ns": 285754500,
+      "pid": 27343,
+      "ppid": 27334,
+      "rss_kb": 10448,
+      "cpu_s": 0.01,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/cpu-trace-2-bf724ff7aee7-102836/ae-renderer"
+    },
+    {
+      "t_ns": 435666625,
+      "pid": 27334,
+      "ppid": 14320,
+      "rss_kb": 108112,
+      "cpu_s": 0.27,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/cpu-trace-2-bf724ff7aee7-102836/ae-shell"
+    },
+    {
+      "t_ns": 435666625,
+      "pid": 27342,
+      "ppid": 27334,
+      "rss_kb": 10496,
+      "cpu_s": 0.02,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/cpu-trace-2-bf724ff7aee7-102836/ae-renderer"
+    },
+    {
+      "t_ns": 435666625,
+      "pid": 27343,
+      "ppid": 27334,
+      "rss_kb": 10448,
+      "cpu_s": 0.01,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/cpu-trace-2-bf724ff7aee7-102836/ae-renderer"
+    },
+    {
+      "t_ns": 590208791,
+      "pid": 27334,
+      "ppid": 14320,
+      "rss_kb": 189936,
+      "cpu_s": 0.42,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/cpu-trace-2-bf724ff7aee7-102836/ae-shell"
+    },
+    {
+      "t_ns": 590208791,
+      "pid": 27342,
+      "ppid": 27334,
+      "rss_kb": 10496,
+      "cpu_s": 0.02,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/cpu-trace-2-bf724ff7aee7-102836/ae-renderer"
+    },
+    {
+      "t_ns": 590208791,
+      "pid": 27343,
+      "ppid": 27334,
+      "rss_kb": 10448,
+      "cpu_s": 0.01,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/cpu-trace-2-bf724ff7aee7-102836/ae-renderer"
+    },
+    {
+      "t_ns": 739812958,
+      "pid": 27334,
+      "ppid": 14320,
+      "rss_kb": 198160,
+      "cpu_s": 0.47,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/cpu-trace-2-bf724ff7aee7-102836/ae-shell"
+    },
+    {
+      "t_ns": 739812958,
+      "pid": 27342,
+      "ppid": 27334,
+      "rss_kb": 10496,
+      "cpu_s": 0.02,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/cpu-trace-2-bf724ff7aee7-102836/ae-renderer"
+    },
+    {
+      "t_ns": 739812958,
+      "pid": 27343,
+      "ppid": 27334,
+      "rss_kb": 10496,
+      "cpu_s": 0.01,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/cpu-trace-2-bf724ff7aee7-102836/ae-renderer"
+    },
+    {
+      "t_ns": 890287916,
+      "pid": 27334,
+      "ppid": 14320,
+      "rss_kb": 199792,
+      "cpu_s": 0.59,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/cpu-trace-2-bf724ff7aee7-102836/ae-shell"
+    },
+    {
+      "t_ns": 890287916,
+      "pid": 27342,
+      "ppid": 27334,
+      "rss_kb": 10496,
+      "cpu_s": 0.02,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/cpu-trace-2-bf724ff7aee7-102836/ae-renderer"
+    },
+    {
+      "t_ns": 890287916,
+      "pid": 27343,
+      "ppid": 27334,
+      "rss_kb": 10496,
+      "cpu_s": 0.01,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/cpu-trace-2-bf724ff7aee7-102836/ae-renderer"
+    },
+    {
+      "t_ns": 1034805916,
+      "pid": 27334,
+      "ppid": 14320,
+      "rss_kb": 199792,
+      "cpu_s": 0.59,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/cpu-trace-2-bf724ff7aee7-102836/ae-shell"
+    },
+    {
+      "t_ns": 1034805916,
+      "pid": 27342,
+      "ppid": 27334,
+      "rss_kb": 10496,
+      "cpu_s": 0.02,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/cpu-trace-2-bf724ff7aee7-102836/ae-renderer"
+    },
+    {
+      "t_ns": 1034805916,
+      "pid": 27343,
+      "ppid": 27334,
+      "rss_kb": 10496,
+      "cpu_s": 0.01,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/cpu-trace-2-bf724ff7aee7-102836/ae-renderer"
+    },
+    {
+      "t_ns": 1185637208,
+      "pid": 27334,
+      "ppid": 14320,
+      "rss_kb": 210992,
+      "cpu_s": 0.7,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/cpu-trace-2-bf724ff7aee7-102836/ae-shell"
+    },
+    {
+      "t_ns": 1185637208,
+      "pid": 27342,
+      "ppid": 27334,
+      "rss_kb": 10496,
+      "cpu_s": 0.02,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/cpu-trace-2-bf724ff7aee7-102836/ae-renderer"
+    },
+    {
+      "t_ns": 1185637208,
+      "pid": 27343,
+      "ppid": 27334,
+      "rss_kb": 10496,
+      "cpu_s": 0.01,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/cpu-trace-2-bf724ff7aee7-102836/ae-renderer"
+    },
+    {
+      "t_ns": 1340822625,
+      "pid": 27334,
+      "ppid": 14320,
+      "rss_kb": 211152,
+      "cpu_s": 0.73,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/cpu-trace-2-bf724ff7aee7-102836/ae-shell"
+    }
+  ],
+  "children": [
+    {
+      "t_ns": 1185637208,
+      "pid": 27342,
+      "ppid": 27334,
+      "rss_kb": 10496,
+      "cpu_s": 0.02,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/cpu-trace-2-bf724ff7aee7-102836/ae-renderer"
+    },
+    {
+      "t_ns": 1185637208,
+      "pid": 27343,
+      "ppid": 27334,
+      "rss_kb": 10496,
+      "cpu_s": 0.01,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/cpu-trace-2-bf724ff7aee7-102836/ae-renderer"
+    }
+  ],
+  "receipt": {
+    "window": "created 900x620 title=ms03 form chrome=78",
+    "final_url": "http://127.0.0.1:57558/form",
+    "visible_words": "3",
+    "scroll_y": "0",
+    "crashed": "false",
+    "error_page": "false",
+    "tabs": "1",
+    "frames_presented": "12",
+    "close_reason": "user-closed",
+    "events_handled": "0",
+    "clicks": "0",
+    "keys": "0",
+    "resizes": "0",
+    "typed_refused": "0",
+    "navigations": "1",
+    "navigations_stopped": "0",
+    "navigation_failure": "",
+    "scripts_executed": "1",
+    "script_errors": "0",
+    "backing_scale": "2",
+    "surfaces_attached": "1",
+    "surfaces_reattached": "1",
+    "surfaces_suspended": "1",
+    "surfaces_detached": "1",
+    "frames_submitted": "3",
+    "frames_host_presented": "2",
+    "frames_in_flight": "0",
+    "frame_bytes_in_flight": "0",
+    "layers_live": "0",
+    "stale_surface_frames": "0",
+    "views_closed": "1",
+    "views_replaced": "0",
+    "host_errors": "18",
+    "host_stale": "0",
+    "inputs_delivered": "11",
+    "host_error_log": "frame submit: frame rejected: length 9248 != required 8928000 | frame submit: frame rejected: length 11152 != required 8928000 | frame submit: frame rejected: length 14416 != required 8928000 | frame submit: frame rejected: length 17408 != required 8928000 | frame submit: frame rejected: length 20672 != required 8928000 | frame submit: frame rejected: length 23664 != required 8928000 | frame submit: frame rejected: length 26928 != required 8928000 | frame submit: frame rejected: length 30192 != required 8928000",
+    "journey_steps": "9",
+    "journey_log": "wait_ms:400 | focus_text_input:f | type:k0 | type:k1 | type:k2 | type:k3 | type:k4 | wait_ms:120 | close"
+  },
+  "steps": [
+    {
+      "index": 1,
+      "step": "wait_ms:400"
+    },
+    {
+      "index": 2,
+      "step": "focus_text_input:f"
+    },
+    {
+      "index": 3,
+      "step": "type:k0"
+    },
+    {
+      "index": 4,
+      "step": "type:k1"
+    },
+    {
+      "index": 5,
+      "step": "type:k2"
+    },
+    {
+      "index": 6,
+      "step": "type:k3"
+    },
+    {
+      "index": 7,
+      "step": "type:k4"
+    },
+    {
+      "index": 8,
+      "step": "wait_ms:120"
+    },
+    {
+      "index": 9,
+      "step": "close"
+    }
+  ],
+  "stdout": "window=created 900x620 title=ms03 form chrome=78\nfinal_url=http://127.0.0.1:57558/form\nvisible_words=3\nscroll_y=0\ncrashed=false\nerror_page=false\ntabs=1\nframes_presented=12\nclose_reason=user-closed\nevents_handled=0\nclicks=0\nkeys=0\nresizes=0\ntyped_refused=0\nnavigations=1\nnavigations_stopped=0\nnavigation_failure=\nscripts_executed=1\nscript_errors=0\nbacking_scale=2\nsurfaces_attached=1\nsurfaces_reattached=1\nsurfaces_suspended=1\nsurfaces_detached=1\nframes_submitted=3\nframes_host_presented=2\nframes_in_flight=0\nframe_bytes_in_flight=0\nlayers_live=0\nstale_surface_frames=0\nviews_closed=1\nviews_replaced=0\nhost_errors=18\nhost_stale=0\ninputs_delivered=11\nhost_error_log=frame submit: frame rejected: length 9248 != required 8928000 | frame submit: frame rejected: length 11152 != required 8928000 | frame submit: frame rejected: length 14416 != required 8928000 | frame submit: frame rejected: length 17408 != required 8928000 | frame submit: frame rejected: length 20672 != required 8928000 | frame submit: frame rejected: length 23664 != required 8928000 | frame submit: frame rejected: length 26928 != required 8928000 | frame submit: frame rejected: length 30192 != required 8928000\njourney_steps=9\njourney_log=wait_ms:400 | focus_text_input:f | type:k0 | type:k1 | type:k2 | type:k3 | type:k4 | wait_ms:120 | close\n",
+  "stderr": "",
+  "exit_code": 0,
+  "timed_out": false,
+  "wall_ms": 1395.151916
+}

@@ -25,9 +25,33 @@ def main() -> int:
     library.aux_engine_abi_version.restype = ctypes.c_uint32
     library.aux_engine_abi_version.argtypes = []
     version = library.aux_engine_abi_version()
-    if version != 1:
-        print(f"abi version {version} != 1")
+    if version != 2:
+        print(f"abi version {version} != 2")
         return 1
+
+    library.aux_engine_contract_version.restype = ctypes.c_uint16
+    library.aux_engine_contract_version.argtypes = []
+    if library.aux_engine_contract_version() != 1:
+        print("host contract version is not 1")
+        return 1
+
+    library.aux_engine_host_roundtrip.restype = ctypes.c_int32
+    library.aux_engine_host_roundtrip.argtypes = [
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    summary = (ctypes.c_uint8 * 256)()
+    summary_len = ctypes.c_size_t(0)
+    status = library.aux_engine_host_roundtrip(summary, 256, ctypes.byref(summary_len))
+    if status != 0:
+        print(f"host roundtrip status {status}")
+        return 1
+    text = bytes(summary[: summary_len.value]).decode()
+    for needle in ('"value":"3"', '"stale_rejected":true', '"revoked":true'):
+        if needle not in text:
+            print(f"host roundtrip missing {needle}: {text}")
+            return 1
 
     library.aux_engine_eval.restype = ctypes.c_int32
     library.aux_engine_eval.argtypes = [

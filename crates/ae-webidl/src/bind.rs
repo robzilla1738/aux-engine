@@ -212,10 +212,31 @@ pub struct InterfaceBinding {
     pub exposed: Vec<Exposure>,
     /// `[Global]`, when present.
     pub global: Option<Exposure>,
+    /// `[LegacyNoInterfaceObject]`, so no interface object is required.
+    ///
+    /// Spec: WHATWG Web IDL §3.7.1 and §3.10 `[LegacyNoInterfaceObject]`. A
+    /// conforming realm still has the interface prototype object, but no global
+    /// of that name, so conformance tools must not count the absent global
+    /// against an implementation.
+    pub is_no_interface_object: bool,
     /// Included mixins, sorted.
     pub mixins: Vec<String>,
     /// Members, including flattened mixin members.
     pub members: Vec<Member>,
+}
+
+impl InterfaceBinding {
+    /// Whether this interface is exposed in `target`.
+    ///
+    /// An empty `[Exposed]` list means the declaration did not say, and Web IDL
+    /// §3.10 then exposes the interface to every global; `[Exposed=*]` says so
+    /// explicitly. Both answer `true` for every target.
+    #[must_use]
+    pub fn is_exposed(&self, target: Exposure) -> bool {
+        self.exposed.is_empty()
+            || self.exposed.contains(&Exposure::All)
+            || self.exposed.contains(&target)
+    }
 }
 
 /// Dictionary descriptor.
@@ -389,6 +410,7 @@ fn lower(document: &IdlDocument) -> Result<Bindings, BindError> {
                 is_mixin: true,
                 exposed: exposures(&mixin.ext_attrs)?,
                 global: global_exposure(&mixin.ext_attrs)?,
+                is_no_interface_object: has_marker(&mixin.ext_attrs, "LegacyNoInterfaceObject"),
                 mixins: Vec::new(),
                 members,
             },
@@ -416,6 +438,7 @@ fn lower(document: &IdlDocument) -> Result<Bindings, BindError> {
                 is_mixin: false,
                 exposed: exposures(&interface.ext_attrs)?,
                 global: global_exposure(&interface.ext_attrs)?,
+                is_no_interface_object: has_marker(&interface.ext_attrs, "LegacyNoInterfaceObject"),
                 mixins,
                 members,
             },
@@ -1020,6 +1043,41 @@ mod tests {
                 "unknown column was accepted",
             )),
         }
+    }
+
+    #[test]
+    fn records_no_interface_object_and_exposure() -> Result<(), BindError> {
+        let source = "\
+            [Exposed=*] interface Everywhere { };\n\
+            [Exposed=Window] interface OnlyWindow { };\n\
+            [Exposed=Worker] interface OnlyWorker { };\n\
+            [LegacyNoInterfaceObject] interface NoObject { };\n\
+            interface Unstated { };\n";
+        let bindings = bindings_from_idl(source)?;
+        let no_object = bindings
+            .interface("NoObject")
+            .ok_or_else(|| type_error("NoObject", "missing interface"))?;
+        assert!(no_object.is_no_interface_object);
+        // `[Exposed]` absent: Web IDL §3.10 exposes the interface everywhere.
+        let unstated = bindings
+            .interface("Unstated")
+            .ok_or_else(|| type_error("Unstated", "missing interface"))?;
+        assert!(unstated.is_exposed(Exposure::Window));
+        assert!(unstated.is_exposed(Exposure::Worker));
+        let everywhere = bindings
+            .interface("Everywhere")
+            .ok_or_else(|| type_error("Everywhere", "missing interface"))?;
+        assert!(everywhere.is_exposed(Exposure::Window));
+        let window = bindings
+            .interface("OnlyWindow")
+            .ok_or_else(|| type_error("OnlyWindow", "missing interface"))?;
+        assert!(window.is_exposed(Exposure::Window));
+        assert!(!window.is_exposed(Exposure::Worker));
+        let worker = bindings
+            .interface("OnlyWorker")
+            .ok_or_else(|| type_error("OnlyWorker", "missing interface"))?;
+        assert!(!worker.is_exposed(Exposure::Window));
+        Ok(())
     }
 
     fn require_member<'a>(

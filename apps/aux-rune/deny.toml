@@ -1,0 +1,32 @@
+[licenses]
+# The engine tree (ae-*), the pinned Rune tree, and this app are MIT. Anything copyleft has to be
+# argued for explicitly; everything else below is the standard permissive set already present in
+# the engine's own deny.toml.
+confidence-threshold = 0.92
+allow = [
+  "MIT",
+  "MIT-0",
+  "Apache-2.0",
+  "BSD-3-Clause",
+  "ISC",
+  "OFL-1.1",
+  "Unicode-3.0",
+  "Zlib",
+  "CC0-1.0",
+  "Unlicense",
+]
+
+[bans]
+multiple-versions = "warn"
+# Every dependency here is either a `path` member or a fully pinned git `rev`, so a wildcard
+# requirement cannot float.
+wildcards = "allow"
+
+[advisories]
+version = 2
+ignore = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-git = ["https://github.com/anomalyco/rune"]

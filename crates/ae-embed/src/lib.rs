@@ -13,6 +13,7 @@
 //!
 //! Absent: a headed OS window (see `ae-shell` and `HostSurface`).
 
+pub mod host;
 mod json;
 pub mod navigation;
 pub mod sdk;
@@ -38,7 +39,10 @@ use ae_runtime::dom::{DocumentRef, RuntimeDomHost, dom_host_error, node_handle, 
 use json::Json;
 
 /// C ABI version implemented by this crate and `libaux_engine`.
-pub const ABI_VERSION: u32 = 1;
+///
+/// Version 2 adds the host contract entry points that mirror
+/// [`host::CONTRACT_VERSION`]. Version 1 symbols are unchanged.
+pub const ABI_VERSION: u32 = 2;
 
 type ScriptLoaderFn = Box<dyn FnMut(&str) -> Option<String>>;
 
@@ -1527,8 +1531,8 @@ mod tests {
     }
 
     #[test]
-    fn abi_version_is_one() {
-        assert_eq!(ABI_VERSION, 1);
+    fn abi_version_is_two() {
+        assert_eq!(ABI_VERSION, 2);
     }
 
     #[test]

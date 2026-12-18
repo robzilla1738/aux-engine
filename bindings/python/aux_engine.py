@@ -14,7 +14,8 @@ from __future__ import annotations
 import ctypes
 from dataclasses import dataclass
 
-ABI_VERSION = 1
+ABI_VERSION = 3
+CONTRACT_VERSION = 2
 
 OK = 0
 NULL_POINTER = 1
@@ -22,8 +23,10 @@ INVALID_UTF8 = 2
 TRUNCATED = 3
 EVAL_ERROR = 4
 INVALID_LENGTH = 5
+CONTRACT_ERROR = 6
 
 ABI_VERSION_SYMBOL = "aux_engine_abi_version"
+CONTRACT_VERSION_SYMBOL = "aux_engine_contract_version"
 EVAL_SYMBOL = "aux_engine_eval"
 
 
@@ -47,6 +50,8 @@ class AuxEngine:
         library = ctypes.CDLL(path)
         library.aux_engine_abi_version.restype = ctypes.c_uint32
         library.aux_engine_abi_version.argtypes = []
+        library.aux_engine_contract_version.restype = ctypes.c_uint16
+        library.aux_engine_contract_version.argtypes = []
         library.aux_engine_eval.restype = ctypes.c_int32
         library.aux_engine_eval.argtypes = [
             ctypes.POINTER(ctypes.c_uint8),
@@ -56,6 +61,10 @@ class AuxEngine:
             ctypes.POINTER(ctypes.c_size_t),
         ]
         return AuxEngine(library)
+
+    def contract_version(self) -> int:
+        """Host contract version the library implements."""
+        return int(self.library.aux_engine_contract_version())
 
     def abi_version(self) -> int:
         """Returns the engine ABI version (must equal ``ABI_VERSION``)."""

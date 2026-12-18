@@ -1,0 +1,8 @@
+wait_idle 6000
+wait_ms 250
+wait_ms 250
+wait_ms 250
+wait_ms 250
+wait_ms 250
+wait_ms 250
+close

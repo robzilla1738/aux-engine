@@ -1,6 +1,7 @@
 /** Typed description of the `libaux_engine` C ABI. Version 1. */
 
-export const ABI_VERSION = 1;
+export const ABI_VERSION = 3;
+export const CONTRACT_VERSION = 2;
 
 export const AUX_ENGINE_OK = 0;
 export const AUX_ENGINE_NULL_POINTER = 1;
@@ -8,8 +9,10 @@ export const AUX_ENGINE_INVALID_UTF8 = 2;
 export const AUX_ENGINE_TRUNCATED = 3;
 export const AUX_ENGINE_EVAL_ERROR = 4;
 export const AUX_ENGINE_INVALID_LENGTH = 5;
+export const AUX_ENGINE_CONTRACT_ERROR = 6;
 
 export const ABI_VERSION_SYMBOL = "aux_engine_abi_version";
+export const CONTRACT_VERSION_SYMBOL = "aux_engine_contract_version";
 export const EVAL_SYMBOL = "aux_engine_eval";
 
 export type EvalStatus =
@@ -18,7 +21,8 @@ export type EvalStatus =
   | typeof AUX_ENGINE_INVALID_UTF8
   | typeof AUX_ENGINE_TRUNCATED
   | typeof AUX_ENGINE_EVAL_ERROR
-  | typeof AUX_ENGINE_INVALID_LENGTH;
+  | typeof AUX_ENGINE_INVALID_LENGTH
+  | typeof AUX_ENGINE_CONTRACT_ERROR;
 
 export type EvalBytes = {
   readonly bytes: Uint8Array;
@@ -56,10 +60,15 @@ const STATUS_CODES: readonly EvalStatus[] = [
   AUX_ENGINE_TRUNCATED,
   AUX_ENGINE_EVAL_ERROR,
   AUX_ENGINE_INVALID_LENGTH,
+  AUX_ENGINE_CONTRACT_ERROR,
 ];
 
 export function abiVersion(): number {
   return ABI_VERSION;
+}
+
+export function contractVersion(): number {
+  return CONTRACT_VERSION;
 }
 
 export function abiVersionBinding(): AbiVersionBinding {

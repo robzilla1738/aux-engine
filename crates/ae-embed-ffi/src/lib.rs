@@ -6,6 +6,10 @@
 //!
 //! Each [`aux_engine_eval`] call builds a fresh realm. The ABI has no engine
 //! handle, so bindings do not survive across calls.
+//!
+//! ABI version 2 adds [`aux_engine_contract_version`] and
+//! [`aux_engine_host_roundtrip`], which drive the `ae_embed::host` contract from
+//! C without exposing any engine type. Version 1 symbols are unchanged.
 
 #![allow(unsafe_code)]
 
@@ -23,6 +27,8 @@ pub const AUX_ENGINE_TRUNCATED: i32 = 3;
 pub const AUX_ENGINE_EVAL_ERROR: i32 = 4;
 /// Status: a length cannot form a slice (`isize::MAX` bytes or fewer).
 pub const AUX_ENGINE_INVALID_LENGTH: i32 = 5;
+/// Status: the host contract round trip failed its own self-check.
+pub const AUX_ENGINE_CONTRACT_ERROR: i32 = 6;
 
 #[must_use]
 // SAFETY: `no_mangle` exports the stable C symbol `aux_engine_abi_version`.
@@ -30,6 +36,27 @@ pub const AUX_ENGINE_INVALID_LENGTH: i32 = 5;
 #[unsafe(no_mangle)]
 pub const extern "C" fn aux_engine_abi_version() -> u32 {
     ae_embed::ABI_VERSION
+}
+
+#[must_use]
+// SAFETY: `no_mangle` exports the stable C symbol `aux_engine_contract_version`.
+// The function reads no pointers.
+#[unsafe(no_mangle)]
+pub const extern "C" fn aux_engine_contract_version() -> u16 {
+    ae_embed::host::CONTRACT_VERSION
+}
+
+#[must_use]
+// SAFETY: `no_mangle` exports the stable C symbol `aux_engine_host_roundtrip`.
+// Every pointer is checked before it is read or written, the frame buffer is a
+// local `Vec` that outlives the borrow, and failures return a status code.
+#[unsafe(no_mangle)]
+pub extern "C" fn aux_engine_host_roundtrip(
+    out: *mut u8,
+    capacity: usize,
+    out_len: *mut usize,
+) -> i32 {
+    host_roundtrip(out, capacity, out_len)
 }
 
 #[must_use]
@@ -81,6 +108,106 @@ fn eval_expression(
         return stored;
     }
     write_bytes(out, value.as_bytes())
+}
+
+const ROUNDTRIP_HTML: &str =
+    "<!doctype html><html><body><h1>abi</h1><script>window.n = 1 + 2;</script></body></html>";
+
+fn host_roundtrip(out: *mut u8, capacity: usize, out_len: *mut usize) -> i32 {
+    use ae_embed::host::{
+        ColourSpace, DamageRect, FrameDesc, Host, HostConfig, NavigateRequest, PixelExtent,
+        StepClock, SubmitOutcome, SurfaceDescriptor, ViewportPoints,
+    };
+    use ae_embed::sdk::PartitionSpec;
+
+    if out_len.is_null() {
+        return AUX_ENGINE_NULL_POINTER;
+    }
+    if capacity > 0 && out.is_null() {
+        return AUX_ENGINE_NULL_POINTER;
+    }
+    let Ok(mut host) = Host::with_clock(HostConfig::default(), Box::new(StepClock::new(10))) else {
+        return store_and(out_len, 0, AUX_ENGINE_CONTRACT_ERROR);
+    };
+    let summary = (|| -> Result<String, ()> {
+        let partition = host
+            .partition(PartitionSpec::ephemeral("abi"))
+            .map_err(|_| ())?;
+        let view = host.create_view(partition, None).map_err(|_| ())?;
+        let descriptor = SurfaceDescriptor::new(
+            1.0,
+            ViewportPoints::new(64.0, 48.0),
+            PixelExtent::new(64, 48),
+            ColourSpace::Srgb,
+            true,
+        );
+        let surface = host.bind_surface(view, descriptor).map_err(|_| ())?;
+        host.navigate(
+            view,
+            NavigateRequest {
+                url: "https://abi.example/".to_owned(),
+                same_document: false,
+                replace: false,
+            },
+            Some(ROUNDTRIP_HTML),
+        )
+        .map_err(|_| ())?;
+        let mut resolve = |_src: &str| None;
+        host.run_scripts(view, &mut resolve).map_err(|_| ())?;
+        let value = host.evaluate_now(view, "window.n").map_err(|_| ())?;
+        let document = host
+            .committed_document(view)
+            .map_err(|_| ())?
+            .unwrap_or_default();
+        let bytes = vec![0_u8; 64 * 48 * 4];
+        let damage = [DamageRect::new(0, 0, 64, 48)];
+        let frame = FrameDesc::new(document, surface, 1, &bytes)
+            .extent(64, 48, 64 * 4)
+            .damage(&damage);
+        let lease = match host.submit_frame(view, &frame).map_err(|_| ())? {
+            SubmitOutcome::Accepted(lease) => lease,
+            SubmitOutcome::Coalesced { .. } => return Err(()),
+        };
+        host.present_frame(view, lease.frame()).map_err(|_| ())?;
+        host.release_frame(view, lease).map_err(|_| ())?;
+        let stale = host
+            .resize_surface(
+                view,
+                SurfaceDescriptor::new(
+                    1.0,
+                    ViewportPoints::new(64.0, 48.0),
+                    PixelExtent::new(64, 48),
+                    ColourSpace::Srgb,
+                    true,
+                ),
+            )
+            .map_err(|_| ())?;
+        let late = FrameDesc::new(document, surface, 2, &bytes)
+            .extent(64, 48, 64 * 4)
+            .damage(&damage);
+        let stale_rejected = host.submit_frame(view, &late).is_err();
+        let _ = stale;
+        host.close_view(view).map_err(|_| ())?;
+        let revoked = host.submit_frame(view, &late).is_err();
+        Ok(format!(
+            "{{\"contract\":{},\"value\":\"{value}\",\"stale_rejected\":{stale_rejected},\"revoked\":{revoked}}}",
+            ae_embed::host::CONTRACT_VERSION
+        ))
+    })();
+    let Ok(summary) = summary else {
+        return store_and(out_len, 0, AUX_ENGINE_CONTRACT_ERROR);
+    };
+    if summary.len() > capacity {
+        return store_and(out_len, summary.len(), AUX_ENGINE_TRUNCATED);
+    }
+    if summary.len() > max_slice_len() {
+        return store_and(out_len, 0, AUX_ENGINE_INVALID_LENGTH);
+    }
+    let stored = store_len(out_len, summary.len());
+    if stored != AUX_ENGINE_OK {
+        return stored;
+    }
+    write_bytes(out, summary.as_bytes())
 }
 
 fn store_and(slot: *mut usize, value: usize, status: i32) -> i32 {

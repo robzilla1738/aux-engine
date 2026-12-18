@@ -1,0 +1,14 @@
+detector self-tests:
+  ok  frozen_page@good: result=pass (expected pass)
+  ok  frozen_page@stretched: result=fail (expected fail)
+  ok  early_exit@good: result=pass (expected pass)
+  ok  early_exit@short: result=fail (expected fail)
+  ok  stale_frame@good: result=pass (expected pass)
+  ok  stale_frame@ignored: result=fail (expected fail)
+  ok  ignored_input@good: result=pass (expected pass)
+  ok  ignored_input@ignored: result=fail (expected fail)
+  ok  duplicate_commit@good: result=pass (expected pass)
+  ok  duplicate_commit@dup: result=fail (expected fail)
+  ok  duplicate_present@good: result=pass (expected pass)
+  ok  duplicate_present@dup: result=fail (expected fail)
+self-test ok detectors

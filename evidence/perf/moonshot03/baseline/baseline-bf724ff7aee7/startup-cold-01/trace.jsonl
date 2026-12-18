@@ -1,0 +1,21 @@
+{"reason":"site-lock","host_pid":56158,"renderer_pid":56165,"schema":"aux-engine/moonshot03-trace/1","seq":1,"t_ns":2,"node":"Q","kind":"spawn","host":"preview"}
+{"commit":"bf724ff7aee70f3e89383fc40b6f97d4cab926b4","toolchain":"rustc 1.99.0","rune_pin":"4c14c01bdb1f54414f6956e2702d1a62677fbc49","display":"900x620","refresh_hz":120,"profile":"local-fixture-origin","schema":"aux-engine/moonshot03-trace/1","seq":2,"t_ns":4000,"node":"Q","kind":"baseline","host":"preview"}
+{"view":"view-1.1","nav":1,"cycle":1,"scale":2.0,"schema":"aux-engine/moonshot03-trace/1","seq":3,"t_ns":355000,"node":"Q","kind":"attach","host":"preview"}
+{"rss_kb":6288,"source":"ps-parent","host_pid":56158,"renderer_pid":56165,"schema":"aux-engine/moonshot03-trace/1","seq":4,"t_ns":2811292,"node":"Q","kind":"memory","host":"preview"}
+{"tree_percent":57.8158,"window_seconds":0.1,"host_pid":56158,"renderer_pid":56165,"schema":"aux-engine/moonshot03-trace/1","seq":5,"t_ns":2811292,"node":"Q","kind":"cpu","host":"preview"}
+{"rss_kb":66672,"source":"ps-parent","host_pid":56158,"renderer_pid":56165,"schema":"aux-engine/moonshot03-trace/1","seq":6,"t_ns":141181750,"node":"Q","kind":"memory","host":"preview"}
+{"tree_percent":59.8476,"window_seconds":0.1,"host_pid":56158,"renderer_pid":56165,"schema":"aux-engine/moonshot03-trace/1","seq":7,"t_ns":141181750,"node":"Q","kind":"cpu","host":"preview"}
+{"rss_kb":96208,"source":"ps-parent","host_pid":56158,"renderer_pid":56165,"schema":"aux-engine/moonshot03-trace/1","seq":8,"t_ns":286866083,"node":"Q","kind":"memory","host":"preview"}
+{"tree_percent":61.7774,"window_seconds":0.1,"host_pid":56158,"renderer_pid":56165,"schema":"aux-engine/moonshot03-trace/1","seq":9,"t_ns":286866083,"node":"Q","kind":"cpu","host":"preview"}
+{"view":"view-1.1","nav":1,"bytes":2232000,"copies":2,"outcome":"full","damage":{"x":0,"y":0,"w":900,"h":620},"schema":"aux-engine/moonshot03-trace/1","seq":10,"t_ns":356759000,"node":"Q","kind":"frame_presented","host":"preview"}
+{"view":"view-1.1","nav":1,"status":200,"same_document":false,"schema":"aux-engine/moonshot03-trace/1","seq":11,"t_ns":421515000,"node":"Q","kind":"nav_committed","host":"preview"}
+{"rss_kb":137600,"source":"ps-parent","host_pid":56158,"renderer_pid":56165,"schema":"aux-engine/moonshot03-trace/1","seq":12,"t_ns":443826500,"node":"Q","kind":"memory","host":"preview"}
+{"tree_percent":85.3212,"window_seconds":0.1,"host_pid":56158,"renderer_pid":56165,"schema":"aux-engine/moonshot03-trace/1","seq":13,"t_ns":443826500,"node":"Q","kind":"cpu","host":"preview"}
+{"rss_kb":201712,"source":"ps-parent","host_pid":56158,"renderer_pid":56165,"schema":"aux-engine/moonshot03-trace/1","seq":14,"t_ns":584471500,"node":"Q","kind":"memory","host":"preview"}
+{"tree_percent":65.6834,"window_seconds":0.1,"host_pid":56158,"renderer_pid":56165,"schema":"aux-engine/moonshot03-trace/1","seq":15,"t_ns":584471500,"node":"Q","kind":"cpu","host":"preview"}
+{"view":"view-1.1","nav":1,"bytes":2232000,"copies":2,"outcome":"full","damage":{"x":0,"y":0,"w":900,"h":620},"schema":"aux-engine/moonshot03-trace/1","seq":16,"t_ns":613236000,"node":"Q","kind":"frame_presented","host":"preview"}
+{"rss_kb":196720,"source":"ps-parent","host_pid":56158,"renderer_pid":56165,"schema":"aux-engine/moonshot03-trace/1","seq":17,"t_ns":733092792,"node":"Q","kind":"memory","host":"preview"}
+{"tree_percent":51.7138,"window_seconds":0.1,"host_pid":56158,"renderer_pid":56165,"schema":"aux-engine/moonshot03-trace/1","seq":18,"t_ns":733092792,"node":"Q","kind":"cpu","host":"preview"}
+{"view":"view-1.1","nav":1,"reason":"timeout","schema":"aux-engine/moonshot03-trace/1","seq":19,"t_ns":766503000,"node":"Q","kind":"detach","host":"preview"}
+{"rss_kb":197088,"source":"ps-parent","host_pid":56158,"renderer_pid":56165,"schema":"aux-engine/moonshot03-trace/1","seq":20,"t_ns":874529333,"node":"Q","kind":"memory","host":"preview"}
+{"tree_percent":56.5625,"window_seconds":0.1,"host_pid":56158,"renderer_pid":56165,"schema":"aux-engine/moonshot03-trace/1","seq":21,"t_ns":874529333,"node":"Q","kind":"cpu","host":"preview"}

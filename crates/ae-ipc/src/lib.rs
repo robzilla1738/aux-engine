@@ -2,11 +2,20 @@
 //!
 //! Tier 1 crate: permits a single audited `unsafe` block to adopt the validated
 //! inherited file descriptor passed by `ae-sandbox`.
+//!
+//! Every wait is bounded and no read is ever destructive on a deadline. A
+//! [`Wire`] accumulates bytes until a whole frame is present, so
+//! [`KernelChannel::recv_within`] can expire mid-frame and a later call resumes
+//! at exactly the same place. [`RendererChannel::try_recv`] uses the same
+//! property for cancellation pumping: it never consumes half a frame, and it
+//! needs no `MSG_PEEK` (not stable on `std`).
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
+use std::time::Duration;
 
 use ae_ipc_schema::{
     KernelToRenderer, MAX_MESSAGE_BYTES, RendererToKernel, WireError, decode_kernel_message,
@@ -19,6 +28,13 @@ pub const INHERITED_IPC_ENV: &str = "AE_IPC_FD";
 /// Fixed file descriptor index reserved for the child side of the kernel IPC channel.
 pub const INHERITED_IPC_FD: i32 = 3;
 
+/// Bytes read from the socket per `read` call while accumulating a frame.
+const READ_CHUNK: usize = 64 * 1024;
+
+/// Read deadline used for a non-blocking probe. `std` rejects a zero timeout on
+/// macOS, so a probe is one microsecond rather than zero.
+pub const PROBE_DEADLINE: Duration = Duration::from_micros(1);
+
 /// Errors returned by framed IPC channel operations.
 #[derive(Debug)]
 pub enum IpcError {
@@ -28,6 +44,10 @@ pub enum IpcError {
     Wire(WireError),
     /// Inherited IPC environment variable was missing or invalid.
     InvalidInheritedFd,
+    /// The deadline expired with no new bytes. Any partial frame is retained.
+    Timeout,
+    /// The peer closed the channel.
+    Closed,
 }
 
 impl fmt::Display for IpcError {
@@ -36,6 +56,8 @@ impl fmt::Display for IpcError {
             Self::Io(err) => write!(f, "IPC I/O error: {err}"),
             Self::Wire(err) => write!(f, "IPC wire error: {err}"),
             Self::InvalidInheritedFd => f.write_str("missing or invalid inherited IPC descriptor"),
+            Self::Timeout => f.write_str("IPC deadline expired"),
+            Self::Closed => f.write_str("IPC peer closed the channel"),
         }
     }
 }
@@ -45,13 +67,28 @@ impl std::error::Error for IpcError {
         match self {
             Self::Io(err) => Some(err),
             Self::Wire(err) => Some(err),
-            Self::InvalidInheritedFd => None,
+            Self::InvalidInheritedFd | Self::Timeout | Self::Closed => None,
         }
     }
 }
 
 impl From<io::Error> for IpcError {
     fn from(err: io::Error) -> Self {
+        if matches!(
+            err.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+        ) {
+            return Self::Timeout;
+        }
+        if err.kind() == io::ErrorKind::UnexpectedEof {
+            return Self::Closed;
+        }
+        // macOS reports `EINVAL` from `read` on a connected `AF_UNIX` stream once
+        // the peer is gone and a read timeout is set; treat it as closure rather
+        // than as a transport fault the caller has to special-case.
+        if err.kind() == io::ErrorKind::InvalidInput {
+            return Self::Closed;
+        }
         Self::Io(err)
     }
 }
@@ -62,16 +99,137 @@ impl From<WireError> for IpcError {
     }
 }
 
+/// Framed byte transport with a retained partial frame.
+#[derive(Debug)]
+struct Wire {
+    stream: UnixStream,
+    buffered: Vec<u8>,
+    /// Offset of the first byte of the next frame header. Everything before it
+    /// has already been returned to the caller.
+    consumed: usize,
+}
+
+impl Wire {
+    fn new(stream: UnixStream) -> Self {
+        Self {
+            stream,
+            buffered: Vec::new(),
+            consumed: 0,
+        }
+    }
+
+    fn set_deadline(&self, deadline: Option<Duration>) -> Result<(), IpcError> {
+        self.stream.set_read_timeout(deadline)?;
+        self.stream.set_write_timeout(deadline)?;
+        Ok(())
+    }
+
+    fn set_read_deadline(&self, deadline: Option<Duration>) -> Result<(), IpcError> {
+        self.stream.set_read_timeout(deadline)?;
+        Ok(())
+    }
+
+    fn write_frame(&mut self, payload: &[u8]) -> Result<(), IpcError> {
+        if payload.len() > MAX_MESSAGE_BYTES {
+            return Err(IpcError::Wire(WireError::FrameTooLarge));
+        }
+        let len =
+            u32::try_from(payload.len()).map_err(|_| IpcError::Wire(WireError::FrameTooLarge))?;
+        self.stream.write_all(&len.to_le_bytes())?;
+        self.stream.write_all(payload)?;
+        self.stream.flush()?;
+        Ok(())
+    }
+
+    /// Length of the next frame once its 4-byte header is complete.
+    fn pending_length(&self) -> Result<Option<usize>, IpcError> {
+        let available = self.buffered.len().saturating_sub(self.consumed);
+        if available < 4 {
+            return Ok(None);
+        }
+        let len = u32::from_le_bytes([
+            self.buffered[self.consumed],
+            self.buffered[self.consumed + 1],
+            self.buffered[self.consumed + 2],
+            self.buffered[self.consumed + 3],
+        ]) as usize;
+        if len > MAX_MESSAGE_BYTES {
+            #[allow(clippy::print_stderr)]
+            if std::env::var_os("AUX_IPC_TRACE").is_some() {
+                eprintln!(
+                    "bogus frame length {len} at consumed {} of {}",
+                    self.consumed,
+                    self.buffered.len()
+                );
+            }
+            return Err(IpcError::Wire(WireError::FrameTooLarge));
+        }
+        Ok(Some(len))
+    }
+
+    fn has_complete_frame(&self) -> bool {
+        match self.pending_length() {
+            Ok(Some(len)) => self.buffered.len().saturating_sub(self.consumed) >= len + 4,
+            _ => false,
+        }
+    }
+
+    /// Reads one frame, accumulating across calls. `deadline` of `None` blocks.
+    fn read_frame(&mut self, deadline: Option<Duration>) -> Result<Vec<u8>, IpcError> {
+        self.set_read_deadline(deadline)?;
+        loop {
+            if self.has_complete_frame() {
+                let Some(len) = self.pending_length()? else {
+                    continue;
+                };
+                let start = self.consumed + 4;
+                let end = start.saturating_add(len);
+                let payload = self
+                    .buffered
+                    .get(start..end)
+                    .ok_or_else(|| IpcError::Io(io::Error::from(io::ErrorKind::UnexpectedEof)))?;
+                let frame = payload.to_vec();
+                self.consumed = end;
+                if self.consumed == self.buffered.len() {
+                    self.buffered.clear();
+                    self.consumed = 0;
+                }
+                return Ok(frame);
+            }
+            if self.buffered.len() > MAX_MESSAGE_BYTES + 4 {
+                return Err(IpcError::Wire(WireError::FrameTooLarge));
+            }
+            // 64 KiB stays below the 16 KiB stack-array lint threshold only when
+            // boxed, and one allocation per wakeup is cheaper than a 64 KiB
+            // stack frame.
+            let mut chunk = vec![0_u8; READ_CHUNK];
+            match self.stream.read(&mut chunk) {
+                Ok(0) => return Err(IpcError::Closed),
+                Ok(count) => match chunk.get(..count) {
+                    Some(bytes) => {
+                        self.buffered.extend_from_slice(bytes);
+                    }
+                    None => return Err(IpcError::Closed),
+                },
+                Err(err) => {
+                    let error = IpcError::from(err);
+                    return Err(error);
+                }
+            }
+        }
+    }
+}
+
 /// Kernel endpoint communicating with a single sandboxed renderer process.
 #[derive(Debug)]
 pub struct KernelChannel {
-    stream: UnixStream,
+    wire: Wire,
 }
 
 /// Renderer endpoint communicating with the trusted browser kernel.
 #[derive(Debug)]
 pub struct RendererChannel {
-    stream: UnixStream,
+    wire: Wire,
 }
 
 /// Creates a connected `(KernelChannel, RendererChannel)` pair over a Unix socket pair.
@@ -82,10 +240,10 @@ pub fn channel_pair() -> Result<(KernelChannel, RendererChannel), IpcError> {
     let (kernel_stream, renderer_stream) = UnixStream::pair()?;
     Ok((
         KernelChannel {
-            stream: kernel_stream,
+            wire: Wire::new(kernel_stream),
         },
         RendererChannel {
-            stream: renderer_stream,
+            wire: Wire::new(renderer_stream),
         },
     ))
 }
@@ -93,8 +251,20 @@ pub fn channel_pair() -> Result<(KernelChannel, RendererChannel), IpcError> {
 impl KernelChannel {
     /// Wraps an already-connected Unix stream as the kernel side.
     #[must_use]
-    pub const fn from_stream(stream: UnixStream) -> Self {
-        Self { stream }
+    pub fn from_stream(stream: UnixStream) -> Self {
+        Self {
+            wire: Wire::new(stream),
+        }
+    }
+
+    /// Bounds every subsequent read and write.
+    ///
+    /// A `None` deadline restores blocking operation.
+    ///
+    /// # Errors
+    /// Returns [`IpcError::Io`] if the OS rejects the socket option.
+    pub fn set_deadline(&self, deadline: Option<Duration>) -> Result<(), IpcError> {
+        self.wire.set_deadline(deadline)
     }
 
     /// Sends a typed [`KernelToRenderer`] message.
@@ -103,7 +273,7 @@ impl KernelChannel {
     /// Returns [`IpcError`] on encoding or socket write failure.
     pub fn send(&mut self, msg: &KernelToRenderer) -> Result<(), IpcError> {
         let payload = encode_kernel_message(msg)?;
-        write_frame(&mut self.stream, &payload)
+        self.wire.write_frame(&payload)
     }
 
     /// Receives and validates the next [`RendererToKernel`] message.
@@ -111,7 +281,33 @@ impl KernelChannel {
     /// # Errors
     /// Returns [`IpcError`] on EOF, oversized frame, or malformed wire payload.
     pub fn recv(&mut self) -> Result<RendererToKernel, IpcError> {
-        let payload = read_frame(&mut self.stream)?;
+        let payload = self.wire.read_frame(None)?;
+        Ok(decode_renderer_message(&payload)?)
+    }
+
+    /// Sends an already-encoded frame.
+    ///
+    /// # Errors
+    /// Returns [`IpcError`] on socket write failure or an oversized payload.
+    pub fn send_raw(&mut self, payload: &[u8]) -> Result<(), IpcError> {
+        self.wire.write_frame(payload)
+    }
+
+    /// Receives the next frame without decoding it.
+    ///
+    /// # Errors
+    /// Returns [`IpcError`] on EOF or an oversized frame.
+    pub fn recv_raw(&mut self) -> Result<Vec<u8>, IpcError> {
+        self.wire.read_frame(None)
+    }
+
+    /// Receives the next message, giving up after `deadline`.
+    ///
+    /// # Errors
+    /// Returns [`IpcError::Timeout`] when the deadline expires. Bytes already
+    /// read are retained, so a later call resumes the same frame.
+    pub fn recv_within(&mut self, deadline: Duration) -> Result<RendererToKernel, IpcError> {
+        let payload = self.wire.read_frame(Some(deadline))?;
         Ok(decode_renderer_message(&payload)?)
     }
 }
@@ -136,8 +332,9 @@ impl RendererChannel {
         #[allow(unsafe_code)]
         let owned = unsafe { OwnedFd::from_raw_fd(fd) };
 
-        let stream = UnixStream::from(owned);
-        Ok(Self { stream })
+        Ok(Self {
+            wire: Wire::new(UnixStream::from(owned)),
+        })
     }
 
     /// Sends a typed [`RendererToKernel`] message.
@@ -146,7 +343,7 @@ impl RendererChannel {
     /// Returns [`IpcError`] on encoding or socket write failure.
     pub fn send(&mut self, msg: &RendererToKernel) -> Result<(), IpcError> {
         let payload = encode_renderer_message(msg)?;
-        write_frame(&mut self.stream, &payload)
+        self.wire.write_frame(&payload)
     }
 
     /// Receives and validates the next [`KernelToRenderer`] message.
@@ -154,39 +351,63 @@ impl RendererChannel {
     /// # Errors
     /// Returns [`IpcError`] on EOF, oversized frame, or malformed wire payload.
     pub fn recv(&mut self) -> Result<KernelToRenderer, IpcError> {
-        let payload = read_frame(&mut self.stream)?;
+        let payload = self.wire.read_frame(None)?;
         Ok(decode_kernel_message(&payload)?)
     }
+
+    /// Sends an already-encoded frame (used when the wire version is chosen at
+    /// runtime, e.g. for a legacy peer that never negotiates).
+    ///
+    /// # Errors
+    /// Returns [`IpcError`] on socket write failure or an oversized payload.
+    pub fn send_raw(&mut self, payload: &[u8]) -> Result<(), IpcError> {
+        self.wire.write_frame(payload)
+    }
+
+    /// Receives the next frame without decoding it.
+    ///
+    /// # Errors
+    /// Returns [`IpcError`] on EOF or an oversized frame.
+    pub fn recv_raw(&mut self) -> Result<Vec<u8>, IpcError> {
+        self.wire.read_frame(None)
+    }
+
+    /// Receives the next message if one is already available.
+    ///
+    /// Returns `Ok(None)` when nothing is buffered and nothing is readable right
+    /// now. A partially received frame is retained, so the next call continues
+    /// it instead of restarting.
+    ///
+    /// # Errors
+    /// Returns [`IpcError`] on EOF or a malformed frame.
+    pub fn try_recv(&mut self) -> Result<Option<KernelToRenderer>, IpcError> {
+        if self.wire.has_complete_frame() {
+            let payload = self.wire.read_frame(None)?;
+            return Ok(Some(decode_kernel_message(&payload)?));
+        }
+        match self.wire.read_frame(Some(PROBE_DEADLINE)) {
+            Ok(payload) => Ok(Some(decode_kernel_message(&payload)?)),
+            Err(IpcError::Timeout) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Bounds every subsequent read and write.
+    ///
+    /// # Errors
+    /// Returns [`IpcError::Io`] if the OS rejects the socket option.
+    pub fn set_deadline(&self, deadline: Option<Duration>) -> Result<(), IpcError> {
+        self.wire.set_deadline(deadline)
+    }
 }
 
-fn write_frame(stream: &mut UnixStream, payload: &[u8]) -> Result<(), IpcError> {
-    if payload.len() > MAX_MESSAGE_BYTES {
-        return Err(IpcError::Wire(WireError::FrameTooLarge));
-    }
-    let len = u32::try_from(payload.len()).map_err(|_| IpcError::Wire(WireError::FrameTooLarge))?;
-    stream.write_all(&len.to_le_bytes())?;
-    stream.write_all(payload)?;
-    stream.flush()?;
-    Ok(())
-}
-
-fn read_frame(stream: &mut UnixStream) -> Result<Vec<u8>, IpcError> {
-    let mut header = [0_u8; 4];
-    stream.read_exact(&mut header)?;
-    let len = u32::from_le_bytes(header) as usize;
-    if len > MAX_MESSAGE_BYTES {
-        return Err(IpcError::Wire(WireError::FrameTooLarge));
-    }
-    let mut payload = vec![0_u8; len];
-    stream.read_exact(&mut payload)?;
-    Ok(payload)
-}
+/// Preserves declaration order for callers that need a FIFO of pending commands.
+pub type PendingCommands = VecDeque<KernelToRenderer>;
 
 #[cfg(test)]
 mod tests {
-    use ae_ipc_schema::PROTOCOL_VERSION;
-
     use super::*;
+    use ae_ipc_schema::{PROTOCOL_VERSION, ViewId};
 
     #[test]
     fn exchanges_typed_messages_over_socket_pair() -> Result<(), Box<dyn std::error::Error>> {
@@ -216,6 +437,79 @@ mod tests {
                 sandbox_enforced: true,
             }
         );
+        Ok(())
+    }
+
+    #[test]
+    fn deadline_separates_silence_from_closure() -> Result<(), Box<dyn std::error::Error>> {
+        let (mut kernel, renderer) = channel_pair()?;
+        assert!(matches!(
+            kernel.recv_within(Duration::from_millis(30)),
+            Err(IpcError::Timeout)
+        ));
+        drop(renderer);
+        assert!(matches!(
+            kernel.recv_within(Duration::from_millis(30)),
+            Err(IpcError::Closed)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_partial_frame_survives_a_deadline() -> Result<(), Box<dyn std::error::Error>> {
+        let (mut kernel, renderer) = channel_pair()?;
+        let view = ViewId::new(1).ok_or("view")?;
+        let frame = ae_ipc_schema::FrameSeq::new(1).ok_or("frame")?;
+        // A full-size chunk is larger than one socket read (64 KiB) and larger
+        // than the socket buffer, so the writer must run while the reader
+        // expires mid-frame. Nothing may be lost.
+        let payload = vec![3; ae_ipc_schema::MAX_CHUNK_BYTES];
+        let writer = std::thread::spawn(move || -> Result<RendererChannel, IpcError> {
+            let mut renderer = renderer;
+            renderer.send(&RendererToKernel::FrameChunk {
+                view,
+                frame,
+                index: 0,
+                bytes: payload,
+            })?;
+            Ok(renderer)
+        });
+        let first = kernel.recv_within(Duration::from_millis(1));
+        let message = match first {
+            Ok(message) => message,
+            Err(IpcError::Timeout) => kernel.recv()?,
+            Err(err) => return Err(err.into()),
+        };
+        // Join after the frame has been drained: the writer is still inside
+        // `write_all` while the frame exceeds the socket buffer, so joining
+        // first can deadlock on a partial read.
+        let mut renderer = writer.join().map_err(|_| "writer panicked")??;
+        match message {
+            RendererToKernel::FrameChunk { bytes, .. } => {
+                assert_eq!(bytes.len(), ae_ipc_schema::MAX_CHUNK_BYTES);
+                assert!(bytes.iter().all(|byte| *byte == 3));
+            }
+            other => return Err(format!("unexpected {other:?}").into()),
+        }
+        // The channel stays usable for the next frame.
+        renderer.send(&RendererToKernel::Pong { nonce: 1 })?;
+        assert_eq!(kernel.recv()?, RendererToKernel::Pong { nonce: 1 });
+        Ok(())
+    }
+
+    #[test]
+    fn try_recv_reports_none_without_consuming() -> Result<(), Box<dyn std::error::Error>> {
+        let (mut kernel, mut renderer) = channel_pair()?;
+        assert!(renderer.try_recv()?.is_none());
+        kernel.send(&KernelToRenderer::Ping { nonce: 4 })?;
+        let mut seen = None;
+        for _ in 0..50 {
+            if let Some(msg) = renderer.try_recv()? {
+                seen = Some(msg);
+                break;
+            }
+        }
+        assert_eq!(seen, Some(KernelToRenderer::Ping { nonce: 4 }));
         Ok(())
     }
 }

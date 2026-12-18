@@ -115,6 +115,34 @@ impl Rect {
         point.x >= self.x0 && point.x < self.x1 && point.y >= self.y0 && point.y < self.y1
     }
 
+    /// Snaps both axes of the rectangle onto the device pixel grid.
+    ///
+    /// Axis-aligned boxes that carry a flat paint (backgrounds, border and
+    /// outline rectangles, gradient boxes) are not antialiased by browsers: the
+    /// layout box edges move to the nearest device pixel boundary, halves round
+    /// toward the larger coordinate (`floor(edge + 0.5)`), and the box then
+    /// covers whole pixels only. That keeps two stacked or abutting boxes from
+    /// disagreeing about a shared partial row, and it is what makes a
+    /// translucent color paint exactly like its pre-composited opaque
+    /// equivalent. Filled vector paths and rounded corners keep the analytic
+    /// coverage path instead.
+    ///
+    /// A non-empty axis never collapses: when both edges round onto the same
+    /// boundary the far edge is pushed one pixel past the near edge, so a
+    /// sub-pixel border or a squeezed box still paints a pixel row/column
+    /// instead of vanishing. Adjacent boxes that share an edge round it
+    /// identically, so snapping introduces no seam between them.
+    ///
+    /// Spec: CSS Backgrounds 3 §2.4 (the background is painted over the
+    /// padding box, whose device-pixel edges are snapped); CSS 2.2 §17.5.1
+    /// (touching table cell edges tile the table layer).
+    #[must_use]
+    pub fn pixel_snap(self) -> Self {
+        let (x0, x1) = snap_axis(self.x0, self.x1);
+        let (y0, y1) = snap_axis(self.y0, self.y1);
+        Self { x0, y0, x1, y1 }
+    }
+
     /// Integer pixel bounding box for conservative rasterization.
     #[must_use]
     pub fn pixel_bounds(self, width: u32, height: u32) -> Option<(u32, u32, u32, u32)> {
@@ -139,6 +167,17 @@ impl Rect {
 #[allow(clippy::cast_precision_loss)]
 pub(crate) fn exact_u32_to_f32(value: u32) -> f32 {
     value as f32
+}
+
+/// Snaps one axis of a box onto pixel boundaries. See [`Rect::pixel_snap`].
+#[inline]
+fn snap_axis(edge0: f32, edge1: f32) -> (f32, f32) {
+    let start = (edge0 + 0.5).floor();
+    let mut end = (edge1 + 0.5).floor();
+    if end <= start && edge1 > edge0 {
+        end = start + 1.0;
+    }
+    (start, end)
 }
 
 /// Converts a nonnegative clipped float pixel coordinate to u32. Call sites clamp
@@ -293,5 +332,43 @@ impl AffineTransform {
         let x1 = p0.x.max(p1.x).max(p2.x).max(p3.x);
         let y1 = p0.y.max(p1.y).max(p2.y).max(p3.y);
         Rect { x0, y0, x1, y1 }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snapped(x0: f32, y0: f32, x1: f32, y1: f32) -> (f32, f32, f32, f32) {
+        let rect = Rect::new(x0, y0, x1, y1).unwrap_or_default();
+        let snapped = rect.pixel_snap();
+        (snapped.x0, snapped.y0, snapped.x1, snapped.y1)
+    }
+
+    /// Each edge rounds to its nearest pixel boundary; halves round toward the
+    /// larger coordinate. Whole-pixel edges are left exactly where they are.
+    #[test]
+    fn pixel_snap_rounds_every_edge_to_the_nearest_boundary() {
+        assert_eq!(snapped(0.4, 0.49, 9.6, 9.51), (0.0, 0.0, 10.0, 10.0));
+        assert_eq!(snapped(1.5, 2.5, 7.51, 8.49), (2.0, 3.0, 8.0, 8.0));
+        assert_eq!(snapped(3.0, 4.0, 5.0, 6.0), (3.0, 4.0, 5.0, 6.0));
+        assert_eq!(snapped(-2.4, -3.6, -1.0, -1.0), (-2.0, -4.0, -1.0, -1.0));
+    }
+
+    /// A non-empty axis that rounds onto one boundary still spans one pixel, so
+    /// a hairline border never disappears. An empty axis stays empty.
+    #[test]
+    fn pixel_snap_keeps_one_pixel_and_leaves_empty_axes_alone() {
+        assert_eq!(snapped(4.6, 0.0, 4.7, 1.0), (5.0, 0.0, 6.0, 1.0));
+        assert_eq!(snapped(4.1, 0.0, 4.4, 1.0), (4.0, 0.0, 5.0, 1.0));
+        assert_eq!(snapped(2.0, 0.0, 2.0, 1.0), (2.0, 0.0, 2.0, 1.0));
+    }
+
+    /// A shared fractional edge rounds identically from both sides, so snapped
+    /// neighbours tile without a gap or an overlap.
+    #[test]
+    fn pixel_snap_is_stable_across_abutting_boxes() {
+        assert_eq!(snapped(0.0, 0.0, 3.3, 1.0).2, snapped(3.3, 0.0, 6.0, 1.0).0);
+        assert_eq!(snapped(0.0, 0.0, 3.8, 1.0).2, snapped(3.8, 0.0, 6.0, 1.0).0);
     }
 }

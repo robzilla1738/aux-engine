@@ -1,0 +1,25 @@
+# Tab close, tab replace, and stale-generation rejection (b)(c)
+wait_idle 30000
+# Open a second tab, then close it: the closed view's handle is revoked.
+open_tab file:///Volumes/1TB/aux-engine/evidence/moonshot03/host-wiring/second.html
+wait_idle 30000
+assert_tab_count 2
+close_tab
+wait_idle 30000
+assert_tab_count 1
+# Resize twice: each resize mints a generation, so the first resize' frames
+# are stale by the time the second lands. The window must stay responsive.
+resize 900 620
+wait_ms 200
+resize 1000 700
+wait_idle 30000
+assert_visible_words_gte 2
+assert_host_clean
+# Navigation keeps working after both revocations.
+click_omnibox
+type file:///Volumes/1TB/aux-engine/evidence/moonshot03/host-wiring/second.html
+key Return
+wait_idle 30000
+assert_title second page
+assert_host_clean
+close

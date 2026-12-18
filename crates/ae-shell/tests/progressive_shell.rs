@@ -144,6 +144,12 @@ fn open_test_browser() -> Result<InteractiveBrowser, Box<dyn std::error::Error>>
     )?)
 }
 
+/// Waits for `CriticalReady`.
+///
+/// The deadline here is only a hang guard; the claims under test ("critical
+/// content arrives before the delayed subresources") are asserted against
+/// wall-clock separate from this wait, so a busy machine that needs longer than
+/// the old two seconds must not be able to fail them.
 fn wait_critical(
     nav: &ProgressiveNavigation,
     timeout: Duration,
@@ -234,7 +240,7 @@ fn commit_get(
         NetworkPolicy::default(),
         None,
     );
-    let ready = wait_critical(&prog, Duration::from_secs(2))?;
+    let ready = wait_critical(&prog, Duration::from_secs(10))?;
     assert_eq!(ready.token, token);
     let _ =
         browser.navigate_root_preloaded(&ready.final_url, &ready.html, &ready.preloaded_scripts)?;
@@ -314,7 +320,7 @@ fn progressive_shell_paints_early_stays_interactive_and_swaps_delayed_image_and_
     );
 
     // 1. CriticalReady arrives BEFORE the 380ms image/font and 2500ms async script.
-    let critical = wait_critical(&prog, Duration::from_secs(2))?;
+    let critical = wait_critical(&prog, Duration::from_secs(10))?;
     assert!(
         started.elapsed() < Duration::from_millis(350),
         "CriticalReady took {:?}, blocked on delayed subresources",
@@ -638,7 +644,7 @@ fn preloaded_commit_loads_minified_module_imports_and_dcl_scripts_while_skipping
         NetworkPolicy::default(),
         None,
     );
-    let ready = wait_critical(&prog, Duration::from_secs(2))?;
+    let ready = wait_critical(&prog, Duration::from_secs(10))?;
     let _ =
         browser.navigate_root_preloaded(&ready.final_url, &ready.html, &ready.preloaded_scripts)?;
     assert!(

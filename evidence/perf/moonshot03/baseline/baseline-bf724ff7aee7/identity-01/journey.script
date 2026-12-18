@@ -1,0 +1,7 @@
+wait_ms 300
+scroll_down 400
+wait_ms 400
+scroll_down 400
+wait_ms 400
+wait_ms 120
+close

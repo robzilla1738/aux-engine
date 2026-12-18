@@ -100,6 +100,85 @@ unsafe extern "C" {
     fn msg_f64_0(receiver: Id, selector: Sel) -> f64;
     #[link_name = "objc_msgSend"]
     fn msg_u16_1_usize(receiver: Id, selector: Sel, arg0: usize) -> u16;
+    #[link_name = "objc_msgSend"]
+    #[allow(clippy::too_many_arguments)]
+    fn msg_id_mouse_event(
+        receiver: Id,
+        selector: Sel,
+        event_type: usize,
+        location: NsPoint,
+        modifier_flags: usize,
+        timestamp: f64,
+        window_number: isize,
+        context: Id,
+        event_number: isize,
+        click_count: isize,
+        pressure: f32,
+    ) -> Id;
+    #[link_name = "objc_msgSend"]
+    #[allow(clippy::too_many_arguments)]
+    fn msg_id_key_event(
+        receiver: Id,
+        selector: Sel,
+        event_type: usize,
+        location: NsPoint,
+        modifier_flags: usize,
+        timestamp: f64,
+        window_number: isize,
+        context: Id,
+        characters: Id,
+        characters_ignoring_modifiers: Id,
+        is_repeat: u8,
+        key_code: u16,
+    ) -> Id;
+    #[link_name = "objc_msgSend"]
+    fn msg_void2_id_bool(receiver: Id, selector: Sel, arg0: Id, arg1: u8);
+    #[link_name = "objc_msgSend"]
+    fn msg_isize0(receiver: Id, selector: Sel) -> isize;
+}
+
+// SAFETY: `mach_task_self_` is a stable libSystem global holding the current
+// task's kernel port name. Reading it copies a `mach_port_t` (`u32`) that the
+// process owns for its whole lifetime and never releases.
+#[link(name = "System")]
+#[allow(unsafe_code)]
+unsafe extern "C" {
+    static mach_task_self_: u32;
+}
+
+// SAFETY: `task_info` is a stable libSystem MIG stub. Callers pass the current
+// task port from `mach_task_self_`, the `MACH_TASK_BASIC_INFO` flavor, a
+// writable `mach_task_basic_info` out-parameter, and a count initialised to
+// that struct's size in 32-bit words; `task_info` writes at most `count` words
+// and returns `KERN_SUCCESS` (0) on success.
+#[link(name = "System")]
+#[allow(unsafe_code)]
+unsafe extern "C" {
+    fn task_info(target_task: u32, flavor: i32, task_info_out: *mut i32, count: *mut u32) -> i32;
+}
+
+/// `MACH_TASK_BASIC_INFO`: the `task_info` flavor returning
+/// `mach_task_basic_info` for the calling task.
+const MACH_TASK_BASIC_INFO: i32 = 20;
+
+/// `task_info` success code.
+const KERN_SUCCESS: i32 = 0;
+
+/// `mach_task_basic_info`, exactly as libSystem defines it: three
+/// `mach_vm_size_t` (`u64`) followed by four `integer_t`/`time_value_t` words
+/// and the `policy_t`/`integer_t` tail.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct MachTaskBasicInfo {
+    pub(crate) _virtual_size: u64,
+    pub(crate) resident_size: u64,
+    pub(crate) resident_size_max: u64,
+    pub(crate) _user_time_seconds: i32,
+    pub(crate) _user_time_microseconds: i32,
+    pub(crate) _system_time_seconds: i32,
+    pub(crate) _system_time_microseconds: i32,
+    pub(crate) _policy: i32,
+    pub(crate) _suspend_count: i32,
 }
 
 // SAFETY: `NSApp` is a stable exported AppKit global holding the shared
@@ -472,4 +551,140 @@ pub(crate) fn release_object(object: Id) {
     if let Some(sel) = selector(c"release") {
         send_void0(object, sel);
     }
+}
+
+/// `NSEvent timestamp` source: `[[NSProcessInfo processInfo] systemUptime]`,
+/// the clock `NSEvent.timestamp` is expressed in.
+pub(crate) fn process_info_uptime() -> Option<f64> {
+    let info = send_id0(class(c"NSProcessInfo")?, selector(c"processInfo")?);
+    if info.is_null() {
+        return None;
+    }
+    Some(send_f64_0(info, selector(c"systemUptime")?))
+}
+
+/// Builds one `NSEvent` with
+/// `+mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:`
+/// in window coordinates.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn mouse_event(
+    event_class: Id,
+    selector: Sel,
+    event_type: usize,
+    location: NsPoint,
+    modifier_flags: usize,
+    timestamp: f64,
+    window_number: isize,
+    click_count: isize,
+) -> Id {
+    // SAFETY: `event_class` is the live `NSEvent` class and `selector` is
+    // `mouseEventWithType:location:...`, whose arm64 signature is exactly
+    // (NSUInteger, NSPoint, NSUInteger, NSTimeInterval, NSInteger, id,
+    // NSInteger, NSInteger, float) -> id. `NsPoint` is `#[repr(C)]` and passed
+    // by value in d0/d1, the integer arguments occupy x2..x7 and the float s0
+    // exactly as the Objective-C ABI requires; the context argument is null,
+    // which the initializer documents as "no graphics context".
+    #[allow(unsafe_code)]
+    unsafe {
+        msg_id_mouse_event(
+            event_class,
+            selector,
+            event_type,
+            location,
+            modifier_flags,
+            timestamp,
+            window_number,
+            std::ptr::null_mut(),
+            0,
+            click_count,
+            if click_count > 0 { 1.0_f32 } else { 0.0_f32 },
+        )
+    }
+}
+
+/// Builds one `NSEvent` with
+/// `+keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:`
+/// in window coordinates.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn key_event(
+    event_class: Id,
+    selector: Sel,
+    event_type: usize,
+    timestamp: f64,
+    window_number: isize,
+    characters: Id,
+    characters_ignoring_modifiers: Id,
+    key_code: u16,
+) -> Id {
+    // SAFETY: `event_class` is the live `NSEvent` class and `selector` is
+    // `keyEventWithType:location:...`, whose arm64 signature is exactly
+    // (NSUInteger, NSPoint, NSUInteger, NSTimeInterval, NSInteger, id, id, id,
+    // BOOL, unsigned short) -> id. Both string arguments are live `NSString`s
+    // the caller keeps alive across the call, `isARepeat` is NO, the location
+    // is the origin (key classification does not read it) and the context is
+    // null.
+    #[allow(unsafe_code)]
+    unsafe {
+        msg_id_key_event(
+            event_class,
+            selector,
+            event_type,
+            NsPoint { x: 0.0, y: 0.0 },
+            0,
+            timestamp,
+            window_number,
+            std::ptr::null_mut(),
+            characters,
+            characters_ignoring_modifiers,
+            0,
+            key_code,
+        )
+    }
+}
+
+/// `[NSApplication postEvent:atStart:]`.
+pub(crate) fn post_event(app: Id, selector: Sel, event: Id, at_start: bool) {
+    // SAFETY: `app` is the live shared `NSApplication`, `selector` is
+    // `postEvent:atStart:`, `event` is a live `NSEvent` this module owns at
+    // least one reference to for the whole call, and the second argument is a
+    // Darwin `BOOL`. AppKit retains the event for as long as it is queued.
+    #[allow(unsafe_code)]
+    unsafe {
+        msg_void2_id_bool(app, selector, event, u8::from(at_start));
+    }
+}
+
+pub(crate) fn send_isize0(receiver: Id, selector: Sel) -> isize {
+    // SAFETY: Call sites pass a live `NSEvent` or `NSScreen` object and a
+    // zero-argument selector returning `NSInteger` (`isize` on arm64 Darwin):
+    // `maximumFramesPerSecond`. The return is a plain integer, never a pointer.
+    #[allow(unsafe_code)]
+    unsafe {
+        msg_isize0(receiver, selector)
+    }
+}
+
+pub(crate) fn task_resident_memory() -> Option<MachTaskBasicInfo> {
+    let mut info = MachTaskBasicInfo::default();
+    let mut count =
+        u32::try_from(std::mem::size_of::<MachTaskBasicInfo>() / std::mem::size_of::<u32>())
+            .ok()?;
+    // SAFETY: `mach_task_self_` is the exported libSystem global port for this
+    // task; reading it copies the port name, which is never released.
+    #[allow(unsafe_code)]
+    let task = unsafe { mach_task_self_ };
+    // SAFETY: `task` is this task's port, the flavor matches the
+    // `MachTaskBasicInfo` layout exactly, `info` is a live writable local, and
+    // `count` is initialised to its size in 32-bit words. `task_info` writes
+    // only within those bounds.
+    #[allow(unsafe_code)]
+    let status = unsafe {
+        task_info(
+            task,
+            MACH_TASK_BASIC_INFO,
+            std::ptr::from_mut(&mut info).cast::<i32>(),
+            std::ptr::from_mut(&mut count),
+        )
+    };
+    (status == KERN_SUCCESS).then_some(info)
 }

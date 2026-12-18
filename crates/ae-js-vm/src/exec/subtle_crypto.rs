@@ -171,15 +171,34 @@ pub(crate) fn install<'gc>(
     function_proto: Gc<'gc, JsCell>,
     string_proto: Gc<'gc, JsCell>,
 ) -> Result<(), GcError> {
-    let crypto = ordinary(scope, object_proto)?;
+    // Web Crypto §5.1 and §5.2: `Crypto` and `SubtleCrypto` are
+    // `[Exposed=(Window,Worker)]` interfaces, so each has an interface object
+    // and a prototype object; `crypto` and `crypto.subtle` are the single
+    // `[SameObject]` instances and their `[[Prototype]]` is the prototype.
+    let crypto_proto = ordinary(scope, object_proto)?;
+    let subtle_proto = ordinary(scope, object_proto)?;
+    let crypto_ctor = def_interface(scope, "Crypto", crypto_proto, function_proto)?;
+    let subtle_ctor = def_interface(scope, "SubtleCrypto", subtle_proto, function_proto)?;
+    def_gc(scope, global, "Crypto", crypto_ctor, true, false, true)?;
+    def_gc(
+        scope,
+        global,
+        "SubtleCrypto",
+        subtle_ctor,
+        true,
+        false,
+        true,
+    )?;
+
+    let crypto = ordinary(scope, crypto_proto)?;
     scope.mutate_cell(crypto, |cell, _| cell.primitive_id = CRYPTO_BRAND)?;
     def_tag(scope, crypto, string_proto, "Crypto")?;
 
-    let subtle = ordinary(scope, object_proto)?;
+    let subtle = ordinary(scope, subtle_proto)?;
     scope.mutate_cell(subtle, |cell, _| cell.primitive_id = SUBTLE_BRAND)?;
     def_tag(scope, subtle, string_proto, "SubtleCrypto")?;
     let digest = make_fn(scope, "digest", 2, N_SUBTLE_DIGEST, function_proto, false)?;
-    def_gc(scope, subtle, "digest", digest, true, true, true)?;
+    def_gc(scope, subtle_proto, "digest", digest, true, true, true)?;
     let import_key = make_fn(
         scope,
         "importKey",
@@ -188,15 +207,23 @@ pub(crate) fn install<'gc>(
         function_proto,
         false,
     )?;
-    def_gc(scope, subtle, "importKey", import_key, true, true, true)?;
+    def_gc(
+        scope,
+        subtle_proto,
+        "importKey",
+        import_key,
+        true,
+        true,
+        true,
+    )?;
     let sign = make_fn(scope, "sign", 3, N_SUBTLE_SIGN, function_proto, false)?;
-    def_gc(scope, subtle, "sign", sign, true, true, true)?;
+    def_gc(scope, subtle_proto, "sign", sign, true, true, true)?;
     let verify = make_fn(scope, "verify", 4, N_SUBTLE_VERIFY, function_proto, false)?;
-    def_gc(scope, subtle, "verify", verify, true, true, true)?;
+    def_gc(scope, subtle_proto, "verify", verify, true, true, true)?;
     let encrypt = make_fn(scope, "encrypt", 3, N_SUBTLE_ENCRYPT, function_proto, false)?;
-    def_gc(scope, subtle, "encrypt", encrypt, true, true, true)?;
+    def_gc(scope, subtle_proto, "encrypt", encrypt, true, true, true)?;
     let decrypt = make_fn(scope, "decrypt", 3, N_SUBTLE_DECRYPT, function_proto, false)?;
-    def_gc(scope, subtle, "decrypt", decrypt, true, true, true)?;
+    def_gc(scope, subtle_proto, "decrypt", decrypt, true, true, true)?;
     let generate_key = make_fn(
         scope,
         "generateKey",
@@ -205,7 +232,15 @@ pub(crate) fn install<'gc>(
         function_proto,
         false,
     )?;
-    def_gc(scope, subtle, "generateKey", generate_key, true, true, true)?;
+    def_gc(
+        scope,
+        subtle_proto,
+        "generateKey",
+        generate_key,
+        true,
+        true,
+        true,
+    )?;
     let export_key = make_fn(
         scope,
         "exportKey",
@@ -214,7 +249,15 @@ pub(crate) fn install<'gc>(
         function_proto,
         false,
     )?;
-    def_gc(scope, subtle, "exportKey", export_key, true, true, true)?;
+    def_gc(
+        scope,
+        subtle_proto,
+        "exportKey",
+        export_key,
+        true,
+        true,
+        true,
+    )?;
     let wrap_key = make_fn(
         scope,
         "wrapKey",
@@ -223,7 +266,7 @@ pub(crate) fn install<'gc>(
         function_proto,
         false,
     )?;
-    def_gc(scope, subtle, "wrapKey", wrap_key, true, true, true)?;
+    def_gc(scope, subtle_proto, "wrapKey", wrap_key, true, true, true)?;
     let unwrap_key = make_fn(
         scope,
         "unwrapKey",
@@ -232,7 +275,15 @@ pub(crate) fn install<'gc>(
         function_proto,
         false,
     )?;
-    def_gc(scope, subtle, "unwrapKey", unwrap_key, true, true, true)?;
+    def_gc(
+        scope,
+        subtle_proto,
+        "unwrapKey",
+        unwrap_key,
+        true,
+        true,
+        true,
+    )?;
     let derive_bits = make_fn(
         scope,
         "deriveBits",
@@ -241,7 +292,15 @@ pub(crate) fn install<'gc>(
         function_proto,
         false,
     )?;
-    def_gc(scope, subtle, "deriveBits", derive_bits, true, true, true)?;
+    def_gc(
+        scope,
+        subtle_proto,
+        "deriveBits",
+        derive_bits,
+        true,
+        true,
+        true,
+    )?;
     let derive_key = make_fn(
         scope,
         "deriveKey",
@@ -250,7 +309,15 @@ pub(crate) fn install<'gc>(
         function_proto,
         false,
     )?;
-    def_gc(scope, subtle, "deriveKey", derive_key, true, true, true)?;
+    def_gc(
+        scope,
+        subtle_proto,
+        "deriveKey",
+        derive_key,
+        true,
+        true,
+        true,
+    )?;
 
     let random_values = make_fn(
         scope,
@@ -277,8 +344,16 @@ pub(crate) fn install<'gc>(
         function_proto,
         false,
     )?;
-    def_gc(scope, crypto, "randomUUID", random_uuid, true, true, true)?;
-    def_gc(scope, crypto, "subtle", subtle, true, true, true)?;
+    def_gc(
+        scope,
+        crypto_proto,
+        "randomUUID",
+        random_uuid,
+        true,
+        true,
+        true,
+    )?;
+    def_gc(scope, crypto_proto, "subtle", subtle, true, true, true)?;
     def_gc(scope, global, "crypto", crypto, true, true, true)?;
     Ok(())
 }
@@ -2076,6 +2151,31 @@ fn ordinary<'gc>(
     let cell = scope.alloc(JsCell::ordinary())?;
     scope.write_field(cell, |value| &value.proto, Some(proto))?;
     Ok(cell)
+}
+
+/// A Web IDL interface object for `Crypto`/`SubtleCrypto`.
+///
+/// Spec: WHATWG Web IDL §3.7.1: the interface object carries the non-writable,
+/// non-enumerable, non-configurable `prototype`, the prototype links back with
+/// its own `constructor`, and both throw `Illegal constructor` because every
+/// instance is host-created.
+fn def_interface<'gc>(
+    scope: &mut GcScope<'gc>,
+    name: &str,
+    proto: Gc<'gc, JsCell>,
+    function_proto: Gc<'gc, JsCell>,
+) -> Result<Gc<'gc, JsCell>, GcError> {
+    let ctor = make_fn(
+        scope,
+        name,
+        0,
+        crate::native::N_DOM_ILLEGAL_CTOR,
+        function_proto,
+        true,
+    )?;
+    def_gc(scope, ctor, "prototype", proto, false, false, false)?;
+    def_gc(scope, proto, "constructor", ctor, true, false, true)?;
+    Ok(ctor)
 }
 
 fn def_tag<'gc>(

@@ -25,6 +25,7 @@ ae-shell-headless = { path = "../ae-shell-headless" }
 ae-specgen.workspace = true
 ae-url.workspace = true
 ae-wasm.workspace = true
+ae-webidl.workspace = true
 
 [lints]
 workspace = true

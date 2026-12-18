@@ -586,6 +586,44 @@ mod tests {
     }
 
     #[test]
+    fn has_slotted_needs_ancestor_and_forward_sibling_invalidation() {
+        // Spec: CSS Shadow 1 §3.2.5 — `:has-slotted` is decided by the slot's
+        // assignment list, which is fed by the *host's* child list, so a mutation
+        // anywhere below the slot must restyle every ancestor. The bare form and both
+        // polarities (the functional argument, and `:not()` around either) derive the
+        // same directions.
+        for css in [
+            "slot:has-slotted { color: red; }",
+            "slot:not(:has-slotted) + p { color: red; }",
+            "slot:not(:has-slotted(div)) + p { color: red; }",
+            "slot:has-slotted(.item) ~ p { color: red; }",
+        ] {
+            let analysis = analyze(css);
+            assert!(analysis.uses_structural_pseudos, "{css}");
+            assert!(analysis.structural_change.ancestors, "{css}");
+            assert!(analysis.attribute_change.ancestors, "{css}");
+            assert!(analysis.structural_change.self_and_descendants, "{css}");
+        }
+        // The left compound's own `+` also needs forward sibling invalidation.
+        let analysis = analyze("slot:not(:has-slotted(div)) + p { color: red; }");
+        assert!(analysis.uses_sibling_combinators);
+        assert!(analysis.structural_change.following_siblings);
+        assert!(analysis.attribute_change.following_siblings);
+    }
+
+    #[test]
+    fn has_slotted_argument_dependencies_are_analyzed() {
+        // Spec: CSS Shadow 1 §3.2.5 with Selectors 4 §4.5 — the argument is matched
+        // against the slotted element, so its own subtree dependencies must reach the
+        // analysis too: `:has-slotted(:has(.x))` needs ancestor invalidation for `.x`
+        // as well.
+        let analysis = analyze("slot:has-slotted(:has(> .x)) { color: red; }");
+        assert!(analysis.uses_has);
+        assert!(analysis.attribute_change.ancestors);
+        assert!(analysis.structural_change.ancestors);
+    }
+
+    #[test]
     fn sibling_has_with_descendant_subject_marks_the_ancestor_climb() {
         // Spec: Selectors 4 §4.5 — when the sibling-relative subject can sit below the sibling
         // root, the anchor is a preceding sibling of an *ancestor* of the mutation, so target

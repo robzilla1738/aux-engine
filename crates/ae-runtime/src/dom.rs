@@ -501,22 +501,50 @@ const DOCUMENT_FRAGMENT_NODE: u16 = 11;
 /// Whether replacing `node`'s children (or data) with `text` can change any
 /// element's *computed style*, as opposed to only layout.
 ///
-/// Spec: Selectors Level 4 §13.1 — `:empty` is the only selector that depends
-/// on character data, and it ignores zero-length text nodes and comments.
+/// Spec: Selectors Level 4 §13.1 — `:empty` and `:has-slotted` are the selectors
+/// that depend on character data. `:empty` ignores zero-length text nodes and
+/// comments; `:has-slotted` (CSS Shadow 1 §3.2.5) does *not*, because it is
+/// defined over `assignedNodes()`, where even an empty text node is a slottable.
 /// Element children are matched by structural selectors (`:nth-child`,
-/// `:first-child`, sibling combinators, `:has()`), so removing them is a style
-/// change. Replacing one non-empty text run with another keeps `:empty` false
-/// and cannot affect selector matching, so it only dirties layout.
+/// `:first-child`, sibling combinators, `:has()`), so inserting or removing them
+/// is a style change. Replacing one non-empty text run with another keeps
+/// `:empty` false and cannot affect selector matching, so it only dirties layout
+/// — unless the node is a slottable, where its presence is itself observable.
 ///
 /// This classification is a pure optimization for the eager rendering-update
 /// pass: every style consumer rebuilds the cascade from the live tree, so a
 /// conservative `false` here can only defer an eager pass, never expose a stale
 /// computed value. A `true` result costs one cascade.
+///
+/// Spec: WHATWG HTML §4.12.4 and CSS Shadow 1 §3.2.5 — the parent decides
+/// whether a text node is slottable: a shadow host's children are assigned to
+/// its slots, and a slot's children are its own flattened fallback.
+fn slotable_parent(document: &Document, parent: NodeSlot) -> bool {
+    if document
+        .node_type(parent)
+        .is_ok_and(|kind| kind != ELEMENT_NODE)
+    {
+        return false;
+    }
+    document.html_local_name(parent) == Ok(Some("slot"))
+        || document
+            .shadow_root_for_rendering(parent)
+            .is_ok_and(|root| root.is_some())
+}
+
 fn text_replacement_invalidates_style(
     document: &Document,
     node: NodeSlot,
     text: &str,
 ) -> Result<bool, DomError> {
+    // Spec: CSS Shadow 1 §3.2.5 — `:has-slotted` reads the presence of a text
+    // slottable, so an empty text child is not "no change" under a slot or a host.
+    if let Some(parent) = document.parent(node)?
+        && slotable_parent(document, parent)
+        && matches!(document.node_type(node)?, TEXT_NODE | CDATA_NODE)
+    {
+        return Ok(true);
+    }
     match document.node_type(node)? {
         ELEMENT_NODE => {
             let mut had_text = false;
@@ -551,11 +579,17 @@ fn text_replacement_invalidates_style(
 /// fragment inserts all of its children, so it is always conservative.
 fn node_insertion_invalidates_style(
     document: &Document,
+    parent: NodeSlot,
     child: NodeSlot,
 ) -> Result<bool, DomError> {
     match document.node_type(child)? {
         ELEMENT_NODE | DOCUMENT_FRAGMENT_NODE => Ok(true),
-        TEXT_NODE | CDATA_NODE => Ok(!document.character_data(child)?.is_empty()),
+        // Spec: CSS Shadow 1 §3.2.5 — a slottable text node is observable through
+        // `:has-slotted` even at zero length, so only a non-slottable parent may
+        // treat it as layout-only.
+        TEXT_NODE | CDATA_NODE => {
+            Ok(!document.character_data(child)?.is_empty() || slotable_parent(document, parent))
+        }
         _ => Ok(false),
     }
 }
@@ -1784,7 +1818,8 @@ impl DomHost for RuntimeDomHost {
                 let connected = index == 0
                     && (document.is_connected(parent_slot)?
                         || document.is_connected(child_slot)?);
-                let style = connected && node_insertion_invalidates_style(document, child_slot)?;
+                let style = connected
+                    && node_insertion_invalidates_style(document, parent_slot, child_slot)?;
                 Ok((connected, style))
             })
             .unwrap_or((index == 0, index == 0));
@@ -1834,7 +1869,8 @@ impl DomHost for RuntimeDomHost {
             .read_at(index, |document| {
                 let connected = index == 0
                     && (document.is_connected(parent_slot)? || document.is_connected(node_slot)?);
-                let style = connected && node_insertion_invalidates_style(document, node_slot)?;
+                let style = connected
+                    && node_insertion_invalidates_style(document, parent_slot, node_slot)?;
                 Ok((connected, style))
             })
             .unwrap_or((index == 0, index == 0));
@@ -1876,8 +1912,8 @@ impl DomHost for RuntimeDomHost {
                         || document.is_connected(node_slot)?
                         || document.is_connected(child_slot)?);
                 let style = connected
-                    && (node_insertion_invalidates_style(document, node_slot)?
-                        || node_insertion_invalidates_style(document, child_slot)?);
+                    && (node_insertion_invalidates_style(document, parent_slot, node_slot)?
+                        || node_insertion_invalidates_style(document, parent_slot, child_slot)?);
                 Ok((connected, style))
             })
             .unwrap_or((index == 0, index == 0));
@@ -2548,7 +2584,8 @@ impl DomHost for RuntimeDomHost {
         let (connected, style_changed) = self
             .read_at(index, |document| {
                 let connected = index == 0 && document.is_connected(parent_slot)?;
-                let style = connected && node_insertion_invalidates_style(document, child_slot)?;
+                let style = connected
+                    && node_insertion_invalidates_style(document, parent_slot, child_slot)?;
                 Ok((connected, style))
             })
             .unwrap_or((index == 0, index == 0));

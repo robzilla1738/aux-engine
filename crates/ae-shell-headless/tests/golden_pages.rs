@@ -202,11 +202,12 @@ const FIXTURES: [Fixture; 3] = [
                 x1: 77,
                 y1: 119,
             },
-            // Auto overline of the 8-character run: 67.2 px wide at line top.
+            // Auto overline of the 8-character run: 67.2 px wide at line top,
+            // snapped down to the 67 whole device pixels it covers.
             Band {
                 x0: 0,
                 y0: 131,
-                x1: 68,
+                x1: 67,
                 y1: 132,
             },
             // Auto line-through of the 6-character run: 49.6 px wide through the glyphs.

@@ -370,6 +370,7 @@ dependencies = [
  "ae-specgen",
  "ae-url",
  "ae-wasm",
+ "ae-webidl",
 ]
 
 [[package]]

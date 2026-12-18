@@ -1,0 +1,337 @@
+{
+  "label": "input-05",
+  "url": "http://127.0.0.1:51875/form",
+  "script": "wait_ms 400\nfocus_text_input\ntype k0\ntype k1\ntype k2\ntype k3\ntype k4\nwait_ms 120\nclose\n",
+  "host_pid": 8473,
+  "killed_child": null,
+  "killed_self": null,
+  "killed_at_ms": null,
+  "frames_presented_after_kill": 0,
+  "samples": [
+    {
+      "t_ns": 5681458,
+      "pid": 8473,
+      "ppid": 84075,
+      "rss_kb": 9712,
+      "cpu_s": 0.01,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/pre-extraction-bf724ff7aee7/ae-shell"
+    },
+    {
+      "t_ns": 152560792,
+      "pid": 8473,
+      "ppid": 84075,
+      "rss_kb": 64384,
+      "cpu_s": 0.09,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/pre-extraction-bf724ff7aee7/ae-shell"
+    },
+    {
+      "t_ns": 304886625,
+      "pid": 8473,
+      "ppid": 84075,
+      "rss_kb": 94416,
+      "cpu_s": 0.16,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/pre-extraction-bf724ff7aee7/ae-shell"
+    },
+    {
+      "t_ns": 304886625,
+      "pid": 8478,
+      "ppid": 8473,
+      "rss_kb": 4768,
+      "cpu_s": 0.01,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/pre-extraction-bf724ff7aee7/ae-renderer"
+    },
+    {
+      "t_ns": 304886625,
+      "pid": 8479,
+      "ppid": 8473,
+      "rss_kb": 4720,
+      "cpu_s": 0.01,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/pre-extraction-bf724ff7aee7/ae-renderer"
+    },
+    {
+      "t_ns": 486076000,
+      "pid": 8473,
+      "ppid": 84075,
+      "rss_kb": 97088,
+      "cpu_s": 0.26,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/pre-extraction-bf724ff7aee7/ae-shell"
+    },
+    {
+      "t_ns": 486076000,
+      "pid": 8478,
+      "ppid": 8473,
+      "rss_kb": 4768,
+      "cpu_s": 0.01,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/pre-extraction-bf724ff7aee7/ae-renderer"
+    },
+    {
+      "t_ns": 486076000,
+      "pid": 8479,
+      "ppid": 8473,
+      "rss_kb": 4720,
+      "cpu_s": 0.01,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/pre-extraction-bf724ff7aee7/ae-renderer"
+    },
+    {
+      "t_ns": 652007125,
+      "pid": 8473,
+      "ppid": 84075,
+      "rss_kb": 121792,
+      "cpu_s": 0.36,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/pre-extraction-bf724ff7aee7/ae-shell"
+    },
+    {
+      "t_ns": 652007125,
+      "pid": 8478,
+      "ppid": 8473,
+      "rss_kb": 4768,
+      "cpu_s": 0.01,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/pre-extraction-bf724ff7aee7/ae-renderer"
+    },
+    {
+      "t_ns": 652007125,
+      "pid": 8479,
+      "ppid": 8473,
+      "rss_kb": 4720,
+      "cpu_s": 0.01,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/pre-extraction-bf724ff7aee7/ae-renderer"
+    },
+    {
+      "t_ns": 818200667,
+      "pid": 8473,
+      "ppid": 84075,
+      "rss_kb": 170592,
+      "cpu_s": 0.42,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/pre-extraction-bf724ff7aee7/ae-shell"
+    },
+    {
+      "t_ns": 818200667,
+      "pid": 8478,
+      "ppid": 8473,
+      "rss_kb": 4768,
+      "cpu_s": 0.01,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/pre-extraction-bf724ff7aee7/ae-renderer"
+    },
+    {
+      "t_ns": 818200667,
+      "pid": 8479,
+      "ppid": 8473,
+      "rss_kb": 4720,
+      "cpu_s": 0.01,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/pre-extraction-bf724ff7aee7/ae-renderer"
+    },
+    {
+      "t_ns": 993726875,
+      "pid": 8473,
+      "ppid": 84075,
+      "rss_kb": 195744,
+      "cpu_s": 0.51,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/pre-extraction-bf724ff7aee7/ae-shell"
+    },
+    {
+      "t_ns": 993726875,
+      "pid": 8478,
+      "ppid": 8473,
+      "rss_kb": 4768,
+      "cpu_s": 0.01,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/pre-extraction-bf724ff7aee7/ae-renderer"
+    },
+    {
+      "t_ns": 993726875,
+      "pid": 8479,
+      "ppid": 8473,
+      "rss_kb": 4736,
+      "cpu_s": 0.01,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/pre-extraction-bf724ff7aee7/ae-renderer"
+    },
+    {
+      "t_ns": 1180673083,
+      "pid": 8473,
+      "ppid": 84075,
+      "rss_kb": 196160,
+      "cpu_s": 0.58,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/pre-extraction-bf724ff7aee7/ae-shell"
+    },
+    {
+      "t_ns": 1180673083,
+      "pid": 8478,
+      "ppid": 8473,
+      "rss_kb": 4768,
+      "cpu_s": 0.01,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/pre-extraction-bf724ff7aee7/ae-renderer"
+    },
+    {
+      "t_ns": 1180673083,
+      "pid": 8479,
+      "ppid": 8473,
+      "rss_kb": 4736,
+      "cpu_s": 0.01,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/pre-extraction-bf724ff7aee7/ae-renderer"
+    },
+    {
+      "t_ns": 1345045292,
+      "pid": 8473,
+      "ppid": 84075,
+      "rss_kb": 196128,
+      "cpu_s": 0.68,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/pre-extraction-bf724ff7aee7/ae-shell"
+    },
+    {
+      "t_ns": 1345045292,
+      "pid": 8478,
+      "ppid": 8473,
+      "rss_kb": 4768,
+      "cpu_s": 0.01,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/pre-extraction-bf724ff7aee7/ae-renderer"
+    },
+    {
+      "t_ns": 1345045292,
+      "pid": 8479,
+      "ppid": 8473,
+      "rss_kb": 4736,
+      "cpu_s": 0.01,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/pre-extraction-bf724ff7aee7/ae-renderer"
+    },
+    {
+      "t_ns": 1509695250,
+      "pid": 8473,
+      "ppid": 84075,
+      "rss_kb": 196256,
+      "cpu_s": 0.72,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/pre-extraction-bf724ff7aee7/ae-shell"
+    },
+    {
+      "t_ns": 1509695250,
+      "pid": 8478,
+      "ppid": 8473,
+      "rss_kb": 4768,
+      "cpu_s": 0.01,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/pre-extraction-bf724ff7aee7/ae-renderer"
+    },
+    {
+      "t_ns": 1509695250,
+      "pid": 8479,
+      "ppid": 8473,
+      "rss_kb": 4736,
+      "cpu_s": 0.01,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/pre-extraction-bf724ff7aee7/ae-renderer"
+    },
+    {
+      "t_ns": 1681151625,
+      "pid": 8473,
+      "ppid": 84075,
+      "rss_kb": 205312,
+      "cpu_s": 0.79,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/pre-extraction-bf724ff7aee7/ae-shell"
+    },
+    {
+      "t_ns": 1681151625,
+      "pid": 8478,
+      "ppid": 8473,
+      "rss_kb": 4768,
+      "cpu_s": 0.01,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/pre-extraction-bf724ff7aee7/ae-renderer"
+    },
+    {
+      "t_ns": 1681151625,
+      "pid": 8479,
+      "ppid": 8473,
+      "rss_kb": 4736,
+      "cpu_s": 0.01,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/pre-extraction-bf724ff7aee7/ae-renderer"
+    },
+    {
+      "t_ns": 1856439917,
+      "pid": 8473,
+      "ppid": 84075,
+      "rss_kb": 205472,
+      "cpu_s": 0.83,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/pre-extraction-bf724ff7aee7/ae-shell"
+    }
+  ],
+  "children": [
+    {
+      "t_ns": 1681151625,
+      "pid": 8478,
+      "ppid": 8473,
+      "rss_kb": 4768,
+      "cpu_s": 0.01,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/pre-extraction-bf724ff7aee7/ae-renderer"
+    },
+    {
+      "t_ns": 1681151625,
+      "pid": 8479,
+      "ppid": 8473,
+      "rss_kb": 4736,
+      "cpu_s": 0.01,
+      "comm": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/bin/pre-extraction-bf724ff7aee7/ae-renderer"
+    }
+  ],
+  "receipt": {
+    "window": "created 900x620 title=ms03 form chrome=78",
+    "final_url": "http://127.0.0.1:51875/form",
+    "visible_words": "3",
+    "scroll_y": "0",
+    "crashed": "false",
+    "error_page": "false",
+    "tabs": "1",
+    "frames_presented": "12",
+    "close_reason": "user-closed",
+    "events_handled": "0",
+    "clicks": "0",
+    "keys": "0",
+    "resizes": "0",
+    "typed_refused": "0",
+    "navigations": "1",
+    "navigations_stopped": "0",
+    "navigation_failure": "",
+    "scripts_executed": "1",
+    "script_errors": "0",
+    "backing_scale": "2",
+    "journey_steps": "9",
+    "journey_log": "wait_ms:400 | focus_text_input:f | type:k0 | type:k1 | type:k2 | type:k3 | type:k4 | wait_ms:120 | close"
+  },
+  "steps": [
+    {
+      "index": 1,
+      "step": "wait_ms:400"
+    },
+    {
+      "index": 2,
+      "step": "focus_text_input:f"
+    },
+    {
+      "index": 3,
+      "step": "type:k0"
+    },
+    {
+      "index": 4,
+      "step": "type:k1"
+    },
+    {
+      "index": 5,
+      "step": "type:k2"
+    },
+    {
+      "index": 6,
+      "step": "type:k3"
+    },
+    {
+      "index": 7,
+      "step": "type:k4"
+    },
+    {
+      "index": 8,
+      "step": "wait_ms:120"
+    },
+    {
+      "index": 9,
+      "step": "close"
+    }
+  ],
+  "stdout": "window=created 900x620 title=ms03 form chrome=78\nfinal_url=http://127.0.0.1:51875/form\nvisible_words=3\nscroll_y=0\ncrashed=false\nerror_page=false\ntabs=1\nframes_presented=12\nclose_reason=user-closed\nevents_handled=0\nclicks=0\nkeys=0\nresizes=0\ntyped_refused=0\nnavigations=1\nnavigations_stopped=0\nnavigation_failure=\nscripts_executed=1\nscript_errors=0\nbacking_scale=2\njourney_steps=9\njourney_log=wait_ms:400 | focus_text_input:f | type:k0 | type:k1 | type:k2 | type:k3 | type:k4 | wait_ms:120 | close\n",
+  "stderr": "",
+  "exit_code": 0,
+  "timed_out": false,
+  "wall_ms": 1892.059917
+}

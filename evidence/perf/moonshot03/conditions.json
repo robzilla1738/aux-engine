@@ -1,0 +1,98 @@
+{
+  "schema": "aux-engine/moonshot03-conditions/1",
+  "recorded_at": "2026-12-17T16:29:25Z",
+  "machine": {
+    "model": "MacBookPro18,1",
+    "chip": "Apple M1 Pro",
+    "cores": {
+      "physical": 10,
+      "logical": 10
+    },
+    "memory_bytes": 34359738368,
+    "arch": "arm64"
+  },
+  "os": {
+    "version": "27.3",
+    "build": "26C60",
+    "kernel": "27.3.0"
+  },
+  "display": {
+    "id": 1,
+    "resolution_px": [
+      3456,
+      2234
+    ],
+    "scale": 2.0,
+    "refresh_hz": 120.0,
+    "hdr_enabled": null,
+    "provenance": "CGDisplayCopyDisplayMode"
+  },
+  "power": {
+    "source": "ac",
+    "percent": 100,
+    "low_power_mode": "0"
+  },
+  "thermal": {
+    "pressure": "scheduler_limit=unknown;Note: No thermal warning level has been recorded",
+    "scheduler_limit": "unknown",
+    "warning": "Note: No thermal warning level has been recorded",
+    "raw": "Note: No thermal warning level has been recorded\nNote: No performance warning level has been recorded\nNote: No CPU power status has been recorded"
+  },
+  "measurement_slot": {
+    "declared": "slot held by Q; cpu-trace@2 pair; other agents may still compile",
+    "concurrent_cargo": [
+      "33306",
+      "57529",
+      "58623",
+      "60939",
+      "61641",
+      "61642",
+      "63002",
+      "63006",
+      "63011",
+      "63034",
+      "63035",
+      "65378",
+      "65954",
+      "65956",
+      "66022",
+      "66277",
+      "66516",
+      "66517",
+      "66761",
+      "66762",
+      "66948",
+      "66949",
+      "67311",
+      "67313",
+      "67646",
+      "67647",
+      "69618",
+      "71397",
+      "71398",
+      "71416",
+      "71418",
+      "71423",
+      "71639",
+      "71641",
+      "71871",
+      "79442",
+      "79443"
+    ],
+    "load_avg": [
+      5.580078125,
+      6.392578125,
+      6.12451171875
+    ]
+  },
+  "toolchain": {
+    "rustc": "rustc 1.99.0 (b940084d7 2026-09-28)"
+  },
+  "corpus": {
+    "corpus_pins_sha256": "fe34a8883b8f720e9c1caadee3c4a7632ba7d83f178136d398dbe61df31fe363"
+  },
+  "git": {
+    "head": "bf724ff7aee70f3e89383fc40b6f97d4cab926b4",
+    "dirty_paths": 92
+  }
+}

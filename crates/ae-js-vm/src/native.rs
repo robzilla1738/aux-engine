@@ -13482,6 +13482,8 @@ fn install_data_view_ops<'gc>(
     Ok(())
 }
 
+/// One builtin accessor: `{ [[Enumerable]]: false }`, as ECMA-262 requires for
+/// the built-in prototypes and constructors that are installed with it.
 fn def_accessor<'gc>(
     scope: &mut GcScope<'gc>,
     obj: Gc<'gc, JsCell>,
@@ -13491,6 +13493,35 @@ fn def_accessor<'gc>(
 ) -> Result<(), GcError> {
     let getter = make_fn(scope, &format!("get {key}"), 0, id, function_proto, false)?;
     def_getter(scope, obj, key, getter)
+}
+
+/// One Web IDL attribute with only a getter, enumerable.
+///
+/// Spec: WHATWG Web IDL §3.7.3: an attribute property is
+/// `{ [[Get]]: G, [[Set]]: undefined, [[Enumerable]]: true, [[Configurable]]: true }`.
+fn def_dom_attribute<'gc>(
+    scope: &mut GcScope<'gc>,
+    obj: Gc<'gc, JsCell>,
+    key: &str,
+    id: u32,
+    function_proto: Gc<'gc, JsCell>,
+) -> Result<(), GcError> {
+    let getter = make_fn(scope, &format!("get {key}"), 0, id, function_proto, false)?;
+    def_dom_attribute_pair(scope, obj, key, Some(getter), None)
+}
+
+/// One Web IDL attribute with a getter and optional setter, enumerable.
+///
+/// Spec: WHATWG Web IDL §3.7.3: an attribute property is
+/// `{ [[Get]]: G, [[Set]]: S, [[Enumerable]]: true, [[Configurable]]: true }`.
+fn def_dom_attribute_pair<'gc>(
+    scope: &mut GcScope<'gc>,
+    obj: Gc<'gc, JsCell>,
+    key: &str,
+    getter: Option<Gc<'gc, JsCell>>,
+    setter: Option<Gc<'gc, JsCell>>,
+) -> Result<(), GcError> {
+    def_accessor_pair_key_enumerable(scope, obj, Key::Str(key.to_owned()), getter, setter, true)
 }
 
 /// Defines one Web IDL attribute with a getter and optional setter.
@@ -13525,7 +13556,7 @@ fn def_dom_accessor<'gc>(
         )?),
         None => None,
     };
-    def_accessor_pair(scope, obj, key, Some(getter), setter)
+    def_dom_attribute_pair(scope, obj, key, Some(getter), setter)
 }
 
 fn def_brand<'gc>(
@@ -14113,8 +14144,14 @@ pub(crate) fn install_console<'gc>(
     object_proto: Gc<'gc, JsCell>,
     function_proto: Gc<'gc, JsCell>,
 ) -> Result<InstalledConsole, GcError> {
+    // Console Standard §2.1: the namespace object's `[[Prototype]]` is a
+    // dedicated namespace prototype object with no own keys, whose own
+    // `[[Prototype]]` is `%Object.prototype%`; the operations are members of
+    // that prototype, not of the namespace object.
+    let console_proto = ordinary(scope)?;
+    set_proto(scope, console_proto, object_proto)?;
     let console = ordinary(scope)?;
-    set_proto(scope, console, object_proto)?;
+    set_proto(scope, console, console_proto)?;
     for method in [
         Method {
             name: "log",
@@ -15017,10 +15054,10 @@ pub(crate) fn install_dom(
         ("DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC", 32.0),
     ] {
         let bits = value::float_bits(value);
-        def_num(scope, node_ctor, name, bits, false, false, false)?;
-        def_num(scope, node_proto, name, bits, false, false, false)?;
+        def_num(scope, node_ctor, name, bits, false, true, false)?;
+        def_num(scope, node_proto, name, bits, false, true, false)?;
     }
-    install(
+    install_enumerable(
         scope,
         node_proto,
         object_proto,
@@ -15165,7 +15202,7 @@ pub(crate) fn install_dom(
         ("localName", N_DOM_LOCAL_NAME),
         ("ownerDocument", N_DOM_OWNER_DOCUMENT),
     ] {
-        def_accessor(scope, node_proto, key, id, function_proto)?;
+        def_dom_attribute(scope, node_proto, key, id, function_proto)?;
     }
     let node_value_get = make_fn(
         scope,
@@ -15183,7 +15220,7 @@ pub(crate) fn install_dom(
         function_proto,
         false,
     )?;
-    def_accessor_pair(
+    def_dom_attribute_pair(
         scope,
         node_proto,
         "nodeValue",
@@ -15206,7 +15243,7 @@ pub(crate) fn install_dom(
         function_proto,
         false,
     )?;
-    def_accessor_pair(
+    def_dom_attribute_pair(
         scope,
         node_proto,
         "textContent",
@@ -15238,7 +15275,7 @@ pub(crate) fn install_dom(
     // WHATWG HTML §6.5 (`click`) and §6.6.6 (`focus`, `blur`). These three are
     // the first `HTMLElement.prototype` members in this tier; every element
     // interface chains through them.
-    install(
+    install_enumerable(
         scope,
         html_element_proto,
         object_proto,
@@ -15271,7 +15308,7 @@ pub(crate) fn install_dom(
     })?;
     // WHATWG HTML §3.2.6.5: `[SameObject] readonly attribute DOMStringMap
     // dataset`, the live view of the element's `data-*` attributes.
-    def_accessor(
+    def_dom_attribute(
         scope,
         html_element_proto,
         "dataset",
@@ -15313,7 +15350,7 @@ pub(crate) fn install_dom(
             function_proto,
             false,
         )?;
-        def_accessor_pair(scope, html_element_proto, key, Some(getter), Some(setter))?;
+        def_dom_attribute_pair(scope, html_element_proto, key, Some(getter), Some(setter))?;
     }
     // WHATWG HTML §3.2.6.5: `[SameObject, PutForwards=cssText] attribute
     // CSSStyleDeclaration style`. The setter writes the declaration block; it
@@ -15333,7 +15370,7 @@ pub(crate) fn install_dom(
         ("offsetWidth", N_DOM_OFFSET_WIDTH),
         ("offsetHeight", N_DOM_OFFSET_HEIGHT),
     ] {
-        def_accessor(scope, html_element_proto, name, id, function_proto)?;
+        def_dom_attribute(scope, html_element_proto, name, id, function_proto)?;
     }
     let html_div_proto = ordinary(scope)?;
     set_proto(scope, html_div_proto, html_element_proto)?;
@@ -15432,7 +15469,7 @@ pub(crate) fn install_dom(
             )?;
         }
         if matches!(interface.name, "HTMLStyleElement" | "HTMLLinkElement") {
-            def_accessor(
+            def_dom_attribute(
                 scope,
                 html_interface_protos[index],
                 "sheet",
@@ -15442,7 +15479,7 @@ pub(crate) fn install_dom(
         }
         html_interfaces.push((interface.name, scope.root(html_interface_protos[index])?));
     }
-    install(
+    install_enumerable(
         scope,
         element_proto,
         object_proto,
@@ -15641,12 +15678,12 @@ pub(crate) fn install_dom(
     )?;
     let id_getter = make_fn(scope, "get id", 0, N_DOM_ID, function_proto, false)?;
     let id_setter = make_fn(scope, "set id", 1, N_DOM_ID_SET, function_proto, false)?;
-    def_accessor_pair(scope, element_proto, "id", Some(id_getter), Some(id_setter))?;
+    def_dom_attribute_pair(scope, element_proto, "id", Some(id_getter), Some(id_setter))?;
     // WHATWG HTML §4.4: `Element.slot` reflects the `slot` content attribute,
     // which is the name a light child is distributed under (WHATWG DOM §4.8).
     let slot_getter = make_fn(scope, "get slot", 0, N_DOM_SLOT, function_proto, false)?;
     let slot_setter = make_fn(scope, "set slot", 1, N_DOM_SLOT_SET, function_proto, false)?;
-    def_accessor_pair(
+    def_dom_attribute_pair(
         scope,
         element_proto,
         "slot",
@@ -15667,7 +15704,7 @@ pub(crate) fn install_dom(
         ("scrollWidth", N_DOM_SCROLL_WIDTH),
         ("scrollHeight", N_DOM_SCROLL_HEIGHT),
     ] {
-        def_accessor(scope, element_proto, key, id, function_proto)?;
+        def_dom_attribute(scope, element_proto, key, id, function_proto)?;
     }
     for (key, id, setter_id) in [
         ("innerHTML", N_DOM_INNER_HTML, N_DOM_INNER_HTML_SET),
@@ -15684,7 +15721,7 @@ pub(crate) fn install_dom(
             function_proto,
             false,
         )?;
-        def_accessor_pair(scope, element_proto, key, Some(getter), Some(setter))?;
+        def_dom_attribute_pair(scope, element_proto, key, Some(getter), Some(setter))?;
     }
     // Spec: CSSOM View §6.5 (`Element.prototype.{scroll, scrollTo, scrollBy, scrollIntoView}`).
     for (name, id) in [
@@ -15715,7 +15752,7 @@ pub(crate) fn install_dom(
         function_proto,
         false,
     )?;
-    def_accessor_pair(
+    def_dom_attribute_pair(
         scope,
         element_proto,
         "classList",
@@ -15739,7 +15776,7 @@ pub(crate) fn install_dom(
         ("sandbox", N_DOM_SANDBOX),
         ("htmlFor", N_DOM_HTML_FOR),
     ] {
-        def_accessor(scope, element_proto, key, id, function_proto)?;
+        def_dom_attribute(scope, element_proto, key, id, function_proto)?;
     }
     // `HTMLCanvasElement` (`getContext`, `width`, `height`),
     // `HTMLDialogElement.open`, and `HTMLIFrameElement.src` live on their own
@@ -15809,7 +15846,7 @@ pub(crate) fn install_dom(
                 function_proto,
                 false,
             )?;
-            def_accessor_pair(scope, proto, "open", Some(getter), Some(setter))?;
+            def_dom_attribute_pair(scope, proto, "open", Some(getter), Some(setter))?;
         }
         if matches!(
             interface.name,
@@ -15831,7 +15868,7 @@ pub(crate) fn install_dom(
                 function_proto,
                 false,
             )?;
-            def_accessor_pair(scope, proto, "href", Some(getter), Some(setter))?;
+            def_dom_attribute_pair(scope, proto, "href", Some(getter), Some(setter))?;
         }
         if matches!(interface.name, "HTMLAnchorElement" | "HTMLAreaElement") {
             let to_str = make_fn(
@@ -15887,7 +15924,7 @@ pub(crate) fn install_dom(
                     )?),
                     None => None,
                 };
-                def_accessor_pair(scope, proto, key, Some(getter), setter)?;
+                def_dom_attribute_pair(scope, proto, key, Some(getter), setter)?;
             }
         }
         if interface.name == "HTMLImageElement" {
@@ -15903,7 +15940,7 @@ pub(crate) fn install_dom(
             ] {
                 let getter = make_fn(scope, &format!("get {key}"), 0, get, function_proto, false)?;
                 let setter = make_fn(scope, &format!("set {key}"), 1, set, function_proto, false)?;
-                def_accessor_pair(scope, proto, key, Some(getter), Some(setter))?;
+                def_dom_attribute_pair(scope, proto, key, Some(getter), Some(setter))?;
             }
         }
         if interface.name == "HTMLIFrameElement" {
@@ -15916,7 +15953,7 @@ pub(crate) fn install_dom(
                 function_proto,
                 false,
             )?;
-            def_accessor_pair(scope, proto, "src", Some(getter), Some(setter))?;
+            def_dom_attribute_pair(scope, proto, "src", Some(getter), Some(setter))?;
             let doc_get = make_fn(
                 scope,
                 "get contentDocument",
@@ -15925,7 +15962,7 @@ pub(crate) fn install_dom(
                 function_proto,
                 false,
             )?;
-            def_accessor_pair(scope, proto, "contentDocument", Some(doc_get), None)?;
+            def_dom_attribute_pair(scope, proto, "contentDocument", Some(doc_get), None)?;
             let win_get = make_fn(
                 scope,
                 "get contentWindow",
@@ -15934,7 +15971,7 @@ pub(crate) fn install_dom(
                 function_proto,
                 false,
             )?;
-            def_accessor_pair(scope, proto, "contentWindow", Some(win_get), None)?;
+            def_dom_attribute_pair(scope, proto, "contentWindow", Some(win_get), None)?;
         }
         if interface.name == "HTMLObjectElement" {
             let getter = make_fn(
@@ -15953,7 +15990,7 @@ pub(crate) fn install_dom(
                 function_proto,
                 false,
             )?;
-            def_accessor_pair(scope, proto, "data", Some(getter), Some(setter))?;
+            def_dom_attribute_pair(scope, proto, "data", Some(getter), Some(setter))?;
             let doc_get = make_fn(
                 scope,
                 "get contentDocument",
@@ -15962,7 +15999,7 @@ pub(crate) fn install_dom(
                 function_proto,
                 false,
             )?;
-            def_accessor_pair(scope, proto, "contentDocument", Some(doc_get), None)?;
+            def_dom_attribute_pair(scope, proto, "contentDocument", Some(doc_get), None)?;
             let win_get = make_fn(
                 scope,
                 "get contentWindow",
@@ -15971,7 +16008,7 @@ pub(crate) fn install_dom(
                 function_proto,
                 false,
             )?;
-            def_accessor_pair(scope, proto, "contentWindow", Some(win_get), None)?;
+            def_dom_attribute_pair(scope, proto, "contentWindow", Some(win_get), None)?;
         }
     }
     // Window-linked `on*` handlers (WHATWG HTML §7.4.1): one getter/setter
@@ -16050,7 +16087,7 @@ pub(crate) fn install_dom(
         false,
         true,
     )?;
-    install(
+    install_enumerable(
         scope,
         document_proto,
         object_proto,
@@ -16191,7 +16228,7 @@ pub(crate) fn install_dom(
             },
         ],
     )?;
-    def_accessor(
+    def_dom_attribute(
         scope,
         document_proto,
         "doctype",
@@ -16199,7 +16236,7 @@ pub(crate) fn install_dom(
         function_proto,
     )?;
     // WHATWG HTML §4.10.4: `[SameObject] readonly attribute HTMLCollection forms`.
-    def_accessor(scope, document_proto, "forms", N_DOM_FORMS, function_proto)?;
+    def_dom_attribute(scope, document_proto, "forms", N_DOM_FORMS, function_proto)?;
     // WHATWG HTML, `Document.title`. It reads and writes through the document
     // element (and a `head`/`title` created on demand), so the setter is a real
     // host mutation rather than an own value on the document.
@@ -16212,7 +16249,7 @@ pub(crate) fn install_dom(
         function_proto,
         false,
     )?;
-    def_accessor_pair(
+    def_dom_attribute_pair(
         scope,
         document_proto,
         "title",
@@ -16220,7 +16257,7 @@ pub(crate) fn install_dom(
         Some(title_set),
     )?;
     // WHATWG DOM §4.7: `[SameObject] readonly attribute DOMImplementation implementation`.
-    def_accessor(
+    def_dom_attribute(
         scope,
         document_proto,
         "implementation",
@@ -16229,7 +16266,7 @@ pub(crate) fn install_dom(
     )?;
     // WHATWG HTML §6.6.6: `DocumentOrShadowRoot.activeElement`. A document with
     // no focused element answers its body, then its document element.
-    def_accessor(
+    def_dom_attribute(
         scope,
         document_proto,
         "activeElement",
@@ -16268,7 +16305,7 @@ pub(crate) fn install_dom(
         function_proto,
         Some(node_ctor),
     )?;
-    install(
+    install_enumerable(
         scope,
         fragment_proto,
         object_proto,
@@ -16309,7 +16346,7 @@ pub(crate) fn install_dom(
         function_proto,
         Some(fragment_ctor),
     )?;
-    install(
+    install_enumerable(
         scope,
         shadow_root_proto,
         object_proto,
@@ -16344,7 +16381,7 @@ pub(crate) fn install_dom(
         ("slotAssignment", N_DOM_SHADOW_SLOT_ASSIGNMENT),
         ("styleSheets", N_DOM_STYLE_SHEETS),
     ] {
-        def_accessor(scope, shadow_root_proto, key, id, function_proto)?;
+        def_dom_attribute(scope, shadow_root_proto, key, id, function_proto)?;
     }
     let shadow_inner_html_get = make_fn(
         scope,
@@ -16362,7 +16399,7 @@ pub(crate) fn install_dom(
         function_proto,
         false,
     )?;
-    def_accessor_pair(
+    def_dom_attribute_pair(
         scope,
         shadow_root_proto,
         "innerHTML",
@@ -16375,7 +16412,7 @@ pub(crate) fn install_dom(
     // concrete interfaces and the `ChildNode` mixin (§4.2.4) applies to both.
     let character_data_proto = ordinary(scope)?;
     set_proto(scope, character_data_proto, node_proto)?;
-    install(
+    install_enumerable(
         scope,
         character_data_proto,
         object_proto,
@@ -16427,14 +16464,14 @@ pub(crate) fn install_dom(
     )?;
     let data_get = make_fn(scope, "get data", 0, N_DOM_DATA, function_proto, false)?;
     let data_set = make_fn(scope, "set data", 1, N_DOM_DATA_SET, function_proto, false)?;
-    def_accessor_pair(
+    def_dom_attribute_pair(
         scope,
         character_data_proto,
         "data",
         Some(data_get),
         Some(data_set),
     )?;
-    def_accessor(
+    def_dom_attribute(
         scope,
         character_data_proto,
         "length",
@@ -16450,7 +16487,7 @@ pub(crate) fn install_dom(
     )?;
     let text_proto = ordinary(scope)?;
     set_proto(scope, text_proto, character_data_proto)?;
-    install(
+    install_enumerable(
         scope,
         text_proto,
         object_proto,
@@ -16497,7 +16534,7 @@ pub(crate) fn install_dom(
     )?;
     let pi_proto = ordinary(scope)?;
     set_proto(scope, pi_proto, character_data_proto)?;
-    def_accessor(scope, pi_proto, "target", N_DOM_PI_TARGET, function_proto)?;
+    def_dom_attribute(scope, pi_proto, "target", N_DOM_PI_TARGET, function_proto)?;
     def_brand(scope, pi_proto, string_proto, "ProcessingInstruction")?;
     let pi_ctor = def_interface(
         scope,
@@ -16523,7 +16560,7 @@ pub(crate) fn install_dom(
         ("publicId", N_DOM_DOCTYPE_PUBLIC_ID),
         ("systemId", N_DOM_DOCTYPE_SYSTEM_ID),
     ] {
-        def_accessor(scope, doctype_proto, key, id, function_proto)?;
+        def_dom_attribute(scope, doctype_proto, key, id, function_proto)?;
     }
 
     // `DOMTokenList` (WHATWG DOM §7.1): `classList` and `relList` shaped object.
@@ -16531,7 +16568,7 @@ pub(crate) fn install_dom(
     // wrapper holds only the element handle and every read is live.
     let token_list_proto = ordinary(scope)?;
     set_proto(scope, token_list_proto, object_proto)?;
-    install(
+    install_enumerable(
         scope,
         token_list_proto,
         object_proto,
@@ -16581,7 +16618,7 @@ pub(crate) fn install_dom(
             },
         ],
     )?;
-    def_accessor(
+    def_dom_attribute(
         scope,
         token_list_proto,
         "length",
@@ -16604,7 +16641,7 @@ pub(crate) fn install_dom(
         function_proto,
         false,
     )?;
-    def_accessor_pair(
+    def_dom_attribute_pair(
         scope,
         token_list_proto,
         "value",
@@ -16641,7 +16678,7 @@ pub(crate) fn install_dom(
     // provides @@iterator using the realm's Array.prototype.values.
     let rect_list_proto = ordinary(scope)?;
     set_proto(scope, rect_list_proto, object_proto)?;
-    install(
+    install_enumerable(
         scope,
         rect_list_proto,
         object_proto,
@@ -16653,7 +16690,7 @@ pub(crate) fn install_dom(
             length: 1,
         }],
     )?;
-    def_accessor(
+    def_dom_attribute(
         scope,
         rect_list_proto,
         "length",
@@ -16680,7 +16717,7 @@ pub(crate) fn install_dom(
     // not supported by this single-document bridge.
     let implementation_proto = ordinary(scope)?;
     set_proto(scope, implementation_proto, object_proto)?;
-    install(
+    install_enumerable(
         scope,
         implementation_proto,
         object_proto,
@@ -16734,7 +16771,7 @@ pub(crate) fn install_dom(
     // the anchor, focus, and single range.
     let selection_proto = ordinary(scope)?;
     set_proto(scope, selection_proto, object_proto)?;
-    install(
+    install_enumerable(
         scope,
         selection_proto,
         object_proto,
@@ -16813,7 +16850,7 @@ pub(crate) fn install_dom(
         ("type", N_DOM_SELECTION_TYPE),
         ("direction", N_DOM_SELECTION_DIRECTION),
     ] {
-        def_accessor(scope, selection_proto, key, id, function_proto)?;
+        def_dom_attribute(scope, selection_proto, key, id, function_proto)?;
     }
     def_brand(scope, selection_proto, string_proto, "Selection")?;
     let selection_ctor = def_interface(scope, "Selection", selection_proto, function_proto, None)?;
@@ -16844,7 +16881,7 @@ pub(crate) fn install_dom(
         def_num(scope, range_ctor, name, bits, false, false, false)?;
         def_num(scope, range_proto, name, bits, false, false, false)?;
     }
-    install(
+    install_enumerable(
         scope,
         range_proto,
         object_proto,
@@ -16972,7 +17009,7 @@ pub(crate) fn install_dom(
         ("collapsed", N_DOM_RANGE_COLLAPSED),
         ("commonAncestorContainer", N_DOM_RANGE_COMMON_ANCESTOR),
     ] {
-        def_accessor(scope, range_proto, key, id, function_proto)?;
+        def_dom_attribute(scope, range_proto, key, id, function_proto)?;
     }
     def_brand(scope, range_proto, string_proto, "Range")?;
     let range_cache = ordinary(scope)?;
@@ -16988,7 +17025,7 @@ pub(crate) fn install_dom(
         ("endOffset", N_DOM_STATIC_RANGE_END_OFFSET),
         ("collapsed", N_DOM_STATIC_RANGE_COLLAPSED),
     ] {
-        def_accessor(scope, static_range_proto, key, id, function_proto)?;
+        def_dom_attribute(scope, static_range_proto, key, id, function_proto)?;
     }
     def_brand(scope, static_range_proto, string_proto, "StaticRange")?;
     let static_range_ctor = def_constructible_interface(
@@ -17006,7 +17043,7 @@ pub(crate) fn install_dom(
     // `previousNode` walk the live host tree.
     let node_iterator_proto = ordinary(scope)?;
     set_proto(scope, node_iterator_proto, object_proto)?;
-    install(
+    install_enumerable(
         scope,
         node_iterator_proto,
         object_proto,
@@ -17040,7 +17077,7 @@ pub(crate) fn install_dom(
         ("whatToShow", N_DOM_NODE_ITERATOR_WHAT_TO_SHOW),
         ("filter", N_DOM_NODE_ITERATOR_FILTER),
     ] {
-        def_accessor(scope, node_iterator_proto, key, id, function_proto)?;
+        def_dom_attribute(scope, node_iterator_proto, key, id, function_proto)?;
     }
     def_brand(scope, node_iterator_proto, string_proto, "NodeIterator")?;
     let node_iterator_ctor = def_interface(
@@ -17057,7 +17094,7 @@ pub(crate) fn install_dom(
     // object and a plain call throws.
     let parser_proto = ordinary(scope)?;
     set_proto(scope, parser_proto, object_proto)?;
-    install(
+    install_enumerable(
         scope,
         parser_proto,
         object_proto,
@@ -17087,6 +17124,15 @@ pub(crate) fn install_dom(
         false,
         false,
     )?;
+    def_gc(
+        scope,
+        parser_proto,
+        "constructor",
+        parser_ctor,
+        true,
+        false,
+        true,
+    )?;
 
     // `MutationObserver` and `MutationRecord` (WHATWG DOM §4.3). The record
     // shape is a plain object on `MutationRecord.prototype`; the observer holds
@@ -17105,7 +17151,7 @@ pub(crate) fn install_dom(
 
     let mutation_observer_proto = ordinary(scope)?;
     set_proto(scope, mutation_observer_proto, object_proto)?;
-    install(
+    install_enumerable(
         scope,
         mutation_observer_proto,
         object_proto,
@@ -17167,7 +17213,7 @@ pub(crate) fn install_dom(
     // own non-writable indexed properties.
     let node_list_proto = ordinary(scope)?;
     set_proto(scope, node_list_proto, object_proto)?;
-    install(
+    install_enumerable(
         scope,
         node_list_proto,
         object_proto,
@@ -17196,7 +17242,7 @@ pub(crate) fn install_dom(
             },
         ],
     )?;
-    def_accessor(
+    def_dom_attribute(
         scope,
         node_list_proto,
         "length",
@@ -17226,7 +17272,7 @@ pub(crate) fn install_dom(
     let node_list_ctor = def_interface(scope, "NodeList", node_list_proto, function_proto, None)?;
 
     // CSSOM §6.2. A live list includes only owning sheets in this tree.
-    def_accessor(
+    def_dom_attribute(
         scope,
         document_proto,
         "styleSheets",
@@ -17235,7 +17281,7 @@ pub(crate) fn install_dom(
     )?;
     let style_sheet_list_proto = ordinary(scope)?;
     set_proto(scope, style_sheet_list_proto, object_proto)?;
-    install(
+    install_enumerable(
         scope,
         style_sheet_list_proto,
         object_proto,
@@ -17247,7 +17293,7 @@ pub(crate) fn install_dom(
             length: 1,
         }],
     )?;
-    def_accessor(
+    def_dom_attribute(
         scope,
         style_sheet_list_proto,
         "length",
@@ -17269,7 +17315,7 @@ pub(crate) fn install_dom(
     )?;
     let style_sheet_base_proto = ordinary(scope)?;
     set_proto(scope, style_sheet_base_proto, object_proto)?;
-    def_accessor(
+    def_dom_attribute(
         scope,
         style_sheet_base_proto,
         "ownerNode",
@@ -17305,7 +17351,7 @@ pub(crate) fn install_dom(
 
     let html_collection_proto = ordinary(scope)?;
     set_proto(scope, html_collection_proto, object_proto)?;
-    install(
+    install_enumerable(
         scope,
         html_collection_proto,
         object_proto,
@@ -17324,7 +17370,7 @@ pub(crate) fn install_dom(
             },
         ],
     )?;
-    def_accessor(
+    def_dom_attribute(
         scope,
         html_collection_proto,
         "length",
@@ -17391,7 +17437,7 @@ pub(crate) fn install_dom(
     // one, so the interface object stays an illegal constructor.
     let tree_walker_proto = ordinary(scope)?;
     set_proto(scope, tree_walker_proto, object_proto)?;
-    install(
+    install_enumerable(
         scope,
         tree_walker_proto,
         object_proto,
@@ -17440,7 +17486,7 @@ pub(crate) fn install_dom(
         ("whatToShow", N_DOM_TREE_WALKER_WHAT_TO_SHOW),
         ("filter", N_DOM_TREE_WALKER_FILTER),
     ] {
-        def_accessor(scope, tree_walker_proto, key, id, function_proto)?;
+        def_dom_attribute(scope, tree_walker_proto, key, id, function_proto)?;
     }
     let walker_current_get = make_fn(
         scope,
@@ -17458,7 +17504,7 @@ pub(crate) fn install_dom(
         function_proto,
         false,
     )?;
-    def_accessor_pair(
+    def_dom_attribute_pair(
         scope,
         tree_walker_proto,
         "currentNode",
@@ -17483,7 +17529,7 @@ pub(crate) fn install_dom(
         function_proto,
         Some(html_element_ctor),
     )?;
-    install(
+    install_enumerable(
         scope,
         html_form_proto,
         object_proto,
@@ -17527,7 +17573,7 @@ pub(crate) fn install_dom(
 
     let html_form_controls_proto = ordinary(scope)?;
     set_proto(scope, html_form_controls_proto, html_collection_proto)?;
-    install(
+    install_enumerable(
         scope,
         html_form_controls_proto,
         object_proto,
@@ -17743,7 +17789,7 @@ pub(crate) fn install_dom(
     // setters can grow it without a new cell kind.
     let form_data_proto = ordinary(scope)?;
     set_proto(scope, form_data_proto, object_proto)?;
-    install(
+    install_enumerable(
         scope,
         form_data_proto,
         object_proto,
@@ -17847,7 +17893,7 @@ pub(crate) fn install_dom(
         function_proto,
         false,
     )?;
-    def_accessor_pair(
+    def_dom_attribute_pair(
         scope,
         attr_proto,
         "value",
@@ -17877,7 +17923,7 @@ pub(crate) fn install_dom(
         ("isConnected", N_DOM_ATTR_IS_CONNECTED),
         ("baseURI", N_DOM_ATTR_BASE_URI),
     ] {
-        def_accessor(scope, attr_proto, key, id, function_proto)?;
+        def_dom_attribute(scope, attr_proto, key, id, function_proto)?;
     }
     for (key, get_id, set_id) in [
         (
@@ -17907,9 +17953,9 @@ pub(crate) fn install_dom(
             function_proto,
             false,
         )?;
-        def_accessor_pair(scope, attr_proto, key, Some(getter), Some(setter))?;
+        def_dom_attribute_pair(scope, attr_proto, key, Some(getter), Some(setter))?;
     }
-    install(
+    install_enumerable(
         scope,
         attr_proto,
         object_proto,
@@ -17928,7 +17974,7 @@ pub(crate) fn install_dom(
     // read the host on every call; `setNamedItem`/`removeNamedItem` mutate it.
     let named_node_map_proto = ordinary(scope)?;
     set_proto(scope, named_node_map_proto, object_proto)?;
-    install(
+    install_enumerable(
         scope,
         named_node_map_proto,
         object_proto,
@@ -17972,7 +18018,7 @@ pub(crate) fn install_dom(
             },
         ],
     )?;
-    def_accessor(
+    def_dom_attribute(
         scope,
         named_node_map_proto,
         "length",
@@ -18024,7 +18070,7 @@ pub(crate) fn install_dom(
         ("defaultPrevented", N_EVENT_DEFAULT_PREVENTED),
         ("timeStamp", N_EVENT_TIME_STAMP),
     ] {
-        def_accessor(scope, event_proto, key, id, function_proto)?;
+        def_dom_attribute(scope, event_proto, key, id, function_proto)?;
     }
     for (key, id) in [
         ("cancelBubble", N_EVENT_CANCEL_BUBBLE_SET),
@@ -18044,9 +18090,9 @@ pub(crate) fn install_dom(
             function_proto,
             false,
         )?;
-        def_accessor_pair(scope, event_proto, key, Some(getter), Some(setter))?;
+        def_dom_attribute_pair(scope, event_proto, key, Some(getter), Some(setter))?;
     }
-    install(
+    install_enumerable(
         scope,
         event_proto,
         object_proto,
@@ -18092,6 +18138,15 @@ pub(crate) fn install_dom(
         false,
         false,
     )?;
+    def_gc(
+        scope,
+        event_proto,
+        "constructor",
+        event_ctor,
+        true,
+        false,
+        true,
+    )?;
     for (name, value) in [
         ("NONE", 0.0),
         ("CAPTURING_PHASE", 1.0),
@@ -18104,7 +18159,7 @@ pub(crate) fn install_dom(
             name,
             value::float_bits(value),
             false,
-            false,
+            true,
             false,
         )?;
         def_num(
@@ -18113,21 +18168,21 @@ pub(crate) fn install_dom(
             name,
             value::float_bits(value),
             false,
-            false,
+            true,
             false,
         )?;
     }
 
     let custom_event_proto = ordinary(scope)?;
     set_proto(scope, custom_event_proto, event_proto)?;
-    def_accessor(
+    def_dom_attribute(
         scope,
         custom_event_proto,
         "detail",
         N_EVENT_DETAIL,
         function_proto,
     )?;
-    install(
+    install_enumerable(
         scope,
         custom_event_proto,
         object_proto,
@@ -18160,6 +18215,15 @@ pub(crate) fn install_dom(
         false,
         false,
     )?;
+    def_gc(
+        scope,
+        custom_event_proto,
+        "constructor",
+        custom_event_ctor,
+        true,
+        false,
+        true,
+    )?;
 
     // UI Events (§5.2–§5.8), `ErrorEvent` (HTML §7.5.2), and the minimal
     // `TouchEvent` (§5.1). Every wrapper brands as `KIND_DOM_EVENT`; the
@@ -18168,9 +18232,9 @@ pub(crate) fn install_dom(
     let ui_event_proto = ordinary(scope)?;
     set_proto(scope, ui_event_proto, event_proto)?;
     for (key, id) in [("view", N_UI_VIEW), ("detail", N_UI_DETAIL)] {
-        def_accessor(scope, ui_event_proto, key, id, function_proto)?;
+        def_dom_attribute(scope, ui_event_proto, key, id, function_proto)?;
     }
-    install(
+    install_enumerable(
         scope,
         ui_event_proto,
         object_proto,
@@ -18195,14 +18259,14 @@ pub(crate) fn install_dom(
 
     let focus_event_proto = ordinary(scope)?;
     set_proto(scope, focus_event_proto, ui_event_proto)?;
-    def_accessor(
+    def_dom_attribute(
         scope,
         focus_event_proto,
         "relatedTarget",
         N_FOCUS_RELATED,
         function_proto,
     )?;
-    install(
+    install_enumerable(
         scope,
         focus_event_proto,
         object_proto,
@@ -18240,9 +18304,9 @@ pub(crate) fn install_dom(
         ("altKey", N_MOD_ALT),
         ("metaKey", N_MOD_META),
     ] {
-        def_accessor(scope, mouse_event_proto, key, id, function_proto)?;
+        def_dom_attribute(scope, mouse_event_proto, key, id, function_proto)?;
     }
-    install(
+    install_enumerable(
         scope,
         mouse_event_proto,
         object_proto,
@@ -18280,7 +18344,7 @@ pub(crate) fn install_dom(
         ("deltaZ", N_WHEEL_DELTAZ),
         ("deltaMode", N_WHEEL_DELTAMODE),
     ] {
-        def_accessor(scope, wheel_event_proto, key, id, function_proto)?;
+        def_dom_attribute(scope, wheel_event_proto, key, id, function_proto)?;
     }
     def_brand(scope, wheel_event_proto, string_proto, "WheelEvent")?;
     let wheel_event_ctor = def_constructible_interface(
@@ -18309,9 +18373,9 @@ pub(crate) fn install_dom(
         ("charCode", N_KEY_CHARCODE),
         ("which", N_KEY_WHICH),
     ] {
-        def_accessor(scope, keyboard_event_proto, key, id, function_proto)?;
+        def_dom_attribute(scope, keyboard_event_proto, key, id, function_proto)?;
     }
-    install(
+    install_enumerable(
         scope,
         keyboard_event_proto,
         object_proto,
@@ -18343,14 +18407,14 @@ pub(crate) fn install_dom(
 
     let composition_event_proto = ordinary(scope)?;
     set_proto(scope, composition_event_proto, ui_event_proto)?;
-    def_accessor(
+    def_dom_attribute(
         scope,
         composition_event_proto,
         "data",
         N_COMP_DATA,
         function_proto,
     )?;
-    install(
+    install_enumerable(
         scope,
         composition_event_proto,
         object_proto,
@@ -18385,7 +18449,7 @@ pub(crate) fn install_dom(
         ("isComposing", N_INPUT_ISCOMPOSING),
         ("inputType", N_INPUT_TYPE),
     ] {
-        def_accessor(scope, input_event_proto, key, id, function_proto)?;
+        def_dom_attribute(scope, input_event_proto, key, id, function_proto)?;
     }
     def_brand(scope, input_event_proto, string_proto, "InputEvent")?;
     let input_event_ctor = def_constructible_interface(
@@ -18407,7 +18471,7 @@ pub(crate) fn install_dom(
         ("colno", N_ERR_COLNO),
         ("error", N_ERR_ERROR),
     ] {
-        def_accessor(scope, error_event_proto, key, id, function_proto)?;
+        def_dom_attribute(scope, error_event_proto, key, id, function_proto)?;
     }
     def_brand(scope, error_event_proto, string_proto, "ErrorEvent")?;
     let error_event_ctor = def_constructible_interface(
@@ -18444,7 +18508,7 @@ pub(crate) fn install_dom(
         ("elapsedTime", N_TRANS_EVENT_ELAPSED_TIME),
         ("pseudoElement", N_TRANS_EVENT_PSEUDO_ELEMENT),
     ] {
-        def_accessor(scope, transition_event_proto, key, id, function_proto)?;
+        def_dom_attribute(scope, transition_event_proto, key, id, function_proto)?;
     }
     def_brand(
         scope,
@@ -18468,7 +18532,7 @@ pub(crate) fn install_dom(
         ("elapsedTime", N_ANIM_EVENT_ELAPSED),
         ("pseudoElement", N_ANIM_EVENT_PSEUDO),
     ] {
-        def_accessor(scope, animation_event_proto, key, id, function_proto)?;
+        def_dom_attribute(scope, animation_event_proto, key, id, function_proto)?;
     }
     def_brand(scope, animation_event_proto, string_proto, "AnimationEvent")?;
     let animation_event_ctor = def_constructible_interface(
@@ -18668,7 +18732,7 @@ pub(crate) fn install_dom(
         function_proto,
         None,
     )?;
-    install(
+    install_enumerable(
         scope,
         event_target_proto,
         object_proto,
@@ -18757,7 +18821,7 @@ pub(crate) fn install_dom(
         function_proto,
         false,
     )?;
-    def_accessor_pair(
+    def_dom_attribute_pair(
         scope,
         event_proto,
         "isTrusted",
@@ -18852,28 +18916,28 @@ pub(crate) fn install_dom(
     let font_set_proto = ordinary(scope)?;
     set_proto(scope, font_set_proto, event_target_proto)?;
     def_brand(scope, font_set_proto, string_proto, "FontFaceSet")?;
-    def_accessor(
+    def_dom_attribute(
         scope,
         font_set_proto,
         "ready",
         N_FONT_SET_READY,
         function_proto,
     )?;
-    def_accessor(
+    def_dom_attribute(
         scope,
         font_set_proto,
         "size",
         N_FONT_SET_SIZE,
         function_proto,
     )?;
-    def_accessor(
+    def_dom_attribute(
         scope,
         font_set_proto,
         "status",
         N_FONT_SET_STATUS,
         function_proto,
     )?;
-    install(
+    install_enumerable(
         scope,
         font_set_proto,
         object_proto,
@@ -18952,7 +19016,16 @@ pub(crate) fn install_dom(
         false,
         false,
     )?;
-    def_accessor(
+    def_gc(
+        scope,
+        font_set_proto,
+        "constructor",
+        font_set_ctor,
+        true,
+        false,
+        true,
+    )?;
+    def_dom_attribute(
         scope,
         document_proto,
         "fonts",
@@ -18990,7 +19063,7 @@ pub(crate) fn install_dom(
         function_proto,
         None,
     )?;
-    install(
+    install_enumerable(
         scope,
         ce_proto,
         object_proto,
@@ -19082,15 +19155,15 @@ pub(crate) fn install_dom(
     // WHATWG HTML `Document.documentElement` and `Document.body` are prototype
     // accessors, not own data on the realm's document object: a second Document
     // (`DOMParser`, `createHTMLDocument`) answers from its own receiver handle.
-    def_accessor(
+    def_dom_attribute(
         scope,
         document_proto,
         "documentElement",
         N_DOM_DOCUMENT_ELEMENT,
         function_proto,
     )?;
-    def_accessor(scope, document_proto, "body", N_DOM_BODY, function_proto)?;
-    def_accessor(
+    def_dom_attribute(scope, document_proto, "body", N_DOM_BODY, function_proto)?;
+    def_dom_attribute(
         scope,
         document_proto,
         "scrollingElement",
@@ -19099,7 +19172,7 @@ pub(crate) fn install_dom(
     )?;
     // `Document.head` answers from the receiver's own tree, so a second
     // document (`DOMParser`, `createHTMLDocument`) reports its own head.
-    def_accessor(scope, document_proto, "head", N_DOM_HEAD, function_proto)?;
+    def_dom_attribute(scope, document_proto, "head", N_DOM_HEAD, function_proto)?;
     // WHATWG DOM §4.5 metadata and browsing-context members. `URL` and
     // `documentURI` are `"about:blank"` (no URL is modelled), `compatMode`
     // reflects the parsed document mode, `characterSet`/`charset`/`inputEncoding`
@@ -19118,7 +19191,7 @@ pub(crate) fn install_dom(
         ("defaultView", N_DOM_DEFAULT_VIEW),
         ("readyState", N_DOM_READY_STATE),
     ] {
-        def_accessor(scope, document_proto, key, id, function_proto)?;
+        def_dom_attribute(scope, document_proto, key, id, function_proto)?;
     }
     def_dom_accessor(
         scope,
@@ -19237,30 +19310,30 @@ pub(crate) fn install_dom(
     )?;
     // CSSOM View §4: viewport dimensions in CSS pixels. These are accessor
     // properties of the window object rather than author-replaceable data.
-    def_accessor(
+    def_dom_attribute(
         scope,
         global,
         "innerWidth",
         N_WINDOW_INNER_WIDTH,
         function_proto,
     )?;
-    def_accessor(
+    def_dom_attribute(
         scope,
         global,
         "innerHeight",
         N_WINDOW_INNER_HEIGHT,
         function_proto,
     )?;
-    def_accessor(scope, global, "scrollX", N_WINDOW_SCROLL_X, function_proto)?;
-    def_accessor(
+    def_dom_attribute(scope, global, "scrollX", N_WINDOW_SCROLL_X, function_proto)?;
+    def_dom_attribute(
         scope,
         global,
         "pageXOffset",
         N_WINDOW_SCROLL_X,
         function_proto,
     )?;
-    def_accessor(scope, global, "scrollY", N_WINDOW_SCROLL_Y, function_proto)?;
-    def_accessor(
+    def_dom_attribute(scope, global, "scrollY", N_WINDOW_SCROLL_Y, function_proto)?;
+    def_dom_attribute(
         scope,
         global,
         "pageYOffset",
@@ -19351,7 +19424,7 @@ pub(crate) fn install_dom(
     def_gc(scope, global, "DOMParser", parser_ctor, true, false, true)?;
     let xml_ser_proto = ordinary(scope)?;
     set_proto(scope, xml_ser_proto, object_proto)?;
-    install(
+    install_enumerable(
         scope,
         xml_ser_proto,
         object_proto,
@@ -19625,7 +19698,7 @@ fn install_dom_exception<'gc>(
         ("message", N_DOM_EXCEPTION_MESSAGE),
         ("code", N_DOM_EXCEPTION_CODE),
     ] {
-        def_accessor(scope, proto, key, id, function_proto)?;
+        def_dom_attribute(scope, proto, key, id, function_proto)?;
     }
     def_brand(scope, proto, string_proto, "DOMException")?;
     let ctor = def_constructible_interface(
@@ -19670,7 +19743,7 @@ fn install_abort<'gc>(
         ("aborted", N_ABORT_SIGNAL_ABORTED),
         ("reason", N_ABORT_SIGNAL_REASON),
     ] {
-        def_accessor(scope, signal_proto, key, id, function_proto)?;
+        def_dom_attribute(scope, signal_proto, key, id, function_proto)?;
     }
     let onabort_getter = make_fn(
         scope,
@@ -19688,14 +19761,14 @@ fn install_abort<'gc>(
         function_proto,
         false,
     )?;
-    def_accessor_pair(
+    def_dom_attribute_pair(
         scope,
         signal_proto,
         "onabort",
         Some(onabort_getter),
         Some(onabort_setter),
     )?;
-    install(
+    install_enumerable(
         scope,
         signal_proto,
         object_proto,
@@ -19777,14 +19850,14 @@ fn install_abort<'gc>(
 
     let controller_proto = ordinary(scope)?;
     set_proto(scope, controller_proto, object_proto)?;
-    def_accessor(
+    def_dom_attribute(
         scope,
         controller_proto,
         "signal",
         N_ABORT_CONTROLLER_SIGNAL,
         function_proto,
     )?;
-    install(
+    install_enumerable(
         scope,
         controller_proto,
         object_proto,
@@ -19932,7 +20005,7 @@ fn install_date<'gc>(
             length: *length,
         })
         .collect();
-    install(
+    install_enumerable(
         scope,
         proto,
         object_proto,
@@ -20007,7 +20080,7 @@ fn install_promise<'gc>(
     let proto = ordinary(scope)?;
     set_proto(scope, proto, object_proto)?;
     let promise_ctor = ctor(scope, "Promise", 1, N_PROMISE, function_proto, proto)?;
-    install(
+    install_enumerable(
         scope,
         proto,
         object_proto,
@@ -20085,7 +20158,7 @@ fn install_weak_set<'gc>(
     function_proto: Gc<'gc, JsCell>,
 ) -> Result<Gc<'gc, JsCell>, GcError> {
     let ctor = ctor(scope, "WeakSet", 0, N_WEAKSET, function_proto, proto)?;
-    install(
+    install_enumerable(
         scope,
         proto,
         proto,
@@ -20137,7 +20210,7 @@ fn install_weak_ref<'gc>(
     function_proto: Gc<'gc, JsCell>,
 ) -> Result<Gc<'gc, JsCell>, GcError> {
     let ctor = ctor(scope, "WeakRef", 1, N_WEAKREF, function_proto, proto)?;
-    install(
+    install_enumerable(
         scope,
         proto,
         proto,
@@ -20185,7 +20258,7 @@ fn install_final_reg<'gc>(
         function_proto,
         proto,
     )?;
-    install(
+    install_enumerable(
         scope,
         proto,
         proto,
@@ -20240,7 +20313,7 @@ fn install_disposable_stack<'gc>(
         function_proto,
         proto,
     )?;
-    install(
+    install_enumerable(
         scope,
         proto,
         proto,
@@ -20318,7 +20391,7 @@ fn install_async_disposable_stack<'gc>(
         function_proto,
         proto,
     )?;
-    install(
+    install_enumerable(
         scope,
         proto,
         proto,
@@ -20392,7 +20465,7 @@ fn install_weak_map<'gc>(
     function_proto: Gc<'gc, JsCell>,
 ) -> Result<Gc<'gc, JsCell>, GcError> {
     let ctor = ctor(scope, "WeakMap", 0, N_WEAKMAP, function_proto, proto)?;
-    install(
+    install_enumerable(
         scope,
         proto,
         proto,
@@ -20458,7 +20531,7 @@ fn install_set<'gc>(
     function_proto: Gc<'gc, JsCell>,
 ) -> Result<Gc<'gc, JsCell>, GcError> {
     let ctor = ctor(scope, "Set", 0, N_SET, function_proto, proto)?;
-    install(
+    install_enumerable(
         scope,
         proto,
         proto,
@@ -20562,7 +20635,7 @@ fn install_map<'gc>(
     function_proto: Gc<'gc, JsCell>,
 ) -> Result<Gc<'gc, JsCell>, GcError> {
     let ctor = ctor(scope, "Map", 0, N_MAP, function_proto, proto)?;
-    install(
+    install_enumerable(
         scope,
         proto,
         proto,
@@ -20673,7 +20746,7 @@ fn install_symbol_prototype<'gc>(
     {
         def_gc(scope, proto, "constructor", ctor, true, false, true)?;
     }
-    install(
+    install_enumerable(
         scope,
         proto,
         object_proto,
@@ -20692,7 +20765,7 @@ fn install_symbol_prototype<'gc>(
             },
         ],
     )?;
-    def_accessor(
+    def_dom_attribute(
         scope,
         proto,
         "description",
@@ -20761,7 +20834,7 @@ fn install_bigint_prototype<'gc>(
         def_gc(scope, ctor, "prototype", proto, false, false, false)?;
     }
     def_gc(scope, proto, "constructor", ctor, true, false, true)?;
-    install(
+    install_enumerable(
         scope,
         proto,
         object_proto,
@@ -21757,6 +21830,40 @@ fn install<'gc>(
     Ok(())
 }
 
+/// [`install`] for a Web IDL interface prototype or namespace object.
+///
+/// Spec: WHATWG Web IDL §3.7.4: an operation property is
+/// `{ [[Writable]]: true, [[Enumerable]]: true, [[Configurable]]: true }`.
+/// `install` itself stays non-enumerable because the ECMAScript builtins it also
+/// installs (`Function.prototype`, `Number.isFinite`, …) must stay hidden from
+/// `for`-`in` and `Object.keys`.
+fn install_enumerable<'gc>(
+    scope: &mut GcScope<'gc>,
+    obj: Gc<'gc, JsCell>,
+    object_proto: Gc<'gc, JsCell>,
+    string_proto: Gc<'gc, JsCell>,
+    function_proto: Gc<'gc, JsCell>,
+    methods: &[Method],
+) -> Result<(), GcError> {
+    install(
+        scope,
+        obj,
+        object_proto,
+        string_proto,
+        function_proto,
+        methods,
+    )?;
+    scope.mutate_cell(obj, |cell, _| {
+        for method in methods {
+            for prop in &mut cell.props {
+                if matches!(&prop.key, Key::Str(name) if name == method.name) {
+                    prop.enumerable = true;
+                }
+            }
+        }
+    })
+}
+
 pub(crate) fn def_gc<'gc>(
     scope: &mut GcScope<'gc>,
     obj: Gc<'gc, JsCell>,
@@ -21819,8 +21926,10 @@ pub(crate) fn def_accessor_pair<'gc>(
     def_accessor_pair_key(scope, obj, Key::Str(key.to_owned()), getter, setter)
 }
 
-/// [`def_accessor_pair`] with enumerable accessors, for the window-linked
-/// event handlers enumerated by `Body-FrameSet-Event-Handlers`.
+/// [`def_accessor_pair`] spelled out with enumerable accessors, for the
+/// window-linked event handlers enumerated by `Body-FrameSet-Event-Handlers`.
+/// Every Web IDL accessor helper is enumerable now; this name stays because the
+/// event handlers read as one group.
 pub(crate) fn def_enumerable_accessor_pair<'gc>(
     scope: &mut GcScope<'gc>,
     obj: Gc<'gc, JsCell>,
@@ -21841,10 +21950,11 @@ fn def_accessor_pair_key<'gc>(
     def_accessor_pair_key_enumerable(scope, obj, key, getter, setter, false)
 }
 
-/// [`def_accessor_pair_key`] with an enumerable flag. Web IDL interface
-/// members are enumerable, but this tier keeps historical non-enumerable
-/// accessors everywhere except the window-linked event handlers, whose
-/// enumeration `Body-FrameSet-Event-Handlers` pins.
+/// [`def_accessor_pair_key`] with an enumerable flag.
+///
+/// Spec: WHATWG Web IDL §3.7.3/§3.7.4: attribute and operation properties are
+/// `{ [[Writable]]: true, [[Enumerable]]: true, [[Configurable]]: configurable }`,
+/// so every interface-member helper here passes `true`.
 fn def_accessor_pair_key_enumerable<'gc>(
     scope: &mut GcScope<'gc>,
     obj: Gc<'gc, JsCell>,
@@ -21876,7 +21986,7 @@ fn def_getter<'gc>(
     key: &str,
     getter: Gc<'gc, JsCell>,
 ) -> Result<(), GcError> {
-    def_accessor_pair(scope, obj, key, Some(getter), None)
+    def_dom_attribute_pair(scope, obj, key, Some(getter), None)
 }
 
 fn def_sym<'gc>(

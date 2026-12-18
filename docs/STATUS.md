@@ -22,6 +22,33 @@ Other sections cover [WebCrypto](#webcrypto-on-cryptosubtle),
 [resource loading](#offline-and-network-rendering),
 [CSSOM](#cssom-and-hit-testing) and [agent APIs](#agent-native-engine-primitives).
 
+### December 17 Moonshot 03 M1 slice (`2b35a9270`)
+
+`cargo xtask verify` passed on macOS arm64 (`rustc 1.99.0`) at
+`2b35a9270`: provision, fmt, build, workspace Clippy `-D warnings`, the whole
+workspace test run, `ae-specgen` determinism, the corpus smokes, parse audits,
+oracle smoke, fuzz-target compilation, `cargo-deny`, the unsafe-ledger audit at
+0 violations, Oxlint at 0 warnings/0 errors, and the new cross-language
+`bindings/check.py` parity gate.
+
+The engine-side page boundary is real: the sandboxed `ae-renderer` child parses,
+owns the DOM, runs the page's JavaScript, styles, lays out, paints and rasterizes,
+then ships damage-bounded chunks, while the parent only validates generations,
+reassembles and presents. Five of the six child proofs are green with PIDs on
+both sides, including `SIGSTOP` of a disposable child with zero-latency chrome
+typing and a surviving sibling, and one crash report with a fresh-navigation
+restore that rejects the pre-crash frame. The parent keeps the in-process
+document as an explicitly labelled shadow for the queries M1 does not route over
+IPC yet. Details: [MOONSHOT-03-STATUS.md](MOONSHOT-03-STATUS.md).
+
+`ae-embed` carries the host contract at version 2 (C ABI 3); `apps/aux-rune`
+hosts the pinned Rune `NativeView` and its browser controls; the AppKit reference
+host replays all eight journey steps through posted events with per-step
+verdicts. Rendering: `css-color` 320/321, `css-display` 226/226, `css-shadow`
+114/114 reftests and 834/834 testharness subtests with no failures and one
+`rel=mismatch` skip — 677/678 recursive pairs, 676 pixel-identical. Test262
+native coverage 1050 -> 1246 of 1328 with tier 0 held at 1328/1328.
+
 ## Checkout and verification
 
 Run commands from the repository root. The engine builds independently of

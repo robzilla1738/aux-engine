@@ -4512,6 +4512,29 @@ probe(function() {
     }
 
     #[test]
+    fn stringify_survives_a_scavenge_mid_walk() -> Result<(), VmError> {
+        // `JSON.stringify` walks live containers while allocating escaped text
+        // and key lists. The container is only reachable through the recursion
+        // at that point, so a scavenge mid-walk used to leave it dangling and
+        // the walk failed with a dead GC pointer. The tiny test nursery makes
+        // the walk collect many times (ECMA-262 §25.5.2).
+        let mut realm = realm()?;
+        let deep = r"
+            var root = {};
+            for (var i = 0; i < 120; i++) {
+                var node = {};
+                for (var j = 0; j < 16; j++) {
+                    node['k' + j] = { v: j, s: 'x'.repeat(48) };
+                }
+                root['n' + i] = node;
+            }
+            JSON.stringify(root).length > 1000
+        ";
+        assert_eq!(eval(&mut realm, deep)?, "true");
+        Ok(())
+    }
+
+    #[test]
     fn snapshot_and_minor_gc_keep_bindings() -> Result<(), VmError> {
         let mut realm = realm()?;
         eval(&mut realm, "let x = 1")?;

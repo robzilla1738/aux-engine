@@ -10,13 +10,16 @@ Two tranches live here.
   `ae_embed::host` and built the browser controls: tabs, back/forward/reload/stop, an address field
   whose committed origin comes from the view's own events, focus ownership, surface detachment and
   recovery.
-* **U (this tranche)** moves to contract 2 / ABI 3 and makes the pane show the page: frames come
+* **U (third tranche)** measures and paces presentation, times input to the first frame, proves the
+  idle path issues no frame requests, and gives the page a real accessibility tree (role, name,
+  description, order) that the OS reads back through the AX API. Details and numbers in §9.
+* **U (second tranche)** moved to contract 2 / ABI 3 and makes the pane show the page: frames come
   from `Host::frame_request` → `submit_requested_frame`, are blitted into the Aux-owned view at the
   surface's backing scale honouring the damage rect, with one request in flight per view. It adds
   the accessibility bridge (one subtree per commit, hit cache cleared at the same points), replaces
   the crash dance with the typed `health()` / `recover_view` state machine, branches on `tick`'s
   `ran` flag, and disables history controls from the typed `No*Entry` rejections. It builds against
-  the `sdk-contracts` worktree until contract 2 lands on `main` (see `Cargo.toml`).
+  `crates/ae-embed` in this repository (contract 2 is on `main`).
 
 Nothing outside `apps/aux-rune/` was edited. Every engine gap is recorded in §6 and in the module
 docs of `src/engine.rs` instead of being patched.
@@ -79,7 +82,8 @@ cargo fmt --check                                   # clean
 cargo clippy --all-targets -- -D warnings           # clean
 cargo test                                          # 24 pass (15 model, 8 chrome-state, 1 field)
 cargo build --release
-AUX_RUNE_EVIDENCE=evidence/t2-run-1.csv ./target/release/aux-rune
+AUX_RUNE_EVIDENCE=evidence/t3-run-1.csv ./target/release/aux-rune
+AUX_RUNE_AX_DUMP=evidence/t3-ax-tree.csv ./target/release/aux-rune   # AX tree as the OS reads it
 ./scripts/boundary.sh                               # boundary ok
 cargo deny check licenses bans sources advisories   # all ok
 ```
@@ -220,7 +224,7 @@ Recorded, not patched. Contract 2 closed most of the first tranche's list; what 
 
 ```sh
 cd apps/aux-rune
-# Cargo.toml points at ../../worktrees/sdk-contracts/crates/ae-embed for contract 2; flip it back
+# Cargo.toml points at ../../crates/ae-embed (contract 2 on main)
 # to ../../crates/ae-embed once contract 2 is on main.
 cargo test && ./scripts/boundary.sh && cargo deny check licenses bans sources advisories
 cargo build --release && AUX_RUNE_EVIDENCE=evidence/run.csv ./target/release/aux-rune
@@ -230,3 +234,85 @@ H's 100-cycle harness, feature-set sizes, licence notes and host decision are un
 [`docs/experiment-h.md`](docs/experiment-h.md); its three live CSVs stay in `evidence/`. The
 100-cycle run is not reproduced by the U binary: U runs 20 cycles of the same hazards on the real
 binding so the two tranches stay comparable, and H's evidence keeps standing on its own.
+
+## 9. Pacing, latency, idle and accessibility (third tranche)
+
+### Pacing
+
+Presentation is request-driven, never on a timer: a frame is only submitted when the previous
+request has completed and the pane has something to paint, and the *page clock* is paced to the
+display (floored at 60 Hz for a CPU-presented pane) with `wake_after(ZERO)` so the loop is woken by
+the display link instead of spinning. Per-pane present intervals are recorded with the monotonic
+clock, judged against the resolved refresh period, and reported as p50/p99 plus dropped counts.
+Intervals that span a structural change (attach, recovery, commit) are excluded by design and can
+be counted separately.
+
+Run 1, the run the rest of the table comes from:
+
+| Metric | Before (second tranche) | Now |
+|---|---|---|
+| p50 present interval | 10.1 ms, judged against 8.3 ms | **11.0 ms** against a 16.7 ms budget (display resolved as 120 Hz) |
+| p99 present interval | 39–55 ms | **48.7 ms** |
+| on-time within 1.5 budgets | 77 % | **93–97 %** over three runs |
+| requests vs presents | 1.0 per present | 1.0 per present, 0 coalesced |
+| poll cadence (ceiling) | 547 µs p50 | 819 µs p50 |
+
+The poll loop, not our pacing, is the ceiling: Rune polls at sub-millisecond cadence and the pane
+follows the display for presents. Q's 0.14 % on-time and 275 ms p95 were measured on the reference
+host's in-process pump; against a 60 Hz budget this pane is at 93–97 % on time with a p50 at
+11.0 ms.
+
+### Input latency
+
+The adapter timestamps the OS event on arrival (in `page_mouse_down:` / `page_key_down:`) and
+chrome keystrokes at the point they are sent, before the synthetic event is built. The model
+attributes the stamp to the first frame that carries the effect, and reports page and chrome
+percentiles separately, the way `cpu_trace@2` splits them:
+
+| Class | p50 | p99 | Samples |
+|---|---|---|---|
+| Page (pointer/key) | 7.9 ms | (one sample per burst) | 2 |
+| Chrome (address field) | 0.2–0.5 ms | 0.5 ms | 1–4 |
+
+Both are well inside the 50 ms gate; the page number includes the full paced present, the chrome
+number the next frame after the keystroke.
+
+### Idle
+
+The idle window (60 paced frames with a static page) now asserts three things: zero paints, zero
+`frame_request` calls, and nothing left in flight — plus the surface staying bound. All four pass;
+the run reports `0 requests` over the window.
+
+### Accessibility
+
+The pane publishes a real subtree: `AccessibleHandle` gives role, name and description with a
+depth, `set_a11y` nests them under the nearest shallower node, and the view exposes the roots. Rune's
+container hides its subviews from AX, so the roots are published as an `AXChildren` override on the
+view, its ancestors and its accessibility parents; because AppKit may call getters from the
+accessibility server's thread, the tree lives in a process-wide map, not thread-local state.
+
+What the OS actually reads back, via `AXUIElementCreateApplication` + `AXUIElementCopyAttributeValue`
+(`evidence/t3-ax-tree.csv`) — the same API VoiceOver consumes:
+
+```
+0,role=AXWindow title="Aux ⇄ Rune controls" children=1
+1,role=document children=3
+2,role=heading { level: 1 } title="Beta — page three" desc="Beta — page three" children=0
+2,role=button title="Fine" desc="Fine" children=0
+2,role=list children=2
+3,role=listitem children=0
+3,role=listitem children=0
+```
+
+The tree is rebuilt once per commit (`builds == commits`), the hit-test cache is cleared at the same
+two points, and roles/names/descriptions and order are asserted in the receipt.
+
+**VoiceOver pass: API-level, not earpiece-level, and stated as such.** VoiceOver launches in this
+session but neither `osascript` nor `cliclick` holds the Accessibility permission on this machine
+(both report it), so the VO cursor could not be driven. The tree above is the one VoiceOver reads;
+the remaining manual steps are driving the VO cursor and hearing it.
+
+### Still open
+
+IME composition over a live page, fullscreen, and moving a tab between windows are untouched in this
+tranche. Contract 2 is on `main`, so `Cargo.toml` points at the in-repo crate.

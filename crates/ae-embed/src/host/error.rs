@@ -43,6 +43,19 @@ pub enum HostError {
         /// Renderer process ID that owns the document.
         pid: u32,
     },
+    /// A renderer owns the document but has exited; recover the view first.
+    RendererLost {
+        /// Renderer process that exited.
+        pid: u32,
+    },
+    /// The view is healthy, so it cannot be recovered.
+    NotLost,
+    /// `back` was called with no earlier history entry.
+    NoBackEntry,
+    /// `forward` was called with no later history entry.
+    NoForwardEntry,
+    /// `reload` was called with no stored document to reload.
+    NoReloadEntry,
     /// The document is already mutably owned by another view.
     DocumentOwnedElsewhere {
         /// View that currently owns the document.
@@ -78,6 +91,13 @@ impl std::fmt::Display for HostError {
             Self::OwnedByRenderer { pid } => {
                 write!(formatter, "document is owned by renderer {pid}")
             }
+            Self::RendererLost { pid } => {
+                write!(formatter, "renderer {pid} exited; recover the view")
+            }
+            Self::NotLost => formatter.write_str("view is not in a loss state"),
+            Self::NoBackEntry => formatter.write_str("no earlier history entry"),
+            Self::NoForwardEntry => formatter.write_str("no later history entry"),
+            Self::NoReloadEntry => formatter.write_str("no stored document to reload"),
             Self::DocumentOwnedElsewhere { owner } => {
                 write!(formatter, "document is owned by view {owner:?}")
             }
@@ -161,6 +181,11 @@ pub enum FrameReject {
         /// Configured in-flight bound.
         limit: u8,
     },
+    /// The renderer that produced the document has exited.
+    RendererLost {
+        /// Renderer process that exited.
+        pid: u32,
+    },
     /// The surface is suspended or detached, so it cannot accept frames.
     SurfaceInactive {
         /// Current surface state label.
@@ -211,11 +236,32 @@ impl std::fmt::Display for FrameReject {
             }
             Self::InFlightLimit { limit } => write!(formatter, "in-flight bound {limit} reached"),
             Self::SurfaceInactive { state } => write!(formatter, "surface {state}"),
+            Self::RendererLost { pid } => write!(formatter, "renderer {pid} exited"),
         }
     }
 }
 
 impl std::error::Error for FrameReject {}
+
+impl FrameReject {
+    /// Whether the frame lost a race rather than being malformed.
+    #[must_use]
+    pub const fn is_stale(&self) -> bool {
+        matches!(
+            self,
+            Self::StaleDocument { .. } | Self::StaleSurface { .. } | Self::OutOfOrder { .. }
+        )
+    }
+
+    /// Whether the producer must wait for a new document or surface binding.
+    #[must_use]
+    pub const fn needs_rebind(&self) -> bool {
+        matches!(
+            self,
+            Self::StaleSurface { .. } | Self::SurfaceInactive { .. } | Self::RendererLost { .. }
+        )
+    }
+}
 
 /// Why a surface binding request was rejected.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -327,10 +373,63 @@ impl std::fmt::Display for InputReject {
 impl std::error::Error for InputReject {}
 
 impl HostError {
-    /// Whether this error means the caller must re-resolve its handle.
+    /// Whether the handle named by this error is no longer the live one.
+    ///
+    /// A caller that sees this must stop using the handle it holds.
+    #[must_use]
+    pub const fn is_revoked(&self) -> bool {
+        matches!(
+            self,
+            Self::StaleHandle { .. } | Self::Revoked { .. } | Self::AlreadySettled { .. }
+        )
+    }
+
+    /// Alias of [`HostError::is_revoked`]; kept for callers written before the
+    /// dedicated predicates existed.
     #[must_use]
     pub const fn is_revocation(&self) -> bool {
-        matches!(self, Self::StaleHandle { .. } | Self::Revoked { .. })
+        self.is_revoked()
+    }
+
+    /// Whether the rejection is a staleness rule rather than a bad argument.
+    ///
+    /// Stale work is expected during recovery (a frame or navigation that lost a
+    /// race) and should not be reported to the user as an error.
+    #[must_use]
+    pub const fn is_stale(&self) -> bool {
+        match self {
+            Self::StaleHandle { .. } | Self::AlreadySettled { .. } => true,
+            Self::Frame(reject) => reject.is_stale(),
+            Self::Surface(_)
+            | Self::Input(_)
+            | Self::UnknownCommand { .. }
+            | Self::OwnedByRenderer { .. }
+            | Self::RendererLost { .. }
+            | Self::NotLost
+            | Self::NoBackEntry
+            | Self::NoForwardEntry
+            | Self::NoReloadEntry
+            | Self::DocumentOwnedElsewhere { .. }
+            | Self::Revoked { .. }
+            | Self::WrongThread
+            | Self::Shutdown
+            | Self::Engine(_) => false,
+        }
+    }
+
+    /// Whether this error means the view needs [`Host::recover_view`](crate::host::Host::recover_view).
+    #[must_use]
+    pub const fn needs_recovery(&self) -> bool {
+        matches!(self, Self::RendererLost { .. })
+    }
+
+    /// Whether a typed history rejection came back.
+    #[must_use]
+    pub const fn is_history_exhausted(&self) -> bool {
+        matches!(
+            self,
+            Self::NoBackEntry | Self::NoForwardEntry | Self::NoReloadEntry
+        )
     }
 
     /// Whether this error is a frame validation failure.
@@ -344,9 +443,14 @@ impl HostError {
     pub const fn label(&self) -> &'static str {
         match self {
             Self::StaleHandle { .. } | Self::Revoked { .. } => "revoked",
-            Self::UnknownCommand { .. } => "unknown_command",
             Self::AlreadySettled { .. } => "already_settled",
+            Self::UnknownCommand { .. } => "unknown_command",
             Self::OwnedByRenderer { .. } => "owned_by_renderer",
+            Self::RendererLost { .. } => "renderer_lost",
+            Self::NotLost => "not_lost",
+            Self::NoBackEntry => "no_back_entry",
+            Self::NoForwardEntry => "no_forward_entry",
+            Self::NoReloadEntry => "no_reload_entry",
             Self::DocumentOwnedElsewhere { .. } => "document_owned_elsewhere",
             Self::Frame(_) => "frame_reject",
             Self::Surface(_) => "surface_reject",

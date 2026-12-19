@@ -1,4 +1,6 @@
 #![forbid(unsafe_code)]
+// Diagnostics under construction still print to stderr.
+#![allow(clippy::print_stderr)]
 
 //! Trusted UI-free browser kernel broker: process lifecycle, pre-warmed spare
 //! renderer pool, site-per-process assignment, out-of-process frames,
@@ -8,6 +10,7 @@
 //! child, hands it one site and one document at a time, validates the frames
 //! that come back, and rejects anything stale before a host can present it.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::num::NonZeroU64;
 use std::path::PathBuf;
@@ -271,6 +274,18 @@ pub struct RendererHandle {
     /// A request timed out, so its reply is still in flight and must be
     /// consumed before the next request can be trusted.
     pending_reply: bool,
+    /// Shared-memory frame ring per view, once attached.
+    rings: HashMap<ViewId, RingState>,
+}
+
+/// One attached ring plus the frame buffer its damage is applied to.
+#[derive(Debug)]
+struct RingState {
+    ring: ae_ipc::shm::Ring,
+    buffer: Vec<u8>,
+    width: u32,
+    height: u32,
+    stride: u32,
 }
 
 impl RendererHandle {
@@ -364,6 +379,7 @@ impl RendererHandle {
         height: u32,
         scale_milli: u32,
         scroll: (i32, i32),
+        first_frame: u64,
         deadline: Duration,
     ) -> Result<Reply, KernelError> {
         self.channel.send(&KernelToRenderer::CreateView {
@@ -380,6 +396,7 @@ impl RendererHandle {
             html: html.to_owned(),
             scroll_x: scroll.0,
             scroll_y: scroll.1,
+            first_frame,
         })?;
         self.exchange(deadline, &Expect::view(view, nav))
     }
@@ -571,6 +588,15 @@ impl RendererHandle {
         self.exchange(deadline, &Expect::view(view, nav))
     }
 
+    /// Drops a view generation in the renderer (fire and forget, idempotent).
+    ///
+    /// # Errors
+    /// Returns [`KernelError`] when the command cannot be written.
+    pub fn destroy_view(&mut self, view: ViewId) -> Result<(), KernelError> {
+        // The ring stays mapped: the view id survives the document swap.
+        Ok(self.channel.send(&KernelToRenderer::DestroyView { view })?)
+    }
+
     /// Cancels a task without waiting for its outcome.
     ///
     /// # Errors
@@ -756,7 +782,18 @@ impl RendererHandle {
                         self.finish_assembly(assembly, deadline, expect)?,
                     ));
                 }
+                RendererToKernel::FrameReady {
+                    view,
+                    nav,
+                    frame,
+                    copied,
+                    damage,
+                } => {
+                    let pixels = self.read_ringed(view, nav, frame, copied, &damage, expect)?;
+                    return Ok(Reply::Frame(pixels));
+                }
                 other => {
+                    eprintln!("terminal saw {other:?}");
                     return Err(KernelError::ProtocolViolation(match other {
                         RendererToKernel::FrameChunk { .. } => "chunk without a header",
                         RendererToKernel::RendererReady { .. } => "duplicate handshake",
@@ -784,12 +821,22 @@ impl RendererHandle {
                 return Err(KernelError::Timeout);
             }
             match self.channel.recv_within(remaining)? {
+                RendererToKernel::FrameReady {
+                    view,
+                    nav,
+                    frame,
+                    copied,
+                    damage,
+                } => {
+                    return self.read_ringed(view, nav, frame, copied, &damage, expect);
+                }
                 message @ RendererToKernel::FrameHeader { .. } => break message,
                 RendererToKernel::Error { code, detail } => {
                     return Err(KernelError::Renderer { code, detail });
                 }
                 RendererToKernel::Cancelled { .. } => return Err(KernelError::Exited),
                 other => {
+                    eprintln!("terminal saw {other:?}");
                     return Err(KernelError::ProtocolViolation(match other {
                         RendererToKernel::FrameChunk { .. } => "chunk without a header",
                         _ => "expected a frame header",
@@ -890,6 +937,172 @@ impl RendererHandle {
     }
 
     #[allow(clippy::unused_self)]
+    /// Asks the renderer to own a shared-memory ring for `view` and maps it.
+    ///
+    /// Returns `false` when the renderer cannot provide one, in which case the
+    /// chunk path stays in force for that view.
+    ///
+    /// # Errors
+    /// Returns [`KernelError`] on transport failure.
+    pub fn attach_ring(
+        &mut self,
+        view: ViewId,
+        width: u32,
+        height: u32,
+        deadline: Duration,
+    ) -> Result<bool, KernelError> {
+        let stride = width.saturating_mul(4);
+        let bytes = u64::from(stride) * u64::from(height);
+        let bytes = u32::try_from(bytes).unwrap_or(u32::MAX);
+        // A resize changes the slot size; the old mapping cannot serve the new
+        // extent, so replace it instead of writing past it.
+        if let Some(state) = self.rings.get(&view)
+            && state.width == width
+            && state.height == height
+        {
+            return Ok(true);
+        }
+        self.rings.remove(&view);
+        // The kernel creates the object: a sandboxed renderer's own registration
+        // is not openable by name afterwards, a kernel one is.
+        let ring = ae_ipc::shm::Ring::create("ae-ring-k", bytes as usize)
+            .map_err(|_| KernelError::Inbound("ring create failed"))?;
+        let raw_fd = ring.raw_fd();
+        ring.check_magic()
+            .map_err(|_| KernelError::Inbound("ring magic mismatch"))?;
+        let name = ring.name().to_owned();
+        self.rings.insert(
+            view,
+            RingState {
+                ring,
+                buffer: vec![0; bytes as usize],
+                width,
+                height,
+                stride,
+            },
+        );
+        // The descriptor rides on the message, so nothing has to resolve a name
+        // across the sandbox boundary.
+        self.channel
+            .send_with_fd(&KernelToRenderer::AttachRing { view, name, bytes }, raw_fd)?;
+        // The child answers the attach with exactly one message, so this is a
+        // single bounded wait rather than a loop.
+        let started = Instant::now();
+        let remaining = deadline.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(KernelError::Timeout);
+        }
+        match self.channel.recv_within(remaining)? {
+            RendererToKernel::RingAttached { .. } => Ok(true),
+            RendererToKernel::RingFailed { detail, .. } => {
+                let _ = detail;
+                self.rings.remove(&view);
+                Ok(false)
+            }
+            RendererToKernel::Error { code, detail } => Err(KernelError::Renderer { code, detail }),
+            other => {
+                let _ = other;
+                Err(KernelError::ProtocolViolation("expected a ring answer"))
+            }
+        }
+    }
+
+    /// Whether `view` has a ring.
+    #[must_use]
+    pub fn has_ring(&self, view: ViewId) -> bool {
+        self.rings.contains_key(&view)
+    }
+
+    /// Reads one ringed frame, applying its damage to the view buffer.
+    fn read_ringed(
+        &mut self,
+        view: ViewId,
+        nav: NavId,
+        frame: FrameSeq,
+        copied: u32,
+        damage: &[(u32, u32, u32, u32)],
+        expect: &Expect,
+    ) -> Result<InboundFrame, KernelError> {
+        Self::check_generation(expect, view, nav)?;
+        let Some(state) = self.rings.get_mut(&view) else {
+            return Err(KernelError::Inbound("frame names a view without a ring"));
+        };
+        let meta = state
+            .ring
+            .read_header()
+            .map_err(|_| KernelError::Inbound("ring header unreadable"))?;
+        if meta.frame != frame.raw() || meta.nav != nav.raw() {
+            return Err(KernelError::Inbound(
+                "ring header disagrees with the message",
+            ));
+        }
+        if meta.width != state.width || meta.height != state.height || meta.stride != state.stride {
+            return Err(KernelError::Inbound("ring header changed geometry"));
+        }
+        if meta.damage.len() != damage.len() {
+            return Err(KernelError::Inbound("ring damage count disagrees"));
+        }
+        let mut expected = 0_u32;
+        for (rect, wire) in meta.damage.iter().zip(damage) {
+            if (rect.x, rect.y, rect.width, rect.height) != *wire {
+                return Err(KernelError::Inbound(
+                    "ring damage disagrees with the message",
+                ));
+            }
+            if rect.x.saturating_add(rect.width) > state.width
+                || rect.y.saturating_add(rect.height) > state.height
+            {
+                return Err(KernelError::Inbound("ring damage exceeds the frame"));
+            }
+            expected =
+                expected.saturating_add(rect.width.saturating_mul(rect.height).saturating_mul(4));
+        }
+        if expected != copied || meta.copied != copied {
+            return Err(KernelError::Inbound("ring copied byte count disagrees"));
+        }
+        // Empty damage is a legitimate "nothing changed" frame; the buffer stays
+        // as it was and the host simply re-presents it.
+        let slot = state.ring.slot();
+        let row = usize::try_from(state.stride).unwrap_or(0);
+        for rect in &meta.damage {
+            let x0 = usize::try_from(rect.x).unwrap_or(0) * 4;
+            let x1 = usize::try_from(rect.x.saturating_add(rect.width)).unwrap_or(0) * 4;
+            for y in rect.y..rect.y.saturating_add(rect.height) {
+                let at = usize::try_from(y).unwrap_or(0) * row;
+                let (Some(src), Some(dst)) = (
+                    slot.get(at + x0..at + x1),
+                    state.buffer.get_mut(at + x0..at + x1),
+                ) else {
+                    return Err(KernelError::Inbound("ring damage outside the slot"));
+                };
+                dst.copy_from_slice(src);
+            }
+        }
+        let _ = self
+            .channel
+            .send(&KernelToRenderer::FrameRelease { view, frame });
+        let damage_rect = meta.damage.first().copied().map_or(
+            DamageRect::full(state.width, state.height),
+            |rect| DamageRect {
+                x: rect.x,
+                y: rect.y,
+                width: rect.width,
+                height: rect.height,
+            },
+        );
+        Ok(InboundFrame {
+            view,
+            nav,
+            frame,
+            width: state.width,
+            height: state.height,
+            damage: damage_rect,
+            paint_kind: 1,
+            pixels: state.buffer.clone(),
+            ringed: true,
+        })
+    }
+
     /// Reads the frame that follows a terminal reply.
     ///
     /// # Errors
@@ -919,7 +1132,7 @@ impl RendererHandle {
                 return Err(KernelError::Timeout);
             }
             match self.channel.recv_within(remaining) {
-                Err(IpcError::Timeout) => return Ok(()),
+                Err(IpcError::Timeout) | Ok(RendererToKernel::FrameReady { .. }) => return Ok(()),
                 Err(err) => return Err(KernelError::from(err)),
                 Ok(RendererToKernel::FrameHeader { chunks, .. }) => chunks_left = Some(chunks),
                 Ok(RendererToKernel::FrameChunk { .. }) => match chunks_left {
@@ -1184,6 +1397,7 @@ impl RendererPool {
                     channel,
                     accepted_version: PROTOCOL_MIN_VERSION,
                     pending_reply: false,
+                    rings: HashMap::new(),
                 };
                 handle.kill_and_reap();
                 return Err(err);
@@ -1202,6 +1416,7 @@ impl RendererPool {
             channel,
             accepted_version: accepted,
             pending_reply: false,
+            rings: HashMap::new(),
         };
 
         match handle.channel.recv_within(HANDSHAKE_TIMEOUT) {

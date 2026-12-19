@@ -51,21 +51,25 @@ fn frame_cycle_retires_bytes_and_returns_in_flight_to_zero() {
     assert_eq!(page.frames_in_flight(), 1);
     assert!(page.frame_bytes_in_flight() >= bytes.len());
 
-    // The layer copies before the release, so the bytes retire immediately.
+    // The layer copies before the release, and a present retires the frame it
+    // replaced: an idle window holds no frame record and no bytes at all.
     page.release_lease();
     page.present_frame(frame).expect("present");
-    assert_eq!(page.frames_in_flight(), 1, "presented frame is still held");
+    assert_eq!(
+        page.frames_in_flight(),
+        0,
+        "a presented frame is retired once the layer owns the copy"
+    );
+    assert_eq!(page.frame_bytes_in_flight(), 0);
 
-    // The next present retires the previous one and frees its bytes.
     let next = page
         .submit_frame(640, 480, 640 * 4, &bytes, &damage, true)
         .expect("submit")
         .expect("accepted frame");
     page.release_lease();
     page.present_frame(next).expect("present");
-    assert_eq!(page.frames_in_flight(), 1, "only the newest frame is held");
+    assert_eq!(page.frames_in_flight(), 0);
 
-    // Retiring the presented frame gives the last bytes back.
     page.retire_presented();
     assert_eq!(page.frames_in_flight(), 0);
     assert_eq!(page.frame_bytes_in_flight(), 0);

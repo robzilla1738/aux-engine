@@ -11,6 +11,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 mod app;
+mod ax;
 mod chrome;
 mod driver;
 mod engine;
@@ -46,7 +47,12 @@ fn die(message: &str) -> ! {
 
 fn poll(state: &mut App, _dt: f64, tx: &mut Tx) -> bool {
     let dirty = state.pump(tx);
-    if state.shell().work_immediate() {
+    if state.driver_finished() {
+        after_finish(state, tx);
+        return dirty;
+    }
+    // Real work is answered now; a finished scenario with an animated page waits for the display.
+    if state.needs_frame() {
         tx.request_poll();
     } else if state.shell().wants_display_frame() {
         // A shown page steps its own animation from the display frame, not a timer.
@@ -54,13 +60,60 @@ fn poll(state: &mut App, _dt: f64, tx: &mut Tx) -> bool {
     } else if !state.driver_finished() {
         tx.request_poll();
     }
-    if state.driver_mut().finished() {
-        finish(state);
-    }
     dirty
 }
 
-fn finish(state: &mut App) {
+/// Runs once after the scenario: evidence, then the AX dump served by the live run loop.
+fn after_finish(state: &mut App, tx: &mut Tx) {
+    if !state.afterwards_started() {
+        state.start_afterwards();
+        write_evidence(state);
+        if std::env::var_os("AUX_RUNE_TRACE").is_some() {
+            let tab = state.shell().active();
+            eprintln!(
+                "  ax-ready: active={:?} handles={} view_a11y={:?}",
+                tab,
+                tab.and_then(|tab| state.shell().pane(tab))
+                    .map_or(0, |pane| pane.a11y().len()),
+                tab.map(|tab| state.a11y_children(tab))
+            );
+        }
+    }
+    tx.request_poll();
+    let grown = state.frames_since_afterwards();
+    if let Ok(path) = std::env::var("AUX_RUNE_AX_DUMP")
+        && grown == 30
+    {
+        // Wait a few frames so the accessibility server has synced the published tree.
+        std::thread::spawn(move || {
+            // The accessibility server fills the tree as the run loop serves it: retry briefly.
+            let mut best = String::new();
+            for _ in 0..12 {
+                let mut text = String::from("depth,element\n");
+                for line in ax::dump() {
+                    text.push_str(&format!("{},{}\n", line.depth, line.text.replace(',', ";")));
+                }
+                if text.lines().count() > best.lines().count() {
+                    best = text;
+                }
+                if best.lines().count() > 3 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+            match std::fs::write(&path, best) {
+                Ok(()) => eprintln!("aux-rune: AX tree written to {path}"),
+                Err(error) => eprintln!("aux-rune: cannot write {path}: {error}"),
+            }
+        });
+    }
+    let hold = std::env::var_os("AUX_RUNE_HOLD").is_some();
+    if grown > 180 && !hold {
+        finish(state);
+    }
+}
+
+fn write_evidence(state: &mut App) {
     let report = {
         let driver = std::mem::take(state.driver_mut());
         let report = driver.report(state);
@@ -77,6 +130,11 @@ fn finish(state: &mut App) {
         }
         Err(_) => println!("{report}"),
     }
+    eprintln!("aux-rune: evidence done");
+}
+
+/// Reports the tally and exits with the failure count.
+fn finish(state: &mut App) -> ! {
     let (passed, failed) = state.driver_mut().tally();
     eprintln!(
         "aux-rune: {passed} checks, {failed} failed; {} presented, {} rejected, {} stale events",
@@ -84,5 +142,5 @@ fn finish(state: &mut App) {
         state.shell().rejected_frames(),
         state.shell().stale_events()
     );
-    std::process::exit(i32::from(failed > 0));
+    std::process::exit(i32::from(failed > 0))
 }

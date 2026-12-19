@@ -186,6 +186,15 @@ selectors! {
     calibrated_rgb => "colorWithCalibratedRed:green:blue:alpha:",
     set_needs_display_in_rect => "setNeedsDisplayInRect:",
     accessibility_children => "accessibilityChildren",
+    accessibility_help => "accessibilityHelp",
+    accessibility_title => "accessibilityTitle",
+    accessibility_parent => "accessibilityParent",
+    accessibility_frame => "accessibilityFrame",
+    accessibility_role_description => "accessibilityRoleDescription",
+    accessibility_set_override => "accessibilitySetOverrideValue:forAttribute:",
+    accessibility_children_attribute => "accessibilityChildren",
+    array_with_objects => "arrayWithObjects:count:",
+    number_with_unsigned => "numberWithUnsignedLongLong:",
     accessibility_role => "accessibilityRole",
     accessibility_label => "accessibilityLabel",
     accessibility_ignored => "accessibilityIsIgnored",
@@ -905,4 +914,34 @@ pub unsafe fn get_ivar(obj: Id, ivar: *mut std::ffi::c_void) -> usize {
 pub unsafe fn set_ivar(obj: Id, ivar: *mut std::ffi::c_void, value: usize) {
     // SAFETY: caller guarantees both; the variable is declared pointer-sized.
     unsafe { object_setIvar(obj, ivar, value as Id) };
+}
+
+/// Builds an autoreleased array holding `objects`, or `nil` for an empty slice.
+#[must_use]
+pub fn id_array(objects: &[Id]) -> Id {
+    if objects.is_empty() {
+        return std::ptr::null_mut();
+    }
+    let Some(class) = class("NSArray") else {
+        return std::ptr::null_mut();
+    };
+    // SAFETY: the array factory copies the pointers; `objects` is valid for the call.
+    unsafe {
+        let msg: unsafe extern "C" fn(Id, Sel, *const Id, usize) -> Id =
+            mem::transmute::<*const (), unsafe extern "C" fn(Id, Sel, *const Id, usize) -> Id>(
+                objc_msgSend as *const (),
+            );
+        msg(class, array_with_objects(), objects.as_ptr(), objects.len())
+    }
+}
+
+/// Installs `value` as an accessibility attribute override on `element`.
+///
+/// # Safety
+/// `element` must be live and `value` a valid value for `attribute` (`@"AXChildren"` here).
+pub unsafe fn set_a11y_override(element: Id, value: Id, attribute: Id) {
+    // SAFETY: caller guarantees the objects; the selector copies what it needs.
+    unsafe {
+        let _: i8 = send_two(element, accessibility_set_override(), value, attribute);
+    }
 }

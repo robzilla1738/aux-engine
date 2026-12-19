@@ -415,25 +415,143 @@ fn build_float_arg_return_plan(
     })
 }
 
-/// `-reg; Return reg` over a runtime operand.
+/// One opcode that has no machine-code lowering, as a region of its own.
+///
+/// A call's pending argument list, the scope an `EnterEnv` pushes, and the
+/// binding a `Declare` creates all live on the frame already, so the region needs
+/// no guard and no computation: it marks the boundary and the runtime dispatches
+/// the real opcode (`LeafResult::Deferred`). That is what makes a function whose
+/// only work is a call — `return __max(a, b)` — reachable at all, and what lets a
+/// body behind a head `EnterEnv`/`Declare` publish anything.
+fn call_region(
+    function: u32,
+    func: &ByteFunc,
+    start_pc: usize,
+    environment_ops: bool,
+) -> Option<RegionPlan> {
+    let dst = match *func.ops.get(start_pc)? {
+        Op::CallName { dst, .. } | Op::Call { dst, .. } => Some(dst),
+        // An `EnterEnv` pushes the scope the guarded reads below resolve in and
+        // a lexical `Declare` creates the binding; both are frame-resident and
+        // need no computation. A script's hoisted `var` `Declare` is a no-op for
+        // the frame, so it only qualifies when `environment_ops` asks for it.
+        Op::EnterEnv if environment_ops => None,
+        Op::Declare { kind, .. }
+            if environment_ops
+                && matches!(kind, ae_js_bytecode::DECL_LET | ae_js_bytecode::DECL_CONST) =>
+        {
+            None
+        }
+        _ => return None,
+    };
+    // `?` on the option: no resume point means the region cannot be re-entered.
+    let resume = start_pc.checked_add(1)?;
+    func.ops.get(resume)?;
+    let mut leaf_fn = ae_codegen::Function::new(0).ok()?;
+    let zero = leaf_fn.iconst(0).ok()?;
+    leaf_fn.set_return(zero).ok()?;
+    Some(RegionPlan {
+        region: Tier1Region {
+            function,
+            start_pc: pc_of(start_pc),
+            return_pc: pc_of(resume),
+            return_register: dst.unwrap_or(0),
+            result: ae_js_vm::jit::LeafResult::Deferred(dst.is_some()),
+            args: 0,
+            guards: Vec::new(),
+            stores: Vec::new(),
+        },
+        leaf: Leaf {
+            func: leaf_fn,
+            blinded: false,
+        },
+    })
+}
+
+/// `-reg` (a completion value) over a live-in numeric operand.
+///
+/// The value-region counterpart of [`negated_numeric_return`]: the run is
+/// exactly the negation of a register, or a binding read and its negation.
+fn negated_numeric_value(
+    function: u32,
+    ops: &[Op],
+    start: usize,
+    resume: usize,
+    return_register: u32,
+) -> Option<RegionPlan> {
+    let source = match ops {
+        [Op::Un { dst, op, src }] if *op == ae_js_bytecode::UN_MINUS && *dst == return_register => {
+            ValueSource::Register(*src)
+        }
+        [Op::GetName { dst: read, name }, Op::Un { dst, op, src }]
+            if *op == ae_js_bytecode::UN_MINUS && src == read && *dst == return_register =>
+        {
+            ValueSource::Name(*name)
+        }
+        _ => return None,
+    };
+    let mut leaf_fn = ae_codegen::Function::new(1).ok()?;
+    let arg0 = leaf_fn.arg(0).ok()?;
+    leaf_fn.set_return(arg0).ok()?;
+    Some(RegionPlan {
+        region: Tier1Region {
+            function,
+            start_pc: pc_of(start),
+            return_pc: pc_of(resume),
+            return_register,
+            result: ae_js_vm::jit::LeafResult::NegatedGuard(0),
+            args: 1,
+            guards: vec![GuardSite {
+                pc: pc_of(start),
+                guard: Guard::Numeric { source, arg: 0 },
+                slots: Vec::new(),
+            }],
+            stores: Vec::new(),
+        },
+        leaf: Leaf {
+            func: leaf_fn,
+            blinded: false,
+        },
+    })
+}
+
+/// `-x; Return` over a runtime numeric operand, from a register or a binding.
 ///
 /// The int32 template publishes an `Int32` guard, which every non-int32
-/// operand fails at run time — a BigInt negation and a double negation are the
+/// operand fails at run time — a `BigInt` negation and a double negation are the
 /// two shapes that reach this. Both are single, exact operations, so the region
 /// proves the operand is *numeric* instead and lets the runtime negate it in the
-/// operand's own type: `Number::unaryMinus` is IEEE-754 `-x` (exact for `-0`
-/// and `NaN`) and `BigInt::unaryMinus` is `BigInt::neg` (ECMA-262 §13.5.5).
-/// Nothing is coerced here: a non-numeric operand fails the guard and Tier 0
-/// runs `ToNumeric` (§7.1.4) exactly once.
+/// operand's own type: Number negation is IEEE-754 `-x` (exact for `-0` and
+/// `NaN`) and `BigInt` negation is `BigInt::neg` (ECMA-262 §13.5.5). Nothing is
+/// coerced here: a non-numeric operand fails the guard and Tier 0 runs
+/// `ToNumeric` (§7.1.4) exactly once.
+///
+/// Both admitted shapes end at the function's own `Return`, which becomes the
+/// resume `pc`; the leaf carries no instruction for the read at all, the guard
+/// argument is the whole computation.
 fn negated_numeric_return(function: u32, func: &ByteFunc, start_pc: usize) -> Option<RegionPlan> {
-    let [Op::Un { dst, op, src }, Op::Return { src: returned }] =
-        *func.ops.get(start_pc..start_pc.checked_add(2)?)?
-    else {
-        return None;
+    let ops = func.ops.get(start_pc..start_pc.checked_add(3)?)?;
+    // `-reg; Return reg`: the operand is a live-in register.
+    let (source, return_pc) = match ops {
+        [Op::Un { dst, op, src }, Op::Return { src: returned }, _]
+            if *op == ae_js_bytecode::UN_MINUS && dst == returned =>
+        {
+            (ValueSource::Register(*src), start_pc.checked_add(1)?)
+        }
+        // `name; -name; Return`: the read itself is the guard.
+        [
+            Op::GetName { dst: read, name },
+            Op::Un { dst, op, src },
+            Op::Return { src: returned },
+        ] if *op == ae_js_bytecode::UN_MINUS && src == read && dst == returned => {
+            (ValueSource::Name(*name), start_pc.checked_add(2)?)
+        }
+        _ => return None,
     };
-    if op != ae_js_bytecode::UN_MINUS || dst != returned {
-        return None;
-    }
+    let return_register = match ops.get(1)? {
+        Op::Un { dst, .. } => *dst,
+        _ => return None,
+    };
     let mut leaf_fn = ae_codegen::Function::new(1).ok()?;
     let arg0 = leaf_fn.arg(0).ok()?;
     leaf_fn.set_return(arg0).ok()?;
@@ -441,16 +559,13 @@ fn negated_numeric_return(function: u32, func: &ByteFunc, start_pc: usize) -> Op
         region: Tier1Region {
             function,
             start_pc: pc_of(start_pc),
-            return_pc: pc_of(start_pc.checked_add(1)?),
-            return_register: dst,
+            return_pc: pc_of(return_pc),
+            return_register,
             result: ae_js_vm::jit::LeafResult::NegatedGuard(0),
             args: 1,
             guards: vec![GuardSite {
                 pc: pc_of(start_pc),
-                guard: Guard::Numeric {
-                    source: ValueSource::Register(src),
-                    arg: 0,
-                },
+                guard: Guard::Numeric { source, arg: 0 },
                 slots: Vec::new(),
             }],
             stores: Vec::new(),
@@ -939,6 +1054,14 @@ pub(crate) fn plan_for(
     // plan as a fallback and only publish it when nothing better plans.
     let mut undefined_fallback: Option<RegionPlan> = None;
     for start in 0..func.ops.len() {
+        // A negation over a runtime operand has no int32 lowering when the
+        // operand is a BigInt or a double, yet it is a single exact operation.
+        // This template therefore takes the bare `-x; Return x` shape ahead of
+        // the int32 one: the guard proves the operand is numeric and the
+        // runtime negates it in its own type, so no operand type deopts.
+        if let Some(plan) = negated_numeric_return(function, func, start) {
+            return Ok(plan);
+        }
         let reason = match suffix(function, func, constants, start, goal) {
             Ok(plan) if plan.region.result == ae_js_vm::jit::LeafResult::Undefined => {
                 if undefined_fallback.is_none() {
@@ -970,16 +1093,6 @@ pub(crate) fn plan_for(
             }
             Err(reason) => reason,
         };
-        // A negation over a runtime operand has no int32 lowering when the
-        // operand is a BigInt or a double, yet it is a single exact operation.
-        // This template replaces the int32 one for the bare `-x; Return x`
-        // shape: the guard proves the operand is numeric and the runtime
-        // negates it in its own type, so no operand type bails the region.
-        if goal == Goal::AnyResume
-            && let Some(plan) = negated_numeric_return(function, func, start)
-        {
-            return Ok(plan);
-        }
         // Prefixes resume before a binding write or argument construction.
         if goal == Goal::AnyResume
             && let Ok(plan) = prefix(function, func, constants, start)
@@ -1009,7 +1122,24 @@ pub(crate) fn plan_for(
     {
         return Ok(plan);
     }
+    // Elsewhere the epilogue always completes, so it outranks a boundary region:
+    // that only helps a function with no epilogue at all, and the first call of a
+    // body that has one may never run.
     if let Some(plan) = undefined_fallback {
+        return Ok(plan);
+    }
+    if let Some(plan) =
+        (0..func.ops.len()).find_map(|start| call_region(function, func, start, false))
+    {
+        return Ok(plan);
+    }
+    // Head-of-body `EnterEnv`/`Declare`: the scope or binding lives on the frame,
+    // so a boundary region may stand on it. Last resort below every region that
+    // compiles real work, because standing in front of one shadows it (the peak
+    // tier loses cases otherwise).
+    if let Some(plan) =
+        call_region(function, func, 0, true).filter(|plan| !plan.region.writes_result())
+    {
         return Ok(plan);
     }
     Err(first.unwrap_or(UnsupportedReason::NoRegion))
@@ -3031,6 +3161,12 @@ fn lower_value_region(
         return Err(UnsupportedReason::NoRegion);
     }
     let kept = keep_value_region(ops, start, bound, return_register)?;
+    // A negation whose operand is a live-in is one exact numeric operation but
+    // not an int32 one; publish it as a numeric negation instead of the int32
+    // template (see `negated_numeric_value`).
+    if let Some(plan) = negated_numeric_value(function, ops, start, resume, return_register) {
+        return Ok(plan);
+    }
     // A run with no arithmetic publishes whatever the guarded read produced,
     // so the value never has to be an exact int32: the chain-walking property
     // guard proves the lookup and the guard's own value is the leaf result

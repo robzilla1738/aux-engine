@@ -1,0 +1,617 @@
+[
+  {
+    "t_s": 0.004,
+    "tree_rss_kb": 5456,
+    "processes": 1
+  },
+  {
+    "t_s": 1.044,
+    "tree_rss_kb": 297760,
+    "processes": 3
+  },
+  {
+    "t_s": 2.149,
+    "tree_rss_kb": 297952,
+    "processes": 3
+  },
+  {
+    "t_s": 3.252,
+    "tree_rss_kb": 427520,
+    "processes": 5
+  },
+  {
+    "t_s": 4.418,
+    "tree_rss_kb": 505616,
+    "processes": 7
+  },
+  {
+    "t_s": 5.644,
+    "tree_rss_kb": 556544,
+    "processes": 7
+  },
+  {
+    "t_s": 6.871,
+    "tree_rss_kb": 684112,
+    "processes": 9
+  },
+  {
+    "t_s": 8.161,
+    "tree_rss_kb": 762528,
+    "processes": 11
+  },
+  {
+    "t_s": 9.509,
+    "tree_rss_kb": 826096,
+    "processes": 11
+  },
+  {
+    "t_s": 10.853,
+    "tree_rss_kb": 938496,
+    "processes": 13
+  },
+  {
+    "t_s": 12.272,
+    "tree_rss_kb": 1024816,
+    "processes": 15
+  },
+  {
+    "t_s": 13.755,
+    "tree_rss_kb": 1194768,
+    "processes": 17
+  },
+  {
+    "t_s": 15.319,
+    "tree_rss_kb": 1296416,
+    "processes": 19
+  },
+  {
+    "t_s": 16.927,
+    "tree_rss_kb": 1399616,
+    "processes": 21
+  },
+  {
+    "t_s": 18.59,
+    "tree_rss_kb": 1527488,
+    "processes": 23
+  },
+  {
+    "t_s": 20.321,
+    "tree_rss_kb": 1640560,
+    "processes": 25
+  },
+  {
+    "t_s": 22.119,
+    "tree_rss_kb": 1720512,
+    "processes": 25
+  },
+  {
+    "t_s": 23.918,
+    "tree_rss_kb": 1716944,
+    "processes": 25
+  },
+  {
+    "t_s": 25.739,
+    "tree_rss_kb": 1741872,
+    "processes": 26
+  },
+  {
+    "t_s": 27.563,
+    "tree_rss_kb": 1742608,
+    "processes": 26
+  },
+  {
+    "t_s": 29.393,
+    "tree_rss_kb": 1742576,
+    "processes": 26
+  },
+  {
+    "t_s": 31.229,
+    "tree_rss_kb": 1754512,
+    "processes": 26
+  },
+  {
+    "t_s": 33.073,
+    "tree_rss_kb": 1770608,
+    "processes": 27
+  },
+  {
+    "t_s": 34.948,
+    "tree_rss_kb": 1770608,
+    "processes": 27
+  },
+  {
+    "t_s": 36.836,
+    "tree_rss_kb": 1770576,
+    "processes": 27
+  },
+  {
+    "t_s": 38.818,
+    "tree_rss_kb": 1770480,
+    "processes": 27
+  },
+  {
+    "t_s": 40.789,
+    "tree_rss_kb": 1779952,
+    "processes": 27
+  },
+  {
+    "t_s": 42.761,
+    "tree_rss_kb": 1797120,
+    "processes": 28
+  },
+  {
+    "t_s": 44.736,
+    "tree_rss_kb": 1799888,
+    "processes": 28
+  },
+  {
+    "t_s": 46.711,
+    "tree_rss_kb": 1799888,
+    "processes": 28
+  },
+  {
+    "t_s": 48.69,
+    "tree_rss_kb": 1805760,
+    "processes": 28
+  },
+  {
+    "t_s": 50.667,
+    "tree_rss_kb": 1826656,
+    "processes": 29
+  },
+  {
+    "t_s": 52.67,
+    "tree_rss_kb": 1825936,
+    "processes": 29
+  },
+  {
+    "t_s": 54.686,
+    "tree_rss_kb": 1825936,
+    "processes": 29
+  },
+  {
+    "t_s": 56.727,
+    "tree_rss_kb": 1825904,
+    "processes": 29
+  },
+  {
+    "t_s": 58.743,
+    "tree_rss_kb": 1848784,
+    "processes": 29
+  },
+  {
+    "t_s": 60.756,
+    "tree_rss_kb": 1759504,
+    "processes": 30
+  },
+  {
+    "t_s": 62.802,
+    "tree_rss_kb": 1759536,
+    "processes": 30
+  },
+  {
+    "t_s": 64.852,
+    "tree_rss_kb": 1759504,
+    "processes": 30
+  },
+  {
+    "t_s": 66.909,
+    "tree_rss_kb": 1759488,
+    "processes": 30
+  },
+  {
+    "t_s": 68.95,
+    "tree_rss_kb": 1772096,
+    "processes": 30
+  },
+  {
+    "t_s": 70.999,
+    "tree_rss_kb": 1790000,
+    "processes": 31
+  },
+  {
+    "t_s": 73.067,
+    "tree_rss_kb": 1790000,
+    "processes": 31
+  },
+  {
+    "t_s": 75.144,
+    "tree_rss_kb": 1790000,
+    "processes": 31
+  },
+  {
+    "t_s": 77.263,
+    "tree_rss_kb": 1790016,
+    "processes": 31
+  },
+  {
+    "t_s": 79.344,
+    "tree_rss_kb": 1799488,
+    "processes": 31
+  },
+  {
+    "t_s": 81.41,
+    "tree_rss_kb": 1815280,
+    "processes": 32
+  },
+  {
+    "t_s": 83.421,
+    "tree_rss_kb": 1828608,
+    "processes": 32
+  },
+  {
+    "t_s": 85.45,
+    "tree_rss_kb": 1815216,
+    "processes": 32
+  },
+  {
+    "t_s": 87.485,
+    "tree_rss_kb": 1821696,
+    "processes": 32
+  },
+  {
+    "t_s": 89.519,
+    "tree_rss_kb": 1841840,
+    "processes": 33
+  },
+  {
+    "t_s": 91.59,
+    "tree_rss_kb": 1829168,
+    "processes": 33
+  },
+  {
+    "t_s": 93.652,
+    "tree_rss_kb": 1829168,
+    "processes": 33
+  },
+  {
+    "t_s": 95.708,
+    "tree_rss_kb": 1839712,
+    "processes": 33
+  },
+  {
+    "t_s": 97.768,
+    "tree_rss_kb": 1856768,
+    "processes": 34
+  },
+  {
+    "t_s": 99.947,
+    "tree_rss_kb": 1870032,
+    "processes": 34
+  },
+  {
+    "t_s": 102.014,
+    "tree_rss_kb": 1856768,
+    "processes": 34
+  },
+  {
+    "t_s": 104.082,
+    "tree_rss_kb": 1869264,
+    "processes": 34
+  },
+  {
+    "t_s": 106.163,
+    "tree_rss_kb": 1884992,
+    "processes": 35
+  },
+  {
+    "t_s": 108.268,
+    "tree_rss_kb": 1885024,
+    "processes": 35
+  },
+  {
+    "t_s": 110.384,
+    "tree_rss_kb": 1898288,
+    "processes": 35
+  },
+  {
+    "t_s": 112.493,
+    "tree_rss_kb": 1899936,
+    "processes": 35
+  },
+  {
+    "t_s": 114.612,
+    "tree_rss_kb": 1739584,
+    "processes": 36
+  },
+  {
+    "t_s": 116.777,
+    "tree_rss_kb": 1739616,
+    "processes": 36
+  },
+  {
+    "t_s": 118.935,
+    "tree_rss_kb": 1752880,
+    "processes": 36
+  },
+  {
+    "t_s": 121.109,
+    "tree_rss_kb": 1776800,
+    "processes": 36
+  },
+  {
+    "t_s": 123.285,
+    "tree_rss_kb": 1783328,
+    "processes": 36
+  },
+  {
+    "t_s": 125.617,
+    "tree_rss_kb": 1707376,
+    "processes": 37
+  },
+  {
+    "t_s": 128.005,
+    "tree_rss_kb": 1707376,
+    "processes": 37
+  },
+  {
+    "t_s": 130.297,
+    "tree_rss_kb": 1707360,
+    "processes": 37
+  },
+  {
+    "t_s": 132.585,
+    "tree_rss_kb": 1734144,
+    "processes": 37
+  },
+  {
+    "t_s": 134.874,
+    "tree_rss_kb": 1736656,
+    "processes": 37
+  },
+  {
+    "t_s": 137.156,
+    "tree_rss_kb": 1736656,
+    "processes": 37
+  },
+  {
+    "t_s": 139.481,
+    "tree_rss_kb": 1736672,
+    "processes": 37
+  },
+  {
+    "t_s": 141.793,
+    "tree_rss_kb": 1760560,
+    "processes": 37
+  },
+  {
+    "t_s": 144.082,
+    "tree_rss_kb": 1766976,
+    "processes": 37
+  },
+  {
+    "t_s": 146.364,
+    "tree_rss_kb": 1762832,
+    "processes": 37
+  },
+  {
+    "t_s": 148.771,
+    "tree_rss_kb": 1762784,
+    "processes": 37
+  },
+  {
+    "t_s": 151.189,
+    "tree_rss_kb": 1784080,
+    "processes": 37
+  },
+  {
+    "t_s": 153.66,
+    "tree_rss_kb": 1778672,
+    "processes": 37
+  },
+  {
+    "t_s": 156.091,
+    "tree_rss_kb": 1794720,
+    "processes": 37
+  },
+  {
+    "t_s": 158.54,
+    "tree_rss_kb": 1794720,
+    "processes": 37
+  },
+  {
+    "t_s": 161.227,
+    "tree_rss_kb": 1800496,
+    "processes": 37
+  },
+  {
+    "t_s": 163.773,
+    "tree_rss_kb": 1816848,
+    "processes": 37
+  },
+  {
+    "t_s": 166.281,
+    "tree_rss_kb": 1816832,
+    "processes": 37
+  },
+  {
+    "t_s": 168.781,
+    "tree_rss_kb": 1806368,
+    "processes": 37
+  },
+  {
+    "t_s": 171.217,
+    "tree_rss_kb": 1840592,
+    "processes": 37
+  },
+  {
+    "t_s": 173.651,
+    "tree_rss_kb": 1840624,
+    "processes": 37
+  },
+  {
+    "t_s": 176.081,
+    "tree_rss_kb": 1848544,
+    "processes": 37
+  },
+  {
+    "t_s": 178.52,
+    "tree_rss_kb": 1848544,
+    "processes": 37
+  },
+  {
+    "t_s": 180.947,
+    "tree_rss_kb": 1858560,
+    "processes": 37
+  },
+  {
+    "t_s": 183.399,
+    "tree_rss_kb": 1877408,
+    "processes": 37
+  },
+  {
+    "t_s": 185.705,
+    "tree_rss_kb": 1864144,
+    "processes": 37
+  },
+  {
+    "t_s": 188.014,
+    "tree_rss_kb": 1877360,
+    "processes": 37
+  },
+  {
+    "t_s": 190.316,
+    "tree_rss_kb": 1888720,
+    "processes": 37
+  },
+  {
+    "t_s": 192.629,
+    "tree_rss_kb": 1895568,
+    "processes": 37
+  },
+  {
+    "t_s": 195.06,
+    "tree_rss_kb": 1908608,
+    "processes": 37
+  },
+  {
+    "t_s": 197.392,
+    "tree_rss_kb": 1908560,
+    "processes": 37
+  },
+  {
+    "t_s": 199.739,
+    "tree_rss_kb": 1914560,
+    "processes": 37
+  },
+  {
+    "t_s": 202.095,
+    "tree_rss_kb": 1936976,
+    "processes": 37
+  },
+  {
+    "t_s": 204.329,
+    "tree_rss_kb": 1898240,
+    "processes": 37
+  },
+  {
+    "t_s": 206.512,
+    "tree_rss_kb": 1898208,
+    "processes": 37
+  },
+  {
+    "t_s": 208.689,
+    "tree_rss_kb": 1898192,
+    "processes": 37
+  },
+  {
+    "t_s": 210.876,
+    "tree_rss_kb": 1929072,
+    "processes": 37
+  },
+  {
+    "t_s": 213.051,
+    "tree_rss_kb": 1942416,
+    "processes": 37
+  },
+  {
+    "t_s": 215.257,
+    "tree_rss_kb": 1929088,
+    "processes": 37
+  },
+  {
+    "t_s": 217.459,
+    "tree_rss_kb": 1929072,
+    "processes": 37
+  },
+  {
+    "t_s": 219.659,
+    "tree_rss_kb": 1951008,
+    "processes": 37
+  },
+  {
+    "t_s": 221.98,
+    "tree_rss_kb": 1957056,
+    "processes": 37
+  },
+  {
+    "t_s": 224.289,
+    "tree_rss_kb": 1957024,
+    "processes": 37
+  },
+  {
+    "t_s": 226.477,
+    "tree_rss_kb": 1962960,
+    "processes": 37
+  },
+  {
+    "t_s": 228.663,
+    "tree_rss_kb": 1988144,
+    "processes": 37
+  },
+  {
+    "t_s": 230.856,
+    "tree_rss_kb": 1988128,
+    "processes": 37
+  },
+  {
+    "t_s": 233.05,
+    "tree_rss_kb": 1988112,
+    "processes": 37
+  },
+  {
+    "t_s": 235.239,
+    "tree_rss_kb": 1969104,
+    "processes": 37
+  },
+  {
+    "t_s": 237.425,
+    "tree_rss_kb": 2015728,
+    "processes": 37
+  },
+  {
+    "t_s": 239.613,
+    "tree_rss_kb": 2032736,
+    "processes": 37
+  },
+  {
+    "t_s": 241.817,
+    "tree_rss_kb": 2019392,
+    "processes": 37
+  },
+  {
+    "t_s": 244.009,
+    "tree_rss_kb": 2019344,
+    "processes": 37
+  },
+  {
+    "t_s": 246.201,
+    "tree_rss_kb": 2050384,
+    "processes": 37
+  },
+  {
+    "t_s": 248.399,
+    "tree_rss_kb": 2050416,
+    "processes": 37
+  },
+  {
+    "t_s": 250.592,
+    "tree_rss_kb": 2050416,
+    "processes": 37
+  },
+  {
+    "t_s": 252.788,
+    "tree_rss_kb": 1783776,
+    "processes": 33
+  }
+]

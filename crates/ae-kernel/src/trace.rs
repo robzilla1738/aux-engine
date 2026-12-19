@@ -45,6 +45,8 @@ pub struct Counters {
     pub dropped: u64,
     /// `frame_rejected` lines whose reason is staleness.
     pub frame_misses: u64,
+    /// `stale_input` lines: a command refused for a retired generation.
+    pub stale_inputs: u64,
     /// `frame_produced`/`frame_presented` copies of pixel bytes.
     pub copies: u64,
 }
@@ -157,6 +159,9 @@ impl Trace {
             CounterKind::FrameMiss => {
                 self.counters.frame_misses = self.counters.frame_misses.saturating_add(1);
             }
+            CounterKind::StaleInput => {
+                self.counters.stale_inputs = self.counters.stale_inputs.saturating_add(1);
+            }
             CounterKind::Copy => self.counters.copies = self.counters.copies.saturating_add(1),
         }
         self.event(kind.as_str(), view, pid, fields)
@@ -178,6 +183,7 @@ impl Trace {
                 ("deadline_exits", Val::Num(c.deadline_exits)),
                 ("dropped", Val::Num(c.dropped)),
                 ("frame_misses", Val::Num(c.frame_misses)),
+                ("stale_inputs", Val::Num(c.stale_inputs)),
                 ("copies", Val::Num(c.copies)),
             ],
         )
@@ -197,6 +203,8 @@ pub enum CounterKind {
     Dropped,
     /// A frame rejected as stale.
     FrameMiss,
+    /// A command refused because its generation was retired.
+    StaleInput,
     /// A copy of pixel bytes.
     Copy,
 }
@@ -209,6 +217,7 @@ impl CounterKind {
             Self::DeadlineExit => "deadline_exit",
             Self::Dropped => "dropped",
             Self::FrameMiss => "frame_rejected",
+            Self::StaleInput => "stale_input",
             Self::Copy => "copies",
         }
     }
@@ -272,7 +281,8 @@ mod tests {
     #[test]
     fn counters_and_sequence_are_separate_lines() -> io::Result<()> {
         let dir = std::env::temp_dir().join("ae-kernel-trace-test");
-        let path = dir.join("t.jsonl");
+        // Unique per process so two concurrent `cargo test` runs cannot share it.
+        let path = dir.join(format!("t-{}.jsonl", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let mut trace = Trace::create(&path, "P", "headless")?;
         trace.counted(CounterKind::Error, Some(1), Some(9), &[])?;

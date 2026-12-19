@@ -162,6 +162,8 @@ pub const STRICT_SEATBELT_PROFILE: &str = "\
 (version 1)
 (deny default)
 (allow sysctl-read)
+(allow ipc-posix-shm*)
+(allow mach-lookup)
 ";
 
 const fn profile_env_name(profile: SandboxProfile) -> &'static str {
@@ -467,12 +469,22 @@ mod tests {
             .lines()
             .filter(|line| line.contains("(allow"))
             .collect();
-        assert_eq!(allows, ["(allow sysctl-read)"]);
+        // Deny-by-default stays the first rule; the allow list is exactly the
+        // three named capabilities: `sysctl` reads, the POSIX shm namespace the
+        // sealed frame ring needs, and the Mach lookups that shm and the IPC
+        // channel resolve through.
+        assert_eq!(
+            allows,
+            [
+                "(allow sysctl-read)",
+                "(allow ipc-posix-shm*)",
+                "(allow mach-lookup)"
+            ]
+        );
         assert!(STRICT_SEATBELT_PROFILE.contains("(deny default)"));
         assert!(!STRICT_SEATBELT_PROFILE.contains("file-read"));
         assert!(!STRICT_SEATBELT_PROFILE.contains("file-write"));
         assert!(!STRICT_SEATBELT_PROFILE.contains("network"));
-        assert!(!STRICT_SEATBELT_PROFILE.contains("mach-lookup"));
         assert!(!STRICT_SEATBELT_PROFILE.contains("process-exec"));
     }
 

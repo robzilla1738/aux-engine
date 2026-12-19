@@ -1940,6 +1940,7 @@ impl Shape {
     /// region is [`ae_js_vm::jit::LeafResult::Guard`]: the guard produced the
     /// language value, so the leaf only has to hand the same argument words
     /// through and the VM ignores `x0`.
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn build_as(&self, ret: Sym, result: ae_js_vm::jit::LeafResult) -> Option<Leaf> {
         let (arg_count, live) = self.plan(ret)?;
         let mut func = Function::new(arg_count).ok()?;
@@ -2030,7 +2031,10 @@ impl Shape {
             // so the ABI holds.
             ae_js_vm::jit::LeafResult::Undefined
             | ae_js_vm::jit::LeafResult::Null
-            | ae_js_vm::jit::LeafResult::ConstantString(_) => func.iconst(0).ok()?,
+            | ae_js_vm::jit::LeafResult::ConstantString(_)
+            // A deferred call is dispatched by the runtime; `x0` is a
+            // placeholder there too.
+            | ae_js_vm::jit::LeafResult::Deferred(_) => func.iconst(0).ok()?,
             ae_js_vm::jit::LeafResult::Guard(_) | ae_js_vm::jit::LeafResult::NegatedGuard(_) => {
                 match ret {
                     Sym::Arg(index) => func.arg(index).ok()?,
@@ -4171,7 +4175,8 @@ mod tests {
                     | ae_js_vm::jit::LeafResult::Null
                     | ae_js_vm::jit::LeafResult::ConstantString(_)
                     | ae_js_vm::jit::LeafResult::Guard(_)
-                    | ae_js_vm::jit::LeafResult::NegatedGuard(_) => {
+                    | ae_js_vm::jit::LeafResult::NegatedGuard(_)
+                    | ae_js_vm::jit::LeafResult::Deferred(_) => {
                         return Err(BaselineError::Bytecode(format!(
                             "numeric expression returned non-numeric value: {source}"
                         )));

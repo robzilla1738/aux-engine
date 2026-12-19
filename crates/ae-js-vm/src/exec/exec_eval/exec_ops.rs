@@ -10532,7 +10532,16 @@ impl<'gc> Interp<'gc> {
         let holder = self.new_object()?;
         self.create_data_property(holder, &PKey::Str(String::new()), value)?;
         let mut seen = Vec::new();
-        self.json_str_inner(value, "", holder, func, list.as_deref(), gap, 0, &mut seen)
+        // Both the value and the wrapper holder stay pinned, and are re-read
+        // through their pins, for the whole walk.
+        self.with_native_roots(|vm| {
+            let holder = vm.root_native(holder);
+            let value = vm.root_native(value);
+            let mut walk = |vm: &mut Self, value, holder| {
+                vm.json_str_inner(value, "", holder, func, list.as_deref(), gap, 0, &mut seen)
+            };
+            walk(vm, value.get(vm), holder)
+        })
     }
 
     pub(crate) fn bind_function(
@@ -14022,9 +14031,30 @@ impl<'gc> Interp<'gc> {
     #[allow(clippy::too_many_arguments)]
     fn json_str_inner(
         &mut self,
-        mut value: Val<'gc>,
+        value: Val<'gc>,
         key: &str,
-        holder: Val<'gc>,
+        holder: crate::exec::NativeRoot<'gc>,
+        replacer: Option<Val<'gc>>,
+        filter: Option<&[String]>,
+        gap: &str,
+        depth: usize,
+        seen: &mut Vec<u32>,
+    ) -> Result<Option<String>, Fail<'gc>> {
+        // The value is a raw pointer into a moving heap and every branch below
+        // allocates, so the walk reads it back through a pin instead of reusing
+        // the address (ECMA-262 §25.5.2 walks live values).
+        self.with_native_roots(|vm| {
+            let pinned = vm.root_native(value);
+            vm.json_str_body(pinned, key, holder, replacer, filter, gap, depth, seen)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn json_str_body(
+        &mut self,
+        mut value: crate::exec::NativeRoot<'gc>,
+        key: &str,
+        holder: crate::exec::NativeRoot<'gc>,
         replacer: Option<Val<'gc>>,
         filter: Option<&[String]>,
         gap: &str,
@@ -14032,41 +14062,48 @@ impl<'gc> Interp<'gc> {
         seen: &mut Vec<u32>,
     ) -> Result<Option<String>, Fail<'gc>> {
         // Spec: ECMA-262 §25.5.2.2 (SerializeJSONProperty).
-        if self.is_object(value)? || self.bigint_id(value).is_some() {
-            let to_json = self.get_str(value, "toJSON")?;
+        if self.is_object(value.get(self))? || self.bigint_id(value.get(self)).is_some() {
+            let to_json = self.get_str(value.get(self), "toJSON")?;
             if self.is_callable(to_json)? {
                 let key = self.new_string(key)?;
-                value = self.call_value(to_json, value, &[key], CallMode::Call)?;
+                let called = self.call_value(to_json, value.get(self), &[key], CallMode::Call)?;
+                value = self.root_native(called);
             }
         }
         if let Some(func) = replacer {
             let key_val = self.new_string(key)?;
-            value = self.call_value(func, holder, &[key_val, value], CallMode::Call)?;
+            let called = self.call_value(
+                func,
+                holder.get(self),
+                &[key_val, value.get(self)],
+                CallMode::Call,
+            )?;
+            value = self.root_native(called);
         }
         // Raw-JSON objects serialize as their verbatim text, before any of the
         // ordinary object handling below (proposal-json-parse-with-source).
-        if self.has_raw_json_brand(value)? {
-            let raw = self.get_str(value, "rawJSON")?;
+        if self.has_raw_json_brand(value.get(self))? {
+            let raw = self.get_str(value.get(self), "rawJSON")?;
             if let Some(cell) = raw.cell {
                 if self.kind(cell)? == KIND_STRING {
                     return Ok(Some(self.string_text(raw)?));
                 }
             }
         }
-        if let Some(cell) = value.cell {
+        if let Some(cell) = value.get(self).cell {
             let kind = self.kind(cell)?;
             let derived = self.flags(cell)?.0;
             if kind == KIND_STRING && derived {
                 // SerializeJSONProperty step 4: the boxed primitive converts
                 // through the observable ToString — an overridden valueOf or
                 // toString decides the result, not the internal slot.
-                let text = self.to_string(value)?;
+                let text = self.to_string(value.get(self))?;
                 let converted = self.new_string(&text)?;
                 return self
                     .json_str_inner(converted, key, holder, replacer, filter, gap, depth, seen);
             }
             if kind == crate::cell::KIND_NUMBER && derived {
-                let converted = Val::number(self.to_number(value)?);
+                let converted = Val::number(self.to_number(value.get(self))?);
                 return self
                     .json_str_inner(converted, key, holder, replacer, filter, gap, depth, seen);
             }
@@ -14074,7 +14111,7 @@ impl<'gc> Interp<'gc> {
                 return Err(self.type_error("Do not know how to serialize a BigInt"));
             }
             if kind == crate::cell::KIND_BOOL && derived {
-                let bit = self.bool_of(value)?;
+                let bit = self.bool_of(value.get(self))?;
                 return self.json_str_inner(
                     Val::bool(bit),
                     key,
@@ -14087,37 +14124,40 @@ impl<'gc> Interp<'gc> {
                 );
             }
         }
-        if self.is_callable(value)? || self.is_undefined(value) || self.symbol_id(value).is_some() {
+        if self.is_callable(value.get(self))?
+            || self.is_undefined(value.get(self))
+            || self.symbol_id(value.get(self)).is_some()
+        {
             return Ok(None);
         }
         // Spec: ECMA-262 §25.5.2 (`SerializeJSONProperty` throws on `BigInt`).
-        if self.bigint_id(value).is_some() {
+        if self.bigint_id(value.get(self)).is_some() {
             return Err(self.type_error("Do not know how to serialize a BigInt"));
         }
-        if self.is_null(value) {
+        if self.is_null(value.get(self)) {
             return Ok(Some("null".to_owned()));
         }
-        if let Some(number) = self.as_number(value) {
+        if let Some(number) = self.as_number(value.get(self)) {
             if !number.is_finite() {
                 return Ok(Some("null".to_owned()));
             }
-            return Ok(Some(self.to_string(value)?));
+            return Ok(Some(self.to_string(value.get(self))?));
         }
-        if self.primitive_string(value)?.is_some() {
-            let units = self.string_units(value)?;
+        if self.primitive_string(value.get(self))?.is_some() {
+            let units = self.string_units(value.get(self))?;
             return Ok(Some(json_escape_units(&units)));
         }
-        if let Some(bit) = self.as_bool(value) {
+        if let Some(bit) = self.as_bool(value.get(self)) {
             return Ok(Some(if bit {
                 "true".to_owned()
             } else {
                 "false".to_owned()
             }));
         }
-        if !self.is_object(value)? {
+        if !self.is_object(value.get(self))? {
             return Ok(Some("null".to_owned()));
         }
-        let Some(cell) = value.cell else {
+        let Some(cell) = value.get(self).cell else {
             return Ok(Some("null".to_owned()));
         };
         let raw = cell.compressed().raw();
@@ -14125,7 +14165,14 @@ impl<'gc> Interp<'gc> {
             return Err(self.type_error("Converting circular structure to JSON"));
         }
         seen.push(raw);
-        let result = if self.is_array(value)? {
+        // `value` is a raw cell pointer, and the walk below allocates key lists,
+        // escaped text and child strings, so a scavenge can run while the
+        // container is otherwise unreachable from the interpreter's slots. A pin
+        // keeps it alive, but a moving collection also relocates it, so every
+        // read goes back through the pin instead of reusing the old address
+        // (ECMA-262 §25.5.2 walks a live object graph, not a snapshot).
+        // `value` is already pinned by `json_str_inner`.
+        let result = if self.is_array(value.get(self))? {
             self.json_array(value, replacer, filter, gap, depth, seen)
         } else {
             self.json_object(value, replacer, filter, gap, depth, seen)
@@ -14136,20 +14183,20 @@ impl<'gc> Interp<'gc> {
 
     fn json_array(
         &mut self,
-        value: Val<'gc>,
+        value: crate::exec::NativeRoot<'gc>,
         replacer: Option<Val<'gc>>,
         filter: Option<&[String]>,
         gap: &str,
         depth: usize,
         seen: &mut Vec<u32>,
     ) -> Result<String, Fail<'gc>> {
-        let len = value::to_uint32(self.length_of(value)?);
+        let len = value::to_uint32(self.length_of(value.get(self))?);
         if len == 0 {
             return Ok("[]".to_owned());
         }
         let mut parts = Vec::new();
         for index in 0..len {
-            let item = self.get_index(value, index)?;
+            let item = self.get_index(value.get(self), index)?;
             let text = self
                 .json_str_inner(
                     item,
@@ -14169,7 +14216,7 @@ impl<'gc> Interp<'gc> {
 
     fn json_object(
         &mut self,
-        value: Val<'gc>,
+        value: crate::exec::NativeRoot<'gc>,
         replacer: Option<Val<'gc>>,
         filter: Option<&[String]>,
         gap: &str,
@@ -14181,11 +14228,11 @@ impl<'gc> Interp<'gc> {
         // enumerable own string key serializes in the object's own order.
         let keys = match filter {
             Some(list) => list.to_vec(),
-            None => self.own_keys(value, true)?,
+            None => self.own_keys(value.get(self), true)?,
         };
         let mut parts = Vec::new();
         for key in keys {
-            let item = self.get_str(value, &key)?;
+            let item = self.get_str(value.get(self), &key)?;
             let Some(text) =
                 self.json_str_inner(item, &key, value, replacer, filter, gap, depth + 1, seen)?
             else {

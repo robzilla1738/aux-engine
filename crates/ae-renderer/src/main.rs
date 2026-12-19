@@ -269,6 +269,8 @@ fn send(channel: &mut RendererChannel, wire: Wire, message: &RendererToKernel) -
 struct State {
     locked_site: Option<SiteKey>,
     views: HashMap<ViewId, Page>,
+    /// Frame rings, kept across documents so a navigation does not re-map one.
+    rings: HashMap<ViewId, ae_ipc::shm::Ring>,
     running: Option<TaskId>,
 }
 
@@ -313,7 +315,7 @@ impl State {
                     )?;
                 } else {
                     // A view is created empty; the document arrives with LoadDocument.
-                    match Page::blank(view, width, height, scale_milli) {
+                    match Page::blank(view, width, height, scale_milli, 0) {
                         Ok(page) => {
                             self.views.insert(view, page);
                         }
@@ -338,6 +340,7 @@ impl State {
                 html,
                 scroll_x,
                 scroll_y,
+                first_frame,
             } => {
                 let Some(blank) = self.views.remove(&view) else {
                     return Self::fail_view(channel, wire, ErrorCode::UnknownView, view);
@@ -355,6 +358,7 @@ impl State {
                     height,
                     scale,
                     (scroll_x, scroll_y),
+                    first_frame,
                 );
                 let cancelled = pump.settle()?;
                 self.running = None;
@@ -368,6 +372,7 @@ impl State {
                 }
                 match parsed {
                     Ok((mut page, report)) => {
+                        page.put_ring(self.rings.remove(&view));
                         send(
                             channel,
                             wire,
@@ -763,6 +768,50 @@ impl State {
                     }
                 }
             }
+            KernelToRenderer::DestroyView { view } => {
+                // The document goes; the ring is carried to the next one.
+                if let Some(mut page) = self.views.remove(&view)
+                    && let Some(ring) = page.take_ring()
+                {
+                    self.rings.insert(view, ring);
+                }
+            }
+            KernelToRenderer::AttachRing { view, name, bytes } => {
+                let Some(page) = self.views.get_mut(&view) else {
+                    return Self::fail_view(channel, wire, ErrorCode::UnknownView, view);
+                };
+                let Some(fd) = channel.take_fd() else {
+                    send(
+                        channel,
+                        wire,
+                        &RendererToKernel::RingFailed {
+                            view,
+                            detail: "no descriptor".to_owned(),
+                        },
+                    )?;
+                    return Ok(None);
+                };
+                match page.adopt_ring(fd, bytes as usize) {
+                    Ok(()) => send(
+                        channel,
+                        wire,
+                        &RendererToKernel::RingAttached { view, name, bytes },
+                    )?,
+                    Err(err) => send(
+                        channel,
+                        wire,
+                        &RendererToKernel::RingFailed {
+                            view,
+                            detail: err.detail,
+                        },
+                    )?,
+                }
+            }
+            KernelToRenderer::FrameRelease { view, frame: _ } => {
+                // The kernel finished with the slot; nothing to do while the
+                // release is socket-ordered and writing is synchronous.
+                let _ = view;
+            }
             // Handled before the loop body.
             KernelToRenderer::Hello { .. } | KernelToRenderer::InitRenderer { .. } => {}
         }
@@ -905,7 +954,7 @@ fn repaint(
     Ok(true)
 }
 
-/// Sends one frame as a header plus bounded chunks.
+/// Sends one frame: through the ring when one is attached, else as chunks.
 fn send_frame(
     channel: &mut RendererChannel,
     wire: Wire,
@@ -913,6 +962,33 @@ fn send_frame(
     frame: u64,
     image: &page::Image,
 ) -> Result<(), Fail> {
+    if page.has_ring() {
+        let nav = page.nav();
+        let damage = page.damage_for(image);
+        match page.publish(image, frame, nav) {
+            Ok(copied) => {
+                send(
+                    channel,
+                    wire,
+                    &RendererToKernel::FrameReady {
+                        view: page.view(),
+                        nav,
+                        frame: FrameSeq::new(frame)
+                            .ok_or_else(|| Fail::new(ErrorCode::SequenceMismatch, "frame 0"))?,
+                        copied,
+                        damage: damage
+                            .iter()
+                            .map(|r| (r.x, r.y, r.width, r.height))
+                            .collect(),
+                    },
+                )?;
+                return Ok(());
+            }
+            // A slot that cannot take this frame is not fatal: the chunk path
+            // below carries it and the next attach re-sizes the ring.
+            Err(_) => page.drop_ring(),
+        }
+    }
     let stride = stride(image.width);
     let Some(frame) = FrameSeq::new(frame) else {
         return Err(Fail::new(ErrorCode::SequenceMismatch, "frame sequence 0"));

@@ -139,6 +139,10 @@ pub(crate) struct Page {
     embed: Embed,
     frame_seq: FrameSeq,
     script_errors: Vec<String>,
+    /// Frame ring, carried across documents of the same view.
+    ring: Option<ae_ipc::shm::Ring>,
+    /// Previous raster, for damage diffing.
+    previous: Option<Vec<u8>>,
 }
 
 impl Page {
@@ -154,6 +158,7 @@ impl Page {
         width: u32,
         height: u32,
         scale_milli: u32,
+        first_frame: u64,
     ) -> Result<Self, PageError> {
         Ok(Self {
             view,
@@ -162,8 +167,10 @@ impl Page {
             height,
             scale_milli,
             embed: Embed::empty().map_err(|err| PageError::new(err.to_string()))?,
-            frame_seq: FrameSeq::FIRST,
+            frame_seq: FrameSeq::new(first_frame).unwrap_or(FrameSeq::FIRST),
             script_errors: Vec::new(),
+            ring: None,
+            previous: None,
         })
     }
 
@@ -189,6 +196,7 @@ impl Page {
         height: u32,
         scale_milli: u32,
         scroll: (i32, i32),
+        first_frame: u64,
     ) -> Result<(Self, LoadReport), PageError> {
         let started = Instant::now();
         let mut options = render_options(width, height, scale_milli);
@@ -229,8 +237,10 @@ impl Page {
             height,
             scale_milli,
             embed,
-            frame_seq: FrameSeq::FIRST,
+            frame_seq: FrameSeq::new(first_frame).unwrap_or(FrameSeq::FIRST),
             script_errors: report.errors,
+            ring: None,
+            previous: None,
         };
         let image = page.render()?;
         let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -242,6 +252,108 @@ impl Page {
                 image,
             },
         ))
+    }
+
+    /// Drops the ring so the next attach re-sizes it.
+    pub(crate) fn drop_ring(&mut self) {
+        self.ring = None;
+    }
+
+    /// Takes the ring out, for a document swap on the same view.
+    pub(crate) fn take_ring(&mut self) -> Option<ae_ipc::shm::Ring> {
+        self.ring.take()
+    }
+
+    /// Puts a carried ring back on the new document.
+    pub(crate) fn put_ring(&mut self, ring: Option<ae_ipc::shm::Ring>) {
+        self.ring = ring;
+        self.previous = None;
+    }
+
+    /// Whether this page has a ring.
+    #[must_use]
+    pub(crate) const fn has_ring(&self) -> bool {
+        self.ring.is_some()
+    }
+
+    /// Adopts an inherited ring descriptor for this view.
+    ///
+    /// # Errors
+    /// Returns [`PageError`] when the mapping fails or the header is foreign.
+    pub(crate) fn adopt_ring(
+        &mut self,
+        fd: std::os::fd::OwnedFd,
+        bytes: usize,
+    ) -> Result<(), PageError> {
+        let ring =
+            ae_ipc::shm::Ring::from_fd(fd, bytes).map_err(|err| PageError::new(err.to_string()))?;
+        ring.check_magic()
+            .map_err(|err| PageError::new(err.to_string()))?;
+        self.previous = None;
+        self.ring = Some(ring);
+        Ok(())
+    }
+
+    /// Publishes `image` into the ring with damage, returning the bytes copied.
+    ///
+    /// # Errors
+    /// Returns [`PageError`] when there is no ring or the publish fails.
+    pub(crate) fn publish(
+        &mut self,
+        image: &Image,
+        frame: u64,
+        nav: NavId,
+    ) -> Result<u32, PageError> {
+        let stride = stride(image.width);
+        let previous = self.previous.take();
+        let damage = match &previous {
+            Some(prev) if prev.len() == image.pixels.len() => damage_between(
+                prev,
+                &image.pixels,
+                image.width,
+                image.height,
+                usize::try_from(stride).unwrap_or(0),
+            ),
+            _ => vec![ae_ipc::shm::Rect {
+                x: 0,
+                y: 0,
+                width: image.width,
+                height: image.height,
+            }],
+        };
+        let Some(ring) = self.ring.as_mut() else {
+            return Err(PageError::new("no ring attached"));
+        };
+        let copied = ring
+            .publish(
+                &image.pixels,
+                image.width,
+                image.height,
+                stride,
+                frame,
+                nav.raw(),
+                &damage,
+            )
+            .map_err(|err| PageError::new(err.to_string()))?;
+        self.previous = Some(image.pixels.clone());
+        Ok(copied)
+    }
+
+    /// Damage a frame would report, without publishing it.
+    #[must_use]
+    pub(crate) fn damage_for(&self, image: &Image) -> Vec<ae_ipc::shm::Rect> {
+        let stride = usize::try_from(stride(image.width)).unwrap_or(0);
+        match &self.previous {
+            Some(prev) if prev.len() == image.pixels.len() => {
+                damage_between(prev, &image.pixels, image.width, image.height, stride)
+            }
+            _ => vec![ae_ipc::shm::Rect {
+                x: 0,
+                y: 0,
+                width: image.width,
+                height: image.height,
+            }],
+        }
     }
 
     /// View generation this page belongs to.
@@ -753,4 +865,99 @@ fn json_number(json: &str, key: &str) -> f32 {
         .take_while(|ch| ch.is_ascii_digit() || matches!(ch, '.' | '-' | '+' | 'e' | 'E'))
         .collect();
     literal.parse::<f32>().unwrap_or(0.0)
+}
+
+/// Row-span damage between two frames, merged into at most
+/// [`ae_ipc::shm::MAX_DAMAGE`] rectangles.
+///
+/// Each row contributes one span (first to last differing byte); a run of rows
+/// with the same span becomes one rectangle. Overflow falls back to the union so
+/// a caller never loses a change.
+fn damage_between(
+    previous: &[u8],
+    current: &[u8],
+    width: u32,
+    height: u32,
+    stride: usize,
+) -> Vec<ae_ipc::shm::Rect> {
+    let mut rects: Vec<ae_ipc::shm::Rect> = Vec::new();
+    let mut run: Option<(u32, u32, u32, u32)> = None; // x0, x1, y0, y1
+    for y in 0..height {
+        let at = usize::try_from(y).unwrap_or(0) * stride;
+        let row = width.saturating_mul(4) as usize;
+        let (Some(before), Some(after)) = (previous.get(at..at + row), current.get(at..at + row))
+        else {
+            break;
+        };
+        let first = before.iter().zip(after).position(|(a, b)| a != b);
+        let last = before.iter().zip(after).rposition(|(a, b)| a != b);
+        match (first, last) {
+            (Some(first), Some(last)) => {
+                #[allow(clippy::cast_possible_truncation)]
+                let (x0, x1) = ((first / 4) as u32, (last / 4 + 1) as u32);
+                run = match run {
+                    Some((rx0, rx1, ry0, ry1)) if rx0 == x0 && rx1 == x1 && ry1 + 1 == y => {
+                        Some((rx0, rx1, ry0, y))
+                    }
+                    Some((rx0, rx1, ry0, ry1)) => {
+                        rects.push(ae_ipc::shm::Rect {
+                            x: rx0,
+                            y: ry0,
+                            width: rx1 - rx0,
+                            height: ry1 - ry0 + 1,
+                        });
+                        Some((x0, x1, y, y))
+                    }
+                    None => Some((x0, x1, y, y)),
+                };
+            }
+            _ => {
+                if let Some((rx0, rx1, ry0, ry1)) = run.take() {
+                    rects.push(ae_ipc::shm::Rect {
+                        x: rx0,
+                        y: ry0,
+                        width: rx1 - rx0,
+                        height: ry1 - ry0 + 1,
+                    });
+                }
+            }
+        }
+        if rects.len() >= ae_ipc::shm::MAX_DAMAGE {
+            return union_of(&rects);
+        }
+    }
+    if let Some((rx0, rx1, ry0, ry1)) = run {
+        rects.push(ae_ipc::shm::Rect {
+            x: rx0,
+            y: ry0,
+            width: rx1 - rx0,
+            height: ry1 - ry0 + 1,
+        });
+    }
+    if rects.len() > ae_ipc::shm::MAX_DAMAGE {
+        return union_of(&rects);
+    }
+    rects
+}
+
+fn union_of(rects: &[ae_ipc::shm::Rect]) -> Vec<ae_ipc::shm::Rect> {
+    let mut left = u32::MAX;
+    let mut top = u32::MAX;
+    let mut right = 0_u32;
+    let mut bottom = 0_u32;
+    for rect in rects {
+        left = left.min(rect.x);
+        top = top.min(rect.y);
+        right = right.max(rect.x.saturating_add(rect.width));
+        bottom = bottom.max(rect.y.saturating_add(rect.height));
+    }
+    if left == u32::MAX {
+        return Vec::new();
+    }
+    vec![ae_ipc::shm::Rect {
+        x: left,
+        y: top,
+        width: right.saturating_sub(left),
+        height: bottom.saturating_sub(top),
+    }]
 }

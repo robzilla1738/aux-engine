@@ -26,6 +26,12 @@ interface LocalPatch {
   reason: string;
 }
 
+/** Declared patches plus the scratch prefixes a lane may drop debug files under. */
+interface LocalPatchSet {
+  patches: Map<string, LocalPatch>;
+  scratch: string[];
+}
+
 interface CorpusPin {
   name: string;
   url: string;
@@ -150,11 +156,20 @@ function run(cmd: string, args: string[], cwd?: string): CommandResult {
   };
 }
 
-/// Reads the declared local patches, keyed by corpus and repository-relative path.
-function parseLocalPatches(path: string): Map<string, LocalPatch> {
+/// Reads the declared local patches, keyed by corpus and repository-relative path,
+/// plus the scratch prefixes a lane may drop debug files under.
+function parseLocalPatches(path: string): LocalPatchSet {
   const patches = new Map<string, LocalPatch>();
-  if (!existsSync(path)) return patches;
+  const scratch: string[] = [];
+  if (!existsSync(path)) return { patches, scratch };
   const text = readFileSync(path, "utf8");
+  const prefixes = /^ignored-prefixes = \[([^\]]*)\]$/m.exec(text);
+  if (prefixes) {
+    for (const raw of prefixes[1].split(",")) {
+      const value = raw.trim().replace(/^"|"$/g, "");
+      if (value.length > 0) scratch.push(value);
+    }
+  }
   for (const block of text.split("[[patch]]").slice(1)) {
     const field = (name: string): string => {
       const match = new RegExp(`^${name} = "([^"]*)"$`, "m").exec(block);
@@ -169,7 +184,7 @@ function parseLocalPatches(path: string): Map<string, LocalPatch> {
     }
     patches.set(`${corpus}:${relPath}`, { corpus, path: relPath, sha256, reason });
   }
-  return patches;
+  return { patches, scratch };
 }
 
 /// Accepts a dirty corpus only when every dirty path is declared at its digest.
@@ -178,6 +193,7 @@ function verifyLocalPatches(
   target: string,
   statusOutput: string,
   patches: Map<string, LocalPatch>,
+  scratch: string[],
 ): string | null {
   const dirty = statusOutput
     .split("\n")
@@ -185,6 +201,7 @@ function verifyLocalPatches(
     .filter((line) => line.length > 0);
   const accepted: string[] = [];
   for (const relPath of dirty) {
+    if (scratch.some((prefix) => relPath.startsWith(prefix))) continue;
     const declared = patches.get(`${pin.name}:${relPath}`);
     if (!declared) return `undeclared local change: ${relPath}`;
     const actual = sha256File(join(target, relPath));
@@ -196,7 +213,13 @@ function verifyLocalPatches(
   return accepted.length === 0 ? "clean checkout" : `declared local patches: ${accepted.join(", ")}`;
 }
 
-function provisionCorpus(pin: CorpusPin, root: string, verifyOnly: boolean, patches: Map<string, LocalPatch>): CorpusEvidence {
+function provisionCorpus(
+  pin: CorpusPin,
+  root: string,
+  verifyOnly: boolean,
+  patches: Map<string, LocalPatch>,
+  scratch: string[],
+): CorpusEvidence {
   const target = join(root, pin.name);
   if (existsSync(join(target, ".git"))) {
     const head = run("git", ["-C", target, "rev-parse", "HEAD"]);
@@ -205,7 +228,7 @@ function provisionCorpus(pin: CorpusPin, root: string, verifyOnly: boolean, patc
     if (changes.status !== 0) {
       return { name: pin.name, revision, path: target, status: "failed", detail: `cannot inspect corpus: ${changes.stderr.slice(0, 200)}` };
     }
-    const patchVerdict = verifyLocalPatches(pin, target, changes.stdout, patches);
+    const patchVerdict = verifyLocalPatches(pin, target, changes.stdout, patches, scratch);
     if (patchVerdict !== null && patchVerdict.startsWith("undeclared")) {
       return { name: pin.name, revision, path: target, status: "failed", detail: `corpus has ${patchVerdict}` };
     }
@@ -358,7 +381,9 @@ function main(): void {
   const outPath = resolve(args[outIndex + 1]);
   const manifestPath = resolve("corpus-pins.toml");
   const pins = parsePins(readFileSync(manifestPath, "utf8"));
-  const localPatches = parseLocalPatches(join(dirname(manifestPath), "corpus-local-patches.toml"));
+  const { patches: localPatches, scratch: scratchPrefixes } = parseLocalPatches(
+    join(dirname(manifestPath), "corpus-local-patches.toml"),
+  );
   if (workspaceTests || test262Only) {
     const names = test262Only ? ["test262"] : ["wpt", "html5lib-tests"];
     pins.corpora = names.map((name) => {
@@ -370,7 +395,7 @@ function main(): void {
   }
 
   if (!verifyOnly) mkdirSync(corporaRoot, { recursive: true });
-  const corpusEvidence = pins.corpora.map((pin) => provisionCorpus(pin, corporaRoot, verifyOnly, localPatches));
+  const corpusEvidence = pins.corpora.map((pin) => provisionCorpus(pin, corporaRoot, verifyOnly, localPatches, scratchPrefixes));
   for (const row of corpusEvidence) {
     if (row.status === "failed") console.error(`${row.name}: ${row.detail}`);
   }

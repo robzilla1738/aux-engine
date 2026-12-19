@@ -2694,13 +2694,24 @@ assert.sameValue(eval('1 + 2'), 3);
         let run = executor.execute_detailed(Test262Tier::Tier2FastOptimizingJit, &helper);
         assert_eq!(run.baseline, Test262BaselineState::Emitted, "{run:?}");
         assert_eq!(run.outcome, Ok(JsCompletion::Normal));
-        // A refused region is an explicit unavailable state with a reason, not
-        // a pass and not a harness error. A bare call to an unresolvable
-        // binding has no value for any region to compute, so nothing plans.
+        // A bare call to an unresolvable binding plans a deferred boundary
+        // region: it is entered, hands the call to the interpreter, which
+        // throws, so the case is Deoptimized rather than Unavailable. Either
+        // state is evidence with a reason, never a pass or a harness error.
         let refused = case("/*---\ndescription: refused region\n---*/\nfoo();\n")?;
         let run = executor.execute_detailed(Test262Tier::Tier2FastOptimizingJit, &refused);
-        assert_eq!(run.baseline, Test262BaselineState::Unavailable, "{run:?}");
-        assert!(run.outcome.is_err());
+        assert!(
+            matches!(
+                run.baseline,
+                Test262BaselineState::Unavailable | Test262BaselineState::Deoptimized
+            ),
+            "{run:?}"
+        );
+        // A throw is a completion, not a harness error, so it stays `Ok`.
+        assert!(
+            matches!(run.outcome, Ok(JsCompletion::Throw { .. })),
+            "{run:?}"
+        );
         // A call's inline-computed arguments plan as a mid-function value
         // region: the leaf computes `1 + 2` while Tier 0 performs the
         // harness call.
@@ -3406,12 +3417,20 @@ assert.sameValue($262.agent.getReport(), 'not-equal', 'mismatched value does not
                     }),
                     "readLen must trace native entry, return, and getter guard exit: {variant:?}"
                 );
+                // A helper that used to be refused outright now plans a deferred
+                // boundary region and is traced as that function's region; a
+                // refusal record is still accepted if a future planner refuses it
+                // again.
                 assert!(
                     variant
                         .refusals
                         .iter()
-                        .any(|refusal| refusal.function_name.as_deref() == Some("refused")),
-                    "refused helper must be recorded per variant: {variant:?}"
+                        .any(|refusal| refusal.function_name.as_deref() == Some("refused"))
+                        || variant
+                            .regions
+                            .iter()
+                            .any(|region| region.function_name.as_deref() == Some("refused")),
+                    "refused helper must be traced per variant: {variant:?}"
                 );
             }
         }

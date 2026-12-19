@@ -10,9 +10,10 @@
 use ae_embed::host::{
     self, ColourSpace, DamageRect, EventKind, FrameDesc, FrameReject, FrameTable, Host, HostConfig,
     HostDelegate, HostError, InputEvent, InputReject, InputSource, Modifiers, NavigateRequest,
-    NavigationDecision, NavigationOutcome, NavigationStep, PartitionHandle, PixelExtent,
+    NavigationDecision, NavigationOutcome, NavigationStep, PageEvent, PartitionHandle, PixelExtent,
     PixelFormat, PromptDecision, PromptKind, RevokeReason, StepClock, StorageScope, SubmitOutcome,
-    SurfaceDescriptor, SurfaceGeneration, SurfaceReject, SurfaceState, ViewHandle, ViewportPoints,
+    SurfaceDescriptor, SurfaceGeneration, SurfaceReject, SurfaceState, TickOutcome, ViewHandle,
+    ViewHealth, ViewportPoints,
 };
 use ae_embed::sdk::PartitionSpec;
 
@@ -92,8 +93,8 @@ fn labels(host: &Host) -> Vec<&'static str> {
 
 #[test]
 fn contract_version_is_pinned() {
-    assert_eq!(host::CONTRACT_VERSION, 1);
-    assert_eq!(ae_embed::ABI_VERSION, 2);
+    assert_eq!(host::CONTRACT_VERSION, 2);
+    assert_eq!(ae_embed::ABI_VERSION, 3);
     assert_eq!(host::contract_version(), host::CONTRACT_VERSION);
 }
 
@@ -806,10 +807,14 @@ fn table_validation_is_available_without_a_host() {
         ),
         SurfaceState::Active,
     );
-    assert!(table.validate(&desc, Some(&binding), Some(1)).is_ok());
+    assert!(table.validate(&desc, Some(&binding), Some(1), None).is_ok());
     assert!(matches!(
-        table.validate(&desc, Some(&binding), Some(2)),
+        table.validate(&desc, Some(&binding), Some(2), None),
         Err(FrameReject::StaleDocument { .. })
+    ));
+    assert!(matches!(
+        table.validate(&desc, Some(&binding), Some(1), Some(7)),
+        Err(FrameReject::RendererLost { pid: 7 })
     ));
 }
 
@@ -875,4 +880,473 @@ fn read_value(f: &mut Fixture, selector: &str) -> String {
             &format!("document.querySelector('{selector}').value"),
         )
         .unwrap_or_default()
+}
+
+// ---- recovery, health, and the controls-owner follow-ups ------------------
+
+#[test]
+fn renderer_loss_is_typed_and_recoverable() -> Result<(), HostError> {
+    let mut f = fixture()?;
+    f.host.attach_renderer(f.view, 4_242)?;
+    let pre_loss_document = f.host.committed_document(f.view)?.unwrap_or_default();
+    let pre_loss_surface = f.surface;
+    f.host.report_renderer_loss(f.view, 4_242)?;
+
+    // The view is live but lost, and says so.
+    assert!(f.host.is_live(f.view));
+    match f.host.health(f.view)? {
+        ViewHealth::RendererLost(state) => assert_eq!(state.pid, 4_242),
+        ViewHealth::Live => {
+            return Err(HostError::Engine("expected a loss state".to_owned()));
+        }
+    }
+    assert!(matches!(
+        f.host.evaluate(f.view, "1"),
+        Err(HostError::RendererLost { pid: 4_242 })
+    ));
+    assert!(
+        f.host
+            .evaluate(f.view, "1")
+            .is_err_and(|e| e.needs_recovery())
+    );
+
+    // A frame from before the loss is rejected, not silently applied.
+    let late = frame(pre_loss_document, pre_loss_surface, 5, &f.bytes);
+    assert!(matches!(
+        f.host.submit_frame(f.view, &late),
+        Err(HostError::Frame(FrameReject::RendererLost { .. }))
+    ));
+
+    // Recovery keeps the slot, mints a generation, and rebinds the surface.
+    let recovered = f.host.recover_view(f.view, None)?;
+    assert_ne!(recovered.generation(), f.view.generation());
+    assert!(!f.host.is_live(f.view), "the pre-loss handle is revoked");
+    assert!(f.host.health(recovered)?.is_live());
+    assert!(matches!(
+        f.host.evaluate(f.view, "1"),
+        Err(HostError::StaleHandle { .. })
+    ));
+    assert!(f.host.committed_document(recovered)?.is_none());
+
+    // Pre-loss frames are stale on both axes.
+    assert!(matches!(
+        f.host.submit_frame(recovered, &late),
+        Err(HostError::Frame(FrameReject::StaleSurface { .. }))
+    ));
+
+    // A fresh navigation makes the view usable again.
+    f.host.navigate(
+        recovered,
+        request("https://site.example/two"),
+        Some(HTML_TWO),
+    )?;
+    let document = f.host.committed_document(recovered)?.unwrap_or_default();
+    let surface = f.host.surface_generation(recovered)?;
+    let fresh = frame(document, surface, 1, &f.bytes);
+    let lease = match f.host.submit_frame(recovered, &fresh)? {
+        SubmitOutcome::Accepted(lease) => lease,
+        SubmitOutcome::Coalesced { .. } => return Err(HostError::Shutdown),
+    };
+    f.host.present_frame(recovered, lease.frame())?;
+    f.host.release_frame(recovered, lease)?;
+    Ok(())
+}
+
+#[test]
+fn a_loss_revokes_capture_ime_and_is_idempotent() -> Result<(), HostError> {
+    let mut f = fixture()?;
+    let field = node_with_name(&f.host, f.view, "field").ok_or(HostError::Shutdown)?;
+    f.host.dispatch_input(
+        f.view,
+        InputEvent::Focus {
+            target: Some(field),
+        },
+    )?;
+    f.host.claim_pointer_capture(f.view)?;
+    f.host.dispatch_input(f.view, InputEvent::ImeStart)?;
+    f.host.dispatch_input(
+        f.view,
+        InputEvent::ImeUpdate {
+            text: "か".to_owned(),
+        },
+    )?;
+    f.host.attach_renderer(f.view, 99)?;
+
+    f.host.report_renderer_loss(f.view, 99)?;
+    let labels: Vec<&str> = f.host.events().map(ae_embed::host::Event::label).collect();
+    assert!(labels.contains(&"input"), "capture release is emitted");
+    assert!(labels.contains(&"view.renderer_lost"));
+    assert!(
+        labels.contains(&"frame.retired"),
+        "retired frames are reported"
+    );
+
+    // A second report is a no-op: same loss instant, one loss event.
+    let before = f
+        .host
+        .events()
+        .filter(|e| e.label() == "view.renderer_lost")
+        .count();
+    f.host.report_renderer_loss(f.view, 99)?;
+    let after = f
+        .host
+        .events()
+        .filter(|e| e.label() == "view.renderer_lost")
+        .count();
+    assert_eq!(before, after, "duplicate report is ignored");
+    assert!(f.host.counters().renderer_losses >= 1);
+    Ok(())
+}
+
+#[test]
+fn a_pre_loss_lease_cannot_decrement_a_live_frame_after_recovery() -> Result<(), HostError> {
+    let mut f = fixture()?;
+    let document = f.host.committed_document(f.view)?.unwrap_or_default();
+    let lease = match f
+        .host
+        .submit_frame(f.view, &frame(document, f.surface, 1, &f.bytes))?
+    {
+        SubmitOutcome::Accepted(lease) => lease,
+        SubmitOutcome::Coalesced { .. } => return Err(HostError::Shutdown),
+    };
+    let epoch = lease.epoch();
+    f.host.attach_renderer(f.view, 7)?;
+    f.host.report_renderer_loss(f.view, 7)?;
+    let recovered = f.host.recover_view(f.view, None)?;
+    f.host.navigate(
+        recovered,
+        request("https://site.example/two"),
+        Some(HTML_TWO),
+    )?;
+    let new_document = f.host.committed_document(recovered)?.unwrap_or_default();
+    let surface = f.host.surface_generation(recovered)?;
+    let fresh = match f
+        .host
+        .submit_frame(recovered, &frame(new_document, surface, 1, &f.bytes))?
+    {
+        SubmitOutcome::Accepted(lease) => lease,
+        SubmitOutcome::Coalesced { .. } => return Err(HostError::Shutdown),
+    };
+    assert_eq!(fresh.frame(), lease.frame(), "frame IDs restart per epoch");
+    assert!(fresh.epoch() > epoch);
+    // Releasing the pre-loss lease with the new handle must not touch the new one.
+    f.host.release_frame(recovered, lease)?;
+    assert_eq!(
+        f.host.frames_in_flight(recovered)?,
+        1,
+        "the new frame survives"
+    );
+    f.host.present_frame(recovered, fresh.frame())?;
+    assert_eq!(f.host.retire_presented(recovered)?, 1);
+    f.host.release_frame(recovered, fresh)?;
+    assert_eq!(f.host.frames_in_flight(recovered)?, 0);
+    Ok(())
+}
+
+#[test]
+fn recovery_keeps_a_suspended_surface_asleep() -> Result<(), HostError> {
+    let mut f = fixture()?;
+    f.host.suspend_surface(f.view)?;
+    f.host.attach_renderer(f.view, 8)?;
+    f.host.report_renderer_loss(f.view, 8)?;
+    let recovered = f.host.recover_view(f.view, None)?;
+    assert_eq!(f.host.surface_state(recovered)?, SurfaceState::Suspended);
+    let document = f.host.committed_document(recovered)?;
+    assert!(document.is_none(), "recovery starts with no document");
+    // Reattach brings it back at a newer generation.
+    let resumed = f.host.reattach_surface(recovered, descriptor(true))?;
+    assert!(resumed.raw() > 0);
+    Ok(())
+}
+
+#[test]
+fn recovery_refuses_a_healthy_view() -> Result<(), HostError> {
+    let mut f = fixture()?;
+    assert!(matches!(
+        f.host.recover_view(f.view, None),
+        Err(HostError::NotLost)
+    ));
+    // An attached renderer on a healthy view still refuses host mutation.
+    f.host.attach_renderer(f.view, 3)?;
+    assert!(matches!(
+        f.host.evaluate(f.view, "1"),
+        Err(HostError::OwnedByRenderer { pid: 3 })
+    ));
+    Ok(())
+}
+
+#[test]
+fn a_failed_bind_leaves_the_view_bindable() -> Result<(), HostError> {
+    let mut host = Host::with_clock(HostConfig::default(), Box::new(StepClock::new(1)))?;
+    let partition = host.partition(PartitionSpec::ephemeral("rebind"))?;
+    let view = host.create_view(partition, None)?;
+    let bad_scale = SurfaceDescriptor::new(
+        0.0,
+        ViewportPoints::new(8.0, 8.0),
+        PixelExtent::new(8, 8),
+        ColourSpace::Srgb,
+        true,
+    );
+    assert!(host.bind_surface(view, bad_scale).is_err());
+    assert_eq!(host.surface_state(view)?, SurfaceState::Unbound);
+    assert!(host.surface_last_reject(view)?.is_some());
+    assert!(host.surface_generation(view)?.is_unbound());
+    // The failure is recorded, then cleared by the next success.
+    let bound = host.bind_surface(view, descriptor(true))?;
+    assert!(host.surface_last_reject(view)?.is_none());
+    assert_eq!(host.surface_state(view)?, SurfaceState::Active);
+    assert!(bound.raw() > 0);
+    Ok(())
+}
+
+#[test]
+fn a_failed_reattach_keeps_the_previous_binding() -> Result<(), HostError> {
+    let mut f = fixture()?;
+    let generation = f.host.surface_generation(f.view)?;
+    f.host.suspend_surface(f.view)?;
+    let bad = SurfaceDescriptor::new(
+        2.0,
+        ViewportPoints::new(POINTS_W, POINTS_H),
+        PixelExtent::new(1, 1),
+        ColourSpace::Srgb,
+        true,
+    );
+    assert!(matches!(
+        f.host.reattach_surface(f.view, bad),
+        Err(HostError::Surface(SurfaceReject::ScaleMismatch { .. }))
+    ));
+    // Still suspended, same generation, descriptor intact, retry works.
+    assert_eq!(f.host.surface_state(f.view)?, SurfaceState::Suspended);
+    assert_eq!(f.host.surface_generation(f.view)?, generation);
+    assert!(f.host.surface_last_reject(f.view)?.is_some());
+    let resumed = f.host.reattach_surface(f.view, descriptor(true))?;
+    assert!(resumed.raw() > generation.raw());
+    assert_eq!(f.host.surface_state(f.view)?, SurfaceState::Active);
+    Ok(())
+}
+
+#[test]
+fn history_rejections_are_typed() -> Result<(), HostError> {
+    let mut f = fixture()?;
+    assert!(matches!(f.host.back(f.view), Err(HostError::NoBackEntry)));
+    assert!(matches!(
+        f.host.forward(f.view),
+        Err(HostError::NoForwardEntry)
+    ));
+    // A stored body makes reload legal even on the first entry.
+    f.host.reload(f.view)?;
+    assert!(f.host.back(f.view).is_err_and(|e| e.is_history_exhausted()));
+
+    f.host
+        .navigate(f.view, request("https://site.example/two"), Some(HTML_TWO))?;
+    let back = f.host.back(f.view)?;
+    assert!(back.raw() > 0);
+    assert_eq!(f.host.url(f.view)?, "https://site.example/one");
+    assert_eq!(f.host.evaluate_now(f.view, "window.marker")?, "42");
+    Ok(())
+}
+
+#[test]
+fn reload_without_a_stored_body_is_typed() -> Result<(), HostError> {
+    let mut host = Host::with_clock(HostConfig::default(), Box::new(StepClock::new(1)))?;
+    let partition = host.partition(PartitionSpec::ephemeral("reload"))?;
+    let view = host.create_view(partition, None)?;
+    host.bind_surface(view, descriptor(true))?;
+    host.navigate(view, request("https://site.example/bodyless"), None)?;
+    assert!(matches!(host.reload(view), Err(HostError::NoReloadEntry)));
+    Ok(())
+}
+
+#[test]
+fn tick_reports_whether_work_ran() -> Result<(), HostError> {
+    let mut f = fixture()?;
+    f.host
+        .evaluate(f.view, "setTimeout(function(){ window.ran = 1; }, 0)")?;
+    let first: TickOutcome = f.host.tick(f.view, 10)?;
+    assert!(first.ran, "the timer ran");
+    let terminal = f.host.events().find_map(|event| match &event.kind {
+        EventKind::Command(record) if record.command == first.command => record.ran,
+        _ => None,
+    });
+    assert_eq!(terminal, Some(true), "the terminal carries the flag");
+    let second = f.host.tick(f.view, 20)?;
+    assert!(!second.ran, "idle tick ran nothing");
+    Ok(())
+}
+
+#[test]
+fn url_only_navigation_is_explicitly_empty() -> Result<(), HostError> {
+    let mut f = fixture()?;
+    let before = f.document;
+    let command = f
+        .host
+        .navigate(f.view, request("https://site.example/ceiling"), None)?;
+    let committed_empty = f.host.events().any(|event| {
+        matches!(
+            &event.kind,
+            EventKind::Navigation(record)
+                if record.command == command
+                    && matches!(record.step, NavigationStep::Committed { empty: true, .. })
+        )
+    });
+    assert!(committed_empty, "the empty commit is flagged");
+    // No document body was installed, so the previous DOM is still live.
+    assert_eq!(
+        f.host.evaluate_now(f.view, "window.marker")?,
+        "42",
+        "URL-only navigation keeps the previous document"
+    );
+    assert_ne!(f.host.committed_document(f.view)?, Some(before));
+    // Presenting settles as CommittedEmpty, not Painted.
+    let surface = f.host.surface_generation(f.view)?;
+    let document = f.host.committed_document(f.view)?.unwrap_or_default();
+    let lease = match f
+        .host
+        .submit_frame(f.view, &frame(document, surface, 1, &f.bytes))?
+    {
+        SubmitOutcome::Accepted(lease) => lease,
+        SubmitOutcome::Coalesced { .. } => return Err(HostError::Shutdown),
+    };
+    f.host.present_frame(f.view, lease.frame())?;
+    let empty_terminal = f.host.events().any(|event| {
+        matches!(
+            &event.kind,
+            EventKind::Navigation(record)
+                if matches!(
+                    record.step,
+                    NavigationStep::Terminal {
+                        outcome: NavigationOutcome::CommittedEmpty
+                    }
+                )
+        )
+    });
+    assert!(empty_terminal);
+    Ok(())
+}
+
+#[test]
+fn committed_documents_run_scripts_only_when_asked() -> Result<(), HostError> {
+    let mut host = Host::with_clock(HostConfig::default(), Box::new(StepClock::new(1)))?;
+    let partition = host.partition(PartitionSpec::ephemeral("scripts"))?;
+    let view = host.create_view(partition, None)?;
+    host.bind_surface(view, descriptor(true))?;
+    host.navigate(view, request("https://site.example/one"), Some(HTML_ONE))?;
+    assert_eq!(
+        host.evaluate_now(view, "typeof window.marker")?,
+        "undefined"
+    );
+    // `navigate_with_scripts` folds the run into the commit step.
+    let mut resolve = |_src: &str| None;
+    host.navigate_with_scripts(
+        view,
+        request("https://site.example/one"),
+        HTML_ONE,
+        &mut resolve,
+    )?;
+    assert_eq!(host.evaluate_now(view, "window.marker")?, "42");
+    Ok(())
+}
+
+#[test]
+fn stale_and_revoked_predicates_are_typed() -> Result<(), HostError> {
+    let mut f = fixture()?;
+    let stale = f
+        .host
+        .submit_frame(f.view, &frame(f.document, f.surface, 1, &f.bytes))
+        .and_then(|_| {
+            f.host
+                .submit_frame(f.view, &frame(f.document, f.surface, 1, &f.bytes))
+        })
+        .err();
+    let stale = stale.ok_or(HostError::Shutdown)?;
+    assert!(stale.is_stale(), "{stale:?}");
+    assert!(!stale.is_revoked());
+
+    f.host.destroy_view(f.view, RevokeReason::Destroyed)?;
+    let revoked = f
+        .host
+        .evaluate(f.view, "1")
+        .err()
+        .ok_or(HostError::Shutdown)?;
+    assert!(revoked.is_revoked(), "{revoked:?}");
+    assert!(!revoked.is_stale());
+
+    f.host.attach_renderer(f.view, 5).err();
+    let _ = HostError::RendererLost { pid: 5 };
+    assert!(HostError::NotLost.is_history_exhausted().eq(&false));
+    Ok(())
+}
+
+#[test]
+fn evaluate_now_keeps_the_event_queue() -> Result<(), HostError> {
+    let mut f = fixture()?;
+    let before = f.host.event_count();
+    let value = f.host.evaluate_now(f.view, "1 + 1")?;
+    assert_eq!(value, "2");
+    assert!(
+        f.host.event_count() > before,
+        "the evaluated event stays queued"
+    );
+    assert!(
+        f.host
+            .events()
+            .any(|event| matches!(event.kind, EventKind::Page(PageEvent::Evaluated { .. })))
+    );
+    Ok(())
+}
+
+#[test]
+fn accessible_handles_carry_live_targets() -> Result<(), HostError> {
+    let mut f = fixture()?;
+    let handles = f.host.accessible_handles(f.view)?;
+    assert_ne!(handles.len(), 0, "handles exist");
+    let field = handles
+        .iter()
+        .find(|handle| handle.name == "field")
+        .ok_or(HostError::Shutdown)?;
+    assert_eq!(field.role, "textbox");
+    // The target is usable: focus through it, then type.
+    f.host.dispatch_input(
+        f.view,
+        InputEvent::Focus {
+            target: Some(field.target),
+        },
+    )?;
+    f.host.dispatch_input(
+        f.view,
+        InputEvent::Text {
+            text: "x".to_owned(),
+        },
+    )?;
+    assert_eq!(read_value(&mut f, "#field"), "x");
+    Ok(())
+}
+
+#[test]
+fn frame_request_describes_the_next_frame() -> Result<(), HostError> {
+    let mut f = fixture()?;
+    let request = f.host.frame_request(f.view)?;
+    assert_eq!(request.document, f.document);
+    assert_eq!(request.surface, f.surface);
+    assert_eq!(request.extent.width, PIXEL_W);
+    assert!(request.sequence > 0);
+    let bytes = vec![0_u8; request.required_len()];
+    assert!(matches!(
+        f.host.submit_requested_frame(f.view, &request, &bytes)?,
+        SubmitOutcome::Accepted(_)
+    ));
+    let short = vec![0_u8; 4];
+    assert!(matches!(
+        f.host.submit_requested_frame(f.view, &request, &short),
+        Err(HostError::Frame(FrameReject::LengthMismatch { .. }))
+    ));
+    // The next request continues the sequence and survives a resize as stale.
+    let next = f.host.frame_request(f.view)?;
+    assert!(next.sequence > request.sequence);
+    f.host.resize_surface(f.view, descriptor(true))?;
+    assert!(matches!(
+        f.host.submit_requested_frame(f.view, &next, &bytes),
+        Err(HostError::Frame(FrameReject::StaleSurface { .. }))
+    ));
+    Ok(())
 }

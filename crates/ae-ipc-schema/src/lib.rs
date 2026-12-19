@@ -71,6 +71,9 @@ pub const MAX_EXPR_BYTES: usize = 64 * 1024;
 /// Maximum focus stops one scan may report.
 pub const MAX_FOCUS_STOPS: usize = 512;
 
+/// Maximum damage rectangles one ringed frame may report.
+pub const MAX_RING_DAMAGE: usize = 8;
+
 /// Maximum payload of one `FrameChunk` (64 KiB).
 pub const MAX_CHUNK_BYTES: usize = 64 * 1024;
 
@@ -397,6 +400,13 @@ pub enum KernelToRenderer {
         /// Device scale, in thousandths, so 2.0 is `2000`.
         scale_milli: u32,
     },
+    /// Drops a view generation and everything it owns in the renderer.
+    ///
+    /// Idempotent; a view that is already gone is not an error.
+    DestroyView {
+        /// View generation to drop.
+        view: ViewId,
+    },
     /// Loads a document into a view and returns one frame.
     LoadDocument {
         /// Target view.
@@ -413,6 +423,11 @@ pub enum KernelToRenderer {
         scroll_x: i32,
         /// Initial scroll offset in CSS pixels.
         scroll_y: i32,
+        /// Frame sequence the first frame of this document must use.
+        ///
+        /// Carried explicitly so a view id can survive a document swap without
+        /// the kernel mistaking the restarted count for a replay.
+        first_frame: u64,
     },
     /// Runs timers and animation clock for `now_ms`, then returns a frame when dirty.
     Tick {
@@ -535,6 +550,22 @@ pub enum KernelToRenderer {
         modifiers: u8,
         /// Whether the key auto-repeated.
         repeat: bool,
+    },
+    /// Offers the renderer a shared-memory frame ring to map writable.
+    AttachRing {
+        /// Target view.
+        view: ViewId,
+        /// POSIX shm name the kernel created, including the leading slash.
+        name: String,
+        /// Pixel slot size.
+        bytes: u32,
+    },
+    /// The kernel has copied what it needs from `frame`; the slot is free.
+    FrameRelease {
+        /// Target view.
+        view: ViewId,
+        /// Frame being released.
+        frame: FrameSeq,
     },
     /// Advances an IME composition on the focused element.
     Ime {
@@ -716,6 +747,35 @@ pub enum RendererToKernel {
         /// Rendered text.
         text: String,
     },
+    /// The ring exists; the kernel may open `name` for `bytes`.
+    RingAttached {
+        /// View generation.
+        view: ViewId,
+        /// POSIX shm name, including the leading slash.
+        name: String,
+        /// Pixel slot size.
+        bytes: u32,
+    },
+    /// Ring creation failed; the chunk path stays in force for this view.
+    RingFailed {
+        /// View generation.
+        view: ViewId,
+        /// Short reason.
+        detail: String,
+    },
+    /// A frame is in the ring: header plus damage, no pixel bytes on the socket.
+    FrameReady {
+        /// View generation.
+        view: ViewId,
+        /// Navigation the frame answers.
+        nav: NavId,
+        /// Frame sequence.
+        frame: FrameSeq,
+        /// Bytes the renderer copied into the slot.
+        copied: u32,
+        /// Damaged rectangles.
+        damage: Vec<(u32, u32, u32, u32)>,
+    },
     /// A pointer, key or IME message was handled.
     InputDone {
         /// View generation.
@@ -856,6 +916,10 @@ pub fn encode_kernel_message(msg: &KernelToRenderer) -> Result<Vec<u8>, WireErro
             out.extend_from_slice(&height.to_le_bytes());
             out.extend_from_slice(&scale_milli.to_le_bytes());
         }
+        KernelToRenderer::DestroyView { view } => {
+            out.push(21);
+            out.extend_from_slice(&view.raw().to_le_bytes());
+        }
         KernelToRenderer::LoadDocument {
             view,
             nav,
@@ -864,6 +928,7 @@ pub fn encode_kernel_message(msg: &KernelToRenderer) -> Result<Vec<u8>, WireErro
             html,
             scroll_x,
             scroll_y,
+            first_frame,
         } => {
             out.push(5);
             out.extend_from_slice(&view.raw().to_le_bytes());
@@ -873,6 +938,7 @@ pub fn encode_kernel_message(msg: &KernelToRenderer) -> Result<Vec<u8>, WireErro
             write_blob(&mut out, html.as_bytes(), MAX_HTML_BYTES)?;
             out.extend_from_slice(&scroll_x.to_le_bytes());
             out.extend_from_slice(&scroll_y.to_le_bytes());
+            out.extend_from_slice(&first_frame.to_le_bytes());
         }
         KernelToRenderer::Tick { view, task, now_ms } => {
             out.push(6);
@@ -983,6 +1049,17 @@ pub fn encode_kernel_message(msg: &KernelToRenderer) -> Result<Vec<u8>, WireErro
             out.push(*modifiers);
             out.push(u8::from(*repeat));
         }
+        KernelToRenderer::AttachRing { view, name, bytes } => {
+            out.push(19);
+            out.extend_from_slice(&view.raw().to_le_bytes());
+            write_str(&mut out, name)?;
+            out.extend_from_slice(&bytes.to_le_bytes());
+        }
+        KernelToRenderer::FrameRelease { view, frame } => {
+            out.push(20);
+            out.extend_from_slice(&view.raw().to_le_bytes());
+            out.extend_from_slice(&frame.raw().to_le_bytes());
+        }
         KernelToRenderer::Ime {
             view,
             nav,
@@ -1046,6 +1123,7 @@ pub fn decode_kernel_message(bytes: &[u8]) -> Result<KernelToRenderer, WireError
             html: reader.read_blob_str(MAX_HTML_BYTES)?.to_owned(),
             scroll_x: reader.read_i32()?,
             scroll_y: reader.read_i32()?,
+            first_frame: reader.read_u64()?,
         },
         6 => KernelToRenderer::Tick {
             view: decode_view(reader.read_u64()?)?,
@@ -1113,6 +1191,18 @@ pub fn decode_kernel_message(bytes: &[u8]) -> Result<KernelToRenderer, WireError
             text: reader.read_str()?.to_owned(),
             modifiers: reader.read_u8()?,
             repeat: reader.read_bool()?,
+        },
+        19 => KernelToRenderer::AttachRing {
+            view: decode_view(reader.read_u64()?)?,
+            name: reader.read_str()?.to_owned(),
+            bytes: reader.read_u32()?,
+        },
+        21 => KernelToRenderer::DestroyView {
+            view: decode_view(reader.read_u64()?)?,
+        },
+        20 => KernelToRenderer::FrameRelease {
+            view: decode_view(reader.read_u64()?)?,
+            frame: decode_frame_seq(reader.read_u64()?)?,
         },
         18 => KernelToRenderer::Ime {
             view: decode_view(reader.read_u64()?)?,
@@ -1312,6 +1402,37 @@ pub fn encode_renderer_message(msg: &RendererToKernel) -> Result<Vec<u8>, WireEr
             out.extend_from_slice(&nav.raw().to_le_bytes());
             write_blob(&mut out, text.as_bytes(), MAX_EXPR_BYTES)?;
         }
+        RendererToKernel::RingAttached { view, name, bytes } => {
+            out.push(18);
+            out.extend_from_slice(&view.raw().to_le_bytes());
+            write_str(&mut out, name)?;
+            out.extend_from_slice(&bytes.to_le_bytes());
+        }
+        RendererToKernel::RingFailed { view, detail } => {
+            out.push(19);
+            out.extend_from_slice(&view.raw().to_le_bytes());
+            write_str(&mut out, detail)?;
+        }
+        RendererToKernel::FrameReady {
+            view,
+            nav,
+            frame,
+            copied,
+            damage,
+        } => {
+            out.push(20);
+            out.extend_from_slice(&view.raw().to_le_bytes());
+            out.extend_from_slice(&nav.raw().to_le_bytes());
+            out.extend_from_slice(&frame.raw().to_le_bytes());
+            out.extend_from_slice(&copied.to_le_bytes());
+            let count = u16::try_from(damage.len()).map_err(|_| WireError::BlobTooLong)?;
+            out.extend_from_slice(&count.to_le_bytes());
+            for (x, y, w, h) in damage {
+                for value in [x, y, w, h] {
+                    out.extend_from_slice(&value.to_le_bytes());
+                }
+            }
+        }
         RendererToKernel::InputDone {
             view,
             nav,
@@ -1443,6 +1564,41 @@ pub fn decode_renderer_message(bytes: &[u8]) -> Result<RendererToKernel, WireErr
             nav: NavId::new(reader.read_u64()?),
             text: reader.read_blob_str(MAX_EXPR_BYTES)?.to_owned(),
         },
+        18 => RendererToKernel::RingAttached {
+            view: decode_view(reader.read_u64()?)?,
+            name: reader.read_str()?.to_owned(),
+            bytes: reader.read_u32()?,
+        },
+        19 => RendererToKernel::RingFailed {
+            view: decode_view(reader.read_u64()?)?,
+            detail: reader.read_str()?.to_owned(),
+        },
+        20 => {
+            let view = decode_view(reader.read_u64()?)?;
+            let nav = NavId::new(reader.read_u64()?);
+            let frame = decode_frame_seq(reader.read_u64()?)?;
+            let copied = reader.read_u32()?;
+            let count = usize::from(reader.read_u16()?);
+            if count > MAX_RING_DAMAGE {
+                return Err(WireError::BlobTooLong);
+            }
+            let mut damage = Vec::with_capacity(count);
+            for _ in 0..count {
+                damage.push((
+                    reader.read_u32()?,
+                    reader.read_u32()?,
+                    reader.read_u32()?,
+                    reader.read_u32()?,
+                ));
+            }
+            RendererToKernel::FrameReady {
+                view,
+                nav,
+                frame,
+                copied,
+                damage,
+            }
+        }
         17 => RendererToKernel::InputDone {
             view: decode_view(reader.read_u64()?)?,
             nav: NavId::new(reader.read_u64()?),
@@ -1941,6 +2097,7 @@ mod tests {
                 html: "<!doctype html><p>hi".to_owned(),
                 scroll_x: -4,
                 scroll_y: 12,
+                first_frame: 3,
             },
             KernelToRenderer::Tick {
                 view: view()?,
@@ -2011,6 +2168,16 @@ mod tests {
                 ime: ImeKind::Commit,
                 text: "日本".to_owned(),
             },
+            KernelToRenderer::AttachRing {
+                view: view()?,
+                name: "/ae-ring-1".to_owned(),
+                bytes: 4096,
+            },
+            KernelToRenderer::FrameRelease {
+                view: view()?,
+                frame: frame()?,
+            },
+            KernelToRenderer::DestroyView { view: view()? },
         ];
 
         for msg in samples {
@@ -2115,6 +2282,22 @@ mod tests {
                 nav: NavId::new(1),
                 changed: true,
                 painted: false,
+            },
+            RendererToKernel::RingAttached {
+                view: view()?,
+                name: "/ae-ring-1".to_owned(),
+                bytes: 4096,
+            },
+            RendererToKernel::RingFailed {
+                view: view()?,
+                detail: "denied".to_owned(),
+            },
+            RendererToKernel::FrameReady {
+                view: view()?,
+                nav: NavId::new(1),
+                frame: frame()?,
+                copied: 64,
+                damage: vec![(0, 0, 4, 4)],
             },
         ];
 
@@ -2258,6 +2441,7 @@ mod tests {
                 html: too_big,
                 scroll_x: 0,
                 scroll_y: 0,
+                first_frame: 1,
             }),
             Err(WireError::BlobTooLong)
         );

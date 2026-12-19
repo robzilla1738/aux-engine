@@ -25,6 +25,11 @@ use super::ids::{CommandId, SurfaceGeneration, ViewHandle};
 ///
 /// Both parts are engine values, not addresses: the host stores them in its own
 /// hit-test cache, and the DOM's slot generation catches a stale one.
+///
+/// A target is only meaningful for the document it was found in. After a commit,
+/// a surface rebind, or a recovery the host re-resolves targets instead of
+/// reusing cached ones ([`ViewEvent::Recovered`](super::ViewEvent::Recovered)
+/// and [`Event`](super::Event) correlation are the signals).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct HitTarget {
     index: u32,
@@ -55,6 +60,24 @@ impl HitTarget {
     pub(crate) const fn to_slot(self) -> ae_base::NodeSlot {
         ae_base::NodeSlot::new(self.index, self.generation)
     }
+}
+
+/// One accessible node the platform bridge can attach to.
+///
+/// The target is live at the moment it was produced; a later document commit
+/// invalidates it and the bridge asks again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccessibleHandle {
+    /// Node it refers to.
+    pub target: HitTarget,
+    /// Depth in the accessibility tree (0 is the root object).
+    pub depth: u16,
+    /// Lowercase role, for example `"button"`.
+    pub role: String,
+    /// Accessible name, possibly empty.
+    pub name: String,
+    /// Accessible description, possibly empty.
+    pub description: String,
 }
 
 /// Keyboard modifiers held during a gesture.

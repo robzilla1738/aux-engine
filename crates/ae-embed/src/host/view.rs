@@ -22,13 +22,17 @@ use super::event::{
     NavigationOutcome, NavigationRecord, NavigationStep, PageEvent, PromptEvent, SurfaceEvent,
     ViewEvent,
 };
-use super::frames::{DamageRect, FrameDesc, FrameLife, FrameTable, SubmitOutcome};
+use ae_a11y::AccessibleNode;
+
+use super::frames::{
+    DamageRect, FrameDesc, FrameLife, FrameRequest, FrameTable, PixelFormat, SubmitOutcome,
+};
 use super::ids::{
     CommandId, FrameId, LayoutId, NavigationId, PresentationId, SurfaceGeneration, ViewGeneration,
     ViewHandle,
 };
 use super::input::{
-    GestureContext, HitTarget, InputEvent, InputReport, InputSource, Modifiers,
+    AccessibleHandle, GestureContext, HitTarget, InputEvent, InputReport, InputSource, Modifiers,
     PromptOutcome as PromptResult, RevokeReason, ShortcutAction,
 };
 use super::surface::{SurfaceDescriptor, SurfaceTable};
@@ -40,9 +44,102 @@ pub(super) enum NavResult {
     Committed {
         /// New document identity.
         document: u64,
+        /// No document body was installed, so the previous DOM is still live.
+        empty: bool,
     },
     /// Already ended; settle with this outcome now.
     Settled(NavigationOutcome),
+}
+
+/// The navigation a view is currently painting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ActiveNavigation {
+    /// Command to settle at first paint.
+    pub(super) command: CommandId,
+    /// Navigation generation.
+    pub(super) navigation: NavigationId,
+    /// The commit installed no document body.
+    pub(super) empty: bool,
+}
+
+/// A history operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Traversal {
+    /// One entry backwards.
+    Back,
+    /// One entry forwards.
+    Forward,
+    /// Re-load the current entry.
+    Reload,
+}
+
+impl Traversal {
+    /// History delta this operation applies.
+    #[must_use]
+    pub const fn delta(self) -> isize {
+        match self {
+            Self::Back => -1,
+            Self::Forward => 1,
+            Self::Reload => 0,
+        }
+    }
+
+    /// Typed rejection used when the operation has no target.
+    #[must_use]
+    pub const fn exhausted(self) -> HostError {
+        match self {
+            Self::Back => HostError::NoBackEntry,
+            Self::Forward => HostError::NoForwardEntry,
+            Self::Reload => HostError::NoReloadEntry,
+        }
+    }
+
+    /// Label for the failure terminal.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Back => "no_back_entry",
+            Self::Forward => "no_forward_entry",
+            Self::Reload => "no_reload_entry",
+        }
+    }
+}
+
+/// Health of a view's document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewHealth {
+    /// Nothing is lost; the view accepts work.
+    Live,
+    /// The owning renderer exited. The view is recoverable, not usable.
+    RendererLost(LossState),
+}
+
+/// Details of a renderer exit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LossState {
+    /// Renderer process that exited.
+    pub pid: u32,
+    /// Host-monotonic microseconds at the loss.
+    pub since_us: u64,
+    /// Navigation generation that was live at the loss.
+    pub navigation_generation: u64,
+}
+
+impl ViewHealth {
+    /// Whether the view is usable without recovery.
+    #[must_use]
+    pub const fn is_live(self) -> bool {
+        matches!(self, Self::Live)
+    }
+
+    /// Renderer that exited, when lost.
+    #[must_use]
+    pub const fn lost_pid(self) -> Option<u32> {
+        match self {
+            Self::Live => None,
+            Self::RendererLost(state) => Some(state.pid),
+        }
+    }
 }
 
 /// Who may mutate the live document.
@@ -80,13 +177,15 @@ pub(super) struct ViewState {
     pub(super) surface: SurfaceTable,
     pub(super) frames: FrameTable,
     pub(super) owner: DocumentOwner,
+    pub(super) health: ViewHealth,
+    pub(super) last_surface_reject: Option<SurfaceReject>,
     pub(super) delegate: Option<Box<dyn HostDelegate>>,
     pub(super) composition: CompositionSession,
     pub(super) focus: Option<HitTarget>,
     pub(super) capture: bool,
     pub(super) shortcuts: BTreeMap<String, ShortcutAction>,
     pub(super) pending: BTreeSet<CommandId>,
-    pub(super) active_navigation: Option<(CommandId, NavigationId)>,
+    pub(super) active_navigation: Option<ActiveNavigation>,
     pub(super) site: String,
     pub(super) url: String,
     pub(super) history_html: BTreeMap<usize, String>,
@@ -129,6 +228,8 @@ impl ViewState {
             surface: SurfaceTable::new(),
             frames: FrameTable::new(frame_limit),
             owner: DocumentOwner::Empty,
+            health: ViewHealth::Live,
+            last_surface_reject: None,
             delegate: None,
             composition: CompositionSession::default(),
             focus: None,
@@ -172,6 +273,7 @@ impl ViewState {
     fn emit(&self, bus: &mut EventBus, ts_us: u64, kind: EventKind, diag: &mut Diagnostics) {
         bus.push(
             Event {
+                serial: 0,
                 correlation: self.correlation(None),
                 ts_us,
                 kind,
@@ -207,6 +309,7 @@ impl ViewState {
     ) {
         bus.push(
             Event {
+                serial: 0,
                 correlation: self.correlation(Some(command)),
                 ts_us,
                 kind,
@@ -214,6 +317,22 @@ impl ViewState {
             },
             diag,
         );
+    }
+
+    /// Renderer that exited, when the view is lost.
+    pub(super) fn lost(&self) -> Option<u32> {
+        self.health.lost_pid()
+    }
+
+    pub(super) fn lost_error(&self) -> Option<HostError> {
+        self.lost().map(|pid| HostError::RendererLost { pid })
+    }
+
+    /// Records a rejected surface request and turns it into an error.
+    fn surface_failed(&mut self, reject: SurfaceReject, diag: &mut Diagnostics) -> HostError {
+        diag.bump(OutcomeClass::Error);
+        self.last_surface_reject = Some(reject.clone());
+        HostError::Surface(reject)
     }
 
     /// Surface state as the frame validator wants it.
@@ -240,10 +359,13 @@ impl ViewState {
         diag: &mut Diagnostics,
         clock: &dyn Clock,
     ) -> Result<SurfaceGeneration, HostError> {
-        let generation = self.surface.bind(descriptor).map_err(|reject| {
-            diag.bump(OutcomeClass::Error);
-            HostError::Surface(reject)
-        })?;
+        let generation = match self.surface.bind(descriptor) {
+            Ok(generation) => {
+                self.last_surface_reject = None;
+                generation
+            }
+            Err(reject) => return Err(self.surface_failed(reject, diag)),
+        };
         self.frames.reset_sequence();
         let ts = clock.now_us();
         self.emit(
@@ -267,10 +389,13 @@ impl ViewState {
         diag: &mut Diagnostics,
         clock: &dyn Clock,
     ) -> Result<SurfaceGeneration, HostError> {
-        let generation = self.surface.resize(descriptor).map_err(|reject| {
-            diag.bump(OutcomeClass::Error);
-            HostError::Surface(reject)
-        })?;
+        let generation = match self.surface.resize(descriptor) {
+            Ok(generation) => {
+                self.last_surface_reject = None;
+                generation
+            }
+            Err(reject) => return Err(self.surface_failed(reject, diag)),
+        };
         self.frames.reset_sequence();
         let ts = clock.now_us();
         self.emit(
@@ -292,10 +417,11 @@ impl ViewState {
         diag: &mut Diagnostics,
         clock: &dyn Clock,
     ) -> Result<(), HostError> {
-        self.surface.suspend().map_err(|reject| {
-            diag.bump(OutcomeClass::Error);
-            HostError::Surface(reject)
-        })?;
+        if let Err(reject) = self.surface.suspend() {
+            return Err(self.surface_failed(reject, diag));
+        }
+        self.last_surface_reject = None;
+        let held = self.frames.bytes_in_flight();
         let retired = self.frames.retire_all();
         let ts = clock.now_us();
         self.emit(
@@ -304,6 +430,7 @@ impl ViewState {
             EventKind::Frame(FrameEvent::Retired {
                 count: retired,
                 reason: RevokeReason::Cancelled("suspend".to_owned()),
+                bytes: held,
             }),
             diag,
         );
@@ -319,10 +446,13 @@ impl ViewState {
         diag: &mut Diagnostics,
         clock: &dyn Clock,
     ) -> Result<SurfaceGeneration, HostError> {
-        let generation = self.surface.reattach(descriptor).map_err(|reject| {
-            diag.bump(OutcomeClass::Error);
-            HostError::Surface(reject)
-        })?;
+        let generation = match self.surface.reattach(descriptor) {
+            Ok(generation) => {
+                self.last_surface_reject = None;
+                generation
+            }
+            Err(reject) => return Err(self.surface_failed(reject, diag)),
+        };
         self.frames.reset_sequence();
         let ts = clock.now_us();
         self.emit(
@@ -344,10 +474,11 @@ impl ViewState {
         diag: &mut Diagnostics,
         clock: &dyn Clock,
     ) -> Result<(), HostError> {
-        self.surface.detach().map_err(|reject| {
-            diag.bump(OutcomeClass::Error);
-            HostError::Surface(reject)
-        })?;
+        if let Err(reject) = self.surface.detach() {
+            return Err(self.surface_failed(reject, diag));
+        }
+        self.last_surface_reject = None;
+        let held = self.frames.bytes_in_flight();
         let retired = self.frames.retire_all();
         let ts = clock.now_us();
         self.emit(
@@ -356,6 +487,7 @@ impl ViewState {
             EventKind::Frame(FrameEvent::Retired {
                 count: retired,
                 reason: RevokeReason::Cancelled("detach".to_owned()),
+                bytes: held,
             }),
             diag,
         );
@@ -485,6 +617,7 @@ impl ViewState {
             }
             let _ = self.embed.set_url_base(&request.url);
         }
+        let empty = html.is_none();
         let Ok(committed) = self.coordinator.commit(token, &request.url, 200, method) else {
             return Ok(NavResult::Settled(NavigationOutcome::Failed {
                 label: "commit".to_owned(),
@@ -514,12 +647,14 @@ impl ViewState {
                 step: NavigationStep::Committed {
                     document: committed.document_id,
                     url_redacted: redacted,
+                    empty,
                 },
             }),
             diag,
         );
         Ok(NavResult::Committed {
             document: committed.document_id,
+            empty,
         })
     }
 
@@ -545,6 +680,10 @@ impl ViewState {
         diag: &mut Diagnostics,
         clock: &dyn Clock,
     ) -> Result<(), HostError> {
+        if let Some(error) = self.lost_error() {
+            diag.bump(OutcomeClass::Error);
+            return Err(error);
+        }
         if let DocumentOwner::Renderer(pid) = self.owner {
             diag.bump(OutcomeClass::Error);
             return Err(HostError::OwnedByRenderer { pid });
@@ -620,6 +759,67 @@ impl ViewState {
         self.embed.accessible_names()
     }
 
+    /// Accessible nodes with their live targets, flattened in tree order.
+    pub(super) fn accessible_handles(&self) -> Vec<AccessibleHandle> {
+        let Ok((nodes, slots)) = self.embed.accessibility_tree_with_slots() else {
+            return Vec::new();
+        };
+        let mut handles = Vec::new();
+        let mut stack: Vec<(AccessibleNode, u16)> =
+            nodes.into_iter().rev().map(|node| (node, 0)).collect();
+        while let Some((node, depth)) = stack.pop() {
+            let target = slots
+                .get(&node.id)
+                .map(|slot| HitTarget::new(slot.raw_index(), slot.generation()));
+            if let Some(target) = target {
+                handles.push(AccessibleHandle {
+                    target,
+                    depth,
+                    role: format!("{:?}", node.role).to_ascii_lowercase(),
+                    name: node.name.clone(),
+                    description: node.description.clone(),
+                });
+            }
+            for child in node.children.into_iter().rev() {
+                stack.push((child, depth.saturating_add(1)));
+            }
+        }
+        handles
+    }
+
+    /// Describes the frame the producer should generate next.
+    pub(super) fn frame_request(&mut self) -> Result<FrameRequest, HostError> {
+        if let Some(error) = self.lost_error() {
+            return Err(error);
+        }
+        let Some((generation, descriptor, state)) = self.binding_triplet() else {
+            return Err(HostError::Frame(FrameReject::SurfaceInactive {
+                state: super::surface::SurfaceState::Unbound.label(),
+            }));
+        };
+        if !state.accepts_frames() {
+            return Err(HostError::Frame(FrameReject::SurfaceInactive {
+                state: state.label(),
+            }));
+        }
+        let Some(document) = self.committed() else {
+            return Err(HostError::Frame(FrameReject::StaleDocument {
+                document: 0,
+                committed: None,
+            }));
+        };
+        let sequence = self.frames.newest_sequence().saturating_add(1);
+        Ok(FrameRequest {
+            document,
+            surface: generation,
+            sequence,
+            extent: descriptor.pixel_extent,
+            format: PixelFormat::Rgba8,
+            colour_space: descriptor.colour_space,
+            damage: DamageRect::full(descriptor.pixel_extent),
+        })
+    }
+
     /// Runs the document's classic, module, and deferred scripts.
     ///
     /// # Errors
@@ -628,6 +828,9 @@ impl ViewState {
         &mut self,
         resolve: &mut dyn FnMut(&str) -> Option<String>,
     ) -> Result<crate::ScriptRunReport, HostError> {
+        if let Some(error) = self.lost_error() {
+            return Err(error);
+        }
         self.embed
             .run_document_scripts(resolve)
             .map_err(|error| HostError::Engine(error.to_string()))
@@ -644,6 +847,10 @@ impl ViewState {
         diag: &mut Diagnostics,
         clock: &dyn Clock,
     ) -> Result<bool, HostError> {
+        if let Some(error) = self.lost_error() {
+            diag.bump(OutcomeClass::Error);
+            return Err(error);
+        }
         if let DocumentOwner::Renderer(pid) = self.owner {
             diag.bump(OutcomeClass::Error);
             return Err(HostError::OwnedByRenderer { pid });
@@ -683,12 +890,9 @@ impl ViewState {
         let triplet = self.binding_triplet();
         let validated = self
             .frames
-            .validate(desc, triplet.as_ref(), self.committed());
+            .validate(desc, triplet.as_ref(), self.committed(), self.lost());
         if let Err(reject) = validated {
-            let stale = matches!(
-                reject,
-                FrameReject::StaleDocument { .. } | FrameReject::StaleSurface { .. }
-            );
+            let stale = reject.is_stale();
             diag.bump(if stale {
                 OutcomeClass::Stale
             } else {
@@ -767,6 +971,10 @@ impl ViewState {
         diag: &mut Diagnostics,
         clock: &dyn Clock,
     ) -> Result<(LayoutId, bool), HostError> {
+        if let Some(error) = self.lost_error() {
+            diag.bump(OutcomeClass::Error);
+            return Err(error);
+        }
         let Some(record) = self.frames.get(frame) else {
             diag.bump(OutcomeClass::Stale);
             return Err(HostError::Frame(FrameReject::StaleDocument {
@@ -802,6 +1010,7 @@ impl ViewState {
                 .with_presentation(presentation);
             bus.push(
                 Event {
+                    serial: 0,
                     correlation,
                     ts_us: ts,
                     kind: EventKind::Frame(FrameEvent::Presented {
@@ -856,6 +1065,10 @@ impl ViewState {
         diag: &mut Diagnostics,
         clock: &dyn Clock,
     ) -> Result<InputReport, HostError> {
+        if let Some(error) = self.lost_error() {
+            diag.bump(OutcomeClass::Error);
+            return Err(error);
+        }
         let mut report = InputReport::idle();
         report.capture_held = self.capture;
         match event {
@@ -1262,13 +1475,17 @@ impl ViewState {
         accepted
     }
 
+    /// Records a renderer exit. A second report for the same view is a no-op.
     pub(super) fn report_crash(
         &mut self,
         pid: u32,
         bus: &mut EventBus,
         diag: &mut Diagnostics,
         clock: &dyn Clock,
-    ) {
+    ) -> bool {
+        if self.health.lost_pid().is_some() {
+            return false;
+        }
         let ts = clock.now_us();
         let report = CrashReport {
             view: self.handle(super::ids::ViewId::new(0)),
@@ -1282,14 +1499,57 @@ impl ViewState {
         }
         self.delegate = delegate;
         self.owner = DocumentOwner::Empty;
-        self.frames.retire_all();
+        let held_bytes = self.frames.bytes_in_flight();
+        let retired = self.frames.retire_all();
+        self.frames.prune();
+        self.health = ViewHealth::RendererLost(LossState {
+            pid,
+            since_us: ts,
+            navigation_generation: self.coordinator.navigation_generation(),
+        });
+        self.focus = None;
+        let had_capture = self.capture;
+        self.capture = false;
+        let had_composition = self.composition.has_marked_text();
+        self.composition.unmark_text();
+        // Everything the dead realm owned is retired, but bytes stay accounted
+        // until the consumer that holds a lease releases them.
+        self.emit(
+            bus,
+            ts,
+            EventKind::Frame(FrameEvent::Retired {
+                count: retired,
+                reason: RevokeReason::RendererRestart,
+                bytes: held_bytes,
+            }),
+            diag,
+        );
+        if had_capture {
+            self.emit(
+                bus,
+                ts,
+                EventKind::Input(InputRecord::CaptureReleased),
+                diag,
+            );
+        }
+        if had_composition {
+            self.emit(
+                bus,
+                ts,
+                EventKind::Input(InputRecord::CompositionCancelled {
+                    reason: "renderer_loss".to_owned(),
+                }),
+                diag,
+            );
+        }
         let ts = clock.now_us();
         self.emit(
             bus,
             ts,
-            EventKind::View(ViewEvent::RendererDetached { pid }),
+            EventKind::View(ViewEvent::RenderLost { pid }),
             diag,
         );
+        true
     }
 
     /// Gesture context for delegate and diagnostic records.
@@ -1401,7 +1661,7 @@ impl ViewState {
     pub(super) fn traverse(
         &mut self,
         command: CommandId,
-        delta: isize,
+        traversal: Traversal,
         bus: &mut EventBus,
         diag: &mut Diagnostics,
         clock: &dyn Clock,
@@ -1424,17 +1684,23 @@ impl ViewState {
             },
         };
         self.emit_for(bus, ts, command, EventKind::Navigation(started), diag);
-        let target = match self.coordinator.traverse_history(delta) {
+        if traversal == Traversal::Reload
+            && !self
+                .coordinator
+                .history_index()
+                .is_some_and(|index| self.history_html.contains_key(&index))
+        {
+            return Err(Traversal::Reload.exhausted());
+        }
+        let target = match self.coordinator.traverse_history(traversal.delta()) {
             Ok(Some(target)) => target,
-            Ok(None) => {
-                return Ok(NavResult::Settled(NavigationOutcome::Failed {
-                    label: "history".to_owned(),
-                    detail: "traversal out of bounds".to_owned(),
-                }));
-            }
+            Ok(None) => return Err(traversal.exhausted()),
             Err(_) => return Ok(NavResult::Settled(NavigationOutcome::Closed)),
         };
         let html = self.history_html.get(&target.history_index).cloned();
+        if html.is_none() && traversal == Traversal::Reload {
+            return Err(Traversal::Reload.exhausted());
+        }
         if let Some(html) = &html {
             self.embed
                 .load_html(html)
@@ -1466,12 +1732,14 @@ impl ViewState {
                 step: NavigationStep::Committed {
                     document: target.document_id,
                     url_redacted: super::delegate::redact_url(&target.final_url),
+                    empty: html.is_none(),
                 },
             }),
             diag,
         );
         Ok(NavResult::Committed {
             document: target.document_id,
+            empty: html.is_none(),
         })
     }
 }

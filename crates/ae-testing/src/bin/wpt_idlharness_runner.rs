@@ -2,7 +2,7 @@
 
 //! Deterministic WPT `idlharness` runner over the engine's JavaScript DOM bridge.
 //!
-//! Runs `.idlharness.*.js` documents, writes `aux-engine/wpt-idlharness/1` JSON
+//! Runs `.idlharness.*.js` documents, writes `aux-engine/wpt-idlharness/2` JSON
 //! evidence, and exits zero when the run completes: conformance state lives in the
 //! JSON, not in the process status. Argument and I/O failures exit nonzero.
 //!
@@ -28,7 +28,7 @@ usage: wpt_idlharness_runner --tests <dir-or-file> --corpus-root <wpt-root> --ou
                              [--filter <substring>] [--limit N] [--fuel N] [--help]
 
 Runs WPT `.idlharness.*.js` documents against the engine DOM bridge and writes
-`aux-engine/wpt-idlharness/1` JSON evidence. Exit status is zero when the run
+`aux-engine/wpt-idlharness/2` JSON evidence. Exit status is zero when the run
 completes; conformance lives in the JSON. Argument and I/O failures exit 1.
 ";
 

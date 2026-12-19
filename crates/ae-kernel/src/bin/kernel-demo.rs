@@ -203,6 +203,7 @@ fn run(args: &[String]) -> Result<(), String> {
         "version-mismatch" => version_mismatch(&binary, &mut trace),
         "legacy-handshake" => legacy_handshake(&binary, &mut trace),
         "interaction" => interaction(&binary, out_dir.as_path(), &mut trace),
+        "endurance" => endurance(&binary, &mut trace),
         other => Err(format!("unknown scenario {other}")),
     };
     let counters = trace.counters();
@@ -823,6 +824,104 @@ fn interaction(binary: &Path, out: &Path, trace: &mut Trace) -> Result<(), Strin
     }
     trace
         .event("cpu", Some(view.raw()), Some(os_pid), &[])
+        .map_err(|err| err.to_string())?;
+    session.shutdown().map_err(|err| err.to_string())?;
+    Ok(())
+}
+
+/// Ownership measurement: twelve tabs, three navigations each, child RSS before
+/// and after, so a per-navigation leak shows as a number.
+#[allow(clippy::too_many_lines)]
+fn endurance(binary: &Path, trace: &mut Trace) -> Result<(), String> {
+    const TABS: usize = 12;
+    const NAVS_PER_TAB: usize = 3;
+
+    let mut session = session(binary)?;
+    let root = session.root_frame();
+    let mut frames = vec![root];
+    for index in 1..TABS {
+        let frame = session
+            .open_child(
+                root,
+                &format!("https://site-b.test/tab{index}"),
+                IsolationMode::Site,
+                FrameBox::new(0.0, 0.0, 400.0, 300.0).map_err(|err| err.to_string())?,
+            )
+            .map_err(|err| err.to_string())?;
+        frames.push(frame.frame_id);
+    }
+    for frame in &frames {
+        session
+            .load_in_frame(*frame, "https://site-a.test/start", PAGE_A, trace)
+            .map_err(|err| err.to_string())?;
+    }
+    let pids = |session: &IsolatedSession, frames: &[FrameId]| -> Vec<u32> {
+        frames
+            .iter()
+            .filter_map(|frame| session.frame_os_pid(*frame).ok())
+            .collect()
+    };
+    let rss = |pids: &[u32]| -> u64 {
+        let mut total = 0;
+        for pid in pids {
+            let out = std::process::Command::new("ps")
+                .arg("-o")
+                .arg("rss=")
+                .arg("-p")
+                .arg(pid.to_string())
+                .output();
+            if let Ok(out) = out {
+                let text = String::from_utf8_lossy(&out.stdout);
+                total += text.trim().parse::<u64>().unwrap_or(0);
+            }
+        }
+        total
+    };
+
+    let before_pids = pids(&session, &frames);
+    let before = rss(&before_pids);
+    println!(
+        "tabs {} children {} rss_before {} kB",
+        frames.len(),
+        before_pids.len(),
+        before
+    );
+
+    let mut navigations = 0_u32;
+    for round in 0..NAVS_PER_TAB {
+        for frame in &frames {
+            session
+                .load_in_frame(*frame, "https://site-a.test/next", PAGE_A, trace)
+                .map_err(|err| err.to_string())?;
+            navigations += 1;
+        }
+        let _ = round;
+    }
+    // Let the renderers settle so the sample is not mid-dealloc.
+    std::thread::sleep(Duration::from_millis(400));
+    let after_pids = pids(&session, &frames);
+    let after = rss(&after_pids);
+    let per_nav = after.saturating_sub(before) / u64::from(navigations.max(1));
+    println!(
+        "navigations {} rss_after {} kB delta {} kB per_navigation {} kB",
+        navigations,
+        after,
+        after.saturating_sub(before),
+        per_nav
+    );
+    trace
+        .event(
+            "memory",
+            None,
+            None,
+            &[
+                ("rss_kb", Val::Num(after)),
+                ("peak_rss_kb", Val::Num(after.max(before))),
+                ("source", Val::Str("ps-children".to_owned())),
+                ("navigations", Val::Num(u64::from(navigations))),
+                ("per_navigation_kb", Val::Num(per_nav)),
+            ],
+        )
         .map_err(|err| err.to_string())?;
     session.shutdown().map_err(|err| err.to_string())?;
     Ok(())

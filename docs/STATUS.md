@@ -1643,6 +1643,52 @@ x86_64 `cargo xtask verify` rerun on the landed revision passed on
 2026-12-14 (see Checkout and verification); Linux arm64 native
 verification remains open.
 
+Per-tab surface identity and child-frame presentation (2026-12-18, the two
+defects the verification owner found in the shell):
+
+- **Generations are scoped by view.** `ae-appkit` keyed its installed layers by
+  `SurfaceGeneration` alone, but every host numbers its own view's surfaces from
+  1, so the second tab's first bind collided with the first tab's layer
+  (`surface generation 1 is already installed`, 0/4 endurance runs at 12 tabs).
+  The table is now keyed by `(SurfaceView, SurfaceGeneration)`, where
+  `SurfaceView` is the caller's opaque `u64` slot id carried through
+  install/reattach/remove/present; the existing generation checks stay. A test
+  binds generation 1 from two views, detaches one, and proves the other
+  survives. 12 tabs now stay open through the endurance script.
+- **Presentation consumes child frames.** `render_and_update_present` rasterized
+  the parent shadow and uploaded those bytes, so child frames were validated,
+  leased and unused. A present now asks the child for the committed document on
+  the live binding (`HostPage`'s committed document plus the surface
+  generation), shows those pixels, and falls back to the shadow raster only
+  where no child frame answers them yet. The browser stamps every child frame
+  with its document, generation and scroll, so a frame that outlived its binding
+  is never shown; a scroll-only change asks the child for a scroll round trip
+  instead of re-loading the document. Child rasters are device-resolution.
+  `DiagnosticsSource` (`child` / `shadow`) rides the trace, and the receipt
+  prints `pixels_tab=<n> source=… child_frames_consumed=… child_loads=…
+  child_scrolls=… renderer_pid=…` plus totals. Measured with two tabs in one
+  window: both tabs present child pixels (0 failures, 2 and 1 frames consumed,
+  real renderer pids) and the live replay passes all eight steps with the child
+  path active (root and child rasters 2240x1364, 3.03 M and 0.03 M painted
+  pixels). Child CPU share over a 12 s scroll/reload window: **2.4 %** with a
+  CSS-sized child raster and a host-side upscale, **70.8 %** with the child
+  rasterizing at device scale and no upscale loop — the device-scale variant is
+  kept because the whole tree costs 2.6 s of CPU against 6.4 s. Focus rings,
+  caret and selection are still measured on the shadow raster: that state lives
+  on the shadow document until input moves over IPC.
+- **Headless sessions keep the shadow path.** Only a window presents child
+  pixels, so `progressive_shell`'s commit-latency budgets are unchanged.
+- **Open: footprint drift.** The endurance script now finishes (62 commits, 12
+  tabs, no stalls, no wrong-view commits) but fails the drift gate at 64 %
+  (2.6 GB → 4.5 GB). Each load gets a fresh `ViewId` and the renderer keeps the
+  previous `Page` in `self.views` with no destroy message, measured at ≈4 MB of
+  child RSS per navigation; reusing a view id would restart its frame sequence
+  and be rejected as `ReplayedSequence`. Removing it is a renderer/kernel fix.
+- **Tooling.** `tools/compat/ms03/endurance.py` counted commits against the
+  frozen `nav_committed` name while reading the shell's own trace kinds, so it
+  reported 0 commits on a working shell; it now translates through
+  `replay.translate` like every other reader.
+
 Live-window replay (row 5 of the work queue, 2026-12-17): `ae-shell replay
 --surface macos --window [--json]` runs the canonical eight-step journey
 through the real `AppKit` input path instead of a synthetic copy. Every input

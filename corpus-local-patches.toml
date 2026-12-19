@@ -4,6 +4,13 @@
 # with the matching sha256, so an unexpected or drifted change still fails.
 # Every entry needs a written reason and the evidence that justifies it.
 #
+# Scratch paths are different: a lane debugging a runner drops files under one of
+# these prefixes, and churn there must not fail the gate. They still have to be
+# listed here, so a stray file somewhere new is caught.
+#
+
+# Scratch directories: accepted wholesale, never upstream divergence.
+ignored-prefixes = ["zs/", "zzscratch/", "zzpair/"]
 
 [[patch]]
 corpus = "wpt"

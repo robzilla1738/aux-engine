@@ -1209,6 +1209,7 @@ fn is_supported_test(path: &Path) -> bool {
 ///
 /// The idlharness runner reuses this executor so both runners agree on script
 /// extraction, include resolution, the harness prelude, and status policy.
+#[must_use]
 pub fn run_file(path: &Path, label: &str, root: &Path) -> FileResult {
     run_file_with_fuel(path, label, root, INSTRUCTION_FUEL, None)
 }

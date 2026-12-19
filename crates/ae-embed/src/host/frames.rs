@@ -273,6 +273,51 @@ impl<'a> FrameDesc<'a> {
     }
 }
 
+/// What a producer needs to generate the next frame.
+///
+/// Returned by [`Host::frame_request`](super::Host::frame_request) so a host asks
+/// the engine for work instead of being called back.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrameRequest {
+    /// Committed document the frame must carry.
+    pub document: u64,
+    /// Surface generation that must be named.
+    pub surface: SurfaceGeneration,
+    /// Sequence number to submit with.
+    pub sequence: u64,
+    /// Required frame size in device pixels.
+    pub extent: PixelExtent,
+    /// Pixel format the surface accepts.
+    pub format: PixelFormat,
+    /// Surface colour space.
+    pub colour_space: ColourSpace,
+    /// Damage rectangle the producer should fill in.
+    pub damage: DamageRect,
+}
+
+impl FrameRequest {
+    /// Builds a descriptor carrying exactly this request and `bytes`.
+    ///
+    /// The returned descriptor has no damage yet; add `self.damage` with
+    /// [`FrameDesc::damage`].
+    #[must_use]
+    pub fn describe<'a>(&self, bytes: &'a [u8]) -> FrameDesc<'a> {
+        FrameDesc::new(self.document, self.surface, self.sequence, bytes)
+            .extent(
+                self.extent.width,
+                self.extent.height,
+                self.extent.packed_stride(self.format.bytes_per_pixel()),
+            )
+            .format(self.format)
+    }
+
+    /// Byte length `describe` requires for a tightly packed frame.
+    #[must_use]
+    pub const fn required_len(&self) -> usize {
+        self.extent.packed_stride(self.format.bytes_per_pixel()) * self.extent.height as usize
+    }
+}
+
 /// Result of a successful submission.
 #[derive(Debug)]
 pub enum SubmitOutcome {
@@ -296,6 +341,7 @@ pub enum SubmitOutcome {
 #[derive(Debug)]
 pub struct FrameLease {
     frame: FrameId,
+    epoch: u32,
     view: ViewHandle,
     counts: Rc<Cell<u32>>,
     bytes: usize,
@@ -321,6 +367,13 @@ impl FrameLease {
         self.bytes
     }
 
+    /// Frame-table epoch the lease was minted in. A lease from an older epoch
+    /// no longer names a live record after a recovery.
+    #[must_use]
+    pub const fn epoch(&self) -> u32 {
+        self.epoch
+    }
+
     /// Whether [`Host::release_frame`](super::Host::release_frame) already ran.
     #[must_use]
     pub fn is_released(&self) -> bool {
@@ -339,6 +392,7 @@ impl FrameLease {
         self.counts.set(self.counts.get().saturating_add(1));
         Self {
             frame: self.frame,
+            epoch: self.epoch,
             view: self.view,
             counts: Rc::clone(&self.counts),
             bytes: self.bytes,
@@ -447,6 +501,7 @@ pub struct FrameTable {
     bytes_in_flight: usize,
     next_frame: u64,
     limit: u8,
+    epoch: u32,
 }
 
 impl FrameTable {
@@ -459,6 +514,23 @@ impl FrameTable {
             bytes_in_flight: 0,
             next_frame: 0,
             limit,
+            epoch: 1,
+        }
+    }
+
+    /// Epoch this table is in. Frame IDs restart when the epoch moves, so a lease
+    /// must be released in the epoch it was minted.
+    #[must_use]
+    pub const fn epoch(&self) -> u32 {
+        self.epoch
+    }
+
+    /// Empty table in the epoch after `previous` (used by recovery).
+    #[must_use]
+    pub fn next_epoch(limit: u8, previous: u32) -> Self {
+        Self {
+            epoch: previous.saturating_add(1).max(1),
+            ..Self::new(limit)
         }
     }
 
@@ -514,6 +586,7 @@ impl FrameTable {
         desc: &FrameDesc<'_>,
         binding: Option<&(SurfaceGeneration, SurfaceDescriptor, SurfaceState)>,
         committed: Option<u64>,
+        lost_renderer: Option<u32>,
     ) -> Result<(), FrameReject> {
         let Some((generation, descriptor, state)) = binding else {
             return Err(FrameReject::SurfaceInactive {
@@ -524,6 +597,9 @@ impl FrameTable {
             return Err(FrameReject::SurfaceInactive {
                 state: state.label(),
             });
+        }
+        if let Some(pid) = lost_renderer {
+            return Err(FrameReject::RendererLost { pid });
         }
         if desc.surface_generation != *generation {
             return Err(FrameReject::StaleSurface {
@@ -641,6 +717,7 @@ impl FrameTable {
         });
         Ok(SubmitOutcome::Accepted(FrameLease {
             frame: id,
+            epoch: self.epoch,
             view,
             counts: leases,
             bytes,
@@ -660,10 +737,16 @@ impl FrameTable {
         Some(record.life)
     }
 
-    /// Drops one lease. Freed records leave the table and release their bytes.
+    /// Drops one lease from `epoch`. Freed records leave the table and release
+    /// their bytes.
     ///
-    /// Returns `Some(freed_bytes)` when the record was freed.
-    pub fn release(&mut self, frame: FrameId) -> Option<usize> {
+    /// Returns `None` when the frame is unknown **or belongs to an older epoch**,
+    /// which is what stops a pre-recovery lease from decrementing a live record
+    /// that reused the ID.
+    pub fn release(&mut self, frame: FrameId, epoch: u32) -> Option<usize> {
+        if epoch != self.epoch {
+            return None;
+        }
         let record = self.get_mut(frame)?;
         if record.leases.get() > 0 {
             record.leases.set(record.leases.get() - 1);

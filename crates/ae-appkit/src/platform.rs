@@ -12,14 +12,14 @@ use std::time::Duration;
 
 use crate::{
     AppKitError, Appearance, CloseReason, EventCounts, EventDisposition, PumpWake, RichEvent,
-    Visibility, WindowEvent,
+    SurfaceView, Visibility, WindowEvent,
 };
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod platform_impl {
     use super::{
         AppKitError, Appearance, CloseReason, Duration, EventCounts, EventDisposition, PumpWake,
-        RichEvent, Visibility, WindowEvent,
+        RichEvent, SurfaceView, Visibility, WindowEvent,
     };
     use crate::ffi::{self, Id, NsRect, Sel};
     use crate::{
@@ -78,16 +78,26 @@ mod platform_impl {
         patch_layer: Id,
         current_patch_image: Id,
         last_seen_size: (f64, f64),
-        /// Installed surface layers keyed by the engine's surface generation.
+        /// Installed surface layers keyed by `(view, surface generation)`.
+        ///
+        /// A generation is only unique inside one view: every host numbers its
+        /// view's surfaces from 1, so two tabs both bind generation 1. Keying by
+        /// the generation alone made the second tab's bind collide with the
+        /// first tab's layer.
         ///
         /// The descriptor is pure data, so a frame can be checked against the
         /// binding it was produced for without any native object crossing into
         /// `ae-embed`. Layers are retained by their superlayer; the table only
         /// borrows the identifier.
-        surfaces: BTreeMap<SurfaceGeneration, SurfaceLayer>,
+        surfaces: BTreeMap<SurfaceKey, SurfaceLayer>,
         /// Frames refused because their generation was not installed.
         stale_surface_frames: u64,
     }
+
+    /// Identity of one installed layer: the owning view (an opaque caller
+    /// value, stable for the view's whole life) plus the generation minted for
+    /// that view.
+    pub(crate) type SurfaceKey = (SurfaceView, SurfaceGeneration);
 
     /// One installed surface layer record.
     #[derive(Debug)]
@@ -724,13 +734,14 @@ mod platform_impl {
 
     pub(crate) fn install_surface(
         platform: &RefCell<PlatformWindow>,
+        view: SurfaceView,
         generation: SurfaceGeneration,
         descriptor: SurfaceDescriptor,
     ) -> Result<(), AppKitError> {
         let mut borrowed = platform
             .try_borrow_mut()
             .map_err(|_| AppKitError::WindowBusy)?;
-        if borrowed.surfaces.contains_key(&generation) {
+        if borrowed.surfaces.contains_key(&(view, generation)) {
             return Err(AppKitError::Surface(format!(
                 "surface generation {} is already installed",
                 generation.raw()
@@ -757,7 +768,7 @@ mod platform_impl {
             layer,
         );
         borrowed.surfaces.insert(
-            generation,
+            (view, generation),
             SurfaceLayer {
                 layer,
                 descriptor,
@@ -770,6 +781,7 @@ mod platform_impl {
     /// Re-keys `from` as `to` for a resize, reattach, or replacement.
     pub(crate) fn rekey_surface(
         platform: &RefCell<PlatformWindow>,
+        view: SurfaceView,
         from: SurfaceGeneration,
         to: SurfaceGeneration,
         descriptor: SurfaceDescriptor,
@@ -777,13 +789,13 @@ mod platform_impl {
         let mut borrowed = platform
             .try_borrow_mut()
             .map_err(|_| AppKitError::WindowBusy)?;
-        if borrowed.surfaces.contains_key(&to) {
+        if borrowed.surfaces.contains_key(&(view, to)) {
             return Err(AppKitError::Surface(format!(
                 "surface generation {} is already installed",
                 to.raw()
             )));
         }
-        if !borrowed.surfaces.contains_key(&from) {
+        if !borrowed.surfaces.contains_key(&(view, from)) {
             return Err(AppKitError::Surface(format!(
                 "surface generation {} is not installed",
                 from.raw()
@@ -791,7 +803,7 @@ mod platform_impl {
         }
         check_descriptor(&borrowed, &descriptor)?;
         let bounds = surface_bounds(&borrowed)?;
-        let Some(previous) = borrowed.surfaces.remove(&from) else {
+        let Some(previous) = borrowed.surfaces.remove(&(view, from)) else {
             return Err(AppKitError::Surface(format!(
                 "surface generation {} is not installed",
                 from.raw()
@@ -808,7 +820,7 @@ mod platform_impl {
             !descriptor.visible,
         );
         borrowed.surfaces.insert(
-            to,
+            (view, to),
             SurfaceLayer {
                 layer: previous.layer,
                 descriptor,
@@ -820,12 +832,13 @@ mod platform_impl {
 
     pub(crate) fn suspend_surface(
         platform: &RefCell<PlatformWindow>,
+        view: SurfaceView,
         generation: SurfaceGeneration,
     ) -> Result<(), AppKitError> {
         let mut borrowed = platform
             .try_borrow_mut()
             .map_err(|_| AppKitError::WindowBusy)?;
-        let Some(entry) = borrowed.surfaces.get_mut(&generation) else {
+        let Some(entry) = borrowed.surfaces.get_mut(&(view, generation)) else {
             return Err(AppKitError::Surface(format!(
                 "surface generation {} is not installed",
                 generation.raw()
@@ -842,12 +855,13 @@ mod platform_impl {
 
     pub(crate) fn detach_surface(
         platform: &RefCell<PlatformWindow>,
+        view: SurfaceView,
         generation: SurfaceGeneration,
     ) -> Result<(), AppKitError> {
         let mut borrowed = platform
             .try_borrow_mut()
             .map_err(|_| AppKitError::WindowBusy)?;
-        let Some(entry) = borrowed.surfaces.remove(&generation) else {
+        let Some(entry) = borrowed.surfaces.remove(&(view, generation)) else {
             return Err(AppKitError::Surface(format!(
                 "surface generation {} is not installed",
                 generation.raw()
@@ -858,6 +872,37 @@ mod platform_impl {
             required_selector(c"removeFromSuperlayer", "removeFromSuperlayer")?,
         );
         Ok(())
+    }
+
+    /// Removes every installed layer of `view`, whatever generations it holds.
+    ///
+    /// Closing a tab must not depend on remembering the last generation: the
+    /// view is gone either way, and a leaked layer outlives the tab.
+    pub(crate) fn detach_view_surfaces(
+        platform: &RefCell<PlatformWindow>,
+        view: SurfaceView,
+    ) -> Result<usize, AppKitError> {
+        let mut borrowed = platform
+            .try_borrow_mut()
+            .map_err(|_| AppKitError::WindowBusy)?;
+        let keys: Vec<SurfaceKey> = borrowed
+            .surfaces
+            .keys()
+            .filter(|(owner, _)| *owner == view)
+            .copied()
+            .collect();
+        let mut removed = 0_usize;
+        for key in keys {
+            let Some(entry) = borrowed.surfaces.remove(&key) else {
+                continue;
+            };
+            ffi::send_void0(
+                entry.layer,
+                required_selector(c"removeFromSuperlayer", "removeFromSuperlayer")?,
+            );
+            removed = removed.saturating_add(1);
+        }
+        Ok(removed)
     }
 
     pub(crate) fn surface_counters(
@@ -871,9 +916,10 @@ mod platform_impl {
     /// is counted and presented against the content view, so it stays harmless.
     fn deliver_target(
         platform: &mut PlatformWindow,
+        view: SurfaceView,
         generation: SurfaceGeneration,
     ) -> (Id, Option<SurfaceDescriptor>) {
-        if let Some(entry) = platform.surfaces.get(&generation) {
+        if let Some(entry) = platform.surfaces.get(&(view, generation)) {
             (entry.layer, Some(entry.descriptor))
         } else {
             platform.stale_surface_frames = platform.stale_surface_frames.saturating_add(1);
@@ -883,12 +929,13 @@ mod platform_impl {
 
     pub(crate) fn present_surface_frame(
         platform: &mut PlatformWindow,
+        view: SurfaceView,
         generation: SurfaceGeneration,
         pixels: &[u8],
         width: u32,
         height: u32,
     ) -> Result<(), AppKitError> {
-        let (target, descriptor) = deliver_target(platform, generation);
+        let (target, descriptor) = deliver_target(platform, view, generation);
         if let Some(descriptor) = descriptor
             && (width > descriptor.pixel_extent.width || height > descriptor.pixel_extent.height)
         {
@@ -910,13 +957,14 @@ mod platform_impl {
 
     pub(crate) fn present_surface_patch(
         platform: &mut PlatformWindow,
+        view: SurfaceView,
         generation: SurfaceGeneration,
         pixels: &[u8],
         rect_px: (u32, u32, u32, u32),
         full_width: u32,
         full_height: u32,
     ) -> Result<(), AppKitError> {
-        let (target, descriptor) = deliver_target(platform, generation);
+        let (target, descriptor) = deliver_target(platform, view, generation);
         if let Some(descriptor) = descriptor
             && (full_width > descriptor.pixel_extent.width
                 || full_height > descriptor.pixel_extent.height)
@@ -1088,6 +1136,22 @@ mod platform_impl {
         let ids = window_ids(platform)?;
         Ok(ffi::send_f64_0(
             ids.window,
+            required_selector(c"backingScaleFactor", "backingScaleFactor")?,
+        ))
+    }
+
+    /// Backing scale of the main screen, for work that happens before a window.
+    pub(crate) fn main_display_scale() -> Result<f64, AppKitError> {
+        let screen_class = required_class(c"NSScreen")?;
+        let screen = ffi::send_id0(
+            screen_class,
+            required_selector(c"mainScreen", "mainScreen")?,
+        );
+        if screen.is_null() {
+            return Err(AppKitError::NullReturn("NSScreen mainScreen"));
+        }
+        Ok(ffi::send_f64_0(
+            screen,
             required_selector(c"backingScaleFactor", "backingScaleFactor")?,
         ))
     }
@@ -1935,6 +1999,10 @@ mod platform_impl {
         Err(AppKitError::UnsupportedPlatform)
     }
 
+    pub(crate) fn main_display_scale() -> Result<f64, AppKitError> {
+        Err(AppKitError::UnsupportedPlatform)
+    }
+
     pub(crate) fn window_number(_platform: &RefCell<PlatformWindow>) -> Result<usize, AppKitError> {
         Err(AppKitError::UnsupportedPlatform)
     }
@@ -2033,6 +2101,7 @@ mod platform_impl {
 
     pub(crate) fn install_surface(
         _platform: &RefCell<PlatformWindow>,
+        _view: crate::SurfaceView,
         _generation: ae_embed::host::SurfaceGeneration,
         _descriptor: ae_embed::host::SurfaceDescriptor,
     ) -> Result<(), AppKitError> {
@@ -2041,6 +2110,7 @@ mod platform_impl {
 
     pub(crate) fn rekey_surface(
         _platform: &RefCell<PlatformWindow>,
+        _view: crate::SurfaceView,
         _from: ae_embed::host::SurfaceGeneration,
         _to: ae_embed::host::SurfaceGeneration,
         _descriptor: ae_embed::host::SurfaceDescriptor,
@@ -2050,6 +2120,7 @@ mod platform_impl {
 
     pub(crate) fn suspend_surface(
         _platform: &RefCell<PlatformWindow>,
+        _view: crate::SurfaceView,
         _generation: ae_embed::host::SurfaceGeneration,
     ) -> Result<(), AppKitError> {
         Err(AppKitError::UnsupportedPlatform)
@@ -2057,8 +2128,16 @@ mod platform_impl {
 
     pub(crate) fn detach_surface(
         _platform: &RefCell<PlatformWindow>,
+        _view: crate::SurfaceView,
         _generation: ae_embed::host::SurfaceGeneration,
     ) -> Result<(), AppKitError> {
+        Err(AppKitError::UnsupportedPlatform)
+    }
+
+    pub(crate) fn detach_view_surfaces(
+        _platform: &RefCell<PlatformWindow>,
+        _view: crate::SurfaceView,
+    ) -> Result<usize, AppKitError> {
         Err(AppKitError::UnsupportedPlatform)
     }
 
@@ -2070,6 +2149,7 @@ mod platform_impl {
 
     pub(crate) fn present_surface_frame(
         _platform: &mut PlatformWindow,
+        _view: crate::SurfaceView,
         _generation: ae_embed::host::SurfaceGeneration,
         _pixels: &[u8],
         _width: u32,
@@ -2080,6 +2160,7 @@ mod platform_impl {
 
     pub(crate) fn present_surface_patch(
         _platform: &mut PlatformWindow,
+        _view: crate::SurfaceView,
         _generation: ae_embed::host::SurfaceGeneration,
         _pixels: &[u8],
         _rect_px: (u32, u32, u32, u32),
@@ -2092,10 +2173,15 @@ mod platform_impl {
 
 pub(crate) use platform_impl::{
     PlatformWindow, backing_scale_factor, close_window, deminiaturize_window, detach_surface,
-    display_refresh_hz, ensure_main_thread, hide_app, install_surface, miniaturize_window,
-    open_about_panel, open_platform, post_key_down, post_mouse_event, present_platform,
-    present_platform_bgra_opaque, present_platform_bgra_opaque_patch, present_surface_frame,
-    present_surface_patch, rekey_surface, run_platform_with, run_rich_platform_with_schedule,
-    set_window_title, surface_counters, surface_descriptor, suspend_surface, window_appearance,
-    window_number, window_visibility,
+    detach_view_surfaces, display_refresh_hz, ensure_main_thread, hide_app, install_surface,
+    main_display_scale, miniaturize_window, open_about_panel, open_platform, post_key_down,
+    post_mouse_event, present_platform, present_platform_bgra_opaque,
+    present_platform_bgra_opaque_patch, present_surface_frame, present_surface_patch,
+    rekey_surface, run_platform_with, run_rich_platform_with_schedule, set_window_title,
+    surface_counters, surface_descriptor, suspend_surface, window_appearance, window_number,
+    window_visibility,
 };
+
+/// `(view, generation)` table key, re-exported for the collision test.
+#[cfg(test)]
+pub(crate) use platform_impl::SurfaceKey;

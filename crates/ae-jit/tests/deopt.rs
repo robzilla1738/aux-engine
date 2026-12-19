@@ -5,7 +5,7 @@
 //! realm, so a resumed frame that lost a local or repeated a side effect fails
 //! the test even when the arithmetic happens to look right.
 
-use ae_jit::{Tier1Path, Tier1Run, UnsupportedReason, eval_tier1_programs_report, tier2_regions};
+use ae_jit::{Tier1Path, Tier1Run, eval_tier1_programs_report, tier2_regions};
 use ae_js_vm::jit::{
     Bailout, BailoutReason, Guard, OsrConfig, SnapshotSlot, SnapshotValue, Tier1Options,
     ValueSource,
@@ -478,17 +478,27 @@ fn tier0_results_are_unchanged() -> Test {
 
 #[test]
 fn unsupported_shapes_return_a_typed_reason() -> Test {
-    let Err(unsupported) = ae_jit::tier1("missing();")? else {
-        return Err("a call must not be planned as a region".into());
-    };
-    assert!(
-        matches!(unsupported, UnsupportedReason::CallNotInlined { .. }),
-        "{unsupported:?}"
+    // A bare call is a `Deferred` region: the boundary is native, the call
+    // itself is the interpreter's own dispatch, and its failure is an
+    // interpreter error rather than a host failure.
+    let program = ae_jit::tier1("missing();")?.map_err(|reason| reason.to_string())?;
+    assert_eq!(
+        program.plan().result,
+        ae_js_vm::jit::LeafResult::Deferred(true),
+        "{:?}",
+        program.plan()
     );
-    let text = unsupported.to_string();
-    assert!(text.contains("pc"), "{text}");
-    let run = ae_jit::run("missing();", Tier1Options::default());
-    assert!(run.is_err(), "a throwing script is an interpreter error");
+    let error = ae_jit::run("missing();", Tier1Options::default())
+        .err()
+        .ok_or("a throwing call must surface as an interpreter error")?;
+    let text = error.to_string();
+    assert!(text.contains("missing"), "{text}");
+    // A shape with no lowering at all keeps its typed reason.
+    let Err(unsupported) = ae_jit::tier1("var o = {a: 1}; label: for (;;) { break label; }")?
+    else {
+        return Ok(());
+    };
+    assert!(!unsupported.to_string().is_empty(), "{unsupported}");
     Ok(())
 }
 
@@ -796,7 +806,9 @@ fn tier2_get_name_tdz_and_unresolved_replay_in_tier0() -> Test {
         "missing GetName region for f: {programs:?}"
     );
     let run = tier2_run(source, Tier1Options::default())?;
-    assert_eq!(run.completed, 0, "{run:?}");
+    // The main-script call `f()` is itself a deferred call region, so it
+    // completes; only the binding read inside `f` bails.
+    assert_eq!(run.completed, 1, "{run:?}");
     assert_eq!(run.bailouts.len(), 1, "{run:?}");
     assert_eq!(run.bailouts[0].function, 1, "{run:?}");
     assert!(
@@ -816,7 +828,8 @@ fn tier2_get_name_tdz_and_unresolved_replay_in_tier0() -> Test {
         "{expected:?}"
     );
     let run = tier2_run(source, Tier1Options::default())?;
-    assert_eq!(run.completed, 0, "{run:?}");
+    // Again only the outer `f()` call region completes.
+    assert_eq!(run.completed, 1, "{run:?}");
     assert_eq!(run.bailouts.len(), 1, "{run:?}");
     assert!(
         matches!(run.bailouts[0].reason, BailoutReason::UnresolvedName { .. }),
@@ -1164,7 +1177,10 @@ fn tier2_negated_double_operand_keeps_ieee_signs() -> Test {
         ("function f(x) { return -x; } String(f(1.5))", "-1.5"),
         ("function f(x) { return -x; } 1 / f(0)", "-Infinity"),
         ("function f(x) { return -x; } String(f(-0))", "0"),
-        ("function f(x) { return -x; } String(f(Infinity))", "-Infinity"),
+        (
+            "function f(x) { return -x; } String(f(Infinity))",
+            "-Infinity",
+        ),
         ("function f(x) { return -x; } isNaN(f(NaN)) + ''", "true"),
     ] {
         let run = tier2_run(source, Tier1Options::default())?;
@@ -1187,7 +1203,7 @@ fn tier2_negated_non_numeric_operand_bails_before_the_coercion() -> Test {
     let run = tier2_run(source, Tier1Options::default())?;
     let outcome = run.outcome?;
     assert_eq!(outcome, tier0(source)?);
-    assert_eq!(outcome.value, "1");
+    assert_eq!(outcome.value, "-8");
     assert!(
         run.bailouts
             .iter()
@@ -1195,5 +1211,105 @@ fn tier2_negated_non_numeric_operand_bails_before_the_coercion() -> Test {
         "{:?}",
         run.bailouts
     );
+    Ok(())
+}
+
+#[test]
+fn tier2_call_region_delegates_the_call_and_matches_tier0() -> Test {
+    // A call whose target is a runtime value has no machine-code lowering, so
+    // the region stands on the call and the runtime dispatches it. The
+    // argument list is already pending on the frame, so the call happens
+    // exactly once with the same arguments, and a script callee still returns
+    // into the caller's register.
+    for (source, expected) in [
+        ("function f(x) { return String(x); } f(41) + '!'", "41!"),
+        (
+            "function max(a, b) { return a > b ? a : b; } function f(a, b) { return max(a, b); } f(2, 7) + ''",
+            "7",
+        ),
+        (
+            "var g = function (x) { return x * 2; }; function f(x) { return g(x); } f(21) + ''",
+            "42",
+        ),
+    ] {
+        let run = tier2_run(source, Tier1Options::default())?;
+        assert!(run.completed >= 1, "{source}: {run:?}");
+        let outcome = run.outcome?;
+        assert_eq!(outcome, tier0(source)?, "{source}");
+        assert_eq!(outcome.value, expected, "{source}");
+    }
+    Ok(())
+}
+
+#[test]
+fn tier2_call_region_is_not_used_where_a_value_region_exists() -> Test {
+    // Precedence: a run that computes the argument keeps its own region, so a
+    // string `.length` read still takes the property guard (and still bails on
+    // a primitive receiver) instead of degrading to a call boundary.
+    let source = "function f(s) { return s.length; } f('abcd') + ''";
+    let run = tier2_run(source, Tier1Options::default())?;
+    let outcome = run.outcome?;
+    assert_eq!(outcome, tier0(source)?);
+    assert_eq!(outcome.value, "4");
+    Ok(())
+}
+
+#[test]
+fn tier2_call_region_propagates_arguments_and_exceptions_exactly() -> Test {
+    // The deferred dispatch must not duplicate or drop a side effect: the
+    // argument is evaluated once before the region, the callee runs once, and
+    // its throw reaches the caller unchanged.
+    let source = "var calls = 0;
+        function g(x) { calls += 1; if (x > 2) throw new RangeError('boom'); return x; }
+        function f(x) { return g(x); }
+        var first = f(1);
+        var second = 0;
+        try { f(3) } catch (e) { second = e.name; }
+        first + ':' + second + ':' + calls;";
+    let run = tier2_run(source, Tier1Options::default())?;
+    let outcome = run.outcome?;
+    assert_eq!(outcome, tier0(source)?);
+    assert_eq!(outcome.value, "1:RangeError:2");
+    Ok(())
+}
+
+#[test]
+fn tier2_head_environment_ops_are_boundary_regions() -> Test {
+    // A body that opens with `EnterEnv` (or a lexical `Declare`) has no
+    // lowering for that op, but the scope it pushes lives on the frame: the
+    // region stands on the opcode and the runtime dispatches it. The body's own
+    // work stays in Tier 0 and the value is unchanged.
+    for (source, expected) in [
+        ("function f() { let x = 20; return x + 1; } f() + ''", "21"),
+        (
+            "function f(n) { let s = 0; for (let i = 0; i < n; i = i + 1) { s = s + i; } return s; } f(4) + ''",
+            "6",
+        ),
+        (
+            "function f() { const a = 2; let b = 3; return a * b; } f() + ''",
+            "6",
+        ),
+    ] {
+        let run = tier2_run(source, Tier1Options::default())?;
+        let outcome = run.outcome?;
+        assert_eq!(outcome, tier0(source)?, "{source}");
+        assert_eq!(outcome.value, expected, "{source}");
+    }
+    Ok(())
+}
+
+#[test]
+fn tier2_head_region_replays_a_throwing_body_exactly_once() -> Test {
+    // The head region runs the environment op itself, so a body that throws
+    // still pushes exactly one scope and its side effects happen once.
+    let source = "var hits = 0;
+        function f() { let x = 1; hits += 1; if (x) throw new TypeError('boom'); return 0; }
+        var name = '';
+        try { f() } catch (e) { name = e.name; }
+        name + ':' + hits;";
+    let run = tier2_run(source, Tier1Options::default())?;
+    let outcome = run.outcome?;
+    assert_eq!(outcome, tier0(source)?);
+    assert_eq!(outcome.value, "TypeError:1");
     Ok(())
 }

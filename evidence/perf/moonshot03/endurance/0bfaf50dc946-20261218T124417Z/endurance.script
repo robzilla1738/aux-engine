@@ -1,0 +1,328 @@
+wait_idle 15000
+wait_ms 1200
+open_tab http://127.0.0.1:50064/alt
+wait_ms 800
+open_tab http://127.0.0.1:50064/tall
+wait_ms 800
+open_tab http://127.0.0.1:50064/form
+wait_ms 800
+open_tab http://127.0.0.1:50064/frames
+wait_ms 800
+open_tab http://127.0.0.1:50064/quiet
+wait_ms 800
+open_tab http://127.0.0.1:50064/loading
+wait_ms 800
+open_tab http://127.0.0.1:50064/
+wait_ms 800
+open_tab http://127.0.0.1:50064/alt
+wait_ms 800
+open_tab http://127.0.0.1:50064/tall
+wait_ms 800
+open_tab http://127.0.0.1:50064/form
+wait_ms 800
+open_tab http://127.0.0.1:50064/frames
+wait_ms 800
+wait_ms 1500
+assert_tab_count 12
+key ctrl+tab
+wait_ms 100
+scroll_down 240
+wait_ms 100
+scroll_up 120
+wait_ms 100
+click_reload_or_stop
+wait_ms 150
+click_omnibox
+type http://127.0.0.1:50064/
+key Enter
+wait_ms 150
+key ctrl+tab
+wait_ms 100
+scroll_down 240
+wait_ms 100
+scroll_up 120
+wait_ms 100
+click_reload_or_stop
+wait_ms 150
+click_omnibox
+type http://127.0.0.1:50064/alt
+key Enter
+wait_ms 150
+key ctrl+tab
+wait_ms 100
+scroll_down 240
+wait_ms 100
+scroll_up 120
+wait_ms 100
+click_reload_or_stop
+wait_ms 150
+click_omnibox
+type http://127.0.0.1:50064/tall
+key Enter
+wait_ms 150
+key ctrl+tab
+wait_ms 100
+scroll_down 240
+wait_ms 100
+scroll_up 120
+wait_ms 100
+click_reload_or_stop
+wait_ms 150
+click_omnibox
+type http://127.0.0.1:50064/form
+key Enter
+wait_ms 150
+key ctrl+tab
+wait_ms 100
+scroll_down 240
+wait_ms 100
+scroll_up 120
+wait_ms 100
+click_reload_or_stop
+wait_ms 150
+click_omnibox
+type http://127.0.0.1:50064/frames
+key Enter
+wait_ms 150
+key ctrl+tab
+wait_ms 100
+scroll_down 240
+wait_ms 100
+scroll_up 120
+wait_ms 100
+click_reload_or_stop
+wait_ms 150
+click_omnibox
+type http://127.0.0.1:50064/quiet
+key Enter
+wait_ms 150
+key ctrl+tab
+wait_ms 100
+scroll_down 240
+wait_ms 100
+scroll_up 120
+wait_ms 100
+click_reload_or_stop
+wait_ms 150
+click_omnibox
+type http://127.0.0.1:50064/loading
+key Enter
+wait_ms 150
+key ctrl+tab
+wait_ms 100
+scroll_down 240
+wait_ms 100
+scroll_up 120
+wait_ms 100
+click_reload_or_stop
+wait_ms 150
+click_omnibox
+type http://127.0.0.1:50064/
+key Enter
+wait_ms 150
+key ctrl+tab
+wait_ms 100
+scroll_down 240
+wait_ms 100
+scroll_up 120
+wait_ms 100
+click_reload_or_stop
+wait_ms 150
+click_omnibox
+type http://127.0.0.1:50064/alt
+key Enter
+wait_ms 150
+key ctrl+tab
+wait_ms 100
+scroll_down 240
+wait_ms 100
+scroll_up 120
+wait_ms 100
+click_reload_or_stop
+wait_ms 150
+click_omnibox
+type http://127.0.0.1:50064/tall
+key Enter
+wait_ms 150
+key ctrl+tab
+wait_ms 100
+scroll_down 240
+wait_ms 100
+scroll_up 120
+wait_ms 100
+click_reload_or_stop
+wait_ms 150
+click_omnibox
+type http://127.0.0.1:50064/form
+key Enter
+wait_ms 150
+key ctrl+tab
+wait_ms 100
+scroll_down 240
+wait_ms 100
+scroll_up 120
+wait_ms 100
+click_reload_or_stop
+wait_ms 150
+click_omnibox
+type http://127.0.0.1:50064/frames
+key Enter
+wait_ms 150
+key ctrl+tab
+wait_ms 100
+scroll_down 240
+wait_ms 100
+scroll_up 120
+wait_ms 100
+click_reload_or_stop
+wait_ms 150
+click_omnibox
+type http://127.0.0.1:50064/quiet
+key Enter
+wait_ms 150
+key ctrl+tab
+wait_ms 100
+scroll_down 240
+wait_ms 100
+scroll_up 120
+wait_ms 100
+click_reload_or_stop
+wait_ms 150
+click_omnibox
+type http://127.0.0.1:50064/loading
+key Enter
+wait_ms 150
+key ctrl+tab
+wait_ms 100
+scroll_down 240
+wait_ms 100
+scroll_up 120
+wait_ms 100
+click_reload_or_stop
+wait_ms 150
+click_omnibox
+type http://127.0.0.1:50064/
+key Enter
+wait_ms 150
+key ctrl+tab
+wait_ms 100
+scroll_down 240
+wait_ms 100
+scroll_up 120
+wait_ms 100
+click_reload_or_stop
+wait_ms 150
+click_omnibox
+type http://127.0.0.1:50064/alt
+key Enter
+wait_ms 150
+key ctrl+tab
+wait_ms 100
+scroll_down 240
+wait_ms 100
+scroll_up 120
+wait_ms 100
+click_reload_or_stop
+wait_ms 150
+click_omnibox
+type http://127.0.0.1:50064/tall
+key Enter
+wait_ms 150
+key ctrl+tab
+wait_ms 100
+scroll_down 240
+wait_ms 100
+scroll_up 120
+wait_ms 100
+click_reload_or_stop
+wait_ms 150
+click_omnibox
+type http://127.0.0.1:50064/form
+key Enter
+wait_ms 150
+key ctrl+tab
+wait_ms 100
+scroll_down 240
+wait_ms 100
+scroll_up 120
+wait_ms 100
+click_reload_or_stop
+wait_ms 150
+click_omnibox
+type http://127.0.0.1:50064/frames
+key Enter
+wait_ms 150
+key ctrl+tab
+wait_ms 100
+scroll_down 240
+wait_ms 100
+scroll_up 120
+wait_ms 100
+click_reload_or_stop
+wait_ms 150
+click_omnibox
+type http://127.0.0.1:50064/quiet
+key Enter
+wait_ms 150
+key ctrl+tab
+wait_ms 100
+scroll_down 240
+wait_ms 100
+scroll_up 120
+wait_ms 100
+click_reload_or_stop
+wait_ms 150
+click_omnibox
+type http://127.0.0.1:50064/loading
+key Enter
+wait_ms 150
+key ctrl+tab
+wait_ms 100
+scroll_down 240
+wait_ms 100
+scroll_up 120
+wait_ms 100
+click_reload_or_stop
+wait_ms 150
+click_omnibox
+type http://127.0.0.1:50064/
+key Enter
+wait_ms 150
+key ctrl+tab
+wait_ms 100
+scroll_down 240
+wait_ms 100
+scroll_up 120
+wait_ms 100
+click_reload_or_stop
+wait_ms 150
+click_omnibox
+type http://127.0.0.1:50064/alt
+key Enter
+wait_ms 150
+key ctrl+tab
+wait_ms 100
+scroll_down 240
+wait_ms 100
+scroll_up 120
+wait_ms 100
+click_reload_or_stop
+wait_ms 150
+click_omnibox
+type http://127.0.0.1:50064/tall
+key Enter
+wait_ms 150
+key ctrl+tab
+wait_ms 100
+scroll_down 240
+wait_ms 100
+scroll_up 120
+wait_ms 100
+click_reload_or_stop
+wait_ms 150
+click_omnibox
+type http://127.0.0.1:50064/form
+key Enter
+wait_ms 150
+assert_tab_count 12
+close

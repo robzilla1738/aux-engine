@@ -46,6 +46,30 @@ use platform::PlatformWindow;
 
 use ae_embed::host::{ColourSpace, SurfaceDescriptor, SurfaceGeneration};
 
+/// Opaque identity of a view that owns surface layers.
+///
+/// A [`SurfaceGeneration`] is only unique *inside* one view: every host numbers
+/// its own view's surfaces from 1, so two tabs in one window both bind
+/// generation 1. The window therefore scopes every surface call by the view, and
+/// this type carries that identity as a plain `u64` the caller chooses (its
+/// stable per-tab slot id) rather than a native pointer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SurfaceView(u64);
+
+impl SurfaceView {
+    /// Builds a view identity from the caller's opaque value.
+    #[must_use]
+    pub const fn new(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    /// The caller's opaque value.
+    #[must_use]
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+}
+
 /// Effective native window visibility state queried from `NSWindow`.
 ///
 /// Spec: `AppKit` `NSWindow` (`isVisible`, `isMiniaturized`, `occlusionState`).
@@ -1068,6 +1092,18 @@ pub struct ResidentMemory {
     pub peak_resident_bytes: u64,
 }
 
+/// The main display's backing scale factor (`NSScreen backingScaleFactor`).
+///
+/// For producers that rasterize before a window exists — a child renderer's
+/// device extent, chrome caches — so those never wait for a window.
+///
+/// # Errors
+/// [`AppKitError::NullReturn`] when there is no main screen, or a typed
+/// framework failure.
+pub fn main_display_scale() -> Result<f64, AppKitError> {
+    platform::main_display_scale()
+}
+
 /// Samples this process's resident and peak-resident memory.
 ///
 /// Reads `mach_task_basic_info` for the current task with `task_info`, which
@@ -1247,7 +1283,8 @@ impl Window {
         platform::surface_descriptor(&self.platform, colour_space, visible)
     }
 
-    /// Installs the layer that receives frames drawn for `generation`.
+    /// Installs the layer that receives frames drawn for `generation` of
+    /// `view`.
     ///
     /// # Errors
     /// [`AppKitError::Surface`] when the generation is already installed or
@@ -1255,57 +1292,79 @@ impl Window {
     /// failure.
     pub fn install_surface(
         &mut self,
+        view: SurfaceView,
         generation: SurfaceGeneration,
         descriptor: SurfaceDescriptor,
     ) -> Result<(), AppKitError> {
-        platform::install_surface(&self.platform, generation, descriptor)
+        platform::install_surface(&self.platform, view, generation, descriptor)
     }
 
-    /// Re-keys an installed layer for a resized binding.
+    /// Re-keys an installed layer of `view` for a resized binding.
     ///
     /// # Errors
     /// [`AppKitError::Surface`] for unknown or already installed generations.
     pub fn resize_surface(
         &mut self,
+        view: SurfaceView,
         from: SurfaceGeneration,
         to: SurfaceGeneration,
         descriptor: SurfaceDescriptor,
     ) -> Result<(), AppKitError> {
-        platform::rekey_surface(&self.platform, from, to, descriptor)
+        platform::rekey_surface(&self.platform, view, from, to, descriptor)
     }
 
-    /// Marks the surface asleep: frames stop reaching the layer until
+    /// Marks `view`'s surface asleep: frames stop reaching the layer until
     /// [`Self::reattach_surface`].
     ///
     /// # Errors
     /// [`AppKitError::Surface`] for an unknown generation.
-    pub fn suspend_surface(&mut self, generation: SurfaceGeneration) -> Result<(), AppKitError> {
-        platform::suspend_surface(&self.platform, generation)
+    pub fn suspend_surface(
+        &mut self,
+        view: SurfaceView,
+        generation: SurfaceGeneration,
+    ) -> Result<(), AppKitError> {
+        platform::suspend_surface(&self.platform, view, generation)
     }
 
-    /// Wakes the surface for a freshly minted generation.
+    /// Wakes `view`'s surface for a freshly minted generation.
     ///
     /// # Errors
     /// [`AppKitError::Surface`] for an unknown or already installed generation.
     pub fn reattach_surface(
         &mut self,
+        view: SurfaceView,
         from: SurfaceGeneration,
         to: SurfaceGeneration,
         descriptor: SurfaceDescriptor,
     ) -> Result<(), AppKitError> {
-        platform::rekey_surface(&self.platform, from, to, descriptor)
+        platform::rekey_surface(&self.platform, view, from, to, descriptor)
     }
 
-    /// Removes the layer for `generation`; frames for it are refused
+    /// Removes every layer `view` holds, whatever generation. Closing a tab
+    /// must not depend on remembering the last generation.
+    ///
+    /// Returns how many layers were removed.
+    ///
+    /// # Errors
+    /// [`AppKitError::WindowBusy`] while the platform borrow is held.
+    pub fn detach_view(&mut self, view: SurfaceView) -> Result<usize, AppKitError> {
+        platform::detach_view_surfaces(&self.platform, view)
+    }
+
+    /// Removes `view`'s layer for `generation`; frames for it are refused
     /// afterwards.
     ///
     /// # Errors
     /// [`AppKitError::Surface`] for an unknown generation.
-    pub fn detach_surface(&mut self, generation: SurfaceGeneration) -> Result<(), AppKitError> {
-        platform::detach_surface(&self.platform, generation)
+    pub fn detach_surface(
+        &mut self,
+        view: SurfaceView,
+        generation: SurfaceGeneration,
+    ) -> Result<(), AppKitError> {
+        platform::detach_surface(&self.platform, view, generation)
     }
 
-    /// Presents a full frame addressed to a live surface generation.
+    /// Presents a full frame to `view`'s live surface `generation`.
     ///
     /// A frame whose generation is not installed is counted as stale and
     /// presented against the content view instead, so a late frame stays
@@ -1317,6 +1376,7 @@ impl Window {
     /// typed framework failure.
     pub fn present_surface_frame(
         &mut self,
+        view: SurfaceView,
         generation: SurfaceGeneration,
         pixels: &[u8],
         width: u32,
@@ -1328,19 +1388,27 @@ impl Window {
                 .platform
                 .try_borrow_mut()
                 .map_err(|_| AppKitError::WindowBusy)?;
-            platform::present_surface_frame(&mut platform, generation, pixels, width, height)?;
+            platform::present_surface_frame(
+                &mut platform,
+                view,
+                generation,
+                pixels,
+                width,
+                height,
+            )?;
         }
         self.frames_presented
             .set(self.frames_presented.get().saturating_add(1));
         Ok(())
     }
 
-    /// Presents a dirty-rect patch addressed to a live surface generation.
+    /// Presents a dirty-rect patch to `view`'s live surface `generation`.
     ///
     /// # Errors
     /// Same as [`Self::present_surface_frame`].
     pub fn present_surface_patch(
         &mut self,
+        view: SurfaceView,
         generation: SurfaceGeneration,
         pixels: &[u8],
         rect_px: (u32, u32, u32, u32),
@@ -1355,6 +1423,7 @@ impl Window {
                 .map_err(|_| AppKitError::WindowBusy)?;
             platform::present_surface_patch(
                 &mut platform,
+                view,
                 generation,
                 pixels,
                 rect_px,
@@ -1887,6 +1956,38 @@ mod tests {
                 .join()
                 .unwrap_or(Err(AppKitError::NotMainThread));
         assert!(matches!(result, Err(AppKitError::NotMainThread)));
+    }
+
+    #[test]
+    fn surface_keys_are_scoped_per_view_so_two_views_can_bind_generation_one() {
+        use std::collections::BTreeMap;
+
+        // Two tabs both number their first surface `1`; the table must keep
+        // them apart because the key carries the view.
+        let mut installed: BTreeMap<super::platform::SurfaceKey, &str> = BTreeMap::new();
+        let first = super::SurfaceView::new(1);
+        let second = super::SurfaceView::new(2);
+        let generation = super::SurfaceGeneration::new(1);
+        assert!(
+            installed.insert((first, generation), "tab-one").is_none(),
+            "first view binds generation 1"
+        );
+        assert!(
+            installed.insert((second, generation), "tab-two").is_none(),
+            "second view must be able to bind the same generation"
+        );
+        assert_eq!(installed.len(), 2);
+        assert_eq!(installed.get(&(first, generation)), Some(&"tab-one"));
+        assert_eq!(installed.get(&(second, generation)), Some(&"tab-two"));
+        // Detaching one view's layer leaves the other installed.
+        assert_eq!(installed.remove(&(first, generation)), Some("tab-one"));
+        assert_eq!(installed.get(&(second, generation)), Some(&"tab-two"));
+        // And the same view cannot install one generation twice.
+        assert!(
+            installed.insert((second, generation), "again").is_some(),
+            "a duplicate inside one view must collide"
+        );
+        assert_eq!(super::SurfaceView::new(7).raw(), 7);
     }
 
     #[test]

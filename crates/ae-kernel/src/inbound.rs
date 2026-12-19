@@ -32,6 +32,8 @@ pub struct InboundFrame {
     pub paint_kind: u8,
     /// sRGB RGBA8888 pixels.
     pub pixels: Vec<u8>,
+    /// Whether the pixels arrived through a shared-memory ring.
+    pub ringed: bool,
 }
 
 /// In-progress frame.
@@ -170,6 +172,7 @@ impl Assembly {
             damage: self.damage,
             paint_kind: self.paint_kind,
             pixels: self.bytes,
+            ringed: false,
         })
     }
 }

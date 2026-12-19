@@ -25,12 +25,12 @@ pub use host_page::HostPage;
 
 pub use interactive::{
     A11yBounds, A11yLandmarkSummary, CHILD_OOPIF_HTML, CHILD_OOPIF_RECOVERED_HTML, CHILD_OOPIF_URL,
-    CaretMove, ClickNavigation, ClickOutcome, ClipboardCopyOutcome, CrashRecoveryReceipt, DomHit,
-    FrameRaster, FrameRenderReceipt, HitTargetSummary, HoverOutcome, InteractionDigest,
-    InteractionError, InteractionStep, InteractionTelemetry, InteractionTrace, InteractiveBrowser,
-    IsolationVerdicts, MemorySnapshot, PartitionIsolationReceipt, PointerDownOutcome,
-    ProcessLauncher, ROOT_PAGE_HTML, ROOT_PAGE_URL, SECOND_SITE_HTML, SECOND_SITE_URL,
-    SelectionOutcome, StitchedA11yNode, TickOutcome, locate_renderer_binary, printable_key_text,
-    replay_canonical_journey,
+    CaretMove, ChildFramePixels, ClickNavigation, ClickOutcome, ClipboardCopyOutcome,
+    CrashRecoveryReceipt, DiagnosticsSource, DomHit, FrameRaster, FrameRenderReceipt,
+    HitTargetSummary, HoverOutcome, InteractionDigest, InteractionError, InteractionStep,
+    InteractionTelemetry, InteractionTrace, InteractiveBrowser, IsolationVerdicts, MemorySnapshot,
+    PartitionIsolationReceipt, PointerDownOutcome, ProcessLauncher, ROOT_PAGE_HTML, ROOT_PAGE_URL,
+    SECOND_SITE_HTML, SECOND_SITE_URL, SelectionOutcome, StitchedA11yNode, TickOutcome,
+    locate_renderer_binary, printable_key_text, replay_canonical_journey,
 };
 pub use viewport_renderer::{FrameRenderStats, ViewportRenderer};

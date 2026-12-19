@@ -16,6 +16,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 
 use crate::objc::{self, CGPoint, CGRect, Id, Imp, NO, Sel, YES};
@@ -33,6 +34,8 @@ thread_local! {
     static KEY_DOWNS: Cell<u32> = const { Cell::new(0) };
     static DRAWS: Cell<u32> = const { Cell::new(0) };
     static SCREENS: RefCell<BTreeMap<usize, Screen>> = const { RefCell::new(BTreeMap::new()) };
+    /// Node element pointer -> `(view, node index)`.
+    static NODES: RefCell<BTreeMap<usize, (Id, u64)>> = const { RefCell::new(BTreeMap::new()) };
     /// Arrival timestamp of the last page input the view received.
     static INPUT: Cell<Option<(InputClass, u64)>> = const { Cell::new(None) };
 }
@@ -62,7 +65,10 @@ struct Screen {
     image: Option<objc::Image>,
     extent: PixelExtent,
     damage: Option<DamageRect>,
-    children: Vec<Id>,
+    /// Root nodes of the accessibility tree.
+    roots: Vec<u64>,
+    /// Live elements per node index.
+    elements: BTreeMap<u64, Id>,
     /// Last blitted pixels, so a probe can read back what was applied.
     last: Vec<u8>,
 }
@@ -118,7 +124,8 @@ pub unsafe fn set_content(view: Id, content: Content) {
                 image: None,
                 extent: PixelExtent::new(0, 0),
                 damage: None,
-                children: Vec::new(),
+                roots: Vec::new(),
+                elements: BTreeMap::new(),
                 last: Vec::new(),
             },
         );
@@ -190,90 +197,217 @@ pub unsafe fn blit(view: Id, bytes: &[u8], extent: PixelExtent, damage: Option<D
     }
 }
 
-/// Installs the accessibility children for `view` (one element per engine handle).
+/// Accessibility state. Global, not thread-local: AppKit may ask getters from the accessibility
+/// server's thread, while the tree is built on the main thread.
+static A11Y: Mutex<A11y> = Mutex::new(A11y::new());
+
+/// One node as accessibility clients see it.
+#[derive(Debug, Clone)]
+struct NodeEntry {
+    view: usize,
+    role: String,
+    name: String,
+    help: String,
+    children: Vec<usize>,
+    parent: Option<usize>,
+}
+
+#[derive(Debug)]
+struct A11y {
+    nodes: BTreeMap<usize, NodeEntry>,
+    /// Root elements per view.
+    roots: BTreeMap<usize, Vec<usize>>,
+}
+
+impl A11y {
+    const fn new() -> Self {
+        Self {
+            nodes: BTreeMap::new(),
+            roots: BTreeMap::new(),
+        }
+    }
+}
+
+fn a11y<R>(body: impl FnOnce(&mut A11y) -> R) -> R {
+    let mut guard = match A11Y.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    body(&mut guard)
+}
+
+/// Installs the accessibility subtree for `view` from the engine's handles.
+///
+/// The handles arrive in tree order with a depth, so the tree is rebuilt by nesting each node
+/// under the nearest earlier node with a smaller depth.
 ///
 /// # Safety
 /// `view` must be a live page view on the main thread.
 pub unsafe fn set_a11y(view: Id, handles: &[ae_embed::host::AccessibleHandle]) {
-    // SAFETY: `view` is live; `bounds` is a borrowed `CGRect` valid for the call.
-    let bounds: CGRect = unsafe { objc::send0(view, objc::bounds()) };
-    let Some(element_class) = objc::class("NSAccessibilityElement") else {
+    let Some(class) = objc::class(NODE_CLASS) else {
         return;
     };
-    let trace = std::env::var_os("AUX_RUNE_TRACE").is_some();
-    if trace {
-        eprintln!("  a11y: {} handles token={}", handles.len(), token_of(view));
-    }
-    let mut children = Vec::with_capacity(handles.len());
-    for handle in handles {
-        let Some(role) = objc::ns_string(&handle.role) else {
-            continue;
-        };
-        let Some(label) = objc::ns_string(&handle.name) else {
-            continue;
-        };
-        let frame = CGRect::new([
-            f64::from(handle.depth) * 8.0,
-            children.len() as f64 * 18.0,
-            (bounds.size.width - 16.0).max(0.0),
-            16.0,
-        ]);
-        // SAFETY: `element_class` is live, role/label are autoreleased strings, and the factory
-        // returns an autoreleased element that the array below retains.
-        let element: Id = unsafe {
-            let msg: unsafe extern "C" fn(Id, objc::Sel, Id, CGRect, Id, Id) -> Id =
-                std::mem::transmute::<
-                    *const (),
-                    unsafe extern "C" fn(Id, objc::Sel, Id, CGRect, Id, Id) -> Id,
-                >(objc_msg_send());
-            msg(
-                element_class,
-                objc::a11y_element(),
-                role,
-                frame,
-                label,
-                std::ptr::null_mut(),
-            )
-        };
-        if !element.is_null() {
-            children.push(element);
-        } else if trace {
-            eprintln!("  a11y: null element for {:?}", handle.role);
+    let mut elements: Vec<usize> = Vec::with_capacity(handles.len());
+    let mut stack: Vec<(u16, usize)> = Vec::new();
+    let mut roots: Vec<usize> = Vec::new();
+    a11y(|state| {
+        // A commit replaces the subtree: the previous elements of this view go away.
+        let old: Vec<usize> = state
+            .roots
+            .get(&(view as usize))
+            .cloned()
+            .unwrap_or_default();
+        state.nodes.retain(|_, node| node.view != view as usize);
+        let _ = old;
+        state.roots.insert(view as usize, Vec::new());
+        for handle in handles {
+            // SAFETY: `class` is the registered node class; `alloc_init` returns `+1`.
+            let Some(element) = objc::alloc_init(class, CGRect::new([0.0, 0.0, 1.0, 1.0])) else {
+                continue;
+            };
+            while stack
+                .last()
+                .is_some_and(|(depth, _)| *depth >= handle.depth)
+            {
+                stack.pop();
+            }
+            let parent = stack.last().map(|(_, element)| *element);
+            state.nodes.insert(
+                element as usize,
+                NodeEntry {
+                    view: view as usize,
+                    role: handle.role.clone(),
+                    name: handle.name.clone(),
+                    help: handle.description.clone(),
+                    children: Vec::new(),
+                    parent,
+                },
+            );
+            match parent {
+                Some(parent) => {
+                    if let Some(entry) = state.nodes.get_mut(&parent) {
+                        entry.children.push(element as usize);
+                    }
+                }
+                None => roots.push(element as usize),
+            }
+            stack.push((handle.depth, element as usize));
+            elements.push(element as usize);
         }
-    }
-    let installed = children.len();
-    if trace {
-        let counts = SCREENS.with(|map| {
-            map.borrow()
-                .iter()
-                .map(|(key, screen)| format!("{key}:{}", screen.children.len()))
-                .collect::<Vec<_>>()
-                .join(",")
-        });
-        eprintln!("  a11y map before read: {counts}");
-    }
-    let key = token_of(view);
-    let hit = SCREENS.with(|map| match map.borrow_mut().get_mut(&key) {
-        Some(screen) => {
-            screen.children = children;
-            true
-        }
-        None => false,
+        state.roots.insert(view as usize, roots.clone());
     });
-    if trace && !hit {
-        eprintln!("  a11y: no screen entry for token {key}");
+    // SAFETY: `view` is live; publishing only reads the stored tree.
+    unsafe { publish_a11y(view) };
+    if std::env::var_os("AUX_RUNE_TRACE").is_some() {
+        eprintln!("  a11y: {} nodes installed view={view:p}", elements.len());
     }
-    if trace {
-        eprintln!(
-            "  a11y: {installed} children installed token={}",
-            token_of(view)
-        );
+}
+
+/// Re-publishes the stored roots on the view, its ancestors and its accessibility parents.
+///
+/// # Safety
+/// `view` must be a live page view on the main thread.
+pub unsafe fn publish_a11y(view: Id) {
+    let roots = a11y(|state| {
+        state
+            .roots
+            .get(&(view as usize))
+            .cloned()
+            .unwrap_or_default()
+    });
+    if roots.is_empty() {
+        return;
     }
-    // The bridge is installed once per commit, so announce the change once to AppKit.
-    if let Some(notification) = objc::children_changed_notification() {
-        // SAFETY: `view` is live and the notification name is a process-lifetime string.
-        unsafe { objc::post_a11y(view, notification) };
+    let pointers: Vec<Id> = roots.iter().map(|element| *element as Id).collect();
+    let children = objc::id_array(&pointers);
+    if children.is_null() {
+        return;
     }
+    // SAFETY: every object below is live while this runs on the main thread.
+    unsafe {
+        let Some(attribute) = objc::ns_string("AXChildren") else {
+            return;
+        };
+        let mut ancestor: Id = objc::send0(view, objc::superview());
+        let mut depth = 0;
+        while !ancestor.is_null() && depth < 16 {
+            objc::set_a11y_override(ancestor, children, attribute);
+            ancestor = objc::send0(ancestor, objc::superview());
+            depth += 1;
+        }
+        let mut element: Id = objc::send0(view, objc::accessibility_parent());
+        let mut hops = 0;
+        while !element.is_null() && hops < 6 {
+            objc::set_a11y_override(element, children, attribute);
+            element = objc::send0(element, objc::accessibility_parent());
+            hops += 1;
+        }
+        if let Some(notification) = objc::children_changed_notification() {
+            objc::post_a11y(view, notification);
+        }
+    }
+}
+
+/// Top-level accessibility children of `view`.
+#[must_use]
+pub fn a11y_count(view: Id) -> usize {
+    a11y(|state| state.roots.get(&(view as usize)).map_or(0, Vec::len))
+}
+
+/// Total nodes of `view`'s subtree.
+#[must_use]
+pub fn a11y_total(view: Id) -> usize {
+    a11y(|state| {
+        state
+            .nodes
+            .values()
+            .filter(|node| node.view == view as usize)
+            .count()
+    })
+}
+
+/// Root element pointers of `view`, in order.
+#[must_use]
+pub fn a11y_roots(view: Id) -> Vec<u64> {
+    a11y(|state| {
+        state
+            .roots
+            .get(&(view as usize))
+            .map(|roots| roots.iter().map(|root| *root as u64).collect())
+            .unwrap_or_default()
+    })
+}
+
+/// Child element pointers of the node at `index`.
+#[must_use]
+pub fn a11y_children_of(_view: Id, index: u64) -> Vec<u64> {
+    a11y(|state| {
+        state
+            .nodes
+            .get(&(index as usize))
+            .map(|node| node.children.iter().map(|child| *child as u64).collect())
+            .unwrap_or_default()
+    })
+}
+
+/// `(depth, role, name, help, child count)` of the node at `index`.
+#[must_use]
+pub fn a11y_node(_view: Id, index: u64) -> Option<(u16, String, String, String, usize)> {
+    a11y(|state| {
+        let node = state.nodes.get(&(index as usize))?;
+        let depth = state
+            .nodes
+            .values()
+            .filter(|other| other.view == node.view && other.children.contains(&(index as usize)))
+            .count();
+        Some((
+            depth as u16,
+            node.role.clone(),
+            node.name.clone(),
+            node.help.clone(),
+            node.children.len(),
+        ))
+    })
 }
 
 /// One pixel of the last applied frame, as RGBA.
@@ -294,26 +428,11 @@ pub fn pixel_at(view: Id, x: u32, y: u32) -> Option<[u8; 4]> {
     })
 }
 
-/// How many accessibility children `view` exposes.
-#[must_use]
-pub fn a11y_count(view: Id) -> usize {
-    SCREENS.with(|map| {
-        map.borrow()
-            .get(&token_of(view))
-            .map_or(0, |screen| screen.children.len())
-    })
-}
-
-/// The raw `objc_msgSend` entry point for the long accessibility factory signature.
-fn objc_msg_send() -> *const () {
-    // SAFETY: only the address of the runtime's dispatch entry point is taken.
-    unsafe extern "C" {
-        fn objc_msgSend();
-    }
-    objc_msgSend as *const ()
-}
-
 const CLASS_NAME: &str = "AuxPageView";
+/// Accessibility node class and its variables.
+const NODE_CLASS: &str = "AuxA11yNode";
+const NODE_INDEX_IVAR: &str = "auxIndex";
+const NODE_VIEW_IVAR: &str = "auxView";
 /// Instance variable holding this view's identity.
 const TOKEN_IVAR: &str = "auxToken";
 
@@ -393,33 +512,203 @@ extern "C-unwind" fn page_accessibility_label(this: Id, _sel: Sel) -> Id {
     objc::ns_string(&origin).unwrap_or(std::ptr::null_mut())
 }
 
-/// The subtree the engine reported, installed once per commit.
+/// The accessibility roots the engine reported, as elements.
 extern "C-unwind" fn page_accessibility_children(this: Id, _sel: Sel) -> Id {
-    let children = SCREENS.with(|map| {
+    let roots = SCREENS.with(|map| {
         map.borrow()
             .get(&token_of(this))
-            .map(|screen| screen.children.clone())
+            .map(|screen| screen.roots.clone())
             .unwrap_or_default()
     });
-    if children.is_empty() {
-        return std::ptr::null_mut();
+    let elements: Vec<Id> = roots
+        .iter()
+        .filter_map(|index| node_element(this, *index))
+        .collect();
+    if std::env::var_os("AUX_RUNE_TRACE").is_some() {
+        eprintln!("  ax: children asked on {this:p}, {} roots", elements.len());
     }
-    let Some(array_class) = objc::class("NSArray") else {
+    objc::id_array(&elements)
+}
+
+/// Cached element for node `index` of `view`, created on first use.
+fn node_element(view: Id, index: u64) -> Option<Id> {
+    if let Some(cached) = SCREENS.with(|map| {
+        map.borrow_mut()
+            .get_mut(&token_of(view))
+            .and_then(|screen| screen.elements.get(&index).copied())
+    }) {
+        return Some(cached);
+    }
+    let class = objc::class("AuxA11yNode")?;
+    // SAFETY: `class` is the registered node subclass; `alloc_init` returns `+1`.
+    let element = objc::alloc_init(class, CGRect::new([0.0, 0.0, 1.0, 1.0]))?;
+    if std::env::var_os("AUX_RUNE_TRACE").is_some() {
+        // SAFETY: `class` is the node class and declares the variable.
+        let has_index = unsafe { objc::ivar(class, NODE_INDEX_IVAR).is_some() };
+        eprintln!("  ax: element {element:p} ivars={has_index}");
+    }
+    // SAFETY: `element` is live and declares both variables.
+    unsafe {
+        if let Some(ivar) = objc::ivar(class, NODE_INDEX_IVAR) {
+            objc::set_ivar(element, ivar, index as usize);
+        }
+        if let Some(ivar) = objc::ivar(class, NODE_VIEW_IVAR) {
+            objc::set_ivar(element, ivar, view as usize);
+        }
+    }
+    SCREENS.with(|map| {
+        if let Some(screen) = map.borrow_mut().get_mut(&token_of(view)) {
+            screen.elements.insert(index, element);
+        }
+    });
+    NODES.with(|map| {
+        map.borrow_mut().insert(element as usize, (view, index));
+    });
+    Some(element)
+}
+
+extern "C-unwind" fn node_ignored(_this: Id, _sel: Sel) -> i8 {
+    NO
+}
+
+extern "C-unwind" fn node_role(this: Id, _sel: Sel) -> Id {
+    node_field(this, |node| &node.role)
+}
+
+extern "C-unwind" fn node_label(this: Id, _sel: Sel) -> Id {
+    let value = node_field(this, |node| &node.name);
+    if std::env::var_os("AUX_RUNE_TRACE").is_some() {
+        eprintln!(
+            "  ax: label asked -> {}",
+            if value.is_null() { "nil" } else { "some" }
+        );
+    }
+    value
+}
+
+extern "C-unwind" fn node_title(this: Id, _sel: Sel) -> Id {
+    node_field(this, |node| &node.name)
+}
+
+extern "C-unwind" fn node_help(this: Id, _sel: Sel) -> Id {
+    node_field(this, |node| &node.help)
+}
+
+extern "C-unwind" fn node_children(this: Id, _sel: Sel) -> Id {
+    let Some((_view, index)) = node_of(this) else {
         return std::ptr::null_mut();
     };
-    // SAFETY: `arrayWithObjects:count:` copies the pointers into an autoreleased array.
-    unsafe {
-        let msg: unsafe extern "C" fn(Id, Sel, *const Id, usize) -> Id = std::mem::transmute::<
-            *const (),
-            unsafe extern "C" fn(Id, Sel, *const Id, usize) -> Id,
-        >(objc_msg_send());
-        msg(
-            array_class,
-            objc::sel("arrayWithObjects:count:"),
-            children.as_ptr(),
-            children.len(),
-        )
+    let children = a11y(|state| {
+        state
+            .nodes
+            .get(&(index as usize))
+            .map(|node| node.children.clone())
+            .unwrap_or_default()
+    });
+    let elements: Vec<Id> = children.iter().map(|child| *child as Id).collect();
+    objc::id_array(&elements)
+}
+
+extern "C-unwind" fn node_parent(this: Id, _sel: Sel) -> Id {
+    let Some((view, index)) = node_of(this) else {
+        return std::ptr::null_mut();
+    };
+    let parent = a11y(|state| {
+        state
+            .nodes
+            .get(&(index as usize))
+            .and_then(|node| node.parent)
+    });
+    match parent {
+        Some(parent) => parent as Id,
+        None => view,
     }
+}
+
+extern "C-unwind" fn node_frame(this: Id, _sel: Sel) -> CGRect {
+    let Some((_view, index)) = node_of(this) else {
+        return CGRect::default();
+    };
+    // Element frames follow the painted block grid: depth indents, order stacks.
+    CGRect::new([8.0, 30.0 + (index as f64 / 64.0) * 18.0, 400.0, 16.0])
+}
+
+/// The node class: one element per engine handle.
+fn node_class() -> Option<Id> {
+    objc::register_subclass(
+        NODE_CLASS,
+        &[NODE_INDEX_IVAR, NODE_VIEW_IVAR],
+        &[
+            (
+                objc::accessibility_ignored(),
+                imp(node_ignored as *const ()),
+                "B@:",
+            ),
+            (
+                objc::accessibility_role(),
+                imp(node_role as *const ()),
+                "@@:",
+            ),
+            (
+                objc::accessibility_label(),
+                imp(node_label as *const ()),
+                "@@:",
+            ),
+            (
+                objc::accessibility_title(),
+                imp(node_title as *const ()),
+                "@@:",
+            ),
+            (
+                objc::accessibility_help(),
+                imp(node_help as *const ()),
+                "@@:",
+            ),
+            (
+                objc::accessibility_children(),
+                imp(node_children as *const ()),
+                "@@:",
+            ),
+            (
+                objc::accessibility_parent(),
+                imp(node_parent as *const ()),
+                "@@:",
+            ),
+            (
+                objc::accessibility_frame(),
+                imp(node_frame as *const ()),
+                "{CGRect={CGPoint=dd}{CGSize=dd}}@:",
+            ),
+        ],
+    )
+}
+
+/// The node an element stands for: `(view, index)`.
+fn node_of(element: Id) -> Option<(Id, u64)> {
+    a11y(|state| {
+        state
+            .nodes
+            .get(&(element as usize))
+            .map(|node| (node.view as Id, element as u64))
+    })
+}
+
+/// Reads one field of the node an element stands for.
+fn node_field(element: Id, field: fn(&NodeEntry) -> &str) -> Id {
+    let Some((_view, index)) = node_of(element) else {
+        return std::ptr::null_mut();
+    };
+    let value = a11y(|state| {
+        state
+            .nodes
+            .get(&(index as usize))
+            .map(|node| field(node).to_owned())
+            .unwrap_or_default()
+    });
+    if value.is_empty() {
+        return std::ptr::null_mut();
+    }
+    objc::ns_string(&value).unwrap_or(std::ptr::null_mut())
 }
 
 /// Paints the pane: the page frame, then a status strip when the pane is not simply ready. The
@@ -571,6 +860,8 @@ fn imp(code: *const ()) -> Imp {
 }
 
 fn class() -> Option<Id> {
+    // The node class exists before any element is asked for.
+    let _ = node_class();
     objc::register_subclass(
         CLASS_NAME,
         &[TOKEN_IVAR],
@@ -646,7 +937,8 @@ pub unsafe fn alloc(frame: CGRect) -> Option<Id> {
                 image: None,
                 extent: PixelExtent::new(0, 0),
                 damage: None,
-                children: Vec::new(),
+                roots: Vec::new(),
+                elements: BTreeMap::new(),
                 last: Vec::new(),
             },
         );

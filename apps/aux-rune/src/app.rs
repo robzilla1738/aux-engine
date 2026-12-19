@@ -29,6 +29,7 @@ pub struct App {
     refresh_hz: u32,
     last_frame_us: u64,
     poll_intervals: Vec<u64>,
+    afterwards_at: u64,
     attach_errors: u64,
     paints: u64,
     idle_frames: u64,
@@ -52,6 +53,7 @@ impl App {
             refresh_hz: 60,
             last_frame_us: 0,
             poll_intervals: Vec::new(),
+            afterwards_at: 0,
             attach_errors: 0,
             paints: 0,
             idle_frames: 0,
@@ -119,7 +121,8 @@ impl App {
     pub fn pump(&mut self, tx: &mut Tx) -> bool {
         let now = crate::timing::now_us();
         if self.last_frame_us != 0 {
-            self.poll_intervals.push(now.saturating_sub(self.last_frame_us));
+            self.poll_intervals
+                .push(now.saturating_sub(self.last_frame_us));
         }
         self.last_frame_us = now;
         self.frames = self.frames.saturating_add(1);
@@ -135,6 +138,21 @@ impl App {
             self.perform(effect);
         }
         self.sync_geometry();
+        // A view must always carry the subtree of the document it shows; re-install if it lost it.
+        if let Some(tab) = self.shell.active()
+            && let Some(attachment) = self.attachments.get(&tab)
+            && let Some(pane) = self.shell.pane(tab)
+            && !pane.a11y().is_empty()
+            && crate::page_view::a11y_count(attachment.view()) == 0
+        {
+            attachment.set_a11y(pane.a11y());
+        }
+        // Re-publish every frame: Rune re-applies its own native-view state after our turn.
+        if let Some(tab) = self.shell.active()
+            && let Some(attachment) = self.attachments.get(&tab)
+        {
+            attachment.publish_a11y();
+        }
         // Rune only creates the container once it has laid the element out, so the first attach of
         // a new pane can legitimately arrive before the slot is in a window. Retry each frame.
         if let Some(tab) = self.shell.active()
@@ -149,6 +167,26 @@ impl App {
         stepped.dirty
     }
 
+    /// Whether the post-run phase has started.
+    #[must_use]
+    pub fn afterwards_started(&self) -> bool {
+        self.afterwards_at != 0
+    }
+
+    /// Marks the post-run phase and returns the frame it started at.
+    pub fn start_afterwards(&mut self) {
+        self.afterwards_at = self.frames.max(1);
+        if std::env::var_os("AUX_RUNE_HOLD").is_some() {
+            eprintln!("aux-rune: holding the window");
+        }
+    }
+
+    /// Frames run since the post-run phase started.
+    #[must_use]
+    pub fn frames_since_afterwards(&self) -> u64 {
+        self.frames.saturating_sub(self.afterwards_at)
+    }
+
     /// Whether the scenario has finished.
     #[must_use]
     pub fn driver_finished(&self) -> bool {
@@ -158,7 +196,7 @@ impl App {
     /// Whether the loop should keep running rather than rest.
     #[must_use]
     pub fn needs_frame(&self) -> bool {
-        self.shell.needs_frame() || !self.driver.finished()
+        self.shell.work_immediate() || !self.driver.finished()
     }
 
     fn read_focus(&mut self, tx: &Tx) {
@@ -349,7 +387,8 @@ impl App {
     /// Poll-loop interval percentiles `(p50, p99, samples)` in microseconds.
     #[must_use]
     pub fn poll_pacing(&self) -> (u64, u64, usize) {
-        let (p50, p99, _max) = crate::timing::percentiles(&self.poll_intervals).unwrap_or((0, 0, 0));
+        let (p50, p99, _max) =
+            crate::timing::percentiles(&self.poll_intervals).unwrap_or((0, 0, 0));
         (p50, p99, self.poll_intervals.len())
     }
 
@@ -471,6 +510,38 @@ impl App {
             );
         }
         count
+    }
+
+    /// Total accessibility nodes behind the view, top level included.
+    #[must_use]
+    pub fn a11y_total(&self, tab: TabId) -> usize {
+        self.attachments.get(&tab).map_or(0, |attachment| {
+            crate::page_view::a11y_total(attachment.view())
+        })
+    }
+
+    /// The accessibility tree as a screen reader would walk it, in document order.
+    #[must_use]
+    pub fn dump_a11y(&self, tab: TabId) -> Vec<(u16, String, String, String, usize)> {
+        let Some(attachment) = self.attachments.get(&tab) else {
+            return Vec::new();
+        };
+        let view = attachment.view();
+        let mut out = Vec::new();
+        let mut stack = crate::page_view::a11y_roots(view);
+        stack.reverse();
+        while let Some(index) = stack.pop() {
+            let Some((depth, role, name, help, children)) =
+                crate::page_view::a11y_node(view, index)
+            else {
+                continue;
+            };
+            let mut kids = crate::page_view::a11y_children_of(view, index);
+            kids.reverse();
+            stack.extend(kids);
+            out.push((depth, role, name, help, children));
+        }
+        out
     }
 
     /// Blits a small patch and reports the damage plus the pixels inside and outside it.

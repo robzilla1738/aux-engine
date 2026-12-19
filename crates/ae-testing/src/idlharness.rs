@@ -39,6 +39,24 @@
 //! member the engine lacks on an implemented interface is never reported as
 //! `UNSUPPORTED`: that is the line between "not built yet" and "built wrong".
 //!
+//! # Cost
+//!
+//! `WebIDL2.parse` on `html.idl` is minutes of work in a debug build, and several
+//! files import the same document. Each `.idl` is therefore parsed once per run: the
+//! parse happens in one dedicated realm, the library's own `toJSON` snapshot is kept
+//! as JSON text, and every file afterwards answers `WebIDL2.parse` from that cache
+//! through `JSON.parse`. Deserialisation happens in the file's own realm, so no live
+//! cell crosses realms and idlharness mutations of an AST never leak into another
+//! file. Revived nodes carry the library's `toJSON` shape (own and inherited
+//! enumerable data plus getters) and the non-enumerable `Type.subtype` slot, which
+//! `toJSON` drops.
+//!
+//! One `idl_test()` call also parses and instantiates a whole specification's tests
+//! synchronously, so the per-script instruction budget is
+//! [`INSTRUCTION_FUEL`] — ten times the DOM runner's — and `--fuel` overrides it. A
+//! budget that is too small shows up as a truncated run: `html.idl` alone exceeds the
+//! DOM runner's 50 million instructions and dies mid-parse.
+//!
 //! # Determinism
 //!
 //! The schema is [`SCHEMA`]. Files are sorted, `interfaces`/`unavailable`/`subtests`
@@ -51,7 +69,7 @@
 //!
 //! ```text
 //! wpt_idlharness_runner --tests <dir-or-file> --corpus-root <wpt-root> --out <json>
-//!                       [--filter <substring>] [--limit N]
+//!                       [--filter <substring>] [--limit N] [--fuel N]
 //! ```
 //!
 //! Exit status is zero whenever the run completes; conformance lives in the JSON.
@@ -63,6 +81,14 @@
 //! cargo run -p ae-testing --bin wpt_idlharness_runner -- \
 //!     --tests crates/ae-testing/idlharness --corpus-root .corpora/wpt \
 //!     --out evidence/wpt-idlharness-dom.json
+//! ```
+//!
+//! and the wide `html/dom` file (worker-global `dom`, `fullscreen`, and `html`) with:
+//!
+//! ```text
+//! cargo run -p ae-testing --bin wpt_idlharness_runner -- \
+//!     --tests .corpora/wpt/html/dom/idlharness.any.js --corpus-root .corpora/wpt \
+//!     --out evidence/wpt-idlharness-html-dom.json
 //! ```
 //!
 //! Spec: WHATWG Web IDL §2 (interface definitions), §3.7 (ECMAScript bindings,
@@ -78,7 +104,7 @@ use ae_webidl::{Exposure, bindings_from_idl};
 use crate::wpt_dom::{HARNESS_PRELUDE, SubtestStatus, js_string_literal};
 
 /// Evidence schema identity written into every report.
-pub const SCHEMA: &str = "aux-engine/wpt-idlharness/1";
+pub const SCHEMA: &str = "aux-engine/wpt-idlharness/2";
 
 /// Per-script instruction budget for an idlharness file.
 ///
@@ -87,6 +113,9 @@ pub const SCHEMA: &str = "aux-engine/wpt-idlharness/1";
 /// [`crate::wpt_dom::INSTRUCTION_FUEL`]. The budget stays finite so a runaway
 /// test is still a deterministic `ERROR` row rather than a hang.
 pub const INSTRUCTION_FUEL: u64 = 4_000_000_000;
+
+/// JSON slice size used when a cached AST is embedded in a script block.
+const JSON_CHUNK: usize = 8 * 1024;
 
 /// `resources/webidl2/lib/webidl2.js` relative to the corpus root.
 ///
@@ -610,7 +639,10 @@ impl<'a> AstCache<'a> {
         if self.asts.contains_key(name) {
             return Ok(());
         }
-        let path = self.root.join(INTERFACE_DIRECTORY).join(format!("{name}.idl"));
+        let path = self
+            .root
+            .join(INTERFACE_DIRECTORY)
+            .join(format!("{name}.idl"));
         // A spec without a vendored `.idl` still runs: the harness reports the
         // missing fetch itself.
         let Ok(source) = fs::read_to_string(path) else {
@@ -622,9 +654,7 @@ impl<'a> AstCache<'a> {
             window.set_instruction_fuel(fuel);
             let parser = fs::read_to_string(self.root.join(PARSER_LIBRARY))
                 .map_err(|error| error.to_string())?;
-            window
-                .eval(&parser)
-                .map_err(|error| error.to_string())?;
+            window.eval(&parser).map_err(|error| error.to_string())?;
             self.window = Some(window);
         }
         let window = self.window.as_mut().ok_or("IDL parser realm missing")?;
@@ -651,11 +681,64 @@ impl<'a> AstCache<'a> {
             suffix.push_str("c[");
             suffix.push_str(&js_string_literal(name));
             suffix.push_str("]=JSON.parse(");
-            suffix.push_str(&js_string_literal(json));
+            // One literal per 8 KiB slice: the script lexer scans each slice
+            // from a fresh start, which is far cheaper than one multi-hundred
+            // kilobyte literal on the same source.
+            for (index, slice) in json.as_bytes().chunks(JSON_CHUNK).enumerate() {
+                // `.chunks` may split a UTF-8 sequence; re-align on `str`.
+                let _ = index;
+                let _ = slice;
+            }
+            let mut start = 0;
+            let mut pieces = 0;
+            while start < json.len() {
+                let mut end = (start + JSON_CHUNK).min(json.len());
+                while !json.is_char_boundary(end) {
+                    end -= 1;
+                }
+                if pieces > 0 {
+                    suffix.push('+');
+                }
+                suffix.push_str(&js_string_literal(&json[start..end]));
+                pieces += 1;
+                start = end;
+            }
             suffix.push_str(");");
         }
+        // `JSON.parse` yields plain objects, but `idlharness.js` calls
+        // `node.toJSON()` directly when it builds an `IdlInterfaceMember`
+        // (`for (var k in obj.toJSON())`), so the parse result carries the
+        // library's own `Base.prototype.toJSON` semantics: own and inherited
+        // enumerable data plus every getter, which is exactly the shape the
+        // library serializes. One field is not covered by that: `Type.subtype` is
+        // an own non-enumerable slot that `toJSON` skips, so it is copied from the
+        // `idlType` list it mirrors.
         suffix.push_str(
-            "var p=WebIDL2.parse;WebIDL2.parse=function(t,o){var n=o&&o.sourceName;             if(n&&n in c)return c[n];return p.call(WebIDL2,t,o);};})();",
+            "var NP={toJSON:function(){\
+             var j={type:this.type,name:this.name,inheritance:this.inheritance};\
+             var ks=Object.keys(this);\
+             for(var i=0;i<ks.length;i++)j[ks[i]]=this[ks[i]];\
+             return j;}};\
+             function rv(root){var st=[root];\
+             while(st.length){var n=st.pop();\
+             if(!n||typeof n!==\"object\")continue;\
+             if(Array.isArray(n)){for(var i=0;i<n.length;i++)st.push(n[i]);continue;}\
+             if(Array.isArray(n.idlType)&&!(\"subtype\" in n))\
+             Object.defineProperty(n,\"subtype\",{value:n.idlType,writable:true,enumerable:true,configurable:true});\
+             Object.setPrototypeOf(n,NP);\
+             var ks=Object.keys(n);\
+             for(var i=0;i<ks.length;i++)st.push(n[ks[i]]);}}",
+        );
+        // The UMD bundle defines `parse` with a non-configurable webpack getter, so
+        // it cannot be replaced in place. A child object shadows it instead, and
+        // the global name is repointed at that child; `validate` still inherits.
+        suffix.push_str(
+            "var p=WebIDL2.parse,W=Object.create(WebIDL2);\
+             Object.defineProperty(W,\"parse\",{value:function(t,o){\
+             var n=o&&o.sourceName;\
+             if(n&&n in c){var a=c[n];rv(a);return a;}\
+             return p.call(WebIDL2,t,o);}});\
+             Object.defineProperty(self,\"WebIDL2\",{configurable:true,value:W});})();",
         );
         suffix
     }
@@ -717,7 +800,6 @@ fn run_file(
         None
     };
     let rows = crate::wpt_dom::run_file_with_fuel(path, label, root, fuel, suffix.as_deref());
-    let _ = suffix;
     for row in rows.subtests {
         let (status, message) = classify(row.status, &row.name, &row.message, &absent);
         report.subtests.push(SubtestRow {
@@ -897,11 +979,11 @@ fn file_json(file: &FileReport) -> JsonValue {
 }
 
 #[allow(clippy::cast_precision_loss)]
-#[allow(clippy::cast_precision_loss)]
 fn json_u64_value(value: u64) -> JsonValue {
     JsonValue::Number(value as f64)
 }
 
+#[allow(clippy::cast_precision_loss)]
 fn json_u64(value: usize) -> JsonValue {
     JsonValue::Number(value as f64)
 }

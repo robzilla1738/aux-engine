@@ -1,0 +1,8 @@
+depth,element
+0,role=AXWindow title="Aux ⇄ Rune controls" children=1
+1,role=document children=3
+2,role=heading { level: 1 } title="Beta — page three" desc="Beta — page three" children=0
+2,role=button title="Fine" desc="Fine" children=0
+2,role=list children=2
+3,role=listitem children=0
+3,role=listitem children=0

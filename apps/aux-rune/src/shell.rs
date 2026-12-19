@@ -243,7 +243,7 @@ pub struct Pane {
     /// Damage carried by `bitmap`, applied on the next blit.
     bitmap_damage: Option<DamageRect>,
     /// Earliest moment the page clock may run again.
-    next_tick_us: u64,
+    next_present_us: u64,
     /// Present intervals in microseconds, for the pacing receipt.
     present_intervals: Vec<u64>,
     /// Timestamp of the previous presented frame.
@@ -677,24 +677,23 @@ impl Shell {
         let Some(pane) = self.pane(id) else {
             return (0, 0, 0, 0);
         };
-        let (p50, p99, _max) = crate::timing::percentiles(&pane.present_intervals)
-            .unwrap_or((0, 0, 0));
+        let (p50, p99, _max) =
+            crate::timing::percentiles(&pane.present_intervals).unwrap_or((0, 0, 0));
         (p50, p99, pane.dropped, pane.present_intervals.len())
     }
 
     /// Page and chrome input latency percentiles: `(p50_us, p99_us, samples)`.
     #[must_use]
     pub fn input_latency(&self) -> (u64, u64, usize) {
-        let (p50, p99, _max) = crate::timing::percentiles(&self.input_latency)
-            .unwrap_or((0, 0, 0));
+        let (p50, p99, _max) = crate::timing::percentiles(&self.input_latency).unwrap_or((0, 0, 0));
         (p50, p99, self.input_latency.len())
     }
 
     /// Chrome input latency percentiles: `(p50_us, p99_us, samples)`.
     #[must_use]
     pub fn chrome_latency(&self) -> (u64, u64, usize) {
-        let (p50, p99, _max) = crate::timing::percentiles(&self.chrome_latency)
-            .unwrap_or((0, 0, 0));
+        let (p50, p99, _max) =
+            crate::timing::percentiles(&self.chrome_latency).unwrap_or((0, 0, 0));
         (p50, p99, self.chrome_latency.len())
     }
 
@@ -722,31 +721,9 @@ impl Shell {
         self.active_pane().is_some_and(|pane| pane.can_reload)
     }
 
-    /// Debug view of what keeps the loop awake.
-    #[must_use]
-    pub fn needs_frame_parts(&self) -> (bool, usize, usize, bool) {
-        (
-            self.dirty,
-            self.effects.len(),
-            self.tabs.iter().filter(|pane| pane.paint_pending).count(),
-            self.active_pane().is_some_and(|pane| pane.animation && pane.binding.is_some()),
-        )
-    }
-
     /// Whether anything needs the loop *now*, as opposed to at the next paced tick.
     #[must_use]
     pub fn work_immediate(&self) -> bool {
-        self.dirty
-            || !self.effects.is_empty()
-            || self
-                .tabs
-                .iter()
-                .any(|pane| pane.paint_pending || pane.phase.is_recovering())
-    }
-
-    /// Whether anything needs a frame right now.
-    #[must_use]
-    pub fn needs_frame(&self) -> bool {
         self.dirty
             || !self.effects.is_empty()
             || self
@@ -799,7 +776,7 @@ impl Shell {
             bitmap: Vec::new(),
             bitmap_extent: PixelExtent::new(0, 0),
             bitmap_damage: None,
-            next_tick_us: 0,
+            next_present_us: 0,
             present_intervals: Vec::new(),
             last_present_us: None,
             skip_intervals: 2,
@@ -1206,6 +1183,10 @@ impl Shell {
         self.next_binding = self.next_binding.saturating_add(1);
         let generation = self.next_binding;
         self.slots.insert(slot, (id, generation));
+        // A fresh view needs the subtree that already exists for this document.
+        if self.pane(id).is_some_and(|pane| !pane.a11y.is_empty()) {
+            self.effects.push(Effect::A11y { tab: id });
+        }
         // Content is interactive again: hand the keyboard back unless the field wants it.
         if !self.field_focused && self.active == Some(id) {
             self.effects.push(Effect::FocusPage { tab: id });
@@ -1463,7 +1444,7 @@ impl Shell {
         }
         // Hold the frame until the next slot in the present budget; the first frame of a new
         // binding or document is presented at once so a change is never delayed by the clock.
-        if crate::timing::now_us() < pane.next_tick_us && pane.skip_intervals == 0 {
+        if crate::timing::now_us() < pane.next_present_us && pane.skip_intervals == 0 {
             return;
         }
         let (Some(view), Some(document)) = (pane.view, pane.document) else {
@@ -1533,7 +1514,7 @@ impl Shell {
                     }
                     pane.last_present_us = Some(now);
                     // Pace the next tick from this present, so the cadence is the period.
-                    pane.next_tick_us = now.saturating_add(self.pace_us);
+                    pane.next_present_us = now.saturating_add(self.pace_us);
                     pane.last_damage = Some(damage);
                     pane.bitmap = bytes;
                     pane.bitmap_extent = extent;

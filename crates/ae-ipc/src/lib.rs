@@ -12,7 +12,7 @@
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
@@ -21,6 +21,8 @@ use ae_ipc_schema::{
     KernelToRenderer, MAX_MESSAGE_BYTES, RendererToKernel, WireError, decode_kernel_message,
     decode_renderer_message, encode_kernel_message, encode_renderer_message,
 };
+
+pub mod shm;
 
 /// Environment variable naming the inherited IPC socket descriptor in child processes.
 pub const INHERITED_IPC_ENV: &str = "AE_IPC_FD";
@@ -103,6 +105,8 @@ impl From<WireError> for IpcError {
 #[derive(Debug)]
 struct Wire {
     stream: UnixStream,
+    /// Descriptors received with the last frames, oldest first.
+    fds: VecDeque<std::os::fd::OwnedFd>,
     buffered: Vec<u8>,
     /// Offset of the first byte of the next frame header. Everything before it
     /// has already been returned to the caller.
@@ -113,6 +117,7 @@ impl Wire {
     fn new(stream: UnixStream) -> Self {
         Self {
             stream,
+            fds: VecDeque::new(),
             buffered: Vec::new(),
             consumed: 0,
         }
@@ -127,6 +132,35 @@ impl Wire {
     fn set_read_deadline(&self, deadline: Option<Duration>) -> Result<(), IpcError> {
         self.stream.set_read_timeout(deadline)?;
         Ok(())
+    }
+
+    fn push_fd(&mut self, raw: std::os::fd::RawFd) {
+        // SAFETY: `recvmsg` returned `raw` as a fresh descriptor owned by us, and
+        // nothing else in this process holds it.
+        #[allow(unsafe_code)]
+        let owned = unsafe { OwnedFd::from_raw_fd(raw) };
+        self.fds.push_back(owned);
+    }
+
+    fn take_fd(&mut self) -> Option<std::os::fd::OwnedFd> {
+        self.fds.pop_front()
+    }
+
+    /// Writes `payload` with `fd` attached.
+    fn write_frame_with_fd(
+        &mut self,
+        payload: &[u8],
+        fd: std::os::fd::RawFd,
+    ) -> Result<(), IpcError> {
+        if payload.len() > MAX_MESSAGE_BYTES {
+            return Err(IpcError::Wire(WireError::FrameTooLarge));
+        }
+        let len =
+            u32::try_from(payload.len()).map_err(|_| IpcError::Wire(WireError::FrameTooLarge))?;
+        let mut framed = Vec::with_capacity(payload.len() + 4);
+        framed.extend_from_slice(&len.to_le_bytes());
+        framed.extend_from_slice(payload);
+        crate::shm::send_fd(&self.stream, &framed, fd)
     }
 
     fn write_frame(&mut self, payload: &[u8]) -> Result<(), IpcError> {
@@ -203,18 +237,22 @@ impl Wire {
             // boxed, and one allocation per wakeup is cheaper than a 64 KiB
             // stack frame.
             let mut chunk = vec![0_u8; READ_CHUNK];
-            match self.stream.read(&mut chunk) {
-                Ok(0) => return Err(IpcError::Closed),
-                Ok(count) => match chunk.get(..count) {
-                    Some(bytes) => {
-                        self.buffered.extend_from_slice(bytes);
+            match crate::shm::recv_fd(&self.stream, &mut chunk) {
+                Ok((count, fd)) => {
+                    if let Some(fd) = fd {
+                        self.push_fd(fd);
                     }
-                    None => return Err(IpcError::Closed),
-                },
-                Err(err) => {
-                    let error = IpcError::from(err);
-                    return Err(error);
+                    if count == 0 {
+                        return Err(IpcError::Closed);
+                    }
+                    match chunk.get(..count) {
+                        Some(bytes) => {
+                            self.buffered.extend_from_slice(bytes);
+                        }
+                        None => return Err(IpcError::Closed),
+                    }
                 }
+                Err(err) => return Err(err),
             }
         }
     }
@@ -265,6 +303,19 @@ impl KernelChannel {
     /// Returns [`IpcError::Io`] if the OS rejects the socket option.
     pub fn set_deadline(&self, deadline: Option<Duration>) -> Result<(), IpcError> {
         self.wire.set_deadline(deadline)
+    }
+
+    /// Sends a typed [`KernelToRenderer`] message with `fd` attached.
+    ///
+    /// # Errors
+    /// Returns [`IpcError`] on encoding or socket write failure.
+    pub fn send_with_fd(
+        &mut self,
+        msg: &KernelToRenderer,
+        fd: std::os::fd::RawFd,
+    ) -> Result<(), IpcError> {
+        let payload = encode_kernel_message(msg)?;
+        self.wire.write_frame_with_fd(&payload, fd)
     }
 
     /// Sends a typed [`KernelToRenderer`] message.
@@ -353,6 +404,11 @@ impl RendererChannel {
     pub fn recv(&mut self) -> Result<KernelToRenderer, IpcError> {
         let payload = self.wire.read_frame(None)?;
         Ok(decode_kernel_message(&payload)?)
+    }
+
+    /// Takes the oldest descriptor received with a frame.
+    pub fn take_fd(&mut self) -> Option<std::os::fd::OwnedFd> {
+        self.wire.take_fd()
     }
 
     /// Sends an already-encoded frame (used when the wire version is chosen at

@@ -366,6 +366,32 @@ impl SurfaceTable {
         Ok(self.mint(descriptor, SurfaceState::Active))
     }
 
+    /// Binds unconditionally for a recovered view.
+    ///
+    /// Unlike [`Self::attach`]-style binding this accepts every non-revoked state,
+    /// keeps the last descriptor on failure, and always mints a generation so
+    /// frames from before a recovery are stale.
+    ///
+    /// # Errors
+    /// [`SurfaceReject::Revoked`] after destroy, plus descriptor validation.
+    ///
+    /// `stay_suspended` keeps a previously suspended surface asleep after the
+    /// rebind, so recovery does not silently resume a background tab.
+    pub fn rebind(
+        &mut self,
+        descriptor: SurfaceDescriptor,
+        stay_suspended: bool,
+    ) -> Result<SurfaceGeneration, SurfaceReject> {
+        self.ensure_live()?;
+        descriptor.validate()?;
+        let state = if stay_suspended {
+            SurfaceState::Suspended
+        } else {
+            SurfaceState::Active
+        };
+        Ok(self.mint(descriptor, state))
+    }
+
     /// Drops the native surface. The binding is retained for diagnostics but
     /// mints nothing; the next attach must be a [`Self::bind`].
     ///

@@ -54,3 +54,14 @@ append-only and monotonic within a file.
 - A frame is only "presented" when the presentation call returned; a submitted
   frame is `frame_produced`.
 - `Q` re-derives every headline number from the JSONL, not from report prose.
+
+## Additions after the freeze (additive only, `schema` unchanged)
+
+- `stale_input` — a command (`Eval`, `HitTest`, `Pointer`, `Key`, `Ime`, …)
+  refused because the caller's generation was retired. Kept apart from
+  `frame_rejected`: a stale *frame* is a missed presentation, a stale *command* is
+  a refused interaction, and collapsing them hid which side regressed.
+- Counter `stale_inputs` in the final `counters` line, separate from
+  `frame_misses` for the same reason.
+
+Neither changes an existing key or kind, so `@1` consumers keep working.

@@ -501,6 +501,12 @@ impl Attachment {
         unsafe { page_view::blit(self.view, bytes, extent, damage) };
     }
 
+    /// Re-publishes the accessibility subtree on the view and its ancestors.
+    pub fn publish_a11y(&self) {
+        // SAFETY: `view` is live for `self` and we are on the AppKit main thread.
+        unsafe { page_view::publish_a11y(self.view) };
+    }
+
     /// Installs the accessibility children for the pane.
     pub fn set_a11y(&self, handles: &[ae_embed::host::AccessibleHandle]) {
         // SAFETY: `view` is live for `self` and we are on the AppKit main thread.

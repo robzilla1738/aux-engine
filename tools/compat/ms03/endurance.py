@@ -123,7 +123,12 @@ def tree_rss_kb(pid: int) -> tuple[int, int]:
 
 
 def _read_host_events(path: Path) -> list[dict[str, Any]]:
-    """Reads the host `aux-engine/trace@1` stream into ordered dicts."""
+    """Reads the host `aux-engine/trace@1` stream into ordered dicts.
+
+    The shell writes its own kind names (`nav_commit`, `frame_present`, …). The
+    gate counts and checks the frozen names (`nav_committed`, `nav_started`), so
+    every line goes through the same translator `replay` uses.
+    """
     events: list[dict[str, Any]] = []
     if not path.is_file():
         return events
@@ -131,9 +136,15 @@ def _read_host_events(path: Path) -> list[dict[str, Any]]:
         if not raw.strip():
             continue
         try:
-            events.append(json.loads(raw))
+            event = json.loads(raw)
         except json.JSONDecodeError:
             continue
+        translated = replay.translate(event)
+        if not translated:
+            events.append(event)
+            continue
+        for _, kind, fields in translated:
+            events.append({**event, **fields, "kind": kind})
     return events
 
 

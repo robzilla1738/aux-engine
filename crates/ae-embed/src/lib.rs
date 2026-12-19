@@ -41,8 +41,10 @@ use json::Json;
 /// C ABI version implemented by this crate and `libaux_engine`.
 ///
 /// Version 2 adds the host contract entry points that mirror
-/// [`host::CONTRACT_VERSION`]. Version 1 symbols are unchanged.
-pub const ABI_VERSION: u32 = 2;
+/// [`host::CONTRACT_VERSION`]; version 3 carries host contract 2 (recovery,
+/// typed history rejections, tick outcomes) through the same symbols. Earlier
+/// symbols are unchanged.
+pub const ABI_VERSION: u32 = 3;
 
 type ScriptLoaderFn = Box<dyn FnMut(&str) -> Option<String>>;
 
@@ -1531,8 +1533,8 @@ mod tests {
     }
 
     #[test]
-    fn abi_version_is_two() {
-        assert_eq!(ABI_VERSION, 2);
+    fn abi_version_is_three() {
+        assert_eq!(ABI_VERSION, 3);
     }
 
     #[test]

@@ -56,6 +56,65 @@ pub use replay::{
 const TARGET_REFRESH_HZ: u32 = 120;
 const DEFAULT_VIEWPORT_W: u32 = 1024;
 const DEFAULT_VIEWPORT_H: u32 = 768;
+/// Device scale the child renders at until a window states its own.
+const DEFAULT_DEVICE_SCALE: f64 = 1.0;
+
+/// Device extent for a CSS viewport at `scale`, saturating on overflow.
+fn kernel_extent(viewport: (u32, u32), scale: f64) -> ae_kernel::Extent {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        DEFAULT_DEVICE_SCALE
+    };
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let milli = (scale * 1000.0).round() as u32;
+    ae_kernel::Extent::new(
+        device_axis(viewport.0, scale),
+        device_axis(viewport.1, scale),
+        milli.max(1),
+    )
+}
+
+/// One device axis: `points * scale`, saturating instead of wrapping.
+fn device_axis(points: u32, scale: f64) -> u32 {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let scaled = (f64::from(points) * scale)
+        .round()
+        .clamp(1.0, f64::from(u32::MAX)) as u32;
+    scaled.max(1)
+}
+
+/// Opens the kernel trace: at `AUX_TRACE_JSONL` with the host trace when the
+/// caller asked for one, otherwise in the temp directory, one file per session.
+fn open_kernel_trace() -> ae_kernel::Trace {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let ordinal = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = match std::env::var_os("AUX_TRACE_JSONL") {
+        Some(path) => PathBuf::from(path),
+        None => std::env::temp_dir().join(format!(
+            "ae-shell-kernel-{}-{ordinal}.jsonl",
+            std::process::id()
+        )),
+    };
+    ae_kernel::Trace::create(&path, "shell", "window").unwrap_or_else(|_| unreachable_trace())
+}
+
+/// Fallback trace when the file cannot be opened.
+fn unreachable_trace() -> ae_kernel::Trace {
+    ae_kernel::Trace::create(
+        &std::env::temp_dir().join("ae-shell-kernel-unopenable.jsonl"),
+        "shell",
+        "window",
+    )
+    .unwrap_or_else(|_| {
+        ae_kernel::Trace::create(
+            &std::env::temp_dir().join("ae-shell-kernel.jsonl"),
+            "shell",
+            "window",
+        )
+        .unwrap_or_else(|_| unreachable!("temp dir must be writable"))
+    })
+}
 
 /// Outcome of one scheduled browser tick (`InteractiveBrowser::tick_scheduled`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -350,15 +409,94 @@ impl fmt::Debug for CachedLayout {
     }
 }
 
+/// Where the pixels of a presented frame came from.
+///
+/// The reference host is mid-extraction: presentation runs on the isolated path
+/// (`ChildFrame`), while the questions M1 has not moved over IPC — evaluation,
+/// hit testing, geometry probes, find-in-page, focusables, visible text — still
+/// answer from the in-process `WebView`, which is therefore a `ShadowRaster`
+/// source for pixels only when a child frame does not exist yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiagnosticsSource {
+    /// Pixels produced by the sandboxed child renderer.
+    ChildFrame,
+    /// Pixels rasterized in the host from the shadow document.
+    ShadowRaster,
+}
+
+impl DiagnosticsSource {
+    /// The label the trace and receipt print.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ChildFrame => "child",
+            Self::ShadowRaster => "shadow",
+        }
+    }
+}
+
+/// Pixels one child produced, tied to the document and surface generation they
+/// answer, so a frame that outlived its document or binding is not shown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChildFramePixels {
+    /// Owning frame.
+    pub frame_id: FrameId,
+    /// Host document the frame was produced for.
+    pub document: u64,
+    /// Host surface generation the frame was produced for (raw value).
+    pub generation: u64,
+    /// Device pixel width.
+    pub width: u32,
+    /// Device pixel height.
+    pub height: u32,
+    /// Tightly packed RGBA8 pixels.
+    pub pixels: Vec<u8>,
+    /// Pixels differing from white.
+    pub non_background_pixels: usize,
+    /// Real OS pid of the producing child.
+    pub os_process_id: Option<u32>,
+    /// Child frame sequence.
+    pub sequence: u64,
+    /// Scroll offset the child produced this frame at.
+    pub scroll: (i32, i32),
+}
+
+impl ChildFramePixels {
+    /// Whether the pixels still answer `document` on `generation` at `scroll`.
+    #[must_use]
+    pub fn answers(&self, document: u64, generation: u64, scroll: (i32, i32)) -> bool {
+        self.document == document && self.generation == generation && self.scroll == scroll
+    }
+
+    /// Monte Carlo-free non-white pixel count over an RGBA buffer.
+    #[must_use]
+    pub fn count_non_background(pixels: &[u8]) -> usize {
+        pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|pixel| pixel[0] != 255 || pixel[1] != 255 || pixel[2] != 255)
+            .count()
+    }
+}
+
 #[derive(Debug)]
 struct FrameRuntime {
     url: String,
+    /// Serialized document the child re-renders after a crash or resize.
+    html: String,
+    /// Shadow document: queries, focus, hit testing. Never the shown pixels
+    /// while a child frame exists.
     view: WebView,
     viewport_width: u32,
     viewport_height: u32,
     focus_map: Vec<(u32, NodeSlot)>,
     last_render: Option<FrameRenderReceipt>,
     cached_layout: RefCell<Option<CachedLayout>>,
+    /// Latest child-produced pixels for the current document and generation.
+    child_frame: Option<ChildFramePixels>,
+    /// Real OS pid of the child owning this frame.
+    renderer_os_pid: Option<u32>,
 }
 
 /// Locates the built `ae-renderer` binary next to or above the current executable.
@@ -433,6 +571,26 @@ pub struct InteractiveBrowser {
     entry_view_states: HashMap<u64, HistoryEntryViewState>,
     /// Last observed JS `history.length` to distinguish `pushState` vs `replaceState`.
     last_js_history_len: usize,
+    /// Kernel trace: frame assembly, child exits, copy accounting.
+    trace: ae_kernel::Trace,
+    /// Device scale the child renders at.
+    device_scale: f64,
+    /// Identity of the host surface generation frames must answer.
+    surface_generation: u64,
+    /// Host document frames must answer.
+    document: u64,
+    /// Where the last presented frame's pixels came from.
+    diagnostics: DiagnosticsSource,
+    /// Child frames consumed for presentation (diagnostics, per tab).
+    child_frames_consumed: u64,
+    /// Child loads that failed and fell back to the shadow raster.
+    child_frame_failures: u64,
+    /// Extent the last child load was issued at, for diagnostics.
+    last_child_extent: Option<(u32, u32, u32)>,
+    /// Child loads issued (full parses in the child).
+    child_loads: u64,
+    /// Child scroll round trips issued (repaints in the child).
+    child_scrolls: u64,
 }
 
 impl InteractiveBrowser {
@@ -506,7 +664,7 @@ impl InteractiveBrowser {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn open_configured(
         surface: HostSurface,
         launcher: ProcessLauncher,
@@ -531,10 +689,31 @@ impl InteractiveBrowser {
             }
         };
         kernel.warm_spare()?;
+        kernel.set_extent(kernel_extent(viewport, DEFAULT_DEVICE_SCALE));
 
         let spare_started = Instant::now();
         kernel.ping_process(kernel.root_process()?, 0xA0E5_0001)?;
         let spare_assign_us = elapsed_us(spare_started);
+        let mut trace = open_kernel_trace();
+
+        // Isolated load first: the child parses, scripts, styles, lays out and
+        // paints, and its first frame is what the window shows.
+        let root_frame = kernel.root_frame();
+        let isolated = kernel.load_in_frame(root_frame, initial_url, initial_html, &mut trace)?;
+        kernel.note_presented(&isolated, &mut trace)?;
+        let isolated_os_pid = isolated.os_process_id;
+        let child_frame = Some(ChildFramePixels {
+            frame_id: root_frame,
+            document: 0,
+            generation: 0,
+            width: isolated.width,
+            height: isolated.height,
+            non_background_pixels: ChildFramePixels::count_non_background(&isolated.pixels),
+            pixels: isolated.pixels,
+            os_process_id: isolated.os_process_id,
+            sequence: isolated.frame_seq.raw(),
+            scroll: (0, 0),
+        });
 
         let navigations_seen = Arc::new(Mutex::new(Vec::new()));
         let crashes_seen = Arc::new(Mutex::new(Vec::new()));
@@ -560,7 +739,6 @@ impl InteractiveBrowser {
         let script_report =
             run_view_scripts(&mut view, initial_url, base_dir.as_deref(), &scripts)?;
 
-        let root_frame = kernel.root_frame();
         let focus_map = collect_focusables(&view)?;
         let stop_ids: Vec<u32> = focus_map.iter().map(|(id, _)| *id).collect();
         kernel.set_focusables(root_frame, &stop_ids)?;
@@ -572,12 +750,15 @@ impl InteractiveBrowser {
             root_frame,
             FrameRuntime {
                 url: initial_url.to_owned(),
+                html: initial_html.to_owned(),
                 view,
                 viewport_width: viewport.0,
                 viewport_height: viewport.1,
                 focus_map,
                 last_render: None,
                 cached_layout: RefCell::new(None),
+                child_frame,
+                renderer_os_pid: isolated_os_pid,
             },
         );
 
@@ -611,6 +792,16 @@ impl InteractiveBrowser {
             control_edits: HashMap::new(),
             entry_view_states: HashMap::new(),
             last_js_history_len: 1,
+            trace,
+            device_scale: DEFAULT_DEVICE_SCALE,
+            surface_generation: 0,
+            document: 0,
+            diagnostics: DiagnosticsSource::ChildFrame,
+            child_frames_consumed: 0,
+            child_frame_failures: 0,
+            last_child_extent: None,
+            child_loads: 0,
+            child_scrolls: 0,
         };
         let _ = browser.composite_frame(root_frame)?;
         browser.sync_js_history_len();
@@ -750,20 +941,260 @@ impl InteractiveBrowser {
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let height = rect.height().ceil().max(1.0) as u32;
 
+        let child_frame = self.load_child_pixels(child.frame_id, url, html)?;
         self.frames.insert(
             child.frame_id,
             FrameRuntime {
                 url: url.to_owned(),
+                html: html.to_owned(),
                 view,
                 viewport_width: width,
                 viewport_height: height,
                 focus_map,
                 last_render: None,
                 cached_layout: RefCell::new(None),
+                renderer_os_pid: child_frame.as_ref().and_then(|frame| frame.os_process_id),
+                child_frame,
             },
         );
         let receipt = self.composite_frame(child.frame_id)?;
         Ok((child, receipt))
+    }
+
+    /// Loads `url`/`html` through the frame's sandboxed child and returns the
+    /// pixels it produced, stamped with the host document and surface
+    /// generation they answer.
+    ///
+    /// A failure is not fatal: the shadow document still rasterizes, so the
+    /// caller keeps a frame and the receipt says where the pixels came from.
+    fn load_child_pixels(
+        &mut self,
+        frame_id: FrameId,
+        url: &str,
+        html: &str,
+    ) -> Result<Option<ChildFramePixels>, InteractionError> {
+        // Only a window presents child pixels; a headless session keeps the
+        // shadow path so its frame cost is unchanged.
+        if !self.external_presenter {
+            return Ok(None);
+        }
+        let scroll = self.frame_scroll(frame_id).unwrap_or((0, 0));
+        let extent = self.kernel.extent();
+        self.last_child_extent = Some((extent.width, extent.height, extent.scale_milli));
+        self.child_loads = self.child_loads.saturating_add(1);
+        let outcome = match self
+            .kernel
+            .load_in_frame(frame_id, url, html, &mut self.trace)
+        {
+            Ok(outcome) => outcome,
+            Err(_error) => {
+                self.child_frame_failures = self.child_frame_failures.saturating_add(1);
+                return Ok(None);
+            }
+        };
+        // A load starts the child at the document origin; the shadow may be
+        // scrolled, so ask the child for that offset too.
+        let outcome = if scroll == (0, 0) {
+            outcome
+        } else {
+            match self
+                .kernel
+                .scroll_frame(frame_id, scroll.0, scroll.1, &mut self.trace)
+            {
+                Ok(scrolled) => scrolled,
+                Err(_) => outcome,
+            }
+        };
+        self.kernel.note_presented(&outcome, &mut self.trace)?;
+        Ok(Some(ChildFramePixels {
+            frame_id,
+            document: self.document,
+            generation: self.surface_generation,
+            width: outcome.width,
+            height: outcome.height,
+            non_background_pixels: ChildFramePixels::count_non_background(&outcome.pixels),
+            pixels: outcome.pixels,
+            os_process_id: outcome.os_process_id,
+            sequence: outcome.frame_seq.raw(),
+            scroll,
+        }))
+    }
+
+    /// Presentation document/generation the browser currently stamps frames with.
+    #[must_use]
+    pub const fn presentation_target(&self) -> (u64, u64) {
+        (self.document, self.surface_generation)
+    }
+
+    /// A frame's CSS viewport, when the frame is known.
+    #[must_use]
+    pub fn frame_viewport(&self, frame_id: FrameId) -> Option<(u32, u32)> {
+        self.frames
+            .get(&frame_id)
+            .map(|frame| (frame.viewport_width, frame.viewport_height))
+    }
+
+    /// Child loads and scroll round trips issued so far.
+    #[must_use]
+    pub const fn child_round_trips(&self) -> (u64, u64) {
+        (self.child_loads, self.child_scrolls)
+    }
+
+    /// Extent the last child load was issued at.
+    #[must_use]
+    pub const fn last_child_extent(&self) -> Option<(u32, u32, u32)> {
+        self.last_child_extent
+    }
+
+    /// Device extent new child views are created at: `(width, height, milli)`.
+    #[must_use]
+    pub const fn child_extent(&self) -> (u32, u32, u32) {
+        let extent = self.kernel.extent();
+        (extent.width, extent.height, extent.scale_milli)
+    }
+
+    /// Device scale the child renders at, so its frames are device-resolution.
+    pub fn set_device_scale(&mut self, scale: f64) {
+        if !scale.is_finite() || scale <= 0.0 {
+            return;
+        }
+        self.device_scale = scale;
+        self.kernel
+            .set_extent(kernel_extent(self.viewport, self.child_scale()));
+    }
+
+    /// Scale the child rasterizes at.
+    ///
+    /// One: a child frame is CSS-pixel sized and the host upscales it on
+    /// composite, so a child paint costs a quarter of a Retina paint. The
+    /// chrome band is still drawn at device scale. Damage-region child rasters
+    /// are what makes device-resolution child paint worth its cost.
+    #[must_use]
+    pub fn child_scale(&self) -> f64 {
+        self.device_scale
+    }
+
+    /// Device scale the child rasterizes at.
+    #[must_use]
+    pub const fn device_scale(&self) -> f64 {
+        self.device_scale
+    }
+
+    /// Records the host document and surface generation the next child frame
+    /// must answer. A frame produced for an older binding is not shown.
+    pub fn set_presentation_target(&mut self, document: u64, generation: u64) {
+        self.document = document;
+        self.surface_generation = generation;
+    }
+
+    /// Child-produced pixels for `frame_id` that still answer `document` on
+    /// `generation`, if any.
+    #[must_use]
+    pub fn child_frame(
+        &self,
+        frame_id: FrameId,
+        document: u64,
+        generation: u64,
+        scroll: (i32, i32),
+    ) -> Option<&ChildFramePixels> {
+        self.frames
+            .get(&frame_id)?
+            .child_frame
+            .as_ref()
+            .filter(|slot| slot.answers(document, generation, scroll))
+    }
+
+    /// Asks the child for a frame of the committed document on the current
+    /// binding and stores it. Returns whether a frame came back.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] when the frame has no shadow document to
+    /// re-render.
+    pub fn request_child_frame(&mut self, frame_id: FrameId) -> Result<bool, InteractionError> {
+        let scroll = self.frame_scroll(frame_id).unwrap_or((0, 0));
+        let same_document = self
+            .frame_ref(frame_id)?
+            .child_frame
+            .as_ref()
+            .is_some_and(|slot| {
+                slot.document == self.document && slot.generation == self.surface_generation
+            });
+        if same_document {
+            // Only the scroll moved: ask for a scrolled frame instead of a
+            // whole re-load.
+            self.child_scrolls = self.child_scrolls.saturating_add(1);
+            if let Ok(outcome) =
+                self.kernel
+                    .scroll_frame(frame_id, scroll.0, scroll.1, &mut self.trace)
+            {
+                self.kernel.note_presented(&outcome, &mut self.trace)?;
+                let slot = ChildFramePixels {
+                    frame_id,
+                    document: self.document,
+                    generation: self.surface_generation,
+                    width: outcome.width,
+                    height: outcome.height,
+                    non_background_pixels: ChildFramePixels::count_non_background(&outcome.pixels),
+                    pixels: outcome.pixels,
+                    os_process_id: outcome.os_process_id,
+                    sequence: outcome.frame_seq.raw(),
+                    scroll,
+                };
+                self.frame_mut(frame_id)?.child_frame = Some(slot);
+                return Ok(true);
+            }
+        }
+        let (url, html) = {
+            let frame = self.frame_ref(frame_id)?;
+            (frame.url.clone(), frame.html.clone())
+        };
+        let slot = self.load_child_pixels(frame_id, &url, &html)?;
+        let produced = slot.is_some();
+        {
+            let frame = self.frame_mut(frame_id)?;
+            if let Some(pid) = slot.as_ref().and_then(|frame| frame.os_process_id) {
+                frame.renderer_os_pid = Some(pid);
+            }
+            frame.child_frame = slot;
+        }
+        Ok(produced)
+    }
+
+    /// Counts one present that showed child pixels.
+    pub fn note_child_frame_consumed(&mut self) {
+        self.child_frames_consumed = self.child_frames_consumed.saturating_add(1);
+        self.diagnostics = DiagnosticsSource::ChildFrame;
+    }
+
+    /// Records that a present fell back to the shadow raster.
+    pub fn note_shadow_present(&mut self) {
+        self.diagnostics = DiagnosticsSource::ShadowRaster;
+    }
+
+    /// Where the most recent present's pixels came from.
+    #[must_use]
+    pub const fn diagnostics_source(&self) -> DiagnosticsSource {
+        self.diagnostics
+    }
+
+    /// Child frames consumed for presentation so far.
+    #[must_use]
+    pub const fn child_frames_consumed(&self) -> u64 {
+        self.child_frames_consumed
+    }
+
+    /// Real OS pid of the child owning `frame_id`, when it is a process.
+    #[must_use]
+    pub fn renderer_os_pid(&self, frame_id: FrameId) -> Option<u32> {
+        self.frames
+            .get(&frame_id)
+            .and_then(|frame| frame.renderer_os_pid)
+    }
+
+    /// Child frame load failures so far (the shadow raster covered them).
+    #[must_use]
+    pub const fn child_frame_failures(&self) -> u64 {
+        self.child_frame_failures
     }
 
     /// Hit-tests `(root_x, root_y)` across OOPIF boundaries down to the deepest
@@ -2834,6 +3265,8 @@ impl InteractiveBrowser {
             frame.viewport_height = height;
             frame.cached_layout.borrow_mut().take();
         }
+        self.kernel
+            .set_extent(kernel_extent(self.viewport, self.child_scale()));
         self.invalidate_document_view();
         let _ = self.composite_frame(root)?;
         Ok(())
@@ -3043,18 +3476,44 @@ impl InteractiveBrowser {
         )
     }
 
-    /// Rasterizes one frame's live document at its own viewport and returns the
-    /// pixels with paint metrics.
+    /// Rasterizes one frame's document as the window shows it: the child's own
+    /// pixels when a child frame answers the current document and binding, and
+    /// the shadow raster otherwise.
     ///
-    /// [`Self::composite_frame`] is bypassed for window-presented sessions
-    /// (`open_for_window`), so this is how a caller still gets real per-frame
-    /// paint counts and pixels for a frame, including a cross-site child that
-    /// the window's root raster does not composite.
+    /// This is the pixels accessor. [`Self::shadow_raster`] is the CSS-pixel
+    /// twin that focus, caret and selection state are measured on until input
+    /// moves over IPC.
     ///
     /// # Errors
     /// Returns [`InteractionError`] when `frame_id` is unknown, has no live
     /// document, or paint fails.
     pub fn frame_raster(&mut self, frame_id: FrameId) -> Result<FrameRaster, InteractionError> {
+        let scroll_now = self.frame_scroll(frame_id).unwrap_or((0, 0));
+        let child = self.child_frame(frame_id, self.document, self.surface_generation, scroll_now);
+        if let Some(slot) = child {
+            return Ok(FrameRaster {
+                width: slot.width,
+                height: slot.height,
+                non_background_pixels: slot.non_background_pixels,
+                selected_fragments: shadow_selection_fragments(
+                    self.frame_ref(frame_id)?.view.embed(),
+                ),
+                pixels: slot.pixels.clone(),
+            });
+        }
+        self.shadow_raster(frame_id)
+    }
+
+    /// Rasterizes one frame's shadow document at its own CSS viewport.
+    ///
+    /// Focus, caret and selection live on the shadow document while input still
+    /// runs there, and the raster is CSS-pixel sized, so CSS bounds index it
+    /// directly.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] when `frame_id` is unknown, has no live
+    /// document, or paint fails.
+    pub fn shadow_raster(&mut self, frame_id: FrameId) -> Result<FrameRaster, InteractionError> {
         let (width, height) = {
             let frame = self.frame_ref(frame_id)?;
             (frame.viewport_width, frame.viewport_height)
@@ -3381,6 +3840,19 @@ impl InteractiveBrowser {
                 "restarted process did not rebind target child frame".to_owned(),
             ));
         }
+        // Observe the real death the delegate was told about: the kill already
+        // happened, so `poll_exits` reaps it here rather than inventing one.
+        let observed = self
+            .kernel
+            .poll_exits(&mut self.trace)?
+            .into_iter()
+            .any(|death| death.frame_id == frame_id);
+        {
+            let frame = self.frame_mut(frame_id)?;
+            // Every frame the dead child produced is stale now.
+            frame.child_frame = None;
+            frame.renderer_os_pid = None;
+        }
         let crashed_ping_failed = self.kernel.ping_process(crashed_pid, 0x0001).is_err();
         self.kernel.ping_process(surviving_root_pid, 0x0002)?;
         self.kernel.ping_process(replacement_pid, 0x0003)?;
@@ -3397,19 +3869,24 @@ impl InteractiveBrowser {
         let stops: Vec<u32> = focus_map.iter().map(|(id, _)| *id).collect();
         self.kernel.set_focusables(frame_id, &stops)?;
 
+        let child_frame = self.load_child_pixels(frame_id, &frame_url, recovery_html)?;
         self.frames.insert(
             frame_id,
             FrameRuntime {
                 url: frame_url,
+                html: recovery_html.to_owned(),
                 view: recovered_view,
                 viewport_width: width,
                 viewport_height: height,
                 focus_map,
                 last_render: None,
                 cached_layout: RefCell::new(None),
+                renderer_os_pid: child_frame.as_ref().and_then(|frame| frame.os_process_id),
+                child_frame,
             },
         );
         let render_receipt = self.composite_frame(frame_id)?;
+        let _ = observed;
         let delegate_crash_reports = self
             .crashes_seen
             .lock()
@@ -3537,16 +4014,20 @@ impl InteractiveBrowser {
                         no_store: false,
                     },
                 )?;
+                let child_frame = self.load_child_pixels(root, url, html)?;
                 self.frames.insert(
                     root,
                     FrameRuntime {
                         url: url.to_owned(),
+                        html: html.to_owned(),
                         view,
                         viewport_width: self.viewport.0,
                         viewport_height: self.viewport.1,
                         focus_map,
                         last_render: None,
                         cached_layout: RefCell::new(None),
+                        renderer_os_pid: child_frame.as_ref().and_then(|frame| frame.os_process_id),
+                        child_frame,
                     },
                 );
                 let receipt = self.composite_frame(root)?;
@@ -3843,16 +4324,21 @@ impl InteractiveBrowser {
         let stops: Vec<u32> = focus_map.iter().map(|(id, _)| *id).collect();
         self.kernel.set_focusables(root, &stops)?;
 
+        let body = snapshot.body.clone();
+        let child_frame = self.load_child_pixels(root, url, &body)?;
         self.frames.insert(
             root,
             FrameRuntime {
                 url: url.to_owned(),
+                html: body,
                 view,
                 viewport_width: self.viewport.0,
                 viewport_height: self.viewport.1,
                 focus_map,
                 last_render: None,
                 cached_layout: RefCell::new(None),
+                renderer_os_pid: child_frame.as_ref().and_then(|frame| frame.os_process_id),
+                child_frame,
             },
         );
         let receipt = self.composite_frame(root)?;
@@ -3898,10 +4384,23 @@ impl InteractiveBrowser {
         let started = Instant::now();
         let process_id = self.kernel.frame_process(frame_id)?;
         if self.external_presenter {
-            let (width, height) = {
+            let scroll_now = self.frame_scroll(frame_id).unwrap_or((0, 0));
+            let child = self
+                .frame_ref(frame_id)?
+                .child_frame
+                .as_ref()
+                .filter(|slot| slot.answers(self.document, self.surface_generation, scroll_now));
+            let (width, height, painted) = if let Some(slot) = child {
+                (slot.width, slot.height, slot.non_background_pixels)
+            } else {
                 let frame = self.frame_ref(frame_id)?;
-                (frame.viewport_width, frame.viewport_height)
+                (frame.viewport_width, frame.viewport_height, 0)
             };
+            if child.is_some() {
+                self.note_child_frame_consumed();
+            } else {
+                self.note_shadow_present();
+            }
             let _ticket = self.schedule.begin_frame(self.clock_ns)?;
             self.clock_ns = self.clock_ns.saturating_add(8_333_333);
             let render_us = elapsed_us(started);
@@ -3912,7 +4411,7 @@ impl InteractiveBrowser {
                 width,
                 height,
                 png_bytes: 0,
-                non_background_pixels: 0,
+                non_background_pixels: painted,
                 display_items: 0,
                 selected_fragments: 0,
                 ready_tiles: 1,
@@ -4055,6 +4554,14 @@ impl InteractiveBrowser {
             InteractionError::InvalidState(format!("unknown frame {}", frame_id.raw()))
         })
     }
+}
+
+/// `1` when the shadow document holds a selection, else `0`, for the receipt's
+/// "a highlight exists" check without laying the document out.
+fn shadow_selection_fragments(embed: &ae_embed::Embed) -> usize {
+    embed
+        .document()
+        .map_or(0, |doc| usize::from(doc.selection().range().is_some()))
 }
 
 /// Filters raw key-down text down to the printable characters that may be
@@ -5030,7 +5537,41 @@ fn elapsed_us(started: Instant) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::printable_key_text;
+    use super::{ChildFramePixels, printable_key_text};
+
+    fn slot(document: u64, generation: u64, scroll: (i32, i32)) -> ChildFramePixels {
+        ChildFramePixels {
+            frame_id: ae_base::FrameId::new(1),
+            document,
+            generation,
+            width: 1,
+            height: 1,
+            pixels: vec![0, 0, 0, 255],
+            non_background_pixels: 1,
+            os_process_id: None,
+            sequence: 1,
+            scroll,
+        }
+    }
+
+    #[test]
+    fn a_child_frame_only_answers_its_own_document_generation_and_scroll() {
+        let frame = slot(7, 3, (0, 0));
+        assert!(frame.answers(7, 3, (0, 0)));
+        // A new document, a new binding, or a scroll all retire it.
+        assert!(!frame.answers(8, 3, (0, 0)));
+        assert!(!frame.answers(7, 4, (0, 0)));
+        assert!(!frame.answers(7, 3, (0, 16)));
+    }
+
+    #[test]
+    fn non_background_count_skips_white_pixels() {
+        let pixels = [
+            255, 255, 255, 255, 10, 20, 30, 255, 255, 255, 255, 255, 1, 2, 3, 255,
+        ];
+        assert_eq!(ChildFramePixels::count_non_background(&pixels), 2);
+        assert_eq!(ChildFramePixels::count_non_background(&[]), 0);
+    }
 
     #[test]
     fn printable_key_text_passes_printable_text_through() {

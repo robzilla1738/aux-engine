@@ -1,3 +1,6 @@
+// Diagnostics under construction still print to stderr.
+#![allow(clippy::print_stderr)]
+
 //! Guarded Tier 1 region entry, safepoint snapshots, and Tier 0 deopt resume.
 //!
 //! Spec: SPEC.md §14 (four-tier pipeline, bidirectional OSR/deopt).
@@ -329,6 +332,16 @@ pub enum LeafResult {
     /// IEEE-754 `-x` (so `-0` and `NaN` are exact); a BigInt negates as
     /// `BigInt::neg`. The leaf's `x0` word is ignored.
     NegatedGuard(u32),
+    /// The runtime performs the opcode at [`Tier1Region::start_pc`] instead of
+    /// executing a leaf result.
+    ///
+    /// The opcode has no machine-code lowering. A call's pending argument list
+    /// and an environment op both live on the frame, so the interpreter's own
+    /// dispatch of that single opcode reproduces it exactly — including any
+    /// exception, any frame a callee pushes, and the scope an `EnterEnv` pushes.
+    /// The leaf only has to exist. The flag says whether completion still writes
+    /// [`Tier1Region::return_register`]: a call does, an environment op does not.
+    Deferred(bool),
 }
 
 /// One register value at a safepoint.
@@ -411,6 +424,17 @@ pub struct Tier1Region {
     /// write itself is deferred, so a failing or forced deopt re-executes
     /// the whole region in Tier 0 with nothing to undo.
     pub stores: Vec<StoreSite>,
+}
+
+impl Tier1Region {
+    /// Whether completion writes [`Self::return_register`].
+    #[must_use]
+    pub fn writes_result(&self) -> bool {
+        match self.result {
+            LeafResult::Deferred(writes) => writes,
+            _ => true,
+        }
+    }
 }
 
 /// One deferred write a region commits after its leaf returns.
@@ -1369,6 +1393,7 @@ impl<'gc> Interp<'gc> {
     }
 
     /// Evaluates guards and either runs the leaf or rebuilds the frame.
+    #[allow(clippy::print_stderr)]
     fn jit_enter_region(
         &mut self,
         plan: &Tier1Region,
@@ -1428,6 +1453,31 @@ impl<'gc> Interp<'gc> {
             Some(pair) => pair.execute(self, executor, &mut args)?,
             None => executor.execute(&args).map_err(host)?,
         };
+        // A deferred call executes here, at the opcode the region stands for.
+        // Its own dispatch writes the destination (a native callee) or a return
+        // writes it later (a script callee), and it advances the frame past the
+        // call, so the region result written below is only a placeholder.
+        let caller = self.frames.len().saturating_sub(1);
+        let deferred = matches!(plan.result, LeafResult::Deferred(_));
+        if deferred {
+            let frame = self
+                .frames
+                .get_mut(caller)
+                .ok_or_else(|| host("tier-1 call region without a frame"))?;
+            frame.pc = usize::try_from(plan.start_pc).unwrap_or(usize::MAX);
+            // The placeholder goes in *before* the dispatch: a native callee
+            // writes the real value into the same register, and a script callee
+            // writes it on return. An environment op writes no register, so it
+            // must not clobber one either.
+            let writes_result = plan.writes_result();
+            if writes_result && let Some(slot) = frame.regs.get_mut(plan.return_register) {
+                *slot = Val::undef();
+            }
+            // A script callee leaves its new frame on top, so the completion
+            // below returns to the frame index recorded above rather than to
+            // whatever is current.
+            self.step()?;
+        }
         // Decode once, before any observable write. A predicate must carry
         // the same language type into the frame and a deferred property store.
         let result = match plan.result {
@@ -1456,6 +1506,7 @@ impl<'gc> Interp<'gc> {
             LeafResult::Guard(index) => *results
                 .get(value::u32_as_usize(index))
                 .ok_or_else(|| host("tier-1 result guard is out of range"))?,
+            LeafResult::Deferred(_) => Val::undef(),
             LeafResult::NegatedGuard(index) => {
                 let operand = *results
                     .get(value::u32_as_usize(index))
@@ -1495,15 +1546,21 @@ impl<'gc> Interp<'gc> {
                 self.commit_store(plan, site.guard, result, caches)?;
             }
         }
-        let frame = self
-            .frames
-            .last_mut()
-            .ok_or_else(|| host("tier-1 completion without a frame"))?;
-        let register = plan.return_register;
-        let Some(slot) = frame.regs.get_mut(register) else {
-            return Err(host("tier-1 return register is outside the frame"));
-        };
-        *slot = result;
+        let frame = if deferred {
+            self.frames.get_mut(caller)
+        } else {
+            self.frames.last_mut()
+        }
+        .ok_or_else(|| host("tier-1 completion without a frame"))?;
+        // A deferred region already placed its placeholder (or has none), and
+        // the dispatch owns the register from then on.
+        if !deferred {
+            let register = plan.return_register;
+            let Some(slot) = frame.regs.get_mut(register) else {
+                return Err(host("tier-1 return register is outside the frame"));
+            };
+            *slot = result;
+        }
         frame.pc = usize::try_from(plan.return_pc).unwrap_or(usize::MAX);
         Ok(RegionEntry::Completed)
     }

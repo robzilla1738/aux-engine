@@ -157,6 +157,71 @@ and conditions asserted. Read it as a correction of the previous figures:
 - Startup 941 ms median / 1 095 p95; cold paint p95 1 452 ms and warm 343 ms both
   stay inside their gates while getting worse.
 
+## Input over the boundary (engine side)
+
+`Eval`, `HitTest`, `Focusables`, `VisibleText`, `Pointer`, `Key` and `Ime` now
+cross the socket with typed replies, each carrying `(view, nav)` and checked
+twice — the kernel refuses before the write (`Stale`, `why_stale=guarded-before-send`)
+and the child re-checks on arrival (`StaleGeneration`, `why_stale=child-rejected`),
+so a refused command never touches the document. Hit testing uses the runtime's
+own `elementFromPoint`, so flat tree, clipping and transforms are the engine's
+rather than a parallel implementation, and a mutating command answers `painted`
+plus a frame so the host presents the result instead of re-asking.
+
+Proof on a real sandboxed child (`evidence/moonshot03/P-interaction.jsonl`): the
+hit at (60,30) resolves `input#q` with bounds, focus stops are `input#q` then
+`a#go`, keys and an IME commit produce `"ok日"`, the page's own click listener
+runs, reload moves to nav 2, and an older generation is refused with
+`frame_misses=1`.
+
+The guard is tested engine-side (`a_superseded_generation_is_rejected_before_send`,
+`a_second_commit_for_one_navigation_is_a_duplicate`), but both detectors read
+host output, so they flip only once the host patch is applied — which waits on
+the surface-identity and child-frame fixes in the same file.
+
+The shadow inventory is written down by file and function: 62 functions still
+touch `frame.view.embed()`, and five areas genuinely stay until they get their
+own message (selection/clipboard ranges, form activation, accessibility
+stitching, history/location intent, animation scheduling, BFCache snapshots).
+
+## Rune pane now measures better than the reference pump
+
+Third controls tranche, on the pane: presentation is request-driven and gated
+(one request in flight, page clock paced to the resolved refresh, floored at
+60 Hz because the pane is CPU-presented), OS events are stamped on arrival, and
+the idle window asserts zero paints *and* zero requests with the surface still
+bound. Accessibility publishes a real tree through the systems AX API, rebuilt
+once per commit.
+
+| Metric | Before | Now |
+| --- | --- | --- |
+| on-time at the budget | 77 % | **93–97 %** over four runs |
+| p50 present interval | 10.1 ms | **11.0 ms** against a 16.7 ms budget |
+| page input → frame | unmeasured | **p50 7.9 ms** |
+| chrome input → frame | unmeasured | **p50 0.2–0.5 ms, p99 0.5 ms** |
+| idle paints / requests | 0 / unmeasured | **0 / 0** |
+
+Careful with the comparison: these are a 60 Hz CPU budget, while the reference
+pump's 0.14 % is measured against 8.33 ms. The pane's own AX tree reads back
+correctly (`document`, `heading level=1`, `button`, `list` with `listitem`
+children, names and descriptions, 3 builds for 3 commits), but the cursor could
+not be driven because neither `osascript` nor `cliclick` holds Accessibility on
+this machine — so VoiceOver is API-level only, stated as such.
+
+## Where M1 actually stands
+
+| M1 exit line | State |
+| --- | --- |
+| Page runs in the assigned child on both hosts | **yes** — the reference host reports `source=child` on every pane and the Rune panes are fed by `frame_request`; the child rasterizes at device scale and carries ~70 % of tree CPU |
+| Two sites with independently verifiable child PIDs | **yes** on the reference host (`pixels_tab=0/1 … renderer_pid=` distinct); Rune panes are separate views in one host |
+| One blocked or failed page leaves the other page and chrome responsive | **partially** — the page keeps presenting while chrome is blocked, but the chrome echo is 72.6 ms and UI p95 is 86 ms, so the ≤50 ms line fails |
+| Navigation, keyboard, focus, recovery, visible motion | **yes**, 8/8 steps with a verdict each |
+| 100 attachment cycles | **yes** — 100/100, 0 host errors, 0 rejected frames, balanced counters, 0 surviving layers |
+| Process and frame trace | **yes**, frozen format |
+| A short Mac recording | **not made** |
+
+Root load failures are fixed (the ring was reused at a stale slot size; it is now re-sized on extent change and a failed publish degrades to the chunk path rather than killing the child). The crash step's `unknown renderer process` is fixed (a reaped pid stayed in the site table; `assign` now respawns). `child_load_failures` is 0 and `pixel_sources=child:1` on a full run.
+
 ## Open gates
 
 | Gate | State | Owner |
@@ -167,9 +232,10 @@ and conditions asserted. Read it as a correction of the previous figures:
 | ≤50 ms input-to-visible | **86.3 ms** UI p95 (7/30 trials ≤ 50 ms), regressed from 34.1 ms; page p50 15.8 / p95 64.3 ms. The pump's child round trip is synchronous on the UI thread | P, D |
 | Four negative detectors (frozen page, stale frame, ignored input, duplicate commit) | 4 of 5 still red; `early_exit` passes and bites under a forced `SIGKILL` | P |
 | `frames_presented` is an upload count, not scanout | measured; no scanout confirmation exists | D + P |
-| The window draws the parent shadow, never the child's chunks | child chunks are validated and leased but unused; child CPU stays 0.0 % | shell |
-| Per-tab surface generations collide | each tab numbers surfaces from 1 and the layer table keys by generation alone: 0/4 endurance runs at 12 tabs, 6/6 with one tab | shell |
-| Endurance (12 tabs, 1 h, ≥100 ops, 10 % drift) | scaffold written, cannot pass until the surface collision is fixed | Q + shell |
+| The window draws the parent shadow, never the child's chunks | **fixed**: presents consume child frames for the committed document and live generation, stamped with document/generation/scroll so a frame that outlived its binding is never shown; receipts print `source=child` plus consumed counts, and the child now carries 70.8 % of tree CPU instead of 0.0 %. Focus rings, caret and selection still measure on the shadow because that state lives there until input moves. | shell |
+| Per-tab surface generations collide | **fixed**: the layer table keys `(SurfaceView, SurfaceGeneration)` with an opaque slot id, a unit test pins two views binding generation 1, and 12/12 endurance tabs stay open (was 0/4) | shell |
+| Endurance (12 tabs, 1 h, ≥100 ops, 10 % drift) | 12 tabs stay open; footprint drift still 64 % because each load leaks a `Page` in the child (~4 MB/navigation), being fixed with an explicit destroy | P |
+| 100 attach/detach cycles on the reference host | not yet run | shell |
 | VoiceOver, fullscreen, cross-window tab move, IME on the Rune host | unmeasured | H → U |
 | `ae-appkit` unsafe budget | 29 recorded, 37 already used before this work; needs an approved re-baseline | integrator |
 | Rune-hosted browser controls (`U`) | tranche 1 and 2 done: 432/432 checks over four runs, pixels from `frame_request`, a11y subtree once per commit, typed recovery; VoiceOver/IME/fullscreen/cross-window still unmeasured | U |

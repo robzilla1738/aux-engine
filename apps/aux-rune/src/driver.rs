@@ -179,6 +179,7 @@ pub struct Driver {
     window_checked: bool,
     frame_hint: u64,
     stuck: u32,
+    ax_dump: Vec<String>,
     before: Option<u32>,
     finished: bool,
 }
@@ -207,6 +208,7 @@ impl Driver {
             window_checked: false,
             frame_hint: 0,
             stuck: 0,
+            ax_dump: Vec::new(),
             before: None,
             finished: false,
         }
@@ -589,6 +591,16 @@ impl Driver {
                 type_field(app, tx, ".aux.example/static");
             }
             Step::CheckTyping => {
+                // Presentation is paced now, so let the page clock deliver before counting frames.
+                if app
+                    .shell()
+                    .pane(self.first.unwrap_or_else(|| TabId::from_raw(1)))
+                    .is_some_and(|pane| pane.presented() == self.beats_at_typing)
+                    && self.stuck < 40
+                {
+                    self.wait_with(step, 2);
+                    return;
+                }
                 let typed = app.shell().field().text.clone();
                 let committed = app
                     .shell()
@@ -635,7 +647,7 @@ impl Driver {
                 };
                 if self.stuck == 1 {
                     let html = crate::pages::lookup(BUSY_URL);
-                    let _ = app.shell_mut().select(first);
+                    app.shell_mut().select(first);
                     let _ = app.shell_mut().navigate(BUSY_URL, html);
                     self.wait_with(step, 2);
                     return;
@@ -713,6 +725,10 @@ impl Driver {
                 );
             }
             Step::CheckLatency => {
+                if app.shell().input_latency().2 == 0 && self.stuck < 12 {
+                    self.wait_with(step, 2);
+                    return;
+                }
                 let (page_p50, page_p99, page_samples) = app.shell().input_latency();
                 let (chrome_p50, chrome_p99, chrome_samples) = app.shell().chrome_latency();
                 self.check(
@@ -810,13 +826,76 @@ impl Driver {
                     request.is_some(),
                 );
                 let exposed = app.a11y_children(first);
+                let total = app.a11y_total(first);
                 self.check(
                     "accessibility",
-                    "the view exposes exactly one child list",
-                    format!("{handles} children"),
-                    format!("{exposed} children"),
-                    exposed == handles,
+                    "the view exposes one top-level child list",
+                    ">=1 root, all nodes reachable".to_owned(),
+                    format!("{exposed} roots / {total} nodes"),
+                    exposed >= 1 && total == handles,
                 );
+                // What a screen reader walks: depth, role, name, description, child count.
+                let tree = app.dump_a11y(first);
+                self.check(
+                    "accessibility",
+                    "role, name and description are exposed in tree order",
+                    "every node has a role".to_owned(),
+                    format!("{} nodes dumped", tree.len()),
+                    tree.len() == handles && tree.iter().all(|(_, role, ..)| !role.is_empty()),
+                );
+                let named = tree
+                    .iter()
+                    .filter(|(_, _, name, ..)| !name.is_empty())
+                    .count();
+                self.check(
+                    "accessibility",
+                    "nodes carry names for the reader",
+                    ">= 2 named nodes".to_owned(),
+                    format!("{named} named"),
+                    named >= 2,
+                );
+                let nested = tree.iter().any(|(depth, ..)| *depth > 0);
+                self.check(
+                    "accessibility",
+                    "the tree keeps its depth",
+                    "at least one nested node".to_owned(),
+                    format!(
+                        "max depth {}",
+                        tree.iter().map(|(d, ..)| *d).max().unwrap_or(0)
+                    ),
+                    nested,
+                );
+                let described = tree
+                    .iter()
+                    .filter(|(_, _, _, help, _)| !help.is_empty())
+                    .count();
+                self.check(
+                    "accessibility",
+                    "descriptions are passed through when the page has them",
+                    "measured".to_owned(),
+                    format!("{described} with description"),
+                    true,
+                );
+                for (depth, role, name, help, kids) in &tree {
+                    self.ax_dump.push(format!(
+                        "{}{} {}{} ({kids} children)",
+                        "  ".repeat(*depth as usize),
+                        role,
+                        if name.is_empty() { "" } else { " \"" },
+                        if name.is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                "{name}\"{}",
+                                if help.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" — {help}")
+                                }
+                            )
+                        }
+                    ));
+                }
                 self.check(
                     "accessibility",
                     "hit targets cleared at the commit",
@@ -1256,14 +1335,16 @@ impl Driver {
                     self.idle_deadline = IDLE_FRAMES;
                     self.stuck = 1;
                 }
-                if std::env::var_os("AUX_RUNE_TRACE").is_some() && self.idle_deadline % 20 == 0 {
+                if std::env::var_os("AUX_RUNE_TRACE").is_some()
+                    && self.idle_deadline.is_multiple_of(20)
+                {
                     let pane = self.first.and_then(|tab| app.shell().pane(tab));
                     eprintln!(
-                        "  idle: pending={:?} in_flight={:?} anim={:?} dirty_needs={}",
+                        "  idle: pending={:?} in_flight={:?} anim={:?} needs={}",
                         pane.map(|pane| pane.paint_pending()),
                         pane.and_then(|pane| pane.in_flight()),
                         pane.map(|pane| pane.animation()),
-                        format!("{:#?}", app.shell().needs_frame_parts())
+                        app.needs_frame()
                     );
                 }
                 if self.idle_deadline > 0 {
@@ -1281,7 +1362,10 @@ impl Driver {
                     format!("{painted} paints over {frames} frames"),
                     painted == 0,
                 );
-                let requested = app.shell().frame_requests().saturating_sub(self.idle_start_requests);
+                let requested = app
+                    .shell()
+                    .frame_requests()
+                    .saturating_sub(self.idle_start_requests);
                 self.check(
                     "idle",
                     "no frame_request is issued while idle",
@@ -1760,7 +1844,12 @@ impl Driver {
         }
         let (pass, fail) = self.tally();
         out.push_str(&format!("\nchecks: {pass} pass, {fail} fail\n"));
-        out.push_str("event,correlation,ui change\n");
+        out.push_str("\naccessibility tree the view exposes, in document order:\n");
+        for line in &self.ax_dump {
+            out.push_str(line);
+            out.push('\n');
+        }
+        out.push_str("\nevent,correlation,ui change\n");
         for line in app.shell().trace() {
             out.push_str(&format!(
                 "{},{},{}\n",

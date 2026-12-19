@@ -11,14 +11,23 @@
 #[path = "../src/engine.rs"]
 #[allow(dead_code)]
 mod engine;
-#[path = "../src/shell.rs"]
+#[path = "../src/objc.rs"]
 #[allow(dead_code)]
-mod model;
+mod objc;
+#[path = "../src/page_view.rs"]
+#[allow(dead_code)]
+mod page_view;
 #[path = "../src/pages.rs"]
 #[allow(dead_code)]
 mod pages;
+#[path = "../src/shell.rs"]
+#[allow(dead_code)]
+mod shell;
+#[path = "../src/timing.rs"]
+#[allow(dead_code)]
+mod timing;
 
-use model::{Cause, Phase, Shell, SlotId, TabId};
+use shell::{Cause, Phase, Shell, SlotId, TabId};
 
 const ALPHA: &str = pages::BUSY_URL;
 const BETA: &str = pages::STATIC_URL;
@@ -363,7 +372,7 @@ fn an_idle_static_page_needs_no_frames() {
         shell.step();
     }
     assert_eq!(shell.paints(), before, "no repaint while nothing changes");
-    assert!(!shell.needs_frame(), "the host may rest");
+    assert!(!shell.work_immediate(), "the host may rest");
 }
 
 #[test]
@@ -376,7 +385,7 @@ fn a_busy_page_keeps_requesting_frames() {
         shell.step();
     }
     assert!(shell.paints() > before, "an animated page repaints");
-    assert!(shell.needs_frame());
+    assert!(shell.work_immediate());
     let slot = shell.pane(tab).expect("pane").slot();
     assert_eq!(slot, SlotId(shell.pane(tab).expect("pane").slot().0));
 }

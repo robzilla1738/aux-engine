@@ -361,7 +361,7 @@ impl HostPage {
     ///
     /// # Errors
     /// [`HostError::Engine`] when the document cannot be ticked.
-    pub fn tick(&mut self, now_ms: i64) -> Result<ae_embed::host::CommandId, HostError> {
+    pub fn tick(&mut self, now_ms: i64) -> Result<ae_embed::host::TickOutcome, HostError> {
         match self.host.tick(self.view, now_ms) {
             Ok(command) => Ok(command),
             Err(error) => {
@@ -553,6 +553,10 @@ impl HostPage {
     /// Marks `frame` on display. The previous presented frame is retired here,
     /// one present later, exactly as the contract asks.
     ///
+    /// The layer copied the bytes when the frame was submitted, so the lease is
+    /// released here: a presented frame leaves no bytes in flight, which is what
+    /// `assert_host_clean` requires of an idle window.
+    ///
     /// # Errors
     /// [`HostError::Frame`] when the frame is stale or unknown.
     pub fn present_frame(&mut self, frame: FrameId) -> Result<(), HostError> {
@@ -562,6 +566,12 @@ impl HostPage {
         match self.host.present_frame(self.view, frame) {
             Ok(()) => {
                 self.presented = Some(frame);
+                self.release_lease();
+                // Retire immediately: the layer owns the copy, and an idle
+                // window then holds no frame record at all, which is what
+                // `assert_host_clean` requires. `retire_presented` clears the
+                // slot, so the next present simply has nothing to retire.
+                self.retire_presented();
                 Ok(())
             }
             Err(error) => {

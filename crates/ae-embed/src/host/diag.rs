@@ -99,6 +99,8 @@ pub enum OutcomeClass {
     Stale,
     /// A document committed.
     Commit,
+    /// A renderer exited; expected during recovery, so it is not an error.
+    RendererLoss,
 }
 
 impl OutcomeClass {
@@ -115,6 +117,7 @@ impl OutcomeClass {
             Self::Copy => "copy",
             Self::Stale => "stale",
             Self::Commit => "commit",
+            Self::RendererLoss => "renderer_loss",
         }
     }
 }
@@ -148,6 +151,8 @@ pub struct Counters {
     pub presented: u64,
     /// Documents committed.
     pub commits: u64,
+    /// Renderer exits.
+    pub renderer_losses: u64,
 }
 
 impl Counters {
@@ -167,6 +172,9 @@ impl Counters {
             OutcomeClass::Copy => self.copies = self.copies.saturating_add(1),
             OutcomeClass::Stale => self.stale = self.stale.saturating_add(1),
             OutcomeClass::Commit => self.commits = self.commits.saturating_add(1),
+            OutcomeClass::RendererLoss => {
+                self.renderer_losses = self.renderer_losses.saturating_add(1);
+            }
         }
     }
 }
@@ -212,6 +220,7 @@ impl Diagnostics {
                 coalesced: 0,
                 copies: 0,
                 commits: 0,
+                renderer_losses: 0,
                 stale: 0,
                 emitted: 0,
                 navigations: 0,

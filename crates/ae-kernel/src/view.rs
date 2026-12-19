@@ -51,6 +51,9 @@ struct Book {
 #[derive(Debug, Default)]
 pub struct ViewBook {
     entries: HashMap<FrameId, Book>,
+    /// Frame sequence to give the next document of a frame, kept across the
+    /// drop so a reused view id never replays a sequence the kernel already saw.
+    next_seq: HashMap<FrameId, u64>,
     next_view: u64,
 }
 
@@ -59,11 +62,17 @@ impl ViewBook {
     ///
     /// # Errors
     /// Returns `None` when the view id space is exhausted.
-    pub fn open(&mut self, frame: FrameId, process: ProcessId) -> Option<(ViewId, NavId)> {
+    pub fn open(&mut self, frame: FrameId, process: ProcessId) -> Option<(ViewId, NavId, u64)> {
         self.next_view = self.next_view.checked_add(1)?;
-        let view = ViewId::new(self.next_view)?;
+        // A frame keeps its view id for the whole session: the renderer can then
+        // keep the ring and any per-view resource across documents, and only the
+        // navigation advances.
+        let view = match self.entries.get(&frame) {
+            Some(book) => book.view,
+            None => ViewId::new(self.next_view)?,
+        };
         let nav = NavId::new(self.next_view);
-        let _ = FrameSeq::new(1)?;
+        let first = self.next_seq.get(&frame).copied().unwrap_or(1);
         self.entries.insert(
             frame,
             Book {
@@ -74,7 +83,7 @@ impl ViewBook {
                 presented: 0,
             },
         );
-        Some((view, nav))
+        Some((view, nav, first))
     }
 
     /// Rebinds `frame` to a replacement process without changing its generation,
@@ -125,6 +134,7 @@ impl ViewBook {
         }
         book.last_frame = seq;
         book.presented = book.presented.saturating_add(1);
+        self.next_seq.insert(frame, seq.raw().saturating_add(1));
         Ok(())
     }
 
@@ -147,9 +157,10 @@ mod tests {
     fn rejects_superseded_older_and_replayed_frames() -> Result<(), StaleReason> {
         let mut book = ViewBook::default();
         let frame = FrameId::new(1);
-        let (view, nav) = book
+        let (view, nav, first) = book
             .open(frame, ProcessId::new(9))
             .ok_or(StaleReason::SupersededView)?;
+        assert_eq!(first, 1);
         let one = FrameSeq::new(1).ok_or(StaleReason::ReplayedSequence)?;
         let two = FrameSeq::new(2).ok_or(StaleReason::ReplayedSequence)?;
 
@@ -162,9 +173,14 @@ mod tests {
         book.accept(frame, view, nav, two)?;
 
         // A fresh generation retires the old one.
-        let (new_view, new_nav) = book
+        let (new_view, new_nav, after) = book
             .open(frame, ProcessId::new(10))
             .ok_or(StaleReason::SupersededView)?;
+        // The next document continues the sequence instead of replaying it.
+        assert_eq!(after, 3);
+        // And the view id is reused, so per-view resources survive.
+        assert_eq!(new_view, view);
+        // Same view id, retired navigation: the frame is stale by navigation.
         assert_eq!(
             book.accept(
                 frame,
@@ -172,7 +188,7 @@ mod tests {
                 nav,
                 FrameSeq::new(9).ok_or(StaleReason::ReplayedSequence)?
             ),
-            Err(StaleReason::SupersededView)
+            Err(StaleReason::OlderNavigation)
         );
         assert_eq!(
             book.accept(

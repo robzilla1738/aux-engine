@@ -1,0 +1,36 @@
+{
+  "schema": "aux-engine/moonshot03-endurance@1",
+  "base_sha": "0bfaf50dc946bdf86a87d39fbf4077c3e1204f69",
+  "binaries": {
+    "shell": "/Volumes/1TB/aux-engine/target/debug/ae-shell",
+    "shell_sha256": "36af2a4c41181dcd20144fb80e980453ddf8e1d8f9610933eb27a4bb9ba2f85a",
+    "renderer_sha256": "31655f3063d894f88335ec9273b3d8ac9722f65bf1fa2ba6a6846b27055db4e6"
+  },
+  "started_at": "20261218T092509Z",
+  "duration_s": 630.0,
+  "tabs_target": 12,
+  "tabs_final": 0,
+  "planned_ops": 150,
+  "committed_navigations": 27,
+  "min_ops": 20,
+  "stall_threshold_s": 45.0,
+  "stalls": [],
+  "footprint_kb": {
+    "first_window_median": 1646584.0,
+    "last_window_median": 1753904,
+    "drift_pct": 6.52,
+    "gate_pct": 10.0
+  },
+  "peak_tree_rss_kb": 3150592,
+  "max_processes": 33,
+  "wrong_view_commits": [],
+  "condition_drift": "",
+  "receipt": {},
+  "stderr_tail": "ctedMessage: IPC peer closed the channel\nae-renderer: UnexpectedMessage: IPC peer closed the channel\nae-renderer: UnexpectedMessage: IPC peer closed the channel\nae-renderer: UnexpectedMessage: IPC peer closed the channel\nae-renderer: UnexpectedMessage: IPC peer closed the channel\nae-renderer: UnexpectedMessage: IPC peer closed the channel\nae-renderer: UnexpectedMessage: IPC peer closed the channel",
+  "failures": [
+    "nonzero-exit:-9",
+    "no-terminal-close:empty",
+    "tabs-below-target:0<12"
+  ],
+  "passed": false
+}

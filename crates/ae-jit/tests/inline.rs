@@ -319,22 +319,26 @@ fn inlined_call_survives_a_prior_evaluation() -> Test {
 fn a_call_inside_a_callee_body_is_refused() -> Test {
     // `f` calls `g` through a register, so inlining `f` would mean inlining a
     // body that calls again. The call target is not the immediately preceding
-    // closure either, so `f` is refused with a typed reason and stays in Tier 0.
-    // (The direct self-reference the planner reports as `RecursiveCall` cannot
-    // be produced by this compiler; the planner's unit tests cover it.)
+    // closure either, so frame elision is refused and the body falls back to the
+    // deferred call region, which marks the boundary and lets the interpreter
+    // dispatch the call. (The direct self-reference the planner reports as
+    // `RecursiveCall` cannot be produced by this compiler; the planner's unit
+    // tests cover it.)
     let source = "var g = (x) => x + 1; var f = (n) => (0, g)(n); f(1);";
-    let Err(unsupported) = ae_jit::tier1_function(source, 2)? else {
-        return Err("a calling body was planned as a frame-elision region".into());
-    };
+    let program = ae_jit::tier1_function(source, 2)?.map_err(|reason| reason.to_string())?;
+    // The arrow body opens with its `EnterEnv`, so the boundary region stands
+    // there rather than on the call; either way it is a deferred opcode and the
+    // body is not frame-elided.
     assert!(
         matches!(
-            unsupported,
-            ae_jit::UnsupportedReason::CallNotInlined { .. }
+            program.plan().result,
+            ae_js_vm::jit::LeafResult::Deferred(_)
         ),
-        "{unsupported:?}"
+        "{:?}",
+        program.plan()
     );
+    assert_eq!(program.plan().args, 0);
     let run = ae_jit::run(source, Tier1Options::default())?;
-    assert!(run.unsupported.is_some(), "{run:?}");
     assert_eq!(run.outcome, tier0(source)?);
     assert_eq!(run.outcome.value, "2");
     Ok(())

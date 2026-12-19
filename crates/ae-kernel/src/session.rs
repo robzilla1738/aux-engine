@@ -148,7 +148,12 @@ impl SiteProcesses {
             None => None,
         };
         if let Some(process_id) = self.assignments.get(&destination).copied() {
-            return Ok(process_id);
+            // A reaped child leaves its site assignment behind; respawn for the
+            // same site instead of handing out a pid with no endpoint.
+            if self.handles.contains_key(&process_id) {
+                return Ok(process_id);
+            }
+            self.assignments.remove(&destination);
         }
 
         let site = destination.lock_site()?;
@@ -281,6 +286,8 @@ pub struct IsolatedSession {
     killed: Vec<FrameId>,
     /// Last navigation each frame committed, for duplicate-commit detection.
     commits: HashMap<FrameId, NavId>,
+    /// Frames that have a shared-memory ring, and the view it belongs to.
+    frame_ring: HashMap<FrameId, ViewId>,
 }
 
 impl IsolatedSession {
@@ -364,6 +371,7 @@ impl IsolatedSession {
             request_deadline: DEFAULT_REQUEST_TIMEOUT,
             killed: Vec::new(),
             commits: HashMap::new(),
+            frame_ring: HashMap::new(),
         })
     }
 
@@ -518,10 +526,32 @@ impl IsolatedSession {
         trace: &mut Trace,
     ) -> Result<NavigationOutcome, KernelError> {
         let process_id = self.frame_process(frame)?;
-        let Some((view, nav)) = self.views.open(frame, process_id) else {
+        // Drop the previous document before the new generation is created: the
+        // renderer must forget the old Page, its DOM and its ring.
+        self.destroy_view_in_frame(frame)?;
+        let Some((view, nav, first_frame)) = self.views.open(frame, process_id) else {
             return Err(KernelError::MissingView);
         };
-        self.load_in_frame_at(frame, url, html, view, nav, trace)
+        self.load_in_frame_at(frame, url, html, view, nav, first_frame, trace)
+    }
+
+    /// Releases `frame`'s current document in the renderer and forgets its ring.
+    ///
+    /// Safe to call for a frame that has no view. Hosts call it when a tab
+    /// closes; `load_in_frame` calls it on every navigation.
+    ///
+    /// # Errors
+    /// Returns [`KernelError`] when the command cannot be written.
+    pub fn destroy_view_in_frame(&mut self, frame: FrameId) -> Result<(), KernelError> {
+        let Some((view, _, process_id)) = self.views.current(frame) else {
+            return Ok(());
+        };
+        // The ring itself stays: the view id survives the document swap, so the
+        // renderer can keep writing into the same slot.
+        if let Ok(handle) = self.processes.handle(process_id) {
+            handle.destroy_view(view)?;
+        }
+        Ok(())
     }
 
     /// [`Self::load_in_frame`] with an explicit generation, so a caller can
@@ -529,6 +559,7 @@ impl IsolatedSession {
     ///
     /// # Errors
     /// See [`Self::load_in_frame`].
+    #[allow(clippy::too_many_arguments)]
     pub fn load_in_frame_at(
         &mut self,
         frame: FrameId,
@@ -536,6 +567,7 @@ impl IsolatedSession {
         html: &str,
         view: ViewId,
         nav: NavId,
+        first_frame: u64,
         trace: &mut Trace,
     ) -> Result<NavigationOutcome, KernelError> {
         let process_id = self.frame_process(frame)?;
@@ -562,6 +594,7 @@ impl IsolatedSession {
             extent.height,
             extent.scale_milli,
             (0, 0),
+            first_frame,
             self.request_deadline,
         );
         let os_pid = handle.os_process_id();
@@ -603,6 +636,9 @@ impl IsolatedSession {
                     return Err(KernelError::DuplicateCommit);
                 }
                 self.commits.insert(frame, nav);
+                // Ring transport is attached lazily: `CreateView` precedes any
+                // ring request, so the first frame always travels as chunks.
+                let _ = self.attach_ring_for(frame, view, trace);
                 self.finish_frame(
                     frame,
                     view,
@@ -775,17 +811,30 @@ impl IsolatedSession {
             )?;
             return Err(KernelError::Stale(reason));
         }
+        // Ringed frames copy only their damage; chunked frames copy in full.
+        let copied_bytes = if pixels.ringed {
+            u64::from(pixels.damage.width) * u64::from(pixels.damage.height) * 4
+        } else {
+            u64::from(pixels.width) * u64::from(pixels.height) * 4
+        };
         let copies = 1_u64;
         trace.counted(
             CounterKind::Copy,
             Some(view.raw()),
             os_pid,
             &[
+                ("bytes", Val::Num(copied_bytes)),
                 (
-                    "bytes",
-                    Val::Num(u64::from(pixels.width) * u64::from(pixels.height) * 4),
+                    "where",
+                    Val::Str(
+                        if pixels.ringed {
+                            "ring-damage"
+                        } else {
+                            "child-to-kernel"
+                        }
+                        .to_owned(),
+                    ),
                 ),
-                ("where", Val::Str("child-to-kernel".to_owned())),
             ],
         )?;
         if dom_mutations > 0 {
@@ -886,7 +935,7 @@ impl IsolatedSession {
                 if live_view != view || live_nav != nav {
                     let os_pid = self.processes.os_process_id(process);
                     trace.counted(
-                        CounterKind::FrameMiss,
+                        CounterKind::StaleInput,
                         Some(view.raw()),
                         os_pid,
                         &[("why_stale", Val::Str("guarded-before-send".to_owned()))],
@@ -896,6 +945,48 @@ impl IsolatedSession {
                 Ok(())
             }
         }
+    }
+
+    /// Attaches a shared-memory ring for `frame` once, if the renderer allows.
+    ///
+    /// # Errors
+    /// Returns [`KernelError`] on transport failure.
+    pub fn attach_ring_for(
+        &mut self,
+        frame: FrameId,
+        view: ViewId,
+        trace: &mut Trace,
+    ) -> Result<bool, KernelError> {
+        if self.frame_ring.get(&frame) == Some(&view) {
+            return Ok(true);
+        }
+        let process_id = self.frame_process(frame)?;
+        let extent = self.extent;
+        let Some((pid, ok)) = self.processes.handle(process_id).ok().map(|handle| {
+            (
+                handle.os_process_id(),
+                handle.attach_ring(view, extent.width, extent.height, self.request_deadline),
+            )
+        }) else {
+            return Ok(false);
+        };
+        let ok = ok.unwrap_or(false);
+        if ok {
+            self.frame_ring.insert(frame, view);
+        }
+        trace.event(
+            "attach",
+            Some(view.raw()),
+            pid,
+            &[
+                ("cycle", Val::Num(1)),
+                (
+                    "transport",
+                    Val::Str(if ok { "ring" } else { "chunk" }.to_owned()),
+                ),
+            ],
+        )?;
+        Ok(ok)
     }
 
     fn map_child_stale(
@@ -915,7 +1006,7 @@ impl IsolatedSession {
                 .ok()
                 .and_then(|process| self.processes.os_process_id(process));
             let _ = trace.counted(
-                CounterKind::FrameMiss,
+                CounterKind::StaleInput,
                 Some(view.raw()),
                 os_pid,
                 &[("why_stale", Val::Str("child-rejected".to_owned()))],
@@ -1641,7 +1732,7 @@ mod tests {
             Err(KernelError::Stale(_))
         ));
         session.eval_in_frame(frame, new_view, new_nav, "2", &mut trace)?;
-        assert!(trace.counters().frame_misses >= 3);
+        assert!(trace.counters().stale_inputs >= 3);
         session.shutdown()?;
         Ok(())
     }
@@ -1660,6 +1751,7 @@ mod tests {
                 "<p>",
                 first.view,
                 first.nav,
+                first.frame_seq.raw() + 1,
                 &mut trace
             ),
             Err(KernelError::DuplicateCommit)

@@ -113,6 +113,7 @@ fn eval_expression(
 const ROUNDTRIP_HTML: &str =
     "<!doctype html><html><body><h1>abi</h1><script>window.n = 1 + 2;</script></body></html>";
 
+#[allow(clippy::too_many_lines)]
 fn host_roundtrip(out: *mut u8, capacity: usize, out_len: *mut usize) -> i32 {
     use ae_embed::host::{
         ColourSpace, DamageRect, FrameDesc, Host, HostConfig, NavigateRequest, PixelExtent,
@@ -185,12 +186,26 @@ fn host_roundtrip(out: *mut u8, capacity: usize, out_len: *mut usize) -> i32 {
         let late = FrameDesc::new(document, surface, 2, &bytes)
             .extent(64, 48, 64 * 4)
             .damage(&damage);
-        let stale_rejected = host.submit_frame(view, &late).is_err();
+        let stale_rejected = host
+            .submit_frame(view, &late)
+            .is_err_and(|error| error.is_stale());
         let _ = stale;
-        host.close_view(view).map_err(|_| ())?;
-        let revoked = host.submit_frame(view, &late).is_err();
+        // Typed history rejection before any history exists.
+        let history_typed = host
+            .back(view)
+            .is_err_and(|error| error.is_history_exhausted());
+        // Loss is typed, frames are rejected, and recovery mints a generation.
+        host.attach_renderer(view, 4_242).map_err(|_| ())?;
+        host.report_renderer_loss(view, 4_242).map_err(|_| ())?;
+        let lost = host.health(view).is_ok_and(|health| !health.is_live());
+        let recovered_view = host.recover_view(view, None).map_err(|_| ())?;
+        let recovered = !host.is_live(view) && host.is_live(recovered_view);
+        host.close_view(recovered_view).map_err(|_| ())?;
+        let revoked = host
+            .submit_frame(recovered_view, &late)
+            .is_err_and(|error| error.is_revoked() || error.needs_recovery());
         Ok(format!(
-            "{{\"contract\":{},\"value\":\"{value}\",\"stale_rejected\":{stale_rejected},\"revoked\":{revoked}}}",
+            "{{\"contract\":{},\"value\":\"{value}\",\"stale_rejected\":{stale_rejected},\"history_typed\":{history_typed},\"lost\":{lost},\"recovered\":{recovered},\"revoked\":{revoked}}}",
             ae_embed::host::CONTRACT_VERSION
         ))
     })();

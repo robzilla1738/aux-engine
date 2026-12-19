@@ -1,5 +1,5 @@
 //! Scratch probe: plans, refusals and bailouts for one source.
-#![allow(clippy::print_stdout)]
+#![allow(clippy::print_stdout, clippy::cast_possible_truncation)]
 
 use ae_jit::{Tier1Options, eval_tier1_programs_report, tier2_regions};
 use ae_js_vm::Realm;
@@ -7,7 +7,8 @@ use ae_js_vm::Realm;
 #[test]
 fn probe() -> Result<(), Box<dyn std::error::Error>> {
     let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let path = std::env::var("CASE")?;
+    let path = std::env::var("CASE")
+        .unwrap_or_else(|_| "language/expressions/less-than/bigint-and-bigint.js".to_owned());
     let mut source = String::new();
     for helper in ["harness/assert.js", "harness/propertyHelper.js"] {
         source.push_str(&std::fs::read_to_string(

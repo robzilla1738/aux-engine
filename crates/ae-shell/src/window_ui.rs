@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use ae_appkit::{
     Appearance, ContentPoint, EventDisposition, KeyCode, Modifiers, MouseButton, PumpWake,
-    RichEvent, Visibility, Window, classify_key_code,
+    RichEvent, SurfaceView, Visibility, Window, classify_key_code,
 };
 use ae_base::NodeSlot;
 use ae_compositor::{
@@ -28,7 +28,8 @@ use ae_raster::Image;
 use ae_shell::chrome_icons::draw_rounded_pill;
 use ae_shell::clipboard;
 use ae_shell::cpu_trace::{
-    CpuTraceCollector, DamageRect, FrameRequest, RenderPath, WakeReason, WindowVisibility,
+    CpuTraceCollector, DamageRect, DamageReport, FallbackReason, FrameRequest, RenderPath,
+    WakeReason, WindowVisibility,
 };
 use ae_shell::host_page::HostPage;
 use ae_shell::live_replay::{
@@ -46,8 +47,8 @@ use ae_shell::window_chrome::{
 };
 use ae_shell::{
     CHILD_OOPIF_HTML, CHILD_OOPIF_RECOVERED_HTML, CHILD_OOPIF_URL, CaretMove, ClickNavigation,
-    InteractionError, InteractiveBrowser, ProcessLauncher, ROOT_PAGE_HTML, ROOT_PAGE_URL,
-    SECOND_SITE_HTML, SECOND_SITE_URL, ViewportRenderer, locate_renderer_binary,
+    DiagnosticsSource, InteractionError, InteractiveBrowser, ProcessLauncher, ROOT_PAGE_HTML,
+    ROOT_PAGE_URL, SECOND_SITE_HTML, SECOND_SITE_URL, ViewportRenderer, locate_renderer_binary,
 };
 use ae_shell_headless::net_loader::NetworkPolicy;
 use ae_shell_headless::progressive::{
@@ -268,6 +269,9 @@ struct Tab {
     /// The tab's whole page lifecycle, in `ae_embed::host` terms: view handle,
     /// surface generation, frame leases, and input delivery.
     page: HostPage,
+    /// Layer generation installed for this tab. The page's own handle can go
+    /// stale (a view replacement), so the layer is keyed off this instead.
+    installed_surface: Option<ae_embed::host::SurfaceGeneration>,
     /// Per-tab single-winner navigation coordinator (history preservation,
     /// typed failures, and non-idempotent POST retry protection).
     nav: NavigationCoordinator,
@@ -329,6 +333,7 @@ impl Tab {
             id,
             browser,
             page,
+            installed_surface: None,
             nav,
             url,
             pending_reload_url,
@@ -384,6 +389,7 @@ impl Tab {
             id,
             browser,
             page,
+            installed_surface: None,
             nav,
             url,
             pending_reload_url: None,
@@ -790,6 +796,117 @@ impl Session {
         }
     }
 
+    /// Presents the child's frame for the committed document and binding.
+    ///
+    /// Returns `None` when there is no child frame that answers them yet, which
+    /// is the only case the shadow raster covers: the isolated path is what the
+    /// window shows as soon as it exists.
+    fn try_present_child(
+        &mut self,
+        page_h_pts: u32,
+        chrome: &Image,
+        chrome_gen: u64,
+        context_overlay: Option<&(u32, u32, Image)>,
+    ) -> Result<Option<(PresentOutcome, CachedPageMeta)>, String> {
+        let width = self.width;
+        let zoom_percent = self.active().zoom_percent;
+        let zoom = f64::from(zoom_percent) / 100.0;
+        let dpr = self.dpr;
+        let target_w = scale_u32(width, dpr);
+        let target_page_h = scale_u32(page_h_pts, dpr);
+        let document = self.active().page.committed_document().unwrap_or_default();
+        let generation = self
+            .active()
+            .page
+            .surface_generation()
+            .map_or(0, ae_embed::host::SurfaceGeneration::raw);
+        let root = self.active().browser.root_frame();
+        let scroll = self.active().browser.frame_scroll(root).unwrap_or((0, 0));
+        {
+            let browser = &mut self.active_mut().browser;
+            browser.set_presentation_target(document, generation);
+            if browser
+                .child_frame(root, document, generation, scroll)
+                .is_none()
+            {
+                let _ = browser.request_child_frame(root);
+            }
+        }
+        let Some(slot) = self
+            .active()
+            .browser
+            .child_frame(root, document, generation, scroll)
+        else {
+            self.active_mut().browser.note_shadow_present();
+            return Ok(None);
+        };
+        let page = if slot.width == target_w && slot.height == target_page_h {
+            Image::new(slot.width, slot.height, slot.pixels.clone())
+                .map_err(|error| error.to_string())?
+        } else {
+            // Child rasters are CSS-pixel sized; scale to the composited target.
+            let pixels = scale_rgba_nearest(
+                &slot.pixels,
+                slot.width,
+                slot.height,
+                target_w,
+                target_page_h,
+            );
+            Image::new(target_w, target_page_h, pixels).map_err(|error| error.to_string())?
+        };
+        let cached = self.active().cached_page;
+        let content_height = cached.map_or(f64::from(page_h_pts), |meta| meta.content_height);
+        let has_active_animations = cached.is_some_and(|meta| meta.has_active_animations);
+        let active_tab = self.active;
+        let report = DamageReport {
+            path: RenderPath::FullFallback(FallbackReason::UncertainDependency),
+            ..DamageReport::default()
+        };
+        let theme = self.theme;
+        let (page_gen, force_upload) = {
+            let tab = self.active_mut();
+            tab.schedule.had_rendered_frame = true;
+            tab.schedule.page_generation = tab.schedule.page_generation.wrapping_add(1);
+            tab.browser.note_child_frame_consumed();
+            (
+                tab.schedule.page_generation,
+                tab.schedule.dirty_while_hidden,
+            )
+        };
+        let outcome = self.present_buffer.update(
+            PresentFrameInput {
+                active_tab,
+                chrome_gen,
+                page_gen,
+                chrome,
+                page: &page,
+                target_w,
+                target_page_h,
+                page_h_pts,
+                content_height_pts: content_height * zoom,
+                scroll_px: scroll,
+                scroll_y_pts: f64::from(scroll.1) * zoom,
+                dpr,
+                theme,
+                damage_path: report.path,
+                dirty_rects: &report.dirty_rects,
+                context_overlay,
+            },
+            force_upload,
+        )?;
+        let meta = CachedPageMeta {
+            zoom_percent,
+            width,
+            page_height: page_h_pts,
+            dpr_bits: dpr.to_bits(),
+            scroll,
+            content_height,
+            has_active_animations,
+        };
+        Ok(Some((outcome, meta)))
+    }
+
+    #[allow(clippy::too_many_lines)]
     fn render_and_update_present(
         &mut self,
         page_h_pts: u32,
@@ -797,6 +914,11 @@ impl Session {
         chrome_gen: u64,
         context_overlay: Option<&(u32, u32, Image)>,
     ) -> Result<(PresentOutcome, CachedPageMeta), String> {
+        if let Some(presented) =
+            self.try_present_child(page_h_pts, chrome, chrome_gen, context_overlay)?
+        {
+            return Ok(presented);
+        }
         let width = self.width;
         let zoom_percent = self.active().zoom_percent;
         let zoom = f64::from(zoom_percent) / 100.0;
@@ -998,6 +1120,12 @@ impl Session {
                 }
                 Err(error) => self.record_host_error("frame present", &error),
             }
+            // A presented frame owns no bytes: the layer copied them at submit.
+            self.active_mut().page.release_lease();
+        } else {
+            // Nothing to present: retire the held lease so an idle window is
+            // clean.
+            self.active_mut().page.release_lease();
         }
         let present_us = u64::try_from(present_started.elapsed().as_micros()).unwrap_or(u64::MAX);
         self.record_present_telemetry(outcome, uploaded_px, present_us, queue_depth);
@@ -1126,8 +1254,10 @@ impl Session {
         match outcome {
             PresentOutcome::Unchanged => Ok(0),
             PresentOutcome::Full => {
+                let view = SurfaceView::new(self.active().id);
                 let presented = match generation {
                     Some(generation) => window.present_surface_frame(
+                        view,
                         generation,
                         &self.present_buffer.bgra,
                         self.present_buffer.width,
@@ -1144,8 +1274,10 @@ impl Session {
                     .saturating_mul(u64::from(self.present_buffer.height)))
             }
             PresentOutcome::Patch(rect_px) => {
+                let view = SurfaceView::new(self.active().id);
                 let presented = match generation {
                     Some(generation) => window.present_surface_patch(
+                        view,
                         generation,
                         &self.present_buffer.patch_scratch,
                         rect_px,
@@ -1272,12 +1404,20 @@ impl Session {
                 return Ok(());
             }
         };
+        let Some(view) = self.surface_view(idx) else {
+            return Ok(());
+        };
         let installed = match previous {
-            Some(from) if reviving => window.reattach_surface(from, generation, descriptor),
-            _ => window.install_surface(generation, descriptor),
+            Some(from) if reviving => window.reattach_surface(view, from, generation, descriptor),
+            _ => window.install_surface(view, generation, descriptor),
         };
         match installed {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                if let Some(tab) = self.tabs.get_mut(idx) {
+                    tab.installed_surface = Some(generation);
+                }
+                Ok(())
+            }
             Err(error) => {
                 if let Some(tab) = self.tabs.get_mut(idx) {
                     let _ = tab.page.detach_surface();
@@ -1305,7 +1445,8 @@ impl Session {
                 self.counters.surfaces_suspended =
                     self.counters.surfaces_suspended.saturating_add(1);
                 if let Some(generation) = generation
-                    && let Err(error) = window.suspend_surface(generation)
+                    && let Some(view) = self.surface_view(idx)
+                    && let Err(error) = window.suspend_surface(view, generation)
                 {
                     self.record_host_error_msg(&error.to_string());
                     if let Some(tab) = self.tabs.get_mut(idx) {
@@ -1318,22 +1459,30 @@ impl Session {
     }
 
     /// Drops the surface of tab `idx` for good (tab close, tab replace).
-    fn detach_tab_surface(&mut self, idx: usize, window: &mut Window) {
-        let Some(generation) = self
-            .tabs
-            .get(idx)
-            .and_then(|tab| tab.page.surface_generation())
-        else {
-            return;
-        };
-        if let Some(tab) = self.tabs.get_mut(idx)
-            && tab.page.detach_surface().is_ok()
-        {
-            self.counters.surfaces_detached = self.counters.surfaces_detached.saturating_add(1);
+    ///
+    /// The page's host handle can be stale after a view replacement, so the
+    /// layer generation comes from what was installed, not from the handle: a
+    /// stale handle must never turn into a leaked layer.
+    /// Removes every layer installed for `view` and counts the surface as
+    /// detached. The layer is keyed by view, not by generation: a page whose
+    /// host handle went stale still owns a layer, and a leaked layer outlives
+    /// the tab.
+    fn detach_surface_view(&mut self, view: SurfaceView, window: &mut Window) {
+        match window.detach_view(view) {
+            Ok(removed) => {
+                self.counters.surfaces_detached = self
+                    .counters
+                    .surfaces_detached
+                    .saturating_add(u64::try_from(removed).unwrap_or(1).max(1));
+            }
+            Err(error) => self.record_host_error_msg(&error.to_string()),
         }
-        if let Err(error) = window.detach_surface(generation) {
-            self.record_host_error_msg(&error.to_string());
-        }
+    }
+
+    /// Surface identity of tab `idx`: its stable tab id, which survives a view
+    /// replacement so the layer keeps matching the slot.
+    fn surface_view(&self, idx: usize) -> Option<SurfaceView> {
+        self.tabs.get(idx).map(|tab| SurfaceView::new(tab.id))
     }
 
     /// Keeps exactly one awake surface: the active tab's, and only while the
@@ -1401,11 +1550,12 @@ impl Session {
     fn teardown_host_views(&mut self, window: &mut Window) {
         for tab in &mut self.tabs {
             let generation = tab.page.surface_generation();
+            let view = SurfaceView::new(tab.id);
             if tab.page.close().is_ok() {
                 self.counters.views_closed = self.counters.views_closed.saturating_add(1);
             }
             if let Some(generation) = generation
-                && window.detach_surface(generation).is_ok()
+                && window.detach_surface(view, generation).is_ok()
             {
                 self.counters.surfaces_detached = self.counters.surfaces_detached.saturating_add(1);
             }
@@ -1651,31 +1801,15 @@ impl Session {
         let cancelled = tab.cancel_pending_nav("tab_closed");
         tab.nav.mark_tab_closed();
         // Surface first (the view's surface is revoked by `close`), then the
-        // view itself: both revocations are values, neither panics.
-        self.detach_tab_surface(index, window);
+        // view itself: both revocations are values, neither panics. The layer is
+        // addressed by the removed tab's identity, because `index` now names
+        // whatever tab slid into its place.
+        let closed_view = SurfaceView::new(tab.id);
+        let _ = tab.page.detach_surface();
+        self.detach_surface_view(closed_view, window);
         match tab.page.close() {
             Ok(()) => self.counters.views_closed = self.counters.views_closed.saturating_add(1),
             Err(error) => self.record_host_error("view close", &error),
-        }
-        // Revoke the tab's view and surface: every handle the executor and the
-        // layer held stops matching, and pending frames retire. The tab is
-        // still in place here so the helper can reach its page.
-        {
-            let page = &mut tab.page;
-            let generation = page.surface_generation();
-            match page.close() {
-                Ok(()) => self.counters.views_closed = self.counters.views_closed.saturating_add(1),
-                Err(error) => self.record_host_error("view close", &error),
-            }
-            if let Some(generation) = generation {
-                match window.detach_surface(generation) {
-                    Ok(()) => {
-                        self.counters.surfaces_detached =
-                            self.counters.surfaces_detached.saturating_add(1);
-                    }
-                    Err(error) => self.record_host_error_msg(&error.to_string()),
-                }
-            }
         }
         if self.trace.is_some() {
             if let Some((token, pending_url)) = cancelled {
@@ -3934,12 +4068,13 @@ impl Session {
                 self.visibility.should_paint(),
             )
             .map_err(|error| error.to_string())?;
+        let view = SurfaceView::new(self.active().id);
         let tab = self.active_mut();
         match tab.page.resize_surface(descriptor) {
             Ok(generation) => {
                 self.counters.surfaces_attached = self.counters.surfaces_attached.saturating_add(1);
                 window
-                    .resize_surface(previous, generation, descriptor)
+                    .resize_surface(view, previous, generation, descriptor)
                     .map_err(|error| error.to_string())
             }
             Err(error) => {
@@ -4898,7 +5033,7 @@ fn new_browser(
     width: u32,
     page_height: u32,
 ) -> Result<InteractiveBrowser, String> {
-    InteractiveBrowser::open_for_window(
+    let mut browser = InteractiveBrowser::open_for_window(
         HostSurface::MacOS { layer_id: 0 },
         launcher.clone(),
         url,
@@ -4906,7 +5041,17 @@ fn new_browser(
         base_dir,
         (width, page_height),
     )
-    .map_err(|error| error.to_string())
+    .map_err(|error| error.to_string())?;
+    // The child raster must be device-resolution, like the chrome band.
+    browser.set_device_scale(device_scale());
+    Ok(browser)
+}
+
+/// Device scale for child raster extents: the main display's backing scale.
+fn device_scale() -> f64 {
+    ae_appkit::main_display_scale()
+        .unwrap_or(2.0)
+        .clamp(1.0, 4.0)
 }
 
 fn open_initial_tabs(
@@ -5248,9 +5393,27 @@ impl JourneyRunner {
                     .map(|tab| tab.page.frame_bytes_in_flight())
                     .sum();
                 if layers > session.tabs.len() || in_flight > 0 || bytes > 0 {
+                    let per_tab: Vec<String> = session
+                        .tabs
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, tab)| {
+                            format!(
+                                "tab{idx}=f{}b{}g{:?}",
+                                tab.page.frames_in_flight(),
+                                tab.page.frame_bytes_in_flight(),
+                                tab.page
+                                    .surface_generation()
+                                    .map(ae_embed::host::SurfaceGeneration::raw)
+                            )
+                        })
+                        .collect();
                     return Err(format!(
-                        "assert_host_clean failed: layers={layers} tabs={} in_flight={in_flight} bytes={bytes}",
-                        session.tabs.len()
+                        "assert_host_clean failed: layers={layers} tabs={} in_flight={in_flight} bytes={bytes} presented={} submitted={} [{}]",
+                        session.tabs.len(),
+                        session.counters.frames_presented,
+                        session.counters.frames_submitted,
+                        per_tab.join(" ")
                     ));
                 }
                 self.advance(session, &format!("assert_host_clean:layers={layers}"));
@@ -7179,6 +7342,37 @@ fn format_receipt(
         "host_error_log={}",
         session.host_errors.join(" | ")
     ));
+    // Pixel provenance per tab: which present path ran and how many child
+    // frames it consumed. `child` is the isolated path; `shadow` means no child
+    // frame answered that document and binding yet.
+    for (idx, tab) in session.tabs.iter().enumerate() {
+        lines.push(format!(
+            "pixels_tab={idx} source={} child_frames_consumed={} child_load_failures={} child_loads={} child_scrolls={} renderer_pid={}",
+            tab.browser.diagnostics_source().label(),
+            tab.browser.child_frames_consumed(),
+            tab.browser.child_frame_failures(),
+            tab.browser.child_round_trips().0,
+            tab.browser.child_round_trips().1,
+            tab.browser
+                .renderer_os_pid(tab.browser.root_frame())
+                .map_or_else(|| "-".to_owned(), |pid| pid.to_string()),
+        ));
+    }
+    let consumed: u64 = session
+        .tabs
+        .iter()
+        .map(|tab| tab.browser.child_frames_consumed())
+        .sum();
+    lines.push(format!("child_frames_consumed={consumed}"));
+    let child_sources = session
+        .tabs
+        .iter()
+        .filter(|tab| tab.browser.diagnostics_source() == DiagnosticsSource::ChildFrame)
+        .count();
+    lines.push(format!(
+        "pixel_sources=child:{child_sources} tabs:{}",
+        session.tabs.len()
+    ));
     if session.counters.journey_steps > 0 {
         lines.push(format!("journey_steps={}", session.counters.journey_steps));
         lines.push(format!(
@@ -7187,6 +7381,29 @@ fn format_receipt(
         ));
     }
     lines.join("\n")
+}
+
+/// Nearest-neighbour upscale of a tightly packed RGBA8 image.
+#[allow(clippy::cast_possible_truncation)]
+fn scale_rgba_nearest(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
+    let mut out =
+        vec![0_u8; usize::try_from(dst_w).unwrap_or(0) * usize::try_from(dst_h).unwrap_or(0) * 4];
+    if src_w == 0 || src_h == 0 {
+        return out;
+    }
+    for y in 0..dst_h {
+        let sy = (u64::from(y) * u64::from(src_h) / u64::from(dst_h.max(1))) as u32;
+        for x in 0..dst_w {
+            let sx = (u64::from(x) * u64::from(src_w) / u64::from(dst_w.max(1))) as u32;
+            let from = ((u64::from(sy) * u64::from(src_w) + u64::from(sx)) * 4) as usize;
+            let to = ((u64::from(y) * u64::from(dst_w) + u64::from(x)) * 4) as usize;
+            if let (Some(source), Some(target)) = (src.get(from..from + 4), out.get_mut(to..to + 4))
+            {
+                target.copy_from_slice(source);
+            }
+        }
+    }
+    out
 }
 
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -7705,10 +7922,28 @@ impl LiveDriver {
         let Ok(Some((frame, bounds))) = session.active().browser.focused_local_bounds() else {
             return 0;
         };
-        let Ok(raster) = session.active_mut().browser.frame_raster(frame) else {
+        // The shadow raster is CSS-pixel sized, so frame-local CSS bounds index
+        // it directly.
+        let Ok(raster) = session.active_mut().browser.shadow_raster(frame) else {
             return 0;
         };
-        count_ring_pixels(&raster.pixels, raster.width, raster.height, bounds)
+        let ring = count_ring_pixels(&raster.pixels, raster.width, raster.height, bounds);
+        if std::env::var_os("AUX_FOCUS_DEBUG").is_some() {
+            let visited = raster
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|p| {
+                    p[0].abs_diff(26) <= 12 && p[1].abs_diff(115) <= 12 && p[2].abs_diff(232) <= 12
+                })
+                .count();
+            let _ = std::io::Write::write_all(
+                &mut std::io::stderr(),
+                format!("FOCUS frame={frame:?} raster={}x{} bounds={:?} ring={ring} ringcolor={visited}\n", raster.width, raster.height, bounds).as_bytes(),
+            );
+        }
+        ring
     }
 
     /// Reads the value typed text must have produced.
@@ -8003,10 +8238,21 @@ fn step_root_ready(driver: &mut LiveDriver) -> Result<String, String> {
         .browser
         .frame_process(s.active().browser.root_frame())
         .ok();
+    let extent = s.active().browser.child_extent();
+    let vp = s
+        .active()
+        .browser
+        .frame_viewport(s.active().browser.root_frame());
     let ok = url == ROOT_PAGE_URL && uploaded >= 1;
     drop(s);
     driver.root_pid = root_pid;
-    driver.assert(ok, format!("url={url} frames_before_replay={uploaded}"));
+    driver.assert(
+        ok,
+        format!(
+            "url={url} frames_before_replay={uploaded} device={}x{}@{} vp={vp:?}",
+            extent.0, extent.1, extent.2
+        ),
+    );
     if !ok {
         return Err(format!("root document not on screen (url={url})"));
     }
@@ -8035,17 +8281,37 @@ fn step_attach_child(driver: &mut LiveDriver) -> Result<String, String> {
     driver.child_frame = Some(child.frame_id);
     driver.root_pid = Some(root_pid);
     let distinct = child.process_id != root_pid;
-    let painted = s
+    let doc = s.active().browser.presentation_target();
+    let slot = s
+        .active()
+        .browser
+        .child_frame(child.frame_id, doc.0, doc.1, (0, 0))
+        .map(|slot| (slot.width, slot.height, slot.non_background_pixels));
+    let extent = s.active().browser.child_extent();
+    let failures = s.active().browser.child_frame_failures();
+    let vp = s.active().browser.frame_viewport(child.frame_id);
+    let load_extent = s.active().browser.last_child_extent();
+    let child_raster = s
         .active_mut()
         .browser
         .frame_raster(child.frame_id)
-        .map_err(|error| error.to_string())?
-        .non_background_pixels;
+        .map_err(|error| error.to_string())?;
+    let (painted, child_w, child_h) = slot.map_or(
+        (
+            child_raster.non_background_pixels,
+            child_raster.width,
+            child_raster.height,
+        ),
+        |(width, height, pixels)| (pixels, width, height),
+    );
     s.present(&mut driver.window)?;
     drop(s);
     driver.assert(
         painted > 0 && distinct,
-        format!("child_url={CHILD_OOPIF_URL} painted_pixels={painted} distinct_pid={distinct}"),
+        format!(
+            "child_url={CHILD_OOPIF_URL} painted_pixels={painted} extent={child_w}x{child_h} device={}x{}@{} slot={slot:?} failures={failures} vp={vp:?} load={load_extent:?} doc={doc:?} distinct_pid={distinct}",
+            extent.0, extent.1, extent.2
+        ),
     );
     if painted == 0 {
         return Err("cross-site child painted zero non-background pixels".to_owned());
@@ -8991,6 +9257,22 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    #[test]
+    fn nearest_upscale_repeats_source_pixels() {
+        // 2x1 source: red then blue.
+        let source = [255, 0, 0, 255, 0, 0, 255, 255];
+        let scaled = super::scale_rgba_nearest(&source, 2, 1, 4, 2);
+        assert_eq!(scaled.len(), 4 * 2 * 4);
+        // Each source pixel covers a 2x2 block.
+        assert_eq!(&scaled[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&scaled[4..8], &[255, 0, 0, 255]);
+        assert_eq!(&scaled[8..12], &[0, 0, 255, 255]);
+        let row = 4 * 4;
+        assert_eq!(&scaled[row..row + 4], &[255, 0, 0, 255]);
+        // A degenerate source yields a zero-filled target, never a panic.
+        assert_eq!(super::scale_rgba_nearest(&[], 0, 0, 2, 2).len(), 16);
     }
 
     #[test]

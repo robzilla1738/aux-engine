@@ -8,7 +8,8 @@
 //! # Contract version
 //!
 //! [`CONTRACT_VERSION`] increments whenever a signature, a terminal rule, or a
-//! rejection changes meaning. [`crate::ABI_VERSION`] tracks the C ABI in
+//! rejection changes meaning. Version 2 is the recovery/health revision (see
+//! the constant's own docs). [`crate::ABI_VERSION`] tracks the C ABI in
 //! `ae-embed-ffi`, which mirrors this module.
 //!
 //! # The six ratified contracts
@@ -16,13 +17,18 @@
 //! 1. **Engine → Partition → View.** [`PartitionHandle`] and [`ViewHandle`] carry
 //!    a generation. [`Host::destroy_view`], [`Host::replace_view`], and
 //!    [`Host::destroy_partition`] revoke every outstanding handle and settle that
-//!    view's pending work as cancelled. `StorageScope` keeps normal and ephemeral
-//!    namespaces apart ([`PartitionHandle::storage_key`]).
+//!    view's pending work as cancelled. A lost renderer is a typed
+//!    [`ViewHealth::RendererLost`] state: work returns [`HostError::RendererLost`],
+//!    frames [`FrameReject::RendererLost`], and [`Host::recover_view`] replaces the
+//!    view in place with a fresh realm at a new generation. `StorageScope` keeps
+//!    normal and ephemeral namespaces apart ([`PartitionHandle::storage_key`]).
 //! 2. **Command → Event.** [`Host::navigate`] and friends return a
 //!    [`CommandId`] and queue ordered events: `started`, `redirected` as needed,
 //!    `committed` or `same_document`, then exactly one terminal record.
 //!    [`Host::complete_command`] rejects a second completion. Stale navigations
-//!    are rejected after Back, replacement, close, and renderer restart.
+//!    are rejected after Back, replacement, close, and renderer restart. URL-only
+//!    navigation reports `Committed { empty }` because no fetch exists yet;
+//!    committing does not run scripts ([`Host::navigate_with_scripts`] does).
 //! 3. **Surface binding.** [`Host::bind_surface`], [`Host::resize_surface`],
 //!    [`Host::suspend_surface`], [`Host::reattach_surface`], and
 //!    [`Host::detach_surface`] validate scale, viewport in points, pixel extent,
@@ -38,6 +44,8 @@
 //! 6. **Diagnostics.** Every event carries a [`Correlation`] and a host-monotonic
 //!    timestamp; URLs are redacted; errors, cancellations, deadline exits,
 //!    dropped messages, frame misses, and copies are counted separately.
+//!    [`HostError::is_stale`] and [`HostError::is_revoked`] keep recovery noise
+//!    out of user-visible errors.
 //!
 //! # Thread affinity
 //!
@@ -95,8 +103,8 @@ pub use event::{
     SurfaceEvent, ViewEvent,
 };
 pub use frames::{
-    DamageRect, FrameDesc, FrameLease, FrameLife, FrameRecord, FrameTable, PixelFormat,
-    SubmitOutcome,
+    DamageRect, FrameDesc, FrameLease, FrameLife, FrameRecord, FrameRequest, FrameTable,
+    PixelFormat, SubmitOutcome,
 };
 pub use ids::{
     CommandId, DownloadId, FrameId, LayoutId, NavigationId, PartitionGeneration, PartitionHandle,
@@ -104,25 +112,30 @@ pub use ids::{
     ViewGeneration, ViewHandle, ViewId,
 };
 pub use input::{
-    CommandKind, GestureContext, HitTarget, InputEvent, InputReport, InputSource, Modifiers,
-    PendingCommand, PointerButton, PromptOutcome, RevokeReason, ShortcutAction,
+    AccessibleHandle, CommandKind, GestureContext, HitTarget, InputEvent, InputReport, InputSource,
+    Modifiers, PendingCommand, PointerButton, PromptOutcome, RevokeReason, ShortcutAction,
 };
 pub use surface::{
     ColourSpace, PixelExtent, SurfaceBinding, SurfaceDescriptor, SurfaceState, SurfaceTable,
     ViewportPoints,
 };
-pub use view::{DocumentOwner, full_damage, origin_of, site_of};
+pub use view::{DocumentOwner, LossState, Traversal, ViewHealth, full_damage, origin_of, site_of};
 
 use diag::{Diagnostics, MonotonicClock as DefaultClock};
 use ids::PartitionId as PartId;
 use sdk::PartitionSpec;
-use view::ViewState;
+use view::{ActiveNavigation, ViewState};
 
 use crate::Embed;
 use crate::sdk;
 
 /// Version of this host contract. See the module documentation.
-pub const CONTRACT_VERSION: u16 = 1;
+///
+/// 2: `tick` returns [`TickOutcome`], URL-only navigation reports
+/// `Committed { empty }` / [`NavigationOutcome::CommittedEmpty`], history has
+/// typed rejections, a lost view has [`ViewHealth`]/[`Host::recover_view`]
+/// instead of silently going empty, and `HostError` gained variants.
+pub const CONTRACT_VERSION: u16 = 2;
 
 /// Bound kept on retained events before the oldest is dropped.
 const DEFAULT_EVENT_CAPACITY: usize = 4096;
@@ -176,11 +189,22 @@ impl Default for HostConfig {
     }
 }
 
+/// Result of one [`Host::tick`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TickOutcome {
+    /// Command that settled the tick.
+    pub command: CommandId,
+    /// Whether a timer or animation callback actually ran, so the host knows
+    /// whether the frame can change.
+    pub ran: bool,
+}
+
 /// Ordered, bounded event queue.
 #[derive(Debug)]
 pub struct EventBus {
     queue: VecDeque<Event>,
     capacity: usize,
+    next_serial: u64,
 }
 
 impl EventBus {
@@ -190,11 +214,14 @@ impl EventBus {
         Self {
             queue: VecDeque::new(),
             capacity,
+            next_serial: 1,
         }
     }
 
     /// Queues `event`, dropping the oldest when full and counting the loss.
-    pub fn push(&mut self, event: Event, diag: &mut Diagnostics) {
+    pub fn push(&mut self, mut event: Event, diag: &mut Diagnostics) {
+        event.serial = self.next_serial;
+        self.next_serial = self.next_serial.saturating_add(1);
         diag.count_event();
         if self.queue.len() >= self.capacity.max(1) {
             self.queue.pop_front();
@@ -525,6 +552,7 @@ impl Host {
         let handle = ViewHandle::new(partition, id, generation);
         let ts = self.clock.now_us();
         let event = Event {
+            serial: 0,
             correlation: Correlation::of_view(handle),
             ts_us: ts,
             kind: EventKind::View(ViewEvent::Created {
@@ -540,7 +568,8 @@ impl Host {
     /// Replaces the delegate of a view slot and mints a new generation.
     ///
     /// Pending work on the old generation is cancelled, so any handle the caller
-    /// kept must be re-resolved.
+    /// kept must be re-resolved. On a lost view this performs a full
+    /// [`Host::recover_view`] (fresh realm), because the old realm is dead.
     ///
     /// # Errors
     /// [`HostError::StaleHandle`] for a stale handle.
@@ -550,6 +579,9 @@ impl Host {
         delegate: Option<Box<dyn HostDelegate>>,
     ) -> Result<ViewHandle, HostError> {
         self.check_thread()?;
+        if Self::view_of(&self.views, view)?.lost().is_some() {
+            return self.recover_view(view, delegate);
+        }
         self.revoke_pending(view, &RevokeReason::Replaced);
         let slot = self
             .views
@@ -599,6 +631,7 @@ impl Host {
         }
         let ts = self.clock.now_us();
         let event = Event {
+            serial: 0,
             correlation: Correlation::of_view(view),
             ts_us: ts,
             kind: EventKind::View(ViewEvent::Destroyed { reason }),
@@ -658,17 +691,26 @@ impl Host {
 
     /// Attaches a renderer process as document owner.
     ///
+    /// A lost view must be recovered first, otherwise the owner would contradict
+    /// the loss state.
+    ///
     /// # Errors
-    /// [`HostError::StaleHandle`] for a stale handle.
+    /// [`HostError::StaleHandle`] for a stale handle and
+    /// [`HostError::RendererLost`] while the view is lost.
     pub fn attach_renderer(&mut self, view: ViewHandle, pid: u32) -> Result<(), HostError> {
         self.check_thread()?;
         let ts = self.clock.now_us();
         let handle = {
             let state = Self::view_of_mut(&mut self.views, view)?;
+            if let Some(error) = state.lost_error() {
+                self.diag.bump(OutcomeClass::Error);
+                return Err(error);
+            }
             state.owner = DocumentOwner::Renderer(pid);
             state.handle(view.view_id())
         };
         let event = Event {
+            serial: 0,
             correlation: Correlation::of_view(handle),
             ts_us: ts,
             kind: EventKind::View(ViewEvent::RendererAttached { pid }),
@@ -696,6 +738,7 @@ impl Host {
         };
         let ts = self.clock.now_us();
         let event = Event {
+            serial: 0,
             correlation: Correlation::of_view(view),
             ts_us: ts,
             kind: EventKind::View(ViewEvent::RendererDetached { pid }),
@@ -706,14 +749,137 @@ impl Host {
         Ok(())
     }
 
-    /// Reports a renderer loss: retires frames, cancels pending work, and asks
-    /// the delegate.
+    /// Health of the view's document.
+    ///
+    /// # Errors
+    /// [`HostError::StaleHandle`] for a stale handle.
+    pub fn health(&self, view: ViewHandle) -> Result<ViewHealth, HostError> {
+        Ok(Self::view_of(&self.views, view)?.health)
+    }
+
+    /// Last rejected surface request, cleared by the next success.
+    ///
+    /// # Errors
+    /// [`HostError::StaleHandle`] for a stale handle.
+    pub fn surface_last_reject(
+        &self,
+        view: ViewHandle,
+    ) -> Result<Option<SurfaceReject>, HostError> {
+        Ok(Self::view_of(&self.views, view)?
+            .last_surface_reject
+            .clone())
+    }
+
+    /// Replaces a lost view with a fresh realm in the same slot.
+    ///
+    /// The view keeps its partition, URL and (if it had one) its surface, bound
+    /// at a new generation, so pre-loss frames stay stale. The returned handle is
+    /// the new generation; the old one is revoked. The recovered view starts with
+    /// no committed document, so the host navigates again — that is the recovery
+    /// contract, not an implicit reload. `url`/`site` keep the last committed
+    /// values so the host knows what to navigate to; `committed_document` is
+    /// `None` until it does. `delegate: None` keeps the current delegate.
+    ///
+    /// Pending prompts are cancelled, pointer capture and any IME composition are
+    /// released, in-flight frames are retired (their leases stay valid but belong
+    /// to the old frame-table epoch), and a suspended surface stays suspended.
+    ///
+    /// # Errors
+    /// [`HostError::NotLost`] when the view is healthy,
+    /// [`HostError::StaleHandle`] for a stale handle, and
+    /// [`HostError::Engine`] when the fresh realm cannot be built.
+    pub fn recover_view(
+        &mut self,
+        view: ViewHandle,
+        delegate: Option<Box<dyn HostDelegate>>,
+    ) -> Result<ViewHandle, HostError> {
+        self.check_thread()?;
+        let pid = {
+            let state = Self::view_of(&self.views, view)?;
+            state.lost().ok_or(HostError::NotLost)?
+        };
+        self.revoke_pending(view, &RevokeReason::RendererRestart);
+        // Build the realm before anything is mutated, so a failure leaves the
+        // handle the caller holds reachable.
+        let embed = Embed::empty().map_err(|error| HostError::Engine(error.to_string()))?;
+        let clock = self.clock.as_ref();
+        let generation = ViewGeneration::new(
+            Self::view_of(&self.views, view)?
+                .generation
+                .raw()
+                .saturating_add(1),
+        );
+        if let Some(slot) = self.views.get_mut(&view.view_id()) {
+            slot.generation = generation;
+        }
+        let (surface, partition) = {
+            let slot = self
+                .views
+                .get_mut(&view.view_id())
+                .ok_or(HostError::Revoked { view })?;
+            let state = slot
+                .state
+                .as_deref_mut()
+                .ok_or(HostError::Revoked { view })?;
+            state.generation = generation;
+            state.embed = embed;
+            state.coordinator =
+                crate::navigation::NavigationCoordinator::new(u64::from(state.id.raw()));
+            state.owner = DocumentOwner::Empty;
+            state.health = ViewHealth::Live;
+            state.focus = None;
+            state.capture = false;
+            state.composition = ae_dom::CompositionSession::default();
+            state.active_navigation = None;
+            state.history_html.clear();
+            state.frames = FrameTable::next_epoch(state.frames.limit(), state.frames.epoch());
+            state.pending.clear();
+            state.last_surface_reject = None;
+            let suspended = state.surface.state() == SurfaceState::Suspended;
+            let descriptor = state.surface.descriptor().copied();
+            let surface = match descriptor {
+                Some(descriptor) => state.surface.rebind(descriptor, suspended).ok(),
+                None => None,
+            };
+            if let Some(delegate) = delegate {
+                state.delegate = Some(delegate);
+            }
+            (surface, state.partition)
+        };
+        let handle = view.with_generation(generation);
+        let ts = clock.now_us();
+        let event = Event {
+            serial: 0,
+            correlation: Correlation::of_view(handle),
+            ts_us: ts,
+            kind: EventKind::View(ViewEvent::Recovered {
+                pid,
+                surface: surface.unwrap_or_else(|| SurfaceGeneration::new(0)),
+            }),
+            site: String::new(),
+        };
+        let diag = &mut self.diag;
+        self.events.push(event, diag);
+        let _ = partition;
+        Ok(handle)
+    }
+
+    /// Reports a renderer loss: retires frames, cancels pending work, marks the
+    /// view [`ViewHealth::RendererLost`], and asks the delegate.
+    ///
+    /// The view stays live but refuses document work with
+    /// [`HostError::RendererLost`] (navigation, history, evaluate, tick,
+    /// `run_scripts`, input) and rejects frames with
+    /// [`FrameReject::RendererLost`] until [`Host::recover_view`] (same slot,
+    /// fresh realm) or a new view is used. Host-side calls stay available:
+    /// surface bind/resize/suspend/reattach/detach, prompts, downloads,
+    /// diagnostics, and `health`.
     ///
     /// # Errors
     /// [`HostError::StaleHandle`] for a stale handle.
     pub fn report_renderer_loss(&mut self, view: ViewHandle, pid: u32) -> Result<(), HostError> {
         self.check_thread()?;
-        self.revoke_pending(view, &RevokeReason::RendererRestart);
+        self.revoke_pending_at(view, &RevokeReason::RendererRestart, Some(pid));
         let (clock, diag) = (self.clock.as_ref(), &mut self.diag);
         let state = Self::view_of_mut(&mut self.views, view)?;
         state.report_crash(pid, &mut self.events, diag, clock);
@@ -795,8 +961,19 @@ impl Host {
 
     /// Starts a navigation.
     ///
+    /// `html` installs a document body. With `None` there is no fetch in this
+    /// build: the commit still mints a document id, history entry, and
+    /// `started`/`committed` events, but the **previous DOM stays live**. That is
+    /// reported as `Committed { empty: true }` and settles as
+    /// [`NavigationOutcome::CommittedEmpty`] instead of `Painted`, and frames from
+    /// before it are stale because the document id moved.
+    ///
+    /// Committing does **not** run scripts; call [`Host::run_scripts`] after
+    /// `committed`, or use [`Host::navigate_with_scripts`].
+    ///
     /// # Errors
-    /// [`HostError::OwnedByRenderer`] when a renderer owns the document.
+    /// [`HostError::OwnedByRenderer`] when a renderer owns the document, and
+    /// [`HostError::RendererLost`] while the view is lost.
     #[allow(clippy::needless_pass_by_value)]
     pub fn navigate(
         &mut self,
@@ -807,8 +984,8 @@ impl Host {
         self.check_thread()?;
         self.require_view(view)?;
         let command = self.mint_command();
-        if let Some((previous, _)) = Self::view_of(&self.views, view)?.active_navigation {
-            self.settle(previous, NavigationOutcome::Superseded);
+        if let Some(previous) = Self::view_of(&self.views, view)?.active_navigation {
+            self.settle(previous.command, NavigationOutcome::Superseded);
         }
         let (clock, diag) = (self.clock.as_ref(), &mut self.diag);
         let result = {
@@ -821,9 +998,13 @@ impl Host {
             PendingCommand::new(view, CommandKind::Navigation, command),
         );
         match result {
-            Ok(view::NavResult::Committed { document }) => {
+            Ok(view::NavResult::Committed { document, empty }) => {
                 if let Ok(state) = Self::view_of_mut(&mut self.views, view) {
-                    state.active_navigation = Some((command, NavigationId::new(document)));
+                    state.active_navigation = Some(ActiveNavigation {
+                        command,
+                        navigation: NavigationId::new(document),
+                        empty,
+                    });
                 }
                 Ok(command)
             }
@@ -842,51 +1023,84 @@ impl Host {
         }
     }
 
+    /// Navigates and runs the committed document's scripts in one call.
+    ///
+    /// `resolve` supplies external script sources exactly as
+    /// [`Host::run_scripts`] does.
+    ///
+    /// # Errors
+    /// Same as [`Host::navigate`] and [`Host::run_scripts`].
+    pub fn navigate_with_scripts(
+        &mut self,
+        view: ViewHandle,
+        request: NavigateRequest,
+        html: &str,
+        resolve: &mut dyn FnMut(&str) -> Option<String>,
+    ) -> Result<(CommandId, crate::ScriptRunReport), HostError> {
+        let command = self.navigate(view, request, Some(html))?;
+        let report = self.run_scripts(view, resolve)?;
+        Ok((command, report))
+    }
+
     /// Goes back one history entry.
+    ///
+    /// # Errors
+    /// [`HostError::NoBackEntry`] when there is no earlier entry, plus the
+    /// [`Host::navigate`] errors.
     ///
     /// # Errors
     /// Same as [`Host::navigate`].
     pub fn back(&mut self, view: ViewHandle) -> Result<CommandId, HostError> {
-        self.traverse(view, -1)
+        self.traverse(view, view::Traversal::Back)
     }
 
     /// Goes forward one history entry.
     ///
     /// # Errors
-    /// Same as [`Host::navigate`].
+    /// [`HostError::NoForwardEntry`] when there is no later entry, plus the
+    /// [`Host::navigate`] errors.
     pub fn forward(&mut self, view: ViewHandle) -> Result<CommandId, HostError> {
-        self.traverse(view, 1)
+        self.traverse(view, view::Traversal::Forward)
     }
 
     /// Reloads the current document.
     ///
     /// # Errors
-    /// Same as [`Host::navigate`].
+    /// [`HostError::NoReloadEntry`] when no body is stored for the entry, plus the
+    /// [`Host::navigate`] errors.
     pub fn reload(&mut self, view: ViewHandle) -> Result<CommandId, HostError> {
-        self.traverse(view, 0)
+        self.traverse(view, view::Traversal::Reload)
     }
 
-    fn traverse(&mut self, view: ViewHandle, delta: isize) -> Result<CommandId, HostError> {
+    fn traverse(
+        &mut self,
+        view: ViewHandle,
+        traversal: view::Traversal,
+    ) -> Result<CommandId, HostError> {
         self.check_thread()?;
         self.require_view(view)?;
         let command = self.mint_command();
-        if let Some((previous, _)) = Self::view_of(&self.views, view)?.active_navigation {
-            self.settle(previous, NavigationOutcome::Superseded);
+        if let Some(previous) = Self::view_of(&self.views, view)?.active_navigation {
+            self.settle(previous.command, NavigationOutcome::Superseded);
         }
         let (clock, diag) = (self.clock.as_ref(), &mut self.diag);
         let result = {
             let state = Self::view_of_mut(&mut self.views, view)?;
             state.pending.insert(command);
-            state.traverse(command, delta, &mut self.events, diag, clock)
+            state.traverse(command, traversal, &mut self.events, diag, clock)
         };
         self.pending.insert(
             command,
             PendingCommand::new(view, CommandKind::Navigation, command),
         );
         match result {
-            Ok(view::NavResult::Committed { document }) => {
+            Ok(view::NavResult::Committed { document, empty }) => {
                 if let Ok(state) = Self::view_of_mut(&mut self.views, view) {
-                    state.active_navigation = Some((command, NavigationId::new(document)));
+                    state.active_navigation = Some(ActiveNavigation {
+                        command,
+                        navigation: NavigationId::new(document),
+                        empty,
+                    });
                 }
                 Ok(command)
             }
@@ -933,29 +1147,81 @@ impl Host {
         Ok(Self::view_of(&self.views, view)?.accessible_names())
     }
 
+    /// Accessible nodes with live targets, flattened in tree order, for a
+    /// platform accessibility bridge.
+    ///
+    /// # Errors
+    /// [`HostError::StaleHandle`] for a stale handle.
+    pub fn accessible_handles(&self, view: ViewHandle) -> Result<Vec<AccessibleHandle>, HostError> {
+        Ok(Self::view_of(&self.views, view)?.accessible_handles())
+    }
+
+    /// Asks the engine what frame the producer should make next.
+    ///
+    /// # Errors
+    /// [`HostError::Frame`] when the surface cannot take frames or nothing is
+    /// committed, and [`HostError::RendererLost`] while the view is lost.
+    pub fn frame_request(&mut self, view: ViewHandle) -> Result<FrameRequest, HostError> {
+        self.check_thread()?;
+        Self::view_of_mut(&mut self.views, view)?.frame_request()
+    }
+
+    /// Submits the frame described by `request` with `bytes`, using the request's
+    /// full damage rectangle.
+    ///
+    /// # Errors
+    /// [`HostError::Frame`] with [`FrameReject::LengthMismatch`] when `bytes` is
+    /// not [`FrameRequest::required_len`] long, plus every other frame rule.
+    pub fn submit_requested_frame(
+        &mut self,
+        view: ViewHandle,
+        request: &FrameRequest,
+        bytes: &[u8],
+    ) -> Result<SubmitOutcome, HostError> {
+        self.check_thread()?;
+        let required = request.required_len();
+        if bytes.len() != required {
+            self.diag.bump(OutcomeClass::Error);
+            return Err(HostError::Frame(FrameReject::LengthMismatch {
+                length: bytes.len(),
+                required,
+            }));
+        }
+        let damage = [request.damage];
+        let desc = request.describe(bytes).damage(damage.as_slice());
+        self.submit_frame(view, &desc)
+    }
+
     /// Evaluates `source` and returns the value without event polling.
     ///
     /// # Errors
     /// Same as [`Host::evaluate`], plus [`HostError::Engine`] when the script
     /// throws or the value cannot be read back.
+    /// Unlike [`Host::evaluate`] alone, this looks the value up in the queue
+    /// without draining it, so events stay available to the host.
+    ///
+    /// # Errors
+    /// Same as [`Host::evaluate`], plus [`HostError::Engine`] when the result was
+    /// already dropped from a full queue.
     pub fn evaluate_now(&mut self, view: ViewHandle, source: &str) -> Result<String, HostError> {
         let command = self.evaluate(view, source)?;
-        for event in self.drain_events() {
-            if let EventKind::Page(PageEvent::Evaluated {
-                command: id,
-                value,
-                truncated,
-            }) = event.kind
-                && id == command
-            {
-                return Ok(if truncated {
+        let found = self
+            .events
+            .queue
+            .iter()
+            .find_map(|event| match &event.kind {
+                EventKind::Page(PageEvent::Evaluated {
+                    command: id,
+                    value,
+                    truncated,
+                }) if *id == command => Some(if *truncated {
                     format!("{value}…")
                 } else {
-                    value
-                });
-            }
-        }
-        Err(HostError::Engine("evaluation produced no value".to_owned()))
+                    value.clone()
+                }),
+                _ => None,
+            });
+        found.ok_or_else(|| HostError::Engine("evaluation result was not retained".to_owned()))
     }
 
     /// Runs the committed document's scripts.
@@ -992,7 +1258,7 @@ impl Host {
             PendingCommand::new(view, CommandKind::Evaluate, command),
         );
         match &result {
-            Ok(()) => self.settle_ok(command),
+            Ok(()) => self.settle_ok(command, None),
             Err(error) => self.settle_err(command, error),
         }
         result.map(|()| command)
@@ -1002,7 +1268,7 @@ impl Host {
     ///
     /// # Errors
     /// [`HostError::OwnedByRenderer`] when a renderer owns the document.
-    pub fn tick(&mut self, view: ViewHandle, now_ms: i64) -> Result<CommandId, HostError> {
+    pub fn tick(&mut self, view: ViewHandle, now_ms: i64) -> Result<TickOutcome, HostError> {
         self.check_thread()?;
         self.require_view(view)?;
         let command = self.mint_command();
@@ -1019,10 +1285,10 @@ impl Host {
             PendingCommand::new(view, CommandKind::Tick, command),
         );
         match &result {
-            Ok(_) => self.settle_ok(command),
+            Ok(ran) => self.settle_ok(command, Some(*ran)),
             Err(error) => self.settle_err(command, error),
         }
-        result.map(|_| command)
+        result.map(|ran| TickOutcome { command, ran })
     }
 
     /// Settles `command` explicitly. Used by the renderer path and by hosts that
@@ -1065,14 +1331,12 @@ impl Host {
         Ok(())
     }
 
-    /// Pending commands for a view.
+    /// Pending commands for a view, oldest first.
     #[must_use]
     pub fn pending_commands(&self, view: ViewHandle) -> Vec<CommandId> {
-        self.pending
-            .values()
-            .filter(|pending| pending.view() == view)
-            .map(|pending| pending.command())
-            .collect()
+        Self::view_of(&self.views, view)
+            .map(|state| state.pending.iter().copied().collect())
+            .unwrap_or_default()
     }
 
     // ---- frames -----------------------------------------------------------
@@ -1107,13 +1371,22 @@ impl Host {
             let (_, first) = state.present_frame(frame, &mut self.events, diag, clock)?;
             if first { state.active_navigation } else { None }
         };
-        if let Some((command, _)) = settled {
-            self.settle(command, NavigationOutcome::Painted);
+        if let Some(active) = settled {
+            let outcome = if active.empty {
+                NavigationOutcome::CommittedEmpty
+            } else {
+                NavigationOutcome::Painted
+            };
+            self.settle(active.command, outcome);
         }
         Ok(())
     }
 
     /// Releases one lease. Bytes retire with the last lease.
+    ///
+    /// A lease minted before a recovery carries an older frame-table epoch; it is
+    /// accepted with the new handle and releases nothing there, because its record
+    /// was already retired by the loss.
     ///
     /// # Errors
     /// [`HostError::Frame`] when the frame is unknown.
@@ -1121,12 +1394,14 @@ impl Host {
     pub fn release_frame(&mut self, view: ViewHandle, lease: FrameLease) -> Result<(), HostError> {
         self.check_thread()?;
         let frame = lease.frame();
+        let epoch = lease.epoch();
         let freed = {
             let state = Self::view_of_mut(&mut self.views, view)?;
-            state.frames.release(frame)
+            state.frames.release(frame, epoch)
         };
         let ts = self.clock.now_us();
         let event = Event {
+            serial: 0,
             correlation: Correlation::of_view(view).with_frame(frame),
             ts_us: ts,
             kind: EventKind::Frame(FrameEvent::Released {
@@ -1186,6 +1461,7 @@ impl Host {
             let ts = self.clock.now_us();
             let label = error.label().to_owned();
             let event = Event {
+                serial: 0,
                 correlation: Correlation::of_view(view),
                 ts_us: ts,
                 kind: EventKind::Input(InputRecord::Rejected { label }),
@@ -1319,6 +1595,7 @@ impl Host {
         };
         let ts = self.clock.now_us();
         let event = Event {
+            serial: 0,
             correlation: Correlation::of_view(view),
             ts_us: ts,
             kind: EventKind::Prompt(PromptEvent::Answered { id, outcome }),
@@ -1385,6 +1662,7 @@ impl Host {
             cancelled += 1;
             let ts = self.clock.now_us();
             let event = Event {
+                serial: 0,
                 correlation: Correlation::of_view(view),
                 ts_us: ts,
                 kind: EventKind::Prompt(PromptEvent::Answered {
@@ -1531,12 +1809,16 @@ impl Host {
         if matches!(outcome, NavigationOutcome::Cancelled { .. }) {
             self.diag.bump(OutcomeClass::Cancellation);
         }
-        if outcome.is_failure() {
+        if matches!(outcome, NavigationOutcome::RendererLost { .. }) {
+            self.diag.bump(OutcomeClass::RendererLoss);
+        } else if outcome.is_failure() {
             self.diag.bump(OutcomeClass::Error);
         }
         if matches!(
             outcome,
-            NavigationOutcome::CommittedOnly | NavigationOutcome::Painted
+            NavigationOutcome::CommittedOnly
+                | NavigationOutcome::Painted
+                | NavigationOutcome::CommittedEmpty
         ) {
             self.diag.bump(OutcomeClass::Commit);
         }
@@ -1554,6 +1836,7 @@ impl Host {
             outcome.label(),
         );
         let event = Event {
+            serial: 0,
             correlation,
             ts_us: ts,
             kind: EventKind::Navigation(NavigationRecord {
@@ -1569,24 +1852,26 @@ impl Host {
         };
         let diag = &mut self.diag;
         self.events.push(event, diag);
-        if let Ok(state) = Self::view_of_mut(&mut self.views, view)
-            && state
+        if let Ok(state) = Self::view_of_mut(&mut self.views, view) {
+            state.pending.remove(&command);
+            if state
                 .active_navigation
-                .is_some_and(|(active, _)| active == command)
-        {
-            state.active_navigation = None;
+                .is_some_and(|active| active.command == command)
+            {
+                state.active_navigation = None;
+            }
         }
     }
 
-    fn settle_ok(&mut self, command: CommandId) {
-        self.settled_terminal(command, None);
+    fn settle_ok(&mut self, command: CommandId, ran: Option<bool>) {
+        self.settled_terminal(command, None, ran);
     }
 
     fn settle_err(&mut self, command: CommandId, error: &HostError) {
-        self.settled_terminal(command, Some(error.to_string()));
+        self.settled_terminal(command, Some(error.to_string()), None);
     }
 
-    fn settled_terminal(&mut self, command: CommandId, failure: Option<String>) {
+    fn settled_terminal(&mut self, command: CommandId, failure: Option<String>, ran: Option<bool>) {
         let Some(pending) = self.pending.remove(&command) else {
             return;
         };
@@ -1598,14 +1883,19 @@ impl Host {
             self.diag.bump(OutcomeClass::Error);
         }
         let view = pending.view();
+        if let Ok(state) = Self::view_of_mut(&mut self.views, view) {
+            state.pending.remove(&command);
+        }
         let ts = self.clock.now_us();
         let event = Event {
+            serial: 0,
             correlation: Correlation::of_view(view).with_command(command),
             ts_us: ts,
             kind: EventKind::Command(CommandTerminal {
                 command,
                 kind: pending.kind(),
                 failure,
+                ran,
             }),
             site: String::new(),
         };
@@ -1614,6 +1904,10 @@ impl Host {
     }
 
     fn revoke_pending(&mut self, view: ViewHandle, reason: &RevokeReason) {
+        self.revoke_pending_at(view, reason, None);
+    }
+
+    fn revoke_pending_at(&mut self, view: ViewHandle, reason: &RevokeReason, pid: Option<u32>) {
         let commands: Vec<CommandId> = self
             .pending
             .values()
@@ -1622,7 +1916,9 @@ impl Host {
             .collect();
         for command in commands {
             let outcome = match reason {
-                RevokeReason::RendererRestart => NavigationOutcome::RendererLost { pid: 0 },
+                RevokeReason::RendererRestart => NavigationOutcome::RendererLost {
+                    pid: pid.unwrap_or(0),
+                },
                 RevokeReason::Shutdown | RevokeReason::Destroyed | RevokeReason::Replaced => {
                     NavigationOutcome::Closed
                 }
@@ -1631,6 +1927,9 @@ impl Host {
                 },
             };
             self.settle(command, outcome);
+        }
+        if let Ok(state) = Self::view_of_mut(&mut self.views, view) {
+            state.pending.clear();
         }
         self.cancel_prompts_for(view);
     }
@@ -1646,10 +1945,11 @@ fn build_handle(view: ViewId, generation: ViewGeneration, state: &ViewState) -> 
 
 fn outcome_class(outcome: &NavigationOutcome) -> OutcomeClass {
     match outcome {
-        NavigationOutcome::Painted | NavigationOutcome::CommittedOnly => OutcomeClass::Commit,
-        NavigationOutcome::Failed { .. } | NavigationOutcome::RendererLost { .. } => {
-            OutcomeClass::Error
-        }
+        NavigationOutcome::Painted
+        | NavigationOutcome::CommittedOnly
+        | NavigationOutcome::CommittedEmpty => OutcomeClass::Commit,
+        NavigationOutcome::Failed { .. } => OutcomeClass::Error,
+        NavigationOutcome::RendererLost { .. } => OutcomeClass::RendererLoss,
         NavigationOutcome::Superseded => OutcomeClass::Stale,
         NavigationOutcome::Cancelled { .. } | NavigationOutcome::Closed => {
             OutcomeClass::Cancellation

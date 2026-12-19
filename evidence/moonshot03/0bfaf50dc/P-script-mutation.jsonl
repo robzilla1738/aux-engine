@@ -1,0 +1,17 @@
+{"schema":"aux-engine/moonshot03-trace/1","seq":1,"t_ns":2259889208,"node":"P","kind":"spawn","host":"headless","renderer_pid":72991,"frame":1,"reason":"navigation"}
+{"schema":"aux-engine/moonshot03-trace/1","seq":2,"t_ns":2260060750,"node":"P","kind":"nav_started","host":"headless","view":"view-1","renderer_pid":72991,"url_redacted":"https://site-a.test/scripted","frame":1,"task":1}
+{"schema":"aux-engine/moonshot03-trace/1","seq":3,"t_ns":2445816000,"node":"P","kind":"copies","host":"headless","view":"view-1","renderer_pid":72991,"bytes":1920000,"where":"child-to-kernel"}
+{"schema":"aux-engine/moonshot03-trace/1","seq":4,"t_ns":2445858208,"node":"P","kind":"dom_mutation","host":"headless","view":"view-1","renderer_pid":72991,"count":41,"frame":1}
+{"schema":"aux-engine/moonshot03-trace/1","seq":5,"t_ns":2445868875,"node":"P","kind":"frame_produced","host":"headless","view":"view-1","renderer_pid":72991,"nav":1,"frame":1,"damage":"800x600+0+0","bytes":1920000,"copies":1}
+{"schema":"aux-engine/moonshot03-trace/1","seq":6,"t_ns":2446245916,"node":"P","kind":"copies","host":"headless","view":"view-1","renderer_pid":72991,"bytes":1920000,"where":"kernel-to-surface"}
+{"schema":"aux-engine/moonshot03-trace/1","seq":7,"t_ns":2446262083,"node":"P","kind":"frame_presented","host":"headless","view":"view-1","renderer_pid":72991,"nav":1,"frame":1,"presented_total":1}
+{"schema":"aux-engine/moonshot03-trace/1","seq":8,"t_ns":2471618250,"node":"P","kind":"counters","host":"headless","errors":0,"cancellations":0,"deadline_exits":0,"dropped":0,"frame_misses":0,"copies":2}
+{"schema":"aux-engine/moonshot03-trace/1","seq":1,"t_ns":1746037167,"node":"P","kind":"spawn","host":"headless","renderer_pid":4154,"frame":1,"reason":"navigation"}
+{"schema":"aux-engine/moonshot03-trace/1","seq":2,"t_ns":1746552000,"node":"P","kind":"nav_started","host":"headless","view":"view-1","renderer_pid":4154,"url_redacted":"https://site-a.test/scripted","frame":1,"task":1}
+{"schema":"aux-engine/moonshot03-trace/1","seq":3,"t_ns":1876322500,"node":"P","kind":"attach","host":"headless","view":"view-1","renderer_pid":4154,"cycle":1,"transport":"ring"}
+{"schema":"aux-engine/moonshot03-trace/1","seq":4,"t_ns":1876392167,"node":"P","kind":"copies","host":"headless","view":"view-1","renderer_pid":4154,"bytes":1920000,"where":"child-to-kernel"}
+{"schema":"aux-engine/moonshot03-trace/1","seq":5,"t_ns":1876410792,"node":"P","kind":"dom_mutation","host":"headless","view":"view-1","renderer_pid":4154,"count":41,"frame":1}
+{"schema":"aux-engine/moonshot03-trace/1","seq":6,"t_ns":1876424500,"node":"P","kind":"frame_produced","host":"headless","view":"view-1","renderer_pid":4154,"nav":1,"frame":1,"damage":"800x600+0+0","bytes":1920000,"copies":1}
+{"schema":"aux-engine/moonshot03-trace/1","seq":7,"t_ns":1876758250,"node":"P","kind":"copies","host":"headless","view":"view-1","renderer_pid":4154,"bytes":1920000,"where":"kernel-to-surface"}
+{"schema":"aux-engine/moonshot03-trace/1","seq":8,"t_ns":1876814417,"node":"P","kind":"frame_presented","host":"headless","view":"view-1","renderer_pid":4154,"nav":1,"frame":1,"presented_total":1}
+{"schema":"aux-engine/moonshot03-trace/1","seq":9,"t_ns":1899794542,"node":"P","kind":"counters","host":"headless","errors":0,"cancellations":0,"deadline_exits":0,"dropped":0,"frame_misses":0,"stale_inputs":0,"copies":2}

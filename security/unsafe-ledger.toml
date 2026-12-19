@@ -15,9 +15,9 @@ schema_version = 1
 [[crate]]
 name = "ae-ipc"
 tier = 1
-max_unsafe_blocks = 1
-justification = "Reconstructs OwnedFd from validated inherited IPC file descriptor passed by ae-sandbox."
-evidence = ["Miri/fd validation check", "cross-process integration test"]
+max_unsafe_blocks = 21
+justification = "Reconstructs OwnedFd from validated inherited IPC file descriptor passed by ae-sandbox, and owns the SPEC §4 sealed shared-memory frame ring: POSIX shm create/open/map/close/unlink and SCM_RIGHTS descriptor passing so pixels never travel as socket copies. The ring adds the shared-mapping read/write spans, the fd-passing control message (`send_fd`/`recv_fd`) and the header writes. Every block carries a SAFETY proof; a mapping is validated by a magic and version header before any pixel is read, and every received descriptor is checked for count and truncated payloads before adoption."
+evidence = ["Miri/fd validation check", "cross-process integration test", "shm publish/damage round-trip test", "kernel-demo ring transport (copies drop from full frame to damage on typed input)"]
 
 [[crate]]
 name = "ae-sandbox"

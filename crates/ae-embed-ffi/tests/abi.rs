@@ -18,7 +18,7 @@ use aux_engine::{
 
 #[test]
 fn abi_version_is_three() {
-    assert_eq!(aux_engine_abi_version(), 2);
+    assert_eq!(aux_engine_abi_version(), 3);
 }
 
 #[test]
@@ -42,6 +42,9 @@ fn host_roundtrip_drives_the_contract_from_c() -> Result<(), String> {
     for needle in [
         "\"value\":\"3\"",
         "\"stale_rejected\":true",
+        "\"history_typed\":true",
+        "\"lost\":true",
+        "\"recovered\":true",
         "\"revoked\":true",
     ] {
         if !text.contains(needle) {
@@ -203,7 +206,7 @@ fn python_ctypes_loads_the_cdylib() -> Result<(), String> {
     if !output.status.success() {
         return Err(format!("python smoke failed: {stdout}{stderr}"));
     }
-    if !stdout.contains("version=2") || !stdout.contains("value=3") {
+    if !stdout.contains("version=3") || !stdout.contains("value=3") {
         return Err(format!("python smoke output: {stdout}{stderr}"));
     }
     Ok(())

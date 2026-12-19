@@ -12,7 +12,10 @@ use super::{
 
 pub(crate) fn fail_gc<'gc>(err: GcError) -> Fail<'gc> {
     // Temporary diagnosis aid.
-    host(format!("{err}\n{}", std::backtrace::Backtrace::force_capture()))
+    host(format!(
+        "{err}\n{}",
+        std::backtrace::Backtrace::force_capture()
+    ))
 }
 
 pub(crate) fn write_slot<'a>(token: &GcBarrierToken<'a>, slot: &mut Slot, val: Val<'a>) {
@@ -1046,7 +1049,12 @@ impl<'gc> Interp<'gc> {
         Ok(false)
     }
 
-    fn step(&mut self) -> Result<(), Fail<'gc>> {
+    /// Runs the opcode at the frame's current `pc`.
+    ///
+    /// The guarded-region compiler uses this for the one shape with no
+    /// machine-code lowering: a call, whose argument list is already pending on
+    /// the frame. Dispatching the real opcode reproduces the call exactly.
+    pub(crate) fn step(&mut self) -> Result<(), Fail<'gc>> {
         let Some(op) = self.fetch()? else {
             return self.do_return(Val::undef());
         };

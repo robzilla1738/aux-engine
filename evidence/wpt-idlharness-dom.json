@@ -11042,6 +11042,7 @@
     }
   ],
   "filter": null,
+  "fuel": 4000000000,
   "limit": null,
   "missing_interfaces": [
     "CaretPosition",
@@ -11053,7 +11054,7 @@
     "PerformanceObserverEntryList",
     "VisualViewport"
   ],
-  "schema": "aux-engine/wpt-idlharness/1",
+  "schema": "aux-engine/wpt-idlharness/2",
   "tests": "crates/ae-testing/idlharness",
   "totals": {
     "error": 0,

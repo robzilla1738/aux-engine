@@ -20,6 +20,14 @@ use ae_embed::sdk::PartitionSpec;
 const HTML: &str = "<!doctype html><html><body><h1>host consumer</h1>\
                     <script>window.marker = 41 + 1;</script></body></html>";
 
+fn request_of(url: &str) -> NavigateRequest {
+    NavigateRequest {
+        url: url.to_owned(),
+        same_document: false,
+        replace: false,
+    }
+}
+
 fn descriptor(width: f64, height: f64) -> SurfaceDescriptor {
     let viewport = ViewportPoints::new(width, height);
     let (pixel_width, pixel_height) = viewport.to_pixels(2.0);
@@ -51,15 +59,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let view = host.create_view(ephemeral, Some(Box::new(PermissiveDelegate)))?;
     let surface = host.bind_surface(view, descriptor(320.0, 240.0))?;
 
-    let navigation = host.navigate(
-        view,
-        NavigateRequest {
-            url: "https://consumer.example/one".to_owned(),
-            same_document: false,
-            replace: false,
-        },
-        Some(HTML),
-    )?;
+    let navigation = host.navigate(view, request_of("https://consumer.example/one"), Some(HTML))?;
     for event in host.drain_events() {
         println!("event {:<16} {}", event.label(), event.correlation);
     }
@@ -136,16 +136,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    host.close_view(view)?;
-    println!("after close: {:?}", host.submit_frame(view, &stale));
-    if let Err(error) = host.destroy_view(view, RevokeReason::Destroyed) {
+    // Renderer loss is typed, and recovery gives the same slot a fresh realm.
+    host.attach_renderer(view, 4_242)?;
+    host.report_renderer_loss(view, 4_242)?;
+    println!(
+        "health while lost: lost_by={:?}",
+        host.health(view)?.lost_pid()
+    );
+    let recovered = host.recover_view(view, None)?;
+    println!(
+        "recovered as generation {}, old handle live: {}",
+        recovered.generation().raw(),
+        host.is_live(view)
+    );
+    host.navigate(
+        recovered,
+        request_of("https://consumer.example/two"),
+        Some(HTML),
+    )?;
+    println!("recovered view navigated, url {}", host.url(recovered)?);
+
+    host.close_view(recovered)?;
+    println!("after close: {:?}", host.submit_frame(recovered, &stale));
+    if let Err(error) = host.destroy_view(recovered, RevokeReason::Destroyed) {
         println!("second destroy: {error}");
     }
 
     let counters = host.counters();
     println!(
-        "counters errors={} stale={} coalesced={} emitted={} commits={}",
-        counters.errors, counters.stale, counters.coalesced, counters.emitted, counters.commits
+        "counters errors={} stale={} coalesced={} emitted={} commits={} losses={}",
+        counters.errors,
+        counters.stale,
+        counters.coalesced,
+        counters.emitted,
+        counters.commits,
+        counters.renderer_losses
     );
     Ok(())
 }

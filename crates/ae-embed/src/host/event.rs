@@ -183,6 +183,8 @@ pub enum NavigationStep {
         document: u64,
         /// Redacted final URL.
         url_redacted: String,
+        /// No document body was supplied, so the previous DOM is still live.
+        empty: bool,
     },
     /// A same-document navigation committed (fragment, `pushState`).
     SameDocument {
@@ -208,6 +210,8 @@ pub enum NavigationOutcome {
     Painted,
     /// Committed but never presented before it was replaced.
     CommittedOnly,
+    /// Committed without a document body; the previous DOM is still live.
+    CommittedEmpty,
     /// Failed.
     Failed {
         /// Short error label.
@@ -244,6 +248,7 @@ impl NavigationOutcome {
         match self {
             Self::Painted => "painted",
             Self::CommittedOnly => "committed_only",
+            Self::CommittedEmpty => "committed_empty",
             Self::Failed { label, .. } => label,
             Self::Superseded => "superseded",
             Self::Cancelled { reason } => reason.label(),
@@ -308,12 +313,15 @@ pub enum FrameEvent {
         /// Bytes reclaimed.
         freed_bytes: usize,
     },
-    /// Retired because the surface changed or the view went away.
+    /// Retired because the surface changed, the renderer exited, or the view
+    /// went away. `bytes` stays accounted until the last lease drops.
     Retired {
         /// Frames retired.
         count: usize,
         /// Why.
         reason: RevokeReason,
+        /// Bytes still held by the retired frames.
+        bytes: usize,
     },
 }
 
@@ -442,6 +450,18 @@ pub enum ViewEvent {
         /// Why.
         reason: RevokeReason,
     },
+    /// The view was recovered with a fresh realm.
+    Recovered {
+        /// Renderer that had exited.
+        pid: u32,
+        /// New surface generation.
+        surface: SurfaceGeneration,
+    },
+    /// The owning renderer exited; the view is recoverable.
+    RenderLost {
+        /// Renderer process that exited.
+        pid: u32,
+    },
     /// A renderer took ownership of the document.
     RendererAttached {
         /// PID.
@@ -463,6 +483,8 @@ pub struct CommandTerminal {
     pub kind: CommandKind,
     /// `None` for success, otherwise the rejection.
     pub failure: Option<String>,
+    /// For a `tick` command, whether any callback ran.
+    pub ran: Option<bool>,
 }
 
 /// A page event.
@@ -539,6 +561,8 @@ pub enum EventKind {
 /// One queued event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Event {
+    /// Monotonic queue serial, assigned on push.
+    pub serial: u64,
     /// Correlation.
     pub correlation: Correlation,
     /// Host-monotonic microseconds since the engine origin.
@@ -578,6 +602,8 @@ impl Event {
             EventKind::Download(_) => "download.decided",
             EventKind::View(ViewEvent::Created { .. }) => "view.created",
             EventKind::View(ViewEvent::Destroyed { .. }) => "view.destroyed",
+            EventKind::View(ViewEvent::RenderLost { .. }) => "view.renderer_lost",
+            EventKind::View(ViewEvent::Recovered { .. }) => "view.recovered",
             EventKind::View(_) => "view.renderer",
             EventKind::Command(_) => "command.terminal",
             EventKind::Page(PageEvent::Evaluated { .. }) => "page.evaluated",

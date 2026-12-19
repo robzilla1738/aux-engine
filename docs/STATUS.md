@@ -44,7 +44,22 @@ IPC yet. Details: [MOONSHOT-03-STATUS.md](MOONSHOT-03-STATUS.md).
 `ae-embed` carries the host contract at version 2 (C ABI 3); `apps/aux-rune`
 hosts the pinned Rune `NativeView` and its browser controls; the AppKit reference
 host replays all eight journey steps through posted events with per-step
-verdicts. Rendering: `css-color` 320/321, `css-display` 226/226, `css-shadow`
+verdicts.
+
+M1 close-out at `b3fefcb31` (pushed, parked 2026-12-18): presents consume the
+child's frames (`source=child`, child at ~70 % of tree CPU); layers are keyed by
+view and generation so two tabs can bind generation 1 (12/12 endurance tabs);
+100/100 attach/detach cycles pass with zero surviving layers; frames travel
+through a sealed shared-memory ring with child-computed damage (`ae-ipc` ledger
+re-baselined 1 -> 21 with proofs); root loads and the crash step pass
+(`child_load_failures=0`). Input (`Eval`, `HitTest`, `Focusables`,
+`VisibleText`, `Pointer`, `Key`, `Ime`) crosses the boundary with stale
+generations refused on both sides. Still open for M1: chrome responsiveness
+under a blocked page (UI p95 86 ms), the stale-frame detector, the host input
+patch, and the Mac recording. Rune panes pace at 93-97 % on a 60 Hz budget with
+11 ms p50 and 7.9 ms page input latency; Test262 native coverage is 1251 of
+1328; `html/dom/idlharness` runs to completion after fixing a real
+`JSON.stringify` GC bug. Full list: `docs/MOONSHOT-03-STATUS.md`. Rendering: `css-color` 320/321, `css-display` 226/226, `css-shadow`
 114/114 reftests and 834/834 testharness subtests with no failures and one
 `rel=mismatch` skip — 677/678 recursive pairs, 676 pixel-identical. Test262
 native coverage 1050 -> 1246 of 1328 with tier 0 held at 1328/1328.

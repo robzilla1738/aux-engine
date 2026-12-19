@@ -6,11 +6,15 @@ node letters B, C, H, U, P, I, N, J, D, S, W, A, Q).
 
 Nothing here is an acceptance decision for a roadmap node.
 
-**Integrated slice: `57ff5bd28`** on `main`, `cargo xtask verify` green
-(provision, fmt, build, clippy, workspace tests, specgen determinism, corpus
-smokes, parse audits, oracle smoke, fuzz compile, `cargo-deny`,
-unsafe-ledger 0 violations, Oxlint 0, binding parity). Everything below is in
-that commit unless marked open.
+**Integrated slice: `b3fefcb31`** on `main`, `cargo xtask verify` green on the
+same tree (provision, fmt, build, clippy, workspace tests 1,3xx + all suites,
+specgen determinism, corpus smokes, parse audits, oracle smoke, fuzz compile,
+`cargo-deny`, unsafe-ledger 0 violations, Oxlint 0, WPT exclusions, binding
+parity). Earlier integrated slices: `57ff5bd28` / `2b35a9270`.
+
+**Parked 2026-12-18 at the user's request after M1 close-out.** Work is paused
+here; the M1 gaps below are the starting list when it resumes. No agent is
+running.
 
 ## Node B — baseline (complete)
 
@@ -250,7 +254,30 @@ cd apps/aux-rune && cargo run --release               # Rune window, diagnostic 
 python3 bindings/check.py                            # ABI 2 / contract 1 parity
 ```
 
-## Next assignments
+## Parked — resume list
+
+Ordered by what blocks M1's last lines and then M2:
+
+1. **Chrome stays responsive under a blocked page.** UI-to-visible p95 is 86 ms
+   (7/30 trials ≤ 50 ms); the child round trip is synchronous on the UI thread.
+   That is the single change that moves both `input-load` and `frozen_page`.
+2. **Stale-frame detector.** Three frames were presented after `SIGKILL` with
+   no rejection notice; the host must notice the exit (the kernel reports it
+   once now) and reject anything stamped for the dead generation.
+3. **Apply `P-M2-PATCH.md`** to route hit testing, focusables, visible text,
+   typing, keys, IME and eval to the child, so the shadow document shrinks from
+   62 functions to five areas (selection/clipboard, form activation, a11y
+   stitching, history intent, animation scheduling).
+4. **The Mac recording** of the two-site demo on both hosts, and one run showing
+   the same controlled page in Rune and in the reference host side by side.
+5. **Footprint drift** in the endurance gate: the view-destroy fix cut the
+   per-navigation cost from ~4 MB to 1.3–1.7 MB; whether it plateaus inside 10 %
+   over an hour is unproven.
+6. **Rune host gaps**: IME composition over a live page, fullscreen,
+   cross-window tab moves, VoiceOver cursor (permission-blocked on this Mac),
+   and the engine-side rasterizer (the host currently paints the semantic tree).
+
+## Next assignments (superseded by the park)
 
 U (browser controls on the H adapter) can start. P continues extraction and
 must produce the six proofs before M1. Q finishes the trace keys and the slot

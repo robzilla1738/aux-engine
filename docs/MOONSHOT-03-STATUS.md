@@ -127,18 +127,20 @@ all eight steps green with hit tests agreeing to the accessibility bounds at
 focus, a replaced crashed child with a surviving sibling, and BFCache restore.
 Frame p50 118 µs, zero dropped at 120 Hz, RSS start/end/peak recorded.
 
-It still does **not** establish presented-pixel pacing: the window raster does
-not composite a cross-site child, so paint counts come from the live document
-and `frames_presented` stays an upload count. Details and limits:
+Root and child panes now present child frames (`source=child`, child at
+~70 % of tree CPU), and the receipt prints `source=` plus `child_frames_consumed`
+per tab. What it still does not establish is presented-pixel pacing: focus
+rings, caret and selection are measured on the shadow raster, and
+`frames_presented` is an upload count, not scanout. Details and limits:
 [`live-window-replay.md`](../evidence/moonshot03/live-window-replay.md).
 
 ## Rune controls (`U`, first tranche)
 
-`apps/aux-rune` now holds real `Host` views, one per pane with an explicit
+`apps/aux-rune` holds real `Host` views, one per pane with an explicit
 binding generation invalidated before reuse; tabs, back/forward/reload/stop and
 recovery derive from host events only. Pending typed text is kept apart from the
 committed origin, which comes from `nav.committed` alone and is restored on
-failure. Four live runs at 415/415 checks: background detach with the document
+failure. Four live runs at 446/446 after the third tranche (415/415 in the first): background detach with the document
 and its realm still evaluating, surface generation advanced on reattach with the
 pre-detach frame rejected, renderer loss and revoked views each recovering on a
 fresh view with stale frames rejected, 121+ idle frames with zero paints.
@@ -180,8 +182,9 @@ runs, reload moves to nav 2, and an older generation is refused with
 
 The guard is tested engine-side (`a_superseded_generation_is_rejected_before_send`,
 `a_second_commit_for_one_navigation_is_a_duplicate`), but both detectors read
-host output, so they flip only once the host patch is applied — which waits on
-the surface-identity and child-frame fixes in the same file.
+host output, so they flip only once the host patch is applied — the surface
+identity and child-frame fixes it waited on have landed, so it is ready to
+apply at the top of the resume list.
 
 The shadow inventory is written down by file and function: 62 functions still
 touch `frame.view.embed()`, and five areas genuinely stay until they get their
@@ -230,28 +233,31 @@ Root load failures are fixed (the ring was reused at a stale slot size; it is no
 
 | Gate | State | Owner |
 | --- | --- | --- |
-| Reference host wired to the contract | in progress; `ae-shell` does not compile yet | host wiring |
-| Page execution inside the assigned child | transport landed in `ae-ipc*`/`ae-kernel`/`ae-renderer`; not yet presenting child frames | P |
-| ≥99 % on-time 60 Hz | **0.14 %** (scroll) and **0.0 %** (caret); re-measured unchanged while expected frames rose ~8 % | D |
-| ≤50 ms input-to-visible | **86.3 ms** UI p95 (7/30 trials ≤ 50 ms), regressed from 34.1 ms; page p50 15.8 / p95 64.3 ms. The pump's child round trip is synchronous on the UI thread | P, D |
-| Four negative detectors (frozen page, stale frame, ignored input, duplicate commit) | 4 of 5 still red; `early_exit` passes and bites under a forced `SIGKILL` | P |
+| Page execution inside the assigned child | **done** — child parses, owns the DOM, runs JS, styles, lays out, paints, rasterizes; parent validates and presents. Root loads land (`child_load_failures=0`, `pixel_sources=child:1`); frames travel through a sealed shm ring with child-computed damage | P |
+| Reference host wired to the contract | **done** — `ae_shell` drives `Host` end to end; 8/8 live replay steps pass with per-step verdicts | shell |
+| `ae-appkit` unsafe budget | re-baselined 29 → 37 blocks with a justification; audit 0 violations | integrator |
+| Per-tab surface generations collide | **fixed** — layer table keys `(SurfaceView, SurfaceGeneration)`; 12/12 endurance tabs stay open | shell |
+| Window draws the parent shadow instead of child frames | **fixed** — presents consume child frames for the committed document/generation/scroll; focus rings, caret and selection still measure on the shadow until input moves over IPC | shell |
+| 100 attach/detach cycles | **done** — 100/100, 0 host errors, 0 rejected frames, 0 surviving layers | shell |
+| ≥99 % on-time 60 Hz (reference host) | **fails**: 0.14 % (scroll), 0.0 % (caret), unchanged while expected frames rose ~8 % | D |
+| ≤50 ms input-to-visible (reference host) | **fails**: UI p95 86.3 ms (7/30 trials ≤ 50 ms); page p50 15.8 / p95 64.3 ms. Synchronous child round trip on the UI thread | P, D |
+| Four negative detectors | 1/5 green (`early_exit`); stale frame, frozen page, ignored input, duplicate commit stay red — the guard tests exist engine-side, the host side needs the M2 patch | P |
 | `frames_presented` is an upload count, not scanout | measured; no scanout confirmation exists | D + P |
-| The window draws the parent shadow, never the child's chunks | **fixed**: presents consume child frames for the committed document and live generation, stamped with document/generation/scroll so a frame that outlived its binding is never shown; receipts print `source=child` plus consumed counts, and the child now carries 70.8 % of tree CPU instead of 0.0 %. Focus rings, caret and selection still measure on the shadow because that state lives there until input moves. | shell |
-| Per-tab surface generations collide | **fixed**: the layer table keys `(SurfaceView, SurfaceGeneration)` with an opaque slot id, a unit test pins two views binding generation 1, and 12/12 endurance tabs stay open (was 0/4) | shell |
-| Endurance (12 tabs, 1 h, ≥100 ops, 10 % drift) | 12 tabs stay open; footprint drift still 64 % because each load leaks a `Page` in the child (~4 MB/navigation), being fixed with an explicit destroy | P |
-| 100 attach/detach cycles on the reference host | not yet run | shell |
-| VoiceOver, fullscreen, cross-window tab move, IME on the Rune host | unmeasured | H → U |
-| `ae-appkit` unsafe budget | 29 recorded, 37 already used before this work; needs an approved re-baseline | integrator |
-| Rune-hosted browser controls (`U`) | tranche 1 and 2 done: 432/432 checks over four runs, pixels from `frame_request`, a11y subtree once per commit, typed recovery; VoiceOver/IME/fullscreen/cross-window still unmeasured | U |
-| `html/dom/idlharness` | ends in an `ae-js-vm` GC `HostError` | J |
+| Endurance (12 tabs, 1 h, ≥100 ops, 10 % drift) | 12 tabs stay open; drift was 64 % from a per-load `Page` leak; view-destroy fix cut the per-navigation cost from ~4 MB to 1.3–1.7 MB, plateau unproven | P |
+| Rune host gaps | IME composition, fullscreen, cross-window tab move, VoiceOver cursor (permission-blocked) unmeasured; host paints the semantic tree because the engine has no rasterizer | U |
+| `html/dom/idlharness` | fixed — instruction fuel raised; a real GC bug in `JSON.stringify` fixed with a regression test; 1102/2888 pass, 1785 member-level failures, 8 min 16 s | J/ae-testing |
 | XHTML `<style>` keeps its `<![CDATA[` markers | whole sheet dropped instead of one rule; affects `t31` mismatch work | N04 owner |
+| Mac recording of the two-site demo | **not made** | integrator |
 
 ## What Robert can test now
 
 ```
-bash evidence/moonshot03/reference-probe.sh          # the idle-child finding
-cd apps/aux-rune && cargo run --release               # Rune window, diagnostic view
-python3 bindings/check.py                            # ABI 2 / contract 1 parity
+cargo build -p ae-shell -p ae-renderer
+./target/debug/ae-shell replay --surface macos --window         # 8/8 steps, real posted events, child frames
+./target/debug/ae-shell replay --surface macos --window --json  # same as a machine document
+cd apps/aux-rune && cargo run --release                         # Rune window, two live tabs, real frames
+./target/debug/wpt_reftest_runner --corpus-root .corpora/wpt --tests .corpora/wpt/css/css-color --out /tmp/color.json
+python3 bindings/check.py                                       # ABI 3 / contract 2 parity
 ```
 
 ## Parked — resume list

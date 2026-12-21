@@ -87,6 +87,13 @@ fn device_axis(points: u32, scale: f64) -> u32 {
     scaled.max(1)
 }
 
+/// Marks a host-side [`NodeSlot`] token that names a child element handle.
+///
+/// Shadow document slots use small allocator generations, so reserving the top
+/// generation bit keeps child-owned handles and legacy shadow slots disjoint in
+/// the same `NodeSlot` token space.
+const CHILD_TOKEN_MARKER: u32 = 0x8000_0000;
+
 /// Reinterprets a child-owned 64-bit element handle as the host's opaque
 /// [`NodeSlot`] token. The value is never used against the host shadow document.
 fn slot_from_handle(handle: u64) -> Option<NodeSlot> {
@@ -95,13 +102,15 @@ fn slot_from_handle(handle: u64) -> Option<NodeSlot> {
     }
     Some(NodeSlot::new(
         u32::try_from(handle & u64::from(u32::MAX)).unwrap_or_default(),
-        u32::try_from((handle >> 32) & u64::from(u32::MAX)).unwrap_or_default(),
+        u32::try_from((handle >> 32) & u64::from(u32::MAX)).unwrap_or_default()
+            | CHILD_TOKEN_MARKER,
     ))
 }
 
 /// Packs a child-owned element handle token back into its wire value.
 fn handle_from_slot(slot: NodeSlot) -> u64 {
-    u64::from(slot.raw_index()) | (u64::from(slot.generation()) << 32)
+    let generation = slot.generation() & !CHILD_TOKEN_MARKER;
+    u64::from(slot.raw_index()) | (u64::from(generation) << 32)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

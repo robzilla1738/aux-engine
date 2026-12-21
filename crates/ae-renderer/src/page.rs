@@ -985,30 +985,48 @@ impl Page {
                 Ok(DomResult::State(state))
             }
             DomOp::Focus(action) => {
-                self.embed
-                    .with_document_mut(|document| -> Result<(), DomError> {
-                        match action {
-                            FocusAction::None => document.set_focused_element(None),
-                            FocusAction::Handle(handle) => {
-                                let slot = node_slot(handle);
-                                if document.is_connected(slot).unwrap_or(false) {
-                                    document.focus_element(slot)?;
-                                }
-                            }
-                            FocusAction::ElementId(id) => {
-                                if let Some(slot) = find_element_by_id(document, &id)? {
-                                    document.focus_element(slot)?;
-                                } else {
-                                    document.set_focused_element(None);
-                                }
-                            }
-                            FocusAction::SetVisible(visible) => {
+                match action {
+                    FocusAction::SetVisible(visible) => {
+                        self.embed
+                            .with_document_mut(|document| {
                                 document.set_focus_visible(visible);
+                                Ok(())
+                            })
+                            .map_err(|err| PageError::new(err.to_string()))?;
+                    }
+                    FocusAction::None => {
+                        let _ = self.embed.eval_js(
+                            "(function(){var a=document.activeElement;\
+                             if(a&&a!==document.body&&a!==document.documentElement&&a.blur)a.blur();\
+                             return 1;})()",
+                        );
+                    }
+                    FocusAction::Handle(handle) => {
+                        let index = self.embed.document().and_then(|document| {
+                            let slot = node_slot(handle);
+                            if document.is_connected(slot).unwrap_or(false) {
+                                element_index_of_slot(&document, slot).ok().flatten()
+                            } else {
+                                None
                             }
+                        });
+                        if let Some(index) = index {
+                            let script = format!(
+                                "(function(){{var e=document.querySelectorAll('*')[{index}];\
+                                 if(e&&e.focus)e.focus();return 1;}})()"
+                            );
+                            let _ = self.embed.eval_js(&script);
                         }
-                        Ok(())
-                    })
-                    .map_err(|err| PageError::new(err.to_string()))?;
+                    }
+                    FocusAction::ElementId(id) => {
+                        let script = format!(
+                            "(function(){{var e=document.getElementById({id:?});\
+                             if(e&&e.focus)e.focus();else if(document.activeElement&&document.activeElement.blur)document.activeElement.blur();\
+                             return 1;}})()"
+                        );
+                        let _ = self.embed.eval_js(&script);
+                    }
+                }
                 let (focused, focused_id) = match self.embed.document() {
                     Some(document) => {
                         let focused = document.focused_element();
@@ -1422,6 +1440,29 @@ fn element_slot_at_index(document: &Document, target: usize) -> Result<Option<No
         if document.node_type(slot)? == 1 {
             if seen == target {
                 return Ok(Some(slot));
+            }
+            seen = seen.saturating_add(1);
+        }
+        let mut children = Vec::new();
+        let mut child = document.first_child(slot)?;
+        while let Some(node) = child {
+            children.push(node);
+            child = document.next_sibling(node)?;
+        }
+        for node in children.into_iter().rev() {
+            stack.push(node);
+        }
+    }
+    Ok(None)
+}
+
+fn element_index_of_slot(document: &Document, target: NodeSlot) -> Result<Option<usize>, DomError> {
+    let mut seen = 0_usize;
+    let mut stack = vec![document.root()];
+    while let Some(slot) = stack.pop() {
+        if document.node_type(slot)? == 1 {
+            if slot == target {
+                return Ok(Some(seen));
             }
             seen = seen.saturating_add(1);
         }

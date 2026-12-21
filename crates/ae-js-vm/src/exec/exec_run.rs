@@ -566,7 +566,8 @@ impl<'gc> Interp<'gc> {
             delegate_forward: false,
             delegate_async: false,
             scope,
-            program,
+            program: std::rc::Rc::new(program),
+            const_strings: Vec::new(),
             symbols,
             symbol_registry,
             bigints,
@@ -1094,6 +1095,49 @@ impl<'gc> Interp<'gc> {
         Ok(false)
     }
 
+    /// Loads a constant-pool value for `Op::LoadConst`. String constants are
+    /// immutable primitives, so one cell per constant index is allocated and
+    /// reused for the lifetime of this interpreter epoch (a script/timer task),
+    /// instead of allocating two `String`s and a heap cell on every execution
+    /// of the literal. The cache participates in moving-GC root updates in
+    /// [`super::safepoint`].
+    fn load_constant(&mut self, idx: u32) -> Result<Val<'gc>, Fail<'gc>> {
+        let slot = value::u32_as_usize(idx);
+        if let Some(Some(value)) = self.const_strings.get(slot) {
+            return Ok(*value);
+        }
+        enum Loaded {
+            Number(f64),
+            String(String),
+            Units(Vec<u16>),
+            BigInt(crate::bigint::BigInt),
+        }
+        let loaded = match self.program.constants.get(slot) {
+            Some(Constant::Number(number)) => Loaded::Number(*number),
+            Some(Constant::String(text)) => Loaded::String(text.clone()),
+            Some(Constant::Wtf16(units)) => Loaded::Units(units.clone()),
+            // Spec: ECMA-262 §12.8.3.2 (`NumericValue` of a literal).
+            Some(Constant::BigInt(text)) => Loaded::BigInt(
+                crate::bigint::BigInt::parse_literal(text)
+                    .ok_or_else(|| host("bad BigInt constant"))?,
+            ),
+            None => return Err(host("bad constant")),
+        };
+        let (value, cacheable) = match loaded {
+            Loaded::Number(number) => (Val::number(number), false),
+            Loaded::String(text) => (self.new_string_owned(text)?, true),
+            Loaded::Units(units) => (self.new_string_units_owned(units)?, true),
+            Loaded::BigInt(value) => (self.new_bigint(value), false),
+        };
+        if cacheable {
+            if self.const_strings.len() <= slot {
+                self.const_strings.resize(slot + 1, None);
+            }
+            self.const_strings[slot] = Some(value);
+        }
+        Ok(value)
+    }
+
     /// Runs the opcode at the frame's current `pc`.
     ///
     /// The guarded-region compiler uses this for the one shape with no
@@ -1107,23 +1151,7 @@ impl<'gc> Interp<'gc> {
         match op {
             Op::Nop => Ok(()),
             Op::LoadConst { dst, idx } => {
-                let constant = self
-                    .program
-                    .constants
-                    .get(value::u32_as_usize(idx))
-                    .cloned()
-                    .ok_or_else(|| host("bad constant"))?;
-                let value = match constant {
-                    Constant::Number(number) => Val::number(number),
-                    Constant::String(text) => self.new_string(&text)?,
-                    Constant::Wtf16(units) => self.new_string_units(&units)?,
-                    // Spec: ECMA-262 §12.8.3.2 (`NumericValue` of a literal).
-                    Constant::BigInt(text) => {
-                        let parsed = crate::bigint::BigInt::parse_literal(&text)
-                            .ok_or_else(|| host("bad BigInt constant"))?;
-                        self.new_bigint(parsed)
-                    }
-                };
+                let value = self.load_constant(idx)?;
                 self.write_reg(dst, value)
             }
             Op::LoadUndef { dst } => self.write_reg(dst, Val::undef()),
@@ -1188,19 +1216,16 @@ impl<'gc> Interp<'gc> {
                 self.write_reg(dst, value)
             }
             Op::GetName { dst, name } => {
-                let name = self.const_str(name)?;
-                let value = self.get_name(&name)?;
+                let value = self.with_const_str(name, |vm, name| vm.get_name(name))?;
                 self.write_reg(dst, value)
             }
             Op::ResolveNameRef { dst, name } => {
-                let name = self.const_str(name)?;
-                let base = self.resolve_name_ref(&name)?;
+                let base = self.with_const_str(name, |vm, name| vm.resolve_name_ref(name))?;
                 self.write_reg(dst, base)
             }
             Op::GetNameRef { dst, name, ref_obj } => {
-                let name = self.const_str(name)?;
                 let base = self.read_reg(ref_obj)?;
-                let value = self.get_name_ref(&name, base)?;
+                let value = self.with_const_str(name, |vm, name| vm.get_name_ref(name, base))?;
                 self.write_reg(dst, value)
             }
             Op::TemplateObject { dst, base, count } => {
@@ -1266,15 +1291,13 @@ impl<'gc> Interp<'gc> {
                 self.write_reg(dst, cooked_arr)
             }
             Op::SetNameRef { name, ref_obj, src } => {
-                let name = self.const_str(name)?;
                 let base = self.read_reg(ref_obj)?;
                 let value = self.read_reg(src)?;
-                self.set_name_ref(&name, base, value)
+                self.with_const_str(name, |vm, name| vm.set_name_ref(name, base, value))
             }
             Op::SetName { name, src } => {
-                let name = self.const_str(name)?;
                 let value = self.read_reg(src)?;
-                self.set_name(&name, value)
+                self.with_const_str(name, |vm, name| vm.set_name(name, value))
             }
             Op::ToPropKey { dst, src } => {
                 let value = self.read_reg(src)?;
@@ -1282,29 +1305,26 @@ impl<'gc> Interp<'gc> {
                 self.write_reg(dst, key)
             }
             Op::SetVarName { name, src } => {
-                let name = self.const_str(name)?;
                 let value = self.read_reg(src)?;
-                self.set_var_name(&name, value)
+                self.with_const_str(name, |vm, name| vm.set_var_name(name, value))
             }
             Op::TypeofName { dst, name } => {
-                let name = self.const_str(name)?;
-                let text = self.typeof_name(&name)?;
-                let value = self.new_string(&text)?;
+                let value = self.with_const_str(name, |vm, name| {
+                    let text = vm.typeof_name(name)?;
+                    vm.new_string(&text)
+                })?;
                 self.write_reg(dst, value)
             }
             Op::DeleteName { dst, name } => {
-                let name = self.const_str(name)?;
-                let bit = self.delete_name(&name)?;
+                let bit = self.with_const_str(name, |vm, name| vm.delete_name(name))?;
                 self.write_reg(dst, Val::bool(bit))
             }
             Op::Declare { name, kind } => {
-                let name = self.const_str(name)?;
-                self.declare(&name, kind)
+                self.with_const_str(name, |vm, name| vm.declare(name, kind))
             }
             Op::InitName { name, src } => {
-                let name = self.const_str(name)?;
                 let value = self.read_reg(src)?;
-                self.init_name(&name, value)
+                self.with_const_str(name, |vm, name| vm.init_name(name, value))
             }
             Op::Bin {
                 dst,
@@ -1393,7 +1413,7 @@ impl<'gc> Interp<'gc> {
                         return Err(self.type_error("private accessor has no getter"));
                     }
                 }
-                let value = self.get(obj, key.clone(), obj)?;
+                let value = self.get_key(obj, &key, obj)?;
                 self.write_reg(dst, value)
             }
             Op::GetPropMemo { dst, obj, key, ck } => {
@@ -1428,7 +1448,7 @@ impl<'gc> Interp<'gc> {
                         return Err(self.type_error("private accessor has no getter"));
                     }
                 }
-                let value = self.get(obj, key.clone(), obj)?;
+                let value = self.get_key(obj, &key, obj)?;
                 self.write_reg(dst, value)
             }
             Op::SetProp { obj, key, src } => {
@@ -1603,8 +1623,7 @@ impl<'gc> Interp<'gc> {
                 mode,
             } => self.op_call(dst, callee, this_reg, mode),
             Op::CallName { dst, name } => {
-                let name = self.const_str(name)?;
-                self.call_name(dst, &name)
+                self.with_const_str(name, |vm, name| vm.call_name(dst, name))
             }
             Op::Return { src } => {
                 let value = self.read_reg(src)?;

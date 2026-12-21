@@ -1187,8 +1187,9 @@ impl<'gc> Interp<'gc> {
                 .ok_or_else(|| host("module environment parent is missing"))?;
             let compiled = ae_js_bytecode::compile_module(&module.script)
                 .map_err(|err| self.syntax_error(&err.to_string()))?;
-            let main = crate::exec::link(&mut self.program, compiled.program)
-                .map_err(|err| host(err.to_string()))?;
+            let main =
+                crate::exec::link(std::rc::Rc::make_mut(&mut self.program), compiled.program)
+                    .map_err(|err| host(err.to_string()))?;
             self.module_mains.push(main);
             self.module_eval_pcs.push(compiled.eval_pc);
             self.push_module_env(parent, module.id.clone())?;
@@ -1513,8 +1514,9 @@ impl<'gc> Interp<'gc> {
                     .ok_or_else(|| host("module environment parent is missing"))?;
                 let compiled = ae_js_bytecode::compile_module(&module.script)
                     .map_err(|err| self.syntax_error(&err.to_string()))?;
-                let main = crate::exec::link(&mut self.program, compiled.program)
-                    .map_err(|err| host(err.to_string()))?;
+                let main =
+                    crate::exec::link(std::rc::Rc::make_mut(&mut self.program), compiled.program)
+                        .map_err(|err| host(err.to_string()))?;
                 self.module_mains.push(main);
                 self.module_eval_pcs.push(compiled.eval_pc);
                 self.push_module_env(parent, module.id.clone())?;

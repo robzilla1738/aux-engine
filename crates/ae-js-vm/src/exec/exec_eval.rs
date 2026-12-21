@@ -1858,8 +1858,12 @@ impl<'gc> Interp<'gc> {
     }
 
     pub(crate) fn new_string(&mut self, text: &str) -> Result<Val<'gc>, Fail<'gc>> {
+        self.new_string_owned(text.to_owned())
+    }
+
+    /// A primitive string that already owns its text.
+    pub(crate) fn new_string_owned(&mut self, owned: String) -> Result<Val<'gc>, Fail<'gc>> {
         let proto = self.string_proto;
-        let owned = text.to_owned();
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_STRING);
             cell.extensible = false;
@@ -1874,23 +1878,28 @@ impl<'gc> Interp<'gc> {
     /// scalar `String`; unpaired surrogates keep the units beside a lossy
     /// display copy (ECMA-262 §6.1.4).
     pub(crate) fn new_string_units(&mut self, units: &[u16]) -> Result<Val<'gc>, Fail<'gc>> {
-        match String::from_utf16(units) {
-            Ok(text) => self.new_string(&text),
-            Err(_) => {
-                let proto = self.string_proto;
-                let text = String::from_utf16_lossy(units);
-                let owned = units.to_vec();
-                let cell = self.alloc_with(|token| {
-                    let mut cell = JsCell::blank(KIND_STRING);
-                    cell.extensible = false;
-                    cell.text = text;
-                    cell.extra_mut().code_units = owned;
-                    cell.proto = token.field(proto);
-                    cell
-                })?;
-                Ok(Val::from_cell(cell))
-            }
-        }
+        self.new_string_units_owned(units.to_vec())
+    }
+
+    /// [`Self::new_string_units`] taking ownership of the code units.
+    pub(crate) fn new_string_units_owned(
+        &mut self,
+        units: Vec<u16>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let Ok(text) = String::from_utf16(&units) else {
+            let proto = self.string_proto;
+            let text = String::from_utf16_lossy(&units);
+            let cell = self.alloc_with(|token| {
+                let mut cell = JsCell::blank(KIND_STRING);
+                cell.extensible = false;
+                cell.text = text;
+                cell.extra_mut().code_units = units;
+                cell.proto = token.field(proto);
+                cell
+            })?;
+            return Ok(Val::from_cell(cell));
+        };
+        self.new_string_owned(text)
     }
 
     pub(crate) fn new_string_box(&mut self, text: &str) -> Result<Val<'gc>, Fail<'gc>> {
@@ -2303,6 +2312,26 @@ impl<'gc> Interp<'gc> {
         match self.program.constants.get(value::u32_as_usize(idx)) {
             Some(ae_js_bytecode::Constant::String(text)) => Ok(text.clone()),
             Some(ae_js_bytecode::Constant::Wtf16(units)) => Ok(String::from_utf16_lossy(units)),
+            _ => Err(host("bad string constant")),
+        }
+    }
+
+    /// Runs `body` with the constant-pool string `idx` borrowed from the
+    /// program. The program is shared through an `Rc` so the borrow does not
+    /// alias `&mut self` and identifier opcodes do not clone a `String` on
+    /// every execution.
+    pub(crate) fn with_const_str<T>(
+        &mut self,
+        idx: u32,
+        body: impl FnOnce(&mut Self, &str) -> Result<T, Fail<'gc>>,
+    ) -> Result<T, Fail<'gc>> {
+        let program = std::rc::Rc::clone(&self.program);
+        match program.constants.get(value::u32_as_usize(idx)) {
+            Some(ae_js_bytecode::Constant::String(text)) => body(self, text),
+            Some(ae_js_bytecode::Constant::Wtf16(units)) => {
+                let text = String::from_utf16_lossy(units);
+                body(self, &text)
+            }
             _ => Err(host("bad string constant")),
         }
     }

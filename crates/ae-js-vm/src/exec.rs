@@ -1372,12 +1372,13 @@ impl Realm {
             };
             let program = std::mem::replace(
                 &mut vm.program,
-                Program {
+                std::rc::Rc::new(Program {
                     constants: Vec::new(),
                     functions: Vec::new(),
                     main: 0,
-                },
+                }),
             );
+            let program = std::rc::Rc::try_unwrap(program).unwrap_or_else(|rc| (*rc).clone());
             let import_map_out = std::mem::take(&mut vm.import_map);
             Ok((
                 result,
@@ -2399,7 +2400,13 @@ pub(crate) enum Microtask<'gc> {
 /// Mutable interpreter state for one mutation epoch.
 pub(crate) struct Interp<'gc> {
     pub(crate) scope: GcScope<'gc>,
-    program: Program,
+    program: std::rc::Rc<Program>,
+    /// Primitive string cells for constant-pool entries, allocated once per
+    /// interpreter epoch (per timer/script task) instead of on every
+    /// `LoadConst` execution. Primitive strings are immutable values, so
+    /// sharing the cell is observationally identical; the vector is rewritten
+    /// in place at every moving-GC safepoint like the other interpreter roots.
+    pub(crate) const_strings: Vec<Option<Val<'gc>>>,
     symbols: Vec<Option<String>>,
     symbol_registry: Vec<(String, u32)>,
     bigints: Vec<BigInt>,

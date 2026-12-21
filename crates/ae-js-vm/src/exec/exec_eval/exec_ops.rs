@@ -212,8 +212,20 @@ impl<'gc> Interp<'gc> {
         key: PKey,
         receiver: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
+        self.get_key(obj, &key, receiver)
+    }
+
+    /// [`Self::get`] with a borrowed property key, for interpreter paths that
+    /// already hold the key (`GetProp`/`GetPropMemo`) and do not need to copy
+    /// the `String` into the call.
+    pub(crate) fn get_key(
+        &mut self,
+        obj: Val<'gc>,
+        key: &PKey,
+        receiver: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
         if self.is_nullish(obj) {
-            let label = match &key {
+            let label = match key {
                 PKey::Str(name) => name.clone(),
                 PKey::Index(idx) => idx.to_string(),
                 PKey::Sym(_) => "Symbol".to_owned(),
@@ -223,28 +235,28 @@ impl<'gc> Interp<'gc> {
             )));
         }
         if let Some(text) = self.primitive_string(obj)? {
-            if is_length(&key) {
+            if is_length(key) {
                 return Ok(Val::number(string_length(&text)));
             }
-            if let Some(unit) = index_char(&text, &key) {
+            if let Some(unit) = index_char(&text, key) {
                 return self.new_string_units(&[unit]);
             }
-            return self.walk_get(Some(self.string_proto), &key, receiver);
+            return self.walk_get(Some(self.string_proto), key, receiver);
         }
         if self.symbol_id(obj).is_some() {
-            return self.walk_get(Some(self.symbol_proto), &key, receiver);
+            return self.walk_get(Some(self.symbol_proto), key, receiver);
         }
         if self.bigint_id(obj).is_some() {
-            return self.walk_get(Some(self.bigint_proto), &key, receiver);
+            return self.walk_get(Some(self.bigint_proto), key, receiver);
         }
         if !self.is_object(obj)? {
             let boxed = self.to_object(obj)?;
-            return self.get(boxed, key, receiver);
+            return self.get_key(boxed, key, receiver);
         }
         // ECMA-262 §10.4.4.3 — arguments exotic `[[Get]]`: a linked index
         // answers straight from the formal binding ahead of the ordinary
         // walk, regardless of the receiver.
-        if let Some(index) = Self::key_index(&key) {
+        if let Some(index) = Self::key_index(key) {
             if let Some((env, pos)) = self.mapped_link(obj, index)? {
                 return self.read_binding(env, pos, false);
             }
@@ -253,7 +265,7 @@ impl<'gc> Interp<'gc> {
             return Ok(Val::undef());
         };
         if self.kind(cell)? == crate::cell::KIND_MODULE_NS {
-            if let Some(name) = module_runtime::namespace_name(&key) {
+            if let Some(name) = module_runtime::namespace_name(key) {
                 return self.namespace_get(cell, name.as_ref());
             }
         }
@@ -261,7 +273,7 @@ impl<'gc> Interp<'gc> {
         // answers only the supported indices (`0 <= index < length`); anything
         // else is the ordinary lookup, which is `undefined`.
         if self.kind(cell)? == crate::cell::KIND_DOM_TOKEN_LIST
-            && let Some(index) = Self::key_index(&key)
+            && let Some(index) = Self::key_index(key)
             && let Some(value) = self.dom_token_list_index(cell, index)?
         {
             return Ok(value);
@@ -274,27 +286,27 @@ impl<'gc> Interp<'gc> {
         // bypasses the inherited %ThrowTypeError% poison and resolves the
         // receiver's active invocation instead, unless an own property
         // shadows the lookup (test262 `features: caller` consensus).
-        if matches!(&key, PKey::Str(text) if text.as_str() == "caller")
+        if matches!(key, PKey::Str(text) if text.as_str() == "caller")
             && self.scope.get(cell).map_err(fail_gc)?.kind == KIND_FUNCTION
-            && self.prop_at(cell, &key)?.is_none()
+            && self.prop_at(cell, key)?.is_none()
         {
             return self.function_caller_get(obj);
         }
         if self.kind(cell)? != crate::cell::KIND_DOM_NODE {
-            return self.walk_get(Some(cell), &key, receiver);
+            return self.walk_get(Some(cell), key, receiver);
         }
         // A property getter can invoke script and move the receiver. Only
         // DOM nodes need the original object after the ordinary lookup.
         let (resolved, cell) = self.with_native_roots(|vm| {
             let node = vm.root_native(obj);
-            let value = vm.walk_get(Some(cell), &key, receiver)?;
+            let value = vm.walk_get(Some(cell), key, receiver)?;
             let node = node.get(vm).cell.ok_or_else(|| host("missing DOM node"))?;
             Ok((value, node))
         })?;
         // WHATWG HTML §4.10.4: `HTMLFormElement`'s named getter is
         // `[LegacyOverrideBuiltIns]`. A name that no property (own or
         // inherited) defines falls through to the form's controls.
-        if let PKey::Str(name) = &key
+        if let PKey::Str(name) = key
             && self.is_undefined(resolved)
             && let Some(value) = self.form_named_get(cell, name)?
         {
@@ -11741,7 +11753,8 @@ impl<'gc> Interp<'gc> {
         };
         let compiled = compile_script_with_super(&script, false, false, false, false)
             .map_err(|err| self.syntax_error(&err.to_string()))?;
-        let main = link(&mut self.program, compiled).map_err(|err| host(err.to_string()))?;
+        let main = link(std::rc::Rc::make_mut(&mut self.program), compiled)
+            .map_err(|err| host(err.to_string()))?;
 
         // The synthetic script exists only to instantiate the already-parsed
         // function expression. Running it with the realm global environment at
@@ -12325,7 +12338,8 @@ impl<'gc> Interp<'gc> {
             &caller_private,
         )
         .map_err(|err| self.syntax_error(&err.to_string()))?;
-        let main = link(&mut self.program, compiled).map_err(|err| host(err.to_string()))?;
+        let main = link(std::rc::Rc::make_mut(&mut self.program), compiled)
+            .map_err(|err| host(err.to_string()))?;
 
         // Spec: ECMA-262 §19.2.1.1 steps 16–18. Both direct and indirect eval
         // receive a fresh lexical environment. Only non-strict direct eval uses
@@ -12524,7 +12538,8 @@ impl<'gc> Interp<'gc> {
             in_function,
         )
         .map_err(|err| self.syntax_error(&err.to_string()))?;
-        let main = link(&mut self.program, compiled).map_err(|err| host(err.to_string()))?;
+        let main = link(std::rc::Rc::make_mut(&mut self.program), compiled)
+            .map_err(|err| host(err.to_string()))?;
 
         // Spec: ECMA-262 §19.2.1.1 steps 16–18. Both direct and indirect eval
         // receive a fresh lexical environment. Only non-strict direct eval uses

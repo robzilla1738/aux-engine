@@ -250,6 +250,13 @@ impl<'gc> Interp<'gc> {
         for cell in &self.resume_pins {
             out.push(cell.compressed());
         }
+        for cached in &self.const_strings {
+            if let Some(val) = cached
+                && let Some(cell) = val.cell()
+            {
+                out.push(cell.compressed());
+            }
+        }
         if let Some(val) = &self.exception
             && let Some(cell) = val.cell()
         {
@@ -477,6 +484,12 @@ impl<'gc> Interp<'gc> {
         for pin_index in 0..self.resume_pins.len() {
             let cell = take_cell(&self.scope, ptrs, &mut idx)?;
             self.resume_pins[pin_index] = cell;
+        }
+        for slot in &mut self.const_strings {
+            if slot.as_ref().is_some_and(|val| val.cell().is_some()) {
+                let cell = take_cell(&self.scope, ptrs, &mut idx)?;
+                *slot = Some(super::Val::from_cell(cell));
+            }
         }
         if self.exception.as_ref().is_some_and(|v| v.cell().is_some()) {
             let cell = take_cell(&self.scope, ptrs, &mut idx)?;

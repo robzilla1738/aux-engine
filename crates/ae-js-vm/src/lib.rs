@@ -2928,6 +2928,38 @@ mod tests {
     }
 
     #[test]
+    fn string_constant_cache_stays_rooted_across_gc_and_eval_links() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // Load string literals, allocate enough garbage inside the same
+        // interpreter epoch to trigger moving minor collections, then reload
+        // the literals and use them as property keys and eval-linked constants.
+        let source = "var seen = []; var table = {alpha: 1, beta: 2};
+             var literal = 'cache-sentinel-alpha';
+             for (var i = 0; i < 14000; i++) {
+               var prop = (i % 2 === 0) ? 'alpha' : 'beta';
+               var text = literal + ':' + prop + ':' + table[prop] + ':' + i;
+               var garbage = { a: 'g' + i, b: [i, i + 1], c: { d: 'x' + i } };
+               if (i === 0 || i === 7000 || i === 13999) seen.push(text);
+             }
+             var linked = eval(\"'cache-sentinel-alpha' + ':' + 'alpha'.length\");
+             'literal=' + literal + '|prop=' + table['alpha'] + '|seen=' + seen.join(',') +
+             '|linked=' + linked + '|slice=' + 'cache-sentinel-alpha'.slice(0, 5) +
+             '|eq=' + (literal === 'cache-sentinel-alpha')";
+        let value = eval(&mut realm, source)?;
+        assert_eq!(
+            value,
+            "literal=cache-sentinel-alpha|prop=1|\
+             seen=cache-sentinel-alpha:alpha:1:0,cache-sentinel-alpha:alpha:1:7000,cache-sentinel-alpha:beta:2:13999|\
+             linked=cache-sentinel-alpha:5|slice=cache|eq=true"
+        );
+        assert!(
+            realm.heap_stats().minor_collections > 0,
+            "guarding script must scavenge the nursery while constant cells are cached"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn module_import_is_a_live_binding() -> Result<(), VmError> {
         let mut realm = realm()?;
         let value = realm.eval_modules(

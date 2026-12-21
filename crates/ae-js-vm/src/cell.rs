@@ -267,6 +267,11 @@ pub(crate) const KIND_DOM_VALIDITY_STATE: u8 = 80;
 /// is imported, `target` owns the hidden parameter Map, and `keys` holds the
 /// parameter `(namespace, localName)` pairs in insertion order.
 pub(crate) const KIND_DOM_XSLT_PROCESSOR: u8 = 81;
+/// Host-independent Web `Origin` platform object (WHATWG HTML §7.5).
+/// `primitive_id` is `1` for an opaque origin and `0` for a tuple origin;
+/// `text` is the serialized tuple origin (`scheme://host[:port]`) and `number`
+/// carries the unique opaque-origin id.
+pub(crate) const KIND_DOM_ORIGIN: u8 = 82;
 
 /// FNV-1a 64-bit offset basis for [`JsCell::layout_id`].
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;

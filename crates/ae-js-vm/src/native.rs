@@ -5411,7 +5411,10 @@ fn webidl_required_args(id: u32) -> Option<usize> {
         | crate::exec::xpath::N_DOM_XPATH_RESULT_SNAPSHOT_ITEM
         | crate::exec::xslt::N_DOM_XSLT_PROCESSOR_IMPORT_STYLESHEET
         | crate::exec::xslt::N_DOM_XSLT_PROCESSOR_TRANSFORM_TO_DOCUMENT
-        | crate::exec::validation::N_DOM_CONTROL_SET_CUSTOM_VALIDITY => Some(1),
+        | crate::exec::validation::N_DOM_CONTROL_SET_CUSTOM_VALIDITY
+        | crate::exec::origin::N_ORIGIN_FROM
+        | crate::exec::origin::N_ORIGIN_IS_SAME_ORIGIN
+        | crate::exec::origin::N_ORIGIN_IS_SAME_SITE => Some(1),
         // Two required arguments.
         N_DOM_INSERT_BEFORE
         | N_DOM_MOVE_BEFORE
@@ -5489,6 +5492,9 @@ pub(crate) fn call<'gc>(
         }
         id if crate::exec::tables::owns(id) => crate::exec::tables::call(vm, id, this, args),
         id if crate::exec::dialog::owns(id) => crate::exec::dialog::call(vm, id, this, args),
+        id if crate::exec::origin::owns(id) => {
+            crate::exec::origin::call(vm, id, this, args, new_target, construct)
+        }
         id if crate::exec::perf_api::owns(id) => {
             crate::exec::perf_api::call(vm, id, this, args, construct)
         }
@@ -20574,6 +20580,15 @@ pub(crate) fn install_dom<'gc>(
             )?;
         }
     }
+    // WHATWG HTML §7.5: the `Origin` platform object and `Origin.from`.
+    crate::exec::origin::install(
+        scope,
+        global,
+        cache,
+        object_proto,
+        string_proto,
+        function_proto,
+    )?;
     // WHATWG HTML §4.9.1, §4.9.5–§4.9.9: table construction and row/cell APIs.
     if let (Some(table_proto), Some(section_proto), Some(row_proto), Some(cell_proto)) = (
         proto_for("HTMLTableElement"),

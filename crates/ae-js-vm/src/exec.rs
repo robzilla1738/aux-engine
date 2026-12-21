@@ -2556,6 +2556,7 @@ pub(crate) mod messaging;
 mod mutation_observer;
 pub(crate) mod navigation;
 pub(crate) mod observers;
+pub(crate) mod origin;
 pub(crate) mod perf_api;
 mod promise;
 mod safepoint;

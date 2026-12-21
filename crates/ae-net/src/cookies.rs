@@ -9,12 +9,61 @@ use std::fmt;
 
 use crate::partition::NetworkPartitionKey;
 
-/// `SameSite` attribute values. Spec: RFC 6265bis §4.1.2.7.
+/// `SameSite` enforcement modes (same-site-flag values).
+///
+/// Spec: RFC 6265bis §4.1.2.7, §5.5.7, §5.6 step 17. `Default` is the
+/// enforcement when no valid SameSite attribute was present; retrieval
+/// behaves like Lax unless a user agent applies the optional
+/// Lax-allowing-unsafe compatibility mode (§5.5.7.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SameSite {
+    /// No valid SameSite attribute (same-site-flag "Default").
+    Default,
     Lax,
     Strict,
     None,
+}
+
+/// Policy for unpartitioned cookies on cross-site requests.
+///
+/// Spec: RFC 6265bis §7.1/§7.2 (third-party cookie policy) and §5.7.3.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThirdPartyCookiePolicy {
+    /// Send unpartitioned cookies on cross-site requests according to
+    /// SameSite enforcement.
+    #[default]
+    Allow,
+    /// Block unpartitioned cookies on cross-site requests. Partitioned
+    /// (CHIPS) cookies remain governed by their partition key and Storage
+    /// Access grants.
+    BlockUnpartitioned,
+}
+
+/// Embedder-configurable cookie retrieval policy.
+///
+/// Spec: RFC 6265bis §5.5.7.2 (Lax-allowing-unsafe) and §5.7.3.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CookiePolicy {
+    /// Apply "Lax-allowing-unsafe" enforcement to `SameSite=Default` cookies
+    /// created within [`Self::lax_allowing_unsafe_seconds`].
+    pub lax_allowing_unsafe: bool,
+    /// Age bound in seconds for the Lax-allowing-unsafe compatibility window.
+    pub lax_allowing_unsafe_seconds: u64,
+    /// Policy for unpartitioned cookies on cross-site requests.
+    pub third_party: ThirdPartyCookiePolicy,
+}
+
+impl Default for CookiePolicy {
+    fn default() -> Self {
+        Self {
+            // RFC 6265bis §5.5.7.2: deployment experience shows two minutes is
+            // a reasonable compatibility window for recently created
+            // unchecked-default cookies on cross-site top-level navigations.
+            lax_allowing_unsafe: true,
+            lax_allowing_unsafe_seconds: 120,
+            third_party: ThirdPartyCookiePolicy::Allow,
+        }
+    }
 }
 
 /// A single cookie with RFC 6265bis canonical fields.
@@ -161,7 +210,7 @@ pub fn parse_set_cookie(
     let mut has_path_attr = false;
     let mut secure = false;
     let mut http_only = false;
-    let mut same_site = SameSite::Lax;
+    let mut same_site = SameSite::Default;
     let mut session = true;
     // RFC 6265bis §5.5: Max-Age takes precedence over Expires regardless of
     // attribute order, so the two are tracked independently and reconciled
@@ -199,10 +248,14 @@ pub fn parse_set_cookie(
             "secure" => secure = true,
             "httponly" => http_only = true,
             "samesite" => {
+                // RFC 6265bis §5.5.7: an unrecognized attribute-value maps to
+                // "Default" (and the last SameSite attribute wins, §5.6 step
+                // 17), rather than silently becoming an explicit Lax value.
                 same_site = match attr_value.to_ascii_lowercase().as_str() {
                     "strict" => SameSite::Strict,
+                    "lax" => SameSite::Lax,
                     "none" => SameSite::None,
-                    _ => SameSite::Lax,
+                    _ => SameSite::Default,
                 };
             }
             "max-age" => {
@@ -340,6 +393,10 @@ pub fn path_matches(request_path: &str, cookie_path: &str) -> bool {
 
 /// Whether a cookie may be sent for the given site relationship and context.
 /// Spec: RFC 6265bis §5.6 retrieval + `SameSite` enforcement.
+///
+/// This signature performs the baseline SameSite check (Default behaves like
+/// Lax, no Lax-allowing-unsafe exception). Use [`samesite_allows_with_policy`]
+/// or [`CookieStore::policy`] for the configurable retrieval policy.
 #[must_use]
 pub fn samesite_allows(
     cookie: &Cookie,
@@ -349,8 +406,43 @@ pub fn samesite_allows(
 ) -> bool {
     match cookie.same_site {
         SameSite::None => true,
-        SameSite::Lax => same_site_for_cookies || (is_top_level_navigation && safe_method),
+        SameSite::Lax | SameSite::Default => {
+            same_site_for_cookies || (is_top_level_navigation && safe_method)
+        }
         SameSite::Strict => same_site_for_cookies,
+    }
+}
+
+/// Whether a cookie may be sent for the given context under an explicit policy.
+///
+/// Spec: RFC 6265bis §5.5.7.2 (Lax-allowing-unsafe is restricted to
+/// `SameSite=Default` cookies created within the policy window on top-level
+/// navigations regardless of method) and §5.7.3 (retrieval algorithm).
+#[must_use]
+pub fn samesite_allows_with_policy(
+    cookie: &Cookie,
+    same_site_for_cookies: bool,
+    is_top_level_navigation: bool,
+    safe_method: bool,
+    now_unix: u64,
+    policy: CookiePolicy,
+) -> bool {
+    if same_site_for_cookies {
+        return true;
+    }
+    match cookie.same_site {
+        SameSite::None => true,
+        SameSite::Strict => false,
+        SameSite::Lax => is_top_level_navigation && safe_method,
+        SameSite::Default => {
+            if is_top_level_navigation && safe_method {
+                return true;
+            }
+            if !is_top_level_navigation || !policy.lax_allowing_unsafe {
+                return false;
+            }
+            now_unix.saturating_sub(cookie.creation_unix) <= policy.lax_allowing_unsafe_seconds
+        }
     }
 }
 
@@ -377,11 +469,13 @@ pub struct CookieRequest<'a> {
     pub now_unix: u64,
 }
 
-/// Partitioned cookie store keyed by (partition, domain, path, name).
-/// Spec: RFC 6265bis §6.1 storage model + CHIPS partition dimension.
+/// Partitioned cookie store keyed by (partition, domain, host-only, path, name).
+/// Spec: RFC 6265bis §5.6 storage model + CHIPS partition dimension.
 #[derive(Debug, Default, Clone)]
 pub struct CookieStore {
-    cookies: BTreeMap<(String, String, String, String), Cookie>,
+    cookies: BTreeMap<(String, String, bool, String, String), Cookie>,
+    /// Retrieval policy (Lax-allowing-unsafe window and third-party policy).
+    pub policy: CookiePolicy,
 }
 
 impl CookieStore {
@@ -438,6 +532,12 @@ impl CookieStore {
             return;
         }
         let key = Self::key_for(&cookie);
+        // RFC 6265bis §5.6 step 23.3: replacing a cookie preserves the old
+        // creation-time (which governs the Lax-allowing-unsafe window and
+        // eviction ordering).
+        if let Some(existing) = self.cookies.get(&key) {
+            cookie.creation_unix = existing.creation_unix;
+        }
         self.cookies.insert(key, cookie);
         self.evict_within_limits(now_unix);
     }
@@ -494,10 +594,11 @@ impl CookieStore {
         }
     }
 
-    fn key_for(cookie: &Cookie) -> (String, String, String, String) {
+    fn key_for(cookie: &Cookie) -> (String, String, bool, String, String) {
         (
             cookie.partition_key.clone().unwrap_or_default(),
             cookie.domain.clone(),
+            cookie.host_only,
             cookie.path.clone(),
             cookie.name.clone(),
         )
@@ -521,6 +622,7 @@ impl CookieStore {
         let partition = request.partition;
         let has_storage_access = request.has_storage_access;
         let now_unix = request.now_unix;
+        let policy = self.policy;
         let mut matched: Vec<&Cookie> = self
             .cookies
             .values()
@@ -543,12 +645,21 @@ impl CookieStore {
                     if !(key_matches || (has_storage_access && same_site_for_cookies)) {
                         return false;
                     }
+                } else if !same_site_for_cookies
+                    && policy.third_party == ThirdPartyCookiePolicy::BlockUnpartitioned
+                {
+                    // Embedder-configured unpartitioned third-party cookie
+                    // block (RFC 6265bis §7.2); CHIPS cookies are handled by
+                    // the partition-key branch above.
+                    return false;
                 }
-                samesite_allows(
+                samesite_allows_with_policy(
                     c,
                     same_site_for_cookies,
                     is_top_level_navigation,
                     safe_method,
+                    now_unix,
+                    policy,
                 )
             })
             .collect();
@@ -1222,6 +1333,163 @@ mod tests {
         };
         assert_eq!(store.cookies_for(&req).len(), 1);
         assert!(domain_matches("WWW.Example.Com", "example.com"));
+        Ok(())
+    }
+
+    #[test]
+    fn samesite_parsing_distinguishes_default_from_explicit_values() -> Result<(), CookieError> {
+        assert_eq!(
+            parse_set_cookie("a=1", "example.com", "/", true, 1000)?.same_site,
+            SameSite::Default
+        );
+        assert_eq!(
+            parse_set_cookie("a=1; SameSite=Lax", "example.com", "/", true, 1000)?.same_site,
+            SameSite::Lax
+        );
+        assert_eq!(
+            parse_set_cookie("a=1; SameSite=None; Secure", "example.com", "/", true, 1000)?
+                .same_site,
+            SameSite::None
+        );
+        assert_eq!(
+            parse_set_cookie("a=1; SameSite=bogus", "example.com", "/", true, 1000)?.same_site,
+            SameSite::Default
+        );
+        // RFC 6265bis §5.6 step 17: the last SameSite attribute wins; an
+        // invalid final value yields Default, not an explicit Lax.
+        assert_eq!(
+            parse_set_cookie(
+                "a=1; SameSite=None; SameSite=bogus; Secure",
+                "example.com",
+                "/",
+                true,
+                1000
+            )?
+            .same_site,
+            SameSite::Default
+        );
+        assert_eq!(
+            parse_set_cookie(
+                "a=1; SameSite=bogus; SameSite=Strict",
+                "example.com",
+                "/",
+                true,
+                1000
+            )?
+            .same_site,
+            SameSite::Strict
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn lax_allowing_unsafe_applies_only_to_fresh_default_cookies() -> Result<(), CookieError> {
+        fn req(unsafe_method: bool, top_level: bool, now: u64) -> CookieRequest<'static> {
+            CookieRequest {
+                host: "example.com",
+                path: "/",
+                secure_scheme: true,
+                same_site_for_cookies: false,
+                is_top_level_navigation: top_level,
+                safe_method: !unsafe_method,
+                partition: None,
+                has_storage_access: false,
+                now_unix: now,
+            }
+        }
+        // Default (no SameSite attribute) cookie created at t=1000.
+        let mut store = CookieStore::default();
+        let cookie = parse_set_cookie("d=1; Max-Age=100000", "example.com", "/", true, 1000)?;
+        assert_eq!(cookie.same_site, SameSite::Default);
+        store.store(cookie, None, 1000, true);
+
+        // Fresh within the 120s window: cross-site top-level POST is allowed by
+        // the Lax-allowing-unsafe compatibility mode (§5.5.7.2).
+        assert_eq!(store.cookies_for(&req(true, true, 1001)).len(), 1);
+        assert_eq!(store.cookies_for(&req(true, true, 1120)).len(), 1);
+        // Past the window it behaves as Lax: unsafe top-level POST blocked,
+        // safe top-level GET allowed.
+        assert_eq!(store.cookies_for(&req(true, true, 1121)).len(), 0);
+        assert_eq!(store.cookies_for(&req(false, true, 1121)).len(), 1);
+        // Non-top-level unsafe requests are never allowed by the mode.
+        assert_eq!(store.cookies_for(&req(true, false, 1001)).len(), 0);
+        // Policy can disable the compatibility mode entirely.
+        store.policy.lax_allowing_unsafe = false;
+        assert_eq!(store.cookies_for(&req(true, true, 1001)).len(), 0);
+        assert_eq!(store.cookies_for(&req(false, true, 1001)).len(), 1);
+
+        // Explicit SameSite=Lax never gets the unsafe exception, even when fresh.
+        let mut explicit = CookieStore::default();
+        let lax = parse_set_cookie(
+            "l=1; SameSite=Lax; Max-Age=100000",
+            "example.com",
+            "/",
+            true,
+            1000,
+        )?;
+        explicit.store(lax, None, 1000, true);
+        assert_eq!(explicit.cookies_for(&req(true, true, 1001)).len(), 0);
+
+        // Replacing a cookie preserves its original creation-time (§5.6 step
+        // 23.3), so refreshing the value cannot reset the compatibility window.
+        let replacement = parse_set_cookie("d=2; Max-Age=100000", "example.com", "/", true, 5000)?;
+        store.policy.lax_allowing_unsafe = true;
+        store.store(replacement, None, 5000, true);
+        assert_eq!(store.cookies_for(&req(true, true, 5010)).len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn third_party_cookie_policy_blocks_only_unpartitioned_cross_site_cookies()
+    -> Result<(), CookieError> {
+        let mut store = CookieStore::default();
+        let plain = parse_set_cookie(
+            "u=1; SameSite=None; Secure; Max-Age=100000",
+            "example.com",
+            "/",
+            true,
+            1000,
+        )?;
+        store.store(plain, None, 1000, true);
+        let chips = parse_set_cookie(
+            "p=1; Partitioned; SameSite=None; Secure; Max-Age=100000",
+            "example.com",
+            "/",
+            true,
+            1000,
+        )?;
+        store.store(chips, Some("https://top.example".to_owned()), 1000, true);
+
+        let make_req = |same_site: bool, partition: Option<&'static str>| CookieRequest {
+            host: "example.com",
+            path: "/",
+            secure_scheme: true,
+            same_site_for_cookies: same_site,
+            is_top_level_navigation: true,
+            safe_method: true,
+            partition,
+            has_storage_access: false,
+            now_unix: 1001,
+        };
+        // Default policy Allow: both unpartitioned and partitioned match.
+        assert_eq!(
+            store
+                .cookies_for(&make_req(false, Some("https://top.example")))
+                .len(),
+            2
+        );
+        // BlockUnpartitioned removes only the unpartitioned cookie; CHIPS
+        // still matches its partition key.
+        store.policy.third_party = ThirdPartyCookiePolicy::BlockUnpartitioned;
+        let found = store.cookies_for(&make_req(false, Some("https://top.example")));
+        assert_eq!(found.len(), 1);
+        assert_eq!(found.first().map(|c| c.name.as_str()), Some("p"));
+        // Without a matching partition key, partitioned cookies stay blocked.
+        assert_eq!(store.cookies_for(&make_req(false, None)).len(), 0);
+        // Same-site requests still receive the unpartitioned cookie.
+        let same_site = store.cookies_for(&make_req(true, None));
+        assert_eq!(same_site.len(), 1);
+        assert_eq!(same_site.first().map(|c| c.name.as_str()), Some("u"));
         Ok(())
     }
 }

@@ -356,16 +356,14 @@ pub(super) fn unretargeted_elements_from_point_in(
     let doc_x = x + f64::from(scroll_x);
     let doc_y = y + f64::from(scroll_y);
     let mut hits = Vec::new();
-    visit(
-        root,
+    let pass = HitPass {
         styles,
         viewport,
         root_font_px,
-        Affine2D::IDENTITY,
-        doc_x,
-        doc_y,
-        &mut hits,
-    );
+        x: doc_x,
+        y: doc_y,
+    };
+    visit(root, &pass, Affine2D::IDENTITY, &mut hits);
     hits.reverse();
     hits.dedup();
     hits
@@ -1074,21 +1072,17 @@ impl DocumentView for FileDocumentView {
 /// `::before` and `::after` boxes hit-test targeting their originating element.
 fn visit(
     fragment: &Fragment,
-    styles: &StyleMap,
-    viewport: (f64, f64),
-    root_font_px: f64,
+    pass: &HitPass<'_>,
     parent_affine: Affine2D,
-    x: f64,
-    y: f64,
     hits: &mut Vec<NodeSlot>,
 ) {
     let own_affine = if let Some(node) = border_box(fragment) {
         parent_affine.multiply(fragment_local_affine(
-            styles,
+            pass.styles,
             node,
             fragment.rect,
-            viewport,
-            root_font_px,
+            pass.viewport,
+            pass.root_font_px,
             None,
         ))
     } else {
@@ -1097,25 +1091,27 @@ fn visit(
     if let Some(node) = hit_box(fragment)
         && let Some(inverse) = own_affine.invert()
     {
-        let (lx, ly) = inverse.map_point(x, y);
+        let (lx, ly) = inverse.map_point(pass.x, pass.y);
         if contains(fragment.rect, lx, ly)
-            && !pointer_events_none_for_fragment(styles, node, fragment.box_pseudo)
+            && !pointer_events_none_for_fragment(pass.styles, node, fragment.box_pseudo)
         {
             hits.push(node);
         }
     }
     for child in &fragment.children {
-        visit(
-            child,
-            styles,
-            viewport,
-            root_font_px,
-            own_affine,
-            x,
-            y,
-            hits,
-        );
+        visit(child, pass, own_affine, hits);
     }
+}
+
+/// Inputs shared by every fragment of one hit-test walk: the style map, the
+/// viewport and root font size that resolve transforms, and the probed point
+/// in document coordinates.
+struct HitPass<'a> {
+    styles: &'a StyleMap,
+    viewport: (f64, f64),
+    root_font_px: f64,
+    x: f64,
+    y: f64,
 }
 
 fn collect_element_boxes(

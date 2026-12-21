@@ -126,7 +126,9 @@ const O_EXCL: c_int = 0x0800;
 const PROT_READ: c_int = 0x01;
 const PROT_WRITE: c_int = 0x02;
 const MAP_SHARED: c_int = 0x0001;
-const MAP_FAILED: *mut c_void = usize::MAX as *mut c_void;
+/// Address of POSIX `MAP_FAILED` (`(void *)-1`), compared by address so no
+/// integer is ever cast to a pointer.
+const MAP_FAILED_ADDR: usize = usize::MAX;
 const SOL_SOCKET: c_int = 0xffff;
 const SCM_RIGHTS: c_int = 0x01;
 
@@ -374,7 +376,7 @@ impl Ring {
         // SAFETY: `raw` is a live descriptor owned by `ring` now, `len` is the
         // agreed mapping length and the result is checked against `MAP_FAILED`.
         let base = unsafe { mmap(ptr::null_mut(), len, prot, MAP_SHARED, raw, 0) };
-        if base == MAP_FAILED || base.is_null() {
+        if base.addr() == MAP_FAILED_ADDR || base.is_null() {
             return Err(IpcError::from(io::Error::last_os_error()));
         }
         // SAFETY: `base` is the mapping just made, `len` its exact size.
@@ -398,7 +400,7 @@ impl Ring {
         // SAFETY: kernel-chosen length, a live descriptor and shared mapping; the
         // returned address is compared against `MAP_FAILED` before use.
         let base = unsafe { mmap(ptr::null_mut(), self.len, prot, MAP_SHARED, self.fd, 0) };
-        if base == MAP_FAILED || base.is_null() {
+        if base.addr() == MAP_FAILED_ADDR || base.is_null() {
             return Err(IpcError::from(io::Error::last_os_error()));
         }
         // SAFETY: `base` is the mapping just established above, `len` its exact

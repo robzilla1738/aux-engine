@@ -12,18 +12,18 @@ use std::time::Duration;
 
 use crate::{
     AppKitError, Appearance, CloseReason, EventCounts, EventDisposition, PumpWake, RichEvent,
-    SurfaceView, Visibility, WindowEvent,
+    Visibility, WindowEvent,
 };
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod platform_impl {
     use super::{
         AppKitError, Appearance, CloseReason, Duration, EventCounts, EventDisposition, PumpWake,
-        RichEvent, SurfaceView, Visibility, WindowEvent,
+        RichEvent, Visibility, WindowEvent,
     };
     use crate::ffi::{self, Id, NsRect, Sel};
     use crate::{
-        ContentPoint, DeadKeyComposer, RawEvent, RichRawEvent, classify_raw_event,
+        ContentPoint, DeadKeyComposer, RawEvent, RichRawEvent, SurfaceView, classify_raw_event,
         classify_rich_raw_event, classify_window_visibility, compute_wait_duration,
         content_point_inside,
     };
@@ -2032,6 +2032,11 @@ mod platform_impl {
         RichEvent, Visibility, WindowEvent,
     };
     use std::cell::{Cell, RefCell};
+
+    /// Identity of one installed layer, matching the macOS definition so the
+    /// platform-independent key collision test compiles on every target.
+    #[cfg(test)]
+    pub(crate) type SurfaceKey = (crate::SurfaceView, ae_embed::host::SurfaceGeneration);
 
     /// Stub state: never constructed, because `open_platform` always fails
     /// with [`AppKitError::UnsupportedPlatform`] on this platform.

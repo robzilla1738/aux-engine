@@ -806,9 +806,8 @@ fn target_blank_link_requests_new_tab_and_non_text_input_refuses_typing()
     let mut coords = point
         .split_whitespace()
         .filter_map(|v| v.parse::<f32>().ok());
-    let (bx, by) = match (coords.next(), coords.next()) {
-        (Some(x), Some(y)) => (x, y),
-        _ => return Err(failure("blocked about link should be visible").into()),
+    let (Some(bx), Some(by)) = (coords.next(), coords.next()) else {
+        return Err(failure("blocked about link should be visible"));
     };
     let blocked = browser.click_at(bx, by)?;
     assert_eq!(blocked.navigation, None);

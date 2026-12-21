@@ -5400,7 +5400,8 @@ fn webidl_required_args(id: u32) -> Option<usize> {
         | crate::exec::xpath::N_DOM_XPATH_CREATE_EXPRESSION
         | crate::exec::xpath::N_DOM_XPATH_CREATE_NS_RESOLVER
         | crate::exec::xpath::N_DOM_XPATH_EXPRESSION_EVALUATE
-        | crate::exec::xpath::N_DOM_XPATH_RESULT_SNAPSHOT_ITEM => Some(1),
+        | crate::exec::xpath::N_DOM_XPATH_RESULT_SNAPSHOT_ITEM
+        | crate::exec::validation::N_DOM_CONTROL_SET_CUSTOM_VALIDITY => Some(1),
         // Two required arguments.
         N_DOM_INSERT_BEFORE
         | N_DOM_MOVE_BEFORE
@@ -5465,6 +5466,9 @@ pub(crate) fn call<'gc>(
     match id {
         id if crate::exec::xpath::owns(id) => {
             crate::exec::xpath::call(vm, id, this, args, new_target, construct)
+        }
+        id if crate::exec::validation::owns(id) => {
+            crate::exec::validation::call(vm, id, this, args)
         }
         id if crate::exec::perf_api::owns(id) => {
             crate::exec::perf_api::call(vm, id, this, args, construct)
@@ -20421,6 +20425,14 @@ pub(crate) fn install_dom<'gc>(
         document_ctor,
         font_set_proto,
     )?;
+    crate::exec::validation::install(
+        scope,
+        global,
+        cache,
+        object_proto,
+        string_proto,
+        function_proto,
+    )?;
     // WHATWG HTML §2.6.5: reflected content attributes and state properties
     // of the existing HTML element interfaces.
     let proto_for = |name: &str| -> Option<Gc<'gc, JsCell>> {
@@ -20442,6 +20454,17 @@ pub(crate) fn install_dom<'gc>(
                 .map(|index| html_interface_protos[index]),
         }
     };
+    for interface in crate::exec::validation::VALIDATION_INTERFACES {
+        if let Some(proto) = proto_for(interface) {
+            crate::exec::validation::install_members(
+                scope,
+                proto,
+                object_proto,
+                string_proto,
+                function_proto,
+            )?;
+        }
+    }
     if let Some(proto) = proto_for("HTMLElement") {
         install_reflect_specs(
             scope,

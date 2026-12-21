@@ -258,6 +258,10 @@ pub(crate) const KIND_DOM_XPATH_RESULT: u8 = 77;
 pub(crate) const KIND_DOM_XPATH_EXPRESSION: u8 = 78;
 /// Host-backed `XPathEvaluator` platform object.
 pub(crate) const KIND_DOM_XPATH_EVALUATOR: u8 = 79;
+/// Host-backed `ValidityState` platform object (WHATWG HTML §4.10.21.1).
+/// `text` stores the owning form control's node handle as decimal; each
+/// attribute getter re-reads the host's live validation flags.
+pub(crate) const KIND_DOM_VALIDITY_STATE: u8 = 80;
 
 /// FNV-1a 64-bit offset basis for [`JsCell::layout_id`].
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;

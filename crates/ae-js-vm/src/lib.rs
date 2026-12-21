@@ -393,6 +393,52 @@ pub struct AttributeName {
     pub namespace: Option<String>,
 }
 
+/// The ten independent HTML constraint-validation flags of one control.
+///
+/// Spec: WHATWG HTML §4.10.21.1 (`ValidityState`). The host computes these
+/// from the control's current value, attributes, and custom validity message;
+/// the VM exposes them through a live `ValidityState` platform object.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ControlValidity {
+    /// The control has no value but has a `required` constraint.
+    pub value_missing: bool,
+    /// The value is not in the syntax required by `type`.
+    pub type_mismatch: bool,
+    /// The value does not match `pattern`.
+    pub pattern_mismatch: bool,
+    /// The value is longer than the maximum allowed length.
+    pub too_long: bool,
+    /// The value is shorter than the minimum allowed length.
+    pub too_short: bool,
+    /// The value is below `min`.
+    pub range_underflow: bool,
+    /// The value is above `max`.
+    pub range_overflow: bool,
+    /// The value does not fit the step grid.
+    pub step_mismatch: bool,
+    /// The user agent cannot convert the input to a value.
+    pub bad_input: bool,
+    /// A custom validity message is set.
+    pub custom_error: bool,
+}
+
+impl ControlValidity {
+    /// `ValidityState.valid`: none of the ten flags are set.
+    #[must_use]
+    pub const fn valid(self) -> bool {
+        !(self.value_missing
+            || self.type_mismatch
+            || self.pattern_mismatch
+            || self.too_long
+            || self.too_short
+            || self.range_underflow
+            || self.range_overflow
+            || self.step_mismatch
+            || self.bad_input
+            || self.custom_error)
+    }
+}
+
 /// A validated namespaced attribute value that is not attached to an element.
 ///
 /// Spec: WHATWG DOM §4.9 `createAttributeNS` and §1.4 validate and extract. The
@@ -1385,6 +1431,30 @@ pub trait DomHost {
 
     /// `form.reportValidity()` / `control.reportValidity()`, WHATWG HTML §4.10.21.3.
     fn report_validity(&mut self, _node: u64) -> Result<bool, DomHostError> {
+        Err(DomHostError::NotSupported(
+            "this host has no constraint validation".to_owned(),
+        ))
+    }
+
+    /// `control.willValidate`, WHATWG HTML §4.10.21.2. A host without a
+    /// constraint-validation model reports every control as barred.
+    fn control_will_validate(&mut self, _node: u64) -> Result<bool, DomHostError> {
+        Ok(false)
+    }
+
+    /// `control.validity`, WHATWG HTML §4.10.21.1. The default is an empty,
+    /// valid `ValidityState` for hosts without constraint validation.
+    fn control_validity(&mut self, _node: u64) -> Result<ControlValidity, DomHostError> {
+        Ok(ControlValidity::default())
+    }
+
+    /// `control.validationMessage`, WHATWG HTML §4.10.21.2.
+    fn control_validation_message(&mut self, _node: u64) -> Result<String, DomHostError> {
+        Ok(String::new())
+    }
+
+    /// `control.setCustomValidity(error)`, WHATWG HTML §4.10.21.2.
+    fn set_control_validity(&mut self, _node: u64, _error: &str) -> Result<(), DomHostError> {
         Err(DomHostError::NotSupported(
             "this host has no constraint validation".to_owned(),
         ))

@@ -2569,6 +2569,7 @@ mod subtle_agree;
 pub(crate) mod subtle_crypto;
 pub(crate) mod text_codec;
 pub(crate) mod timers;
+pub(crate) mod validation;
 pub(crate) mod wasm_api;
 pub(crate) mod web_animation;
 pub(crate) mod web_platform;

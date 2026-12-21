@@ -3202,15 +3202,83 @@ impl DomHost for RuntimeDomHost {
 
     fn check_validity(&mut self, node: u64) -> Result<bool, DomHostError> {
         let index = unpack(node).0;
-        self.with_at_no_layout(index, |document| document.check_validity(slot_of(node)))
+        self.with_at_no_layout(index, |document| {
+            match document.check_validity(slot_of(node)) {
+                Ok(valid) => Ok(valid),
+                // HTMLObjectElement is barred from constraint validation.
+                Err(ae_dom::DomError::TypeMismatch) => Ok(true),
+                Err(error) => Err(error),
+            }
+        })
     }
 
     fn report_validity(&mut self, node: u64) -> Result<bool, DomHostError> {
         let index = unpack(node).0;
         self.with_at_no_layout(index, |document| {
-            document
-                .report_validity(slot_of(node))
-                .map(|report| report.valid)
+            match document.report_validity(slot_of(node)) {
+                Ok(report) => Ok(report.valid),
+                Err(ae_dom::DomError::TypeMismatch) => Ok(true),
+                Err(error) => Err(error),
+            }
+        })
+    }
+
+    fn control_will_validate(&mut self, node: u64) -> Result<bool, DomHostError> {
+        let index = unpack(node).0;
+        self.with_at_no_layout(index, |document| document.will_validate(slot_of(node)))
+    }
+
+    fn control_validity(&mut self, node: u64) -> Result<ae_js_vm::ControlValidity, DomHostError> {
+        let index = unpack(node).0;
+        self.with_at_no_layout(index, |document| {
+            let flags = match document.validity(slot_of(node)) {
+                Ok(flags) => flags,
+                // Barred elements (output, fieldset, object) have no flags.
+                Err(ae_dom::DomError::TypeMismatch) => {
+                    return Ok(ae_js_vm::ControlValidity::default());
+                }
+                Err(error) => return Err(error),
+            };
+            Ok(ae_js_vm::ControlValidity {
+                value_missing: flags.value_missing(),
+                type_mismatch: flags.type_mismatch(),
+                pattern_mismatch: flags.pattern_mismatch(),
+                too_long: flags.too_long(),
+                too_short: flags.too_short(),
+                range_underflow: flags.range_underflow(),
+                range_overflow: flags.range_overflow(),
+                step_mismatch: flags.step_mismatch(),
+                bad_input: flags.bad_input(),
+                custom_error: flags.custom_error(),
+            })
+        })
+    }
+
+    fn control_validation_message(&mut self, node: u64) -> Result<String, DomHostError> {
+        let index = unpack(node).0;
+        self.with_at_no_layout(index, |document| {
+            match document.validation_message(slot_of(node)) {
+                Ok(message) => Ok(message),
+                Err(ae_dom::DomError::TypeMismatch | ae_dom::DomError::InvalidNode) => {
+                    Ok(String::new())
+                }
+                Err(error) => Err(error),
+            }
+        })
+    }
+
+    fn set_control_validity(&mut self, node: u64, error: &str) -> Result<(), DomHostError> {
+        let index = unpack(node).0;
+        self.with_at_no_layout(index, |document| {
+            match document.set_custom_validity(slot_of(node), error) {
+                // Barred validation elements keep no custom error entry in
+                // this tier; setting one is a successful no-op like the DOM
+                // host's other unsupported-element guards.
+                Ok(()) | Err(ae_dom::DomError::TypeMismatch | ae_dom::DomError::InvalidNode) => {
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            }
         })
     }
 

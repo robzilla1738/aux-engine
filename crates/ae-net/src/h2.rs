@@ -1388,6 +1388,18 @@ mod tests {
                     write_or_teardown(&mut socket, &out)?;
                 }
                 if !body.is_empty() {
+                    // Half-close our write side after the response and keep
+                    // draining client frames so closing the socket never sends
+                    // an RST while the client is still reading its response.
+                    let _ = socket.shutdown(std::net::Shutdown::Write);
+                    let _ = socket.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                    let mut drain = [0u8; 256];
+                    loop {
+                        match socket.read(&mut drain) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {}
+                        }
+                    }
                     break;
                 }
             }
@@ -1434,6 +1446,7 @@ mod tests {
         }
         assert!(ok);
         assert_eq!(received_body, b"aux-h2-live");
+        drop(socket);
         let server_body = server
             .join()
             .map_err(|_| std::io::Error::other("h2 server panicked"))??;

@@ -36,6 +36,18 @@ use ae_shell_headless::render::RenderOptions;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+/// These tests spawn real sandboxed renderer children and assert wall-clock
+/// navigation thresholds; running them concurrently on shared CI runners adds
+/// scheduler contention unrelated to the engine. Serialize this test binary's
+/// cases without changing any engine threshold.
+static PROGRESSIVE_SHELL_SERIAL: Mutex<()> = Mutex::new(());
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    PROGRESSIVE_SHELL_SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Valid 1x1 opaque blue RGBA PNG (`#0000ff`).
 const BLUE_PNG: &[u8] = &[
     0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
@@ -355,6 +367,7 @@ fn release_delayed_media(release: &Arc<(Mutex<bool>, Condvar)>) {
 #[test]
 fn progressive_shell_paints_early_stays_interactive_and_swaps_delayed_image_and_font() -> TestResult
 {
+    let _serial = serial();
     let (server, _tracker, release) = start_delayed_media_server()?;
     let mut browser = open_test_browser()?;
     let mut renderer = ViewportRenderer::new();
@@ -444,6 +457,7 @@ fn progressive_shell_paints_early_stays_interactive_and_swaps_delayed_image_and_
 #[test]
 fn progressive_shell_rapid_replace_cancel_and_back_forward_never_flash_stale_origin() -> TestResult
 {
+    let _serial = serial();
     let server = ScriptedServer::start(|path| match path {
         "/slow-a" => (
             Duration::from_secs(2),
@@ -520,6 +534,7 @@ fn progressive_shell_rapid_replace_cancel_and_back_forward_never_flash_stale_ori
 
 #[test]
 fn interactive_shell_spa_link_click_runs_fetch_and_dynamic_chunk_script() -> TestResult {
+    let _serial = serial();
     let html = br#"<!doctype html>
 <html>
 <body style="margin:0;padding:16px;font-family:sans-serif;font-size:16px;">
@@ -628,6 +643,7 @@ history.pushState({ route: "versions" }, "", "/versions");
 #[allow(clippy::too_many_lines)]
 fn preloaded_commit_loads_minified_module_imports_and_dcl_scripts_while_skipping_async()
 -> TestResult {
+    let _serial = serial();
     // Serve the slow `<script async>` tracker on a distinct port (cross-origin)
     // while keeping a same-origin `<script async>` app chunk on the main origin,
     // matching Next.js App Router + third-party tracker behavior.
@@ -743,6 +759,7 @@ fn preloaded_commit_loads_minified_module_imports_and_dcl_scripts_while_skipping
 #[test]
 fn progressive_shell_document_view_exposes_real_viewport_and_prefetched_external_css() -> TestResult
 {
+    let _serial = serial();
     let html = br#"<!doctype html><html><head>
   <link rel="stylesheet" href="/layout.css">
 </head><body>
@@ -786,6 +803,7 @@ fn progressive_shell_document_view_exposes_real_viewport_and_prefetched_external
 
 #[test]
 fn spa_same_document_back_forward_dispatches_popstate_and_syncs_location() -> TestResult {
+    let _serial = serial();
     let html = br#"<!doctype html><html><head><style>
   html, body { margin: 0; padding: 0; font-size: 16px; }
   a { display: inline-block; padding: 12px 20px; }
@@ -879,6 +897,7 @@ fn spa_same_document_back_forward_dispatches_popstate_and_syncs_location() -> Te
 
 #[test]
 fn throwing_click_listener_never_aborts_interaction_and_allows_default_activation() -> TestResult {
+    let _serial = serial();
     let html = br#"<!doctype html><html><head><style>
   html, body { margin: 0; padding: 0; }
   a { display: inline-block; padding: 12px 20px; }
@@ -936,6 +955,7 @@ fn throwing_click_listener_never_aborts_interaction_and_allows_default_activatio
 
 #[test]
 fn reset_initial_history_removes_placeholder_about_newtab_entry() -> TestResult {
+    let _serial = serial();
     let html = b"<!doctype html><html><body><h1>Loaded</h1></body></html>";
     let server = ScriptedServer::start(move |path| match path {
         "/article" => (
@@ -965,6 +985,7 @@ fn reset_initial_history_removes_placeholder_about_newtab_entry() -> TestResult 
 #[test]
 fn async_location_navigation_surfaces_pending_load_and_blocks_cross_scheme_file_and_about()
 -> TestResult {
+    let _serial = serial();
     let html = br#"<!doctype html><html><body><p>Start</p><script>
       setTimeout(function () {
         window.location.href = "/hard-dest";

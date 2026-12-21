@@ -131,6 +131,15 @@ pub(crate) fn install<'gc>(
         cell.proto = token.field(event_ctor);
         cell
     })?;
+    def_num(
+        scope,
+        pre_ctor,
+        "length",
+        crate::value::float_bits(2.0),
+        false,
+        false,
+        true,
+    )?;
     def_gc(scope, pre_ctor, "prototype", pre_proto, false, false, false)?;
     def_gc(scope, pre_proto, "constructor", pre_ctor, true, false, true)?;
     def_gc(

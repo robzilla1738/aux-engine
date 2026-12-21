@@ -94,6 +94,17 @@ const VALUE_INTERFACES: [FormInterface; 4] = [
 ];
 
 impl<'gc> Interp<'gc> {
+    /// Whether `value` is a branded `FormData` platform object (WHATWG XHR §5.1).
+    pub(crate) fn form_data_is_branded(&mut self, value: Val<'gc>) -> Result<bool, Fail<'gc>> {
+        let Some(cell) = value.cell else {
+            return Ok(false);
+        };
+        if self.kind(cell)? != KIND_DOM_COLLECTION {
+            return Ok(false);
+        }
+        Ok(self.scope.get(cell).map_err(fail_gc)?.primitive_id == FORM_DATA_KIND)
+    }
+
     /// The HTML element interface a live handle belongs to, if any.
     fn form_interface(&mut self, handle: u64) -> Result<Option<FormInterface>, Fail<'gc>> {
         if self.dom_host_call(|host| host.node_type(handle))? != 1 {

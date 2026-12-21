@@ -283,12 +283,12 @@ impl<'gc> Interp<'gc> {
             // hidden detail slot (WHATWG HTML §7.3.2).
             vm.dom_event_set_detail(event_cell, data_root.get(vm))?;
             let empty_str = vm.new_string("")?;
-            let empty_root = vm.root_native(empty_str);
-            vm.set_str(event.get(vm), "origin", empty_root.get(vm), true)?;
-            vm.set_str(event.get(vm), "lastEventId", empty_root.get(vm), true)?;
-            vm.set_str(event.get(vm), "source", Val::null(), true)?;
+            vm.dom_ui_store(event_cell, "\0origin", empty_str)?;
+            let empty_id = vm.new_string("")?;
+            vm.dom_ui_store(event_cell, "\0lastEventId", empty_id)?;
+            vm.dom_ui_store(event_cell, "\0source", Val::null())?;
             let ports = vm.new_array()?;
-            vm.set_str(event.get(vm), "ports", ports, true)?;
+            vm.dom_ui_store(event_cell, "\0ports", ports)?;
 
             vm.dom_dispatch_path_host_trusted(event.get(vm), &[key])?;
             Ok(Val::undef())

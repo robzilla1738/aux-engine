@@ -516,6 +516,15 @@ pub(crate) fn install<'gc>(
         cell.proto = token.field(event_ctor);
         cell
     })?;
+    crate::native::def_num(
+        scope,
+        pop_ctor,
+        "length",
+        crate::value::float_bits(1.0),
+        false,
+        false,
+        true,
+    )?;
     def_gc(scope, pop_ctor, "prototype", pop_proto, false, false, false)?;
     def_gc(scope, pop_proto, "constructor", pop_ctor, true, false, true)?;
     def_gc(scope, global, "PopStateEvent", pop_ctor, true, false, true)?;
@@ -557,6 +566,15 @@ pub(crate) fn install<'gc>(
         cell.proto = token.field(event_ctor);
         cell
     })?;
+    crate::native::def_num(
+        scope,
+        hash_ctor,
+        "length",
+        crate::value::float_bits(1.0),
+        false,
+        false,
+        true,
+    )?;
     def_gc(
         scope,
         hash_ctor,

@@ -1055,13 +1055,13 @@ fn window_post_message_deliver<'gc>(
         // detail slot (WHATWG HTML §7.3.2); assigning through [[Set]] would
         // hit the getter-only accessor on the prototype.
         vm.dom_event_set_detail(event_cell, data_root.get(vm))?;
-        vm.set_str(event.get(vm), "origin", origin_root.get(vm), true)?;
+        vm.dom_ui_store(event_cell, "\0origin", origin_root.get(vm))?;
         let empty = vm.new_string("")?;
-        vm.set_str(event.get(vm), "lastEventId", empty, true)?;
+        vm.dom_ui_store(event_cell, "\0lastEventId", empty)?;
         let win = vm.window_object()?;
-        vm.set_str(event.get(vm), "source", win, true)?;
+        vm.dom_ui_store(event_cell, "\0source", win)?;
         let ports = vm.new_array()?;
-        vm.set_str(event.get(vm), "ports", ports, true)?;
+        vm.dom_ui_store(event_cell, "\0ports", ports)?;
         vm.dom_dispatch_path_host_trusted(event.get(vm), &[WINDOW_TARGET_KEY.to_owned()])?;
         Ok(Val::undef())
     })

@@ -5414,7 +5414,18 @@ fn webidl_required_args(id: u32) -> Option<usize> {
         | crate::exec::validation::N_DOM_CONTROL_SET_CUSTOM_VALIDITY
         | crate::exec::origin::N_ORIGIN_FROM
         | crate::exec::origin::N_ORIGIN_IS_SAME_ORIGIN
-        | crate::exec::origin::N_ORIGIN_IS_SAME_SITE => Some(1),
+        | crate::exec::origin::N_ORIGIN_IS_SAME_SITE
+        | crate::exec::events::N_TOGGLE_EVENT_CTOR
+        | crate::exec::events::N_SUBMIT_EVENT_CTOR
+        | crate::exec::events::N_COMMAND_EVENT_CTOR
+        | crate::exec::events::N_PAGE_TRANSITION_EVENT_CTOR
+        | crate::exec::events::N_PAGE_REVEAL_EVENT_CTOR
+        | crate::exec::events::N_PAGE_SWAP_EVENT_CTOR
+        | crate::exec::events::N_TRACK_EVENT_CTOR
+        | crate::exec::events::N_STORAGE_EVENT_CTOR
+        | crate::exec::events::N_STORAGE_EVENT_INIT
+        | crate::exec::events::N_MESSAGE_EVENT_INIT => Some(1),
+        crate::exec::events::N_FORMDATA_EVENT_CTOR => Some(2),
         // Two required arguments.
         N_DOM_INSERT_BEFORE
         | N_DOM_MOVE_BEFORE
@@ -5494,6 +5505,9 @@ pub(crate) fn call<'gc>(
         id if crate::exec::dialog::owns(id) => crate::exec::dialog::call(vm, id, this, args),
         id if crate::exec::origin::owns(id) => {
             crate::exec::origin::call(vm, id, this, args, new_target, construct)
+        }
+        id if crate::exec::events::owns(id) => {
+            crate::exec::events::call(vm, id, this, args, new_target, construct)
         }
         id if crate::exec::perf_api::owns(id) => {
             crate::exec::perf_api::call(vm, id, this, args, construct)
@@ -6967,15 +6981,9 @@ pub(crate) fn call<'gc>(
             false,
             args.len(),
         ),
-        N_DOM_MESSAGE_EVENT => vm.dom_event_constructor(
-            arg(0),
-            arg(1),
-            new_target,
-            construct,
-            false,
-            true,
-            args.len(),
-        ),
+        N_DOM_MESSAGE_EVENT => {
+            vm.message_event_constructor(arg(0), arg(1), args.len(), new_target, construct)
+        }
         N_DOM_MESSAGE_DATA => vm.dom_event_detail_value(this),
         N_DOM_CUSTOM_EVENT => vm.dom_event_constructor(
             arg(0),
@@ -19520,7 +19528,7 @@ pub(crate) fn install_dom<'gc>(
         scope,
         "StorageEvent",
         1,
-        N_DOM_EVENT,
+        crate::exec::events::N_STORAGE_EVENT_CTOR,
         storage_event_proto,
         function_proto,
         Some(event_ctor),
@@ -19853,6 +19861,20 @@ pub(crate) fn install_dom<'gc>(
     )?;
     set_proto(scope, global, window_proto)?;
     def_gc(scope, global, "Window", window_ctor, true, false, true)?;
+    crate::exec::events::install(
+        scope,
+        global,
+        cache,
+        object_proto,
+        string_proto,
+        function_proto,
+        event_proto,
+        event_ctor,
+        document_proto,
+        window_proto,
+        message_event_proto,
+        storage_event_proto,
+    )?;
     // Per-document identities are keyed by handle on a null-prototype object.
     let font_sets = ordinary(scope)?;
     let font_set_proto = ordinary(scope)?;

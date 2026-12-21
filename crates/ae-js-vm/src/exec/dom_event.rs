@@ -59,7 +59,7 @@ const FLAG_STOP_IMMEDIATE: u32 = 1 << 4;
 /// `Event.isTrusted`. Script-created events never set this bit.
 pub(super) const FLAG_TRUSTED: u32 = 1 << 5;
 /// The event is currently inside `dispatchEvent`.
-const FLAG_DISPATCHING: u32 = 1 << 6;
+pub(super) const FLAG_DISPATCHING: u32 = 1 << 6;
 /// `EventInit.composed`. Retained even though this tier has no shadow trees.
 pub(super) const FLAG_COMPOSED: u32 = 1 << 7;
 /// `eventPhase` occupies bits 8-9: 0 `NONE`, 1 `CAPTURING_PHASE`,
@@ -141,7 +141,7 @@ enum ListenerPhase {
 
 impl<'gc> Interp<'gc> {
     /// The receiver as a DOM event cell, with the Web IDL brand check.
-    fn dom_event_cell(&mut self, this: Val<'gc>) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
+    pub(super) fn dom_event_cell(&mut self, this: Val<'gc>) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
         let Some(cell) = this.cell else {
             return Err(self.type_error("Illegal invocation"));
         };
@@ -172,7 +172,11 @@ impl<'gc> Interp<'gc> {
             .map_err(fail_gc)
     }
 
-    fn dom_event_flag(&mut self, cell: Gc<'gc, JsCell>, flag: u32) -> Result<bool, Fail<'gc>> {
+    pub(super) fn dom_event_flag(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+        flag: u32,
+    ) -> Result<bool, Fail<'gc>> {
         Ok(self.dom_event_flags(cell)? & flag != 0)
     }
 
@@ -250,7 +254,10 @@ impl<'gc> Interp<'gc> {
     }
 
     /// `CustomEvent.detail`; `undefined` for a plain `Event`.
-    fn dom_event_detail(&mut self, cell: Gc<'gc, JsCell>) -> Result<Val<'gc>, Fail<'gc>> {
+    pub(super) fn dom_event_detail(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
         let imm = self.scope.get(cell).map_err(fail_gc)?.promise_result_imm();
         match self
             .scope
@@ -480,7 +487,7 @@ impl<'gc> Interp<'gc> {
     /// Unsets stop propagation, stop immediate propagation, and the canceled
     /// flag; sets `isTrusted` false; clears `target`; and stores the new type,
     /// `bubbles`, and `cancelable` values.
-    fn dom_event_initialize(
+    pub(super) fn dom_event_initialize(
         &mut self,
         cell: Gc<'gc, JsCell>,
         type_name: &str,

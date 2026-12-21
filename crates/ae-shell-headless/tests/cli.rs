@@ -72,6 +72,39 @@ fn serve_answers_json_rpc_lines_until_eof() -> Result<(), String> {
 }
 
 #[test]
+fn render_explicit_height_clips_to_the_requested_viewport() -> Result<(), String> {
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/pages/full-page-viewport-overflow.html");
+    let output = env::temp_dir().join(format!("ae-full-page-{}.png", std::process::id()));
+    let result = run(&[
+        "render",
+        fixture.to_str().ok_or("fixture path is not utf-8")?,
+        output.to_str().ok_or("output path is not utf-8")?,
+        "--width",
+        "320",
+        "--height",
+        "300",
+        "--builtin-fonts",
+    ])?;
+    if !result.status.success() {
+        return Err(String::from_utf8_lossy(&result.stderr).into_owned());
+    }
+    let png = std::fs::read(&output).map_err(|error| error.to_string())?;
+    let _ = std::fs::remove_file(&output);
+    if png.len() < 24 || &png[..8] != b"\x89PNG\r\n\x1a\n" {
+        return Err("render did not write a PNG".to_owned());
+    }
+    let width = u32::from_be_bytes([png[16], png[17], png[18], png[19]]);
+    let height = u32::from_be_bytes([png[20], png[21], png[22], png[23]]);
+    if (width, height) != (320, 300) {
+        return Err(format!(
+            "expected 320x300 viewport clip, got {width}x{height}"
+        ));
+    }
+    Ok(())
+}
+
+#[test]
 fn binary_prints_the_value_and_fails_on_errors() -> Result<(), String> {
     let ok = run(&["1+2"])?;
     if !ok.status.success() {

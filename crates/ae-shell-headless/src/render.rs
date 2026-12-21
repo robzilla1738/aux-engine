@@ -3546,6 +3546,7 @@ fn shift_fragment(fragment: &mut Fragment, dx: f64, dy: f64) {
 
 fn canvas_size(
     root: PhysicalRect,
+    scrollable_height: f64,
     base: &RenderOptions,
     scroll: Option<(i32, i32)>,
 ) -> Result<(u32, u32), RenderError> {
@@ -3559,7 +3560,11 @@ fn canvas_size(
             root.height.max(base.viewport_height),
         )
     } else {
-        (root.width, root.height)
+        // Spec: CSS Overflow 3 §2.2 & CSSOM View §6. Full-page capture covers
+        // the document's scrollable overflow region, not just the root border
+        // box: `html, body { height: 100% }` keeps the root at viewport height
+        // while overflowing descendants extend the real document height.
+        (root.width, root.height.max(scrollable_height))
     };
     Ok((canvas_edge(width)?, canvas_edge(height)?))
 }
@@ -4252,7 +4257,7 @@ fn rasterize_document_image_with_glyph_cache(
         ..
     } = cascade;
     let layout_root = laid.fragment_tree.root.rect;
-    let (width, height) = canvas_size(layout_root, base, scroll)?;
+    let (width, height) = canvas_size(layout_root, scrollable_height, base, scroll)?;
 
     let paint_span = phase_trace::span(Phase::Paint);
     let (paint_styles, keying) = paint_styles(&laid.fragment_tree, &styles, document);

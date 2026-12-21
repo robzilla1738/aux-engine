@@ -162,6 +162,18 @@ const COLLECTION_TAG_NAME_NS: u32 = 5;
 const COLLECTION_STYLE_SHEETS: u32 = 6;
 /// A live `NodeList` over `Document.getElementsByName` matches (WHATWG HTML §3.1.1).
 const COLLECTION_NAME: u32 = 7;
+/// A live `HTMLCollection` over a table's direct `tbody` element children
+/// (WHATWG HTML §4.9.1 `HTMLTableElement.tBodies`).
+pub(crate) const COLLECTION_TABLE_BODIES: u32 = 8;
+/// A live `HTMLCollection` over a table's rows in spec collection order
+/// (WHATWG HTML §4.9.1 `HTMLTableElement.rows`).
+pub(crate) const COLLECTION_TABLE_ROWS: u32 = 9;
+/// A live `HTMLCollection` over a table section's direct `tr` children
+/// (WHATWG HTML §4.9.5–§4.9.7 `HTMLTableSectionElement.rows`).
+pub(crate) const COLLECTION_SECTION_ROWS: u32 = 10;
+/// A live `HTMLCollection` over a row's direct `td`/`th` children
+/// (WHATWG HTML §4.9.8 `HTMLTableRowElement.cells`).
+pub(crate) const COLLECTION_ROW_CELLS: u32 = 11;
 
 mod sheets;
 
@@ -727,7 +739,7 @@ impl<'gc> Interp<'gc> {
     /// Spec: WHATWG DOM §4.4 (`Node.childNodes`) and §4.2.6
     /// (`ParentNode.children`) are `[SameObject]` readonly attributes, so
     /// repeated reads return the same object while its contents stay live.
-    fn dom_cached_collection(
+    pub(crate) fn dom_cached_collection(
         &mut self,
         scope: u64,
         key_prefix: char,
@@ -866,6 +878,10 @@ impl<'gc> Interp<'gc> {
                     host.get_elements_by_tag_name_ns(scope, namespace, &local_name)
                 })
             }
+            COLLECTION_TABLE_BODIES => self.dom_host_call(|host| host.table_bodies(scope)),
+            COLLECTION_TABLE_ROWS => self.dom_host_call(|host| host.table_rows(scope)),
+            COLLECTION_SECTION_ROWS => self.dom_host_call(|host| host.table_section_rows(scope)),
+            COLLECTION_ROW_CELLS => self.dom_host_call(|host| host.table_row_cells(scope)),
             _ => Err(host("DOM collection has an unknown source")),
         }?;
         if epoch != 0 {
@@ -938,6 +954,12 @@ impl<'gc> Interp<'gc> {
                         host.get_elements_by_tag_name_ns(scope, namespace, &local_name)
                     })
                 }
+                COLLECTION_TABLE_BODIES => self.dom_host_call(|host| host.table_bodies(scope)),
+                COLLECTION_TABLE_ROWS => self.dom_host_call(|host| host.table_rows(scope)),
+                COLLECTION_SECTION_ROWS => {
+                    self.dom_host_call(|host| host.table_section_rows(scope))
+                }
+                COLLECTION_ROW_CELLS => self.dom_host_call(|host| host.table_row_cells(scope)),
                 _ => Err(host("DOM collection has an unknown source")),
             }?;
             self.dom_collection_cache = Some((epoch, scope, source, argument, local_name, handles));

@@ -2567,6 +2567,7 @@ pub(crate) mod streams_writable;
 mod structured_clone;
 mod subtle_agree;
 pub(crate) mod subtle_crypto;
+pub(crate) mod tables;
 pub(crate) mod text_codec;
 pub(crate) mod timers;
 pub(crate) mod validation;

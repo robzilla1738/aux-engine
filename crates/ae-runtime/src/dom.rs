@@ -3421,6 +3421,204 @@ impl DomHost for RuntimeDomHost {
         })
     }
 
+    fn table_caption(&mut self, table: u64) -> Result<Option<u64>, DomHostError> {
+        let (index, slot) = unpack(table);
+        self.with_at_no_layout(index, |document| document.table_caption(slot))
+            .map(|found| found.map(|slot| pack_in(index, slot)))
+    }
+
+    fn set_table_caption(&mut self, table: u64, caption: Option<u64>) -> Result<(), DomHostError> {
+        let (index, slot) = unpack(table);
+        let caption_slot = match caption {
+            Some(handle) => {
+                let (caption_doc, caption_slot) = unpack(handle);
+                if caption_doc != index {
+                    return Err(DomHostError::WrongDocument(
+                        "the caption belongs to another document".to_owned(),
+                    ));
+                }
+                Some(caption_slot)
+            }
+            None => None,
+        };
+        self.with_at(index, |document| {
+            document.set_table_caption(slot, caption_slot)
+        })
+    }
+
+    fn create_table_caption(&mut self, table: u64) -> Result<u64, DomHostError> {
+        let (index, slot) = unpack(table);
+        self.with_at(index, |document| document.create_table_caption(slot))
+            .map(|slot| pack_in(index, slot))
+    }
+
+    fn delete_table_caption(&mut self, table: u64) -> Result<(), DomHostError> {
+        let (index, slot) = unpack(table);
+        self.with_at(index, |document| document.delete_table_caption(slot))
+    }
+
+    fn table_head(&mut self, table: u64) -> Result<Option<u64>, DomHostError> {
+        let (index, slot) = unpack(table);
+        self.with_at_no_layout(index, |document| document.table_head(slot))
+            .map(|found| found.map(|slot| pack_in(index, slot)))
+    }
+
+    fn set_table_head(&mut self, table: u64, head: Option<u64>) -> Result<(), DomHostError> {
+        let (index, slot) = unpack(table);
+        let head = match head {
+            Some(handle) => {
+                let (head_doc, head_slot) = unpack(handle);
+                if head_doc != index {
+                    return Err(DomHostError::WrongDocument(
+                        "the thead belongs to another document".to_owned(),
+                    ));
+                }
+                Some(head_slot)
+            }
+            None => None,
+        };
+        self.with_at(index, |document| document.set_table_head(slot, head))
+    }
+
+    fn create_table_head(&mut self, table: u64) -> Result<u64, DomHostError> {
+        let (index, slot) = unpack(table);
+        self.with_at(index, |document| document.create_table_head(slot))
+            .map(|slot| pack_in(index, slot))
+    }
+
+    fn delete_table_head(&mut self, table: u64) -> Result<(), DomHostError> {
+        let (index, slot) = unpack(table);
+        self.with_at(index, |document| document.delete_table_head(slot))
+    }
+
+    fn table_foot(&mut self, table: u64) -> Result<Option<u64>, DomHostError> {
+        let (index, slot) = unpack(table);
+        self.with_at_no_layout(index, |document| document.table_foot(slot))
+            .map(|found| found.map(|slot| pack_in(index, slot)))
+    }
+
+    fn set_table_foot(&mut self, table: u64, foot: Option<u64>) -> Result<(), DomHostError> {
+        let (index, slot) = unpack(table);
+        let foot = match foot {
+            Some(handle) => {
+                let (foot_doc, foot_slot) = unpack(handle);
+                if foot_doc != index {
+                    return Err(DomHostError::WrongDocument(
+                        "the tfoot belongs to another document".to_owned(),
+                    ));
+                }
+                Some(foot_slot)
+            }
+            None => None,
+        };
+        self.with_at(index, |document| document.set_table_foot(slot, foot))
+    }
+
+    fn create_table_foot(&mut self, table: u64) -> Result<u64, DomHostError> {
+        let (index, slot) = unpack(table);
+        self.with_at(index, |document| document.create_table_foot(slot))
+            .map(|slot| pack_in(index, slot))
+    }
+
+    fn delete_table_foot(&mut self, table: u64) -> Result<(), DomHostError> {
+        let (index, slot) = unpack(table);
+        self.with_at(index, |document| document.delete_table_foot(slot))
+    }
+
+    fn create_table_body(&mut self, table: u64) -> Result<u64, DomHostError> {
+        let (index, slot) = unpack(table);
+        self.with_at(index, |document| document.create_table_body(slot))
+            .map(|slot| pack_in(index, slot))
+    }
+
+    fn table_bodies(&mut self, table: u64) -> Result<Vec<u64>, DomHostError> {
+        let (index, slot) = unpack(table);
+        self.with_at_no_layout(index, |document| document.table_bodies(slot))
+            .map(|found| found.into_iter().map(|slot| pack_in(index, slot)).collect())
+    }
+
+    fn table_rows(&mut self, table: u64) -> Result<Vec<u64>, DomHostError> {
+        let (index, slot) = unpack(table);
+        self.with_at_no_layout(index, |document| document.table_rows(slot))
+            .map(|found| found.into_iter().map(|slot| pack_in(index, slot)).collect())
+    }
+
+    fn table_section_rows(&mut self, section: u64) -> Result<Vec<u64>, DomHostError> {
+        let (index, slot) = unpack(section);
+        self.with_at_no_layout(index, |document| document.table_section_rows(slot))
+            .map(|found| found.into_iter().map(|slot| pack_in(index, slot)).collect())
+    }
+
+    fn table_row_cells(&mut self, row: u64) -> Result<Vec<u64>, DomHostError> {
+        let (index, slot) = unpack(row);
+        self.with_at_no_layout(index, |document| document.table_row_cells(slot))
+            .map(|found| found.into_iter().map(|slot| pack_in(index, slot)).collect())
+    }
+
+    fn table_insert_row(&mut self, table: u64, row_index: i32) -> Result<u64, DomHostError> {
+        let (index, slot) = unpack(table);
+        self.with_at(index, |document| document.table_insert_row(slot, row_index))
+            .map(|slot| pack_in(index, slot))
+    }
+
+    fn table_delete_row(&mut self, table: u64, row_index: i32) -> Result<(), DomHostError> {
+        let (index, slot) = unpack(table);
+        self.with_at(index, |document| document.table_delete_row(slot, row_index))
+    }
+
+    fn table_section_insert_row(
+        &mut self,
+        section: u64,
+        row_index: i32,
+    ) -> Result<u64, DomHostError> {
+        let (index, slot) = unpack(section);
+        self.with_at(index, |document| {
+            document.table_section_insert_row(slot, row_index)
+        })
+        .map(|slot| pack_in(index, slot))
+    }
+
+    fn table_section_delete_row(
+        &mut self,
+        section: u64,
+        row_index: i32,
+    ) -> Result<(), DomHostError> {
+        let (index, slot) = unpack(section);
+        self.with_at(index, |document| {
+            document.table_section_delete_row(slot, row_index)
+        })
+    }
+
+    fn table_row_insert_cell(&mut self, row: u64, cell_index: i32) -> Result<u64, DomHostError> {
+        let (index, slot) = unpack(row);
+        self.with_at(index, |document| {
+            document.table_row_insert_cell(slot, cell_index)
+        })
+        .map(|slot| pack_in(index, slot))
+    }
+
+    fn table_row_delete_cell(&mut self, row: u64, cell_index: i32) -> Result<(), DomHostError> {
+        let (index, slot) = unpack(row);
+        self.with_at(index, |document| {
+            document.table_row_delete_cell(slot, cell_index)
+        })
+    }
+
+    fn table_row_index(&mut self, row: u64) -> Result<i32, DomHostError> {
+        let (index, slot) = unpack(row);
+        self.with_at_no_layout(index, |document| document.table_row_index(slot))
+    }
+
+    fn table_row_section_index(&mut self, row: u64) -> Result<i32, DomHostError> {
+        let (index, slot) = unpack(row);
+        self.with_at_no_layout(index, |document| document.table_row_section_index(slot))
+    }
+
+    fn table_cell_index(&mut self, cell: u64) -> Result<i32, DomHostError> {
+        let (index, slot) = unpack(cell);
+        self.with_at_no_layout(index, |document| document.table_cell_index(slot))
+    }
+
     fn first_child(&mut self, handle: u64) -> Result<Option<u64>, DomHostError> {
         let (index, slot) = unpack(handle);
         self.read_at(index, |document| document.first_child(slot))

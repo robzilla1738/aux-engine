@@ -1490,6 +1490,196 @@ pub trait DomHost {
         ))
     }
 
+    /// `HTMLTableElement.caption` getter (WHATWG HTML §4.9.1).
+    fn table_caption(&mut self, _table: u64) -> Result<Option<u64>, DomHostError> {
+        Err(DomHostError::NotSupported(
+            "this host has no HTML tables".to_owned(),
+        ))
+    }
+
+    /// `HTMLTableElement.caption` setter (WHATWG HTML §4.9.1).
+    fn set_table_caption(
+        &mut self,
+        _table: u64,
+        _caption: Option<u64>,
+    ) -> Result<(), DomHostError> {
+        Err(DomHostError::NotSupported(
+            "this host has no HTML tables".to_owned(),
+        ))
+    }
+
+    /// `HTMLTableElement.prototype.createCaption()` (WHATWG HTML §4.9.1).
+    fn create_table_caption(&mut self, _table: u64) -> Result<u64, DomHostError> {
+        Err(DomHostError::NotSupported(
+            "this host has no HTML tables".to_owned(),
+        ))
+    }
+
+    /// `HTMLTableElement.prototype.deleteCaption()` (WHATWG HTML §4.9.1).
+    fn delete_table_caption(&mut self, _table: u64) -> Result<(), DomHostError> {
+        Err(DomHostError::NotSupported(
+            "this host has no HTML tables".to_owned(),
+        ))
+    }
+
+    /// `HTMLTableElement.tHead` getter (WHATWG HTML §4.9.1).
+    fn table_head(&mut self, _table: u64) -> Result<Option<u64>, DomHostError> {
+        Err(DomHostError::NotSupported(
+            "this host has no HTML tables".to_owned(),
+        ))
+    }
+
+    /// `HTMLTableElement.tHead` setter (WHATWG HTML §4.9.1).
+    fn set_table_head(&mut self, _table: u64, _head: Option<u64>) -> Result<(), DomHostError> {
+        Err(DomHostError::NotSupported(
+            "this host has no HTML tables".to_owned(),
+        ))
+    }
+
+    /// `HTMLTableElement.prototype.createTHead()` (WHATWG HTML §4.9.1).
+    fn create_table_head(&mut self, _table: u64) -> Result<u64, DomHostError> {
+        Err(DomHostError::NotSupported(
+            "this host has no HTML tables".to_owned(),
+        ))
+    }
+
+    /// `HTMLTableElement.prototype.deleteTHead()` (WHATWG HTML §4.9.1).
+    fn delete_table_head(&mut self, _table: u64) -> Result<(), DomHostError> {
+        Err(DomHostError::NotSupported(
+            "this host has no HTML tables".to_owned(),
+        ))
+    }
+
+    /// `HTMLTableElement.tFoot` getter (WHATWG HTML §4.9.1).
+    fn table_foot(&mut self, _table: u64) -> Result<Option<u64>, DomHostError> {
+        Err(DomHostError::NotSupported(
+            "this host has no HTML tables".to_owned(),
+        ))
+    }
+
+    /// `HTMLTableElement.tFoot` setter (WHATWG HTML §4.9.1).
+    fn set_table_foot(&mut self, _table: u64, _foot: Option<u64>) -> Result<(), DomHostError> {
+        Err(DomHostError::NotSupported(
+            "this host has no HTML tables".to_owned(),
+        ))
+    }
+
+    /// `HTMLTableElement.prototype.createTFoot()` (WHATWG HTML §4.9.1).
+    fn create_table_foot(&mut self, _table: u64) -> Result<u64, DomHostError> {
+        Err(DomHostError::NotSupported(
+            "this host has no HTML tables".to_owned(),
+        ))
+    }
+
+    /// `HTMLTableElement.prototype.deleteTFoot()` (WHATWG HTML §4.9.1).
+    fn delete_table_foot(&mut self, _table: u64) -> Result<(), DomHostError> {
+        Err(DomHostError::NotSupported(
+            "this host has no HTML tables".to_owned(),
+        ))
+    }
+
+    /// `HTMLTableElement.prototype.createTBody()` (WHATWG HTML §4.9.1).
+    fn create_table_body(&mut self, _table: u64) -> Result<u64, DomHostError> {
+        Err(DomHostError::NotSupported(
+            "this host has no HTML tables".to_owned(),
+        ))
+    }
+
+    /// `HTMLTableElement.tBodies` members (WHATWG HTML §4.9.1).
+    fn table_bodies(&mut self, _table: u64) -> Result<Vec<u64>, DomHostError> {
+        Err(DomHostError::NotSupported(
+            "this host has no HTML tables".to_owned(),
+        ))
+    }
+
+    /// `HTMLTableElement.rows` members (WHATWG HTML §4.9.1).
+    fn table_rows(&mut self, _table: u64) -> Result<Vec<u64>, DomHostError> {
+        Err(DomHostError::NotSupported(
+            "this host has no HTML tables".to_owned(),
+        ))
+    }
+
+    /// `HTMLTableSectionElement.rows` members (WHATWG HTML §4.9.5–§4.9.7).
+    fn table_section_rows(&mut self, _section: u64) -> Result<Vec<u64>, DomHostError> {
+        Err(DomHostError::NotSupported(
+            "this host has no HTML tables".to_owned(),
+        ))
+    }
+
+    /// `HTMLTableRowElement.cells` members (WHATWG HTML §4.9.8).
+    fn table_row_cells(&mut self, _row: u64) -> Result<Vec<u64>, DomHostError> {
+        Err(DomHostError::NotSupported(
+            "this host has no HTML tables".to_owned(),
+        ))
+    }
+
+    /// `HTMLTableElement.prototype.insertRow(index)` (WHATWG HTML §4.9.1).
+    fn table_insert_row(&mut self, _table: u64, _index: i32) -> Result<u64, DomHostError> {
+        Err(DomHostError::NotSupported(
+            "this host has no HTML tables".to_owned(),
+        ))
+    }
+
+    /// `HTMLTableElement.prototype.deleteRow(index)` (WHATWG HTML §4.9.1).
+    fn table_delete_row(&mut self, _table: u64, _index: i32) -> Result<(), DomHostError> {
+        Err(DomHostError::NotSupported(
+            "this host has no HTML tables".to_owned(),
+        ))
+    }
+
+    /// `HTMLTableSectionElement.prototype.insertRow(index)` (WHATWG HTML §4.9.5–§4.9.7).
+    fn table_section_insert_row(
+        &mut self,
+        _section: u64,
+        _index: i32,
+    ) -> Result<u64, DomHostError> {
+        Err(DomHostError::NotSupported(
+            "this host has no HTML tables".to_owned(),
+        ))
+    }
+
+    /// `HTMLTableSectionElement.prototype.deleteRow(index)` (WHATWG HTML §4.9.5–§4.9.7).
+    fn table_section_delete_row(&mut self, _section: u64, _index: i32) -> Result<(), DomHostError> {
+        Err(DomHostError::NotSupported(
+            "this host has no HTML tables".to_owned(),
+        ))
+    }
+
+    /// `HTMLTableRowElement.prototype.insertCell(index)` (WHATWG HTML §4.9.8).
+    fn table_row_insert_cell(&mut self, _row: u64, _index: i32) -> Result<u64, DomHostError> {
+        Err(DomHostError::NotSupported(
+            "this host has no HTML tables".to_owned(),
+        ))
+    }
+
+    /// `HTMLTableRowElement.prototype.deleteCell(index)` (WHATWG HTML §4.9.8).
+    fn table_row_delete_cell(&mut self, _row: u64, _index: i32) -> Result<(), DomHostError> {
+        Err(DomHostError::NotSupported(
+            "this host has no HTML tables".to_owned(),
+        ))
+    }
+
+    /// `HTMLTableRowElement.rowIndex` (WHATWG HTML §4.9.8).
+    fn table_row_index(&mut self, _row: u64) -> Result<i32, DomHostError> {
+        Err(DomHostError::NotSupported(
+            "this host has no HTML tables".to_owned(),
+        ))
+    }
+
+    /// `HTMLTableRowElement.sectionRowIndex` (WHATWG HTML §4.9.8).
+    fn table_row_section_index(&mut self, _row: u64) -> Result<i32, DomHostError> {
+        Err(DomHostError::NotSupported(
+            "this host has no HTML tables".to_owned(),
+        ))
+    }
+
+    /// `HTMLTableCellElement.cellIndex` (WHATWG HTML §4.9.9).
+    fn table_cell_index(&mut self, _cell: u64) -> Result<i32, DomHostError> {
+        Err(DomHostError::NotSupported(
+            "this host has no HTML tables".to_owned(),
+        ))
+    }
+
     /// `Element.innerHTML` getter, WHATWG DOM §4.6, as serialized by WHATWG HTML
     /// §13.3. A `<template>` receiver serializes its template contents.
     fn inner_html(&mut self, handle: u64) -> Result<String, DomHostError>;

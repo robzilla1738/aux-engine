@@ -36,6 +36,7 @@ mod observe;
 mod parts;
 mod popover;
 mod slots;
+mod tables;
 mod types;
 
 pub use canvas::{

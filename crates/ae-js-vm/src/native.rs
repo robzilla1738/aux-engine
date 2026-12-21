@@ -5487,6 +5487,7 @@ pub(crate) fn call<'gc>(
         id if crate::exec::validation::owns(id) => {
             crate::exec::validation::call(vm, id, this, args)
         }
+        id if crate::exec::tables::owns(id) => crate::exec::tables::call(vm, id, this, args),
         id if crate::exec::perf_api::owns(id) => {
             crate::exec::perf_api::call(vm, id, this, args, construct)
         }
@@ -13802,7 +13803,7 @@ fn def_dom_attribute_pair<'gc>(
 /// Used by the HTML forms interfaces, whose reflected members are all plain
 /// getter/setter pairs (WHATWG HTML §4.10); the accessor functions carry the
 /// same `[native code]` shape as [`def_accessor`].
-fn def_dom_accessor<'gc>(
+pub(crate) fn def_dom_accessor<'gc>(
     scope: &mut GcScope<'gc>,
     obj: Gc<'gc, JsCell>,
     key: &str,
@@ -20562,6 +20563,24 @@ pub(crate) fn install_dom<'gc>(
                 function_proto,
             )?;
         }
+    }
+    // WHATWG HTML §4.9.1, §4.9.5–§4.9.9: table construction and row/cell APIs.
+    if let (Some(table_proto), Some(section_proto), Some(row_proto), Some(cell_proto)) = (
+        proto_for("HTMLTableElement"),
+        proto_for("HTMLTableSectionElement"),
+        proto_for("HTMLTableRowElement"),
+        proto_for("HTMLTableCellElement"),
+    ) {
+        crate::exec::tables::install(
+            scope,
+            table_proto,
+            section_proto,
+            row_proto,
+            cell_proto,
+            object_proto,
+            string_proto,
+            function_proto,
+        )?;
     }
     if let Some(proto) = proto_for("HTMLElement") {
         install_reflect_specs(

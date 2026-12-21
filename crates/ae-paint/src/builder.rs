@@ -361,6 +361,7 @@ impl<'a> DisplayListBuilder<'a> {
             active_sc: 0,
             paint_phase: NormalPaintPhase::Block,
             active_target: PaintTarget::Normal,
+            paint_groups: HashMap::new(),
             seq: 0,
             index: 0,
             clips_at: HashMap::new(),
@@ -505,7 +506,10 @@ enum Step8Kind {
 /// Non-stacking-context positioned layer (`position: relative`/`absolute` with `z-index: auto`).
 #[derive(Default)]
 struct PositionedLayer {
-    items: Vec<Range<usize>>,
+    block_items: Vec<Range<usize>>,
+    float_items: Vec<Range<usize>>,
+    inline_items: Vec<Range<usize>>,
+    outline_items: Vec<Range<usize>>,
     hits: Vec<Range<usize>>,
 }
 
@@ -567,6 +571,9 @@ struct Recorder<'a> {
     paint_phase: NormalPaintPhase,
     /// Active paint target within `active_sc`.
     active_target: PaintTarget,
+    /// Positioned ancestor slot to its `(stacking_context, layer)` pair, so
+    /// hoisted float fragments paint inside that ancestor's layer.
+    paint_groups: HashMap<NodeSlot, (usize, usize)>,
     /// Monotonic tie-breaker for entries with equal `(z_index, tree_order)`.
     seq: usize,
     index: u32,
@@ -635,6 +642,12 @@ impl Recorder<'_> {
         let saved_sc = self.active_sc;
         let saved_target = self.active_target;
         let saved_phase = self.paint_phase;
+        if let Some(group) = fragment.paint_group()
+            && let Some(&(sc_id, layer_id)) = self.paint_groups.get(&group)
+        {
+            self.active_sc = sc_id;
+            self.active_target = PaintTarget::PositionedLayer(layer_id);
+        }
         let saved_text_clip = self.text_clip_layers.clone();
         let saved_box_origin = self.current_box_origin;
         let saved_line = self.current_line;
@@ -1060,6 +1073,9 @@ impl Recorder<'_> {
                 seq,
                 kind: Step8Kind::PositionedLayer(layer_id),
             });
+            if let Some(owner) = node {
+                self.paint_groups.insert(owner, (self.active_sc, layer_id));
+            }
             self.active_target = PaintTarget::PositionedLayer(layer_id);
         }
         (self.active_sc, false)
@@ -1405,7 +1421,16 @@ impl Recorder<'_> {
                 }
             }
             PaintTarget::PositionedLayer(layer_id) => {
-                self.positioned_layers[layer_id].items.push(range);
+                let layer = &mut self.positioned_layers[layer_id];
+                if is_outline {
+                    layer.outline_items.push(range);
+                } else {
+                    match self.paint_phase {
+                        NormalPaintPhase::Block => layer.block_items.push(range),
+                        NormalPaintPhase::Float => layer.float_items.push(range),
+                        NormalPaintPhase::Inline => layer.inline_items.push(range),
+                    }
+                }
             }
         }
     }
@@ -1475,7 +1500,16 @@ impl Recorder<'_> {
                 }
                 Step8Kind::PositionedLayer(layer_id) => {
                     let layer = std::mem::take(&mut self.positioned_layers[layer_id]);
-                    for range in layer.items {
+                    for range in layer.block_items {
+                        drain_range(range, pool, out);
+                    }
+                    for range in layer.float_items {
+                        drain_range(range, pool, out);
+                    }
+                    for range in layer.inline_items {
+                        drain_range(range, pool, out);
+                    }
+                    for range in layer.outline_items {
                         drain_range(range, pool, out);
                     }
                     for range in layer.hits {

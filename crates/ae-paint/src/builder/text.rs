@@ -305,13 +305,24 @@ pub(super) fn emit_text(
         glyphs.push(shaped);
         face_indices.push(glyph.face_index);
     }
-    let Some(first) = glyphs.first() else {
+    if glyphs.is_empty() {
         // Layout never builds an empty text fragment; a caller-constructed one
         // has no baseline and no ink, so it paints nothing.
         diagnostics.invalid_geometry += 1;
         return;
-    };
-    let baseline = first.y;
+    }
+    let vertical = matches!(
+        style.get("writing-mode"),
+        Some(PropertyValue::Keyword(keyword)) if !keyword.eq_ignore_ascii_case("horizontal-tb")
+    );
+    if vertical {
+        let ascent = narrow(fragment.line_ascent()).unwrap_or(0.0);
+        let column_left = bounds.x0;
+        for glyph in &mut glyphs {
+            glyph.x = column_left;
+            glyph.y += ascent;
+        }
+    }
     // Snap each glyph's horizontal origin to the device pixel grid.
     // Fractional line offsets from shaped floats otherwise leave antialias
     // seams between adjacent solid glyphs; snapping each glyph position (not
@@ -319,6 +330,7 @@ pub(super) fn emit_text(
     for glyph in &mut glyphs {
         glyph.x = glyph.x.round();
     }
+    let baseline = glyphs.first().map_or(0.0, |first| first.y);
     diagnostics.missing_glyphs += glyphs.iter().filter(|glyph| glyph.missing).count();
     let decorations = if let Ok(resolved) = decorations(style, fill_color, face.size_px) {
         resolved

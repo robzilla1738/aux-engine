@@ -147,6 +147,9 @@ pub struct Fragment {
     /// Font content-area vertical `(y, height)` for [`FragmentKind::Text`] inline
     /// background painting (CSS 2.2 §10.6.1), independent of `line-height`.
     pub inline_content_box: Option<(f64, f64)>,
+    /// Nearest positioned DOM ancestor whose paint layer owns this hoisted
+    /// float fragment (CSS 2.2 Appendix E step 8).
+    paint_group: Option<NodeSlot>,
 }
 
 /// Physical border widths. Zero is the initial value.
@@ -216,7 +219,28 @@ impl Fragment {
             scrollport: false,
             clip_from: None,
             inline_content_box: None,
+            paint_group: None,
         }
+    }
+
+    /// Sets the positioned ancestor slot whose paint layer owns this float.
+    pub(crate) fn set_paint_group(&mut self, group: Option<NodeSlot>) {
+        self.paint_group = group;
+    }
+
+    /// Positioned DOM ancestor whose paint layer owns this hoisted float.
+    #[must_use]
+    pub fn paint_group(&self) -> Option<NodeSlot> {
+        self.paint_group
+    }
+
+    /// Line-box ascent of the line that shaped this run, in CSS pixels.
+    ///
+    /// Transposed vertical layout uses this to place upright glyph ink into
+    /// the physical column in paint.
+    #[must_use]
+    pub fn line_ascent(&self) -> f64 {
+        self.line_ascent
     }
 
     /// Whether this fragment contains a shaped outside marker. Its ink

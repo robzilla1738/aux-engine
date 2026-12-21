@@ -53,6 +53,7 @@
 
 mod ast;
 mod backtrack;
+mod class;
 mod classset;
 mod emoji_sequences;
 mod nfa;
@@ -981,6 +982,144 @@ mod tests {
         assert!(started.elapsed().as_millis() < 500);
         assert!(result.is_none());
         assert_eq!(matched(r"^(a+)+$", "", "aaaa")?.as_deref(), Some("aaaa"));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod engine_differential {
+    use super::{Flags, Match, RegExp, RegexError};
+    use crate::backtrack::BacktrackProgram;
+    use crate::nfa::Nfa;
+    use crate::parse;
+
+    fn exec_both(
+        pattern: &str,
+        flags_text: &str,
+        text: &str,
+        from: usize,
+        sticky: bool,
+    ) -> Result<(Option<Match>, Option<Match>), RegexError> {
+        let flags = Flags::parse(flags_text)?;
+        let parsed = parse::parse(pattern, flags)?;
+        let Some(nfa) = Nfa::compile(&parsed.node, flags, parsed.groups) else {
+            return Ok((None, None));
+        };
+        let backtrack =
+            BacktrackProgram::compile(&parsed.node, flags, parsed.groups, &parsed.named_refs)?;
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let linear = nfa.exec(&units, from, sticky)?;
+        let back = backtrack.exec(&units, from, sticky)?;
+        Ok((linear, back))
+    }
+
+    #[test]
+    fn linear_and_backtracker_agree_on_supported_patterns() -> Result<(), RegexError> {
+        let patterns = [
+            "a",
+            "a|ab",
+            "ab|a",
+            "a*",
+            "a+",
+            "a+?",
+            "a*?b",
+            "(a|b)+",
+            "(a+)(b+)",
+            "^(a+)+$",
+            "^(a|aa)+$",
+            "(?:a?b??)*",
+            "(a(b)?c)",
+            "(a)?b",
+            "(?=(a+))a",
+            "(?<=^(a))b",
+            "(?<=^a)b",
+            "(?!(a))b",
+            "(?<=(a))b",
+            "(?<=^[a-c]{2})c",
+            "^(ab)+$",
+            "a{0,3}",
+            "a{2,3}?",
+            "a{2}",
+            "(?:ab){1,3}",
+            r"[a-c]+",
+            r"[^a-c]+",
+            r"[\d\w\s]+",
+            r"[a-zA-Z0-9_]+",
+            r"[za]+",
+            r"\D+",
+            r"\S+",
+            r"\W+",
+            r"^[^🧡]$",
+            r"(.)(😀)",
+            r"\b\w+\b",
+            r"^\w+$",
+            r"(?i:a+)",
+            r"(?i:[a-z]+)",
+            r"(?i:[E-f]+)",
+            r"(?s:.)+",
+            r"(?m:^a$)",
+            r"(?i-m:a)+",
+            r"(?=(?=a)a)a",
+            r"(?!(?!a))a",
+            r"(?<=(a+))b",
+            r"(?:(?=(a))a)+",
+            r"(?:a|b)*?c",
+            r"(a+?)(b*)",
+            r"(?:ab|a)+",
+            r"[]",
+            r"[^]",
+            r"\cA",
+            "a.",
+            "a.*?b",
+            "(?:|a)b",
+            "()a",
+            "(a*)*b",
+        ];
+        let texts = [
+            "", "a", "b", "ab", "ba", "aaa", "aab", "abc", "abab", "xaaay", "\n", "a\nb", "a\r\n",
+            "😀", "x😀y", "🧡", "Aa", "ſ", "zaz", "123", "  a\t",
+        ];
+        let flag_sets = ["", "m", "s", "i", "u", "iu", "y", "d"];
+        for pattern in patterns {
+            for flags in flag_sets {
+                let Ok(parsed_flags) = Flags::parse(flags) else {
+                    continue;
+                };
+                if parse::parse(pattern, parsed_flags).is_err() {
+                    continue;
+                }
+                for text in texts {
+                    for sticky in [false, true] {
+                        for from in [0, 1, text.encode_utf16().count()] {
+                            let (linear, back) = exec_both(pattern, flags, text, from, sticky)?;
+                            assert_eq!(
+                                linear, back,
+                                "pattern /{pattern}/{flags} on {text:?} from {from} sticky={sticky}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn compiled_patterns_execute_through_public_api() -> Result<(), RegexError> {
+        for (pattern, flags, text) in [
+            ("(a+)\\1", "", "aaaa"),
+            (r"(?<word>a+)\k<word>", "", "aaaa"),
+            (r"(?:(?<x>a)|(?<x>b))\k<x>", "", "bb"),
+            (r"^(a+)\1$", "", "aaaaaaaa"),
+            (r"(?<=^abc)def", "", "abcdef"),
+            (r"^(?:a){20,40}$", "", "aaaaaaaaaaaaaaaaaaaa"),
+        ] {
+            let re = RegExp::compile(pattern, flags)?;
+            assert!(
+                re.exec(text, 0)?.is_some(),
+                "/{pattern}/{flags} on {text:?}"
+            );
+        }
         Ok(())
     }
 }

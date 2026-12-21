@@ -1,5 +1,5 @@
-//! Explicit-stack backtracker for patterns with backreferences, and for
-//! quantifiers the linear automaton declines to unroll.
+//! Compiled explicit-stack backtracker for patterns with backreferences, and
+//! for quantifiers the linear automaton declines to unroll.
 //!
 //! Spec: ECMA-262 §22.2.2.7.2 (`BackreferenceMatcher`) and §22.2.2 (leftmost-first
 //! alternatives, greedy quantifiers tried before shorter ones). An unmatched
@@ -8,11 +8,19 @@
 //! minimum is satisfied (ECMA-262 §22.2.2.3 RepeatMatcher step 2.a) and
 //! otherwise counts against the minimum without looping the counter, which
 //! keeps a minimum above `u128` from hanging.
+//!
+//! The pattern is compiled to a compact instruction array whose predicates
+//! carry precompiled character-class tables. Backtracking uses an explicit
+//! choice stack plus an undo journal for capture slots and repetition
+//! counters, so pushing an alternative is `O(1)` and never clones a thread,
+//! capture vector, or counter vector. Neither the compiler nor the matcher
+//! recurses on the Rust call stack per input character.
 
 use std::collections::HashMap;
 
-use crate::ast::{Anchor, Class, Kind, Node, capture_range, nullable};
-use crate::text::{self, anchor_matches, class_matches, prev_atom, read_atom};
+use crate::ast::{Anchor, Kind, Node, capture_range, nullable};
+use crate::class::ClassMatcher;
+use crate::text::{self, anchor_matches, prev_atom, read_atom};
 use crate::{Flags, Match, RegexError, flags_with_mods, initial_mods};
 
 #[derive(Debug, Clone)]
@@ -21,7 +29,7 @@ enum Ins {
     /// instruction — regexp modifiers scope those flags per-instruction.
     Char(u32, u8),
     Dot(u8),
-    Class(Class, u8),
+    Class(ClassMatcher, u8),
     Anchor(Anchor, u8),
     /// Backreference to `targets[id]` — one capture for `\1`, or every capture
     /// sharing a `\k<name>` (duplicate named groups).
@@ -67,7 +75,7 @@ enum Ins {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Ctr {
     count: u128,
     last_ip: usize,
@@ -84,12 +92,23 @@ impl Ctr {
     }
 }
 
-#[derive(Debug, Clone)]
-struct Thread {
+struct RunState {
     pc: u32,
     ip: usize,
     saves: Vec<Option<usize>>,
     counters: Vec<Ctr>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Undo {
+    Save { slot: usize, old: Option<usize> },
+    Counter { id: u16, old: Ctr },
+}
+
+struct Choice {
+    pc: u32,
+    ip: usize,
+    journal: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -141,10 +160,11 @@ impl BacktrackProgram {
         compiler.node(node)?;
         compiler.emit(Ins::Save(1))?;
         compiler.emit(Ins::Accept)?;
+        let slots = usize::from(groups).saturating_add(1).saturating_mul(2);
         Ok(Self {
             code: compiler.code,
             flags,
-            slots: usize::from(groups).saturating_add(1).saturating_mul(2),
+            slots,
             counters: compiler.counters,
             targets: compiler.targets,
         })
@@ -163,13 +183,13 @@ impl BacktrackProgram {
         let limit = step_limit(self.code.len(), input.len());
         let mut index = from;
         loop {
-            let thread = Thread {
+            let state = RunState {
                 pc: 0,
                 ip: index,
                 saves: vec![None; self.slots],
                 counters: vec![Ctr::fresh(); self.counters],
             };
-            if let Some(done) = self.execute(thread, input, false, &mut steps, limit)? {
+            if let Some(done) = self.execute(state, input, false, &mut steps, limit)? {
                 let start = done.saves.first().copied().flatten().unwrap_or(index);
                 return Ok(Some(saves_to_match(input, &done.saves, start)));
             }
@@ -182,13 +202,14 @@ impl BacktrackProgram {
 
     fn execute(
         &self,
-        mut thread: Thread,
+        mut state: RunState,
         input: &[u16],
         backward: bool,
         steps: &mut u64,
         limit: u64,
-    ) -> Result<Option<Thread>, RegexError> {
-        let mut stack: Vec<Thread> = Vec::new();
+    ) -> Result<Option<RunState>, RegexError> {
+        let mut stack: Vec<Choice> = Vec::new();
+        let mut journal: Vec<Undo> = Vec::new();
         loop {
             *steps = steps.saturating_add(1);
             if *steps > limit {
@@ -199,138 +220,79 @@ impl BacktrackProgram {
             }
             let Some(ins) = self
                 .code
-                .get(usize::try_from(thread.pc).unwrap_or(usize::MAX))
-                .cloned()
+                .get(usize::try_from(state.pc).unwrap_or(usize::MAX))
             else {
-                if let Some(next) = stack.pop() {
-                    thread = next;
-                    continue;
+                if !backtrack(&mut stack, &mut journal, &mut state) {
+                    return Ok(None);
                 }
-                return Ok(None);
+                continue;
             };
             match ins {
-                Ins::Accept => return Ok(Some(thread)),
-                Ins::Jump(target) => thread.pc = target,
+                Ins::Accept => return Ok(Some(state)),
+                Ins::Jump(target) => state.pc = *target,
                 Ins::Split { prefer, alt } => {
-                    let mut other = thread.clone();
-                    other.pc = alt;
-                    stack.push(other);
-                    thread.pc = prefer;
+                    let alt = *alt;
+                    let prefer = *prefer;
+                    stack.push(Choice {
+                        pc: alt,
+                        ip: state.ip,
+                        journal: journal.len(),
+                    });
+                    state.pc = prefer;
                 }
                 Ins::Save(slot) => {
-                    if let Some(cell) = thread.saves.get_mut(usize::from(slot)) {
-                        *cell = Some(thread.ip);
-                    }
-                    thread.pc = thread.pc.saturating_add(1);
-                }
-                Ins::Char(cp, mods) => match eat_char(
-                    input,
-                    thread.ip,
-                    cp,
-                    flags_with_mods(self.flags, mods),
-                    backward,
-                ) {
-                    Some(ip) => {
-                        thread.ip = ip;
-                        thread.pc = thread.pc.saturating_add(1);
-                    }
-                    None => {
-                        thread = match stack.pop() {
-                            Some(next) => next,
-                            None => return Ok(None),
-                        }
-                    }
-                },
-                Ins::Dot(mods) => match eat_dot(
-                    input,
-                    thread.ip,
-                    flags_with_mods(self.flags, mods),
-                    backward,
-                ) {
-                    Some(ip) => {
-                        thread.ip = ip;
-                        thread.pc = thread.pc.saturating_add(1);
-                    }
-                    None => {
-                        thread = match stack.pop() {
-                            Some(next) => next,
-                            None => return Ok(None),
-                        }
-                    }
-                },
-                Ins::Class(class, mods) => {
-                    match eat_class(
-                        input,
-                        thread.ip,
-                        &class,
-                        flags_with_mods(self.flags, mods),
-                        backward,
-                    ) {
-                        Some(ip) => {
-                            thread.ip = ip;
-                            thread.pc = thread.pc.saturating_add(1);
-                        }
-                        None => {
-                            thread = match stack.pop() {
-                                Some(next) => next,
-                                None => return Ok(None),
+                    let slot = *slot;
+                    let next = state.pc.saturating_add(1);
+                    let index = usize::from(slot);
+                    if let Some(cell) = state.saves.get_mut(index) {
+                        let new = Some(state.ip);
+                        if *cell != new {
+                            if !stack.is_empty() {
+                                journal.push(Undo::Save {
+                                    slot: index,
+                                    old: *cell,
+                                });
                             }
+                            *cell = new;
                         }
                     }
-                }
-                Ins::Anchor(kind, mods) => {
-                    if anchor_matches(kind, input, thread.ip, flags_with_mods(self.flags, mods)) {
-                        thread.pc = thread.pc.saturating_add(1);
-                    } else if let Some(next) = stack.pop() {
-                        thread = next;
-                    } else {
-                        return Ok(None);
-                    }
-                }
-                Ins::BackRef(target, mods) => {
-                    let candidates = self
-                        .targets
-                        .get(usize::from(target))
-                        .map_or(&[][..], |list| &list[..]);
-                    match eat_backref(
-                        input,
-                        thread.ip,
-                        candidates,
-                        &thread.saves,
-                        flags_with_mods(self.flags, mods),
-                        backward,
-                    ) {
-                        Some(ip) => {
-                            thread.ip = ip;
-                            thread.pc = thread.pc.saturating_add(1);
-                        }
-                        None => {
-                            thread = match stack.pop() {
-                                Some(next) => next,
-                                None => return Ok(None),
-                            }
-                        }
-                    }
+                    state.pc = next;
                 }
                 Ins::ClearCaps { low, high } => {
-                    // Group `i` owns save slots `2i` (start) and `2i + 1` (end).
-                    let mut slot = usize::from(low).saturating_mul(2);
-                    let end = usize::from(high).saturating_add(1).saturating_mul(2);
+                    let mut slot = usize::from(*low).saturating_mul(2);
+                    let end = usize::from(*high).saturating_add(1).saturating_mul(2);
                     while slot < end {
-                        if let Some(cell) = thread.saves.get_mut(slot) {
-                            *cell = None;
+                        if let Some(cell) = state.saves.get_mut(slot) {
+                            if cell.is_some() {
+                                if !stack.is_empty() {
+                                    journal.push(Undo::Save { slot, old: *cell });
+                                }
+                                *cell = None;
+                            }
                         }
                         slot = slot.saturating_add(1);
                     }
-                    thread.pc = thread.pc.saturating_add(1);
+                    state.pc = state.pc.saturating_add(1);
                 }
                 Ins::CountEnter { id, choice } => {
-                    if let Some(ctr) = thread.counters.get_mut(usize::from(id)) {
-                        ctr.count = 0;
-                        ctr.seen = false;
-                        ctr.last_ip = thread.ip;
+                    let id = *id;
+                    let choice = *choice;
+                    let index = usize::from(id);
+                    let new = Ctr {
+                        count: 0,
+                        last_ip: state.ip,
+                        seen: false,
+                    };
+                    if let Some(ctr) = state.counters.get_mut(index) {
+                        let old = *ctr;
+                        if old != new {
+                            if !stack.is_empty() {
+                                journal.push(Undo::Counter { id, old });
+                            }
+                            *ctr = new;
+                        }
                     }
-                    thread.pc = choice;
+                    state.pc = choice;
                 }
                 Ins::CountChoice {
                     id,
@@ -341,12 +303,18 @@ impl BacktrackProgram {
                     after,
                     nullable,
                 } => {
-                    let (count, remaining) = counter_view(&thread, id, input.len(), backward);
+                    let id = *id;
+                    let min = *min;
+                    let max = *max;
+                    let lazy = *lazy;
+                    let body = *body;
+                    let after = *after;
+                    let nullable = *nullable;
+                    let (count, remaining) = counter_view(&state, id, input.len(), backward);
                     if !nullable && count.saturating_add(remaining) < min {
-                        thread = match stack.pop() {
-                            Some(next) => next,
-                            None => return Ok(None),
-                        };
+                        if !backtrack(&mut stack, &mut journal, &mut state) {
+                            return Ok(None);
+                        }
                         continue;
                     }
                     let can_take = max.is_none_or(|bound| count < bound);
@@ -354,30 +322,30 @@ impl BacktrackProgram {
                     if lazy {
                         if can_leave {
                             if can_take {
-                                let mut alt = thread.clone();
-                                alt.pc = body;
-                                stack.push(alt);
+                                stack.push(Choice {
+                                    pc: body,
+                                    ip: state.ip,
+                                    journal: journal.len(),
+                                });
                             }
-                            thread.pc = after;
+                            state.pc = after;
                         } else if can_take {
-                            thread.pc = body;
-                        } else if let Some(next) = stack.pop() {
-                            thread = next;
-                        } else {
+                            state.pc = body;
+                        } else if !backtrack(&mut stack, &mut journal, &mut state) {
                             return Ok(None);
                         }
                     } else if can_take {
                         if can_leave {
-                            let mut alt = thread.clone();
-                            alt.pc = after;
-                            stack.push(alt);
+                            stack.push(Choice {
+                                pc: after,
+                                ip: state.ip,
+                                journal: journal.len(),
+                            });
                         }
-                        thread.pc = body;
+                        state.pc = body;
                     } else if can_leave {
-                        thread.pc = after;
-                    } else if let Some(next) = stack.pop() {
-                        thread = next;
-                    } else {
+                        state.pc = after;
+                    } else if !backtrack(&mut stack, &mut journal, &mut state) {
                         return Ok(None);
                     }
                 }
@@ -387,19 +355,31 @@ impl BacktrackProgram {
                     min,
                     max,
                 } => {
-                    let ip = thread.ip;
-                    let Some(ctr) = thread.counters.get_mut(usize::from(id)) else {
-                        thread = match stack.pop() {
-                            Some(next) => next,
-                            None => return Ok(None),
-                        };
+                    let id = *id;
+                    let choice = *choice;
+                    let min = *min;
+                    let max = *max;
+                    let index = usize::from(id);
+                    let Some(current) = state.counters.get(index).copied() else {
+                        if !backtrack(&mut stack, &mut journal, &mut state) {
+                            return Ok(None);
+                        }
                         continue;
                     };
-                    let progressed = ip != ctr.last_ip;
+                    let progressed = state.ip != current.last_ip;
                     if progressed {
-                        ctr.count = ctr.count.saturating_add(1);
-                        ctr.last_ip = ip;
-                        thread.pc = choice;
+                        let new = Ctr {
+                            count: current.count.saturating_add(1),
+                            last_ip: state.ip,
+                            seen: current.seen,
+                        };
+                        if let Some(ctr) = state.counters.get_mut(index) {
+                            if !stack.is_empty() {
+                                journal.push(Undo::Counter { id, old: current });
+                            }
+                            *ctr = new;
+                        }
+                        state.pc = choice;
                         continue;
                     }
                     // An iteration that consumed nothing. ECMA-262 §22.2.2.3
@@ -407,57 +387,143 @@ impl BacktrackProgram {
                     // minimum is already satisfied: the iteration fails, and
                     // the exit branch pushed by CountChoice — which holds the
                     // state from before the iteration — carries the captures.
-                    if ctr.count >= min {
-                        thread = match stack.pop() {
-                            Some(next) => next,
-                            None => return Ok(None),
-                        };
+                    if current.count >= min {
+                        if !backtrack(&mut stack, &mut journal, &mut state) {
+                            return Ok(None);
+                        }
                         continue;
                     }
-                    // The minimum is still owed. Count the empty iteration and
-                    // retry, which explores any non-empty alternatives the body
-                    // has left; the retry is bounded because the next empty
-                    // iteration satisfies the minimum.
                     let mut count = min;
                     if let Some(bound) = max {
-                        if ctr.count >= bound {
-                            thread = match stack.pop() {
-                                Some(next) => next,
-                                None => return Ok(None),
-                            };
+                        if current.count >= bound {
+                            if !backtrack(&mut stack, &mut journal, &mut state) {
+                                return Ok(None);
+                            }
                             continue;
                         }
                         count = count.min(bound);
                     }
-                    ctr.count = count;
-                    ctr.last_ip = ip;
-                    ctr.seen = true;
-                    thread.pc = choice;
+                    let new = Ctr {
+                        count,
+                        last_ip: state.ip,
+                        seen: true,
+                    };
+                    if let Some(ctr) = state.counters.get_mut(index) {
+                        if !stack.is_empty() {
+                            journal.push(Undo::Counter { id, old: current });
+                        }
+                        *ctr = new;
+                    }
+                    state.pc = choice;
+                }
+                Ins::Char(cp, mods) => {
+                    let cp = *cp;
+                    let mods = *mods;
+                    if let Some(ip) = eat_char(
+                        input,
+                        state.ip,
+                        cp,
+                        flags_with_mods(self.flags, mods),
+                        backward,
+                    ) {
+                        state.ip = ip;
+                        state.pc = state.pc.saturating_add(1);
+                    } else if !backtrack(&mut stack, &mut journal, &mut state) {
+                        return Ok(None);
+                    }
+                }
+                Ins::Dot(mods) => {
+                    let mods = *mods;
+                    if let Some(ip) =
+                        eat_dot(input, state.ip, flags_with_mods(self.flags, mods), backward)
+                    {
+                        state.ip = ip;
+                        state.pc = state.pc.saturating_add(1);
+                    } else if !backtrack(&mut stack, &mut journal, &mut state) {
+                        return Ok(None);
+                    }
+                }
+                Ins::Class(class, mods) => {
+                    let mods = *mods;
+                    if let Some(ip) = eat_class(
+                        input,
+                        state.ip,
+                        class,
+                        flags_with_mods(self.flags, mods),
+                        backward,
+                    ) {
+                        state.ip = ip;
+                        state.pc = state.pc.saturating_add(1);
+                    } else if !backtrack(&mut stack, &mut journal, &mut state) {
+                        return Ok(None);
+                    }
+                }
+                Ins::Anchor(kind, mods) => {
+                    let kind = *kind;
+                    let mods = *mods;
+                    if anchor_matches(kind, input, state.ip, flags_with_mods(self.flags, mods)) {
+                        state.pc = state.pc.saturating_add(1);
+                    } else if !backtrack(&mut stack, &mut journal, &mut state) {
+                        return Ok(None);
+                    }
+                }
+                Ins::BackRef(target, mods) => {
+                    let target = *target;
+                    let mods = *mods;
+                    let candidates = self
+                        .targets
+                        .get(usize::from(target))
+                        .map_or(&[][..], |list| &list[..]);
+                    if let Some(ip) = eat_backref(
+                        input,
+                        state.ip,
+                        candidates,
+                        &state.saves,
+                        flags_with_mods(self.flags, mods),
+                        backward,
+                    ) {
+                        state.ip = ip;
+                        state.pc = state.pc.saturating_add(1);
+                    } else if !backtrack(&mut stack, &mut journal, &mut state) {
+                        return Ok(None);
+                    }
                 }
                 Ins::Look {
                     positive,
                     sub,
                     backward: look_back,
                 } => {
-                    let saved_ip = thread.ip;
-                    let saved_saves = thread.saves.clone();
-                    let mut nested = thread.clone();
-                    nested.pc = sub;
+                    let positive = *positive;
+                    let sub = *sub;
+                    let look_back = *look_back;
+                    let saved_ip = state.ip;
+                    let nested = RunState {
+                        pc: sub,
+                        ip: state.ip,
+                        saves: state.saves.clone(),
+                        counters: state.counters.clone(),
+                    };
                     let found = self.execute(nested, input, look_back, steps, limit)?;
                     let ok = found.is_some();
                     if ok == positive {
                         if positive {
                             if let Some(done) = found {
-                                thread.saves = done.saves;
+                                for slot in 0..state.saves.len() {
+                                    let new = done.saves.get(slot).copied().flatten();
+                                    if let Some(cell) = state.saves.get_mut(slot) {
+                                        if *cell != new {
+                                            if !stack.is_empty() {
+                                                journal.push(Undo::Save { slot, old: *cell });
+                                            }
+                                            *cell = new;
+                                        }
+                                    }
+                                }
                             }
-                        } else {
-                            thread.saves = saved_saves;
                         }
-                        thread.ip = saved_ip;
-                        thread.pc = thread.pc.saturating_add(1);
-                    } else if let Some(next) = stack.pop() {
-                        thread = next;
-                    } else {
+                        state.ip = saved_ip;
+                        state.pc = state.pc.saturating_add(1);
+                    } else if !backtrack(&mut stack, &mut journal, &mut state) {
                         return Ok(None);
                     }
                 }
@@ -466,8 +532,34 @@ impl BacktrackProgram {
     }
 }
 
-fn counter_view(thread: &Thread, id: u16, len: usize, backward: bool) -> (u128, u128) {
-    let count = thread
+fn backtrack(stack: &mut Vec<Choice>, journal: &mut Vec<Undo>, state: &mut RunState) -> bool {
+    let Some(choice) = stack.pop() else {
+        return false;
+    };
+    while journal.len() > choice.journal {
+        let Some(entry) = journal.pop() else {
+            break;
+        };
+        match entry {
+            Undo::Save { slot, old } => {
+                if let Some(cell) = state.saves.get_mut(slot) {
+                    *cell = old;
+                }
+            }
+            Undo::Counter { id, old } => {
+                if let Some(cell) = state.counters.get_mut(usize::from(id)) {
+                    *cell = old;
+                }
+            }
+        }
+    }
+    state.pc = choice.pc;
+    state.ip = choice.ip;
+    true
+}
+
+fn counter_view(state: &RunState, id: u16, len: usize, backward: bool) -> (u128, u128) {
+    let count = state
         .counters
         .get(usize::from(id))
         .map(|ctr| ctr.count)
@@ -475,14 +567,22 @@ fn counter_view(thread: &Thread, id: u16, len: usize, backward: bool) -> (u128, 
     // A backward matcher (lookbehind body) consumes toward index zero, so the
     // input it can still take is the prefix, not the suffix.
     let left = if backward {
-        thread.ip
+        state.ip
     } else {
-        len.saturating_sub(thread.ip)
+        len.saturating_sub(state.ip)
     };
     (count, u128::try_from(left).unwrap_or(u128::MAX))
 }
 
 fn eat_char(input: &[u16], ip: usize, cp: u32, flags: Flags, backward: bool) -> Option<usize> {
+    if !flags.ignore_case && !flags.unicode_mode() && cp <= 0xFFFF {
+        let unit = u16::try_from(cp).ok()?;
+        if backward {
+            let previous = ip.checked_sub(1)?;
+            return (input.get(previous) == Some(&unit)).then_some(previous);
+        }
+        return (input.get(ip) == Some(&unit)).then_some(ip.checked_add(1)?);
+    }
     let unicode = flags.unicode_mode() || cp > 0xFFFF;
     if backward {
         let (got, n) = prev_atom(input, ip, unicode)?;
@@ -494,8 +594,23 @@ fn eat_char(input: &[u16], ip: usize, cp: u32, flags: Flags, backward: bool) -> 
 }
 
 fn eat_dot(input: &[u16], ip: usize, flags: Flags, backward: bool) -> Option<usize> {
+    if !flags.unicode_mode() {
+        if backward {
+            let previous = ip.checked_sub(1)?;
+            let cp = u32::from(*input.get(previous)?);
+            if !flags.dot_all && text::is_line_terminator(cp) {
+                return None;
+            }
+            return Some(previous);
+        }
+        let cp = u32::from(*input.get(ip)?);
+        if !flags.dot_all && text::is_line_terminator(cp) {
+            return None;
+        }
+        return ip.checked_add(1);
+    }
     if backward {
-        let (cp, n) = prev_atom(input, ip, flags.unicode_mode())?;
+        let (cp, n) = prev_atom(input, ip, true)?;
         if !flags.dot_all && text::is_line_terminator(cp) {
             return None;
         }
@@ -508,16 +623,25 @@ fn eat_dot(input: &[u16], ip: usize, flags: Flags, backward: bool) -> Option<usi
 fn eat_class(
     input: &[u16],
     ip: usize,
-    class: &Class,
+    class: &ClassMatcher,
     flags: Flags,
     backward: bool,
 ) -> Option<usize> {
+    if !flags.unicode_mode() {
+        if backward {
+            let previous = ip.checked_sub(1)?;
+            let cp = u32::from(*input.get(previous)?);
+            return class.matches(cp, flags).then_some(previous);
+        }
+        let cp = u32::from(*input.get(ip)?);
+        return class.matches(cp, flags).then_some(ip.checked_add(1)?);
+    }
     if backward {
-        let (cp, n) = prev_atom(input, ip, flags.unicode_mode())?;
-        class_matches(class, cp, flags).then_some(ip.checked_sub(n)?)
+        let (cp, n) = prev_atom(input, ip, true)?;
+        class.matches(cp, flags).then_some(ip.checked_sub(n)?)
     } else {
-        let (cp, n) = read_atom(input, ip, flags.unicode_mode())?;
-        class_matches(class, cp, flags).then_some(ip.checked_add(n)?)
+        let (cp, n) = read_atom(input, ip, true)?;
+        class.matches(cp, flags).then_some(ip.checked_add(n)?)
     }
 }
 
@@ -719,7 +843,7 @@ impl Compiler<'_> {
             }
             Kind::Class(class) => {
                 let mods = self.mods;
-                self.emit(Ins::Class(class.clone(), mods))?;
+                self.emit(Ins::Class(ClassMatcher::compile(class), mods))?;
                 Ok(())
             }
             Kind::Anchor(kind) => {

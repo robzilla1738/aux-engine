@@ -192,44 +192,6 @@ pub(crate) fn prev_atom(input: &[u16], ip: usize, unicode: bool) -> Option<(u32,
     Some((u32::from(*input.get(ip - 1)?), 1))
 }
 
-/// Tests a class against one input character.
-///
-/// Spec: ECMA-262 §22.2.2.7.1 (`CharacterSetMatcher`) canonicalizes the input
-/// character before comparing it with the class. The parser stores finite
-/// ranges as their canonical image when `i` is active, so range membership can
-/// compare that canonical character directly.
-pub(crate) fn class_matches(class: &crate::ast::Class, cp: u32, flags: Flags) -> bool {
-    let canonical = canonicalize(cp, flags);
-    let mut hit = false;
-    if class.digits && is_digit(canonical) {
-        hit = true;
-    }
-    if class.word && is_ascii_word(canonical) {
-        hit = true;
-    }
-    if class.space && is_space(canonical) {
-        hit = true;
-    }
-    for &(start, end) in &class.ranges {
-        if start == CLASS_MARKER {
-            let yes = match end {
-                1 => !is_digit(canonical),
-                2 => !is_ascii_word(canonical),
-                3 => !is_space(canonical),
-                _ => false,
-            };
-            if yes {
-                hit = true;
-            }
-            continue;
-        }
-        if (start..=end).contains(&canonical) {
-            hit = true;
-        }
-    }
-    if class.negated { !hit } else { hit }
-}
-
 pub(crate) fn anchor_matches(
     kind: crate::ast::Anchor,
     input: &[u16],

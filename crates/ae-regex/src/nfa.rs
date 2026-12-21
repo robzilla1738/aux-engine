@@ -1,33 +1,43 @@
-//! Prioritized NFA for patterns without backreferences.
+//! Linear-time ordered NFA for patterns without backreferences.
 //!
 //! Spec: ECMA-262 §22.2.2 (pattern matching is leftmost-first, with greedy
-//! quantifiers tried before their shorter alternatives). A failure memo keyed
-//! by `(state, code-unit index)` makes the search linear in the input for a
-//! fixed pattern: without backreferences, whether a state can match from an
-//! index does not depend on the capture history. Success is not memoized, so
-//! the first successful path keeps ECMAScript priority. An epsilon re-entry
-//! at the same `(state, index)` is skipped while that state is still on the
-//! stack; it is not recorded as a permanent failure.
+//! quantifiers tried before their shorter alternatives, and capture state
+//! flowing through `RepeatMatcher` and assertions). The compiled program is
+//! simulated with a prioritized Thompson/Pike VM: at each input position a
+//! deduplicated ordered thread list performs epsilon closure in DFS priority
+//! order, and only the highest-priority thread per program counter survives.
+//! Each input position is processed once, so matching is `O(input * states)`
+//! with no backtracking; an accept stops lower-priority threads in its closure
+//! while higher-priority threads that were queued before it may still improve
+//! the match, preserving leftmost-first greedy semantics.
 //!
-//! Quantifiers wider than [`UNROLL_LIMIT`] copies are declined (`None`) so the
-//! caller can run the explicit-stack backtracker instead of expanding the
-//! automaton into an input-independent blow-up.
+//! Captures are copy-on-write shared slot vectors; patterns without capturing
+//! groups reuse one empty template and never allocate per character. Lookaround
+//! assertions run the same anchored VM recursively in their own direction.
+//!
+//! Quantifiers wider than [`UNROLL_LIMIT`] copies or with nullable bodies that
+//! need empty-iteration counting are declined (`None`) so the caller can run
+//! the explicit-stack backtracker instead of expanding the automaton into an
+//! input-independent blow-up.
 
-use std::collections::HashSet;
+use std::rc::Rc;
 
-use crate::ast::{Anchor, Class, Kind, Node, capture_range, nullable};
-use crate::text::{self, anchor_matches, class_matches, prev_atom, read_atom};
+use crate::ast::{Anchor, Kind, Node, capture_range, nullable};
+use crate::class::ClassMatcher;
+use crate::text::{self, anchor_matches, prev_atom, read_atom};
 use crate::{Flags, Match, RegexError, flags_with_mods, initial_mods};
 
 /// Copies of a quantifier body the NFA is willing to unroll. Wider bodies
 /// decline to the backtracker, which counts repetitions without cloning states.
 const UNROLL_LIMIT: u32 = 16;
 
+type Saves = Rc<Vec<Option<usize>>>;
+
 #[derive(Debug, Clone)]
 enum Pred {
     Char(u32),
     Dot,
-    Class(Class),
+    Class(ClassMatcher),
 }
 
 #[derive(Debug, Clone)]
@@ -96,6 +106,38 @@ pub(crate) struct Nfa {
     start: u32,
     flags: Flags,
     slots: usize,
+    empty_saves: Saves,
+}
+
+#[derive(Debug, Clone)]
+struct Thread {
+    pc: u32,
+    start: usize,
+    saves: Saves,
+}
+
+struct Capture {
+    start: usize,
+    end: usize,
+    saves: Saves,
+}
+
+struct Budget {
+    steps: u64,
+    limit: u64,
+}
+
+impl Budget {
+    fn tick(&mut self) -> Result<(), RegexError> {
+        self.steps = self.steps.saturating_add(1);
+        if self.steps > self.limit {
+            return Err(RegexError {
+                message: "linear automaton exceeded its step bound".to_owned(),
+                offset: None,
+            });
+        }
+        Ok(())
+    }
 }
 
 impl Nfa {
@@ -121,11 +163,13 @@ impl Nfa {
         compiler.patch(&body.outs, save1);
         compiler.set_next(save1, accept);
         let slots = usize::from(groups).saturating_add(1).saturating_mul(2);
+        let empty_saves = Rc::new(vec![None; slots]);
         Some(Self {
             states: compiler.states,
             start: save0,
             flags,
             slots,
+            empty_saves,
         })
     }
 
@@ -138,180 +182,197 @@ impl Nfa {
         if from > input.len() {
             return Ok(None);
         }
-        let mut failed = HashSet::new();
-        let mut index = from;
+        let mut budget = Budget {
+            steps: 0,
+            limit: step_limit(self.states.len(), input.len()),
+        };
+        let mut seeds: Vec<Thread> = Vec::with_capacity(self.states.len());
+        let mut ready: Vec<Thread> = Vec::with_capacity(self.states.len());
+        let mut next_seeds: Vec<Thread> = Vec::with_capacity(self.states.len());
+        let mut stack: Vec<Thread> = Vec::with_capacity(self.states.len());
+        let mut seen = vec![0u32; self.states.len().max(1)];
+        let mut generation = 0u32;
+        let mut matched: Option<Capture> = None;
+        let mut ip = from;
+        let mut multi_start = false;
+        seeds.push(Thread {
+            pc: self.start,
+            start: ip,
+            saves: Rc::clone(&self.empty_saves),
+        });
         loop {
-            let saves = vec![None; self.slots];
-            if let Some(saves) = self.run(input, self.start, index, saves, false, &mut failed)? {
-                return Ok(Some(saves_to_match(input, &saves, index)));
+            if multi_start && !sticky && matched.is_none() {
+                seeds.push(Thread {
+                    pc: self.start,
+                    start: ip,
+                    saves: Rc::clone(&self.empty_saves),
+                });
             }
-            if sticky || index == input.len() {
+            multi_start = true;
+            generation = next_generation(generation, &mut seen);
+            ready.clear();
+            let mut accepted: Option<Capture> = None;
+            for seed in seeds.drain(..) {
+                if accepted.is_some() {
+                    break;
+                }
+                stack.clear();
+                self.add_state(
+                    seed,
+                    input,
+                    ip,
+                    &mut ready,
+                    &mut stack,
+                    &mut seen,
+                    generation,
+                    &mut budget,
+                    &mut accepted,
+                )?;
+            }
+            stack.clear();
+            if let Some(found) = accepted {
+                matched = Some(found);
+            }
+            next_seeds.clear();
+            let mut next_ip: Option<usize> = None;
+            for thread in ready.drain(..) {
+                let index = usize::try_from(thread.pc).unwrap_or(usize::MAX);
+                let Some(State::Consume { pred, next, mods }) = self.states.get(index) else {
+                    continue;
+                };
+                if let Some(advanced) =
+                    advance(input, ip, pred, flags_with_mods(self.flags, *mods), false)
+                {
+                    next_seeds.push(Thread {
+                        pc: *next,
+                        start: thread.start,
+                        saves: thread.saves,
+                    });
+                    if next_ip.is_none() {
+                        next_ip = Some(advanced);
+                    }
+                }
+            }
+            if let Some(advanced) = next_ip {
+                ip = advanced;
+                std::mem::swap(&mut seeds, &mut next_seeds);
+            } else if let Some(found) = matched {
+                return Ok(Some(saves_to_match(
+                    input,
+                    found.start,
+                    found.end,
+                    &found.saves,
+                    self.slots,
+                )));
+            } else if sticky || ip >= input.len() {
                 return Ok(None);
+            } else {
+                ip = text::advance_index(input, ip, self.flags.unicode_mode());
+                multi_start = true;
             }
-            index = text::advance_index(input, index, self.flags.unicode_mode());
         }
     }
 
-    fn run(
+    /// Runs one input position's epsilon closure for `seed`. States reached on
+    /// `Consume` are appended to `ready` in priority order; `Accept` records
+    /// the match without exploring lower-priority states.
+    fn add_state(
         &self,
+        seed: Thread,
         input: &[u16],
-        start: u32,
         ip: usize,
-        saves: Vec<Option<usize>>,
-        backward: bool,
-        failed: &mut HashSet<(u32, usize)>,
-    ) -> Result<Option<Vec<Option<usize>>>, RegexError> {
-        let mut stack = vec![Frame {
-            state: start,
-            ip,
-            edge: 0,
-            saves,
-            entered: false,
-        }];
-        let mut active: HashSet<(u32, usize)> = HashSet::new();
-        let mut steps = 0u64;
-        let limit = step_limit(self.states.len(), input.len());
-        loop {
-            steps = steps.saturating_add(1);
-            if steps > limit {
-                return Err(RegexError {
-                    message: "linear automaton exceeded its step bound".to_owned(),
-                    offset: None,
-                });
-            }
-            let Some(top) = stack.last() else {
-                return Ok(None);
+        ready: &mut Vec<Thread>,
+        stack: &mut Vec<Thread>,
+        seen: &mut [u32],
+        generation: u32,
+        budget: &mut Budget,
+        accepted: &mut Option<Capture>,
+    ) -> Result<(), RegexError> {
+        stack.push(seed);
+        while let Some(thread) = stack.pop() {
+            budget.tick()?;
+            let index = usize::try_from(thread.pc).unwrap_or(usize::MAX);
+            let Some(mark) = seen.get_mut(index) else {
+                continue;
             };
-            let state_id = top.state;
-            let at = top.ip;
-            let edge = top.edge;
-            let entered = top.entered;
-            let saves_now = top.saves.clone();
-            if !entered {
-                if failed.contains(&(state_id, at)) || !active.insert((state_id, at)) {
-                    stack.pop();
-                    continue;
-                }
-                if let Some(frame) = stack.last_mut() {
-                    frame.entered = true;
-                }
+            if *mark == generation {
+                continue;
             }
-            let Some(state) = self
-                .states
-                .get(usize::try_from(state_id).unwrap_or(usize::MAX))
-                .cloned()
-            else {
-                mark_failed(&mut stack, &mut active, failed);
+            *mark = generation;
+            let Some(state) = self.states.get(index) else {
                 continue;
             };
             match state {
-                State::Accept => return Ok(Some(saves_now)),
-                State::Jump(next) => {
-                    if edge == 0 {
-                        bump_edge(&mut stack);
-                        stack.push(Frame {
-                            state: next,
-                            ip: at,
-                            edge: 0,
-                            saves: saves_now,
-                            entered: false,
-                        });
-                    } else {
-                        mark_failed(&mut stack, &mut active, failed);
-                    }
+                State::Accept => {
+                    *accepted = Some(Capture {
+                        start: thread.start,
+                        end: ip,
+                        saves: thread.saves,
+                    });
+                    return Ok(());
                 }
-                State::Split(edges) => {
-                    let Some(&next) = edges.get(usize::try_from(edge).unwrap_or(usize::MAX)) else {
-                        mark_failed(&mut stack, &mut active, failed);
-                        continue;
-                    };
-                    bump_edge(&mut stack);
-                    stack.push(Frame {
-                        state: next,
-                        ip: at,
-                        edge: 0,
-                        saves: saves_now,
-                        entered: false,
+                State::Jump(next) => {
+                    let Thread { start, saves, .. } = thread;
+                    stack.push(Thread {
+                        pc: *next,
+                        start,
+                        saves,
                     });
                 }
-                State::Consume { pred, next, mods } => {
-                    if edge == 0 {
-                        bump_edge(&mut stack);
-                        if let Some(new_ip) = advance(
-                            input,
-                            at,
-                            &pred,
-                            flags_with_mods(self.flags, mods),
-                            backward,
-                        ) {
-                            stack.push(Frame {
-                                state: next,
-                                ip: new_ip,
-                                edge: 0,
-                                saves: saves_now,
-                                entered: false,
-                            });
-                        }
-                    } else {
-                        mark_failed(&mut stack, &mut active, failed);
+                State::Split(edges) => {
+                    let Thread { start, saves, .. } = thread;
+                    for &next in edges.iter().rev() {
+                        stack.push(Thread {
+                            pc: next,
+                            start,
+                            saves: Rc::clone(&saves),
+                        });
                     }
+                }
+                State::Consume { .. } => ready.push(thread),
+                State::Save { slot, next } => {
+                    let Thread { start, saves, .. } = thread;
+                    let slot = *slot;
+                    let new_start = if slot == 0 { ip } else { start };
+                    let mut saves = saves;
+                    if slot >= 2 {
+                        let slots = Rc::make_mut(&mut saves);
+                        if let Some(cell) = slots.get_mut(usize::from(slot)) {
+                            *cell = Some(ip);
+                        }
+                    }
+                    stack.push(Thread {
+                        pc: *next,
+                        start: new_start,
+                        saves,
+                    });
                 }
                 State::ClearCaps { low, high, next } => {
-                    if edge == 0 {
-                        bump_edge(&mut stack);
-                        let mut saves = saves_now;
-                        // Group `i` owns save slots `2i` (start) and `2i + 1`.
-                        let mut slot = usize::from(low).saturating_mul(2);
-                        let end = usize::from(high).saturating_add(1).saturating_mul(2);
-                        while slot < end {
-                            if let Some(cell) = saves.get_mut(slot) {
-                                *cell = None;
-                            }
-                            slot = slot.saturating_add(1);
+                    let Thread { start, saves, .. } = thread;
+                    let low_slot = usize::from(*low).saturating_mul(2);
+                    let end_slot = usize::from(*high).saturating_add(1).saturating_mul(2);
+                    let mut saves = saves;
+                    let len = saves.len();
+                    if low_slot < len && low_slot >= 2 {
+                        let slots = Rc::make_mut(&mut saves);
+                        for slot in low_slot..end_slot.min(len) {
+                            slots[slot] = None;
                         }
-                        stack.push(Frame {
-                            state: next,
-                            ip: at,
-                            edge: 0,
-                            saves,
-                            entered: false,
-                        });
-                    } else {
-                        mark_failed(&mut stack, &mut active, failed);
                     }
-                }
-                State::Save { slot, next } => {
-                    if edge == 0 {
-                        bump_edge(&mut stack);
-                        let mut saves = saves_now;
-                        if let Some(cell) = saves.get_mut(usize::from(slot)) {
-                            *cell = Some(at);
-                        }
-                        stack.push(Frame {
-                            state: next,
-                            ip: at,
-                            edge: 0,
-                            saves,
-                            entered: false,
-                        });
-                    } else {
-                        mark_failed(&mut stack, &mut active, failed);
-                    }
+                    stack.push(Thread {
+                        pc: *next,
+                        start,
+                        saves,
+                    });
                 }
                 State::Anchor { kind, next, mods } => {
-                    if edge == 0 {
-                        bump_edge(&mut stack);
-                        if anchor_matches(kind, input, at, flags_with_mods(self.flags, mods)) {
-                            stack.push(Frame {
-                                state: next,
-                                ip: at,
-                                edge: 0,
-                                saves: saves_now,
-                                entered: false,
-                            });
-                        }
-                    } else {
-                        mark_failed(&mut stack, &mut active, failed);
+                    if anchor_matches(*kind, input, ip, flags_with_mods(self.flags, *mods)) {
+                        let Thread { start, saves, .. } = thread;
+                        stack.push(Thread {
+                            pc: *next,
+                            start,
+                            saves,
+                        });
                     }
                 }
                 State::Look {
@@ -320,58 +381,139 @@ impl Nfa {
                     sub,
                     next,
                 } => {
-                    if edge == 0 {
-                        bump_edge(&mut stack);
-                        let found = self.run(input, sub, at, saves_now.clone(), !ahead, failed)?;
-                        if found.is_some() == positive {
-                            let saves = if positive {
-                                found.unwrap_or(saves_now)
-                            } else {
-                                saves_now
-                            };
-                            stack.push(Frame {
-                                state: next,
-                                ip: at,
-                                edge: 0,
-                                saves,
-                                entered: false,
-                            });
-                        }
-                    } else {
-                        mark_failed(&mut stack, &mut active, failed);
+                    let Thread { start, saves, .. } = thread;
+                    let found =
+                        self.run_look(input, *sub, ip, start, Rc::clone(&saves), !*ahead, budget)?;
+                    match (*positive, found) {
+                        (true, Some(done)) => stack.push(Thread {
+                            pc: *next,
+                            start,
+                            saves: done,
+                        }),
+                        (false, None) => stack.push(Thread {
+                            pc: *next,
+                            start,
+                            saves,
+                        }),
+                        _ => {}
                     }
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs an anchored lookaround subprogram at `ip` in its own direction.
+    #[allow(clippy::too_many_arguments)]
+    fn run_look(
+        &self,
+        input: &[u16],
+        sub: u32,
+        ip: usize,
+        start: usize,
+        saves: Saves,
+        backward: bool,
+        budget: &mut Budget,
+    ) -> Result<Option<Saves>, RegexError> {
+        let mut seeds = vec![Thread {
+            pc: sub,
+            start,
+            saves,
+        }];
+        let mut ready: Vec<Thread> = Vec::with_capacity(self.states.len());
+        let mut next_seeds: Vec<Thread> = Vec::with_capacity(self.states.len());
+        let mut stack: Vec<Thread> = Vec::with_capacity(self.states.len());
+        let mut seen = vec![0u32; self.states.len().max(1)];
+        let mut generation = 0u32;
+        let mut matched: Option<Saves> = None;
+        let mut at = ip;
+        loop {
+            generation = next_generation(generation, &mut seen);
+            ready.clear();
+            let mut accepted: Option<Capture> = None;
+            for seed in seeds.drain(..) {
+                if accepted.is_some() {
+                    break;
+                }
+                stack.clear();
+                self.add_state(
+                    seed,
+                    input,
+                    at,
+                    &mut ready,
+                    &mut stack,
+                    &mut seen,
+                    generation,
+                    budget,
+                    &mut accepted,
+                )?;
+            }
+            stack.clear();
+            if let Some(found) = accepted {
+                matched = Some(found.saves);
+            }
+            next_seeds.clear();
+            let mut next_at: Option<usize> = None;
+            for thread in ready.drain(..) {
+                let index = usize::try_from(thread.pc).unwrap_or(usize::MAX);
+                let Some(State::Consume { pred, next, mods }) = self.states.get(index) else {
+                    continue;
+                };
+                if let Some(advanced) = advance(
+                    input,
+                    at,
+                    pred,
+                    flags_with_mods(self.flags, *mods),
+                    backward,
+                ) {
+                    next_seeds.push(Thread {
+                        pc: *next,
+                        start: thread.start,
+                        saves: thread.saves,
+                    });
+                    if next_at.is_none() {
+                        next_at = Some(advanced);
+                    }
+                }
+            }
+            if let Some(advanced) = next_at {
+                at = advanced;
+                std::mem::swap(&mut seeds, &mut next_seeds);
+            } else {
+                return Ok(matched);
             }
         }
     }
 }
 
-struct Frame {
-    state: u32,
-    ip: usize,
-    edge: u32,
-    saves: Vec<Option<usize>>,
-    entered: bool,
-}
-
-fn bump_edge(stack: &mut [Frame]) {
-    if let Some(frame) = stack.last_mut() {
-        frame.edge = frame.edge.saturating_add(1);
-    }
-}
-
-fn mark_failed(
-    stack: &mut Vec<Frame>,
-    active: &mut HashSet<(u32, usize)>,
-    failed: &mut HashSet<(u32, usize)>,
-) {
-    if let Some(frame) = stack.pop() {
-        active.remove(&(frame.state, frame.ip));
-        failed.insert((frame.state, frame.ip));
+fn next_generation(generation: u32, seen: &mut [u32]) -> u32 {
+    let next = generation.wrapping_add(1);
+    if next == 0 {
+        seen.fill(0);
+        1
+    } else {
+        next
     }
 }
 
 fn advance(input: &[u16], ip: usize, pred: &Pred, flags: Flags, backward: bool) -> Option<usize> {
+    // Fast path for the common single-code-unit case: no Unicode code-point
+    // decoding and no case-folding table lookup are needed.
+    let single_unit = !flags.unicode_mode() && !matches!(pred, Pred::Char(cp) if *cp > 0xFFFF);
+    if single_unit {
+        if backward {
+            let unit = u32::from(*input.get(ip.checked_sub(1)?)?);
+            if !pred_ok(pred, unit, flags) {
+                return None;
+            }
+            return ip.checked_sub(1);
+        }
+        let unit = u32::from(*input.get(ip)?);
+        if !pred_ok(pred, unit, flags) {
+            return None;
+        }
+        return ip.checked_add(1);
+    }
     if backward {
         let (cp, n) = prev_atom(input, ip, atom_unicode(pred, flags))?;
         if !pred_ok(pred, cp, flags) {
@@ -393,21 +535,35 @@ fn atom_unicode(pred: &Pred, flags: Flags) -> bool {
     }
 }
 
+#[inline]
 fn pred_ok(pred: &Pred, cp: u32, flags: Flags) -> bool {
     match pred {
-        Pred::Char(expected) => text::fold_eq(cp, *expected, flags),
+        Pred::Char(expected) => {
+            if !flags.ignore_case {
+                cp == *expected
+            } else {
+                text::fold_eq(cp, *expected, flags)
+            }
+        }
         Pred::Dot => flags.dot_all || !text::is_line_terminator(cp),
-        Pred::Class(class) => class_matches(class, cp, flags),
+        Pred::Class(class) => class.matches(cp, flags),
     }
 }
 
-fn saves_to_match(input: &[u16], saves: &[Option<usize>], at: usize) -> Match {
-    let start = saves.first().copied().flatten().unwrap_or(at);
-    let end = saves.get(1).copied().flatten().unwrap_or(start);
+fn saves_to_match(
+    input: &[u16],
+    start: usize,
+    end: usize,
+    saves: &[Option<usize>],
+    slots: usize,
+) -> Match {
     let mut groups = Vec::new();
     let mut group_spans = Vec::new();
-    let mut index = 0;
-    while index + 1 < saves.len() {
+    let full_span = (start <= end && end <= input.len()).then_some((start, end));
+    groups.push(full_span.and_then(|(left, right)| input.get(left..right).map(<[u16]>::to_vec)));
+    group_spans.push(full_span);
+    let mut index = 2;
+    while index + 1 < slots {
         let left = saves.get(index).copied().flatten();
         let right = saves.get(index + 1).copied().flatten();
         let span = capture_span(input, left, right);
@@ -497,7 +653,7 @@ impl Compiler {
             Kind::Empty => Some(self.empty()),
             Kind::Char(cp) => Some(self.chars(*cp)),
             Kind::Dot => Some(self.consume(Pred::Dot)),
-            Kind::Class(class) => Some(self.consume(Pred::Class(class.clone()))),
+            Kind::Class(class) => Some(self.consume(Pred::Class(ClassMatcher::compile(class)))),
             Kind::Anchor(kind) => {
                 let state = self.add(State::Anchor {
                     kind: *kind,

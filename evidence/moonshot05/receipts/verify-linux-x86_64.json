@@ -1,0 +1,49 @@
+{
+  "schema": "aux-engine/verify-receipt/1",
+  "platform": "linux-x86_64",
+  "title": "cargo xtask verify (Linux x86-64, final Moonshot 05 tree plus scoreboard truth follow-up)",
+  "engineSha": "e25d6b224b0363ab71c10b2d42e364a7dba1ab90",
+  "recordedAt": "2026-12-21T22:32:10Z",
+  "exit": 0,
+  "passed": 5078,
+  "failed": 0,
+  "errors": 0,
+  "ignored": 13,
+  "unsafeViolations": 0,
+  "oxlintWarnings": 0,
+  "oxlintErrors": 0,
+  "numbers": [
+    {
+      "id": "ci.linux-x86_64.result_groups",
+      "label": "Verify linux-x86_64 result groups",
+      "value": 269,
+      "unit": "groups",
+      "direction": "informational",
+      "section": "ci"
+    },
+    {
+      "id": "ci.linux-x86_64.ledger_crates",
+      "label": "Verify linux-x86_64 ledgered Tier 1/2 crates",
+      "value": 54,
+      "unit": "crates",
+      "direction": "informational",
+      "section": "ci"
+    },
+    {
+      "id": "ci.linux-x86_64.unsafe_blocks_used",
+      "label": "Verify linux-x86_64 unsafe blocks used",
+      "value": 215,
+      "unit": "blocks",
+      "direction": "lower-is-better",
+      "section": "ci"
+    },
+    {
+      "id": "ci.linux-x86_64.unsafe_blocks_budget",
+      "label": "Verify linux-x86_64 unsafe blocks budget",
+      "value": 215,
+      "unit": "blocks",
+      "direction": "informational",
+      "section": "ci"
+    }
+  ]
+}

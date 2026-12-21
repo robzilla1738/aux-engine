@@ -1,0 +1,254 @@
+{
+  "schema": "aux-engine/moonshot05-receipt/1",
+  "gate": "perf/replay-300",
+  "title": "300-page deterministic replay corpus (Aux vs Chrome for Testing 160, same VM)",
+  "category": "performance",
+  "status": "fail",
+  "engineSha": "e25d6b224b0363ab71c10b2d42e364a7dba1ab90",
+  "recordedAt": "2026-12-21T22:14:17Z",
+  "summary": "Three complete sweeps on Boat VM (300/300 Aux, 300/300 Chrome, 300/300 paint/LCP each). Canonical middle paired-ratio sweep: Aux FP/LCP 32.172 ms vs Chrome 28 ms (1.149x slower, fail); load 14.086 vs 16.05 ms (0.878x, pass); CPU 0.455x; RSS 0.03x. Paired FP ratios across sweeps: 1.708, 1.149, 0.764 (median 1.149); load 1.277, 0.878, 0.484 (median 0.878).",
+  "checks": [
+    {
+      "id": "aux-corpus-complete",
+      "status": "pass",
+      "detail": "300/300 pages succeeded in each of 3 sweeps; trace receipts for all 300 pages in each sweep."
+    },
+    {
+      "id": "chrome-corpus-complete",
+      "status": "pass",
+      "detail": "300/300 pages succeeded in each of 3 sweeps."
+    },
+    {
+      "id": "chrome-paint-completeness",
+      "status": "pass",
+      "detail": "300/300 Chrome first-paint and LCP entries captured in all 3 sweeps after active-tab retry patch (previously 293/300)."
+    },
+    {
+      "id": "first-paint-parity",
+      "status": "fail",
+      "detail": "Canonical paired-ratio sweep: Aux FP/LCP median 32.172 ms (p95 42.046) vs Chrome 28 ms (p95 48); ratio 1.149. Sweep ratios 1.708/1.149/0.764; median 1.149."
+    },
+    {
+      "id": "load-parity",
+      "status": "pass",
+      "detail": "Canonical paired-ratio sweep: Aux load median 14.086 ms (p95 18.477) vs Chrome 16.05 ms (p95 34.7); ratio 0.878. Sweep ratios 1.277/0.878/0.484; median 0.878."
+    },
+    {
+      "id": "cpu-memory",
+      "status": "pass",
+      "detail": "Canonical sweep CPU 14,570 ms vs Chrome 32,000 ms (0.455x); peak RSS 46.324 MB vs 1,531.48 MB (0.03x)."
+    }
+  ],
+  "failures": [
+    {
+      "id": "perf/replay-300/first-paint-slower",
+      "detail": "Canonical 300-page replay first-paint/LCP median 32.172 ms vs Chrome 28 ms (ratio 1.149; repeated-sweep median ratio 1.149).",
+      "testsBlocked": 300,
+      "sitesBlocked": 0,
+      "priority": true,
+      "owner": "renderer"
+    }
+  ],
+  "numbers": [
+    {
+      "id": "replay.aux.first_paint_median_ms",
+      "label": "Replay 300 pages: AUX first-paint median",
+      "value": 32.172,
+      "unit": "ms",
+      "direction": "lower-is-better",
+      "section": "pageLoad"
+    },
+    {
+      "id": "replay.aux.first_paint_p95_ms",
+      "label": "Replay 300 pages: AUX first-paint p95",
+      "value": 42.046,
+      "unit": "ms",
+      "direction": "lower-is-better",
+      "section": "pageLoad"
+    },
+    {
+      "id": "replay.aux.lcp_median_ms",
+      "label": "Replay 300 pages: AUX LCP median",
+      "value": 32.172,
+      "unit": "ms",
+      "direction": "lower-is-better",
+      "section": "pageLoad"
+    },
+    {
+      "id": "replay.aux.lcp_p95_ms",
+      "label": "Replay 300 pages: AUX LCP p95",
+      "value": 42.046,
+      "unit": "ms",
+      "direction": "lower-is-better",
+      "section": "pageLoad"
+    },
+    {
+      "id": "replay.aux.load_median_ms",
+      "label": "Replay 300 pages: AUX load median",
+      "value": 14.086,
+      "unit": "ms",
+      "direction": "lower-is-better",
+      "section": "pageLoad"
+    },
+    {
+      "id": "replay.aux.load_p95_ms",
+      "label": "Replay 300 pages: AUX load p95",
+      "value": 18.477,
+      "unit": "ms",
+      "direction": "lower-is-better",
+      "section": "pageLoad"
+    },
+    {
+      "id": "replay.aux.wall_median_ms",
+      "label": "Replay 300 pages: AUX wall median",
+      "value": 45.557,
+      "unit": "ms",
+      "direction": "lower-is-better",
+      "section": "pageLoad"
+    },
+    {
+      "id": "replay.aux.wall_p95_ms",
+      "label": "Replay 300 pages: AUX wall p95",
+      "value": 57.462,
+      "unit": "ms",
+      "direction": "lower-is-better",
+      "section": "pageLoad"
+    },
+    {
+      "id": "replay.aux.total_cpu_ms",
+      "label": "Replay 300 pages: AUX total CPU",
+      "value": 14570,
+      "unit": "ms",
+      "direction": "lower-is-better",
+      "section": "performance"
+    },
+    {
+      "id": "replay.aux.peak_rss_mb",
+      "label": "Replay 300 pages: AUX peak RSS",
+      "value": 46.324,
+      "unit": "MB",
+      "direction": "lower-is-better",
+      "section": "performance"
+    },
+    {
+      "id": "replay.chrome.first_paint_median_ms",
+      "label": "Replay 300 pages: CHROME first-paint median",
+      "value": 28,
+      "unit": "ms",
+      "direction": "lower-is-better",
+      "section": "pageLoad"
+    },
+    {
+      "id": "replay.chrome.first_paint_p95_ms",
+      "label": "Replay 300 pages: CHROME first-paint p95",
+      "value": 48,
+      "unit": "ms",
+      "direction": "lower-is-better",
+      "section": "pageLoad"
+    },
+    {
+      "id": "replay.chrome.lcp_median_ms",
+      "label": "Replay 300 pages: CHROME LCP median",
+      "value": 28,
+      "unit": "ms",
+      "direction": "lower-is-better",
+      "section": "pageLoad"
+    },
+    {
+      "id": "replay.chrome.lcp_p95_ms",
+      "label": "Replay 300 pages: CHROME LCP p95",
+      "value": 48,
+      "unit": "ms",
+      "direction": "lower-is-better",
+      "section": "pageLoad"
+    },
+    {
+      "id": "replay.chrome.load_median_ms",
+      "label": "Replay 300 pages: CHROME load median",
+      "value": 16.05,
+      "unit": "ms",
+      "direction": "lower-is-better",
+      "section": "pageLoad"
+    },
+    {
+      "id": "replay.chrome.load_p95_ms",
+      "label": "Replay 300 pages: CHROME load p95",
+      "value": 34.7,
+      "unit": "ms",
+      "direction": "lower-is-better",
+      "section": "pageLoad"
+    },
+    {
+      "id": "replay.chrome.wall_median_ms",
+      "label": "Replay 300 pages: CHROME wall median",
+      "value": 75,
+      "unit": "ms",
+      "direction": "lower-is-better",
+      "section": "pageLoad"
+    },
+    {
+      "id": "replay.chrome.wall_p95_ms",
+      "label": "Replay 300 pages: CHROME wall p95",
+      "value": 137,
+      "unit": "ms",
+      "direction": "lower-is-better",
+      "section": "pageLoad"
+    },
+    {
+      "id": "replay.chrome.total_cpu_ms",
+      "label": "Replay 300 pages: CHROME total CPU",
+      "value": 32000,
+      "unit": "ms",
+      "direction": "lower-is-better",
+      "section": "performance"
+    },
+    {
+      "id": "replay.chrome.peak_rss_mb",
+      "label": "Replay 300 pages: CHROME peak RSS",
+      "value": 1531.48,
+      "unit": "MB",
+      "direction": "lower-is-better",
+      "section": "performance"
+    },
+    {
+      "id": "replay.first_paint_median_ratio",
+      "label": "Replay 300 pages: Aux / Chrome first-paint median ratio",
+      "value": 1.149,
+      "unit": "x",
+      "direction": "lower-is-better",
+      "section": "performance"
+    },
+    {
+      "id": "replay.lcp_median_ratio",
+      "label": "Replay 300 pages: Aux / Chrome LCP median ratio",
+      "value": 1.149,
+      "unit": "x",
+      "direction": "lower-is-better",
+      "section": "performance"
+    },
+    {
+      "id": "replay.load_median_ratio",
+      "label": "Replay 300 pages: Aux / Chrome load median ratio",
+      "value": 0.878,
+      "unit": "x",
+      "direction": "lower-is-better",
+      "section": "performance"
+    },
+    {
+      "id": "replay.total_cpu_ratio",
+      "label": "Replay 300 pages: Aux / Chrome total CPU ratio",
+      "value": 0.455,
+      "unit": "x",
+      "direction": "lower-is-better",
+      "section": "performance"
+    },
+    {
+      "id": "replay.peak_rss_ratio",
+      "label": "Replay 300 pages: Aux / Chrome peak RSS ratio",
+      "value": 0.03,
+      "unit": "x",
+      "direction": "lower-is-better",
+      "section": "performance"
+    }
+  ]
+}

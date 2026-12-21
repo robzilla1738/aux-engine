@@ -1,0 +1,64 @@
+{
+  "schema": "aux-engine/moonshot05-receipt/1",
+  "gate": "conformance/test262-all-tiers-smoke",
+  "title": "Test262 all-four-tier orchestrator smoke (38-case while subset)",
+  "category": "conformance",
+  "status": "pass",
+  "engineSha": "e25d6b224b0363ab71c10b2d42e364a7dba1ab90",
+  "recordedAt": "2026-12-21T21:25:00Z",
+  "summary": "Orchestrator ran the 38-case while subset across all four tiers in 21.1s: tier0 38/38, tier1 0/38, tier2 22/38, tier3 1/38. This is a harness smoke, not a full-corpus pass.",
+  "checks": [
+    {
+      "id": "all-four-tiers-measured",
+      "status": "pass",
+      "detail": "Tier0 38/38, tier1 0/38 (22 deoptimized, 16 unavailable), tier2 22/38 (16 unavailable), tier3 1/38 (34 unavailable)."
+    },
+    {
+      "id": "full-corpus-claim",
+      "status": "pending",
+      "detail": "38 of 52,336 whole-corpus cases; full all-tier run remains unmeasured/failing at 52,336-case tier gates."
+    }
+  ],
+  "numbers": [
+    {
+      "id": "test262.smoke.cases",
+      "label": "Test262 all-tier smoke cases",
+      "value": 38,
+      "unit": "cases",
+      "direction": "informational",
+      "section": "conformance"
+    },
+    {
+      "id": "test262.smoke.tier0_passed",
+      "label": "Test262 smoke tier0 passed",
+      "value": 38,
+      "unit": "cases",
+      "direction": "higher-is-better",
+      "section": "conformance"
+    },
+    {
+      "id": "test262.smoke.tier1_passed",
+      "label": "Test262 smoke tier1 passed",
+      "value": 0,
+      "unit": "cases",
+      "direction": "higher-is-better",
+      "section": "conformance"
+    },
+    {
+      "id": "test262.smoke.tier2_passed",
+      "label": "Test262 smoke tier2 passed",
+      "value": 22,
+      "unit": "cases",
+      "direction": "higher-is-better",
+      "section": "conformance"
+    },
+    {
+      "id": "test262.smoke.tier3_passed",
+      "label": "Test262 smoke tier3 passed",
+      "value": 1,
+      "unit": "cases",
+      "direction": "higher-is-better",
+      "section": "conformance"
+    }
+  ]
+}

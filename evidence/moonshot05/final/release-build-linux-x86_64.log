@@ -1,0 +1,11 @@
+   Compiling ae-js-vm v0.1.0 (/home/user/aux-engine/crates/ae-js-vm)
+   Compiling ae-kernel v0.1.0 (/home/user/aux-engine/crates/ae-kernel)
+   Compiling ae-jit v0.1.0 (/home/user/aux-engine/crates/ae-jit)
+   Compiling ae-devtools v0.1.0 (/home/user/aux-engine/crates/ae-devtools)
+   Compiling ae-runtime v0.1.0 (/home/user/aux-engine/crates/ae-runtime)
+   Compiling ae-embed v0.1.0 (/home/user/aux-engine/crates/ae-embed)
+   Compiling ae-shell-headless v0.1.0 (/home/user/aux-engine/crates/ae-shell-headless)
+   Compiling ae-testing v0.1.0 (/home/user/aux-engine/crates/ae-testing)
+   Compiling ae-renderer v0.1.0 (/home/user/aux-engine/crates/ae-renderer)
+    Finished `release` profile [optimized] target(s) in 4m 00s
+BUILD_EXIT:0

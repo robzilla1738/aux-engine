@@ -1,0 +1,6119 @@
+{
+  "schema": "aux-engine/replay-comparison/1",
+  "generated_at": "2026-12-21T22:12:37.126Z",
+  "commit": "unknown",
+  "host": {
+    "platform": "linux",
+    "release": "6.8.0-117-generic",
+    "arch": "x64",
+    "cpu_model": "AMD EPYC",
+    "cpu_count": 8,
+    "node": "v26.15.1"
+  },
+  "viewport": {
+    "width": 1280,
+    "height": 800
+  },
+  "corpus": {
+    "path": "/home/user/aux-engine/tools/perf/replay-corpus/300-pages.tsv",
+    "sha256": "9d1ea2f3abf9e3e93e16d983bf6e29c5437f8f854cfe66735c6bee3257463c47",
+    "pages_total": 300,
+    "recorded_responses": 309
+  },
+  "commands": {
+    "aux": "/usr/bin/time -v /home/user/aux-engine/target/release/replay_bench --corpus /home/user/aux-engine/tools/perf/replay-corpus/300-pages.tsv --base-url http://127.0.0.1:34101 --out /home/user/aux-engine/target/replay/aux-report.json --trace-dir /tmp/m05-replay-final-traces",
+    "chrome": "/home/user/aux-engine/.corpora/oracles/chrome-for-testing/160.0.8195.7/chrome-linux64/chrome --headless=new --remote-debugging-port=0"
+  },
+  "aux": {
+    "measured": true,
+    "reason": "",
+    "binary": "/home/user/aux-engine/target/release/replay_bench",
+    "pages_total": 300,
+    "pages_succeeded": 300,
+    "pages_failed": 0,
+    "metrics": {
+      "first_paint": {
+        "count": 300,
+        "median_ms": 40.996,
+        "mean_ms": 41.541,
+        "p95_ms": 54.197
+      },
+      "lcp": {
+        "count": 300,
+        "median_ms": 40.996,
+        "mean_ms": 41.541,
+        "p95_ms": 54.197
+      },
+      "load": {
+        "count": 300,
+        "median_ms": 17.495,
+        "mean_ms": 17.762,
+        "p95_ms": 22.958
+      },
+      "wall": {
+        "count": 300,
+        "median_ms": 54.858,
+        "mean_ms": 55.035,
+        "p95_ms": 68.575
+      }
+    },
+    "total_cpu_ms": 17570,
+    "peak_rss_mb": 45.832,
+    "cpu_measurement": "/usr/bin/time process rusage (user+sys, includes waited children)",
+    "memory_measurement": "/usr/bin/time maximum resident set size",
+    "pages": [
+      {
+        "url": "http://127.0.0.1:34101/p/000.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 49.648,
+        "lcp_ms": 49.648,
+        "load_ms": 18.052,
+        "wall_ms": 65.166,
+        "lcp_area_px2": 15949
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/001.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 40.043,
+        "lcp_ms": 40.043,
+        "load_ms": 17.223,
+        "wall_ms": 50.718,
+        "lcp_area_px2": 16916
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/002.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 45.522,
+        "lcp_ms": 45.522,
+        "load_ms": 19.478,
+        "wall_ms": 58.869,
+        "lcp_area_px2": 19389
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/003.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 49.981,
+        "lcp_ms": 49.981,
+        "load_ms": 24.383,
+        "wall_ms": 64.697,
+        "lcp_area_px2": 21146
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/004.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 48.793,
+        "lcp_ms": 48.793,
+        "load_ms": 23.577,
+        "wall_ms": 63.632,
+        "lcp_area_px2": 22902
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/005.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 42.094,
+        "lcp_ms": 42.094,
+        "load_ms": 16.86,
+        "wall_ms": 54.828,
+        "lcp_area_px2": 24658
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/006.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 50.278,
+        "lcp_ms": 50.278,
+        "load_ms": 18.744,
+        "wall_ms": 66.615,
+        "lcp_area_px2": 26414
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/007.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 41.542,
+        "lcp_ms": 41.542,
+        "load_ms": 22.144,
+        "wall_ms": 53.256,
+        "lcp_area_px2": 26522
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/008.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 39.096,
+        "lcp_ms": 39.096,
+        "load_ms": 19.86,
+        "wall_ms": 51.438,
+        "lcp_area_px2": 26522
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/009.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 37.161,
+        "lcp_ms": 37.161,
+        "load_ms": 16.771,
+        "wall_ms": 51.653,
+        "lcp_area_px2": 15949
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/010.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 41.545,
+        "lcp_ms": 41.545,
+        "load_ms": 15.344,
+        "wall_ms": 58.902,
+        "lcp_area_px2": 19282
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/011.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 46.401,
+        "lcp_ms": 46.401,
+        "load_ms": 20.677,
+        "wall_ms": 60.919,
+        "lcp_area_px2": 20250
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/012.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 50.55,
+        "lcp_ms": 50.55,
+        "load_ms": 22.884,
+        "wall_ms": 65.134,
+        "lcp_area_px2": 23009
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/013.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 43.365,
+        "lcp_ms": 43.365,
+        "load_ms": 17.51,
+        "wall_ms": 59.521,
+        "lcp_area_px2": 24909
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/014.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 34.408,
+        "lcp_ms": 34.408,
+        "load_ms": 15.708,
+        "wall_ms": 45.23,
+        "lcp_area_px2": 26808
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/015.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 33.571,
+        "lcp_ms": 33.571,
+        "load_ms": 14.373,
+        "wall_ms": 45.009,
+        "lcp_area_px2": 26916
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/016.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 38.625,
+        "lcp_ms": 38.625,
+        "load_ms": 15.995,
+        "wall_ms": 51.417,
+        "lcp_area_px2": 26916
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/017.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 57.802,
+        "lcp_ms": 57.802,
+        "load_ms": 29.473,
+        "wall_ms": 72.517,
+        "lcp_area_px2": 26916
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/018.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 44.868,
+        "lcp_ms": 44.868,
+        "load_ms": 17.775,
+        "wall_ms": 58.841,
+        "lcp_area_px2": 17382
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/019.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 36.046,
+        "lcp_ms": 36.046,
+        "load_ms": 17.719,
+        "wall_ms": 50.095,
+        "lcp_area_px2": 19282
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/020.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 56.4,
+        "lcp_ms": 56.4,
+        "load_ms": 24.822,
+        "wall_ms": 74.211,
+        "lcp_area_px2": 21970
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/021.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 44.619,
+        "lcp_ms": 44.619,
+        "load_ms": 22.79,
+        "wall_ms": 56.902,
+        "lcp_area_px2": 23009
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/022.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 38.989,
+        "lcp_ms": 38.989,
+        "load_ms": 19.336,
+        "wall_ms": 51.569,
+        "lcp_area_px2": 25912
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/023.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 45.01,
+        "lcp_ms": 45.01,
+        "load_ms": 22.837,
+        "wall_ms": 58.634,
+        "lcp_area_px2": 27884
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/024.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 46.007,
+        "lcp_ms": 46.007,
+        "load_ms": 21.541,
+        "wall_ms": 61.068,
+        "lcp_area_px2": 27884
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/025.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 42.618,
+        "lcp_ms": 42.618,
+        "load_ms": 19.772,
+        "wall_ms": 58.124,
+        "lcp_area_px2": 27884
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/026.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 39.527,
+        "lcp_ms": 39.527,
+        "load_ms": 18.693,
+        "wall_ms": 51.741,
+        "lcp_area_px2": 27884
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/027.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 37.021,
+        "lcp_ms": 37.021,
+        "load_ms": 13.53,
+        "wall_ms": 52.691,
+        "lcp_area_px2": 18099
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/028.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 33.829,
+        "lcp_ms": 33.829,
+        "load_ms": 17.174,
+        "wall_ms": 43.545,
+        "lcp_area_px2": 20070
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/029.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28.921,
+        "lcp_ms": 28.921,
+        "load_ms": 13.785,
+        "wall_ms": 38.319,
+        "lcp_area_px2": 21970
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/030.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 27.56,
+        "lcp_ms": 27.56,
+        "load_ms": 13.019,
+        "wall_ms": 39.004,
+        "lcp_area_px2": 23941
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/031.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 37.225,
+        "lcp_ms": 37.225,
+        "load_ms": 16.264,
+        "wall_ms": 50.643,
+        "lcp_area_px2": 24909
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/032.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 36.663,
+        "lcp_ms": 36.663,
+        "load_ms": 15.628,
+        "wall_ms": 50.855,
+        "lcp_area_px2": 27884
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/033.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 39.386,
+        "lcp_ms": 39.386,
+        "load_ms": 16.08,
+        "wall_ms": 54.905,
+        "lcp_area_px2": 27884
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/034.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 40.766,
+        "lcp_ms": 40.766,
+        "load_ms": 14.855,
+        "wall_ms": 57.537,
+        "lcp_area_px2": 27884
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/035.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 43.258,
+        "lcp_ms": 43.258,
+        "load_ms": 18.869,
+        "wall_ms": 56.661,
+        "lcp_area_px2": 27884
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/036.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 50.607,
+        "lcp_ms": 50.607,
+        "load_ms": 22.286,
+        "wall_ms": 62.085,
+        "lcp_area_px2": 18099
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/037.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 34.627,
+        "lcp_ms": 34.627,
+        "load_ms": 16.774,
+        "wall_ms": 45.647,
+        "lcp_area_px2": 20070
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/038.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 33.478,
+        "lcp_ms": 33.478,
+        "load_ms": 13.779,
+        "wall_ms": 47.005,
+        "lcp_area_px2": 21970
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/039.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 41.61,
+        "lcp_ms": 41.61,
+        "load_ms": 17.752,
+        "wall_ms": 55.44,
+        "lcp_area_px2": 23941
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/040.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 46.527,
+        "lcp_ms": 46.527,
+        "load_ms": 20.094,
+        "wall_ms": 62.076,
+        "lcp_area_px2": 25912
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/041.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 38.573,
+        "lcp_ms": 38.573,
+        "load_ms": 16.265,
+        "wall_ms": 53.264,
+        "lcp_area_px2": 26808
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/042.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 34.293,
+        "lcp_ms": 34.293,
+        "load_ms": 15.208,
+        "wall_ms": 44.233,
+        "lcp_area_px2": 27884
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/043.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 40.543,
+        "lcp_ms": 40.543,
+        "load_ms": 16.918,
+        "wall_ms": 52.819,
+        "lcp_area_px2": 27884
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/044.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 32.765,
+        "lcp_ms": 32.765,
+        "load_ms": 15.825,
+        "wall_ms": 44.99,
+        "lcp_area_px2": 27884
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/045.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 39.091,
+        "lcp_ms": 39.091,
+        "load_ms": 16.845,
+        "wall_ms": 53.791,
+        "lcp_area_px2": 18099
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/046.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 47.766,
+        "lcp_ms": 47.766,
+        "load_ms": 23.61,
+        "wall_ms": 62.214,
+        "lcp_area_px2": 20070
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/047.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 40.254,
+        "lcp_ms": 40.254,
+        "load_ms": 17.539,
+        "wall_ms": 53.155,
+        "lcp_area_px2": 21970
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/048.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 44.823,
+        "lcp_ms": 44.823,
+        "load_ms": 14.868,
+        "wall_ms": 61.617,
+        "lcp_area_px2": 23941
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/049.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 32.493,
+        "lcp_ms": 32.493,
+        "load_ms": 18.877,
+        "wall_ms": 43.074,
+        "lcp_area_px2": 25912
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/050.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28.526,
+        "lcp_ms": 28.526,
+        "load_ms": 14.796,
+        "wall_ms": 40.018,
+        "lcp_area_px2": 27884
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/051.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 41.687,
+        "lcp_ms": 41.687,
+        "load_ms": 17.352,
+        "wall_ms": 55.377,
+        "lcp_area_px2": 26916
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/052.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 42.665,
+        "lcp_ms": 42.665,
+        "load_ms": 18.389,
+        "wall_ms": 58.651,
+        "lcp_area_px2": 27884
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/053.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 48.008,
+        "lcp_ms": 48.008,
+        "load_ms": 20.83,
+        "wall_ms": 63.627,
+        "lcp_area_px2": 27884
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/054.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 44.839,
+        "lcp_ms": 44.839,
+        "load_ms": 17.315,
+        "wall_ms": 61.053,
+        "lcp_area_px2": 18099
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/055.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 41.235,
+        "lcp_ms": 41.235,
+        "load_ms": 16.415,
+        "wall_ms": 55.314,
+        "lcp_area_px2": 20070
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/056.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 37.945,
+        "lcp_ms": 37.945,
+        "load_ms": 18.628,
+        "wall_ms": 50.657,
+        "lcp_area_px2": 21970
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/057.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 54.197,
+        "lcp_ms": 54.197,
+        "load_ms": 21.4,
+        "wall_ms": 66.734,
+        "lcp_area_px2": 23941
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/058.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 44.268,
+        "lcp_ms": 44.268,
+        "load_ms": 18.985,
+        "wall_ms": 57.465,
+        "lcp_area_px2": 25912
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/059.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 44.954,
+        "lcp_ms": 44.954,
+        "load_ms": 19.489,
+        "wall_ms": 58.741,
+        "lcp_area_px2": 27884
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/060.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 45.506,
+        "lcp_ms": 45.506,
+        "load_ms": 18.677,
+        "wall_ms": 60.798,
+        "lcp_area_px2": 27884
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/061.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 47.899,
+        "lcp_ms": 47.899,
+        "load_ms": 19.362,
+        "wall_ms": 63.08,
+        "lcp_area_px2": 26916
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/062.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 47.142,
+        "lcp_ms": 47.142,
+        "load_ms": 18.838,
+        "wall_ms": 62.757,
+        "lcp_area_px2": 27884
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/063.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 36.153,
+        "lcp_ms": 36.153,
+        "load_ms": 16.05,
+        "wall_ms": 45.641,
+        "lcp_area_px2": 18099
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/064.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 37.949,
+        "lcp_ms": 37.949,
+        "load_ms": 18.118,
+        "wall_ms": 49.191,
+        "lcp_area_px2": 20070
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/065.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 43.541,
+        "lcp_ms": 43.541,
+        "load_ms": 18.714,
+        "wall_ms": 56.421,
+        "lcp_area_px2": 21970
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/066.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 44.425,
+        "lcp_ms": 44.425,
+        "load_ms": 18.556,
+        "wall_ms": 59.217,
+        "lcp_area_px2": 23941
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/067.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 57.376,
+        "lcp_ms": 57.376,
+        "load_ms": 26.018,
+        "wall_ms": 69.764,
+        "lcp_area_px2": 25912
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/068.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 42.197,
+        "lcp_ms": 42.197,
+        "load_ms": 19.505,
+        "wall_ms": 54.142,
+        "lcp_area_px2": 27884
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/069.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 57.745,
+        "lcp_ms": 57.745,
+        "load_ms": 18.565,
+        "wall_ms": 78.719,
+        "lcp_area_px2": 27884
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/070.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 44.608,
+        "lcp_ms": 44.608,
+        "load_ms": 20.115,
+        "wall_ms": 56.457,
+        "lcp_area_px2": 27884
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/071.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 36.175,
+        "lcp_ms": 36.175,
+        "load_ms": 16.174,
+        "wall_ms": 46.21,
+        "lcp_area_px2": 26916
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/072.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28.257,
+        "lcp_ms": 28.257,
+        "load_ms": 13.357,
+        "wall_ms": 38.347,
+        "lcp_area_px2": 18099
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/073.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 42.285,
+        "lcp_ms": 42.285,
+        "load_ms": 16.783,
+        "wall_ms": 55.631,
+        "lcp_area_px2": 20070
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/074.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 45.766,
+        "lcp_ms": 45.766,
+        "load_ms": 17.424,
+        "wall_ms": 60.27,
+        "lcp_area_px2": 21970
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/075.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 48.248,
+        "lcp_ms": 48.248,
+        "load_ms": 18.108,
+        "wall_ms": 63.936,
+        "lcp_area_px2": 23941
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/076.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 44.5,
+        "lcp_ms": 44.5,
+        "load_ms": 17.796,
+        "wall_ms": 59.568,
+        "lcp_area_px2": 25912
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/077.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 37.026,
+        "lcp_ms": 37.026,
+        "load_ms": 18.547,
+        "wall_ms": 48,
+        "lcp_area_px2": 27884
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/078.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 37.103,
+        "lcp_ms": 37.103,
+        "load_ms": 16.602,
+        "wall_ms": 48.687,
+        "lcp_area_px2": 27884
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/079.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 38.715,
+        "lcp_ms": 38.715,
+        "load_ms": 17.107,
+        "wall_ms": 51.957,
+        "lcp_area_px2": 27884
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/080.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 40.572,
+        "lcp_ms": 40.572,
+        "load_ms": 17.21,
+        "wall_ms": 54.365,
+        "lcp_area_px2": 27884
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/081.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 38.67,
+        "lcp_ms": 38.67,
+        "load_ms": 17.562,
+        "wall_ms": 51.825,
+        "lcp_area_px2": 17382
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/082.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 46.393,
+        "lcp_ms": 46.393,
+        "load_ms": 20,
+        "wall_ms": 60.766,
+        "lcp_area_px2": 20070
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/083.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 45.213,
+        "lcp_ms": 45.213,
+        "load_ms": 19.307,
+        "wall_ms": 59.658,
+        "lcp_area_px2": 21970
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/084.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 32.085,
+        "lcp_ms": 32.085,
+        "load_ms": 16.235,
+        "wall_ms": 41.793,
+        "lcp_area_px2": 23941
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/085.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 31.267,
+        "lcp_ms": 31.267,
+        "load_ms": 13.596,
+        "wall_ms": 40.7,
+        "lcp_area_px2": 25912
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/086.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 36.053,
+        "lcp_ms": 36.053,
+        "load_ms": 14.747,
+        "wall_ms": 48.51,
+        "lcp_area_px2": 27884
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/087.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 40.193,
+        "lcp_ms": 40.193,
+        "load_ms": 18.207,
+        "wall_ms": 51.9,
+        "lcp_area_px2": 27884
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/088.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 40.014,
+        "lcp_ms": 40.014,
+        "load_ms": 16.048,
+        "wall_ms": 55.916,
+        "lcp_area_px2": 27884
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/089.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 50.58,
+        "lcp_ms": 50.58,
+        "load_ms": 23.58,
+        "wall_ms": 66.047,
+        "lcp_area_px2": 27884
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/090.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 43.551,
+        "lcp_ms": 43.551,
+        "load_ms": 17.102,
+        "wall_ms": 60.075,
+        "lcp_area_px2": 18099
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/091.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 37.604,
+        "lcp_ms": 37.604,
+        "load_ms": 17.855,
+        "wall_ms": 49.539,
+        "lcp_area_px2": 19282
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/092.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 37.67,
+        "lcp_ms": 37.67,
+        "load_ms": 17.173,
+        "wall_ms": 49.924,
+        "lcp_area_px2": 21970
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/093.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 37.879,
+        "lcp_ms": 37.879,
+        "load_ms": 18.227,
+        "wall_ms": 47.804,
+        "lcp_area_px2": 23941
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/094.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 43.854,
+        "lcp_ms": 43.854,
+        "load_ms": 15.955,
+        "wall_ms": 57.429,
+        "lcp_area_px2": 25912
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/095.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 41.849,
+        "lcp_ms": 41.849,
+        "load_ms": 18.391,
+        "wall_ms": 55.318,
+        "lcp_area_px2": 27884
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/096.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 41.163,
+        "lcp_ms": 41.163,
+        "load_ms": 16.872,
+        "wall_ms": 56.14,
+        "lcp_area_px2": 27884
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/097.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 48.272,
+        "lcp_ms": 48.272,
+        "load_ms": 17.604,
+        "wall_ms": 64.279,
+        "lcp_area_px2": 27884
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/098.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 41.074,
+        "lcp_ms": 41.074,
+        "load_ms": 17.972,
+        "wall_ms": 53.12,
+        "lcp_area_px2": 27884
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/099.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 43.871,
+        "lcp_ms": 43.871,
+        "load_ms": 16.741,
+        "wall_ms": 55.399,
+        "lcp_area_px2": 18099
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/100.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 41.286,
+        "lcp_ms": 41.286,
+        "load_ms": 17.673,
+        "wall_ms": 53.539,
+        "lcp_area_px2": 21647
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/101.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 42.756,
+        "lcp_ms": 42.756,
+        "load_ms": 17.279,
+        "wall_ms": 56.753,
+        "lcp_area_px2": 22830
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/102.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 47.272,
+        "lcp_ms": 47.272,
+        "load_ms": 19.052,
+        "wall_ms": 60.753,
+        "lcp_area_px2": 25805
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/103.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 50.869,
+        "lcp_ms": 50.869,
+        "load_ms": 20.765,
+        "wall_ms": 64.439,
+        "lcp_area_px2": 27919
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/104.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 51.983,
+        "lcp_ms": 51.983,
+        "load_ms": 19.653,
+        "wall_ms": 67.485,
+        "lcp_area_px2": 27919
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/105.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 36.101,
+        "lcp_ms": 36.101,
+        "load_ms": 16.207,
+        "wall_ms": 47.932,
+        "lcp_area_px2": 27919
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/106.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 45.39,
+        "lcp_ms": 45.39,
+        "load_ms": 21.375,
+        "wall_ms": 57.882,
+        "lcp_area_px2": 27919
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/107.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 53.128,
+        "lcp_ms": 53.128,
+        "load_ms": 24.73,
+        "wall_ms": 66.099,
+        "lcp_area_px2": 27919
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/108.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 36.24,
+        "lcp_ms": 36.24,
+        "load_ms": 15.014,
+        "wall_ms": 48.8,
+        "lcp_area_px2": 19533
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/109.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 41.162,
+        "lcp_ms": 41.162,
+        "load_ms": 16.474,
+        "wall_ms": 55.899,
+        "lcp_area_px2": 21647
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/110.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 40.833,
+        "lcp_ms": 40.833,
+        "load_ms": 20.525,
+        "wall_ms": 53.722,
+        "lcp_area_px2": 22830
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/111.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 35.826,
+        "lcp_ms": 35.826,
+        "load_ms": 14.827,
+        "wall_ms": 49.803,
+        "lcp_area_px2": 23941
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/112.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 42.322,
+        "lcp_ms": 42.322,
+        "load_ms": 18.836,
+        "wall_ms": 54.212,
+        "lcp_area_px2": 26916
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/113.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 40.043,
+        "lcp_ms": 40.043,
+        "load_ms": 18.397,
+        "wall_ms": 52.282,
+        "lcp_area_px2": 27023
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/114.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 45.425,
+        "lcp_ms": 45.425,
+        "load_ms": 20.065,
+        "wall_ms": 58.681,
+        "lcp_area_px2": 27023
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/115.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 46.24,
+        "lcp_ms": 46.24,
+        "load_ms": 18.758,
+        "wall_ms": 61.038,
+        "lcp_area_px2": 27023
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/116.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 51.406,
+        "lcp_ms": 51.406,
+        "load_ms": 20.584,
+        "wall_ms": 66.935,
+        "lcp_area_px2": 27023
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/117.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 55.306,
+        "lcp_ms": 55.306,
+        "load_ms": 20.826,
+        "wall_ms": 73.31,
+        "lcp_area_px2": 18816
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/118.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 63.196,
+        "lcp_ms": 63.196,
+        "load_ms": 22.235,
+        "wall_ms": 79.989,
+        "lcp_area_px2": 20859
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/119.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 50.631,
+        "lcp_ms": 50.631,
+        "load_ms": 20.201,
+        "wall_ms": 64.052,
+        "lcp_area_px2": 22830
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/120.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 42.881,
+        "lcp_ms": 42.881,
+        "load_ms": 22.909,
+        "wall_ms": 52.597,
+        "lcp_area_px2": 25805
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/121.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 44.073,
+        "lcp_ms": 44.073,
+        "load_ms": 21.437,
+        "wall_ms": 57.67,
+        "lcp_area_px2": 26916
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/122.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 52.413,
+        "lcp_ms": 52.413,
+        "load_ms": 18.452,
+        "wall_ms": 67.03,
+        "lcp_area_px2": 27919
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/123.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 49.305,
+        "lcp_ms": 49.305,
+        "load_ms": 19.84,
+        "wall_ms": 64.43,
+        "lcp_area_px2": 27919
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/124.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 47.86,
+        "lcp_ms": 47.86,
+        "load_ms": 19.99,
+        "wall_ms": 62.595,
+        "lcp_area_px2": 27919
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/125.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 47.758,
+        "lcp_ms": 47.758,
+        "load_ms": 17.203,
+        "wall_ms": 64.786,
+        "lcp_area_px2": 27919
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/126.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 43.048,
+        "lcp_ms": 43.048,
+        "load_ms": 20.727,
+        "wall_ms": 56.011,
+        "lcp_area_px2": 19533
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/127.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 49.563,
+        "lcp_ms": 49.563,
+        "load_ms": 23.903,
+        "wall_ms": 61.203,
+        "lcp_area_px2": 21647
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/128.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 48.519,
+        "lcp_ms": 48.519,
+        "load_ms": 19.238,
+        "wall_ms": 62.58,
+        "lcp_area_px2": 23690
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/129.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 74.523,
+        "lcp_ms": 74.523,
+        "load_ms": 28.898,
+        "wall_ms": 87.675,
+        "lcp_area_px2": 25805
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/130.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 67.054,
+        "lcp_ms": 67.054,
+        "load_ms": 26.435,
+        "wall_ms": 82.656,
+        "lcp_area_px2": 27919
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/131.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 56.852,
+        "lcp_ms": 56.852,
+        "load_ms": 22.108,
+        "wall_ms": 69.83,
+        "lcp_area_px2": 27023
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/132.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 51.424,
+        "lcp_ms": 51.424,
+        "load_ms": 16.112,
+        "wall_ms": 65.951,
+        "lcp_area_px2": 27919
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/133.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 37.864,
+        "lcp_ms": 37.864,
+        "load_ms": 18.266,
+        "wall_ms": 49.308,
+        "lcp_area_px2": 27919
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/134.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 33.547,
+        "lcp_ms": 33.547,
+        "load_ms": 15.142,
+        "wall_ms": 43.948,
+        "lcp_area_px2": 27919
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/135.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 44.537,
+        "lcp_ms": 44.537,
+        "load_ms": 19.63,
+        "wall_ms": 57.879,
+        "lcp_area_px2": 19533
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/136.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 46.531,
+        "lcp_ms": 46.531,
+        "load_ms": 19.641,
+        "wall_ms": 57.759,
+        "lcp_area_px2": 21647
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/137.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 54.968,
+        "lcp_ms": 54.968,
+        "load_ms": 18.972,
+        "wall_ms": 69.358,
+        "lcp_area_px2": 23690
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/138.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 61.74,
+        "lcp_ms": 61.74,
+        "load_ms": 22.958,
+        "wall_ms": 74.174,
+        "lcp_area_px2": 25805
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/139.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 45.506,
+        "lcp_ms": 45.506,
+        "load_ms": 16.089,
+        "wall_ms": 59.591,
+        "lcp_area_px2": 27919
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/140.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 37.537,
+        "lcp_ms": 37.537,
+        "load_ms": 15.726,
+        "wall_ms": 50.319,
+        "lcp_area_px2": 27919
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/141.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 46.175,
+        "lcp_ms": 46.175,
+        "load_ms": 23.328,
+        "wall_ms": 56.229,
+        "lcp_area_px2": 27023
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/142.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 42.762,
+        "lcp_ms": 42.762,
+        "load_ms": 16.652,
+        "wall_ms": 56.241,
+        "lcp_area_px2": 27919
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/143.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 45.151,
+        "lcp_ms": 45.151,
+        "load_ms": 18.12,
+        "wall_ms": 60.146,
+        "lcp_area_px2": 27919
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/144.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 47.657,
+        "lcp_ms": 47.657,
+        "load_ms": 20.022,
+        "wall_ms": 61.683,
+        "lcp_area_px2": 19533
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/145.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 51.495,
+        "lcp_ms": 51.495,
+        "load_ms": 19.611,
+        "wall_ms": 67.13,
+        "lcp_area_px2": 21647
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/146.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 45.006,
+        "lcp_ms": 45.006,
+        "load_ms": 18.599,
+        "wall_ms": 59.713,
+        "lcp_area_px2": 23690
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/147.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 31.254,
+        "lcp_ms": 31.254,
+        "load_ms": 14.79,
+        "wall_ms": 40.761,
+        "lcp_area_px2": 25805
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/148.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 43.392,
+        "lcp_ms": 43.392,
+        "load_ms": 20.435,
+        "wall_ms": 55.355,
+        "lcp_area_px2": 27919
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/149.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 46.809,
+        "lcp_ms": 46.809,
+        "load_ms": 20.599,
+        "wall_ms": 60.317,
+        "lcp_area_px2": 27919
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/150.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 46.72,
+        "lcp_ms": 46.72,
+        "load_ms": 19.602,
+        "wall_ms": 62.098,
+        "lcp_area_px2": 27919
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/151.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 43.449,
+        "lcp_ms": 43.449,
+        "load_ms": 17.913,
+        "wall_ms": 57.238,
+        "lcp_area_px2": 27023
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/152.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 36.539,
+        "lcp_ms": 36.539,
+        "load_ms": 16.725,
+        "wall_ms": 48.617,
+        "lcp_area_px2": 27919
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/153.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 32.923,
+        "lcp_ms": 32.923,
+        "load_ms": 12.77,
+        "wall_ms": 45.914,
+        "lcp_area_px2": 19533
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/154.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 25.492,
+        "lcp_ms": 25.492,
+        "load_ms": 11.618,
+        "wall_ms": 34.636,
+        "lcp_area_px2": 21647
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/155.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 27.293,
+        "lcp_ms": 27.293,
+        "load_ms": 13.567,
+        "wall_ms": 37.722,
+        "lcp_area_px2": 23690
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/156.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 30.811,
+        "lcp_ms": 30.811,
+        "load_ms": 15.558,
+        "wall_ms": 40.983,
+        "lcp_area_px2": 25805
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/157.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 38.453,
+        "lcp_ms": 38.453,
+        "load_ms": 13.112,
+        "wall_ms": 52.379,
+        "lcp_area_px2": 27919
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/158.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 48.084,
+        "lcp_ms": 48.084,
+        "load_ms": 18.635,
+        "wall_ms": 63.133,
+        "lcp_area_px2": 27919
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/159.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 50.194,
+        "lcp_ms": 50.194,
+        "load_ms": 18.161,
+        "wall_ms": 65.935,
+        "lcp_area_px2": 27919
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/160.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 47.238,
+        "lcp_ms": 47.238,
+        "load_ms": 16.404,
+        "wall_ms": 61.73,
+        "lcp_area_px2": 27919
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/161.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 34.896,
+        "lcp_ms": 34.896,
+        "load_ms": 16.36,
+        "wall_ms": 45.32,
+        "lcp_area_px2": 27023
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/162.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 34.534,
+        "lcp_ms": 34.534,
+        "load_ms": 13.316,
+        "wall_ms": 46.125,
+        "lcp_area_px2": 19533
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/163.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 40.181,
+        "lcp_ms": 40.181,
+        "load_ms": 17.988,
+        "wall_ms": 50.807,
+        "lcp_area_px2": 21647
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/164.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 36.806,
+        "lcp_ms": 36.806,
+        "load_ms": 17.58,
+        "wall_ms": 46.902,
+        "lcp_area_px2": 23690
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/165.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 46.816,
+        "lcp_ms": 46.816,
+        "load_ms": 20.198,
+        "wall_ms": 61.73,
+        "lcp_area_px2": 25805
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/166.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 44.723,
+        "lcp_ms": 44.723,
+        "load_ms": 17.532,
+        "wall_ms": 60.31,
+        "lcp_area_px2": 27919
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/167.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 48.196,
+        "lcp_ms": 48.196,
+        "load_ms": 19.765,
+        "wall_ms": 65.091,
+        "lcp_area_px2": 27919
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/168.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 37,
+        "lcp_ms": 37,
+        "load_ms": 16.764,
+        "wall_ms": 49.944,
+        "lcp_area_px2": 27919
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/169.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 36.496,
+        "lcp_ms": 36.496,
+        "load_ms": 16.474,
+        "wall_ms": 49.629,
+        "lcp_area_px2": 27919
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/170.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 41.533,
+        "lcp_ms": 41.533,
+        "load_ms": 17.481,
+        "wall_ms": 55.884,
+        "lcp_area_px2": 27919
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/171.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 38.844,
+        "lcp_ms": 38.844,
+        "load_ms": 16.97,
+        "wall_ms": 51.919,
+        "lcp_area_px2": 18816
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/172.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 36.228,
+        "lcp_ms": 36.228,
+        "load_ms": 14.297,
+        "wall_ms": 49.667,
+        "lcp_area_px2": 21647
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/173.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 47.274,
+        "lcp_ms": 47.274,
+        "load_ms": 19.867,
+        "wall_ms": 62.356,
+        "lcp_area_px2": 23690
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/174.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 60.388,
+        "lcp_ms": 60.388,
+        "load_ms": 27.922,
+        "wall_ms": 77.839,
+        "lcp_area_px2": 25805
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/175.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 60.23,
+        "lcp_ms": 60.23,
+        "load_ms": 30.358,
+        "wall_ms": 76.351,
+        "lcp_area_px2": 27919
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/176.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 37.096,
+        "lcp_ms": 37.096,
+        "load_ms": 14.838,
+        "wall_ms": 51.477,
+        "lcp_area_px2": 27919
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/177.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 43.061,
+        "lcp_ms": 43.061,
+        "load_ms": 18.979,
+        "wall_ms": 58.103,
+        "lcp_area_px2": 27919
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/178.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 42.363,
+        "lcp_ms": 42.363,
+        "load_ms": 17.929,
+        "wall_ms": 57.253,
+        "lcp_area_px2": 27919
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/179.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 39.285,
+        "lcp_ms": 39.285,
+        "load_ms": 16.377,
+        "wall_ms": 56.424,
+        "lcp_area_px2": 27919
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/180.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 38.159,
+        "lcp_ms": 38.159,
+        "load_ms": 15.831,
+        "wall_ms": 52.469,
+        "lcp_area_px2": 19533
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/181.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 43.367,
+        "lcp_ms": 43.367,
+        "load_ms": 15.553,
+        "wall_ms": 58.454,
+        "lcp_area_px2": 20859
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/182.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 32.385,
+        "lcp_ms": 32.385,
+        "load_ms": 17.101,
+        "wall_ms": 43.347,
+        "lcp_area_px2": 23690
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/183.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 31.623,
+        "lcp_ms": 31.623,
+        "load_ms": 14.379,
+        "wall_ms": 42.81,
+        "lcp_area_px2": 25805
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/184.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 34.478,
+        "lcp_ms": 34.478,
+        "load_ms": 15.21,
+        "wall_ms": 46.381,
+        "lcp_area_px2": 27919
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/185.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 34.756,
+        "lcp_ms": 34.756,
+        "load_ms": 15.321,
+        "wall_ms": 48.14,
+        "lcp_area_px2": 27919
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/186.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 38.158,
+        "lcp_ms": 38.158,
+        "load_ms": 15.738,
+        "wall_ms": 51.931,
+        "lcp_area_px2": 27919
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/187.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 37.758,
+        "lcp_ms": 37.758,
+        "load_ms": 15.542,
+        "wall_ms": 52.2,
+        "lcp_area_px2": 27919
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/188.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 40.047,
+        "lcp_ms": 40.047,
+        "load_ms": 16.458,
+        "wall_ms": 55.406,
+        "lcp_area_px2": 27919
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/189.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 31.653,
+        "lcp_ms": 31.653,
+        "load_ms": 14.184,
+        "wall_ms": 42.569,
+        "lcp_area_px2": 19533
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/190.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 34.913,
+        "lcp_ms": 34.913,
+        "load_ms": 16.92,
+        "wall_ms": 45.769,
+        "lcp_area_px2": 21647
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/191.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 32.579,
+        "lcp_ms": 32.579,
+        "load_ms": 15.132,
+        "wall_ms": 44.546,
+        "lcp_area_px2": 22830
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/192.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 36.693,
+        "lcp_ms": 36.693,
+        "load_ms": 15.597,
+        "wall_ms": 49.544,
+        "lcp_area_px2": 25805
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/193.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 38.772,
+        "lcp_ms": 38.772,
+        "load_ms": 15.134,
+        "wall_ms": 53.453,
+        "lcp_area_px2": 27919
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/194.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 42.99,
+        "lcp_ms": 42.99,
+        "load_ms": 18.339,
+        "wall_ms": 55.24,
+        "lcp_area_px2": 27919
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/195.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 43.564,
+        "lcp_ms": 43.564,
+        "load_ms": 14.422,
+        "wall_ms": 60.593,
+        "lcp_area_px2": 27919
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/196.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 33.304,
+        "lcp_ms": 33.304,
+        "load_ms": 17.263,
+        "wall_ms": 43.969,
+        "lcp_area_px2": 27919
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/197.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 32.742,
+        "lcp_ms": 32.742,
+        "load_ms": 16.184,
+        "wall_ms": 44.063,
+        "lcp_area_px2": 27919
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/198.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 36.812,
+        "lcp_ms": 36.812,
+        "load_ms": 15.587,
+        "wall_ms": 50.028,
+        "lcp_area_px2": 19533
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/199.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 36.136,
+        "lcp_ms": 36.136,
+        "load_ms": 16.003,
+        "wall_ms": 49.475,
+        "lcp_area_px2": 21647
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/200.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 45.366,
+        "lcp_ms": 45.366,
+        "load_ms": 17.293,
+        "wall_ms": 58.669,
+        "lcp_area_px2": 24550
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/201.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 42.632,
+        "lcp_ms": 42.632,
+        "load_ms": 15.874,
+        "wall_ms": 57.425,
+        "lcp_area_px2": 25805
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/202.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 46.575,
+        "lcp_ms": 46.575,
+        "load_ms": 18.983,
+        "wall_ms": 63.045,
+        "lcp_area_px2": 26844
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/203.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 32.592,
+        "lcp_ms": 32.592,
+        "load_ms": 16.854,
+        "wall_ms": 42.473,
+        "lcp_area_px2": 26844
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/204.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 38.98,
+        "lcp_ms": 38.98,
+        "load_ms": 15.561,
+        "wall_ms": 50.072,
+        "lcp_area_px2": 26844
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/205.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 38.147,
+        "lcp_ms": 38.147,
+        "load_ms": 17.824,
+        "wall_ms": 49.407,
+        "lcp_area_px2": 26844
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/206.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 29.096,
+        "lcp_ms": 29.096,
+        "load_ms": 13.153,
+        "wall_ms": 40.912,
+        "lcp_area_px2": 26844
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/207.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 40.7,
+        "lcp_ms": 40.7,
+        "load_ms": 16.963,
+        "wall_ms": 54.888,
+        "lcp_area_px2": 20250
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/208.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 41.528,
+        "lcp_ms": 41.528,
+        "load_ms": 16.888,
+        "wall_ms": 56.785,
+        "lcp_area_px2": 22436
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/209.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 39.243,
+        "lcp_ms": 39.243,
+        "load_ms": 15.207,
+        "wall_ms": 54.64,
+        "lcp_area_px2": 24550
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/210.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 31.927,
+        "lcp_ms": 31.927,
+        "load_ms": 15.007,
+        "wall_ms": 43.682,
+        "lcp_area_px2": 25805
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/211.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 29.915,
+        "lcp_ms": 29.915,
+        "load_ms": 15.021,
+        "wall_ms": 39.058,
+        "lcp_area_px2": 26916
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/212.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 31.567,
+        "lcp_ms": 31.567,
+        "load_ms": 14.773,
+        "wall_ms": 42.082,
+        "lcp_area_px2": 27919
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/213.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 34.606,
+        "lcp_ms": 34.606,
+        "load_ms": 13.476,
+        "wall_ms": 48.196,
+        "lcp_area_px2": 27919
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/214.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 40.169,
+        "lcp_ms": 40.169,
+        "load_ms": 14.671,
+        "wall_ms": 54.094,
+        "lcp_area_px2": 27919
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/215.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 38.885,
+        "lcp_ms": 38.885,
+        "load_ms": 15.736,
+        "wall_ms": 53.413,
+        "lcp_area_px2": 27919
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/216.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 40.022,
+        "lcp_ms": 40.022,
+        "load_ms": 16.935,
+        "wall_ms": 54.933,
+        "lcp_area_px2": 19533
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/217.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 33.743,
+        "lcp_ms": 33.743,
+        "load_ms": 17.986,
+        "wall_ms": 44.635,
+        "lcp_area_px2": 21647
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/218.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 30.399,
+        "lcp_ms": 30.399,
+        "load_ms": 15.719,
+        "wall_ms": 41.902,
+        "lcp_area_px2": 23690
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/219.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 34.955,
+        "lcp_ms": 34.955,
+        "load_ms": 15.394,
+        "wall_ms": 47.102,
+        "lcp_area_px2": 25805
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/220.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 38.218,
+        "lcp_ms": 38.218,
+        "load_ms": 17.323,
+        "wall_ms": 51.895,
+        "lcp_area_px2": 26844
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/221.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 38.829,
+        "lcp_ms": 38.829,
+        "load_ms": 14.372,
+        "wall_ms": 52.267,
+        "lcp_area_px2": 27919
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/222.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 40.379,
+        "lcp_ms": 40.379,
+        "load_ms": 15.332,
+        "wall_ms": 55.093,
+        "lcp_area_px2": 26844
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/223.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 40.096,
+        "lcp_ms": 40.096,
+        "load_ms": 15.588,
+        "wall_ms": 55.452,
+        "lcp_area_px2": 26844
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/224.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 34.965,
+        "lcp_ms": 34.965,
+        "load_ms": 14.601,
+        "wall_ms": 46.568,
+        "lcp_area_px2": 26844
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/225.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 32.278,
+        "lcp_ms": 32.278,
+        "load_ms": 14.655,
+        "wall_ms": 43.188,
+        "lcp_area_px2": 20250
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/226.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 33.67,
+        "lcp_ms": 33.67,
+        "load_ms": 13.013,
+        "wall_ms": 45.88,
+        "lcp_area_px2": 22436
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/227.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 30.663,
+        "lcp_ms": 30.663,
+        "load_ms": 13.384,
+        "wall_ms": 43.429,
+        "lcp_area_px2": 24550
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/228.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 32.593,
+        "lcp_ms": 32.593,
+        "load_ms": 14.746,
+        "wall_ms": 45.445,
+        "lcp_area_px2": 26737
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/229.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 36.987,
+        "lcp_ms": 36.987,
+        "load_ms": 14.599,
+        "wall_ms": 51.831,
+        "lcp_area_px2": 26844
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/230.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 34.737,
+        "lcp_ms": 34.737,
+        "load_ms": 13.977,
+        "wall_ms": 49.783,
+        "lcp_area_px2": 26844
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/231.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 40.56,
+        "lcp_ms": 40.56,
+        "load_ms": 19.553,
+        "wall_ms": 53.205,
+        "lcp_area_px2": 27919
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/232.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 37.644,
+        "lcp_ms": 37.644,
+        "load_ms": 16.422,
+        "wall_ms": 50.596,
+        "lcp_area_px2": 26844
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/233.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 39.22,
+        "lcp_ms": 39.22,
+        "load_ms": 17.852,
+        "wall_ms": 52.657,
+        "lcp_area_px2": 26844
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/234.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 43.707,
+        "lcp_ms": 43.707,
+        "load_ms": 17.84,
+        "wall_ms": 57.726,
+        "lcp_area_px2": 20250
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/235.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 41.967,
+        "lcp_ms": 41.967,
+        "load_ms": 17.026,
+        "wall_ms": 55.71,
+        "lcp_area_px2": 22436
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/236.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 45.177,
+        "lcp_ms": 45.177,
+        "load_ms": 17.956,
+        "wall_ms": 61.2,
+        "lcp_area_px2": 24550
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/237.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 58.621,
+        "lcp_ms": 58.621,
+        "load_ms": 21.779,
+        "wall_ms": 75.935,
+        "lcp_area_px2": 26737
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/238.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 40.384,
+        "lcp_ms": 40.384,
+        "load_ms": 19.453,
+        "wall_ms": 54.421,
+        "lcp_area_px2": 26844
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/239.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 32.638,
+        "lcp_ms": 32.638,
+        "load_ms": 17.934,
+        "wall_ms": 42.719,
+        "lcp_area_px2": 26844
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/240.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 45.513,
+        "lcp_ms": 45.513,
+        "load_ms": 14.404,
+        "wall_ms": 59.577,
+        "lcp_area_px2": 26844
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/241.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 44.31,
+        "lcp_ms": 44.31,
+        "load_ms": 20.819,
+        "wall_ms": 57.815,
+        "lcp_area_px2": 27919
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/242.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 41.965,
+        "lcp_ms": 41.965,
+        "load_ms": 15.371,
+        "wall_ms": 56.581,
+        "lcp_area_px2": 26844
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/243.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 40.123,
+        "lcp_ms": 40.123,
+        "load_ms": 19.085,
+        "wall_ms": 52.111,
+        "lcp_area_px2": 20250
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/244.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 31.418,
+        "lcp_ms": 31.418,
+        "load_ms": 13.988,
+        "wall_ms": 43.833,
+        "lcp_area_px2": 22436
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/245.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 31.876,
+        "lcp_ms": 31.876,
+        "load_ms": 15.029,
+        "wall_ms": 43.186,
+        "lcp_area_px2": 24550
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/246.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 33.112,
+        "lcp_ms": 33.112,
+        "load_ms": 14.912,
+        "wall_ms": 44.072,
+        "lcp_area_px2": 26737
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/247.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 37.661,
+        "lcp_ms": 37.661,
+        "load_ms": 16.62,
+        "wall_ms": 50.594,
+        "lcp_area_px2": 26844
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/248.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 43.266,
+        "lcp_ms": 43.266,
+        "load_ms": 17.833,
+        "wall_ms": 57.863,
+        "lcp_area_px2": 26844
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/249.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 42.645,
+        "lcp_ms": 42.645,
+        "load_ms": 19.309,
+        "wall_ms": 54.361,
+        "lcp_area_px2": 26844
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/250.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 49.216,
+        "lcp_ms": 49.216,
+        "load_ms": 23.618,
+        "wall_ms": 65.212,
+        "lcp_area_px2": 26844
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/251.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 48.341,
+        "lcp_ms": 48.341,
+        "load_ms": 17.688,
+        "wall_ms": 65.629,
+        "lcp_area_px2": 27919
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/252.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 40.675,
+        "lcp_ms": 40.675,
+        "load_ms": 17.555,
+        "wall_ms": 53.465,
+        "lcp_area_px2": 20250
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/253.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 43.742,
+        "lcp_ms": 43.742,
+        "load_ms": 18.991,
+        "wall_ms": 57.075,
+        "lcp_area_px2": 22436
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/254.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 40.917,
+        "lcp_ms": 40.917,
+        "load_ms": 18.654,
+        "wall_ms": 54.391,
+        "lcp_area_px2": 24550
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/255.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 43.397,
+        "lcp_ms": 43.397,
+        "load_ms": 19.213,
+        "wall_ms": 57.67,
+        "lcp_area_px2": 26737
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/256.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 45.298,
+        "lcp_ms": 45.298,
+        "load_ms": 17.955,
+        "wall_ms": 60.208,
+        "lcp_area_px2": 26844
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/257.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 44.535,
+        "lcp_ms": 44.535,
+        "load_ms": 17.838,
+        "wall_ms": 63.371,
+        "lcp_area_px2": 26844
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/258.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 50.107,
+        "lcp_ms": 50.107,
+        "load_ms": 19.186,
+        "wall_ms": 67.037,
+        "lcp_area_px2": 26844
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/259.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 40.866,
+        "lcp_ms": 40.866,
+        "load_ms": 19.605,
+        "wall_ms": 52.968,
+        "lcp_area_px2": 26844
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/260.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 40.498,
+        "lcp_ms": 40.498,
+        "load_ms": 16.87,
+        "wall_ms": 53.592,
+        "lcp_area_px2": 26844
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/261.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 46.598,
+        "lcp_ms": 46.598,
+        "load_ms": 22.111,
+        "wall_ms": 60.952,
+        "lcp_area_px2": 19533
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/262.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 46.599,
+        "lcp_ms": 46.599,
+        "load_ms": 20.744,
+        "wall_ms": 61.974,
+        "lcp_area_px2": 22436
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/263.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 38.654,
+        "lcp_ms": 38.654,
+        "load_ms": 15.487,
+        "wall_ms": 51.314,
+        "lcp_area_px2": 24550
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/264.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 42.303,
+        "lcp_ms": 42.303,
+        "load_ms": 17.036,
+        "wall_ms": 57.479,
+        "lcp_area_px2": 26737
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/265.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 50.874,
+        "lcp_ms": 50.874,
+        "load_ms": 20.276,
+        "wall_ms": 68.117,
+        "lcp_area_px2": 26844
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/266.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 44.526,
+        "lcp_ms": 44.526,
+        "load_ms": 19.15,
+        "wall_ms": 59.78,
+        "lcp_area_px2": 26844
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/267.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 43.41,
+        "lcp_ms": 43.41,
+        "load_ms": 20.146,
+        "wall_ms": 55.839,
+        "lcp_area_px2": 26844
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/268.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 42.841,
+        "lcp_ms": 42.841,
+        "load_ms": 18.034,
+        "wall_ms": 56.519,
+        "lcp_area_px2": 26844
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/269.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 38.376,
+        "lcp_ms": 38.376,
+        "load_ms": 17.024,
+        "wall_ms": 52.619,
+        "lcp_area_px2": 26844
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/270.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 41.607,
+        "lcp_ms": 41.607,
+        "load_ms": 15.889,
+        "wall_ms": 55.197,
+        "lcp_area_px2": 20250
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/271.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 39.336,
+        "lcp_ms": 39.336,
+        "load_ms": 16.751,
+        "wall_ms": 53.405,
+        "lcp_area_px2": 21647
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/272.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 54.94,
+        "lcp_ms": 54.94,
+        "load_ms": 19.533,
+        "wall_ms": 71.133,
+        "lcp_area_px2": 24550
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/273.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 40.015,
+        "lcp_ms": 40.015,
+        "load_ms": 19.035,
+        "wall_ms": 52.123,
+        "lcp_area_px2": 26737
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/274.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 48.145,
+        "lcp_ms": 48.145,
+        "load_ms": 20.847,
+        "wall_ms": 61.526,
+        "lcp_area_px2": 26844
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/275.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 46.584,
+        "lcp_ms": 46.584,
+        "load_ms": 20.117,
+        "wall_ms": 60.553,
+        "lcp_area_px2": 26844
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/276.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 48.045,
+        "lcp_ms": 48.045,
+        "load_ms": 20.943,
+        "wall_ms": 62.418,
+        "lcp_area_px2": 26844
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/277.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 48.462,
+        "lcp_ms": 48.462,
+        "load_ms": 21.194,
+        "wall_ms": 63.557,
+        "lcp_area_px2": 26844
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/278.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 50.868,
+        "lcp_ms": 50.868,
+        "load_ms": 21.02,
+        "wall_ms": 68.575,
+        "lcp_area_px2": 26844
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/279.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 47.526,
+        "lcp_ms": 47.526,
+        "load_ms": 18.762,
+        "wall_ms": 64.399,
+        "lcp_area_px2": 20250
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/280.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 39.247,
+        "lcp_ms": 39.247,
+        "load_ms": 17.663,
+        "wall_ms": 51.785,
+        "lcp_area_px2": 22436
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/281.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 40.583,
+        "lcp_ms": 40.583,
+        "load_ms": 18.115,
+        "wall_ms": 54.13,
+        "lcp_area_px2": 23690
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/282.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 39.817,
+        "lcp_ms": 39.817,
+        "load_ms": 18.327,
+        "wall_ms": 53.671,
+        "lcp_area_px2": 26737
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/283.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 40.912,
+        "lcp_ms": 40.912,
+        "load_ms": 16.346,
+        "wall_ms": 52.962,
+        "lcp_area_px2": 26844
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/284.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 32.221,
+        "lcp_ms": 32.221,
+        "load_ms": 12.207,
+        "wall_ms": 44.051,
+        "lcp_area_px2": 26844
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/285.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 41.392,
+        "lcp_ms": 41.392,
+        "load_ms": 15.974,
+        "wall_ms": 54.753,
+        "lcp_area_px2": 26844
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/286.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 44.396,
+        "lcp_ms": 44.396,
+        "load_ms": 14.857,
+        "wall_ms": 61.75,
+        "lcp_area_px2": 26844
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/287.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 33.87,
+        "lcp_ms": 33.87,
+        "load_ms": 16.399,
+        "wall_ms": 46.643,
+        "lcp_area_px2": 26844
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/288.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 33.596,
+        "lcp_ms": 33.596,
+        "load_ms": 15.304,
+        "wall_ms": 45.018,
+        "lcp_area_px2": 20250
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/289.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 32.103,
+        "lcp_ms": 32.103,
+        "load_ms": 15.427,
+        "wall_ms": 44.177,
+        "lcp_area_px2": 22436
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/290.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 33.082,
+        "lcp_ms": 33.082,
+        "load_ms": 14.615,
+        "wall_ms": 46.331,
+        "lcp_area_px2": 24550
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/291.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 33.901,
+        "lcp_ms": 33.901,
+        "load_ms": 14.042,
+        "wall_ms": 47.206,
+        "lcp_area_px2": 25805
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/292.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 33.59,
+        "lcp_ms": 33.59,
+        "load_ms": 14.069,
+        "wall_ms": 45.407,
+        "lcp_area_px2": 26844
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/293.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 36.213,
+        "lcp_ms": 36.213,
+        "load_ms": 13.555,
+        "wall_ms": 51.6,
+        "lcp_area_px2": 26844
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/294.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 31.621,
+        "lcp_ms": 31.621,
+        "load_ms": 15.979,
+        "wall_ms": 42.125,
+        "lcp_area_px2": 26844
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/295.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 30.324,
+        "lcp_ms": 30.324,
+        "load_ms": 13.449,
+        "wall_ms": 42.135,
+        "lcp_area_px2": 26844
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/296.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 33.306,
+        "lcp_ms": 33.306,
+        "load_ms": 14.581,
+        "wall_ms": 46.331,
+        "lcp_area_px2": 26844
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/297.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 35.543,
+        "lcp_ms": 35.543,
+        "load_ms": 15.285,
+        "wall_ms": 48.701,
+        "lcp_area_px2": 20250
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/298.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 34.438,
+        "lcp_ms": 34.438,
+        "load_ms": 14.215,
+        "wall_ms": 47.176,
+        "lcp_area_px2": 22436
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/299.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 34.704,
+        "lcp_ms": 34.704,
+        "load_ms": 14.072,
+        "wall_ms": 48.532,
+        "lcp_area_px2": 24550
+      }
+    ]
+  },
+  "chrome": {
+    "measured": true,
+    "reason": "",
+    "binary": "/home/user/aux-engine/.corpora/oracles/chrome-for-testing/160.0.8195.7/chrome-linux64/chrome",
+    "pages_total": 300,
+    "pages_succeeded": 300,
+    "pages_failed": 0,
+    "metrics": {
+      "first_paint": {
+        "count": 300,
+        "median_ms": 24,
+        "mean_ms": 25.4,
+        "p95_ms": 36
+      },
+      "lcp": {
+        "count": 300,
+        "median_ms": 24,
+        "mean_ms": 25.4,
+        "p95_ms": 36
+      },
+      "load": {
+        "count": 300,
+        "median_ms": 13.7,
+        "mean_ms": 14.558,
+        "p95_ms": 21
+      },
+      "wall": {
+        "count": 300,
+        "median_ms": 73,
+        "mean_ms": 74.573,
+        "p95_ms": 96
+      }
+    },
+    "total_cpu_ms": 25000,
+    "peak_rss_mb": 1511.77,
+    "cpu_measurement": "ps process-tree cumulative user+sys CPU TIME (20 ms sampling)",
+    "memory_measurement": "ps process-tree RSS sum peak (20 ms sampling)",
+    "pages": [
+      {
+        "url": "http://127.0.0.1:34101/p/000.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 80,
+        "lcp_ms": 80,
+        "load_ms": 49.2,
+        "wall_ms": 117,
+        "lcp_area_px2": 11790
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/001.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 48,
+        "lcp_ms": 48,
+        "load_ms": 18,
+        "wall_ms": 93,
+        "lcp_area_px2": 13140
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/002.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 40,
+        "lcp_ms": 40,
+        "load_ms": 17.8,
+        "wall_ms": 134,
+        "lcp_area_px2": 14472
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/003.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 13.6,
+        "wall_ms": 74,
+        "lcp_area_px2": 15804
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/004.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 15.3,
+        "wall_ms": 94,
+        "lcp_area_px2": 17154
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/005.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 16.5,
+        "wall_ms": 93,
+        "lcp_area_px2": 18504
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/006.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 20.4,
+        "wall_ms": 96,
+        "lcp_area_px2": 19836
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/007.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 15.8,
+        "wall_ms": 94,
+        "lcp_area_px2": 21186
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/008.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 16.6,
+        "wall_ms": 96,
+        "lcp_area_px2": 47080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/009.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 80,
+        "lcp_ms": 80,
+        "load_ms": 64,
+        "wall_ms": 278,
+        "lcp_area_px2": 11790
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/010.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 16.4,
+        "wall_ms": 77,
+        "lcp_area_px2": 14904
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/011.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 32,
+        "lcp_ms": 32,
+        "load_ms": 15.6,
+        "wall_ms": 80,
+        "lcp_area_px2": 16128
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/012.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 17.6,
+        "wall_ms": 93,
+        "lcp_area_px2": 17892
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/013.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 12.9,
+        "wall_ms": 74,
+        "lcp_area_px2": 19404
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/014.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 14.4,
+        "wall_ms": 73,
+        "lcp_area_px2": 20898
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/015.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 14,
+        "wall_ms": 74,
+        "lcp_area_px2": 22410
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/016.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 12.2,
+        "wall_ms": 76,
+        "lcp_area_px2": 49800
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/017.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 16.3,
+        "wall_ms": 93,
+        "lcp_area_px2": 49800
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/018.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 15.5,
+        "wall_ms": 93,
+        "lcp_area_px2": 13392
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/019.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 11.6,
+        "wall_ms": 73,
+        "lcp_area_px2": 14904
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/020.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 14.7,
+        "wall_ms": 71,
+        "lcp_area_px2": 16380
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/021.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 11.4,
+        "wall_ms": 60,
+        "lcp_area_px2": 17892
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/022.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 15.5,
+        "wall_ms": 77,
+        "lcp_area_px2": 19404
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/023.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 32,
+        "lcp_ms": 32,
+        "load_ms": 13.1,
+        "wall_ms": 74,
+        "lcp_area_px2": 20898
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/024.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 11.9,
+        "wall_ms": 73,
+        "lcp_area_px2": 22410
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/025.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 11.7,
+        "wall_ms": 76,
+        "lcp_area_px2": 49800
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/026.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 12.4,
+        "wall_ms": 74,
+        "lcp_area_px2": 49800
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/027.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 12.6,
+        "wall_ms": 73,
+        "lcp_area_px2": 13392
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/028.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 12.3,
+        "wall_ms": 75,
+        "lcp_area_px2": 14904
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/029.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 32,
+        "lcp_ms": 32,
+        "load_ms": 15,
+        "wall_ms": 76,
+        "lcp_area_px2": 16380
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/030.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 40,
+        "lcp_ms": 40,
+        "load_ms": 25.1,
+        "wall_ms": 114,
+        "lcp_area_px2": 17892
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/031.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 32,
+        "lcp_ms": 32,
+        "load_ms": 13.8,
+        "wall_ms": 75,
+        "lcp_area_px2": 19404
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/032.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 13.9,
+        "wall_ms": 94,
+        "lcp_area_px2": 20898
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/033.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 13.2,
+        "wall_ms": 76,
+        "lcp_area_px2": 22410
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/034.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 32,
+        "lcp_ms": 32,
+        "load_ms": 13.3,
+        "wall_ms": 73,
+        "lcp_area_px2": 49800
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/035.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 15.6,
+        "wall_ms": 75,
+        "lcp_area_px2": 49800
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/036.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 32,
+        "lcp_ms": 32,
+        "load_ms": 23.9,
+        "wall_ms": 94,
+        "lcp_area_px2": 13392
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/037.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 14.8,
+        "wall_ms": 74,
+        "lcp_area_px2": 14904
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/038.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 13.7,
+        "wall_ms": 75,
+        "lcp_area_px2": 16380
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/039.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 14.7,
+        "wall_ms": 74,
+        "lcp_area_px2": 17892
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/040.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 16.5,
+        "wall_ms": 74,
+        "lcp_area_px2": 19404
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/041.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 32,
+        "lcp_ms": 32,
+        "load_ms": 15.9,
+        "wall_ms": 116,
+        "lcp_area_px2": 20898
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/042.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 32,
+        "lcp_ms": 32,
+        "load_ms": 17.2,
+        "wall_ms": 95,
+        "lcp_area_px2": 22410
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/043.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 40,
+        "lcp_ms": 40,
+        "load_ms": 23.9,
+        "wall_ms": 96,
+        "lcp_area_px2": 49800
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/044.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 13.4,
+        "wall_ms": 75,
+        "lcp_area_px2": 49800
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/045.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 23.5,
+        "wall_ms": 95,
+        "lcp_area_px2": 13392
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/046.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 32,
+        "lcp_ms": 32,
+        "load_ms": 18.2,
+        "wall_ms": 96,
+        "lcp_area_px2": 14904
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/047.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 16.6,
+        "wall_ms": 73,
+        "lcp_area_px2": 16380
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/048.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 19.9,
+        "wall_ms": 93,
+        "lcp_area_px2": 17892
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/049.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 18.6,
+        "wall_ms": 72,
+        "lcp_area_px2": 19404
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/050.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 13.3,
+        "wall_ms": 74,
+        "lcp_area_px2": 20898
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/051.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 13.2,
+        "wall_ms": 73,
+        "lcp_area_px2": 22410
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/052.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 13.2,
+        "wall_ms": 74,
+        "lcp_area_px2": 49800
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/053.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 13.6,
+        "wall_ms": 73,
+        "lcp_area_px2": 49800
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/054.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 18.4,
+        "wall_ms": 94,
+        "lcp_area_px2": 13392
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/055.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 13.9,
+        "wall_ms": 75,
+        "lcp_area_px2": 14904
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/056.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 15.3,
+        "wall_ms": 73,
+        "lcp_area_px2": 16380
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/057.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 12.7,
+        "wall_ms": 75,
+        "lcp_area_px2": 17892
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/058.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 15,
+        "wall_ms": 75,
+        "lcp_area_px2": 19404
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/059.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 12.9,
+        "wall_ms": 74,
+        "lcp_area_px2": 20898
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/060.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 32,
+        "lcp_ms": 32,
+        "load_ms": 20.4,
+        "wall_ms": 93,
+        "lcp_area_px2": 22410
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/061.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 12.7,
+        "wall_ms": 73,
+        "lcp_area_px2": 49800
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/062.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 13.4,
+        "wall_ms": 73,
+        "lcp_area_px2": 49800
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/063.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 16.8,
+        "wall_ms": 93,
+        "lcp_area_px2": 13392
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/064.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 17.1,
+        "wall_ms": 80,
+        "lcp_area_px2": 14904
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/065.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 13.5,
+        "wall_ms": 73,
+        "lcp_area_px2": 16380
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/066.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 17,
+        "wall_ms": 76,
+        "lcp_area_px2": 17892
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/067.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 14.7,
+        "wall_ms": 74,
+        "lcp_area_px2": 19404
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/068.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 13.4,
+        "wall_ms": 74,
+        "lcp_area_px2": 20898
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/069.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 12.9,
+        "wall_ms": 73,
+        "lcp_area_px2": 22410
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/070.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 12.8,
+        "wall_ms": 75,
+        "lcp_area_px2": 49800
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/071.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 13.1,
+        "wall_ms": 74,
+        "lcp_area_px2": 49800
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/072.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 13.9,
+        "wall_ms": 73,
+        "lcp_area_px2": 13392
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/073.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 13.5,
+        "wall_ms": 75,
+        "lcp_area_px2": 14904
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/074.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 11.8,
+        "wall_ms": 61,
+        "lcp_area_px2": 16380
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/075.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 13.3,
+        "wall_ms": 72,
+        "lcp_area_px2": 17892
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/076.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 12.3,
+        "wall_ms": 73,
+        "lcp_area_px2": 19404
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/077.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 12.2,
+        "wall_ms": 73,
+        "lcp_area_px2": 20898
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/078.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 14.1,
+        "wall_ms": 73,
+        "lcp_area_px2": 22410
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/079.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 12.1,
+        "wall_ms": 74,
+        "lcp_area_px2": 49800
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/080.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 13.1,
+        "wall_ms": 72,
+        "lcp_area_px2": 49800
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/081.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 12.5,
+        "wall_ms": 73,
+        "lcp_area_px2": 13392
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/082.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 32,
+        "lcp_ms": 32,
+        "load_ms": 14.2,
+        "wall_ms": 74,
+        "lcp_area_px2": 14904
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/083.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 13,
+        "wall_ms": 72,
+        "lcp_area_px2": 16380
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/084.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 14.4,
+        "wall_ms": 72,
+        "lcp_area_px2": 17892
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/085.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 16.7,
+        "wall_ms": 73,
+        "lcp_area_px2": 19404
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/086.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 13,
+        "wall_ms": 73,
+        "lcp_area_px2": 20898
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/087.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 12.9,
+        "wall_ms": 74,
+        "lcp_area_px2": 22410
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/088.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 48,
+        "lcp_ms": 48,
+        "load_ms": 37.6,
+        "wall_ms": 261,
+        "lcp_area_px2": 49800
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/089.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 14.7,
+        "wall_ms": 95,
+        "lcp_area_px2": 49800
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/090.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 15,
+        "wall_ms": 72,
+        "lcp_area_px2": 13392
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/091.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 12.3,
+        "wall_ms": 74,
+        "lcp_area_px2": 14904
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/092.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 13.3,
+        "wall_ms": 74,
+        "lcp_area_px2": 16380
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/093.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 32,
+        "lcp_ms": 32,
+        "load_ms": 15.4,
+        "wall_ms": 74,
+        "lcp_area_px2": 17892
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/094.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 14,
+        "wall_ms": 72,
+        "lcp_area_px2": 19404
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/095.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 13.5,
+        "wall_ms": 77,
+        "lcp_area_px2": 20898
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/096.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 13.2,
+        "wall_ms": 76,
+        "lcp_area_px2": 22410
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/097.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 13,
+        "wall_ms": 72,
+        "lcp_area_px2": 49800
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/098.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 13.2,
+        "wall_ms": 71,
+        "lcp_area_px2": 49800
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/099.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 13.3,
+        "wall_ms": 73,
+        "lcp_area_px2": 13392
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/100.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 12.9,
+        "wall_ms": 73,
+        "lcp_area_px2": 16668
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/101.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 13.2,
+        "wall_ms": 74,
+        "lcp_area_px2": 18306
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/102.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 13.1,
+        "wall_ms": 73,
+        "lcp_area_px2": 19980
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/103.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 13.9,
+        "wall_ms": 74,
+        "lcp_area_px2": 21636
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/104.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 13.1,
+        "wall_ms": 73,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/105.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 13.4,
+        "wall_ms": 73,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/106.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 12.9,
+        "wall_ms": 72,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/107.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 12.3,
+        "wall_ms": 72,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/108.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 48,
+        "lcp_ms": 48,
+        "load_ms": 22.7,
+        "wall_ms": 95,
+        "lcp_area_px2": 14994
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/109.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 12.9,
+        "wall_ms": 73,
+        "lcp_area_px2": 16668
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/110.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 12.9,
+        "wall_ms": 74,
+        "lcp_area_px2": 18054
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/111.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 12.4,
+        "wall_ms": 73,
+        "lcp_area_px2": 19422
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/112.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 16.3,
+        "wall_ms": 71,
+        "lcp_area_px2": 21348
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/113.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 32,
+        "lcp_ms": 32,
+        "load_ms": 14.4,
+        "wall_ms": 73,
+        "lcp_area_px2": 47440
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/114.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 15,
+        "wall_ms": 75,
+        "lcp_area_px2": 47440
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/115.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 32,
+        "lcp_ms": 32,
+        "load_ms": 13.7,
+        "wall_ms": 74,
+        "lcp_area_px2": 47440
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/116.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 12.5,
+        "wall_ms": 73,
+        "lcp_area_px2": 47440
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/117.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 13.1,
+        "wall_ms": 76,
+        "lcp_area_px2": 14778
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/118.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 32,
+        "lcp_ms": 32,
+        "load_ms": 16.6,
+        "wall_ms": 73,
+        "lcp_area_px2": 16434
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/119.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 14.1,
+        "wall_ms": 73,
+        "lcp_area_px2": 18054
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/120.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 12.7,
+        "wall_ms": 73,
+        "lcp_area_px2": 19980
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/121.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 13.7,
+        "wall_ms": 74,
+        "lcp_area_px2": 21636
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/122.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 12.5,
+        "wall_ms": 73,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/123.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 13.7,
+        "wall_ms": 73,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/124.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 13.3,
+        "wall_ms": 75,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/125.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 12.8,
+        "wall_ms": 72,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/126.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 10.9,
+        "wall_ms": 58,
+        "lcp_area_px2": 14994
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/127.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 12.9,
+        "wall_ms": 70,
+        "lcp_area_px2": 16668
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/128.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 12.9,
+        "wall_ms": 51,
+        "lcp_area_px2": 18306
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/129.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 11.5,
+        "wall_ms": 42,
+        "lcp_area_px2": 19980
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/130.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 16,
+        "lcp_ms": 16,
+        "load_ms": 10.7,
+        "wall_ms": 59,
+        "lcp_area_px2": 21636
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/131.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 16,
+        "lcp_ms": 16,
+        "load_ms": 10.8,
+        "wall_ms": 57,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/132.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 16,
+        "lcp_ms": 16,
+        "load_ms": 9,
+        "wall_ms": 57,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/133.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 10.4,
+        "wall_ms": 57,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/134.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 16,
+        "lcp_ms": 16,
+        "load_ms": 9.4,
+        "wall_ms": 59,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/135.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 16,
+        "lcp_ms": 16,
+        "load_ms": 10.2,
+        "wall_ms": 56,
+        "lcp_area_px2": 14994
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/136.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 16,
+        "lcp_ms": 16,
+        "load_ms": 9.8,
+        "wall_ms": 57,
+        "lcp_area_px2": 16668
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/137.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 11.8,
+        "wall_ms": 58,
+        "lcp_area_px2": 18306
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/138.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 16,
+        "lcp_ms": 16,
+        "load_ms": 10.4,
+        "wall_ms": 58,
+        "lcp_area_px2": 19980
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/139.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 11,
+        "wall_ms": 69,
+        "lcp_area_px2": 21636
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/140.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 32,
+        "lcp_ms": 32,
+        "load_ms": 13,
+        "wall_ms": 53,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/141.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 11.9,
+        "wall_ms": 61,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/142.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 12.7,
+        "wall_ms": 72,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/143.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 32,
+        "lcp_ms": 32,
+        "load_ms": 12.5,
+        "wall_ms": 73,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/144.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 12.8,
+        "wall_ms": 72,
+        "lcp_area_px2": 14994
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/145.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 12.3,
+        "wall_ms": 61,
+        "lcp_area_px2": 16668
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/146.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 16,
+        "lcp_ms": 16,
+        "load_ms": 9.1,
+        "wall_ms": 58,
+        "lcp_area_px2": 18306
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/147.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 16,
+        "lcp_ms": 16,
+        "load_ms": 9.1,
+        "wall_ms": 57,
+        "lcp_area_px2": 19980
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/148.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 16,
+        "lcp_ms": 16,
+        "load_ms": 9.7,
+        "wall_ms": 59,
+        "lcp_area_px2": 21636
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/149.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 16,
+        "lcp_ms": 16,
+        "load_ms": 9.1,
+        "wall_ms": 58,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/150.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 16,
+        "lcp_ms": 16,
+        "load_ms": 9.5,
+        "wall_ms": 58,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/151.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 16,
+        "lcp_ms": 16,
+        "load_ms": 10.1,
+        "wall_ms": 57,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/152.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 16,
+        "lcp_ms": 16,
+        "load_ms": 9.2,
+        "wall_ms": 54,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/153.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 10.1,
+        "wall_ms": 59,
+        "lcp_area_px2": 14994
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/154.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 12.1,
+        "wall_ms": 68,
+        "lcp_area_px2": 16668
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/155.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 9.4,
+        "wall_ms": 42,
+        "lcp_area_px2": 18306
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/156.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 9,
+        "wall_ms": 56,
+        "lcp_area_px2": 19980
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/157.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 16,
+        "lcp_ms": 16,
+        "load_ms": 9.1,
+        "wall_ms": 56,
+        "lcp_area_px2": 21636
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/158.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 16,
+        "lcp_ms": 16,
+        "load_ms": 9.2,
+        "wall_ms": 56,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/159.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 16,
+        "lcp_ms": 16,
+        "load_ms": 8.9,
+        "wall_ms": 56,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/160.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 16,
+        "lcp_ms": 16,
+        "load_ms": 9.4,
+        "wall_ms": 57,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/161.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 16,
+        "lcp_ms": 16,
+        "load_ms": 9.1,
+        "wall_ms": 56,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/162.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 16,
+        "lcp_ms": 16,
+        "load_ms": 10,
+        "wall_ms": 56,
+        "lcp_area_px2": 14994
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/163.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 10,
+        "wall_ms": 57,
+        "lcp_area_px2": 16668
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/164.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 12.9,
+        "wall_ms": 60,
+        "lcp_area_px2": 18306
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/165.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 16,
+        "lcp_ms": 16,
+        "load_ms": 9.9,
+        "wall_ms": 58,
+        "lcp_area_px2": 19980
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/166.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 11.2,
+        "wall_ms": 57,
+        "lcp_area_px2": 21636
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/167.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 16,
+        "lcp_ms": 16,
+        "load_ms": 10.2,
+        "wall_ms": 59,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/168.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 10.7,
+        "wall_ms": 55,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/169.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 9.4,
+        "wall_ms": 56,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/170.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 8.6,
+        "wall_ms": 57,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/171.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 12,
+        "lcp_ms": 12,
+        "load_ms": 8.2,
+        "wall_ms": 55,
+        "lcp_area_px2": 14994
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/172.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 16,
+        "lcp_ms": 16,
+        "load_ms": 10,
+        "wall_ms": 55,
+        "lcp_area_px2": 16668
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/173.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 32,
+        "lcp_ms": 32,
+        "load_ms": 12,
+        "wall_ms": 74,
+        "lcp_area_px2": 18306
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/174.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 12.9,
+        "wall_ms": 73,
+        "lcp_area_px2": 19980
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/175.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 36,
+        "lcp_ms": 36,
+        "load_ms": 21.7,
+        "wall_ms": 94,
+        "lcp_area_px2": 21636
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/176.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 15.5,
+        "wall_ms": 74,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/177.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 32,
+        "lcp_ms": 32,
+        "load_ms": 21.8,
+        "wall_ms": 97,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/178.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 18.4,
+        "wall_ms": 79,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/179.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 32,
+        "lcp_ms": 32,
+        "load_ms": 20.5,
+        "wall_ms": 79,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/180.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 40,
+        "lcp_ms": 40,
+        "load_ms": 28.3,
+        "wall_ms": 93,
+        "lcp_area_px2": 14994
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/181.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 14.6,
+        "wall_ms": 78,
+        "lcp_area_px2": 16668
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/182.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 15.1,
+        "wall_ms": 98,
+        "lcp_area_px2": 18306
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/183.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 13.8,
+        "wall_ms": 74,
+        "lcp_area_px2": 19980
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/184.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 13.2,
+        "wall_ms": 60,
+        "lcp_area_px2": 21636
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/185.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 10.8,
+        "wall_ms": 59,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/186.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 12.3,
+        "wall_ms": 57,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/187.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 32,
+        "lcp_ms": 32,
+        "load_ms": 11.8,
+        "wall_ms": 74,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/188.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 17.3,
+        "wall_ms": 73,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/189.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 11.4,
+        "wall_ms": 72,
+        "lcp_area_px2": 14994
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/190.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 11.9,
+        "wall_ms": 58,
+        "lcp_area_px2": 16668
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/191.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 15.6,
+        "wall_ms": 72,
+        "lcp_area_px2": 18306
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/192.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 13.3,
+        "wall_ms": 70,
+        "lcp_area_px2": 19980
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/193.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 11.6,
+        "wall_ms": 52,
+        "lcp_area_px2": 21636
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/194.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 10.3,
+        "wall_ms": 53,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/195.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 12.2,
+        "wall_ms": 58,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/196.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 10.3,
+        "wall_ms": 56,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/197.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 11.9,
+        "wall_ms": 58,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/198.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 9.6,
+        "wall_ms": 56,
+        "lcp_area_px2": 14994
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/199.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 9.8,
+        "wall_ms": 69,
+        "lcp_area_px2": 16668
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/200.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 8.9,
+        "wall_ms": 41,
+        "lcp_area_px2": 18306
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/201.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 16,
+        "lcp_ms": 16,
+        "load_ms": 9.8,
+        "wall_ms": 56,
+        "lcp_area_px2": 19980
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/202.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 15.7,
+        "wall_ms": 75,
+        "lcp_area_px2": 21636
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/203.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 16,
+        "lcp_ms": 16,
+        "load_ms": 11.4,
+        "wall_ms": 58,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/204.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 32,
+        "lcp_ms": 32,
+        "load_ms": 14.4,
+        "wall_ms": 68,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/205.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 16,
+        "lcp_ms": 16,
+        "load_ms": 9.1,
+        "wall_ms": 43,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/206.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 8.6,
+        "wall_ms": 55,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/207.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 9.2,
+        "wall_ms": 55,
+        "lcp_area_px2": 14994
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/208.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 9.8,
+        "wall_ms": 59,
+        "lcp_area_px2": 16668
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/209.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 9.6,
+        "wall_ms": 57,
+        "lcp_area_px2": 18306
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/210.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 19.5,
+        "wall_ms": 74,
+        "lcp_area_px2": 19980
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/211.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 32,
+        "lcp_ms": 32,
+        "load_ms": 17.1,
+        "wall_ms": 72,
+        "lcp_area_px2": 21348
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/212.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 32,
+        "lcp_ms": 32,
+        "load_ms": 17.6,
+        "wall_ms": 75,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/213.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 32,
+        "lcp_ms": 32,
+        "load_ms": 15.6,
+        "wall_ms": 77,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/214.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 15.5,
+        "wall_ms": 74,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/215.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 32,
+        "lcp_ms": 32,
+        "load_ms": 16.4,
+        "wall_ms": 75,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/216.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 16.1,
+        "wall_ms": 76,
+        "lcp_area_px2": 14994
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/217.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 15.7,
+        "wall_ms": 73,
+        "lcp_area_px2": 16668
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/218.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 13.9,
+        "wall_ms": 72,
+        "lcp_area_px2": 18306
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/219.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 17.1,
+        "wall_ms": 75,
+        "lcp_area_px2": 19980
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/220.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 16.4,
+        "wall_ms": 74,
+        "lcp_area_px2": 21636
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/221.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 32,
+        "lcp_ms": 32,
+        "load_ms": 14.4,
+        "wall_ms": 77,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/222.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 36,
+        "lcp_ms": 36,
+        "load_ms": 24,
+        "wall_ms": 95,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/223.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 14.7,
+        "wall_ms": 73,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/224.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 12.3,
+        "wall_ms": 71,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/225.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 14.9,
+        "wall_ms": 73,
+        "lcp_area_px2": 14994
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/226.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 32,
+        "lcp_ms": 32,
+        "load_ms": 16.2,
+        "wall_ms": 70,
+        "lcp_area_px2": 16668
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/227.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 13.6,
+        "wall_ms": 76,
+        "lcp_area_px2": 18306
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/228.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 32,
+        "lcp_ms": 32,
+        "load_ms": 18.8,
+        "wall_ms": 74,
+        "lcp_area_px2": 19980
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/229.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 13.7,
+        "wall_ms": 75,
+        "lcp_area_px2": 21636
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/230.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 14.3,
+        "wall_ms": 76,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/231.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 15.8,
+        "wall_ms": 72,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/232.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 17.1,
+        "wall_ms": 73,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/233.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 16.6,
+        "wall_ms": 73,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/234.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 32,
+        "lcp_ms": 32,
+        "load_ms": 17.3,
+        "wall_ms": 77,
+        "lcp_area_px2": 14994
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/235.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 13.8,
+        "wall_ms": 73,
+        "lcp_area_px2": 16668
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/236.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 36,
+        "lcp_ms": 36,
+        "load_ms": 20.5,
+        "wall_ms": 74,
+        "lcp_area_px2": 18306
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/237.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 18.1,
+        "wall_ms": 72,
+        "lcp_area_px2": 19980
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/238.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 32,
+        "lcp_ms": 32,
+        "load_ms": 19.2,
+        "wall_ms": 74,
+        "lcp_area_px2": 21636
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/239.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 17.5,
+        "wall_ms": 76,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/240.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 15.2,
+        "wall_ms": 76,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/241.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 15.7,
+        "wall_ms": 78,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/242.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 32,
+        "lcp_ms": 32,
+        "load_ms": 14.8,
+        "wall_ms": 73,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/243.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 18.8,
+        "wall_ms": 74,
+        "lcp_area_px2": 14994
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/244.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 15.5,
+        "wall_ms": 72,
+        "lcp_area_px2": 16668
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/245.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 14.2,
+        "wall_ms": 70,
+        "lcp_area_px2": 18306
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/246.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 13.3,
+        "wall_ms": 73,
+        "lcp_area_px2": 19980
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/247.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 15.2,
+        "wall_ms": 77,
+        "lcp_area_px2": 21636
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/248.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 15.2,
+        "wall_ms": 74,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/249.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 32,
+        "lcp_ms": 32,
+        "load_ms": 13.4,
+        "wall_ms": 73,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/250.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 19.8,
+        "wall_ms": 96,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/251.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 32,
+        "lcp_ms": 32,
+        "load_ms": 16.6,
+        "wall_ms": 82,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/252.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 17.2,
+        "wall_ms": 94,
+        "lcp_area_px2": 14994
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/253.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 32,
+        "lcp_ms": 32,
+        "load_ms": 21.6,
+        "wall_ms": 96,
+        "lcp_area_px2": 16668
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/254.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 16.1,
+        "wall_ms": 73,
+        "lcp_area_px2": 18306
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/255.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 32,
+        "lcp_ms": 32,
+        "load_ms": 18.9,
+        "wall_ms": 95,
+        "lcp_area_px2": 19980
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/256.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 32,
+        "lcp_ms": 32,
+        "load_ms": 17.4,
+        "wall_ms": 73,
+        "lcp_area_px2": 21636
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/257.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 16,
+        "wall_ms": 94,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/258.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 15.3,
+        "wall_ms": 73,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/259.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 16.5,
+        "wall_ms": 72,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/260.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 13,
+        "wall_ms": 74,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/261.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 32,
+        "lcp_ms": 32,
+        "load_ms": 13.8,
+        "wall_ms": 74,
+        "lcp_area_px2": 14994
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/262.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 14.5,
+        "wall_ms": 71,
+        "lcp_area_px2": 16668
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/263.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 13.7,
+        "wall_ms": 72,
+        "lcp_area_px2": 18306
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/264.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 13.9,
+        "wall_ms": 74,
+        "lcp_area_px2": 19980
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/265.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 13.1,
+        "wall_ms": 72,
+        "lcp_area_px2": 21636
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/266.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 17.4,
+        "wall_ms": 76,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/267.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 36,
+        "lcp_ms": 36,
+        "load_ms": 21,
+        "wall_ms": 89,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/268.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 14.3,
+        "wall_ms": 71,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/269.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 17.3,
+        "wall_ms": 75,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/270.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 13.9,
+        "wall_ms": 75,
+        "lcp_area_px2": 14994
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/271.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 14.8,
+        "wall_ms": 74,
+        "lcp_area_px2": 16668
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/272.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 13.9,
+        "wall_ms": 72,
+        "lcp_area_px2": 18306
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/273.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 13.2,
+        "wall_ms": 74,
+        "lcp_area_px2": 19980
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/274.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 13.6,
+        "wall_ms": 74,
+        "lcp_area_px2": 21636
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/275.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 13.4,
+        "wall_ms": 74,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/276.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 32,
+        "lcp_ms": 32,
+        "load_ms": 15.4,
+        "wall_ms": 75,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/277.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 11.7,
+        "wall_ms": 73,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/278.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 13.7,
+        "wall_ms": 73,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/279.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 36,
+        "lcp_ms": 36,
+        "load_ms": 18.5,
+        "wall_ms": 76,
+        "lcp_area_px2": 14994
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/280.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 18,
+        "wall_ms": 114,
+        "lcp_area_px2": 16668
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/281.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 18.5,
+        "wall_ms": 73,
+        "lcp_area_px2": 18306
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/282.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 32,
+        "lcp_ms": 32,
+        "load_ms": 15.8,
+        "wall_ms": 94,
+        "lcp_area_px2": 19980
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/283.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 13.1,
+        "wall_ms": 74,
+        "lcp_area_px2": 21636
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/284.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 17.6,
+        "wall_ms": 74,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/285.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 15.9,
+        "wall_ms": 75,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/286.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 32,
+        "lcp_ms": 32,
+        "load_ms": 18.4,
+        "wall_ms": 77,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/287.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 17.2,
+        "wall_ms": 97,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/288.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 21.9,
+        "wall_ms": 94,
+        "lcp_area_px2": 14994
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/289.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 36,
+        "lcp_ms": 36,
+        "load_ms": 24,
+        "wall_ms": 92,
+        "lcp_area_px2": 16668
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/290.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 14.3,
+        "wall_ms": 73,
+        "lcp_area_px2": 18306
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/291.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 36,
+        "lcp_ms": 36,
+        "load_ms": 14.5,
+        "wall_ms": 75,
+        "lcp_area_px2": 19980
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/292.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 12.6,
+        "wall_ms": 72,
+        "lcp_area_px2": 21636
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/293.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 12.1,
+        "wall_ms": 70,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/294.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 28,
+        "lcp_ms": 28,
+        "load_ms": 14.9,
+        "wall_ms": 73,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/295.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 14.3,
+        "wall_ms": 73,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/296.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 12.7,
+        "wall_ms": 69,
+        "lcp_area_px2": 48080
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/297.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 11.7,
+        "wall_ms": 54,
+        "lcp_area_px2": 14994
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/298.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 24,
+        "lcp_ms": 24,
+        "load_ms": 16.6,
+        "wall_ms": 72,
+        "lcp_area_px2": 16668
+      },
+      {
+        "url": "http://127.0.0.1:34101/p/299.html",
+        "ok": true,
+        "error": "",
+        "first_paint_ms": 20,
+        "lcp_ms": 20,
+        "load_ms": 13.5,
+        "wall_ms": 72,
+        "lcp_area_px2": 18306
+      }
+    ]
+  },
+  "comparison": {
+    "first_paint_median_ratio": 1.708,
+    "lcp_median_ratio": 1.708,
+    "load_median_ratio": 1.277,
+    "total_cpu_ratio": 0.703,
+    "peak_rss_ratio": 0.03
+  },
+  "gaps": [
+    "Aux LCP is the single-snapshot first-paint candidate area/time (W3C LCP content types); Chrome reports its PerformanceObserver LCP entry.",
+    "Chrome CPU/RSS are sampled from the process tree every 20 ms; Aux CPU/RSS come from /usr/bin/time process rusage.",
+    "Aux loads each page through a fresh render_url client; Chrome reuses one tab and connection pool across the corpus."
+  ]
+}

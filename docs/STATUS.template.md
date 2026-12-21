@@ -4,7 +4,7 @@
 
 Aux Engine is experimental. This report is generated from evidence receipts on the integration tree. Every measurement below comes from a recorded receipt; gates without a receipt are listed as unmeasured, pending, or explicitly reported as not stamped, never as met. Counts use the whole-corpus denominator recorded in each receipt. A test that cannot run stays in the denominator as a failure or an explicit gap.
 
-Detailed historical narratives remain in [MOONSHOT-04-STATUS.md](MOONSHOT-04-STATUS.md), [MOONSHOT-03-STATUS.md](MOONSHOT-03-STATUS.md), [MOONSHOT-02-REPORT.md](MOONSHOT-02-REPORT.md), [CPU-MOONSHOT-REPORT.md](CPU-MOONSHOT-REPORT.md), [RESEARCH-PREVIEW-STATUS.md](RESEARCH-PREVIEW-STATUS.md), and the receipts under [`evidence/`](../evidence/). Historical numbers in those documents are not current claims.
+Detailed historical narratives remain in [MOONSHOT-05-STATUS.md](MOONSHOT-05-STATUS.md), [MOONSHOT-04-STATUS.md](MOONSHOT-04-STATUS.md), [MOONSHOT-03-STATUS.md](MOONSHOT-03-STATUS.md), [MOONSHOT-02-REPORT.md](MOONSHOT-02-REPORT.md), [CPU-MOONSHOT-REPORT.md](CPU-MOONSHOT-REPORT.md), [RESEARCH-PREVIEW-STATUS.md](RESEARCH-PREVIEW-STATUS.md), and the receipts under [`evidence/`](../evidence/). Historical numbers in those documents are not current claims.
 
 ## Scoreboard
 

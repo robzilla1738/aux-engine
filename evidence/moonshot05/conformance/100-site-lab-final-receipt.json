@@ -1,0 +1,137 @@
+{
+  "blockers": [],
+  "generator": "tools/conformance/run_100_site_lab.py",
+  "label": "moonshot05-final",
+  "live_lab": {
+    "blocker": null,
+    "command": [
+      "tools/compat/live-lab.ts",
+      "--label",
+      "moonshot05-final",
+      "--save-evidence",
+      "evidence/moonshot05/conformance/100-site-lab-final.json",
+      "--out-dir",
+      "target/conformance/100-site-lab/moonshot05-final"
+    ],
+    "evidence": {
+      "chrome_version": "160.0.8195.7",
+      "engine_sha": "e25d6b224b0363ab71c10b2d42e364a7dba1ab90",
+      "metrics": {
+        "chromeNetworkAvailable": 84,
+        "crashes": 0,
+        "meaningfulRendersDesktop": 72,
+        "meaningfulRendersNarrow": 75,
+        "priorityMeaningfulDesktop": 15,
+        "priorityRecognizableDesktop": 15,
+        "recognizablyCorrectDesktop": 63,
+        "recognizablyCorrectNarrow": 54,
+        "timeouts": 10,
+        "totalSites": 100
+      },
+      "path": "evidence/moonshot05/conformance/100-site-lab-final.json",
+      "run_label": "moonshot05-final",
+      "schema": "aux-engine/compat-lab-report@1",
+      "sha256": "2ad73aad0ec36f70e0e124be48a9ddd8a0e611d5e56e00522c89e436385e8a2e"
+    },
+    "exit": 0,
+    "invoked": true,
+    "ok": true,
+    "timed_out": false
+  },
+  "preflight": {
+    "aux": {
+      "binary": "target/release/ae-shell-headless",
+      "exists": true,
+      "local_fixture_smoke": {
+        "exit": 0,
+        "ok": true,
+        "output_bytes": 38717,
+        "output_present": true,
+        "signal": null,
+        "timed_out": false
+      },
+      "sha256": "b721c4705565c36d8fee7d54a1dad0e5d442f6f3103c05c7ff6822fea68a2c3f",
+      "source": "target"
+    },
+    "baseline_last_measured": {
+      "chrome_version": "160.0.8195.7",
+      "engine_sha": "63f3e5bc8283b8e5c60413a01ddf710440bf290f",
+      "evidence": "evidence/compat-lab/moonshot02-rc2-100-2026-12-17.json",
+      "generated_at": "2026-12-17T11:31:00.947Z",
+      "metrics": {
+        "chromeNetworkAvailable": 87,
+        "crashes": 0,
+        "meaningfulRendersDesktop": 80,
+        "meaningfulRendersNarrow": 81,
+        "priorityMeaningfulDesktop": 16,
+        "priorityRecognizableDesktop": 13,
+        "recognizablyCorrectDesktop": 68,
+        "recognizablyCorrectNarrow": 66,
+        "timeouts": 1,
+        "totalSites": 100
+      },
+      "run_label": "moonshot02-rc2-100",
+      "sha256": "40833d1a28fbb583f8859a7462edf6adc99f98966315e4bf4bf31ae816ace08c"
+    },
+    "blockers": [],
+    "chrome": {
+      "binary": ".corpora/oracles/chrome-for-testing/160.0.8195.7/chrome-linux64/chrome",
+      "binary_present": true,
+      "launch": {
+        "exit": 0,
+        "ok": true,
+        "output_present": true,
+        "signal": null,
+        "stderr_tail": "[1024483:1024499:1221/221525.489603:ERROR:dbus/bus.cc:405] Failed to connect to the bus: Could not parse server address: Unknown address type (examples of valid types are \"tcp\" and on UNIX \"unix\")\n[1024483:1024499:1221/221525.492460:ERROR:dbus/bus.cc:405] Failed to connect to the bus: Could not parse server address: Unknown address type (examples of valid types are \"tcp\" and on UNIX \"unix\")\n[10244",
+        "timed_out": false
+      },
+      "matches_pin": true,
+      "sha256": "f82fb1cf40f3c5d88fc086df427da7fb8f897510f4fbdefb8386866e21a223f1",
+      "verification": "run",
+      "version_output": "Google Chrome for Testing 160.0.8195.7"
+    },
+    "corpus": {
+      "exists": true,
+      "path": "evidence/compat-lab/corpus-100.json",
+      "sha256": "3ab368cdc8c0838b61d552f54d3b0c0ec724b5a2e47aad1253ae6a64ac4cb47a",
+      "total_sites": 100,
+      "version": "2026-12-15"
+    },
+    "network": {
+      "hosts_checked": [
+        {
+          "dns_ok": true,
+          "host": "withaux.com",
+          "tcp_443_ok": true
+        },
+        {
+          "dns_ok": true,
+          "host": "google.com",
+          "tcp_443_ok": true
+        },
+        {
+          "dns_ok": true,
+          "host": "wikipedia.org",
+          "tcp_443_ok": true
+        }
+      ],
+      "ok": true,
+      "reason": null
+    },
+    "node": {
+      "exists": true,
+      "live_lab_present": true,
+      "path": "<external>/node",
+      "version": "v26.15.1"
+    },
+    "ok": true,
+    "pins": {
+      "chrome_version": "160.0.8195.7",
+      "exists": true,
+      "path": "corpus-pins.toml",
+      "sha256": "fe34a8883b8f720e9c1caadee3c4a7632ba7d83f178136d398dbe61df31fe363"
+    }
+  },
+  "schema": "aux-engine/conformance/100-site-lab-receipt/1",
+  "status": "ran"
+}

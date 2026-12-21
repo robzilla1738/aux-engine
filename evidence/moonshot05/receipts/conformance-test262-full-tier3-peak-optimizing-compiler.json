@@ -1,0 +1,57 @@
+{
+  "schema": "aux-engine/moonshot05-receipt/1",
+  "gate": "test262/full/tier3-peak-optimizing-compiler",
+  "title": "Full Test262 tier3-peak-optimizing-compiler",
+  "category": "conformance",
+  "status": "fail",
+  "engineSha": "e25d6b224b0363ab71c10b2d42e364a7dba1ab90",
+  "recordedAt": "2026-12-21T21:25:00Z",
+  "summary": "Full-corpus tier3-peak-optimizing-compiler run not executed: 52,336 enumerated Test262 cases are counted as failures in the whole-corpus denominator; only the 38-case all-tier smoke was measured.",
+  "counts": {
+    "passed": 0,
+    "failed": 52336,
+    "errors": 0,
+    "skipped": 0,
+    "total": 52336
+  },
+  "checks": [
+    {
+      "id": "whole-corpus-denominator",
+      "status": "pass",
+      "detail": "52,336 non-staging Test262 cases excluding *_FIXTURE.js, matching the existing full tier0-interpreter denominator."
+    },
+    {
+      "id": "full-tier-executed",
+      "status": "fail",
+      "detail": "Full tier3-peak-optimizing-compiler corpus was not run; estimated full all-tier wall time is ~8 hours for the 4-tier orchestrator, so no partial result is claimed as full."
+    }
+  ],
+  "failures": [
+    {
+      "id": "test262/tier3-peak-optimizing-compiler/unrun",
+      "detail": "Full Test262 tier3-peak-optimizing-compiler: all 52,336 enumerated cases unrun and counted as failures.",
+      "testsBlocked": 52336,
+      "sitesBlocked": 0,
+      "priority": true,
+      "owner": "conformance"
+    }
+  ],
+  "numbers": [
+    {
+      "id": "test262.full.tier3-peak-optimizing-compiler.denominator",
+      "label": "Test262 tier3-peak-optimizing-compiler enumerated cases",
+      "value": 52336,
+      "unit": "cases",
+      "direction": "informational",
+      "section": "conformance"
+    },
+    {
+      "id": "test262.full.tier3-peak-optimizing-compiler.unrun_failures",
+      "label": "Test262 tier3-peak-optimizing-compiler unrun cases counted as failures",
+      "value": 52336,
+      "unit": "cases",
+      "direction": "lower-is-better",
+      "section": "conformance"
+    }
+  ]
+}

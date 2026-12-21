@@ -1,0 +1,90 @@
+{
+  "schema": "aux-engine/moonshot05-receipt/1",
+  "gate": "perf/page-script-jit-tiers",
+  "title": "Forced page script JIT tiers: guarded-region and loop OSR wiring (fixture measurement)",
+  "category": "performance",
+  "status": "pass",
+  "engineSha": "e25d6b224b0363ab71c10b2d42e364a7dba1ab90",
+  "recordedAt": "2026-12-21T21:20:00Z",
+  "summary": "All four forced ScriptTier modes are wired through runtime/embed/headless CLI with byte-identical fixture PNGs and honest native-leaf counters; Tier0 has zero native time. Full-function page JIT remains absent.",
+  "checks": [
+    {
+      "id": "forced-tiers-wired",
+      "status": "pass",
+      "detail": "ScriptTier tier0..tier3 wired through ae-runtime WindowProxy, ae-devtools/embed, headless RenderOptions and --js-tier CLI."
+    },
+    {
+      "id": "fixture-png-identical",
+      "status": "pass",
+      "detail": "All four tiers render byte-identical PNG; refused-loop fixture reports zero native loop calls."
+    },
+    {
+      "id": "native-time-only-real-machine-leaves",
+      "status": "pass",
+      "detail": "Native counters only include Engine::Machine CompiledLoop/Tier1Executor work, never compilation/emulation; Tier0 remains 0 native."
+    },
+    {
+      "id": "guarding-tests",
+      "status": "pass",
+      "detail": "ae-base phase_trace, ae-jit ScriptTier, ae-runtime forced_page_script_tiers, ae-embed forced_script_tiers, headless page_script_tiers/phase_trace/dynamic_scripts pass in final verify."
+    }
+  ],
+  "numbers": [
+    {
+      "id": "jit.tier0.native_pct",
+      "label": "JIT fixture Tier0 native pct",
+      "value": 0.0,
+      "unit": "%",
+      "direction": "informational",
+      "section": "performance"
+    },
+    {
+      "id": "jit.tier1.native_pct",
+      "label": "JIT fixture Tier1 native pct",
+      "value": 3.24,
+      "unit": "%",
+      "direction": "higher-is-better",
+      "section": "performance"
+    },
+    {
+      "id": "jit.tier2.native_pct",
+      "label": "JIT fixture Tier2 native pct",
+      "value": 4.61,
+      "unit": "%",
+      "direction": "higher-is-better",
+      "section": "performance"
+    },
+    {
+      "id": "jit.tier3.native_pct",
+      "label": "JIT fixture Tier3 native pct",
+      "value": 2.95,
+      "unit": "%",
+      "direction": "higher-is-better",
+      "section": "performance"
+    },
+    {
+      "id": "jit.tier1.interpreted_steps",
+      "label": "JIT fixture Tier1 interpreted steps",
+      "value": 9814,
+      "unit": "steps",
+      "direction": "lower-is-better",
+      "section": "performance"
+    },
+    {
+      "id": "jit.tier2.interpreted_steps",
+      "label": "JIT fixture Tier2 interpreted steps",
+      "value": 7849,
+      "unit": "steps",
+      "direction": "lower-is-better",
+      "section": "performance"
+    },
+    {
+      "id": "jit.tier3.interpreted_steps",
+      "label": "JIT fixture Tier3 interpreted steps",
+      "value": 11250,
+      "unit": "steps",
+      "direction": "lower-is-better",
+      "section": "performance"
+    }
+  ]
+}

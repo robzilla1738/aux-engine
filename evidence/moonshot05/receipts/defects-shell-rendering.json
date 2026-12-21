@@ -1,0 +1,89 @@
+{
+  "schema": "aux-engine/moonshot05-receipt/1",
+  "gate": "defects/shell-rendering",
+  "title": "Shell rendering defects: full-page overflow capture and custom-element hydration",
+  "category": "conformance",
+  "status": "fail",
+  "engineSha": "e25d6b224b0363ab71c10b2d42e364a7dba1ab90",
+  "recordedAt": "2026-12-21T22:11:39Z",
+  "summary": "Wikipedia full-page capture fixed and stable (1280x8572 in 3/3 runs); GitHub live hydration remains inconsistent (2/3 cold runs hydrated, 1/3 pre-hydration) despite zero script errors and deterministic local fixture passing.",
+  "checks": [
+    {
+      "id": "wikipedia-full-page-capture",
+      "status": "pass",
+      "detail": "Baseline 1280x768 clipped -> final 1280x8572 in all 3 cold runs; guarding tests full_page_capture and cli explicit-height."
+    },
+    {
+      "id": "github-hydration-local-fixture",
+      "status": "pass",
+      "detail": "bounded_hydration deterministic 2500-element/16-definition fixture completes hydration under 2s budget and paints loaded rows; test passes in final verify."
+    },
+    {
+      "id": "github-hydration-live-consistency",
+      "status": "fail",
+      "detail": "1 of 3 live cold GitHub runs ended with baseline pre-hydration counts (2222 resolved elements, 754 display items, 447,498 B PNG); 2 of 3 hydrated (2388 resolved elements, 652 display items, 549,645 B PNG); all 3 reported 0 script errors."
+    },
+    {
+      "id": "regexp-replace-and-ce-gc-rooting",
+      "status": "pass",
+      "detail": "Regexp replace and custom-element reaction roots published across GC; contributing guard nested_custom_element_reaction_roots_survive_minor_and_major_gc passes in final verify; 0 script errors in all 9 live renders."
+    },
+    {
+      "id": "replacewith-cereactions-order",
+      "status": "pass",
+      "detail": "ChildNode.replaceWith queues disconnected root before inserted roots; shadow_dom_is_connected_and_nested_custom_element_reactions passes in final verify."
+    }
+  ],
+  "failures": [
+    {
+      "id": "defects/github-hydration-live-inconsistent",
+      "detail": "GitHub live cold hydration completed in 2/3 runs and stayed at pre-hydration DOM/PNG state in 1/3 with zero reported script errors.",
+      "testsBlocked": 1,
+      "sitesBlocked": 1,
+      "priority": true,
+      "owner": "runtime-net"
+    }
+  ],
+  "numbers": [
+    {
+      "id": "defects.wikipedia.baseline_height",
+      "label": "Wikipedia baseline canvas height (clipped)",
+      "value": 768,
+      "unit": "px",
+      "direction": "informational",
+      "section": "conformance"
+    },
+    {
+      "id": "defects.wikipedia.final_height",
+      "label": "Wikipedia final canvas height (full-page)",
+      "value": 8572,
+      "unit": "px",
+      "direction": "higher-is-better",
+      "section": "conformance"
+    },
+    {
+      "id": "defects.github.live_runs_hydrated",
+      "label": "GitHub live cold runs hydrated",
+      "value": 2,
+      "unit": "runs",
+      "direction": "higher-is-better",
+      "section": "conformance"
+    },
+    {
+      "id": "defects.github.live_runs_total",
+      "label": "GitHub live cold runs measured",
+      "value": 3,
+      "unit": "runs",
+      "direction": "informational",
+      "section": "conformance"
+    },
+    {
+      "id": "defects.github.script_errors",
+      "label": "GitHub live script errors across 3 runs",
+      "value": 0,
+      "unit": "errors",
+      "direction": "lower-is-better",
+      "section": "conformance"
+    }
+  ]
+}

@@ -1,0 +1,78 @@
+{
+  "schema": "aux-engine/moonshot05-receipt/1",
+  "gate": "wpt/full-corpus",
+  "title": "Full WPT corpus (all standard directories, wptserve + testdriver)",
+  "category": "conformance",
+  "status": "fail",
+  "engineSha": "e25d6b224b0363ab71c10b2d42e364a7dba1ab90",
+  "recordedAt": "2026-12-21T21:20:00Z",
+  "summary": "134,275-item whole-corpus denominator recorded from pinned WPT; 5 passed, 134,270 unmeasured counted as failures (134,266 not selected + 4 selected items blocked by missing worker/jsshell runtime dependencies).",
+  "counts": {
+    "passed": 5,
+    "failed": 134270,
+    "errors": 0,
+    "skipped": 0,
+    "total": 134275
+  },
+  "checks": [
+    {
+      "id": "whole-corpus-denominator",
+      "status": "pass",
+      "detail": "134,275 WPT manifest test items across 272 standard directories (282 top-level); 0 items in excluded directories on pinned checkout; manifest sha256 2c1c9f9acf72a178ee57df9da9e416d88fe154cdef8f2bb8073d2889a34677a9."
+    },
+    {
+      "id": "full-suite-executed",
+      "status": "fail",
+      "detail": "Full wptserve/testdriver run has not executed: selected smoke executed 9 items, 5 passed and 4 unmeasured; 134,266 not selected. Recorded as failures under the whole-corpus policy."
+    },
+    {
+      "id": "runner-dependencies",
+      "status": "fail",
+      "detail": "Dependency probe records 30 missing dependencies (browser WebDriver/wptrunner, worker/shared/service/module/jsshell variants, HTTPS transport, print-reftest, aamtest, visual and WPT Test262 wrapper)."
+    }
+  ],
+  "failures": [
+    {
+      "id": "wpt/unmeasured-whole-corpus",
+      "detail": "134,270 of 134,275 whole-corpus WPT items were not executed (134,266 not selected + 4 selected unmeasured); counted as failures, not excluded.",
+      "testsBlocked": 134270,
+      "sitesBlocked": 0,
+      "priority": true,
+      "owner": "conformance"
+    }
+  ],
+  "numbers": [
+    {
+      "id": "wpt.denominator.items",
+      "label": "WPT whole-corpus manifest test items",
+      "value": 134275,
+      "unit": "items",
+      "direction": "informational",
+      "section": "conformance"
+    },
+    {
+      "id": "wpt.passed.items",
+      "label": "WPT passed items",
+      "value": 5,
+      "unit": "items",
+      "direction": "higher-is-better",
+      "section": "conformance"
+    },
+    {
+      "id": "wpt.unmeasured.items",
+      "label": "WPT unmeasured items counted as failures",
+      "value": 134270,
+      "unit": "items",
+      "direction": "lower-is-better",
+      "section": "conformance"
+    },
+    {
+      "id": "wpt.missing_dependencies",
+      "label": "WPT missing runner/oracle dependencies",
+      "value": 30,
+      "unit": "dependencies",
+      "direction": "lower-is-better",
+      "section": "conformance"
+    }
+  ]
+}

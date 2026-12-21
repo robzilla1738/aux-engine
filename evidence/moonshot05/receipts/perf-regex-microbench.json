@@ -1,0 +1,109 @@
+{
+  "schema": "aux-engine/moonshot05-receipt/1",
+  "gate": "perf/regex-microbench",
+  "title": "ae-regex heavy microbenchmarks (before/after, checksum-identical)",
+  "category": "performance",
+  "status": "pass",
+  "engineSha": "e25d6b224b0363ab71c10b2d42e364a7dba1ab90",
+  "recordedAt": "2026-12-21T19:10:00Z",
+  "summary": "Compiled backtracker, linear Pike VM and indexed class matcher: 19-22x speedups on heavy regex workloads with identical result checksums; unchanged tiny workload remains unchanged.",
+  "checks": [
+    {
+      "id": "semantics-checksums",
+      "status": "pass",
+      "detail": "Example result checksum identical before/after for all 6 workloads; differential linear-vs-backtracker tests and focused Test262 Tier0 heavy slices pass."
+    },
+    {
+      "id": "heavy-workload-speedup",
+      "status": "pass",
+      "detail": "space negative 993.254->44.176 ms/iter, unicode 480.652->24.982, property class 166.236->7.787, nested quantifier 0.448->0.020."
+    },
+    {
+      "id": "focused-tests",
+      "status": "pass",
+      "detail": "ae-regex release/debug unit + unicode + heavy_workloads + regexp tests pass; final workspace verify includes them in 5078 passing tests."
+    }
+  ],
+  "numbers": [
+    {
+      "id": "regex.before.space_negative_bmp",
+      "label": "Regex baseline: space_negative_bmp_bmp_units",
+      "value": 993.254,
+      "unit": "ms/iter",
+      "direction": "informational",
+      "section": "performance"
+    },
+    {
+      "id": "regex.after.space_negative_bmp",
+      "label": "Regex after: space_negative_bmp_bmp_units",
+      "value": 44.176,
+      "unit": "ms/iter",
+      "direction": "lower-is-better",
+      "section": "performance"
+    },
+    {
+      "id": "regex.before.space_negative_unicode",
+      "label": "Regex baseline: space_negative_unicode",
+      "value": 480.652,
+      "unit": "ms/iter",
+      "direction": "informational",
+      "section": "performance"
+    },
+    {
+      "id": "regex.after.space_negative_unicode",
+      "label": "Regex after: space_negative_unicode",
+      "value": 24.982,
+      "unit": "ms/iter",
+      "direction": "lower-is-better",
+      "section": "performance"
+    },
+    {
+      "id": "regex.before.property_class",
+      "label": "Regex baseline: property_class_anchored",
+      "value": 166.236,
+      "unit": "ms/iter",
+      "direction": "informational",
+      "section": "performance"
+    },
+    {
+      "id": "regex.after.property_class",
+      "label": "Regex after: property_class_anchored",
+      "value": 7.787,
+      "unit": "ms/iter",
+      "direction": "lower-is-better",
+      "section": "performance"
+    },
+    {
+      "id": "regex.before.nested_quantifier",
+      "label": "Regex baseline: nested_quantifier_no_match",
+      "value": 0.448,
+      "unit": "ms/iter",
+      "direction": "informational",
+      "section": "performance"
+    },
+    {
+      "id": "regex.after.nested_quantifier",
+      "label": "Regex after: nested_quantifier_no_match",
+      "value": 0.02,
+      "unit": "ms/iter",
+      "direction": "lower-is-better",
+      "section": "performance"
+    },
+    {
+      "id": "regex.before.backref",
+      "label": "Regex baseline: backref_anchored_match",
+      "value": 1.255,
+      "unit": "ms/iter",
+      "direction": "informational",
+      "section": "performance"
+    },
+    {
+      "id": "regex.after.backref",
+      "label": "Regex after: backref_anchored_match",
+      "value": 0.634,
+      "unit": "ms/iter",
+      "direction": "lower-is-better",
+      "section": "performance"
+    }
+  ]
+}

@@ -1,4 +1,4 @@
-/** Typed description of the `libaux_engine` C ABI. Version 1. */
+/** Typed description of the `libaux_engine` C ABI. ABI version 3, host contract 2. */
 
 export const ABI_VERSION = 3;
 export const CONTRACT_VERSION = 2;
@@ -13,6 +13,7 @@ export const AUX_ENGINE_CONTRACT_ERROR = 6;
 
 export const ABI_VERSION_SYMBOL = "aux_engine_abi_version";
 export const CONTRACT_VERSION_SYMBOL = "aux_engine_contract_version";
+export const HOST_ROUNDTRIP_SYMBOL = "aux_engine_host_roundtrip";
 export const EVAL_SYMBOL = "aux_engine_eval";
 
 export type EvalStatus =
@@ -45,6 +46,18 @@ export type AbiVersionBinding = {
   readonly returns: "u32";
 };
 
+export type ContractVersionBinding = {
+  readonly symbol: typeof CONTRACT_VERSION_SYMBOL;
+  readonly returns: "u16";
+};
+
+export type HostRoundtripBinding = {
+  readonly symbol: typeof HOST_ROUNDTRIP_SYMBOL;
+  readonly output: "caller-buffer";
+  readonly outLength: "usize-out";
+  readonly returns: "i32";
+};
+
 export type EvalBinding = {
   readonly symbol: typeof EVAL_SYMBOL;
   readonly expression: "utf8-pointer-length";
@@ -73,6 +86,19 @@ export function contractVersion(): number {
 
 export function abiVersionBinding(): AbiVersionBinding {
   return { symbol: ABI_VERSION_SYMBOL, returns: "u32" };
+}
+
+export function contractVersionBinding(): ContractVersionBinding {
+  return { symbol: CONTRACT_VERSION_SYMBOL, returns: "u16" };
+}
+
+export function hostRoundtripBinding(): HostRoundtripBinding {
+  return {
+    symbol: HOST_ROUNDTRIP_SYMBOL,
+    output: "caller-buffer",
+    outLength: "usize-out",
+    returns: "i32",
+  };
 }
 
 export function evalBinding(): EvalBinding {

@@ -782,6 +782,17 @@ pub trait DomHost {
     }
 
     /// `Document.createProcessingInstruction(target, data)` on `document`, WHATWG DOM §4.5.
+    /// `Document.createCDATASection(data)` on `document`, WHATWG DOM §4.11.
+    fn create_cdata_section_in(
+        &mut self,
+        _document: u64,
+        _data: &str,
+    ) -> Result<u64, DomHostError> {
+        Err(DomHostError::NotSupported(
+            "CDATA sections are not supported by this host".to_owned(),
+        ))
+    }
+
     fn create_processing_instruction_in(
         &mut self,
         _document: u64,
@@ -846,7 +857,11 @@ pub trait DomHost {
     /// root is a `parsererror` element rather than an exception. The default
     /// reports `NotSupportedError` for the same reason as
     /// [`DomHost::parse_html_document`].
-    fn parse_xml_document(&mut self, _text: &str) -> Result<u64, DomHostError> {
+    fn parse_xml_document(
+        &mut self,
+        _text: &str,
+        _content_type: &str,
+    ) -> Result<u64, DomHostError> {
         Err(DomHostError::NotSupported(
             "this host cannot create a second document".to_owned(),
         ))
@@ -1431,6 +1446,33 @@ pub trait DomHost {
             "splitText is not implemented by this host".to_owned(),
         ))
     }
+    /// `CharacterData` replace-data (WHATWG DOM §4.10): replace `count` UTF-16
+    /// code units at `offset` with `data`, adjusting live range boundaries.
+    fn replace_data_range(
+        &mut self,
+        _node: u64,
+        _offset: u32,
+        _count: u32,
+        _data: &str,
+    ) -> Result<(), DomHostError> {
+        Err(DomHostError::NotSupported(
+            "replaceData is not implemented by this host".to_owned(),
+        ))
+    }
+    /// `ParentNode.replaceChildren` core, WHATWG DOM §4.2.3 (`replace all`).
+    ///
+    /// `node` is a fragment (already filled with the new children) or `None`.
+    fn replace_all(&mut self, _parent: u64, _node: Option<u64>) -> Result<(), DomHostError> {
+        Err(DomHostError::NotSupported(
+            "replaceChildren is not implemented by this host".to_owned(),
+        ))
+    }
+    /// `Text.wholeText`, WHATWG DOM §4.11.
+    fn whole_text(&mut self, _node: u64) -> Result<String, DomHostError> {
+        Err(DomHostError::NotSupported(
+            "wholeText is not implemented by this host".to_owned(),
+        ))
+    }
     /// `Node.normalize()`, WHATWG DOM §4.4.
     ///
     /// The host removes empty `Text` descendants and merges each run of
@@ -1912,6 +1954,18 @@ pub trait DomHost {
 
     /// Dissociates the selection from its range.
     ///
+    /// The opaque handle of the live range backing the selection, if any.
+    ///
+    /// Selection API §5: `getRangeAt()` returns a live view of that range.
+    fn selection_range_handle(&mut self) -> Result<Option<u64>, DomHostError> {
+        Ok(None)
+    }
+
+    /// Releases the selection's live range.
+    fn release_selection(&mut self) -> Result<(), DomHostError> {
+        Ok(())
+    }
+
     /// Spec: Selection API §Selection interface (`removeAllRanges`, `empty`).
     fn clear_selection(&mut self) -> Result<(), DomHostError> {
         Err(DomHostError::NotSupported(
@@ -4845,8 +4899,8 @@ probe(function() {
             (
                 "let d = Object.getOwnPropertyDescriptor(Temporal.PlainDate.prototype, 'year'); \
                  [typeof d.get, d.set, d.enumerable, d.configurable, d.get.name].join()",
-                // Web IDL §3.7.3: interface members are enumerable.
-                "function,,true,true,get year",
+                // ECMA-262 §17: built-in accessors are non-enumerable.
+                "function,,false,true,get year",
             ),
             (
                 "Temporal.ZonedDateTime.prototype[Symbol.toStringTag]",
@@ -9714,6 +9768,40 @@ mod dom_tests {
             Ok(())
         }
 
+        /// Spec: WHATWG DOM §4.2.3, replace all.
+        fn replace_all_run(&mut self, parent: u64, node: Option<u64>) -> Result<(), DomHostError> {
+            for child in self.child_list(parent)? {
+                self.remove_child(parent, child)?;
+            }
+            if let Some(node) = node {
+                for child in self.child_list(node)? {
+                    self.append_child(parent, child)?;
+                }
+            }
+            Ok(())
+        }
+
+        fn replace_data_run(
+            &mut self,
+            node: u64,
+            offset: u32,
+            count: u32,
+            data: &str,
+        ) -> Result<(), DomHostError> {
+            let current = self.data(node)?;
+            let length = Self::utf16_len(&current);
+            if offset > length {
+                return Err(DomHostError::IndexSize(
+                    "the offset is past the data".to_owned(),
+                ));
+            }
+            let end = offset.saturating_add(count).min(length);
+            let head = Self::utf16_slice(&current, 0, offset);
+            let tail = Self::utf16_slice(&current, end, length);
+            let replaced = format!("{head}{data}{tail}");
+            self.set_data(node, &replaced)
+        }
+
         fn clone_subtree(&mut self, node: u64, deep: bool) -> Result<u64, DomHostError> {
             self.clone_into(node, deep)
         }
@@ -9736,6 +9824,46 @@ mod dom_tests {
                 .copied();
             self.insert_before(parent, created, next)?;
             Ok(created)
+        }
+
+        /// `Text.wholeText` over the test host: this node plus its logically
+        /// adjacent `Text` siblings (WHATWG DOM §4.11).
+        fn whole_text_run(&mut self, node: u64) -> Result<String, DomHostError> {
+            let mut text = String::new();
+            let mut before = Vec::new();
+            let mut cursor = self.sibling_before(node)?;
+            while let Some(current) = cursor {
+                if self.nodes[self.any(current)?].kind != 3 {
+                    break;
+                }
+                before.push(current);
+                cursor = self.sibling_before(current)?;
+            }
+            for slot in before.into_iter().rev() {
+                text.push_str(&self.data(slot)?);
+            }
+            text.push_str(&self.data(node)?);
+            let mut cursor = self.sibling_after(node)?;
+            while let Some(current) = cursor {
+                if self.nodes[self.any(current)?].kind != 3 {
+                    break;
+                }
+                text.push_str(&self.data(current)?);
+                cursor = self.sibling_after(current)?;
+            }
+            Ok(text)
+        }
+
+        /// The previous sibling of `node`, read from its parent's child list.
+        fn sibling_before(&self, node: u64) -> Result<Option<u64>, DomHostError> {
+            let Some(parent) = self.parent_of(node)? else {
+                return Ok(None);
+            };
+            let children = self.child_list(parent)?;
+            let index = children.iter().position(|candidate| *candidate == node);
+            Ok(index
+                .and_then(|position| position.checked_sub(1))
+                .map(|before| children[before]))
         }
 
         /// The next sibling of `node`, read from its parent's child list.
@@ -10105,6 +10233,20 @@ mod dom_tests {
     }
 
     impl DomHost for TestDom {
+        fn replace_data_range(
+            &mut self,
+            node: u64,
+            offset: u32,
+            count: u32,
+            data: &str,
+        ) -> Result<(), DomHostError> {
+            self.replace_data_run(node, offset, count, data)
+        }
+
+        fn replace_all(&mut self, parent: u64, node: Option<u64>) -> Result<(), DomHostError> {
+            self.replace_all_run(parent, node)
+        }
+
         fn create_element(&mut self, name: &str) -> Result<u64, DomHostError> {
             Ok(self.element(name))
         }
@@ -10152,6 +10294,25 @@ mod dom_tests {
                 namespace: None,
                 prefix: None,
                 text: String::new(),
+                public_id: String::new(),
+                system_id: String::new(),
+                attrs: Vec::new(),
+                parent: None,
+                children: Vec::new(),
+            }))
+        }
+
+        fn create_cdata_section_in(
+            &mut self,
+            _document: u64,
+            data: &str,
+        ) -> Result<u64, DomHostError> {
+            Ok(self.allocate(TestNode {
+                kind: 4,
+                name: "#cdata-section".to_owned(),
+                namespace: None,
+                prefix: None,
+                text: data.to_owned(),
                 public_id: String::new(),
                 system_id: String::new(),
                 attrs: Vec::new(),
@@ -10662,6 +10823,10 @@ mod dom_tests {
 
         fn split_text(&mut self, node: u64, offset: u32) -> Result<u64, DomHostError> {
             self.split_text_node(node, offset)
+        }
+
+        fn whole_text(&mut self, node: u64) -> Result<String, DomHostError> {
+            self.whole_text_run(node)
         }
 
         fn normalize(&mut self, node: u64) -> Result<(), DomHostError> {

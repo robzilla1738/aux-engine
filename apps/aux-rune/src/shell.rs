@@ -34,7 +34,6 @@
 use std::collections::BTreeMap;
 
 use rune::NativeView;
-use rune::TextEdit;
 
 use ae_embed::host::{
     AccessibleHandle, CommandId, Correlation, DamageRect, Event, EventKind, FrameEvent, FrameId,
@@ -232,6 +231,10 @@ pub struct Pane {
     in_flight: Option<FrameId>,
     /// Damage of the last frame that was actually applied to the pane.
     last_damage: Option<DamageRect>,
+    /// Hit target of the page's editable node, found once per commit.
+    ime_target: Option<HitTarget>,
+    /// Marked (composing) text the page currently holds.
+    marked: Option<String>,
     /// Accessibility subtree as the engine last reported it, rebuilt per commit.
     a11y: Vec<AccessibleHandle>,
     /// Hit targets valid for the current document only.
@@ -349,22 +352,28 @@ impl Pane {
         self.health
     }
 
-    /// Whether a paint is pending.
+    /// Damage of the frame on screen.
     #[must_use]
-    pub fn paint_pending(&self) -> bool {
-        self.paint_pending
-    }
-
-    /// Whether the page clock is running.
-    #[must_use]
-    pub fn animation(&self) -> bool {
-        self.animation
+    pub fn last_damage(&self) -> Option<DamageRect> {
+        self.last_damage
     }
 
     /// Whether a frame request is outstanding.
     #[must_use]
     pub fn in_flight(&self) -> Option<FrameId> {
         self.in_flight
+    }
+
+    /// Marked text of the current composition, if any.
+    #[must_use]
+    pub fn marked(&self) -> Option<&str> {
+        self.marked.as_deref()
+    }
+
+    /// Hit target the input method edits.
+    #[must_use]
+    pub fn ime_target(&self) -> Option<HitTarget> {
+        self.ime_target
     }
 
     /// Accessibility subtree the engine reported for the committed document.
@@ -449,10 +458,17 @@ pub struct Shell {
     tabs: Vec<Pane>,
     /// Binding table: one owner per slot, so reuse is always an invalidation first.
     slots: BTreeMap<SlotId, (TabId, u32)>,
-    active: Option<TabId>,
+    /// Selected tab per window.
+    active: [Option<TabId>; 2],
+    /// Window this call is acting for.
+    window: usize,
     next_tab: u32,
     /// Pending typed text; the user owns every byte of it until a terminal event.
-    field: TextEdit,
+    /// Set when the field must be rewritten from the committed origin.
+    field_rewrite: bool,
+    /// Origin text a forced rewrite must show (a failure takes the field back).
+    field_force: Option<String>,
+    /// Whether the field owns the keyboard (mirrored from the app).
     field_focused: bool,
     next_binding: u32,
     clock: i64,
@@ -490,7 +506,7 @@ impl std::fmt::Debug for Shell {
         formatter
             .debug_struct("Shell")
             .field("tabs", &self.tabs.len())
-            .field("active", &self.active)
+            .field("active", &self.active())
             .field("slots", &self.slots.len())
             .field("stale_events", &self.stale_events)
             .finish_non_exhaustive()
@@ -507,9 +523,11 @@ impl Shell {
             engine: Engine::new("aux-rune")?,
             tabs: Vec::new(),
             slots: BTreeMap::new(),
-            active: None,
+            active: [None, None],
+            window: 0,
             next_tab: 0,
-            field: TextEdit::default(),
+            field_rewrite: false,
+            field_force: None,
             field_focused: false,
             next_binding: 0,
             clock: 0,
@@ -541,21 +559,20 @@ impl Shell {
         self.engine.contract_version()
     }
 
-    /// The editable field, for Rune's text model.
-    #[must_use]
-    pub fn field(&self) -> &TextEdit {
-        &self.field
-    }
-
-    /// Mutable field, for Rune's `on_edit` handler.
-    pub fn field_mut(&mut self) -> &mut TextEdit {
-        &mut self.field
-    }
-
     /// Whether the field owns the keyboard.
     #[must_use]
     pub fn field_focused(&self) -> bool {
         self.field_focused
+    }
+
+    /// Whether the field must be rewritten from the committed origin, once.
+    pub fn take_field_rewrite(&mut self) -> bool {
+        std::mem::take(&mut self.field_rewrite)
+    }
+
+    /// Origin a forced rewrite must show, once. Overrides focus.
+    pub fn take_field_force(&mut self) -> Option<String> {
+        self.field_force.take()
     }
 
     /// Tabs in order.
@@ -564,16 +581,63 @@ impl Shell {
         &self.tabs
     }
 
+    /// Detaches a pane from its window and hands it over, without destroying its document.
+    ///
+    /// The surface goes first; the logical view generation survives for [`Shell::adopt_pane`].
+    pub fn take_pane(&mut self, id: TabId) -> Option<Pane> {
+        let window = self.window;
+        self.detach(id);
+        let index = self.tabs.iter().position(|pane| pane.id == id)?;
+        let pane = self.tabs.remove(index);
+        if std::env::var_os("AUX_RUNE_TRACE").is_some() {
+            eprintln!(
+                "  take_pane id={id:?} window={window} tabs={} active={:?}",
+                self.tabs.len(),
+                self.active
+            );
+        }
+        if std::env::var_os("AUX_RUNE_TRACE").is_some() {
+            eprintln!(
+                "  take_pane id={id:?} window={window} tabs={}",
+                self.tabs.len()
+            );
+        }
+        if let Some(binding) = pane.binding {
+            self.slots.remove(&binding.slot);
+        }
+        if self.active[window] == Some(id) {
+            self.active[window] = self.tabs.first().map(|pane| pane.id);
+        }
+        Some(pane)
+    }
+
+    /// Takes a moved pane into the current window and selects it.
+    pub fn adopt_pane(&mut self, mut pane: Pane) {
+        pane.binding = None;
+        pane.paint_pending = true;
+        let id = pane.id;
+        let window = self.window;
+        self.tabs.push(pane);
+        self.active[window] = Some(id);
+        self.effects.push(Effect::Attach { tab: id });
+        self.dirty = true;
+    }
+
+    /// Selects the window later calls act for.
+    pub fn set_window(&mut self, window: usize) {
+        self.window = window.min(1);
+    }
+
     /// Active tab id.
     #[must_use]
     pub fn active(&self) -> Option<TabId> {
-        self.active
+        self.active[self.window]
     }
 
     /// Active pane.
     #[must_use]
     pub fn active_pane(&self) -> Option<&Pane> {
-        let id = self.active?;
+        let id = self.active()?;
         self.pane(id)
     }
 
@@ -657,7 +721,7 @@ impl Shell {
             Some(existing) => existing.min(at_us),
             None => at_us,
         });
-        if let Some(id) = self.active {
+        if let Some(id) = self.active() {
             self.mark_paint(id);
         }
     }
@@ -666,7 +730,7 @@ impl Shell {
     pub fn note_input(&mut self, class: crate::page_view::InputClass, at_us: u64) {
         self.latency_pending.push((class, at_us));
         // An input is a reason to present: the host repaints focus, caret and click feedback.
-        if let Some(id) = self.active {
+        if let Some(id) = self.active() {
             self.mark_paint(id);
         }
     }
@@ -771,6 +835,8 @@ impl Shell {
             health: ViewHealth::Live,
             in_flight: None,
             last_damage: None,
+            ime_target: None,
+            marked: None,
             a11y: Vec::new(),
             hits: BTreeMap::new(),
             bitmap: Vec::new(),
@@ -804,12 +870,15 @@ impl Shell {
 
     /// Selects a tab, moving the surface with the selection.
     pub fn select(&mut self, id: TabId) {
-        if self.active == Some(id) || self.pane(id).is_none() {
+        let window = self.window;
+        if self.active[window] == Some(id) || self.pane(id).is_none() {
             return;
         }
-        let previous = self.active;
-        self.active = Some(id);
-        if let Some(previous) = previous {
+        let previous = self.active[window];
+        self.active[window] = Some(id);
+        if let Some(previous) = previous
+            && window == 0
+        {
             self.detach(previous);
         }
         self.effects.push(Effect::Attach { tab: id });
@@ -832,8 +901,8 @@ impl Shell {
         {
             self.note_error(&error, "close");
         }
-        if self.active == Some(id) {
-            self.active = None;
+        if self.active[self.window] == Some(id) {
+            self.active[self.window] = None;
             if let Some(next) = self.tabs.get(index.min(self.tabs.len().saturating_sub(1))) {
                 let next = next.id;
                 self.select(next);
@@ -849,12 +918,8 @@ impl Shell {
             return;
         }
         self.field_focused = focused;
-        self.field.focused = focused;
-        if focused {
-            let text = self.field.text.clone();
-            self.field.anchor = 0;
-            self.field.focus = text.len();
-        } else if let Some(id) = self.active
+        if !focused
+            && let Some(id) = self.active()
             && self.pane(id).is_some_and(|pane| pane.binding.is_some())
         {
             // Hand the keyboard back to the page it was taken from.
@@ -865,9 +930,9 @@ impl Shell {
 
     /// The user asked to focus the page again.
     pub fn focus_page(&mut self) {
-        let already = !self.field_focused;
-        self.set_field_focused(false);
-        if already && let Some(id) = self.active {
+        if let Some(id) = self.active()
+            && self.pane(id).is_some_and(|pane| pane.binding.is_some())
+        {
             self.effects.push(Effect::FocusPage { tab: id });
         }
     }
@@ -875,11 +940,11 @@ impl Shell {
     /// Runs the pending field text as a command.
     ///
     /// Unchanged text reloads, exactly as a browser does with an unedited address.
-    pub fn submit_field(&mut self) {
-        let Some(id) = self.active else {
+    pub fn submit_field(&mut self, typed: &str) {
+        let Some(id) = self.active() else {
             return;
         };
-        let typed = self.field.text.trim().to_owned();
+        let typed = typed.trim().to_owned();
         let Some(pane) = self.pane(id) else {
             return;
         };
@@ -894,7 +959,6 @@ impl Shell {
                 self.note_error(&error, "navigate");
             }
         }
-        self.set_field_focused(false);
     }
 
     /// Navigates the active pane to `url`.
@@ -902,7 +966,7 @@ impl Shell {
     /// # Errors
     /// Propagates view creation when the pane needs a new view first.
     pub fn navigate(&mut self, url: &str, html: Option<&str>) -> Result<(), EngineError> {
-        let Some(id) = self.active else {
+        let Some(id) = self.active() else {
             return Ok(());
         };
         if self.pane(id).is_some_and(Pane::phase_is_recovering) {
@@ -944,7 +1008,7 @@ impl Shell {
     }
 
     fn traverse(&mut self, step: Step) {
-        let Some(id) = self.active else {
+        let Some(id) = self.active() else {
             return;
         };
         let Some(view) = self.pane(id).and_then(Pane::view) else {
@@ -986,7 +1050,7 @@ impl Shell {
 
     /// Stops the active pane's pending command.
     pub fn stop(&mut self) {
-        let Some(id) = self.active else {
+        let Some(id) = self.active() else {
             return;
         };
         let Some(command) = self.pane(id).and_then(|pane| pane.pending) else {
@@ -1038,7 +1102,7 @@ impl Shell {
             let Some(pane) = self.pane(id) else {
                 return Ok(());
             };
-            (pane.view, self.active == Some(id))
+            (pane.view, self.active[self.window] == Some(id))
         };
         let Some(view) = view else {
             // A revoked view has no handle left: only a fresh slot entry can serve the retry.
@@ -1188,7 +1252,7 @@ impl Shell {
             self.effects.push(Effect::A11y { tab: id });
         }
         // Content is interactive again: hand the keyboard back unless the field wants it.
-        if !self.field_focused && self.active == Some(id) {
+        if !self.field_focused && self.active[self.window] == Some(id) {
             self.effects.push(Effect::FocusPage { tab: id });
         }
         if let Some(pane) = self.tabs.iter_mut().find(|pane| pane.id == id) {
@@ -1211,6 +1275,9 @@ impl Shell {
 
     /// Suspends the pane's surface and drops its binding; the document stays.
     pub fn detach(&mut self, id: TabId) {
+        if std::env::var_os("AUX_RUNE_TRACE").is_some() {
+            eprintln!("  detach: tab={:?}", id);
+        }
         let Some(pane) = self.pane(id) else {
             return;
         };
@@ -1246,6 +1313,14 @@ impl Shell {
         {
             return;
         }
+        if std::env::var_os("AUX_RUNE_TRACE").is_some() {
+            eprintln!(
+                "  resize: {width}x{height} old {}x{} surface {:?}",
+                binding.width,
+                binding.height,
+                binding.surface.raw()
+            );
+        }
         match self
             .engine
             .resize_surface(view, f64::from(width), f64::from(height), scale, true)
@@ -1268,6 +1343,9 @@ impl Shell {
                     pane.paint_pending = true;
                 }
                 self.dirty = true;
+                if std::env::var_os("AUX_RUNE_TRACE").is_some() {
+                    eprintln!("  resize: surface -> {}", surface.raw());
+                }
             }
             Err(error) => self.note_error(&error, "resize"),
         }
@@ -1292,7 +1370,7 @@ impl Shell {
     /// Whether the pane should have a native view but has none.
     #[must_use]
     pub fn awaiting_attach(&self, id: TabId) -> bool {
-        self.active == Some(id)
+        self.active() == Some(id)
             && self
                 .pane(id)
                 .is_some_and(|pane| pane.view.is_some() && pane.binding.is_none())
@@ -1372,10 +1450,10 @@ impl Shell {
         let clock = self.clock;
         self.dirty = false;
 
-        if let Some(id) = self.active {
+        if let Some(id) = self.active() {
             self.run_page_clock(id, clock);
         }
-        self.last_field_text.clone_from(&self.field.text);
+        self.last_field_text.clear();
         for event in self.engine.drain_events() {
             self.apply(&event);
         }
@@ -1711,6 +1789,7 @@ impl Shell {
                     self.refresh_content(id);
                     // One semantic subtree per committed document, built here and nowhere else.
                     self.rebuild_a11y(id);
+                    self.find_editable(id);
                     // A committed document's scripts never run on their own (gap in engine.rs).
                     if let Some(view) = self.pane(id).and_then(Pane::view)
                         && let Err(error) = self.engine.run_scripts(view)
@@ -1931,15 +2010,12 @@ impl Shell {
     }
 
     fn force_field_to_committed(&mut self, id: TabId) {
-        let text = self
+        let origin = self
             .pane(id)
             .map_or_else(String::new, |pane| pane.committed_origin.clone());
-        if self.field.text != text {
-            self.field.text = text;
-            self.field.anchor = 0;
-            self.field.focus = self.field.text.len();
-            self.dirty = true;
-        }
+        self.field_rewrite = true;
+        self.field_force = Some(origin);
+        self.dirty = true;
     }
 
     /// Rebuilds the painted content from pane state (events only, never typed text).
@@ -2025,6 +2101,129 @@ impl Shell {
         )
     }
 
+    /// Looks up the page's editable node so composition has a target.
+    fn find_editable(&mut self, id: TabId) {
+        let Some(view) = self.pane(id).and_then(Pane::view) else {
+            return;
+        };
+        let target = self
+            .engine
+            .find_target(view, "q")
+            .ok()
+            .flatten()
+            .or_else(|| self.engine.find_target(view, "input").ok().flatten());
+        if let Some(pane) = self.tabs.iter_mut().find(|pane| pane.id == id) {
+            pane.ime_target = target;
+        }
+    }
+
+    /// Starts a composition on the active pane's editable, if it has one.
+    pub fn ime_start(&mut self) {
+        let Some(id) = self.active() else {
+            return;
+        };
+        let (Some(view), Some(target)) = (
+            self.pane(id).and_then(Pane::view),
+            self.pane(id).and_then(Pane::ime_target),
+        ) else {
+            return;
+        };
+        let _ = self.engine.dispatch_input(
+            view,
+            ae_embed::host::InputEvent::Focus {
+                target: Some(target),
+            },
+        );
+        match self
+            .engine
+            .dispatch_input(view, ae_embed::host::InputEvent::ImeStart)
+        {
+            Ok(_) => {
+                if let Some(pane) = self.tabs.iter_mut().find(|pane| pane.id == id) {
+                    pane.marked = Some(String::new());
+                    pane.paint_pending = true;
+                }
+                self.dirty = true;
+            }
+            Err(error) => self.note_error(&error, "ime_start"),
+        }
+    }
+
+    /// Updates the marked text.
+    pub fn ime_update(&mut self, text: &str) {
+        let Some(id) = self.active() else {
+            return;
+        };
+        let Some(view) = self.pane(id).and_then(Pane::view) else {
+            return;
+        };
+        match self.engine.dispatch_input(
+            view,
+            ae_embed::host::InputEvent::ImeUpdate {
+                text: text.to_owned(),
+            },
+        ) {
+            Ok(_) => {
+                if let Some(pane) = self.tabs.iter_mut().find(|pane| pane.id == id) {
+                    pane.marked = Some(text.to_owned());
+                    pane.paint_pending = true;
+                }
+                self.dirty = true;
+            }
+            Err(error) => self.note_error(&error, "ime_update"),
+        }
+    }
+
+    /// Commits the composition; the marked text becomes document text.
+    pub fn ime_commit(&mut self) {
+        let Some(id) = self.active() else {
+            return;
+        };
+        let Some(view) = self.pane(id).and_then(Pane::view) else {
+            return;
+        };
+        match self
+            .engine
+            .dispatch_input(view, ae_embed::host::InputEvent::ImeCommit)
+        {
+            Ok(_) => {
+                if let Some(pane) = self.tabs.iter_mut().find(|pane| pane.id == id) {
+                    pane.marked = None;
+                    pane.paint_pending = true;
+                }
+                self.dirty = true;
+            }
+            Err(error) => self.note_error(&error, "ime_commit"),
+        }
+    }
+
+    /// Cancels the composition, discarding marked text.
+    pub fn ime_cancel(&mut self) {
+        let Some(id) = self.active() else {
+            return;
+        };
+        let Some(view) = self.pane(id).and_then(Pane::view) else {
+            return;
+        };
+        match self
+            .engine
+            .dispatch_input(view, ae_embed::host::InputEvent::ImeCancel)
+        {
+            Ok(_) => {
+                if let Some(pane) = self.tabs.iter_mut().find(|pane| pane.id == id) {
+                    pane.marked = None;
+                    pane.paint_pending = true;
+                }
+                self.dirty = true;
+            }
+            Err(error) => self.note_error(&error, "ime_cancel"),
+        }
+    }
+
+    fn focus_field_if_typing(&mut self) {
+        let _ = self.field_focused;
+    }
+
     fn mark_paint(&mut self, id: TabId) {
         if let Some(pane) = self.tabs.iter_mut().find(|pane| pane.id == id) {
             pane.paint_pending = true;
@@ -2040,10 +2239,8 @@ impl Shell {
         let text = self
             .active_pane()
             .map_or_else(String::new, |pane| pane.committed_origin.clone());
-        if self.field.text != text {
-            self.field.text = text;
-            self.field.anchor = 0;
-            self.field.focus = self.field.text.len();
+        if !text.is_empty() {
+            self.field_rewrite = true;
             self.dirty = true;
         }
     }
@@ -2054,12 +2251,6 @@ impl Shell {
         } else {
             self.sync_field_to_active();
             "field follows committed origin".to_owned()
-        }
-    }
-
-    fn focus_field_if_typing(&mut self) {
-        if self.field_focused {
-            self.field.focused = true;
         }
     }
 

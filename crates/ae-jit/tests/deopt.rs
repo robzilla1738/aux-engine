@@ -1313,3 +1313,107 @@ fn tier2_head_region_replays_a_throwing_body_exactly_once() -> Test {
     assert_eq!(outcome.value, "TypeError:1");
     Ok(())
 }
+
+/// Test262's async completion protocol: `$DONE()` prints one sentinel and
+/// `$DONE(message)` prints a failure carrying the message.
+const ASYNC_DONE_SHIM: &str = "var __asyncOut = [];
+    var print = function (m) { __asyncOut.push(String(m)); };
+    var $DONE = function (m) {
+        print(m === undefined
+            ? 'Test262:AsyncTestComplete'
+            : 'Test262:AsyncTestFailure: ' + m);
+    };";
+
+/// Runs `source` to completion with the async protocol and returns the sentinel.
+fn async_outcome(source: &str, compiled: bool) -> Result<String, Box<dyn std::error::Error>> {
+    let mut realm = Realm::new()?;
+    realm.eval(ASYNC_DONE_SHIM)?;
+    let outcome = if compiled {
+        let (programs, _) = tier2_regions(source)?;
+        let run = eval_tier1_programs_report(programs, &mut realm, source, Tier1Options::default());
+        assert!(run.completed >= 1, "{source}: {run:?}");
+        run.outcome
+    } else {
+        realm.eval(source)
+    };
+    outcome?;
+    Ok(realm.eval("__asyncOut.join('|')")?.value)
+}
+
+#[test]
+fn tier2_async_and_generator_bodies_complete_natively() -> Test {
+    // A body behind `GeneratorStart`/async suspension needs no special
+    // lowering: its straight-line suffixes are ordinary regions, and entering
+    // one is invisible to the suspension protocol. Tier 0 completes through
+    // `$DONE`, so the compiled path must reach the identical sentinel.
+    for source in [
+        "async function f(a) { var s = 0; for (var i = 0; i < a; i = i + 1) { s = s + i; } return s; }
+         f(4).then(function (v) { $DONE(v === 6 ? undefined : 'sum ' + v); }, $DONE);",
+        "function* g(a) { var s = 0; for (var i = 0; i < a; i = i + 1) { s = s + i; } return s; }
+         var it = g(4);
+         var step = it.next();
+         $DONE(step.value === 6 ? undefined : 'sum ' + step.value);",
+        "async function* h(a) { var s = 0; for (var i = 0; i < a; i = i + 1) { s = s + i; } yield s; yield s + 1; }
+         (async function () {
+            var seen = [];
+            for await (var v of h(4)) { seen.push(v); }
+            $DONE(seen.join(',') === '6,7' ? undefined : 'seen ' + seen.join(','));
+         })().then(undefined, $DONE);",
+        "async function f() { let x = 20; return x + 1; }
+         f().then(function (v) { $DONE(v === 21 ? undefined : 'value ' + v); }, $DONE);",
+    ] {
+        let interpreted = async_outcome(source, false)?;
+        assert_eq!(interpreted, "Test262:AsyncTestComplete", "{source}");
+        let compiled = async_outcome(source, true)?;
+        assert_eq!(compiled, interpreted, "{source}");
+    }
+    Ok(())
+}
+
+#[test]
+fn tier2_dynamic_import_regions_are_not_bounded_by_the_absent_sentinel() -> Test {
+    // `DynamicImport::options` carries `u32::MAX` when the optional second
+    // argument is absent. Sizing the liveness rows by that sentinel would make
+    // every dynamic-import function allocate a four-billion-slot row per `pc`
+    // and never finish; the region planner must stay bounded and still plan the
+    // work around the import.
+    let source = "import('./missing.js').then(function (v) { var n = 0; n = n + 1; return n; }, function () { return 0; });";
+    let start = std::time::Instant::now();
+    let (programs, _) = tier2_regions(source)?;
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "planning took {elapsed:?}"
+    );
+    assert!(!programs.is_empty(), "no region planned around the import");
+    Ok(())
+}
+
+#[test]
+fn tier2_native_throw_inside_a_region_stays_catchable() -> Test {
+    // A compiled region raises its exceptions from inside the entry gate. The
+    // driver must route them through the interpreter's unwind so an enclosing
+    // `try` still catches: a native callee that throws is the shortest probe,
+    // because it raises without pushing a frame of its own.
+    for (source, expected) in [
+        (
+            "function f() { return JSON.parse('{'); } var caught = false; try { f(); } catch (e) { caught = e instanceof SyntaxError; } String(caught)",
+            "true",
+        ),
+        (
+            "var o = { m: function () { throw new RangeError('x'); } }; var f = () => o.m(); var name = ''; try { f(); } catch (e) { name = e.name; } name",
+            "RangeError",
+        ),
+        (
+            "function f() { return JSON.parse('{'); } var n = 0; for (var i = 0; i < 3; i = i + 1) { try { f(); } catch (e) { n = n + 1; } } n + ''",
+            "3",
+        ),
+    ] {
+        let run = tier2_run(source, Tier1Options::default())?;
+        assert!(run.completed >= 1, "{source}: {run:?}");
+        let outcome = run.outcome?;
+        assert_eq!(outcome, tier0(source)?, "{source}");
+        assert_eq!(outcome.value, expected, "{source}");
+    }
+    Ok(())
+}

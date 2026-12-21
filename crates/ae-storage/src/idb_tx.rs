@@ -13,7 +13,7 @@
 
 use crate::codec::valid_name;
 use crate::error::StorageError;
-use crate::idb::{IndexSpec, IndexedRecord, index_entries_in, records_in};
+use crate::idb::{IndexSpec, IndexedRecord, index_entries_in, record_keys_in, records_in};
 use crate::idb_cursor::{
     CursorDirection, IndexCursor, IndexEntry, RecordEntry, StoreCursor, select_index, select_record,
 };
@@ -124,6 +124,10 @@ impl Partition {
         if version == 0 {
             return Err(StorageError::InvalidVersion);
         }
+        let open = self.connection_count(database);
+        if open > 0 {
+            return Err(StorageError::UpgradeBlocked { open });
+        }
         let existing = {
             let probe = self.begin(TxMode::ReadOnly);
             probe.database_version(database)?
@@ -219,6 +223,24 @@ impl IdbTransaction<'_> {
     /// or a catalog/decode error.
     pub fn get(&self, store: &str, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
         self.readable(store)?.get_record(&self.database, store, key)
+    }
+
+    /// Primary keys inside `range`, truncated to `limit` when given
+    /// (`IDBObjectStore.getAllKeys`).
+    ///
+    /// Spec: W3C `IndexedDB` 3.0 §3.4.4 (`IDBObjectStore.getAllKeys`).
+    ///
+    /// # Errors
+    /// Returns [`StorageError::TransactionInactive`],
+    /// [`StorageError::OutOfScope`], or a catalog/decode error.
+    pub fn keys(
+        &self,
+        store: &str,
+        range: &IdbKeyRange,
+        limit: Option<usize>,
+    ) -> Result<Vec<Vec<u8>>, StorageError> {
+        let inner = self.readable(store)?;
+        record_keys_in(inner.read(), &self.database, store, range, limit)
     }
 
     /// Records inside `range`, in primary-key order.
@@ -318,6 +340,25 @@ impl IdbTransaction<'_> {
         inner.delete_record(&self.database, store, key)
     }
 
+    /// Removes every record and index entry in `store`, keeping the store and
+    /// its declared indexes (`IDBObjectStore.clear`). Returns the number of
+    /// records removed.
+    ///
+    /// Spec: W3C `IndexedDB` 3.0 §3.4.4 (`IDBObjectStore.clear`).
+    ///
+    /// # Errors
+    /// Returns [`StorageError::ReadOnly`],
+    /// [`StorageError::TransactionInactive`], [`StorageError::OutOfScope`],
+    /// or catalog/quota errors.
+    pub fn clear(&mut self, store: &str) -> Result<usize, StorageError> {
+        self.writable(store)?;
+        let inner = self
+            .inner
+            .as_mut()
+            .ok_or(StorageError::TransactionInactive)?;
+        inner.clear_store(&self.database, store)
+    }
+
     /// Creates an object store. Versionchange transactions only.
     ///
     /// # Errors
@@ -409,6 +450,99 @@ impl IdbTransaction<'_> {
             .nth(position)
             .ok_or(StorageError::Corrupt)?;
         Ok(Some(cursor.advance(RecordEntry { key, value })))
+    }
+
+    /// Advances `cursor` `count` times and returns the record it lands on
+    /// (`IDBCursor.advance`). `count` must be positive.
+    ///
+    /// Spec: W3C `IndexedDB` 3.0 §3.6.10 (`IDBCursor.advance`).
+    ///
+    /// # Errors
+    /// Returns [`StorageError::InvalidAdvance`] when `count` is zero,
+    /// [`StorageError::TransactionInactive`], [`StorageError::OutOfScope`],
+    /// or a catalog/decode error.
+    pub fn advance(
+        &self,
+        cursor: &mut StoreCursor,
+        count: u32,
+    ) -> Result<Option<RecordEntry>, StorageError> {
+        if count == 0 {
+            return Err(StorageError::InvalidAdvance);
+        }
+        let inner = self.readable(cursor.store())?;
+        if cursor.is_done() {
+            return Ok(None);
+        }
+        let rows = records_in(inner.read(), &self.database, cursor.store(), cursor.range())?;
+        let Some(start) = select_record(&rows, cursor.position(), cursor.direction()) else {
+            cursor.finish();
+            return Ok(None);
+        };
+        let skip = usize::try_from(count - 1).map_err(|_| StorageError::TooLarge)?;
+        let index = if cursor.direction().is_reverse() {
+            let Some(index) = start.checked_sub(skip) else {
+                cursor.finish();
+                return Ok(None);
+            };
+            index
+        } else {
+            let index = start.checked_add(skip).ok_or(StorageError::TooLarge)?;
+            if index >= rows.len() {
+                cursor.finish();
+                return Ok(None);
+            }
+            index
+        };
+        let (key, value) = rows.into_iter().nth(index).ok_or(StorageError::Corrupt)?;
+        Ok(Some(cursor.advance(RecordEntry { key, value })))
+    }
+
+    /// Deletes the record at the cursor's current position
+    /// (`IDBCursor.delete`).
+    ///
+    /// Spec: W3C `IndexedDB` 3.0 §3.6.7 (`IDBCursor.delete`).
+    ///
+    /// # Errors
+    /// Returns [`StorageError::ReadOnly`],
+    /// [`StorageError::TransactionInactive`], [`StorageError::OutOfScope`],
+    /// [`StorageError::NotFound`] when the cursor has no current record, or
+    /// catalog errors.
+    pub fn delete_current(&mut self, cursor: &StoreCursor) -> Result<bool, StorageError> {
+        self.writable(cursor.store())?;
+        let entry = cursor.current().ok_or(StorageError::NotFound)?;
+        let key = entry.key.clone();
+        let inner = self
+            .inner
+            .as_mut()
+            .ok_or(StorageError::TransactionInactive)?;
+        inner.delete_record(&self.database, cursor.store(), &key)
+    }
+
+    /// Replaces the value at the cursor's current key
+    /// (`IDBCursor.update`).
+    ///
+    /// Spec: W3C `IndexedDB` 3.0 §3.6.8 (`IDBCursor.update`).
+    ///
+    /// # Errors
+    /// Returns [`StorageError::ReadOnly`],
+    /// [`StorageError::TransactionInactive`], [`StorageError::OutOfScope`],
+    /// [`StorageError::NotFound`] when the cursor has no current record,
+    /// [`StorageError::Constraint`], or catalog/quota errors.
+    pub fn update_current(
+        &mut self,
+        cursor: &StoreCursor,
+        value: &[u8],
+        indexes: &[(&str, &[u8])],
+    ) -> Result<(), StorageError> {
+        self.writable(cursor.store())?;
+        let entry = cursor.current().ok_or(StorageError::NotFound)?;
+        let key = entry.key.clone();
+        let store = cursor.store().to_owned();
+        let inner = self
+            .inner
+            .as_mut()
+            .ok_or(StorageError::TransactionInactive)?;
+        inner.put_record(&self.database, &store, &key, value, indexes)
     }
 
     /// Opens a cursor over the entries of `index` whose index key is inside
@@ -856,6 +990,133 @@ mod tests {
                 b"b".to_vec(),
                 b"a".to_vec()
             ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn clear_keys_advance_and_cursor_mutation_keep_indexes_consistent() -> Result<(), StorageError>
+    {
+        let mut partition = people_partition()?;
+        seed_people(&mut partition)?;
+        let mut tx = partition.transaction("people", IdbMode::ReadWrite, &["rows"])?;
+        assert_eq!(
+            tx.keys("rows", &IdbKeyRange::all(), Some(2))?,
+            vec![b"a".to_vec(), b"b".to_vec()]
+        );
+        assert_eq!(tx.keys("rows", &IdbKeyRange::all(), None)?.len(), 5);
+
+        let mut cursor = tx.store_cursor("rows", IdbKeyRange::all(), CursorDirection::Next)?;
+        assert_eq!(
+            tx.advance(&mut cursor, 0).err(),
+            Some(StorageError::InvalidAdvance)
+        );
+        assert_eq!(
+            tx.advance(&mut cursor, 2)?.map(|entry| entry.key),
+            Some(b"b".to_vec())
+        );
+        tx.update_current(&cursor, b"updated", &[("team", b"zed")])?;
+        assert_eq!(tx.get("rows", b"b")?, Some(b"updated".to_vec()));
+        assert_eq!(
+            tx.index_entries("rows", "team", &IdbKeyRange::only(b"zed"))?
+                .into_iter()
+                .map(|record| record.primary_key)
+                .collect::<Vec<_>>(),
+            vec![b"b".to_vec()]
+        );
+        assert_eq!(
+            tx.index_entries("rows", "team", &IdbKeyRange::only(b"ada"))?
+                .into_iter()
+                .map(|record| record.primary_key)
+                .collect::<Vec<_>>(),
+            vec![b"a".to_vec()]
+        );
+        assert!(tx.delete_current(&cursor)?);
+        assert_eq!(tx.get("rows", b"b")?, None);
+        assert_eq!(
+            tx.index_entries("rows", "team", &IdbKeyRange::only(b"zed"))?
+                .len(),
+            0
+        );
+        assert_eq!(
+            tx.advance(&mut cursor, 1)?.map(|entry| entry.key),
+            Some(b"c".to_vec())
+        );
+
+        // Advancing past the end marks the cursor done.
+        assert_eq!(tx.advance(&mut cursor, 10)?, None);
+        assert!(cursor.is_done());
+        assert_eq!(tx.advance(&mut cursor, 1)?, None);
+
+        let mut reverse = tx.store_cursor("rows", IdbKeyRange::all(), CursorDirection::Prev)?;
+        assert_eq!(
+            tx.advance(&mut reverse, 2)?.map(|entry| entry.key),
+            Some(b"d".to_vec())
+        );
+        assert_eq!(
+            tx.advance(&mut reverse, 1)?.map(|entry| entry.key),
+            Some(b"c".to_vec())
+        );
+
+        // clear removes records and index entries but keeps the catalog.
+        assert_eq!(tx.clear("rows")?, 4);
+        assert_eq!(tx.records("rows", &IdbKeyRange::all())?.len(), 0);
+        assert_eq!(
+            tx.index_entries("rows", "team", &IdbKeyRange::all())?.len(),
+            0
+        );
+        assert_eq!(tx.index_specs("rows")?.len(), 1);
+        tx.put("rows", b"z", b"fresh", &[("team", b"new")])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    #[test]
+    fn open_connections_block_upgrade_and_delete_until_closed() -> Result<(), StorageError> {
+        let mut partition = people_partition()?;
+        assert_eq!(
+            partition.open_connection("missing"),
+            Err(StorageError::UnknownDatabase)
+        );
+        assert_eq!(
+            partition.close_connection("people"),
+            Err(StorageError::NotFound)
+        );
+        partition.open_connection("people")?;
+        partition.open_connection("people")?;
+        assert_eq!(partition.connection_count("people"), 2);
+        assert_eq!(
+            partition.upgrade("people", 2).err(),
+            Some(StorageError::UpgradeBlocked { open: 2 })
+        );
+        assert_eq!(
+            partition.delete_database("people"),
+            Err(StorageError::UpgradeBlocked { open: 2 })
+        );
+        partition.close_connection("people")?;
+        assert_eq!(
+            partition.upgrade("people", 2).err(),
+            Some(StorageError::UpgradeBlocked { open: 1 })
+        );
+        partition.close_connection("people")?;
+        assert_eq!(partition.connection_count("people"), 0);
+        let upgrade = partition.upgrade("people", 2)?;
+        assert_eq!(upgrade.old_version(), 1);
+        assert_eq!(upgrade.new_version(), 2);
+        upgrade.commit()?;
+
+        partition.open_connection("people")?;
+        assert!(matches!(
+            partition.delete_database("people"),
+            Err(StorageError::UpgradeBlocked { open: 1 })
+        ));
+        partition.close_connection("people")?;
+        partition.delete_database("people")?;
+        assert_eq!(
+            partition
+                .transaction("people", IdbMode::ReadOnly, &[])
+                .err(),
+            Some(StorageError::UnknownDatabase)
         );
         Ok(())
     }

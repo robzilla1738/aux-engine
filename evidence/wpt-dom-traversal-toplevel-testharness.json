@@ -1,0 +1,915 @@
+{
+  "directories": {
+    ".": {
+      "error": 6,
+      "fail": 3,
+      "files": 17,
+      "pass": 59,
+      "subtests": 68,
+      "unsupported": 0
+    }
+  },
+  "files": [
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 2,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "dom/constants.js",
+          "status": "LOADED",
+          "url": "../constants.js"
+        }
+      ],
+      "notes": [],
+      "path": "NodeFilter-constants.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Constants for acceptNode on NodeFilter interface object.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Constants for whatToShow on NodeFilter interface object.",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 4,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "NodeIterator-removal-during-filtering.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Removing the accepted node during its own filtering retargets the reference and returns the filtered node",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Removing an already-visited subtree during filtering does not disrupt forward traversal",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "referenceNode during filtering reflects the last accepted node, not the candidate",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Removing an ancestor of the in-flight position during filtering, pointer before it, with no following node within root",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 2,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "dom/common.js",
+          "status": "LOADED",
+          "url": "../common.js"
+        }
+      ],
+      "notes": [],
+      "path": "NodeIterator-removal.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Illegal invocation",
+          "name": "setup()",
+          "status": "ERROR"
+        },
+        {
+          "message": "TypeError: Cannot read properties of null or undefined (reading 'length')",
+          "name": "<script #4 line 9>",
+          "status": "ERROR"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 2,
+        "FAIL": 0,
+        "PASS": 6,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "dom/common.js",
+          "status": "LOADED",
+          "url": "../common.js"
+        }
+      ],
+      "notes": [],
+      "path": "NodeIterator.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Illegal invocation",
+          "name": "setup()",
+          "status": "ERROR"
+        },
+        {
+          "message": "",
+          "name": "detach() should be a no-op",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "createNodeIterator() parameter defaults",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "createNodeIterator() with null as arguments",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "createNodeIterator() with undefined as arguments",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Propagate exception from filter function",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Recursive filters need to throw",
+          "status": "PASS"
+        },
+        {
+          "message": "TypeError: Cannot read properties of null or undefined (reading 'length')",
+          "name": "<script #4 line 9>",
+          "status": "ERROR"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "TreeWalker-acceptNode-filter-cross-realm-null-browsing-context.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "async test did not settle before the runner finished; a pending step needs a host event",
+          "name": "<unnamed test>",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 5,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "TreeWalker-acceptNode-filter-cross-realm.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "NodeFilter is cross-realm plain object without 'acceptNode' property",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "NodeFilter is cross-realm plain object with non-callable 'acceptNode' property",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "NodeFilter is cross-realm plain object with revoked Proxy as 'acceptNode' property",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "NodeFilter is cross-realm non-callable revoked Proxy",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "NodeFilter is cross-realm callable revoked Proxy",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 14,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "dom/traversal/support/assert-node.js",
+          "status": "LOADED",
+          "url": "support/assert-node.js"
+        }
+      ],
+      "notes": [],
+      "path": "TreeWalker-acceptNode-filter.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Testing with raw function filter",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Testing with object filter",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Testing with null filter",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Testing with undefined filter",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Testing with object lacking acceptNode property",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Testing with object with non-function acceptNode property",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Testing with function having acceptNode function",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Testing with filter function that throws",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "rethrows errors when getting `acceptNode`",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "performs `Get` on every traverse",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Testing with filter object that throws",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Testing with filter object: this value and `node` argument",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Testing with raw function filter: this value",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Testing with strict raw function filter: this value",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 6,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "dom/traversal/support/assert-node.js",
+          "status": "LOADED",
+          "url": "support/assert-node.js"
+        }
+      ],
+      "notes": [],
+      "path": "TreeWalker-basic.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Construct a TreeWalker by document.createTreeWalker(root).",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Construct a TreeWalker by document.createTreeWalker(root, null, null).",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Construct a TreeWalker by document.createTreeWalker(root, undefined, undefined).",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Give an invalid root node to document.createTreeWalker().",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Walk over nodes.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Optional arguments to createTreeWalker should be optional (3 passed, null).",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 4,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "dom/traversal/support/assert-node.js",
+          "status": "LOADED",
+          "url": "support/assert-node.js"
+        }
+      ],
+      "notes": [],
+      "path": "TreeWalker-currentNode.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Test that TreeWalker.parent() doesn't set the currentNode to a node not under the root.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Test that setting currentNode to non-Node values throws.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Test that we handle setting the currentNode to arbitrary nodes not under the root element.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Test how we handle the case when the traversed to node is within the root, but the currentElement is not.",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "dom/traversal/support/assert-node.js",
+          "status": "LOADED",
+          "url": "support/assert-node.js"
+        }
+      ],
+      "notes": [],
+      "path": "TreeWalker-previousNodeLastChildReject.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Test that previousNode properly respects the filter.",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "dom/traversal/support/assert-node.js",
+          "status": "LOADED",
+          "url": "support/assert-node.js"
+        }
+      ],
+      "notes": [],
+      "path": "TreeWalker-previousSiblingLastChildSkip.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Test that previousSibling properly respects the filter.",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 2,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "TreeWalker-realm.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: parameter is not of type 'Node'",
+          "name": "Node returned by TreeWalker from different realm",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: parameter is not of type 'Node'",
+          "name": "Node returned by TreeWalker from different realm with acceptNode",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 6,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "dom/traversal/support/assert-node.js",
+          "status": "LOADED",
+          "url": "support/assert-node.js"
+        }
+      ],
+      "notes": [],
+      "path": "TreeWalker-traversal-reject.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Testing nextNode",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Testing firstChild",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Testing nextSibling",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Testing parentNode",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Testing previousSibling",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Testing previousNode",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 2,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "dom/traversal/support/assert-node.js",
+          "status": "LOADED",
+          "url": "support/assert-node.js"
+        }
+      ],
+      "notes": [],
+      "path": "TreeWalker-traversal-skip-most.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Testing nextSibling",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Testing previousSibling",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 6,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "dom/traversal/support/assert-node.js",
+          "status": "LOADED",
+          "url": "support/assert-node.js"
+        }
+      ],
+      "notes": [],
+      "path": "TreeWalker-traversal-skip.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Testing nextNode",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Testing firstChild",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Testing nextSibling",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Testing parentNode",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Testing previousSibling",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Testing previousNode",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "dom/traversal/support/assert-node.js",
+          "status": "LOADED",
+          "url": "support/assert-node.js"
+        }
+      ],
+      "notes": [],
+      "path": "TreeWalker-walking-outside-a-tree.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "walking outside a tree",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 2,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "dom/common.js",
+          "status": "LOADED",
+          "url": "../common.js"
+        }
+      ],
+      "notes": [],
+      "path": "TreeWalker.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Illegal invocation",
+          "name": "setup()",
+          "status": "ERROR"
+        },
+        {
+          "message": "",
+          "name": "Recursive filters need to throw",
+          "status": "PASS"
+        },
+        {
+          "message": "TypeError: Cannot read properties of null or undefined (reading 'length')",
+          "name": "<script #4 line 9>",
+          "status": "ERROR"
+        }
+      ]
+    }
+  ],
+  "filter": null,
+  "harness": "aux-engine/wpt-dom-testharness",
+  "limit": null,
+  "missing_apis": [],
+  "schema": 1,
+  "tests": ".corpora/wpt/dom/traversal",
+  "totals": {
+    "error": 6,
+    "fail": 3,
+    "files_executed": 17,
+    "files_selected": 17,
+    "files_with_subtests": 17,
+    "pass": 59,
+    "skipped_by_extension": 1,
+    "subtests": 68,
+    "unresolved_unsupported": 0,
+    "unsupported": 0
+  }
+}

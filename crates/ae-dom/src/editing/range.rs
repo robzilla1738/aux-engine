@@ -108,6 +108,37 @@ impl Document {
         self.set_range_target(RangeTarget::Live(id), range)
     }
 
+    /// Sets the end boundary to `point`, collapsing when `collapse` says so.
+    ///
+    /// The caller decides `collapse` because it may hold the range endpoints in
+    /// other documents (WHATWG DOM §5.6 compares trees and positions).
+    ///
+    /// # Errors
+    /// Returns [`DomError::NotFound`] for an unknown live range.
+    pub fn range_set_end_collapsing(
+        &mut self,
+        id: LiveRangeId,
+        point: BoundaryPoint,
+        collapse: bool,
+    ) -> Result<(), DomError> {
+        let range = set_end_with(self.range(id)?, point, collapse);
+        self.set_range_target(RangeTarget::Live(id), range)
+    }
+
+    /// [`Self::range_set_end_collapsing`] for the start boundary.
+    ///
+    /// # Errors
+    /// Returns [`DomError::NotFound`] for an unknown live range.
+    pub fn range_set_start_collapsing(
+        &mut self,
+        id: LiveRangeId,
+        point: BoundaryPoint,
+        collapse: bool,
+    ) -> Result<(), DomError> {
+        let range = set_start_with(self.range(id)?, point, collapse);
+        self.set_range_target(RangeTarget::Live(id), range)
+    }
+
     /// Sets the start boundary just before `node`.
     ///
     /// Spec: WHATWG DOM §5.6, `setStartBefore`.
@@ -804,7 +835,10 @@ impl Document {
     }
 }
 
-/// Applies the §5.6 set-the-start steps to an ordered range.
+/// Applies the §5.6 set-the-start steps.
+///
+/// Spec: WHATWG DOM §5.6 — the start always becomes `point`; the end collapses
+/// onto it when the new point follows the current end or sits in another tree.
 fn set_start(
     document: &Document,
     range: Range,
@@ -812,15 +846,25 @@ fn set_start(
     offset: u32,
 ) -> Result<Range, DomError> {
     let point = validate_point(document, node, offset)?;
-    if document.tree_root(range.start().node)? != document.tree_root(point.node)?
-        || point_order(document, point, range.end())? == PointOrder::After
-    {
-        return Ok(Range::from_points(point, point));
-    }
-    Ok(Range::from_points(point, range.end()))
+    let collapse = document.tree_root(range.start().node)? != document.tree_root(point.node)?
+        || point_order(document, point, range.end())? == PointOrder::After;
+    Ok(set_start_with(range, point, collapse))
 }
 
-/// Applies the §5.6 set-the-end steps to an ordered range.
+/// [`set_start`] with the collapse decision already made by the caller (a range
+/// whose endpoints live in different documents).
+#[must_use]
+pub(crate) fn set_start_with(range: Range, point: BoundaryPoint, collapse: bool) -> Range {
+    if collapse {
+        return Range::from_points(point, point);
+    }
+    Range::from_points(point, range.end())
+}
+
+/// Applies the §5.6 set-the-end steps.
+///
+/// Spec: WHATWG DOM §5.6 — the end always becomes `point`; the start collapses
+/// onto it when the new point precedes the current start or sits in another tree.
 fn set_end(
     document: &Document,
     range: Range,
@@ -828,12 +872,18 @@ fn set_end(
     offset: u32,
 ) -> Result<Range, DomError> {
     let point = validate_point(document, node, offset)?;
-    if document.tree_root(range.end().node)? != document.tree_root(point.node)?
-        || point_order(document, point, range.start())? == PointOrder::Before
-    {
-        return Ok(Range::from_points(point, point));
+    let collapse = document.tree_root(range.end().node)? != document.tree_root(point.node)?
+        || point_order(document, point, range.start())? == PointOrder::Before;
+    Ok(set_end_with(range, point, collapse))
+}
+
+/// [`set_end`] with the collapse decision already made by the caller.
+#[must_use]
+pub(crate) fn set_end_with(range: Range, point: BoundaryPoint, collapse: bool) -> Range {
+    if collapse {
+        return Range::from_points(point, point);
     }
-    Ok(Range::from_points(range.start(), point))
+    Range::from_points(range.start(), point)
 }
 
 /// The boundary point at `node`'s index plus `delta` in its parent.

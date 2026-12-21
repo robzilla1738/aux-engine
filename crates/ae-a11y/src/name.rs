@@ -52,7 +52,7 @@
 //! reaches back into the control being expanded stops at the repeated control
 //! instead of recursing.
 
-use crate::role::{Role, mapped_role, role_in_context};
+use crate::role::{Role, in_svg_context, mapped_role, role_in_context};
 use crate::snapshot::{Forest, SnapshotNode, attribute, flat, is_hidden, is_text, local_eq};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -104,6 +104,12 @@ struct Walk<'a> {
     include_hidden: bool,
     /// The control of the label whose subtree is being traversed.
     exclusion: Option<u32>,
+    /// `aria-actions` targets excluded from the host's name-from-content.
+    action_targets: Vec<u32>,
+    /// Root is a heading; nested heading descendants are skipped in content.
+    heading_root: bool,
+    /// `aria-owns` target -> owner pairs in source order.
+    reparented: Vec<(u32, u32)>,
     /// The node the computation started from.
     root: u32,
 }
@@ -194,6 +200,18 @@ fn run(
     reference: bool,
     expanding: &mut Vec<u32>,
 ) -> Outcome {
+    let action_targets = forest
+        .node(id)
+        .and_then(|node| attribute(node, "aria-actions"))
+        .map(|raw| {
+            raw.split_ascii_whitespace()
+                .filter_map(|token| forest.element_id(token))
+                .collect()
+        })
+        .unwrap_or_default();
+    let heading_root =
+        role_in_context(forest, id).is_some_and(|role| matches!(role, Role::Heading { .. }));
+    let reparented = resolve_reparented(forest);
     let mut walk = Walk {
         hop_visited: Vec::new(),
         consulted: Vec::new(),
@@ -201,6 +219,9 @@ fn run(
         reference,
         include_hidden: false,
         exclusion: None,
+        action_targets,
+        heading_root,
+        reparented,
         root: id,
     };
     let mut frames = vec![Frame::fresh(id, entry)];
@@ -293,6 +314,21 @@ fn enter(
         // so a later IDREF to it is not followed.
         walk.consulted.push(frame.id);
         if walk.exclusion == Some(frame.id) {
+            finish(walk, frames, out, &frame, String::new());
+            return;
+        }
+        // ARIA `aria-actions`: listed direct targets are excluded from the
+        // host's name-from-content.
+        if walk.action_targets.contains(&frame.id) {
+            finish(walk, frames, out, &frame, String::new());
+            return;
+        }
+        // HTML-AAM invalid heading nesting: a heading's content does not
+        // include a descendant heading's content.
+        if walk.heading_root
+            && role_in_context(forest, frame.id)
+                .is_some_and(|role| matches!(role, Role::Heading { .. }))
+        {
             finish(walk, frames, out, &frame, String::new());
             return;
         }
@@ -397,7 +433,7 @@ fn advance_sources(
                 return;
             }
             Source::Contents => {
-                frame.targets = forest.child_ids(frame.id).to_vec();
+                frame.targets = content_children(forest, frame.id, walk);
                 frame.index = 0;
                 frame.join_space = false;
                 frame.accum.clear();
@@ -486,7 +522,7 @@ fn begin_contents(
     out: &mut Out,
     mut frame: Frame,
 ) {
-    frame.targets = forest.child_ids(frame.id).to_vec();
+    frame.targets = content_children(forest, frame.id, walk);
     frame.index = 0;
     frame.join_space = false;
     frame.accum.clear();
@@ -538,6 +574,7 @@ fn from_aria_label(forest: &Forest<'_>, id: u32) -> Option<String> {
 /// content step is then inserted ahead of any tooltip source (§4.3.2 steps
 /// 2.6 and 2.9 ordering) and `title` closes the pipeline when the host
 /// language has not already placed it.
+#[allow(clippy::too_many_lines)]
 fn host_pipeline(forest: &Forest<'_>, frame: &Frame) -> Vec<Source> {
     let Some(node) = forest.node(frame.id) else {
         return Vec::new();
@@ -597,15 +634,36 @@ fn host_pipeline(forest: &Forest<'_>, frame: &Frame) -> Vec<Source> {
         }
         title_placed = push_title(&mut sources, &title);
     } else if name == "fieldset" {
-        // HTML-AAM §4.1.5: first legend child, then title.
-        if let Some(legend) = first_child_element(forest, frame.id, "legend") {
+        // HTML-AAM §4.1.5: first legend child, then title. A hidden legend
+        // does not name the fieldset; the next visible legend is used.
+        if let Some(legend) = first_visible_child_element(forest, frame.id, "legend") {
             sources.push(Source::Hops(vec![legend]));
         }
         title_placed = push_title(&mut sources, &title);
     } else if name == "table" {
-        // HTML-AAM §4.1.11: first caption child, then title.
-        if let Some(caption) = first_child_element(forest, frame.id, "caption") {
+        // HTML-AAM §4.1.11: first caption child, then title. A hidden caption
+        // does not name the table.
+        if let Some(caption) = first_visible_child_element(forest, frame.id, "caption") {
             sources.push(Source::Hops(vec![caption]));
+        }
+        title_placed = push_title(&mut sources, &title);
+    } else if name == "optgroup" {
+        // HTML-AAM `el-optgroup`: the first element child `legend` names the
+        // group, otherwise its `label` attribute.
+        if let Some(first) = first_element_child(forest, frame.id)
+            && forest
+                .node(first)
+                .is_some_and(|node| local_eq(node, "legend"))
+        {
+            sources.push(Source::Text {
+                value: raw_text(forest, first),
+                is_title: false,
+            });
+        } else if let Some(label) = attribute(node, "label") {
+            sources.push(Source::Text {
+                value: label.to_owned(),
+                is_title: false,
+            });
         }
         title_placed = push_title(&mut sources, &title);
     } else if name == "tr" || name == "td" || name == "th" {
@@ -634,6 +692,35 @@ fn host_pipeline(forest: &Forest<'_>, frame: &Frame) -> Vec<Source> {
             });
         }
         title_placed = push_title(&mut sources, &title);
+    }
+
+    // SVG-AAM §8.1: the first `title` child element, then `xlink:title`.
+    if in_svg_context(forest, frame.id) {
+        if let Some(title_element) = first_child_element(forest, frame.id, "title") {
+            let value = raw_text(forest, title_element);
+            if !flat(&value).is_empty() {
+                sources.push(Source::Text {
+                    value,
+                    is_title: false,
+                });
+            }
+        }
+        if let Some(xlink_title) = attribute(node, "xlink:title") {
+            sources.push(Source::Text {
+                value: xlink_title.to_owned(),
+                is_title: false,
+            });
+        }
+    }
+
+    // Tentative ARIA "name from heading": article, alertdialog and dialog
+    // compute a name from their first heading descendant when no author
+    // source named them (WPT `comp_name_from_heading.tentative.html`).
+    let role = role_in_context(forest, frame.id).or_else(|| mapped_role(node));
+    if role.is_some_and(|role| matches!(role, Role::AlertDialog | Role::Article | Role::Dialog))
+        && let Some(heading) = first_heading_descendant(forest, frame.id)
+    {
+        sources.push(Source::Hops(vec![heading]));
     }
 
     if contents_allowed(frame, node) {
@@ -931,12 +1018,173 @@ fn has_role_token(node: &SnapshotNode, token: &str) -> bool {
     })
 }
 
+/// Whether an element carries the boolean `hidden` host-language attribute.
+fn has_hidden_attribute(node: &SnapshotNode) -> bool {
+    node.attributes
+        .iter()
+        .any(|attribute| attribute.name.eq_ignore_ascii_case("hidden"))
+}
+
+/// Whether this node or an ancestor is hidden by host-language `hidden`.
+fn has_hidden_ancestor(forest: &Forest<'_>, id: u32) -> bool {
+    let mut cursor = Some(id);
+    while let Some(current) = cursor {
+        if forest.node(current).is_some_and(has_hidden_attribute) {
+            return true;
+        }
+        cursor = forest.parent_of(current);
+    }
+    false
+}
+
+/// Whether this node or an ancestor is excluded by `hidden`/`aria-hidden`.
+fn subtree_hidden(forest: &Forest<'_>, id: u32) -> bool {
+    let mut cursor = Some(id);
+    while let Some(current) = cursor {
+        if forest.node(current).is_some_and(is_hidden) {
+            return true;
+        }
+        cursor = forest.parent_of(current);
+    }
+    false
+}
+
+fn is_ancestor_id(forest: &Forest<'_>, candidate: u32, node: u32) -> bool {
+    let mut cursor = forest.parent_of(node);
+    while let Some(current) = cursor {
+        if current == candidate {
+            return true;
+        }
+        cursor = forest.parent_of(current);
+    }
+    false
+}
+
+/// Resolve visible `aria-owns` edges in document order.
+fn resolve_reparented(forest: &Forest<'_>) -> Vec<(u32, u32)> {
+    let mut pairs: Vec<(u32, u32)> = Vec::new();
+    for owner in &forest.order {
+        let Some(owner_node) = forest.node(*owner) else {
+            continue;
+        };
+        if subtree_hidden(forest, *owner) {
+            continue;
+        }
+        let Some(raw) = attribute(owner_node, "aria-owns") else {
+            continue;
+        };
+        for token in raw.split_ascii_whitespace() {
+            let Some(target) = forest.element_id(token) else {
+                continue;
+            };
+            if target == *owner
+                || pairs.iter().any(|(existing, _)| *existing == target)
+                || is_ancestor_id(forest, target, *owner)
+            {
+                continue;
+            }
+            let Some(target_node) = forest.node(target) else {
+                continue;
+            };
+            if is_hidden(target_node) || has_hidden_ancestor(forest, target) {
+                continue;
+            }
+            // Prevent ownership cycles by walking the existing owner chain.
+            let mut cursor = Some(*owner);
+            let mut cycle = false;
+            while let Some(current) = cursor {
+                if current == target {
+                    cycle = true;
+                    break;
+                }
+                cursor = pairs
+                    .iter()
+                    .find(|(existing, _)| *existing == current)
+                    .map(|(_, pair_owner)| *pair_owner);
+            }
+            if cycle {
+                continue;
+            }
+            pairs.push((target, *owner));
+        }
+    }
+    pairs
+}
+
+/// Ordered content children of `id`, including `aria-owns` targets and
+/// excluding descendants relocated to another owner.
+fn content_children(forest: &Forest<'_>, id: u32, walk: &Walk<'_>) -> Vec<u32> {
+    let mut children: Vec<u32> = Vec::new();
+    for child in forest.child_ids(id) {
+        let reparented_elsewhere = walk
+            .reparented
+            .iter()
+            .any(|(target, owner)| target == child && *owner != id);
+        if !reparented_elsewhere {
+            children.push(*child);
+        }
+    }
+    for (target, owner) in &walk.reparented {
+        if *owner == id && !children.contains(target) {
+            children.push(*target);
+        }
+    }
+    children
+}
+
+/// First visible heading descendant of `id` in tree order.
+fn first_heading_descendant(forest: &Forest<'_>, id: u32) -> Option<u32> {
+    let mut stack: Vec<u32> = forest.child_ids(id).iter().rev().copied().collect();
+    while let Some(current) = stack.pop() {
+        let Some(node) = forest.node(current) else {
+            continue;
+        };
+        if is_hidden(node) {
+            continue;
+        }
+        if role_in_context(forest, current).is_some_and(|role| matches!(role, Role::Heading { .. }))
+        {
+            return Some(current);
+        }
+        for child in forest.child_ids(current).iter().rev() {
+            stack.push(*child);
+        }
+    }
+    None
+}
+
 /// First direct child element with the given local name.
 fn first_child_element(forest: &Forest<'_>, id: u32, local: &str) -> Option<u32> {
     for child in forest.child_ids(id) {
         if let Some(node) = forest.node(*child)
             && !is_text(node)
             && local_eq(node, local)
+        {
+            return Some(*child);
+        }
+    }
+    None
+}
+
+/// First visible direct child element with the given local name.
+fn first_visible_child_element(forest: &Forest<'_>, id: u32, local: &str) -> Option<u32> {
+    for child in forest.child_ids(id) {
+        if let Some(node) = forest.node(*child)
+            && !is_text(node)
+            && local_eq(node, local)
+            && !is_hidden(node)
+        {
+            return Some(*child);
+        }
+    }
+    None
+}
+
+/// First direct child element of any name.
+fn first_element_child(forest: &Forest<'_>, id: u32) -> Option<u32> {
+    for child in forest.child_ids(id) {
+        if let Some(node) = forest.node(*child)
+            && !is_text(node)
         {
             return Some(*child);
         }
@@ -966,7 +1214,7 @@ fn figure_caption(forest: &Forest<'_>, id: u32) -> Option<u32> {
             }
             continue;
         }
-        if local_eq(node, "figcaption") && caption.is_none() {
+        if local_eq(node, "figcaption") && caption.is_none() && !is_hidden(node) {
             caption = Some(*child);
             continue;
         }

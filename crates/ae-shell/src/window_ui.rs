@@ -547,6 +547,12 @@ struct Counters {
     frames_submitted: u64,
     frames_presented: u64,
     frames_stale: u64,
+    /// Frames refused because the child that produced them died.
+    frames_rejected: u64,
+    /// Child deaths observed by the host.
+    child_deaths: u64,
+    /// Settled child requests that failed.
+    requests_failed: u64,
     frames_coalesced: u64,
     /// Host rejections turned into values instead of panics.
     host_errors: u64,
@@ -631,6 +637,7 @@ struct FindMatches {
     current: usize,
 }
 
+#[allow(clippy::struct_excessive_bools)]
 struct Session {
     tabs: Vec<Tab>,
     closed_tabs: Vec<ClosedTab>,
@@ -656,6 +663,8 @@ struct Session {
     status: String,
     spinner_phase: f32,
     counters: Counters,
+    /// Present once even while the window reports itself occluded.
+    force_hidden_present: bool,
     cached_chrome: Option<CachedChrome>,
     chrome_generation: u64,
     chrome_renderer: ViewportRenderer,
@@ -684,6 +693,107 @@ struct Session {
 }
 
 impl Session {
+    /// Polls every tab for a dead child and handles each death once.
+    ///
+    /// A death is observed here, not invented: the cached frame for the dead
+    /// document is refused (and traced) before the crash page replaces it, so a
+    /// frame stamped for a dead child never reaches the compositor silently.
+    fn poll_child_deaths(&mut self, window: &mut Window) {
+        let tab_count = self.tabs.len();
+        for idx in 0..tab_count {
+            let (pids, root, url, crashed) = match self.tabs.get_mut(idx) {
+                Some(tab) => (
+                    tab.browser.poll_child_deaths().unwrap_or_default(),
+                    tab.browser.root_frame(),
+                    tab.url.clone(),
+                    tab.crashed,
+                ),
+                None => continue,
+            };
+            if pids.is_empty() {
+                continue;
+            }
+            let Some(tab) = self.tabs.get(idx) else {
+                continue;
+            };
+            let stale = tab.browser.stale_child_frame(root);
+            let ids = tab.trace_ids();
+            let dead = tab.browser.frame_child_is_dead(root);
+            if let Some(reason) = stale {
+                self.counters.frames_rejected = self.counters.frames_rejected.saturating_add(1);
+                self.record_trace(
+                    ids,
+                    &TraceEvent::FrameRejected {
+                        frame: 0,
+                        why_stale: reason,
+                    },
+                );
+            }
+            if !dead || crashed {
+                continue;
+            }
+            self.counters.child_deaths = self.counters.child_deaths.saturating_add(1);
+            let detail = pids.first().map_or_else(
+                || "renderer died".to_owned(),
+                |pid| format!("renderer pid {pid} died"),
+            );
+            let failure = NavigationFailure::Paint {
+                url: url.clone(),
+                detail,
+            };
+            let _ = window;
+            self.recover_into_crash_page_in_tab(idx, &url, &failure);
+        }
+    }
+
+    /// Drains settled child requests and applies their answers.
+    ///
+    /// A settled frame-bearing command already recorded its frame on the tab's
+    /// browser, so this only invalidates the cache to make the next present
+    /// show it; failures are counted and surfaced once.
+    fn apply_request_outcomes(&mut self, window: &mut Window) -> bool {
+        let mut any_present = false;
+        let tab_count = self.tabs.len();
+        for idx in 0..tab_count {
+            let Some(tab) = self.tabs.get_mut(idx) else {
+                continue;
+            };
+            let outcomes = tab.browser.poll_requests(Instant::now());
+            if outcomes.is_empty() {
+                continue;
+            }
+            let mut present = false;
+            for outcome in outcomes {
+                match outcome.result {
+                    Ok(ref applied) => {
+                        present |= matches!(
+                            applied,
+                            ae_kernel::Outcome::Load(_)
+                                | ae_kernel::Outcome::Scroll(_)
+                                | ae_kernel::Outcome::Input(_)
+                                | ae_kernel::Outcome::Eval(_)
+                        );
+                    }
+                    Err(ref problem) => {
+                        self.counters.requests_failed =
+                            self.counters.requests_failed.saturating_add(1);
+                        let label =
+                            format!("{} frame {}", outcome.kind.label(), outcome.frame.raw());
+                        self.record_host_error_msg(&format!("{label}: {problem}"));
+                    }
+                }
+            }
+            if present {
+                any_present = true;
+                self.force_hidden_present = true;
+                self.tabs[idx].invalidate_cache();
+                self.tabs[idx].schedule.dirty_while_hidden = true;
+                let _ = window;
+            }
+        }
+        any_present
+    }
+
     fn active(&self) -> &Tab {
         &self.tabs[self.active]
     }
@@ -801,6 +911,7 @@ impl Session {
     /// Returns `None` when there is no child frame that answers them yet, which
     /// is the only case the shadow raster covers: the isolated path is what the
     /// window shows as soon as it exists.
+    #[allow(clippy::too_many_lines)]
     fn try_present_child(
         &mut self,
         page_h_pts: u32,
@@ -837,6 +948,21 @@ impl Session {
             .browser
             .child_frame(root, document, generation, scroll)
         else {
+            if std::env::var_os("AUX_ASYNC_DEBUG").is_some() {
+                let cached = self
+                    .active()
+                    .browser
+                    .child_frame(root, 0, 0, scroll)
+                    .is_some();
+                let _ = std::io::Write::write_all(
+                    &mut std::io::stderr(),
+                    format!(
+                        "CHILD-MISS doc={document} gen={generation} scroll={scroll:?} pending={} cached_at_0={cached}\n",
+                        self.active().browser.pending_requests()
+                    )
+                    .as_bytes(),
+                );
+            }
             self.active_mut().browser.note_shadow_present();
             return Ok(None);
         };
@@ -1049,11 +1175,17 @@ impl Session {
     fn present(&mut self, window: &mut Window) -> Result<(), String> {
         self.sync_tab_pacers();
         self.sync_tab_surfaces(window)?;
-        if !self.visibility.should_paint() {
+        // A hidden window still answers input: the user just acted, so the
+        // response is on screen the moment the window is unoccluded.
+        let hidden = !self.visibility.should_paint();
+        let recent_input =
+            self.active().schedule.last_input_at.elapsed() < Duration::from_millis(500);
+        if hidden && !self.force_hidden_present && !recent_input {
             self.active_mut().schedule.dirty_while_hidden = true;
             return Ok(());
         }
-        let Some((pacer_submitted, queue_depth)) = self.begin_pacer_present() else {
+        let forced = std::mem::take(&mut self.force_hidden_present) || (hidden && recent_input);
+        let Some((pacer_submitted, queue_depth)) = self.begin_pacer_present(forced) else {
             return Ok(());
         };
         self.sync_window_title(window);
@@ -1317,7 +1449,7 @@ impl Session {
         ))
     }
 
-    fn begin_pacer_present(&mut self) -> Option<(bool, u64)> {
+    fn begin_pacer_present(&mut self, forced: bool) -> Option<(bool, u64)> {
         let pacer_now = self.active().schedule.pacer_now_ns();
         let Some(pacer) = self.active_mut().schedule.pacer.as_mut() else {
             return Some((false, 1));
@@ -1325,8 +1457,12 @@ impl Session {
         pacer.mark_damage(DamageKind::FullContent);
         match pacer.poll_frame(pacer_now) {
             Ok(FrameDecision::SkipHidden) => {
-                self.active_mut().schedule.dirty_while_hidden = true;
-                None
+                if forced {
+                    Some((true, 1))
+                } else {
+                    self.active_mut().schedule.dirty_while_hidden = true;
+                    None
+                }
             }
             Ok(FrameDecision::FullFrame { .. } | FrameDecision::CompositeOnly { .. }) => {
                 Some((true, u64::from(pacer.in_flight().max(1))))
@@ -1373,12 +1509,25 @@ impl Session {
     /// content rect in points; `ae-embed` mints the generation and `ae-appkit`
     /// keys the layer table by it.
     fn attach_tab_surface(&mut self, idx: usize, window: &mut Window) -> Result<(), String> {
-        let descriptor = window
-            .surface_descriptor(
+        // A window opened with no reachable display keeps a 1x1 content view;
+        // size it to the session viewport before describing the surface, so a
+        // bound descriptor can hold the frames the shell produces.
+        // Describe the surface from the viewport the shell rasterizes, not from
+        // the live content view: a display-less window reports 0x0 there.
+        let descriptor = Window::surface_descriptor_for(
+            f64::from(self.width),
+            f64::from(self.height),
+            self.dpr,
+            ae_embed::host::ColourSpace::Srgb,
+            self.visibility.should_paint(),
+        )
+        .or_else(|_| {
+            window.surface_descriptor(
                 ae_embed::host::ColourSpace::Srgb,
                 self.visibility.should_paint(),
             )
-            .map_err(|error| error.to_string())?;
+        })
+        .map_err(|error| error.to_string())?;
         let Some(page) = self.tabs.get(idx).map(|tab| &tab.page) else {
             return Ok(());
         };
@@ -1551,6 +1700,7 @@ impl Session {
         for tab in &mut self.tabs {
             let generation = tab.page.surface_generation();
             let view = SurfaceView::new(tab.id);
+            let _ = tab.browser.cancel_requests();
             if tab.page.close().is_ok() {
                 self.counters.views_closed = self.counters.views_closed.saturating_add(1);
             }
@@ -1623,7 +1773,7 @@ impl Session {
         #[allow(clippy::cast_possible_truncation)]
         let (lx, ly) = ((x / zoom) as f32, ((y - chrome_h) / zoom) as f32);
         let link_url = {
-            let tab = self.active();
+            let tab = self.active_mut();
             tab.browser
                 .link_at_point_with_renderer(&tab.viewport_renderer, lx, ly)
                 .ok()
@@ -4062,12 +4212,20 @@ impl Session {
         let Some(previous) = self.active().page.surface_generation() else {
             return Ok(());
         };
-        let descriptor = window
-            .surface_descriptor(
+        let descriptor = Window::surface_descriptor_for(
+            f64::from(self.width),
+            f64::from(self.height),
+            self.dpr,
+            ae_embed::host::ColourSpace::Srgb,
+            self.visibility.should_paint(),
+        )
+        .or_else(|_| {
+            window.surface_descriptor(
                 ae_embed::host::ColourSpace::Srgb,
                 self.visibility.should_paint(),
             )
-            .map_err(|error| error.to_string())?;
+        })
+        .map_err(|error| error.to_string())?;
         let view = SurfaceView::new(self.active().id);
         let tab = self.active_mut();
         match tab.page.resize_surface(descriptor) {
@@ -5214,6 +5372,7 @@ fn build_session(
         status: String::new(),
         spinner_phase: 0.0,
         counters: Counters::default(),
+        force_hidden_present: false,
         cached_chrome: None,
         chrome_generation: 0,
         chrome_renderer: ViewportRenderer::new(),
@@ -5367,6 +5526,36 @@ impl JourneyRunner {
                     session,
                     &format!("close_tab:{before}->{}", session.tabs.len()),
                 );
+                Ok(())
+            }
+            JourneyStep::CrashChild => {
+                let pid = session
+                    .active()
+                    .browser
+                    .frame_os_pid(session.active().browser.root_frame());
+                let Some(pid) = pid else {
+                    return Err("crash_child: tab has no renderer process".to_owned());
+                };
+                let killed = std::process::Command::new("kill")
+                    .arg("-9")
+                    .arg(pid.to_string())
+                    .status()
+                    .is_ok_and(|status| status.success());
+                if !killed {
+                    return Err(format!("crash_child: kill -9 {pid} failed"));
+                }
+                self.advance(session, &format!("crash_child:{pid}"));
+                Ok(())
+            }
+            JourneyStep::AssertCrashed => {
+                let crashed = session.active().crashed;
+                let rejected = session.counters.frames_rejected;
+                if !crashed || rejected == 0 {
+                    return Err(format!(
+                        "assert_crashed failed: crashed={crashed} frames_rejected={rejected}"
+                    ));
+                }
+                self.advance(session, &format!("assert_crashed:rejected={rejected}"));
                 Ok(())
             }
             JourneyStep::Resize(width, height) => {
@@ -5864,7 +6053,7 @@ fn dispatch_click_link(
     query: &str,
 ) -> Result<String, String> {
     let target = {
-        let tab = session.active();
+        let tab = session.active_mut();
         tab.browser
             .visible_link_center_with_renderer(&tab.viewport_renderer, query)
             .map_err(|err| format!("click_link {query:?} layout failed: {err}"))?
@@ -5890,7 +6079,7 @@ fn dispatch_right_click_link(
     query: &str,
 ) -> Result<String, String> {
     let target = {
-        let tab = session.active();
+        let tab = session.active_mut();
         tab.browser
             .visible_link_center_with_renderer(&tab.viewport_renderer, query)
             .map_err(|err| format!("right_click_link {query:?} layout failed: {err}"))?
@@ -5935,7 +6124,7 @@ fn dispatch_hover_link(
     query: &str,
 ) -> Result<String, String> {
     let target = {
-        let tab = session.active();
+        let tab = session.active_mut();
         tab.browser
             .visible_link_center_with_renderer(&tab.viewport_renderer, query)
             .map_err(|err| format!("hover_link {query:?} layout failed: {err}"))?
@@ -5974,7 +6163,7 @@ fn find_same_origin_link_with_scroll(
 ) -> Result<Option<(f32, f32, String, String)>, String> {
     const MAX_SCROLL_PAGES: usize = 6;
     if let Some(target) = {
-        let tab = session.active();
+        let tab = session.active_mut();
         tab.browser
             .visible_same_origin_link_center_with_renderer(&tab.viewport_renderer, allowed_origins)
             .map_err(|err| format!("click_same_origin_link layout failed: {err}"))?
@@ -6011,7 +6200,7 @@ fn find_same_origin_link_with_scroll(
         session.active_mut().invalidate_for_scroll();
         session.present(handle)?;
         let target = {
-            let tab = session.active();
+            let tab = session.active_mut();
             tab.browser
                 .visible_same_origin_link_center_with_renderer(
                     &tab.viewport_renderer,
@@ -6059,7 +6248,7 @@ fn dispatch_focus_text_input(
     pending_scroll: &PendingScroll,
 ) -> Result<String, String> {
     let target = {
-        let tab = session.active();
+        let tab = session.active_mut();
         tab.browser
             .visible_text_input_center_with_renderer(&tab.viewport_renderer)
             .map_err(|err| format!("focus_text_input layout failed: {err}"))?
@@ -6131,9 +6320,9 @@ fn check_assert_title(session: &Session, needle: &str) -> Result<String, String>
     Ok(format!("assert_title:{}", truncate(&actual, 40)))
 }
 
-fn check_assert_text(session: &Session, needle: &str) -> Result<String, String> {
+fn check_assert_text(session: &mut Session, needle: &str) -> Result<String, String> {
     let text = session
-        .active()
+        .active_mut()
         .browser
         .visible_text()
         .map_err(|err| err.to_string())?;
@@ -6147,9 +6336,9 @@ fn check_assert_text(session: &Session, needle: &str) -> Result<String, String> 
     Ok(format!("assert_text:{needle}"))
 }
 
-fn check_visible_words(session: &Session, min_words: usize) -> Result<String, String> {
+fn check_visible_words(session: &mut Session, min_words: usize) -> Result<String, String> {
     let text = session
-        .active()
+        .active_mut()
         .browser
         .visible_text()
         .map_err(|err| err.to_string())?;
@@ -6255,9 +6444,9 @@ fn check_stopped(session: &Session) -> Result<String, String> {
     ))
 }
 
-fn check_error_page(session: &Session) -> Result<String, String> {
+fn check_error_page(session: &mut Session) -> Result<String, String> {
     let text = session
-        .active()
+        .active_mut()
         .browser
         .visible_text()
         .map_err(|err| err.to_string())?;
@@ -6443,11 +6632,21 @@ pub(crate) fn run(config: &WindowLaunchConfig) -> Result<String, String> {
     if let Some(problem) = pending {
         return Err(format!("window input failed: {problem}"));
     }
+    if std::env::var_os("AUX_IDLE_DEBUG").is_some() {
+        let _ = std::io::Write::write_all(
+            &mut std::io::stderr(),
+            format!(
+                "PUMP-OK close={:?} frames={}\n",
+                pump_receipt.close_reason, pump_receipt.frames_presented
+            )
+            .as_bytes(),
+        );
+    }
     let mut session = session.borrow_mut();
     record_session_end_trace(&mut session, &pump_receipt);
     flush_session_cpu_trace(&mut session, backing_scale);
     session.teardown_host_views(&mut window);
-    Ok(format_receipt(&session, backing_scale, &pump_receipt))
+    Ok(format_receipt(&mut session, backing_scale, &pump_receipt))
 }
 
 fn record_session_end_trace(session: &mut Session, pump_receipt: &ae_appkit::Receipt) {
@@ -6613,6 +6812,12 @@ fn run_schedule_step(
         }
         Ok(None) => None,
         Err(problem) => {
+            if std::env::var_os("AUX_IDLE_DEBUG").is_some() {
+                let _ = std::io::Write::write_all(
+                    &mut std::io::stderr(),
+                    format!("IDLE-ERR: {problem}\n").as_bytes(),
+                );
+            }
             if let Ok(mut slot) = idle_error.try_borrow_mut()
                 && slot.is_none()
             {
@@ -7008,6 +7213,7 @@ fn apply_pending_scroll(session: &mut Session, pending_scroll: &PendingScroll) -
     scrolled
 }
 
+#[allow(clippy::too_many_lines)]
 fn idle_tick(
     session: &mut Session,
     handle: &mut Window,
@@ -7016,6 +7222,26 @@ fn idle_tick(
 ) -> Result<Option<(Duration, WakeReason)>, String> {
     if session.should_close {
         return Ok(None);
+    }
+    if std::env::var_os("AUX_ASYNC_DEBUG").is_some() {
+        let pending: usize = session
+            .tabs
+            .iter()
+            .map(|tab| tab.browser.pending_requests())
+            .sum();
+        let _ = std::io::Write::write_all(
+            &mut std::io::stderr(),
+            format!("TICK pending={pending}\n").as_bytes(),
+        );
+    }
+    session.poll_child_deaths(handle);
+    // A settled child frame is the new truth for the page: present it before
+    // anything else can decide the window is idle.
+    // A settled child frame is new truth for the page; present it even when
+    // the window currently reports itself occluded, so the buffer and the
+    // child frame loop stay current.
+    if session.apply_request_outcomes(handle) {
+        session.present(handle)?;
     }
     session.poll_pending_navigation(handle)?;
     if let Some(runner) = journey.as_deref_mut() {
@@ -7026,6 +7252,13 @@ fn idle_tick(
     }
 
     let mut next_wake: Option<(Duration, WakeReason)> = None;
+    // Child deaths are delivered to the host, not to this event loop, so an
+    // idle window must still look for them.
+    push_wake(
+        &mut next_wake,
+        Duration::from_millis(500),
+        WakeReason::Timer,
+    );
     if let Some(runner) = journey.as_deref()
         && let Some(delay) = runner.next_wake_delay(session)
     {
@@ -7037,6 +7270,15 @@ fn idle_tick(
             Duration::from_millis(25),
             WakeReason::Navigation,
         );
+    }
+    // Poll in-flight child requests until they all settle, so a frame that
+    // arrives while the window is otherwise idle is presented promptly.
+    if session
+        .tabs
+        .iter()
+        .any(|tab| tab.browser.pending_requests() > 0)
+    {
+        push_wake(&mut next_wake, Duration::from_millis(4), WakeReason::Timer);
     }
 
     let scrolled = apply_pending_scroll(session, pending_scroll);
@@ -7221,7 +7463,7 @@ fn run_scheduled_browser_tick(
 
 #[allow(clippy::too_many_lines)]
 fn format_receipt(
-    session: &Session,
+    session: &mut Session,
     backing_scale: f64,
     pump_receipt: &ae_appkit::Receipt,
 ) -> String {
@@ -7237,13 +7479,14 @@ fn format_receipt(
         .sum();
     let script_errors: usize = session.tabs.iter().map(Tab::script_errors).sum();
     let title = session.active().title();
-    let active = session.active();
-    let root = active.browser.root_frame();
-    let scroll_y = active.browser.frame_scroll(root).map_or(0, |(_, y)| y);
-    let visible_words = active
+    let visible_words = session
+        .active_mut()
         .browser
         .visible_text()
         .map_or(0, |text| text.split_whitespace().count());
+    let active = session.active();
+    let root = active.browser.root_frame();
+    let scroll_y = active.browser.frame_scroll(root).map_or(0, |(_, y)| y);
     let mut lines = vec![
         format!(
             "window=created {}x{} title={title} chrome={CHROME_HEIGHT}",
@@ -7332,6 +7575,33 @@ fn format_receipt(
         "views_replaced={}",
         session.counters.views_replaced
     ));
+    lines.push(format!(
+        "frames_rejected={}",
+        session.counters.frames_rejected
+    ));
+    lines.push(format!("child_deaths={}", session.counters.child_deaths));
+    let (submitted, settled, retried) = session
+        .tabs
+        .iter()
+        .map(|tab| tab.browser.request_totals())
+        .fold((0_u64, 0_u64, 0_u64), |acc, cur| {
+            (acc.0 + cur.0, acc.1 + cur.1, acc.2 + cur.2)
+        });
+    lines.push(format!("requests_submitted={submitted}"));
+    lines.push(format!("requests_settled={settled}"));
+    lines.push(format!("requests_retried={retried}"));
+    lines.push(format!(
+        "requests_pending={}",
+        session
+            .tabs
+            .iter()
+            .map(|tab| tab.browser.pending_requests())
+            .sum::<usize>()
+    ));
+    lines.push(format!(
+        "requests_failed={}",
+        session.counters.requests_failed
+    ));
     lines.push(format!("host_errors={host_errors}"));
     lines.push(format!("host_stale={host_stale}"));
     lines.push(format!(
@@ -7347,8 +7617,9 @@ fn format_receipt(
     // frame answered that document and binding yet.
     for (idx, tab) in session.tabs.iter().enumerate() {
         lines.push(format!(
-            "pixels_tab={idx} source={} child_frames_consumed={} child_load_failures={} child_loads={} child_scrolls={} renderer_pid={}",
+            "pixels_tab={idx} source={} shadow_presents={} child_frames_consumed={} child_load_failures={} child_loads={} child_scrolls={} renderer_pid={}",
             tab.browser.diagnostics_source().label(),
+            tab.browser.shadow_presents(),
             tab.browser.child_frames_consumed(),
             tab.browser.child_frame_failures(),
             tab.browser.child_round_trips().0,
@@ -8363,10 +8634,10 @@ fn step_selection(driver: &mut LiveDriver) -> Result<String, String> {
 /// Step 5: stitched accessibility bounds, cross-checked two ways.
 fn step_accessibility(driver: &mut LiveDriver) -> Result<String, String> {
     let session = session_of(driver);
-    let s = session
-        .try_borrow()
+    let mut s = session
+        .try_borrow_mut()
         .map_err(|_| "session busy".to_owned())?;
-    let browser = &s.active().browser;
+    let browser = &mut s.active_mut().browser;
     let Some(child) = driver.child_frame else {
         return Err("child frame missing".to_owned());
     };

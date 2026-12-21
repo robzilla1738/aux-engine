@@ -14,6 +14,7 @@
 //! Wayland surfaces, Android surfaces, and headless GPU/CPU offscreen
 //! targets, all alpha-capable for translucent shells).
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 pub use ae_agent::{
@@ -174,7 +175,37 @@ impl Engine {
     pub fn partition(&mut self, spec: PartitionSpec) -> StoragePartition {
         let id = self.next_partition;
         self.next_partition = self.next_partition.saturating_add(1);
-        StoragePartition { spec, id }
+        StoragePartition {
+            spec,
+            id,
+            appearance: RefCell::new(AppearanceConfig::default()),
+        }
+    }
+}
+
+/// Theme, accent, and translucency configuration for a partition's views.
+///
+/// Spec: Aux Engine SPEC §21 (`StoragePartition::set_appearance`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppearanceConfig {
+    /// Dark theme active.
+    pub dark: bool,
+    /// Accent colour as an `#rrggbb` string.
+    pub accent: String,
+    /// Translucent materials enabled.
+    pub translucent: bool,
+    /// Automatic darkening enabled.
+    pub auto_dark: bool,
+}
+
+impl Default for AppearanceConfig {
+    fn default() -> Self {
+        Self {
+            dark: false,
+            accent: "#2563eb".to_owned(),
+            translucent: false,
+            auto_dark: false,
+        }
     }
 }
 
@@ -214,6 +245,7 @@ impl PartitionSpec {
 pub struct StoragePartition {
     spec: PartitionSpec,
     id: u64,
+    appearance: RefCell<AppearanceConfig>,
 }
 
 impl StoragePartition {
@@ -227,6 +259,18 @@ impl StoragePartition {
     #[must_use]
     pub const fn id(&self) -> u64 {
         self.id
+    }
+
+    /// Sets the theme accent, auto-dark, and translucency for views minted
+    /// from this partition (SPEC §21).
+    pub fn set_appearance(&self, config: AppearanceConfig) {
+        *self.appearance.borrow_mut() = config;
+    }
+
+    /// Current appearance configuration.
+    #[must_use]
+    pub fn appearance(&self) -> AppearanceConfig {
+        self.appearance.borrow().clone()
     }
 
     /// Creates a [`WebView`] rendering into `surface` with `delegate`.
@@ -272,6 +316,108 @@ pub struct NavigationEvent {
     pub url: String,
 }
 
+/// Optional Safe Browsing-style URL reputation check (SPEC §21).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReputationCheck {
+    /// URL the view is about to load.
+    pub url: String,
+}
+
+/// Reputation verdict returned by [`ViewDelegate::on_url_reputation`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReputationDecision {
+    /// URL is allowed.
+    Allow,
+    /// URL is blocked before any request is sent.
+    Block,
+}
+
+/// One permission request with origin and capability (SPEC §21).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermissionRequest {
+    /// Capability name such as `"geolocation"` or `"camera"`.
+    pub capability: String,
+    /// Origin requesting the capability.
+    pub origin: String,
+}
+
+/// HTTP authentication challenge (SPEC §21).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthChallenge {
+    /// Origin presenting the challenge.
+    pub origin: String,
+    /// Authentication realm.
+    pub realm: String,
+}
+
+/// Credentials or cancellation for an [`AuthChallenge`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthDecision {
+    /// Cancel the request without credentials.
+    Cancel,
+    /// Provide a username and password.
+    Provide {
+        /// Username.
+        username: String,
+        /// Password.
+        password: String,
+    },
+}
+
+/// One download request (SPEC §21).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadRequest {
+    /// Source URL.
+    pub url: String,
+    /// Suggested file name, if any.
+    pub suggested_name: Option<String>,
+}
+
+/// Whether a download is accepted (SPEC §21).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadDecision {
+    /// Accept the download.
+    Accept,
+    /// Discard the download.
+    Discard,
+}
+
+/// A page request to open a new window or tab (SPEC §21).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewWindowRequest {
+    /// Requested URL.
+    pub url: String,
+}
+
+/// A context-menu request from the page (SPEC §21).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextMenuRequest {
+    /// Target node or element identifier.
+    pub target: String,
+    /// Click coordinates in CSS pixels.
+    pub x: i32,
+    /// Click coordinates in CSS pixels.
+    pub y: i32,
+}
+
+/// Result of `window.find()` / find-in-page (SPEC §21).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FindResult {
+    /// Number of matches found.
+    pub matches: u32,
+    /// Index of the active match.
+    pub active_match: Option<u32>,
+}
+
+/// Crash information delivered to [`ViewDelegate::on_crash`] (SPEC §21).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CrashInfo {
+    /// URLs or frame description associated with the crash.
+    pub url: String,
+    /// Human-readable crash detail.
+    pub detail: String,
+}
+
 /// Embedder callbacks for one [`WebView`].
 ///
 /// Every method has a permissive default so an embedder implements only what
@@ -289,6 +435,47 @@ pub trait ViewDelegate: std::fmt::Debug {
     fn on_permission(&self, capability: &str) -> PermissionDecision {
         let _ = capability;
         PermissionDecision::Denied
+    }
+
+    /// Optional URL reputation hook; blocks before loading when `Block`.
+    fn on_url_reputation(&self, req: &ReputationCheck) -> ReputationDecision {
+        let _ = req;
+        ReputationDecision::Allow
+    }
+
+    /// Structured permission request with origin (the legacy
+    /// [`Self::on_permission`] callback remains for capability-only delegates).
+    fn on_permission_request(&self, req: &PermissionRequest) -> PermissionDecision {
+        self.on_permission(&req.capability)
+    }
+
+    /// Decides an HTTP authentication challenge.
+    fn on_auth_challenge(&self, req: &AuthChallenge) -> AuthDecision {
+        let _ = req;
+        AuthDecision::Cancel
+    }
+
+    /// Decides whether a download is accepted.
+    fn on_download(&self, req: &DownloadRequest) -> DownloadDecision {
+        let _ = req;
+        DownloadDecision::Accept
+    }
+
+    /// Decides whether a page-requested new window is admitted and which view
+    /// hosts it. Returning `None` cancels the popup.
+    fn on_new_window(&self, req: &NewWindowRequest) -> Option<WebView> {
+        let _ = req;
+        None
+    }
+
+    /// Observes a page context-menu request.
+    fn on_context_menu(&self, req: &ContextMenuRequest) {
+        let _ = req;
+    }
+
+    /// Observes the result of an in-page find.
+    fn on_find_result(&self, result: &FindResult) {
+        let _ = result;
     }
 
     /// Reports a page crash; the view keeps its last document.
@@ -319,6 +506,21 @@ pub struct WebView {
 }
 
 impl WebView {
+    /// Creates a fresh empty view on `surface` with `delegate`.
+    ///
+    /// Useful to delegates implementing [`ViewDelegate::on_new_window`].
+    ///
+    /// # Errors
+    /// The backing JavaScript realm could not be constructed.
+    pub fn new(surface: HostSurface, delegate: Box<dyn ViewDelegate>) -> Result<Self, EmbedError> {
+        Ok(Self {
+            embed: Embed::empty()?,
+            surface,
+            delegate,
+            url: String::new(),
+        })
+    }
+
     /// Navigates to `url` by parsing `html`, after asking the delegate.
     ///
     /// A [`NavigationDecision::Cancel`] leaves the current document in place
@@ -332,6 +534,12 @@ impl WebView {
         url: &str,
         html: &str,
     ) -> Result<NavigationDecision, EmbedError> {
+        if self.delegate.on_url_reputation(&ReputationCheck {
+            url: url.to_owned(),
+        }) == ReputationDecision::Block
+        {
+            return Ok(NavigationDecision::Cancel);
+        }
         let decision = self.delegate.on_navigation(&NavigationEvent {
             url: url.to_owned(),
         });
@@ -748,6 +956,120 @@ mod tests {
             .map_err(|e| e.to_string())?;
         assert_eq!(snap.marks.len(), 1);
         assert_ne!(snap.rgba, fb);
+        Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn delegate_callbacks_and_partition_appearance_round_trip() -> Result<(), String> {
+        use super::{
+            AppearanceConfig, AuthChallenge, AuthDecision, ContextMenuRequest, DownloadDecision,
+            DownloadRequest, FindResult, NewWindowRequest, ReputationCheck, ReputationDecision,
+        };
+        #[derive(Debug)]
+        struct Delegate;
+        impl ViewDelegate for Delegate {
+            fn on_url_reputation(&self, req: &ReputationCheck) -> ReputationDecision {
+                if req.url.contains("malware") {
+                    ReputationDecision::Block
+                } else {
+                    ReputationDecision::Allow
+                }
+            }
+            fn on_auth_challenge(&self, _req: &AuthChallenge) -> AuthDecision {
+                AuthDecision::Provide {
+                    username: "u".to_owned(),
+                    password: "p".to_owned(),
+                }
+            }
+            fn on_download(&self, _req: &DownloadRequest) -> DownloadDecision {
+                DownloadDecision::Discard
+            }
+            fn on_new_window(&self, req: &NewWindowRequest) -> Option<super::WebView> {
+                let mut child = super::WebView::new(
+                    HostSurface::Headless {
+                        width: 40,
+                        height: 30,
+                    },
+                    Box::new(AllowAllDelegate),
+                )
+                .ok()?;
+                let _ = child.navigate_html(&req.url, "<!doctype html><html><body>x</body></html>");
+                Some(child)
+            }
+            fn on_context_menu(&self, _req: &ContextMenuRequest) {}
+            fn on_find_result(&self, _result: &FindResult) {}
+        }
+
+        let delegate = Delegate;
+        assert_eq!(
+            delegate.on_url_reputation(&ReputationCheck {
+                url: "https://safe.example".to_owned()
+            }),
+            ReputationDecision::Allow
+        );
+        assert_eq!(
+            delegate.on_url_reputation(&ReputationCheck {
+                url: "https://malware.example".to_owned()
+            }),
+            ReputationDecision::Block
+        );
+        assert!(
+            delegate
+                .on_new_window(&NewWindowRequest {
+                    url: "about:popup".to_owned()
+                })
+                .is_some()
+        );
+        assert_eq!(
+            delegate.on_auth_challenge(&AuthChallenge {
+                origin: "https://a.example".to_owned(),
+                realm: "r".to_owned()
+            }),
+            AuthDecision::Provide {
+                username: "u".to_owned(),
+                password: "p".to_owned()
+            }
+        );
+        assert_eq!(
+            delegate.on_download(&DownloadRequest {
+                url: "https://a.example/f".to_owned(),
+                suggested_name: None
+            }),
+            DownloadDecision::Discard
+        );
+
+        let mut engine = Engine::new(EngineConfig::default()).map_err(|e| e.to_string())?;
+        let partition = engine.partition(PartitionSpec::ephemeral("appearance"));
+        let config = AppearanceConfig {
+            dark: true,
+            accent: "#ff0000".to_owned(),
+            translucent: true,
+            auto_dark: true,
+        };
+        partition.set_appearance(config.clone());
+        assert_eq!(partition.appearance(), config);
+
+        let mut view = partition
+            .create_view(
+                HostSurface::Headless {
+                    width: 64,
+                    height: 48,
+                },
+                Box::new(Delegate),
+            )
+            .map_err(|e| e.to_string())?;
+        let blocked = view
+            .navigate_html("https://malware.example/", "<!doctype html><html></html>")
+            .map_err(|e| e.to_string())?;
+        assert_eq!(blocked, NavigationDecision::Cancel);
+        let allowed = view
+            .navigate_html(
+                "https://safe.example/",
+                "<!doctype html><html><body>ok</body></html>",
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(allowed, NavigationDecision::Allow);
         Ok(())
     }
 

@@ -1445,6 +1445,37 @@ impl Window {
         platform::surface_counters(&self.platform)
     }
 
+    /// Builds a [`SurfaceDescriptor`] from explicit point geometry and scale,
+    /// without reading the content view.
+    ///
+    /// A window opened while the display is unreachable reports a degenerate
+    /// content view; a caller that already knows the size it will rasterize can
+    /// describe the surface from that instead.
+    ///
+    /// # Errors
+    /// [`AppKitError::Surface`] when the geometry is not positive and finite.
+    pub fn surface_descriptor_for(
+        width_pts: f64,
+        height_pts: f64,
+        scale: f64,
+        colour_space: ColourSpace,
+        visible: bool,
+    ) -> Result<SurfaceDescriptor, AppKitError> {
+        platform::surface_descriptor_for(width_pts, height_pts, scale, colour_space, visible)
+    }
+
+    /// Sizes the window content to `width` x `height` points.
+    ///
+    /// A window opened while the display is unreachable keeps a 1x1 content
+    /// view, which makes every frame "outside the surface"; sizing it to the
+    /// session viewport before binding a surface is what keeps frames valid.
+    ///
+    /// # Errors
+    /// [`AppKitError::WindowBusy`] or a typed framework failure.
+    pub fn set_content_size(&mut self, width: f64, height: f64) -> Result<(), AppKitError> {
+        platform::set_content_size(&self.platform, width, height)
+    }
+
     /// The native `WindowServer` window number (`NSWindow windowNumber`),
     /// usable with macOS `screencapture -l <id>`.
     ///

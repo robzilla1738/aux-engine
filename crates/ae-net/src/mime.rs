@@ -130,6 +130,74 @@ impl MimeType {
         String::new()
     }
 
+    /// Returns the MIME type groups this record belongs to, in the standard's
+    /// canonical order: `image`, `audio or video`, `font`, `ZIP-based`,
+    /// `archive`, `XML`, `HTML`, `scriptable`, `JavaScript`, `JSON`.
+    ///
+    /// Parameters are ignored: membership is defined on the type, subtype, and
+    /// essence only, so `application/ogg;x=x` is still an audio-or-video type
+    /// and `x/x;x=font/woff` is not a font type.
+    ///
+    /// Spec: MIME Sniffing §4.6 (MIME type groups).
+    #[must_use]
+    pub fn groups(&self) -> Vec<&'static str> {
+        let mut groups = Vec::new();
+        if self.type_name == "image" {
+            groups.push("image");
+        }
+        if matches!(self.type_name.as_str(), "audio" | "video")
+            || self.is_essence("application", "ogg")
+        {
+            groups.push("audio or video");
+        }
+        let font_type = self.type_name == "font"
+            || matches!(
+                self.essence().as_str(),
+                "application/font-cff"
+                    | "application/font-off"
+                    | "application/font-otf"
+                    | "application/font-sfnt"
+                    | "application/font-ttf"
+                    | "application/font-woff"
+                    | "application/vnd.ms-fontobject"
+                    | "application/vnd.ms-opentype"
+            );
+        if font_type {
+            groups.push("font");
+        }
+        if self.subtype.ends_with("+zip") || self.is_essence("application", "zip") {
+            groups.push("ZIP-based");
+        }
+        if matches!(
+            self.essence().as_str(),
+            "application/x-rar-compressed" | "application/zip" | "application/x-gzip"
+        ) {
+            groups.push("archive");
+        }
+        let xml = is_xml_mime_type(&self.type_name, &self.subtype);
+        if xml {
+            groups.push("XML");
+        }
+        let html = self.is_essence("text", "html");
+        if html {
+            groups.push("HTML");
+        }
+        if xml || html || self.is_essence("application", "pdf") {
+            groups.push("scriptable");
+        }
+        if is_javascript_mime_type(&self.type_name, &self.subtype) {
+            groups.push("JavaScript");
+        }
+        if is_json_mime_type(&self.type_name, &self.subtype) {
+            groups.push("JSON");
+        }
+        groups
+    }
+
+    fn is_essence(&self, type_name: &str, subtype: &str) -> bool {
+        self.type_name == type_name && self.subtype == subtype
+    }
+
     /// Canonical encoding name from the `charset` parameter, if it labels one.
     ///
     /// Spec: Encoding §4.2 (`get an encoding`), using the `charset` parameter as the label.
@@ -215,9 +283,10 @@ fn is_xml_mime_type(type_name: &str, subtype: &str) -> bool {
     subtype.ends_with("+xml") || matches!((type_name, subtype), ("application" | "text", "xml"))
 }
 
-/// MIME Sniffing §4.2 step 5 is user-agent-defined. This engine presents HTML documents.
+/// MIME Sniffing §4.2 step 5 is user-agent-defined. This engine presents HTML
+/// documents and PNG images, so those two essences minimize to themselves.
 fn is_supported_by_user_agent(type_name: &str, subtype: &str) -> bool {
-    type_name == "text" && subtype == "html"
+    matches!((type_name, subtype), ("text", "html") | ("image", "png"))
 }
 
 struct Cursor<'a> {

@@ -152,6 +152,9 @@ selectors! {
     can_become_key_window => "canBecomeKeyWindow",
     previous_key_view => "previousKeyView",
     convert_point_to_view => "convertPoint:toView:",
+    convert_rect_to_view => "convertRect:toView:",
+    convert_rect_to_screen_sel => "convertRectToScreen:",
+    utf8_string => "UTF8String",
     count => "count",
     object_at_index => "objectAtIndex:",
     dealloc => "dealloc",
@@ -185,6 +188,14 @@ selectors! {
     set_line_width => "setLineWidth:",
     calibrated_rgb => "colorWithCalibratedRed:green:blue:alpha:",
     set_needs_display_in_rect => "setNeedsDisplayInRect:",
+    set_marked_text => "setMarkedText:selectedRange:replacementRange:",
+    insert_text => "insertText:replacementRange:",
+    has_marked_text => "hasMarkedText",
+    marked_range => "markedRange",
+    selected_range => "selectedRange",
+    do_command => "doCommandBySelector:",
+    first_rect_for_range => "firstRectForCharacterRange:actualRange:",
+    valid_attributes => "validAttributesForMarkedText",
     accessibility_children => "accessibilityChildren",
     accessibility_help => "accessibilityHelp",
     accessibility_title => "accessibilityTitle",
@@ -943,5 +954,105 @@ pub unsafe fn set_a11y_override(element: Id, value: Id, attribute: Id) {
     // SAFETY: caller guarantees the objects; the selector copies what it needs.
     unsafe {
         let _: i8 = send_two(element, accessibility_set_override(), value, attribute);
+    }
+}
+
+/// `NSRange` as AppKit passes it: location then length, both `NSUInteger`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NSRange {
+    /// First index.
+    pub location: usize,
+    /// Count from `location`.
+    pub length: usize,
+}
+
+/// `NSNotFound` for an absent range.
+pub const NOT_FOUND: usize = usize::MAX;
+
+/// Sends a `NSTextInputClient` selection message: text plus two ranges.
+///
+/// # Safety
+/// `obj` must be live and implement the selector; both ranges are value types.
+pub unsafe fn send_text_ranges(obj: Id, sel: Sel, text: Id, first: NSRange, second: NSRange) {
+    // SAFETY: caller guarantees the receiver and selector; the aggregates are register-passed.
+    unsafe {
+        let msg: unsafe extern "C-unwind" fn(Id, Sel, Id, NSRange, NSRange) = mem::transmute::<
+            *const (),
+            unsafe extern "C-unwind" fn(Id, Sel, Id, NSRange, NSRange),
+        >(
+            objc_msgSend as *const (),
+        );
+        let _: () = msg(obj, sel, text, first, second);
+    }
+}
+
+/// Reads an `NSString` passed by AppKit.
+///
+/// # Safety
+/// `text` must be a live `NSString` or null.
+#[must_use]
+pub unsafe fn string_value(text: Id) -> Option<String> {
+    if text.is_null() {
+        return None;
+    }
+    // SAFETY: caller guarantees liveness; `UTF8String` returns a NUL-terminated buffer owned by
+    // the string for the duration of the call.
+    let bytes: *const i8 = unsafe { send0(text, utf8_string()) };
+    if bytes.is_null() {
+        return None;
+    }
+    // SAFETY: the buffer is NUL-terminated and owned by the live string.
+    Some(
+        unsafe { std::ffi::CStr::from_ptr(bytes) }
+            .to_string_lossy()
+            .into_owned(),
+    )
+}
+
+/// Name of a selector, for `doCommandBySelector:`.
+#[must_use]
+pub fn class_name_of_selector(selector: Sel) -> String {
+    if selector.is_null() {
+        return String::new();
+    }
+    // SAFETY: any registered selector is a NUL-terminated C string owned by the runtime.
+    unsafe { std::ffi::CStr::from_ptr(selector.cast::<i8>()) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Converts a rect from `view` space to its window's base space.
+///
+/// # Safety
+/// `view` must be a live view in a window.
+#[must_use]
+pub unsafe fn convert_rect_to_window(view: Id, rect: CGRect) -> CGRect {
+    // SAFETY: caller guarantees liveness; `convertRect:toView:` with a null target converts to
+    // window coordinates.
+    unsafe {
+        let msg: unsafe extern "C-unwind" fn(Id, Sel, CGRect, Id) -> CGRect = mem::transmute::<
+            *const (),
+            unsafe extern "C-unwind" fn(Id, Sel, CGRect, Id) -> CGRect,
+        >(
+            objc_msgSend as *const (),
+        );
+        msg(view, convert_rect_to_view(), rect, std::ptr::null_mut())
+    }
+}
+
+/// Converts a rect from window base space to screen space.
+///
+/// # Safety
+/// `window` must be live.
+#[must_use]
+pub unsafe fn convert_rect_to_screen(window: Id, rect: CGRect) -> CGRect {
+    // SAFETY: caller guarantees liveness; `convertRectToScreen:` takes one rect.
+    unsafe {
+        let msg: unsafe extern "C-unwind" fn(Id, Sel, CGRect) -> CGRect =
+            mem::transmute::<*const (), unsafe extern "C-unwind" fn(Id, Sel, CGRect) -> CGRect>(
+                objc_msgSend as *const (),
+            );
+        msg(window, convert_rect_to_screen_sel(), rect)
     }
 }

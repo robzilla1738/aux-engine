@@ -148,6 +148,73 @@ pub enum Role {
     /// `footer` scoped to `main` or a sectioning content element, or
     /// `role="sectionfooter"`.
     SectionFooter,
+    /// `role="alert"` (WAI-ARIA 1.2 §5.4).
+    Alert,
+    /// `role="alertdialog"`.
+    AlertDialog,
+    /// `role="application"`.
+    Application,
+    /// `blockquote`, or `role="blockquote"`.
+    Blockquote,
+    /// `role="comment"`.
+    Comment,
+    /// `dd`, or `role="definition"`.
+    Definition,
+    /// `role="feed"`.
+    Feed,
+    /// `svg` root element, or `role="graphics-document"` (SVG-AAM §6.2).
+    GraphicsDocument,
+    /// SVG graphics element (`circle`, `rect`, `path`, ...) or
+    /// `role="graphics-symbol"` (SVG-AAM §6.2).
+    GraphicsSymbol,
+    /// `role="log"`.
+    Log,
+    /// `mark`, or `role="mark"`.
+    Mark,
+    /// `role="marquee"`.
+    Marquee,
+    /// `role="math"`.
+    Math,
+    /// `role="menu"`.
+    Menu,
+    /// `role="menubar"`.
+    Menubar,
+    /// `role="menuitem"`.
+    Menuitem,
+    /// `role="menuitemcheckbox"`.
+    MenuitemCheckbox,
+    /// `role="menuitemradio"`.
+    MenuitemRadio,
+    /// `role="note"`.
+    Note,
+    /// `role="radiogroup"`.
+    Radiogroup,
+    /// `role="scrollbar"`.
+    Scrollbar,
+    /// `input type="checkbox" switch`, or `role="switch"`.
+    Switch,
+    /// `role="tab"`.
+    Tab,
+    /// `role="tablist"`.
+    Tablist,
+    /// `role="tabpanel"`.
+    Tabpanel,
+    /// `dt`/`dfn`, or `role="term"`.
+    Term,
+    /// `time`, or `role="time"`.
+    Time,
+    /// `role="timer"`.
+    Timer,
+    /// `role="toolbar"`.
+    Toolbar,
+    /// `role="tooltip"`.
+    Tooltip,
+    /// `role="tree"`.
+    Tree,
+    /// `role="treeitem"`.
+    TreeItem,
+    /// HTML-AAM proposed HTML-only `cite` role spelling.
+    HtmlCite,
 }
 
 enum Explicit {
@@ -214,6 +281,39 @@ impl Role {
             Role::Article => "article",
             Role::SectionHeader => "sectionheader",
             Role::SectionFooter => "sectionfooter",
+            Role::Alert => "alert",
+            Role::AlertDialog => "alertdialog",
+            Role::Application => "application",
+            Role::Blockquote => "blockquote",
+            Role::Comment => "comment",
+            Role::Definition => "definition",
+            Role::Feed => "feed",
+            Role::GraphicsDocument => "graphics-document",
+            Role::GraphicsSymbol => "graphics-symbol",
+            Role::Log => "log",
+            Role::Mark => "mark",
+            Role::Marquee => "marquee",
+            Role::Math => "math",
+            Role::Menu => "menu",
+            Role::Menubar => "menubar",
+            Role::Menuitem => "menuitem",
+            Role::MenuitemCheckbox => "menuitemcheckbox",
+            Role::MenuitemRadio => "menuitemradio",
+            Role::Note => "note",
+            Role::Radiogroup => "radiogroup",
+            Role::Scrollbar => "scrollbar",
+            Role::Switch => "switch",
+            Role::Tab => "tab",
+            Role::Tablist => "tablist",
+            Role::Tabpanel => "tabpanel",
+            Role::Term => "term",
+            Role::Time => "time",
+            Role::Timer => "timer",
+            Role::Toolbar => "toolbar",
+            Role::Tooltip => "tooltip",
+            Role::Tree => "tree",
+            Role::TreeItem => "treeitem",
+            Role::HtmlCite => "html-cite",
         }
     }
 
@@ -265,13 +365,20 @@ impl Role {
                 | Role::Cell
                 | Role::Checkbox
                 | Role::ColumnHeader
+                | Role::GridCell
                 | Role::Heading { .. }
                 | Role::Link
+                | Role::Menuitem
+                | Role::MenuitemCheckbox
+                | Role::MenuitemRadio
                 | Role::Option
                 | Role::Radio
                 | Role::Row
                 | Role::RowHeader
-                | Role::GridCell
+                | Role::Switch
+                | Role::Tab
+                | Role::Tooltip
+                | Role::TreeItem
         )
     }
 
@@ -291,6 +398,13 @@ impl Role {
                 | Role::Subscript
                 | Role::Superscript
         )
+    }
+
+    /// Whether this is one of the HTML-AAM generic/minimum-role elements whose
+    /// generic mapping upgrades to `group` when a minimum-role attribute is
+    /// present (HTML-AAM "Minimum Role" / WPT roles-minimum).
+    pub(crate) fn is_generic_family(self) -> bool {
+        matches!(self, Role::Generic | Role::Paragraph)
     }
 }
 
@@ -331,10 +445,26 @@ pub fn mapped_role(node: &SnapshotNode) -> Option<Role> {
 /// - `td` in a `grid`/`treegrid` table is a `gridcell`.
 pub(crate) fn role_in_context(forest: &Forest<'_>, id: u32) -> Option<Role> {
     let node = forest.node(id)?;
-    match explicit_role(node) {
+    match explicit_role_in_context(forest, node) {
         Explicit::Role(role) => return Some(role),
         Explicit::Presentational => return None,
         Explicit::Absent => {}
+    }
+    let local = node.local_name.to_ascii_lowercase();
+    if local == "summary" {
+        return summary_role_in_context(forest, id);
+    }
+    if local == "img" {
+        return img_role_in_context(forest, node, id);
+    }
+    if local == "li" {
+        return li_role_in_context(forest, id, node);
+    }
+    if local == "svg" {
+        return Some(Role::GraphicsDocument);
+    }
+    if in_svg_context(forest, id) {
+        return svg_role(forest, id, node);
     }
     let mapped = native_role(node)?;
     if local_eq(node, "input") && matches!(mapped, Role::Combobox) && !has_datalist(forest, node) {
@@ -564,74 +694,157 @@ fn grid_table(forest: &Forest<'_>, id: u32) -> bool {
         })
 }
 
+enum RoleToken {
+    Presentational,
+    Role(Role),
+    Invalid,
+}
+
+fn role_token(token: &str, node: &SnapshotNode) -> RoleToken {
+    let role = match token.to_ascii_lowercase().as_str() {
+        "button" => Role::Button,
+        "link" => Role::Link,
+        "heading" => Role::Heading {
+            level: aria_level(node, 2),
+        },
+        "document" => Role::Document,
+        "textbox" => Role::Textbox,
+        "searchbox" => Role::Searchbox,
+        "img" | "image" => Role::Image,
+        "checkbox" => Role::Checkbox,
+        "radio" => Role::Radio,
+        "combobox" => Role::Combobox,
+        "listbox" => Role::Listbox,
+        "option" => Role::Option,
+        "slider" => Role::Slider,
+        "spinbutton" => Role::SpinButton,
+        "list" | "directory" => Role::List,
+        "listitem" => Role::ListItem,
+        "table" => Role::Table,
+        "row" => Role::Row,
+        "rowgroup" => Role::RowGroup,
+        "cell" => Role::Cell,
+        "columnheader" => Role::ColumnHeader,
+        "rowheader" => Role::RowHeader,
+        "grid" => Role::Grid,
+        "treegrid" => Role::TreeGrid,
+        "gridcell" => Role::GridCell,
+        "caption" => Role::Caption,
+        "code" => Role::Code,
+        "deletion" => Role::Deletion,
+        "emphasis" => Role::Emphasis,
+        "generic" => Role::Generic,
+        "insertion" => Role::Insertion,
+        "paragraph" => Role::Paragraph,
+        "strong" => Role::Strong,
+        "subscript" => Role::Subscript,
+        "superscript" => Role::Superscript,
+        "group" => Role::Group,
+        "figure" => Role::Figure,
+        "dialog" => Role::Dialog,
+        "separator" => Role::Separator,
+        "status" => Role::Status,
+        "progressbar" => Role::Progressbar,
+        "meter" => Role::Meter,
+        "main" => Role::Main,
+        "navigation" => Role::Navigation,
+        "banner" => Role::Banner,
+        "contentinfo" => Role::ContentInfo,
+        "complementary" => Role::Complementary,
+        "region" => Role::Region,
+        "form" => Role::Form,
+        "search" => Role::Search,
+        "article" => Role::Article,
+        "sectionheader" => Role::SectionHeader,
+        "sectionfooter" => Role::SectionFooter,
+        "alert" => Role::Alert,
+        "alertdialog" => Role::AlertDialog,
+        "application" => Role::Application,
+        "blockquote" => Role::Blockquote,
+        "comment" => Role::Comment,
+        "definition" => Role::Definition,
+        "feed" => Role::Feed,
+        "graphics-document" => Role::GraphicsDocument,
+        "graphics-symbol" => Role::GraphicsSymbol,
+        "log" => Role::Log,
+        "mark" => Role::Mark,
+        "marquee" => Role::Marquee,
+        "math" => Role::Math,
+        "menu" => Role::Menu,
+        "menubar" => Role::Menubar,
+        "menuitem" => Role::Menuitem,
+        "menuitemcheckbox" => Role::MenuitemCheckbox,
+        "menuitemradio" => Role::MenuitemRadio,
+        "note" => Role::Note,
+        "radiogroup" => Role::Radiogroup,
+        "scrollbar" => Role::Scrollbar,
+        "switch" => Role::Switch,
+        "tab" => Role::Tab,
+        "tablist" => Role::Tablist,
+        "tabpanel" => Role::Tabpanel,
+        "term" => Role::Term,
+        "time" => Role::Time,
+        "timer" => Role::Timer,
+        "toolbar" => Role::Toolbar,
+        "tooltip" => Role::Tooltip,
+        "tree" => Role::Tree,
+        "treeitem" => Role::TreeItem,
+        "presentation" | "none" => return RoleToken::Presentational,
+        _ => return RoleToken::Invalid,
+    };
+    RoleToken::Role(role)
+}
+
 fn explicit_role(node: &SnapshotNode) -> Explicit {
     let Some(raw) = attribute(node, "role") else {
         return Explicit::Absent;
     };
     for token in raw.split_ascii_whitespace() {
-        let token = token.to_ascii_lowercase();
-        let role = match token.as_str() {
-            "button" => Role::Button,
-            "link" => Role::Link,
-            "heading" => Role::Heading {
-                level: aria_level(node, 2),
-            },
-            "document" => Role::Document,
-            "textbox" => Role::Textbox,
-            "searchbox" => Role::Searchbox,
-            "img" | "image" => Role::Image,
-            "checkbox" => Role::Checkbox,
-            "radio" => Role::Radio,
-            "combobox" => Role::Combobox,
-            "listbox" => Role::Listbox,
-            "option" => Role::Option,
-            "slider" => Role::Slider,
-            "spinbutton" => Role::SpinButton,
-            "list" => Role::List,
-            "listitem" => Role::ListItem,
-            "table" => Role::Table,
-            "row" => Role::Row,
-            "rowgroup" => Role::RowGroup,
-            "cell" => Role::Cell,
-            "columnheader" => Role::ColumnHeader,
-            "rowheader" => Role::RowHeader,
-            "grid" => Role::Grid,
-            "treegrid" => Role::TreeGrid,
-            "gridcell" => Role::GridCell,
-            "caption" => Role::Caption,
-            "code" => Role::Code,
-            "deletion" => Role::Deletion,
-            "emphasis" => Role::Emphasis,
-            "generic" => Role::Generic,
-            "insertion" => Role::Insertion,
-            "paragraph" => Role::Paragraph,
-            "strong" => Role::Strong,
-            "subscript" => Role::Subscript,
-            "superscript" => Role::Superscript,
-            "group" => Role::Group,
-            "figure" => Role::Figure,
-            "dialog" => Role::Dialog,
-            "separator" => Role::Separator,
-            "status" => Role::Status,
-            "progressbar" => Role::Progressbar,
-            "meter" => Role::Meter,
-            "main" => Role::Main,
-            "navigation" => Role::Navigation,
-            "banner" => Role::Banner,
-            "contentinfo" => Role::ContentInfo,
-            "complementary" => Role::Complementary,
-            "region" => Role::Region,
-            "form" => Role::Form,
-            "search" => Role::Search,
-            "article" => Role::Article,
-            "sectionheader" => Role::SectionHeader,
-            "sectionfooter" => Role::SectionFooter,
-            "presentation" | "none" => return Explicit::Presentational,
-            _ => continue,
-        };
-        return Explicit::Role(role);
+        match role_token(token, node) {
+            RoleToken::Role(role) => return Explicit::Role(role),
+            RoleToken::Presentational => return Explicit::Presentational,
+            RoleToken::Invalid => {}
+        }
     }
     Explicit::Absent
+}
+
+/// Resolve the `role` token list with the WAI-ARIA §5.4 fallback that skips a
+/// `region` or `form` token when the element has no author-provided name.
+fn explicit_role_in_context(forest: &Forest<'_>, node: &SnapshotNode) -> Explicit {
+    let Some(raw) = attribute(node, "role") else {
+        return Explicit::Absent;
+    };
+    for token in raw.split_ascii_whitespace() {
+        match role_token(token, node) {
+            RoleToken::Role(role) => {
+                if !matches!(role, Role::Region | Role::Form) || has_author_name(forest, node) {
+                    return Explicit::Role(role);
+                }
+            }
+            RoleToken::Presentational => return Explicit::Presentational,
+            RoleToken::Invalid => {}
+        }
+    }
+    Explicit::Absent
+}
+
+/// Whether `id` has an explicit contextual role equal to `role`.
+pub(crate) fn explicit_role_is(forest: &Forest<'_>, id: u32, role: Role) -> bool {
+    let Some(node) = forest.node(id) else {
+        return false;
+    };
+    matches!(
+        explicit_role_in_context(forest, node),
+        Explicit::Role(explicit) if explicit == role
+    )
+}
+
+/// Author-provided naming sources used by the conditional `region` role.
+fn has_author_name(forest: &Forest<'_>, node: &SnapshotNode) -> bool {
+    non_empty_attribute(node, "aria-label")
+        || non_empty_attribute(node, "title")
+        || labelledby_has_text(forest, node)
 }
 
 fn native_role(node: &SnapshotNode) -> Option<Role> {
@@ -646,7 +859,7 @@ fn native_role(node: &SnapshotNode) -> Option<Role> {
         }
         "textarea" => Some(Role::Textbox),
         "input" => input_role(node),
-        "img" => img_role(node),
+        "img" | "image" => img_role(node),
         "select" => Some(select_role(node)),
         "option" => Some(Role::Option),
         "optgroup" | "fieldset" | "details" | "hgroup" | "address" => Some(Role::Group),
@@ -678,12 +891,20 @@ fn native_role(node: &SnapshotNode) -> Option<Role> {
         // HTML-AAM document-structure roles whose naming is prohibited at the
         // root (WAI-ARIA 1.2 §5.2.8.6).
         "code" => Some(Role::Code),
-        "del" => Some(Role::Deletion),
+        "del" | "s" => Some(Role::Deletion),
         "em" => Some(Role::Emphasis),
         "ins" => Some(Role::Insertion),
+        "p" => Some(Role::Paragraph),
         "strong" => Some(Role::Strong),
         "sub" => Some(Role::Subscript),
         "sup" => Some(Role::Superscript),
+        "blockquote" => Some(Role::Blockquote),
+        "dd" => Some(Role::Definition),
+        "dfn" | "dt" => Some(Role::Term),
+        "mark" => Some(Role::Mark),
+        "time" => Some(Role::Time),
+        "cite" => Some(Role::HtmlCite),
+        "svg" => Some(Role::GraphicsDocument),
         _ => None,
     }
 }
@@ -692,7 +913,216 @@ fn link_role(node: &SnapshotNode) -> Option<Role> {
     // HTML-AAM rows `el-a`/`el-area`: the element is a link when the `href`
     // attribute is present. `href=""` is the document's own URL (WHATWG HTML
     // §4.6.5), not a missing link, so an empty value still maps to `link`.
-    attribute(node, "href").map(|_| Role::Link)
+    // SVG `a` may also carry the legacy `xlink:href` attribute.
+    (attribute(node, "href").is_some() || attribute(node, "xlink:href").is_some())
+        .then_some(Role::Link)
+}
+
+/// HTML-AAM `el-summary`: only the first `summary` child of a `details`
+/// element is the disclosure control; an orphan or later summary is generic.
+fn summary_role_in_context(forest: &Forest<'_>, id: u32) -> Option<Role> {
+    let parent = forest.parent_of(id)?;
+    let parent_node = forest.node(parent)?;
+    if !local_eq(parent_node, "details") {
+        return None;
+    }
+    let first = forest.child_ids(parent).iter().copied().find(|child| {
+        forest
+            .node(*child)
+            .is_some_and(|node| local_eq(node, "summary"))
+    });
+    (first == Some(id)).then_some(Role::Button)
+}
+
+/// HTML-AAM `el-li`: a list item maps to `listitem` only inside a list
+/// context (`ul`/`ol`/`menu`/`dir`/`dl` or an explicit `list` role), or when
+/// owned by such a context through `aria-owns`. Otherwise it is generic.
+fn li_role_in_context(forest: &Forest<'_>, id: u32, node: &SnapshotNode) -> Option<Role> {
+    let mut cursor = forest.parent_of(id);
+    while let Some(ancestor) = cursor {
+        if let Some(ancestor_node) = forest.node(ancestor)
+            && is_list_context(ancestor_node)
+        {
+            return Some(Role::ListItem);
+        }
+        cursor = forest.parent_of(ancestor);
+    }
+    let id_value = attribute(node, "id").filter(|value| !value.is_empty())?;
+    for owner in &forest.order {
+        let Some(owner_node) = forest.node(*owner) else {
+            continue;
+        };
+        if !is_list_context(owner_node) {
+            continue;
+        }
+        let Some(raw) = attribute(owner_node, "aria-owns") else {
+            continue;
+        };
+        if raw.split_ascii_whitespace().any(|token| token == id_value) {
+            return Some(Role::ListItem);
+        }
+    }
+    None
+}
+
+fn is_list_context(node: &SnapshotNode) -> bool {
+    match explicit_role(node) {
+        Explicit::Role(role) => matches!(role, Role::List),
+        Explicit::Presentational => false,
+        Explicit::Absent => {
+            let local = node.local_name.to_ascii_lowercase();
+            matches!(local.as_str(), "ul" | "ol" | "menu" | "dir" | "dl")
+        }
+    }
+}
+
+/// Whether `id` is an SVG element or has an `svg` ancestor.
+pub(crate) fn in_svg_context(forest: &Forest<'_>, id: u32) -> bool {
+    let mut cursor = Some(id);
+    while let Some(current) = cursor {
+        let Some(node) = forest.node(current) else {
+            break;
+        };
+        if local_eq(node, "svg") {
+            return true;
+        }
+        cursor = forest.parent_of(current);
+    }
+    false
+}
+
+/// Whether `node` has an SVG-AAM §8.1 accessible name source (author name or
+/// a `title` child/`xlink:title`), used to decide whether a container or
+/// graphics element is included in the accessibility tree.
+fn svg_has_accessible_name(forest: &Forest<'_>, id: u32, node: &SnapshotNode) -> bool {
+    if has_author_name(forest, node) || non_empty_attribute(node, "xlink:title") {
+        return true;
+    }
+    let title = forest.child_ids(id).iter().copied().find(|child| {
+        forest
+            .node(*child)
+            .is_some_and(|child_node| local_eq(child_node, "title"))
+    });
+    title.is_some_and(|title| {
+        let mut raw = String::new();
+        let mut stack = vec![title];
+        while let Some(current) = stack.pop() {
+            if let Some(current_node) = forest.node(current) {
+                if crate::snapshot::is_text(current_node) {
+                    raw.push_str(&current_node.text);
+                    continue;
+                }
+                for child in forest.child_ids(current).iter().rev() {
+                    stack.push(*child);
+                }
+            }
+        }
+        !flat(&raw).is_empty()
+    })
+}
+
+/// SVG-AAM §6.2 element role mapping for elements inside an `svg`.
+fn svg_role(forest: &Forest<'_>, id: u32, node: &SnapshotNode) -> Option<Role> {
+    let name = node.local_name.to_ascii_lowercase();
+    match name.as_str() {
+        "a" => link_role(node),
+        "g" => svg_has_accessible_name(forest, id, node).then_some(Role::Group),
+        "image" => {
+            // SVG-AAM role-img: an explicit empty `title` child makes the
+            // image generic; a missing title child leaves the image role.
+            let empty_title = forest.child_ids(id).iter().copied().find(|child| {
+                forest
+                    .node(*child)
+                    .is_some_and(|child| local_eq(child, "title"))
+            });
+            if let Some(title) = empty_title {
+                let mut raw = String::new();
+                let mut stack = vec![title];
+                while let Some(current) = stack.pop() {
+                    if let Some(current_node) = forest.node(current) {
+                        if crate::snapshot::is_text(current_node) {
+                            raw.push_str(&current_node.text);
+                            continue;
+                        }
+                        for child in forest.child_ids(current).iter().rev() {
+                            stack.push(*child);
+                        }
+                    }
+                }
+                if flat(&raw).is_empty()
+                    && attribute(node, "aria-label").is_none_or(|value| flat(value).is_empty())
+                {
+                    return None;
+                }
+            }
+            Some(Role::Image)
+        }
+        "svg" => Some(Role::GraphicsDocument),
+        "circle" | "ellipse" | "line" | "path" | "polygon" | "polyline" | "rect" | "use" => {
+            svg_has_accessible_name(forest, id, node).then_some(Role::GraphicsSymbol)
+        }
+        _ => None,
+    }
+}
+
+fn non_empty_attribute(node: &SnapshotNode, name: &str) -> bool {
+    attribute(node, name).is_some_and(|value| !flat(value).is_empty())
+}
+
+/// Whether resource attributes make an `img` render an image.
+fn img_has_source(node: &SnapshotNode) -> bool {
+    ["src", "srcset"]
+        .iter()
+        .any(|name| attribute(node, name).is_some_and(|value| !value.trim().is_empty()))
+}
+
+/// Whether any `aria-labelledby` token resolves to an element whose flat text
+/// or author name is non-empty.
+fn labelledby_has_text(forest: &Forest<'_>, node: &SnapshotNode) -> bool {
+    let Some(raw) = attribute(node, "aria-labelledby") else {
+        return false;
+    };
+    raw.split_ascii_whitespace().any(|token| {
+        forest.element_id(token).is_some_and(|target| {
+            let mut stack = vec![target];
+            while let Some(id) = stack.pop() {
+                let Some(candidate) = forest.node(id) else {
+                    continue;
+                };
+                if !flat(&candidate.text).is_empty() || non_empty_attribute(candidate, "aria-label")
+                {
+                    return true;
+                }
+                for child in forest.child_ids(id) {
+                    stack.push(*child);
+                }
+            }
+            false
+        })
+    })
+}
+
+/// HTML-AAM `el-img` / `el-img-empty-alt`: the element role, considering
+/// rendered-source attributes and whether an empty `alt` is rescued by an
+/// author naming source.
+fn img_role_in_context(forest: &Forest<'_>, node: &SnapshotNode, _id: u32) -> Option<Role> {
+    let alt_empty = attribute(node, "alt").is_some_and(|alt| flat(alt).is_empty());
+    if alt_empty {
+        if non_empty_attribute(node, "aria-label") || labelledby_has_text(forest, node) {
+            return Some(Role::Image);
+        }
+        return None;
+    }
+    if attribute(node, "alt").is_some() || img_has_source(node) {
+        return Some(Role::Image);
+    }
+    if non_empty_attribute(node, "title")
+        || non_empty_attribute(node, "aria-label")
+        || labelledby_has_text(forest, node)
+    {
+        return Some(Role::Image);
+    }
+    None
 }
 
 fn input_role(node: &SnapshotNode) -> Option<Role> {
@@ -703,7 +1133,13 @@ fn input_role(node: &SnapshotNode) -> Option<Role> {
     let state = input_state(input_type(node).as_deref().unwrap_or_default());
     match state {
         "button" | "submit" | "reset" | "image" => Some(Role::Button),
-        "checkbox" => Some(Role::Checkbox),
+        "checkbox" => {
+            if attribute(node, "switch").is_some() {
+                Some(Role::Switch)
+            } else {
+                Some(Role::Checkbox)
+            }
+        }
         "radio" => Some(Role::Radio),
         "range" => Some(Role::Slider),
         "number" => Some(Role::SpinButton),
@@ -793,10 +1229,30 @@ fn th_role(node: &SnapshotNode) -> Role {
 }
 
 /// HTML-AAM rows `el-img` and `el-img-empty-alt`: an `img` whose `alt`
-/// trims to the empty string is presentational.
+/// trims to the empty string is presentational unless an author name source
+/// rescues it. The contextual form resolves `aria-labelledby` targets.
 fn img_role(node: &SnapshotNode) -> Option<Role> {
     let alt_empty = attribute(node, "alt").is_some_and(|alt| flat(alt).is_empty());
-    if alt_empty { None } else { Some(Role::Image) }
+    if alt_empty {
+        if non_empty_attribute(node, "aria-label")
+            || attribute(node, "aria-labelledby")
+                .is_some_and(|raw| raw.split_ascii_whitespace().next().is_some())
+        {
+            return Some(Role::Image);
+        }
+        return None;
+    }
+    if attribute(node, "alt").is_some() || img_has_source(node) {
+        return Some(Role::Image);
+    }
+    if non_empty_attribute(node, "title")
+        || non_empty_attribute(node, "aria-label")
+        || attribute(node, "aria-labelledby")
+            .is_some_and(|raw| raw.split_ascii_whitespace().next().is_some())
+    {
+        return Some(Role::Image);
+    }
+    None
 }
 
 fn heading_tag_level(local_name: &str) -> Option<u8> {

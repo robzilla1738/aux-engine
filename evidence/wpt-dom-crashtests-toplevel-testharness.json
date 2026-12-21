@@ -1,0 +1,22 @@
+{
+  "directories": {},
+  "files": [],
+  "filter": null,
+  "harness": "aux-engine/wpt-dom-testharness",
+  "limit": null,
+  "missing_apis": [],
+  "schema": 1,
+  "tests": ".corpora/wpt/dom/crashtests",
+  "totals": {
+    "error": 0,
+    "fail": 0,
+    "files_executed": 0,
+    "files_selected": 0,
+    "files_with_subtests": 0,
+    "pass": 0,
+    "skipped_by_extension": 0,
+    "subtests": 0,
+    "unresolved_unsupported": 0,
+    "unsupported": 0
+  }
+}

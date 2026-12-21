@@ -10,13 +10,14 @@ use ae_gc::cage::CAGE_CHUNK_SIZE;
 use ae_js_vm::Realm;
 
 use crate::error::ExtensionError;
+use crate::messaging::MessageSender;
 use crate::rules::{RequestAction, ResourceKind};
 
 const MAX_SCRIPT_BYTES: usize = 1024 * 1024;
 const MAX_URL_CHARS: usize = 8192;
 
 /// Extension id: one to 128 characters from `[A-Za-z0-9_-]`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ExtensionId(String);
 
 impl ExtensionId {
@@ -109,6 +110,39 @@ impl ExtensionHost {
         let outcome = self.realm.eval(&script).map_err(ExtensionError::Vm)?;
         parse_action(&outcome.value)
     }
+
+    /// Runs a `chrome.runtime.onMessage` handler expression. `source` sees
+    /// `message` (the payload string) and `sender` (the engine-stamped sender
+    /// object). Returns `None` when the handler yields `undefined`.
+    ///
+    /// Spec: Chrome Extensions "Message passing".
+    ///
+    /// # Errors
+    /// Returns [`ExtensionError`] when the script is too large, the realm fails,
+    /// or the result is not representable as a string or `undefined`.
+    pub fn on_message(
+        &mut self,
+        source: &str,
+        sender: &MessageSender,
+        payload: &str,
+    ) -> Result<Option<String>, ExtensionError> {
+        if source.len() > MAX_SCRIPT_BYTES {
+            return Err(ExtensionError::ScriptTooLarge);
+        }
+        let message_literal = js_string(payload)?;
+        let id_literal = js_string(sender.extension.as_str())?;
+        let context_literal = js_string(sender.context.as_str())?;
+        let url_literal = js_string(&sender.url)?;
+        let script = format!(
+            "(function(message, sender) {{ return ({source}); }})({message_literal}, {{\"id\":{id_literal},\"context\":{context_literal},\"url\":{url_literal},\"frameId\":{},\"isTopFrame\":{}}})",
+            sender.frame_id, sender.is_top_frame
+        );
+        let outcome = self.realm.eval(&script).map_err(ExtensionError::Vm)?;
+        if outcome.value == "undefined" {
+            return Ok(None);
+        }
+        Ok(Some(outcome.value))
+    }
 }
 
 pub(crate) fn host_cage() -> GcConfig {
@@ -142,7 +176,7 @@ fn parse_action(value: &str) -> Result<RequestAction, ExtensionError> {
     }
 }
 
-fn js_string(value: &str) -> Result<String, ExtensionError> {
+pub(crate) fn js_string(value: &str) -> Result<String, ExtensionError> {
     if value.len() > MAX_URL_CHARS {
         return Err(ExtensionError::UrlTooLarge);
     }

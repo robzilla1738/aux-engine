@@ -607,3 +607,50 @@ fn xhtml_doctype_enables_the_standard_entity_catalog() -> Result<(), String> {
     }
     Ok(())
 }
+
+#[test]
+fn character_reference_production_is_lexically_strict() {
+    // Spec: XML 1.0 §4.1 [66] CharRef ::= '&#' [0-9]+ ';' | '&#x' [0-9a-fA-F]+ ';'.
+    for bad in [
+        "<r>&#+65;</r>",
+        "<r>&#x+41;</r>",
+        "<r>&#X41;</r>",
+        "<r>&#;</r>",
+        "<r>&#x;</r>",
+        "<r>&#xG0;</r>",
+    ] {
+        assert!(XmlParser::parse_document(bad).is_err(), "{bad:?} accepted");
+    }
+    assert!(XmlParser::parse_document("<r>&#65;&#x41;</r>").is_ok());
+}
+
+#[test]
+fn strip_text_nodes_removes_only_whitespace_text_from_the_tree() -> Result<(), String> {
+    let mut doc = XmlParser::parse_document("<r> <a/> </r>").map_err(|e| e.to_string())?;
+    let root = doc.root_element().ok_or("missing root")?;
+    let text_nodes: Vec<usize> = doc
+        .children(root)
+        .iter()
+        .copied()
+        .filter(|node| doc.text(*node).is_some())
+        .collect();
+    if text_nodes.len() != 2 {
+        return Err(format!("expected two text nodes, got {text_nodes:?}"));
+    }
+    doc.strip_text_nodes(&text_nodes);
+    if !doc.string_value(root).is_empty() {
+        return Err(format!(
+            "stripped text remains: {:?}",
+            doc.string_value(root)
+        ));
+    }
+    if doc.children(root).len() != 1 {
+        return Err(format!("children after strip: {:?}", doc.children(root)));
+    }
+    for node in text_nodes {
+        if doc.node_kind(node).is_some() || doc.text(node).is_some() {
+            return Err("removed node still visible".into());
+        }
+    }
+    Ok(())
+}

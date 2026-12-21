@@ -69,10 +69,12 @@ const STATIC: &str = r#"<!doctype html><html><head><title>Beta (static)</title>
   html,body{margin:0;height:100%;background:#0e1410;color:#e6f2e9;font:15px/1.5 system-ui}
   h1{font-size:20px;margin:18px 20px 4px}
   p{margin:0 20px;color:#9db3a6}
+  input{margin:10px 20px;font:14px system-ui}
 </style></head><body>
 <h1>Beta — page three</h1>
 <p>No animation frame: this page settles and the window may rest.</p>
 <p>A second paragraph, so the painted blocks are recognisably a document.</p>
+<input id="q" aria-label="q" placeholder="type here">
 <button id="ok">Fine</button>
 <ul><li>settled</li><li>static</li></ul>
 <script>window.marker = 21 * 2;</script></body></html>"#;

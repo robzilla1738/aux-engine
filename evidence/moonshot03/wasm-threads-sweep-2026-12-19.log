@@ -1,0 +1,26 @@
+=== /tmp/wasm-threads/test/core/threads/atomic.wast
+/tmp/wasm-threads/test/core/threads/atomic.wast: matched=372/372 failures=0 unimplemented=0
+=== /tmp/wasm-threads/test/core/threads/deeply_nested.wast
+/tmp/wasm-threads/test/core/threads/deeply_nested.wast: matched=6/6 failures=0 unimplemented=0
+=== /tmp/wasm-threads/test/core/threads/LB_atomic.wast
+/tmp/wasm-threads/test/core/threads/LB_atomic.wast: matched=8/8 failures=0 unimplemented=0
+=== /tmp/wasm-threads/test/core/threads/LB.wast
+/tmp/wasm-threads/test/core/threads/LB.wast: matched=8/8 failures=0 unimplemented=0
+=== /tmp/wasm-threads/test/core/threads/MP_atomic.wast
+/tmp/wasm-threads/test/core/threads/MP_atomic.wast: matched=8/8 failures=0 unimplemented=0
+=== /tmp/wasm-threads/test/core/threads/MP.wast
+/tmp/wasm-threads/test/core/threads/MP.wast: matched=8/8 failures=0 unimplemented=0
+=== /tmp/wasm-threads/test/core/threads/nested.wast
+/tmp/wasm-threads/test/core/threads/nested.wast: matched=6/6 failures=0 unimplemented=0
+=== /tmp/wasm-threads/test/core/threads/SB_atomic.wast
+/tmp/wasm-threads/test/core/threads/SB_atomic.wast: matched=8/8 failures=0 unimplemented=0
+=== /tmp/wasm-threads/test/core/threads/SB.wast
+/tmp/wasm-threads/test/core/threads/SB.wast: matched=8/8 failures=0 unimplemented=0
+=== /tmp/wasm-threads/test/core/threads/simple.wast
+/tmp/wasm-threads/test/core/threads/simple.wast: matched=6/6 failures=0 unimplemented=0
+=== /tmp/wasm-threads/test/core/threads/thread.wast
+/tmp/wasm-threads/test/core/threads/thread.wast: matched=11/11 failures=0 unimplemented=0
+=== /tmp/wasm-threads/test/core/threads/unlinkable.wast
+/tmp/wasm-threads/test/core/threads/unlinkable.wast: matched=5/5 failures=0 unimplemented=0
+=== /tmp/wasm-threads/test/core/threads/wait_notify.wast
+/tmp/wasm-threads/test/core/threads/wait_notify.wast: matched=5/5 failures=0 unimplemented=0

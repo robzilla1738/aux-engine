@@ -1,4 +1,4 @@
-"""Load libaux_engine and check ABI version 1 and the expression 1+2.
+"""Load libaux_engine and check ABI 3, contract 2, host roundtrip, and 1+2.
 
 The dylib path is the first argument. If that file is missing, this script
 prints a skip line and exits 0. The Rust test treats that skip as a failure

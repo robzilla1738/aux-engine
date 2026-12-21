@@ -51,7 +51,7 @@ pub use document::{
 };
 pub use editing::{
     BoundaryPoint, CollapseTo, CompareHow, ContentEditableState, DragOperation, EffectAllowed,
-    LiveRangeId, Range, Selection, StaticRange,
+    LiveRangeId, PointOrder, Range, Selection, StaticRange,
 };
 pub use error::DomError;
 pub use forms::{

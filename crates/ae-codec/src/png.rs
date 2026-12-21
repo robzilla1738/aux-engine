@@ -45,6 +45,11 @@ impl Image {
         &self.rgba
     }
 
+    /// Mutable straight RGBA8 pixels for crate-internal post-processing.
+    pub(crate) fn rgba_mut(&mut self) -> &mut [u8] {
+        &mut self.rgba
+    }
+
     /// Byte length of a straight RGBA8 image, rejecting zero or oversized frames.
     pub(crate) fn checked_rgba_len(width: u32, height: u32) -> Result<usize, CodecError> {
         if width == 0 || height == 0 {
@@ -77,17 +82,54 @@ struct Header {
     height: usize,
     color: u8,
     bit_depth: u8,
+    interlace: u8,
 }
 
 impl Header {
-    /// Scanlines start on a byte boundary. Only indexed samples can be packed here.
-    /// Spec: PNG (Second Edition) §7.2 (scanlines).
-    fn row_bytes(&self) -> Result<usize, CodecError> {
-        let samples_per_byte = 8 / usize::from(self.bit_depth);
-        self.width
-            .div_ceil(samples_per_byte)
-            .checked_mul(bytes_per_pixel(self.color)?)
+    fn channels(&self) -> Result<usize, CodecError> {
+        match self.color {
+            0 | 3 => Ok(1),
+            2 => Ok(3),
+            4 => Ok(2),
+            6 => Ok(4),
+            _ => Err(CodecError::Invalid("color type")),
+        }
+    }
+
+    fn bits_per_pixel(&self) -> Result<usize, CodecError> {
+        let channels = self.channels()?;
+        if self.color == 3 {
+            Ok(usize::from(self.bit_depth))
+        } else {
+            channels
+                .checked_mul(usize::from(self.bit_depth))
+                .ok_or(CodecError::OversizedImage)
+        }
+    }
+
+    /// Filter byte distance between adjacent pixels (at least one byte).
+    /// Spec: PNG (Second Edition) §9.2 (filter types).
+    fn bytes_per_pixel(&self) -> Result<usize, CodecError> {
+        if self.color == 3 {
+            return Ok(1);
+        }
+        let channels = self.channels()?;
+        channels
+            .checked_mul(usize::from(self.bit_depth / 8))
             .ok_or(CodecError::OversizedImage)
+    }
+
+    /// Bytes in one unfiltered scanline of `width` pixels.
+    /// Spec: PNG (Second Edition) §7.2 (scanlines).
+    fn row_bytes_for(&self, width: usize) -> Result<usize, CodecError> {
+        let bits = width
+            .checked_mul(self.bits_per_pixel()?)
+            .ok_or(CodecError::OversizedImage)?;
+        Ok(bits.div_ceil(8))
+    }
+
+    fn row_bytes(&self) -> Result<usize, CodecError> {
+        self.row_bytes_for(self.width)
     }
 }
 
@@ -100,9 +142,11 @@ struct DecodedChunks {
 
 /// Decodes a PNG file into RGBA8.
 ///
-/// Accepts non-interlaced 8-bit images and 1-, 2-, or 4-bit indexed images.
-/// Ancillary chunks other than `tRNS` are ignored after their CRC is checked. Critical chunks
-/// this decoder does not know are rejected.
+/// Accepts 8- and 16-bit color types (grayscale, RGB, grayscale+alpha, RGBA)
+/// and 1-, 2-, 4-, or 8-bit indexed images, both non-interlaced and Adam7
+/// interlaced. Ancillary chunks other than `tRNS` are ignored after their
+/// CRC is checked. Critical chunks this decoder does not know are rejected.
+/// 16-bit samples are scaled to 8-bit RGBA.
 ///
 /// # Errors
 /// Returns [`CodecError::Truncated`] when a chunk is cut off, [`CodecError::OversizedChunk`]
@@ -255,11 +299,16 @@ fn read_header(data: &[u8]) -> Result<Header, CodecError> {
     let compression = *data.get(10).ok_or(CodecError::Invalid("IHDR"))?;
     let filter = *data.get(11).ok_or(CodecError::Invalid("IHDR"))?;
     let interlace = *data.get(12).ok_or(CodecError::Invalid("IHDR"))?;
-    if bit_depth != 8 && !(color == 3 && matches!(bit_depth, 1 | 2 | 4)) {
-        return Err(CodecError::Unsupported("bit depth"));
-    }
     if !matches!(color, 0 | 2 | 3 | 4 | 6) {
         return Err(CodecError::Invalid("color type"));
+    }
+    let valid_depth = if color == 3 {
+        matches!(bit_depth, 1 | 2 | 4 | 8)
+    } else {
+        matches!(bit_depth, 8 | 16)
+    };
+    if !valid_depth {
+        return Err(CodecError::Unsupported("bit depth"));
     }
     if compression != 0 {
         return Err(CodecError::Unsupported("compression method"));
@@ -267,7 +316,7 @@ fn read_header(data: &[u8]) -> Result<Header, CodecError> {
     if filter != 0 {
         return Err(CodecError::Unsupported("filter method"));
     }
-    if interlace != 0 {
+    if interlace > 1 {
         return Err(CodecError::Unsupported("interlace"));
     }
     let pixels = width
@@ -282,15 +331,21 @@ fn read_header(data: &[u8]) -> Result<Header, CodecError> {
         height,
         color,
         bit_depth,
+        interlace,
     })
 }
 
 /// Spec: PNG (Second Edition) §11.2.3 (PLTE).
 fn read_palette(data: &[u8], header: Option<&Header>) -> Result<Vec<u8>, CodecError> {
     let header = header.ok_or(CodecError::Invalid("PLTE"))?;
+    let max_entries = if header.color == 3 {
+        1_usize << header.bit_depth
+    } else {
+        256
+    };
     if matches!(header.color, 0 | 4)
         || data.is_empty()
-        || data.len() > (1_usize << header.bit_depth) * 3
+        || data.len() > max_entries * 3
         || !data.len().is_multiple_of(3)
     {
         return Err(CodecError::Invalid("PLTE"));
@@ -316,24 +371,26 @@ fn read_trns(
     Ok(data.to_vec())
 }
 
-fn bytes_per_pixel(color: u8) -> Result<usize, CodecError> {
-    match color {
-        0 | 3 => Ok(1),
-        2 => Ok(3),
-        4 => Ok(2),
-        6 => Ok(4),
-        _ => Err(CodecError::Invalid("color type")),
-    }
+enum Samples {
+    /// Packed indexed pixels unpacked to one index byte per pixel.
+    Indexed(Vec<u8>),
+    /// Row-major 8-bit or big-endian 16-bit samples without row filter bytes.
+    Bytes(Vec<u8>),
 }
 
 /// Filters operate on whole bytes even for packed indices.
 /// Spec: PNG (Second Edition) §9.2 (filter types).
-fn decode_samples(chunks: &DecodedChunks) -> Result<Vec<u8>, CodecError> {
-    let bpp = bytes_per_pixel(chunks.header.color)?;
-    let stride = chunks.header.row_bytes()?;
+fn decode_samples(chunks: &DecodedChunks) -> Result<Samples, CodecError> {
+    let header = &chunks.header;
+    let bpp = header.bytes_per_pixel()?;
+    let indexed = header.color == 3;
+    if header.interlace == 1 {
+        return decode_interlaced(chunks, bpp, indexed);
+    }
+    let stride = header.row_bytes()?;
     let row = stride.checked_add(1).ok_or(CodecError::OversizedImage)?;
     let expected = row
-        .checked_mul(chunks.header.height)
+        .checked_mul(header.height)
         .ok_or(CodecError::OversizedImage)?;
     if expected > MAX_IMAGE_BYTES {
         return Err(CodecError::OversizedImage);
@@ -342,7 +399,191 @@ fn decode_samples(chunks: &DecodedChunks) -> Result<Vec<u8>, CodecError> {
     if raw.len() != expected {
         return Err(CodecError::Invalid("image data length"));
     }
-    unfilter(&raw, chunks.header.height, stride, bpp)
+    let filtered = unfilter(&raw, header.height, stride, bpp)?;
+    if indexed {
+        Ok(Samples::Indexed(unpack_indexed_rows(
+            &filtered,
+            header.width,
+            header.height,
+            stride,
+            header.bit_depth,
+        )?))
+    } else {
+        Ok(Samples::Bytes(filtered))
+    }
+}
+
+/// Adam7 pass starting column, row, and increments.
+/// Spec: PNG (Second Edition) §8.2 (interlaced data order).
+const ADAM7: [(usize, usize, usize, usize); 7] = [
+    (0, 0, 8, 8),
+    (4, 0, 8, 8),
+    (0, 4, 4, 8),
+    (2, 0, 4, 4),
+    (0, 2, 2, 4),
+    (1, 0, 2, 2),
+    (0, 1, 1, 2),
+];
+
+fn pass_extent(full: usize, start: usize, step: usize) -> usize {
+    if full <= start {
+        0
+    } else {
+        (full - start).div_ceil(step)
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn decode_interlaced(
+    chunks: &DecodedChunks,
+    bpp: usize,
+    indexed: bool,
+) -> Result<Samples, CodecError> {
+    let header = &chunks.header;
+    let mut passes = Vec::with_capacity(ADAM7.len());
+    let mut expected = 0_usize;
+    for &(x0, y0, dx, dy) in &ADAM7 {
+        let width = pass_extent(header.width, x0, dx);
+        let height = pass_extent(header.height, y0, dy);
+        if width == 0 || height == 0 {
+            continue;
+        }
+        let stride = header.row_bytes_for(width)?;
+        let raw_len = stride
+            .checked_add(1)
+            .and_then(|row| row.checked_mul(height))
+            .ok_or(CodecError::OversizedImage)?;
+        expected = expected
+            .checked_add(raw_len)
+            .ok_or(CodecError::OversizedImage)?;
+        passes.push((x0, y0, dx, dy, width, height, stride, raw_len));
+    }
+    if expected > MAX_IMAGE_BYTES {
+        return Err(CodecError::OversizedImage);
+    }
+    let raw = inflate_zlib(&chunks.idat, expected)?;
+    if raw.len() != expected {
+        return Err(CodecError::Invalid("image data length"));
+    }
+    let pixels = header
+        .width
+        .checked_mul(header.height)
+        .ok_or(CodecError::OversizedImage)?;
+    if indexed {
+        let mut indices = vec![0_u8; pixels];
+        let mut cursor = 0_usize;
+        for &(x0, y0, dx, dy, width, height, stride, raw_len) in &passes {
+            let pass_raw = raw
+                .get(cursor..cursor.saturating_add(raw_len))
+                .ok_or(CodecError::Truncated)?;
+            cursor += raw_len;
+            let filtered = unfilter(pass_raw, height, stride, bpp)?;
+            let pass_indices =
+                unpack_indexed_rows(&filtered, width, height, stride, header.bit_depth)?;
+            for py in 0..height {
+                let y = y0 + py * dy;
+                if y >= header.height {
+                    break;
+                }
+                for px in 0..width {
+                    let x = x0 + px * dx;
+                    if x >= header.width {
+                        break;
+                    }
+                    let index = pass_indices
+                        .get(py * width + px)
+                        .copied()
+                        .ok_or(CodecError::Invalid("samples"))?;
+                    let slot = indices
+                        .get_mut(y * header.width + x)
+                        .ok_or(CodecError::Invalid("samples"))?;
+                    *slot = index;
+                }
+            }
+        }
+        Ok(Samples::Indexed(indices))
+    } else {
+        let total = pixels.checked_mul(bpp).ok_or(CodecError::OversizedImage)?;
+        let mut samples = vec![0_u8; total];
+        let mut cursor = 0_usize;
+        for &(x0, y0, dx, dy, width, height, stride, raw_len) in &passes {
+            let pass_raw = raw
+                .get(cursor..cursor.saturating_add(raw_len))
+                .ok_or(CodecError::Truncated)?;
+            cursor += raw_len;
+            let filtered = unfilter(pass_raw, height, stride, bpp)?;
+            for py in 0..height {
+                let y = y0 + py * dy;
+                if y >= header.height {
+                    break;
+                }
+                for px in 0..width {
+                    let x = x0 + px * dx;
+                    if x >= header.width {
+                        break;
+                    }
+                    let from = (py * stride)
+                        .checked_add(px * bpp)
+                        .ok_or(CodecError::Invalid("samples"))?;
+                    let to = (y * header.width + x)
+                        .checked_mul(bpp)
+                        .ok_or(CodecError::Invalid("samples"))?;
+                    let source = filtered
+                        .get(from..from + bpp)
+                        .ok_or(CodecError::Invalid("samples"))?;
+                    let target = samples
+                        .get_mut(to..to + bpp)
+                        .ok_or(CodecError::Invalid("samples"))?;
+                    target.copy_from_slice(source);
+                }
+            }
+        }
+        Ok(Samples::Bytes(samples))
+    }
+}
+
+fn unpack_indexed_rows(
+    filtered: &[u8],
+    width: usize,
+    height: usize,
+    stride: usize,
+    bit_depth: u8,
+) -> Result<Vec<u8>, CodecError> {
+    let bits = usize::from(bit_depth);
+    if !matches!(bits, 1 | 2 | 4 | 8) {
+        return Err(CodecError::Invalid("bit depth"));
+    }
+    let mask = if bits == 8 {
+        0xFF_u8
+    } else {
+        u8::MAX >> (8 - bits)
+    };
+    let total = width
+        .checked_mul(height)
+        .ok_or(CodecError::OversizedImage)?;
+    let mut indices = Vec::new();
+    indices
+        .try_reserve_exact(total)
+        .map_err(|_| CodecError::OversizedImage)?;
+    for y in 0..height {
+        let row_start = y.checked_mul(stride).ok_or(CodecError::OversizedImage)?;
+        let row_end = row_start
+            .checked_add(stride)
+            .ok_or(CodecError::OversizedImage)?;
+        let row = filtered
+            .get(row_start..row_end)
+            .ok_or(CodecError::Truncated)?;
+        for x in 0..width {
+            let bit = x.checked_mul(bits).ok_or(CodecError::Invalid("samples"))?;
+            let byte = row
+                .get(bit / 8)
+                .copied()
+                .ok_or(CodecError::Invalid("samples"))?;
+            let shift = 8 - bits - bit % 8;
+            indices.push((byte >> shift) & mask);
+        }
+    }
+    Ok(indices)
 }
 
 fn unfilter(raw: &[u8], height: usize, stride: usize, bpp: usize) -> Result<Vec<u8>, CodecError> {
@@ -414,7 +655,7 @@ fn paeth(left: u8, up: u8, up_left: u8) -> u8 {
     }
 }
 
-fn expand_rgba(chunks: &DecodedChunks, samples: &[u8]) -> Result<Image, CodecError> {
+fn expand_rgba(chunks: &DecodedChunks, samples: &Samples) -> Result<Image, CodecError> {
     let pixel_count = chunks
         .header
         .width
@@ -427,12 +668,33 @@ fn expand_rgba(chunks: &DecodedChunks, samples: &[u8]) -> Result<Image, CodecErr
             .ok_or(CodecError::OversizedImage)?,
     )
     .map_err(|_| CodecError::OversizedImage)?;
-    match chunks.header.color {
-        0 => expand_gray(samples, chunks.trns.as_deref(), &mut rgba)?,
-        2 => expand_rgb(samples, chunks.trns.as_deref(), &mut rgba)?,
-        3 => expand_indexed(samples, chunks, &mut rgba)?,
-        4 => expand_gray_alpha(samples, &mut rgba)?,
-        6 => rgba.extend_from_slice(samples),
+    let header = &chunks.header;
+    match (header.color, header.bit_depth, samples) {
+        (3, _, Samples::Indexed(indices)) => {
+            if indices.len() != pixel_count {
+                return Err(CodecError::Invalid("image data length"));
+            }
+            expand_indexed(indices, chunks, &mut rgba)?;
+        }
+        (3, _, Samples::Bytes(_)) => {
+            return Err(CodecError::Invalid("image data length"));
+        }
+        (0, 8, Samples::Bytes(data)) => {
+            expand_gray(data, chunks.trns.as_deref(), &mut rgba)?;
+        }
+        (0, 16, Samples::Bytes(data)) => {
+            expand_gray16(data, chunks.trns.as_deref(), &mut rgba)?;
+        }
+        (2, 8, Samples::Bytes(data)) => {
+            expand_rgb(data, chunks.trns.as_deref(), &mut rgba)?;
+        }
+        (2, 16, Samples::Bytes(data)) => {
+            expand_rgb16(data, chunks.trns.as_deref(), &mut rgba)?;
+        }
+        (4, 8, Samples::Bytes(data)) => expand_gray_alpha(data, &mut rgba)?,
+        (4, 16, Samples::Bytes(data)) => expand_gray_alpha16(data, &mut rgba)?,
+        (6, 8, Samples::Bytes(data)) => rgba.extend_from_slice(data),
+        (6, 16, Samples::Bytes(data)) => expand_rgba16(data, &mut rgba)?,
         _ => return Err(CodecError::Invalid("color type")),
     }
     let rgba_len = pixel_count
@@ -442,10 +704,116 @@ fn expand_rgba(chunks: &DecodedChunks, samples: &[u8]) -> Result<Image, CodecErr
         return Err(CodecError::Invalid("image data length"));
     }
     Ok(Image {
-        width: u32::try_from(chunks.header.width).map_err(|_| CodecError::OversizedImage)?,
-        height: u32::try_from(chunks.header.height).map_err(|_| CodecError::OversizedImage)?,
+        width: u32::try_from(header.width).map_err(|_| CodecError::OversizedImage)?,
+        height: u32::try_from(header.height).map_err(|_| CodecError::OversizedImage)?,
         rgba,
     })
+}
+
+fn scale16(value: u16) -> u8 {
+    let scaled = (u32::from(value) * 255 + 32_767) / 65_535;
+    u8::try_from(scaled).unwrap_or(255)
+}
+
+fn read_be16_at(bytes: &[u8], offset: usize) -> Result<u16, CodecError> {
+    let end = offset
+        .checked_add(2)
+        .ok_or(CodecError::Invalid("samples"))?;
+    let raw: [u8; 2] = bytes
+        .get(offset..end)
+        .ok_or(CodecError::Invalid("samples"))?
+        .try_into()
+        .map_err(|_| CodecError::Invalid("samples"))?;
+    Ok(u16::from_be_bytes(raw))
+}
+
+fn trns_gray16(trns: Option<&[u8]>) -> Result<Option<u16>, CodecError> {
+    match trns {
+        Some(bytes) => Ok(Some(read_u16(bytes)?)),
+        None => Ok(None),
+    }
+}
+
+fn trns_rgb16(trns: Option<&[u8]>) -> Result<Option<(u16, u16, u16)>, CodecError> {
+    match trns {
+        Some(bytes) => {
+            if bytes.len() != 6 {
+                return Err(CodecError::Invalid("tRNS"));
+            }
+            Ok(Some((
+                read_u16(bytes)?,
+                read_u16(&bytes[2..])?,
+                read_u16(&bytes[4..])?,
+            )))
+        }
+        None => Ok(None),
+    }
+}
+
+fn expand_gray16(data: &[u8], trns: Option<&[u8]>, rgba: &mut Vec<u8>) -> Result<(), CodecError> {
+    if !data.len().is_multiple_of(2) {
+        return Err(CodecError::Invalid("samples"));
+    }
+    let key = trns_gray16(trns)?;
+    let mut index = 0_usize;
+    while index < data.len() {
+        let sample = read_be16_at(data, index)?;
+        let gray = scale16(sample);
+        let alpha = if key == Some(sample) { 0 } else { 255 };
+        rgba.extend_from_slice(&[gray, gray, gray, alpha]);
+        index += 2;
+    }
+    Ok(())
+}
+
+fn expand_rgb16(data: &[u8], trns: Option<&[u8]>, rgba: &mut Vec<u8>) -> Result<(), CodecError> {
+    if !data.len().is_multiple_of(6) {
+        return Err(CodecError::Invalid("samples"));
+    }
+    let key = trns_rgb16(trns)?;
+    let mut index = 0_usize;
+    while index < data.len() {
+        let red = read_be16_at(data, index)?;
+        let green = read_be16_at(data, index + 2)?;
+        let blue = read_be16_at(data, index + 4)?;
+        let alpha = if key == Some((red, green, blue)) {
+            0
+        } else {
+            255
+        };
+        rgba.extend_from_slice(&[scale16(red), scale16(green), scale16(blue), alpha]);
+        index += 6;
+    }
+    Ok(())
+}
+
+fn expand_gray_alpha16(data: &[u8], rgba: &mut Vec<u8>) -> Result<(), CodecError> {
+    if !data.len().is_multiple_of(4) {
+        return Err(CodecError::Invalid("samples"));
+    }
+    let mut index = 0_usize;
+    while index < data.len() {
+        let gray = scale16(read_be16_at(data, index)?);
+        let alpha = scale16(read_be16_at(data, index + 2)?);
+        rgba.extend_from_slice(&[gray, gray, gray, alpha]);
+        index += 4;
+    }
+    Ok(())
+}
+
+fn expand_rgba16(data: &[u8], rgba: &mut Vec<u8>) -> Result<(), CodecError> {
+    if !data.len().is_multiple_of(8) {
+        return Err(CodecError::Invalid("samples"));
+    }
+    let mut index = 0_usize;
+    while index < data.len() {
+        for channel in 0..4 {
+            let sample = read_be16_at(data, index + channel * 2)?;
+            rgba.push(scale16(sample));
+        }
+        index += 8;
+    }
+    Ok(())
 }
 
 fn expand_gray(samples: &[u8], trns: Option<&[u8]>, rgba: &mut Vec<u8>) -> Result<(), CodecError> {
@@ -521,7 +889,7 @@ fn expand_gray_alpha(samples: &[u8], rgba: &mut Vec<u8>) -> Result<(), CodecErro
 /// bits. Palette entries beyond the transparency table are fully opaque.
 /// Spec: PNG (Second Edition) §7.2, §11.2.3 (PLTE), §11.3.2.1 (tRNS).
 fn expand_indexed(
-    samples: &[u8],
+    indices: &[u8],
     chunks: &DecodedChunks,
     rgba: &mut Vec<u8>,
 ) -> Result<(), CodecError> {
@@ -531,21 +899,13 @@ fn expand_indexed(
         .ok_or(CodecError::Invalid("PLTE"))?;
     let (colors, _) = palette.as_chunks::<3>();
     let alphas = chunks.trns.as_deref().unwrap_or_default();
-    let header = &chunks.header;
-    let bits = usize::from(header.bit_depth);
-    let mask = u8::MAX >> (8 - bits);
-    for row in samples.chunks_exact(header.row_bytes()?) {
-        for x in 0..header.width {
-            let bit = x * bits;
-            let byte = row.get(bit / 8).ok_or(CodecError::Invalid("samples"))?;
-            let shift = 8 - bits - bit % 8;
-            let index = usize::from((byte >> shift) & mask);
-            let rgb = colors
-                .get(index)
-                .ok_or(CodecError::Invalid("palette index"))?;
-            rgba.extend_from_slice(rgb);
-            rgba.push(alphas.get(index).copied().unwrap_or(255));
-        }
+    for &index in indices {
+        let index = usize::from(index);
+        let rgb = colors
+            .get(index)
+            .ok_or(CodecError::Invalid("palette index"))?;
+        rgba.extend_from_slice(rgb);
+        rgba.push(alphas.get(index).copied().unwrap_or(255));
     }
     Ok(())
 }
@@ -623,10 +983,24 @@ mod tests {
         palette: Option<&[u8]>,
         trns: Option<&[u8]>,
     ) -> Result<Vec<u8>, CodecError> {
+        png_interlaced(bit_depth, color, width, height, 0, raw, palette, trns)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn png_interlaced(
+        bit_depth: u8,
+        color: u8,
+        width: u32,
+        height: u32,
+        interlace: u8,
+        raw: &[u8],
+        palette: Option<&[u8]>,
+        trns: Option<&[u8]>,
+    ) -> Result<Vec<u8>, CodecError> {
         let mut ihdr = Vec::new();
         ihdr.extend_from_slice(&width.to_be_bytes());
         ihdr.extend_from_slice(&height.to_be_bytes());
-        ihdr.extend_from_slice(&[bit_depth, color, 0, 0, 0]);
+        ihdr.extend_from_slice(&[bit_depth, color, 0, 0, interlace]);
         let mut out = SIGNATURE.to_vec();
         out.extend(chunk(*b"IHDR", &ihdr)?);
         if let Some(palette) = palette {
@@ -638,6 +1012,79 @@ mod tests {
         out.extend(chunk(*b"IDAT", &stored_zlib(raw)?)?);
         out.extend(chunk(*b"IEND", b"")?);
         Ok(out)
+    }
+
+    #[test]
+    fn decodes_16_bit_color_types_and_transparency() -> Result<(), CodecError> {
+        let gray = png(16, 0, 1, 1, &[0, 0x80, 0x00], None, None)?;
+        assert_eq!(decode_png(&gray)?.rgba(), [128, 128, 128, 255]);
+
+        let rgb_key = [0x40, 0x00, 0x80, 0x00, 0xC0, 0x00];
+        let mut rgb_raw = vec![0_u8];
+        rgb_raw.extend_from_slice(&rgb_key);
+        rgb_raw.push(0);
+        rgb_raw.extend_from_slice(&[0xFF, 0xFF, 0x00, 0x00, 0x80, 0x00]);
+        let rgb = png(16, 2, 1, 2, &rgb_raw, None, Some(&rgb_key))?;
+        assert_eq!(
+            decode_png(&rgb)?.rgba(),
+            [64, 128, 191, 0, 255, 0, 128, 255]
+        );
+
+        let gray_alpha = png(16, 4, 1, 1, &[0, 0x40, 0x00, 0xC0, 0x00], None, None)?;
+        assert_eq!(decode_png(&gray_alpha)?.rgba(), [64, 64, 64, 191]);
+
+        let rgba = png(
+            16,
+            6,
+            1,
+            1,
+            &[0, 0x00, 0x00, 0x80, 0x00, 0xFF, 0xFF, 0x80, 0x00],
+            None,
+            None,
+        )?;
+        assert_eq!(decode_png(&rgba)?.rgba(), [0, 128, 255, 128]);
+
+        let truncated = png(16, 2, 1, 1, &[0, 0x00], None, None)?;
+        assert_eq!(
+            decode_png(&truncated),
+            Err(CodecError::Invalid("image data length"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn decodes_adam7_interlaced_rgba8_passes() -> Result<(), CodecError> {
+        let p00 = [10_u8, 20, 30, 40];
+        let p10 = [50_u8, 60, 70, 80];
+        let p01 = [90_u8, 100, 110, 120];
+        let p11 = [130_u8, 140, 150, 160];
+        let mut raw = vec![0];
+        raw.extend_from_slice(&p00);
+        raw.push(0);
+        raw.extend_from_slice(&p10);
+        raw.push(0);
+        raw.extend_from_slice(&p01);
+        raw.extend_from_slice(&p11);
+        let bytes = png_interlaced(8, 6, 2, 2, 1, &raw, None, None)?;
+        let image = decode_png(&bytes)?;
+        assert_eq!((image.width(), image.height()), (2, 2));
+        let expected = [p00, p10, p01, p11].concat();
+        assert_eq!(image.rgba(), expected);
+        Ok(())
+    }
+
+    #[test]
+    fn decodes_adam7_interlaced_indexed_passes() -> Result<(), CodecError> {
+        let palette = [0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255];
+        // 2x2 2-bit indices: (0,0)=1, (1,0)=2, (0,1)=3, (1,1)=0.
+        let raw = [0, 1 << 6, 0, 2 << 6, 0, 3 << 6];
+        let bytes = png_interlaced(2, 3, 2, 2, 1, &raw, Some(&palette), None)?;
+        let image = decode_png(&bytes)?;
+        assert_eq!(
+            image.rgba(),
+            [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 0, 0, 0, 255]
+        );
+        Ok(())
     }
 
     #[test]

@@ -29,6 +29,7 @@ use ae_storage_kv::{Snapshot, Store, Transaction};
 pub mod crypto;
 pub mod devices;
 pub mod fedcm;
+pub mod quota;
 pub mod webauthn;
 
 mod cache;
@@ -43,7 +44,7 @@ mod idb_tx;
 mod opfs;
 mod web_storage;
 
-pub use cache::{CacheMatch, CacheRequest, CacheResponse};
+pub use cache::{CacheKey, CacheMatch, CacheRequest, CacheResponse};
 pub use clone::{
     ArrayEntry, CloneError, Graph, NodeId, TypedArrayKind, UncloneableKind, ValueNode, deserialize,
     serialize, structured_clone,
@@ -54,7 +55,8 @@ pub use idb::{IndexSpec, IndexedRecord};
 pub use idb_cursor::{CursorDirection, IndexCursor, IndexEntry, RecordEntry, StoreCursor};
 pub use idb_range::IdbKeyRange;
 pub use idb_tx::{IdbMode, IdbTransaction};
-pub use opfs::SyncHandle;
+pub use opfs::{OpfsEntry, OpfsStat, SyncHandle};
+pub use quota::{StorageEstimate, StorageManager};
 pub use web_storage::{WebStorageArea, WebStorageItem, WebStorageKind, WebStorageSet};
 
 /// How a [`StorageTx`] may use its overlay.
@@ -72,6 +74,7 @@ pub struct Partition {
     id: StoragePartitionId,
     quota: u64,
     store: Store,
+    connections: BTreeMap<String, u32>,
 }
 
 /// Immutable view of one committed partition revision.
@@ -101,6 +104,7 @@ impl Partition {
             id,
             quota,
             store: Store::new(),
+            connections: BTreeMap::new(),
         }
     }
 
@@ -146,7 +150,12 @@ impl Partition {
                 quota,
             });
         }
-        Ok(Self { id, quota, store })
+        Ok(Self {
+            id,
+            quota,
+            store,
+            connections: BTreeMap::new(),
+        })
     }
 
     /// Read-only view of the committed revision.
@@ -179,6 +188,83 @@ impl Partition {
         self.store
             .commit(transaction.inner)
             .map_err(StorageError::from)
+    }
+
+    /// Drops every committed record and index entry, keeping the identifier
+    /// and quota. Returns the number of encoded bytes removed.
+    ///
+    /// Spec: Storage Standard §5 (clearing an origin's storage after
+    /// eviction). Open sync handles and overlays are dropped with the old
+    /// revision.
+    pub fn evict(&mut self) -> u64 {
+        let removed = self.store.bytes();
+        self.store = Store::new();
+        removed
+    }
+
+    /// Registers an open `IndexedDB` connection to `database`.
+    ///
+    /// An open connection blocks a versionchange transaction or a delete
+    /// request until [`Self::close_connection`] drops the last reference.
+    /// Spec: W3C `IndexedDB` 3.0 §3.2.4 (versionchange transaction steps and
+    /// the `blocked` event).
+    ///
+    /// # Errors
+    /// Returns [`StorageError::UnknownDatabase`] when `database` is absent or
+    /// [`StorageError::TooLarge`] when the connection count overflows.
+    pub fn open_connection(&mut self, database: &str) -> Result<(), StorageError> {
+        let exists = {
+            let probe = self.begin(TxMode::ReadOnly);
+            probe.database_version(database)?.is_some()
+        };
+        if !exists {
+            return Err(StorageError::UnknownDatabase);
+        }
+        let count = self.connections.get(database).copied().unwrap_or(0);
+        let next = count.checked_add(1).ok_or(StorageError::TooLarge)?;
+        self.connections.insert(database.to_owned(), next);
+        Ok(())
+    }
+
+    /// Drops one open connection to `database`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::NotFound`] when no connection is open.
+    pub fn close_connection(&mut self, database: &str) -> Result<(), StorageError> {
+        let Some(count) = self.connections.get(database).copied() else {
+            return Err(StorageError::NotFound);
+        };
+        if count <= 1 {
+            self.connections.remove(database);
+            return Ok(());
+        }
+        self.connections.insert(database.to_owned(), count - 1);
+        Ok(())
+    }
+
+    /// Number of open connections registered for `database`.
+    #[must_use]
+    pub fn connection_count(&self, database: &str) -> u32 {
+        self.connections.get(database).copied().unwrap_or(0)
+    }
+
+    /// Deletes `database` when no connection is open.
+    ///
+    /// Spec: W3C `IndexedDB` 3.0 §3.2.4 (`deleteDatabase` request waits while
+    /// connections remain open). This synchronous API reports the blocked
+    /// state instead of waiting.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::UpgradeBlocked`] when connections are open,
+    /// [`StorageError::UnknownDatabase`], or commit errors.
+    pub fn delete_database(&mut self, database: &str) -> Result<u64, StorageError> {
+        let open = self.connection_count(database);
+        if open > 0 {
+            return Err(StorageError::UpgradeBlocked { open });
+        }
+        let mut tx = self.begin(TxMode::ReadWrite);
+        tx.delete_database(database)?;
+        self.commit(tx)
     }
 }
 
@@ -213,6 +299,14 @@ impl StorageTx {
 
     pub(crate) fn read(&self) -> &Transaction {
         &self.inner
+    }
+
+    pub(crate) fn base_revision(&self) -> u64 {
+        self.inner.base_revision()
+    }
+
+    pub(crate) fn is_dirty(&self) -> bool {
+        self.inner.is_dirty()
     }
 
     /// Runs `body` on a fork. The overlay changes only when `body` succeeds and

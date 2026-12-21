@@ -81,6 +81,7 @@ impl<'a> Canvas<'a> {
         diagnostics: &mut BuildDiagnostics,
         items: &mut Vec<DisplayItem>,
     ) {
+        let mut clips = Vec::new();
         emit_background(
             self.bounds,
             Corners::default(),
@@ -88,6 +89,7 @@ impl<'a> Canvas<'a> {
             self.source,
             images,
             diagnostics,
+            &mut clips,
             items,
         );
         // The painting area covers the canvas, while the positioning area
@@ -110,10 +112,8 @@ impl<'a> Canvas<'a> {
                 })
             },
         );
-        let mut clips = Vec::new();
         emit_background_image(
             self.bounds,
-            root.padding_origin(),
             Corners::default(),
             padding_box,
             self.style,

@@ -1,7 +1,7 @@
 //! JPEG to straight RGBA8 through the pure-Rust `jpeg-decoder` crate.
 //!
 //! Covers baseline and progressive Huffman-coded 8-bit frames with one
-//! (grayscale), three (YCbCr or RGB), or four (rejected CMYK/YCCK) components.
+//! (grayscale), three (YCbCr or RGB), or four (CMYK converted to RGB) components.
 //! Exif orientation 1-8 is applied so displayed pixels match the camera
 //! orientation; JPEG stores pixels unrotated with the tag in APP1.
 //!
@@ -34,7 +34,7 @@ pub(crate) fn decode_jpeg(input: &[u8]) -> Result<Image, CodecError> {
         PixelFormat::L8 => 1,
         PixelFormat::RGB24 => 3,
         PixelFormat::L16 => return Err(CodecError::Unsupported("16-bit JPEG")),
-        PixelFormat::CMYK32 => return Err(CodecError::Unsupported("CMYK JPEG")),
+        PixelFormat::CMYK32 => 4,
     };
     let samples = decoder.decode().map_err(|error| map_error(&error))?;
     let pixels = rgba_len / 4;
@@ -56,7 +56,11 @@ fn map_error(error: &JpegError) -> CodecError {
     }
 }
 
-/// Expands 8-bit gray or interleaved RGB samples to opaque RGBA.
+/// Expands 8-bit gray, RGB, or CMYK samples to straight RGBA.
+///
+/// CMYK conversion follows ICC.1:2022 Annex A / Adobe WYSIWYG: the decoder
+/// yields ink amounts in `0..=255`, and `RGB = 255 - min(255, C + K)` via the
+/// multiplicative `(1 - C) * (1 - K)` form used by `jpeg-decoder` examples.
 fn to_rgba(samples: &[u8], channels: usize, rgba_len: usize) -> Result<Vec<u8>, CodecError> {
     let mut rgba = Vec::new();
     rgba.try_reserve_exact(rgba_len)
@@ -72,6 +76,21 @@ fn to_rgba(samples: &[u8], channels: usize, rgba_len: usize) -> Result<Vec<u8>, 
                 rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
             }
         }
+        4 => {
+            for cmyk in samples.as_chunks::<4>().0 {
+                let c = u32::from(cmyk[0]);
+                let m = u32::from(cmyk[1]);
+                let y = u32::from(cmyk[2]);
+                let k = u32::from(cmyk[3]);
+                let red = ((255 - c) * (255 - k) + 127) / 255;
+                let green = ((255 - m) * (255 - k) + 127) / 255;
+                let blue = ((255 - y) * (255 - k) + 127) / 255;
+                let red = u8::try_from(red).map_err(|_| CodecError::Malformed("jpeg cmyk"))?;
+                let green = u8::try_from(green).map_err(|_| CodecError::Malformed("jpeg cmyk"))?;
+                let blue = u8::try_from(blue).map_err(|_| CodecError::Malformed("jpeg cmyk"))?;
+                rgba.extend_from_slice(&[red, green, blue, 255]);
+            }
+        }
         _ => return Err(CodecError::Unsupported("JPEG pixel format")),
     }
     if rgba.len() != rgba_len {
@@ -84,7 +103,7 @@ fn to_rgba(samples: &[u8], channels: usize, rgba_len: usize) -> Result<Vec<u8>, 
 ///
 /// Returns `None` when the tag is absent, has another type, or holds a value
 /// outside 1-8, in which case the image is left unrotated.
-fn orientation_from_tiff(tiff: &[u8]) -> Option<u8> {
+pub(crate) fn orientation_from_tiff(tiff: &[u8]) -> Option<u8> {
     let little_endian = match tiff.get(..2)? {
         b"II" => true,
         b"MM" => false,
@@ -125,7 +144,12 @@ fn orientation_from_tiff(tiff: &[u8]) -> Option<u8> {
 }
 
 /// Rearranges decoded pixels according to Exif orientation 1-8.
-fn orient(width: u32, height: u32, rgba: Vec<u8>, orientation: u8) -> Result<Image, CodecError> {
+pub(crate) fn orient(
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+    orientation: u8,
+) -> Result<Image, CodecError> {
     if orientation <= 1 {
         return Image::from_rgba(width, height, rgba);
     }
@@ -392,11 +416,12 @@ mod tests {
     }
 
     #[test]
-    fn rejects_cmyk_frames_as_unsupported() {
-        let jpeg = frame_header(4, 8, 8);
-        assert_eq!(
-            decode_jpeg(&jpeg),
-            Err(CodecError::Unsupported("CMYK JPEG"))
-        );
+    fn converts_cmyk_samples_to_rgb() -> Result<(), CodecError> {
+        let rgba = to_rgba(&[0, 255, 255, 0], 4, 4)?;
+        assert_eq!(rgba, [255, 0, 0, 255]);
+        let rgba = to_rgba(&[0, 0, 0, 255], 4, 4)?;
+        assert_eq!(rgba, [0, 0, 0, 255]);
+        assert!(decode_jpeg(&frame_header(4, 8, 8)).is_err());
+        Ok(())
     }
 }

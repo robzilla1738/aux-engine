@@ -6,8 +6,17 @@
 use std::fmt;
 use std::io::{Read, Write};
 
-/// Largest native-messaging payload, in bytes.
+/// Largest native-messaging payload from a native host, in bytes (1 MiB).
+///
+/// Spec: Chrome Extensions "Native messaging protocol"
+/// (<https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging>).
 pub const MAX_NATIVE_MESSAGE_BYTES: usize = 1024 * 1024;
+
+/// Largest message the browser may send to a native host, in bytes.
+///
+/// The Chrome native messaging host protocol allows up to 4 GB browser-to-host;
+/// this codec keeps the declared 32-bit frame limit explicit.
+pub const MAX_BROWSER_TO_HOST_MESSAGE_BYTES: usize = 4_294_967_295;
 
 /// A frame was too large, incomplete, or followed by extra bytes.
 #[derive(Debug)]
@@ -18,6 +27,8 @@ pub enum NativeMessageError {
     Truncated,
     /// Bytes remain after one complete frame.
     TrailingBytes,
+    /// A JSON message payload is not UTF-8.
+    InvalidUtf8,
     /// The underlying reader or writer failed.
     Io(std::io::Error),
 }
@@ -28,6 +39,7 @@ impl fmt::Display for NativeMessageError {
             Self::TooLarge => formatter.write_str("native message exceeds 1 MiB"),
             Self::Truncated => formatter.write_str("native message is truncated"),
             Self::TrailingBytes => formatter.write_str("native message has trailing bytes"),
+            Self::InvalidUtf8 => formatter.write_str("native message is not UTF-8 JSON"),
             Self::Io(err) => write!(formatter, "native message I/O error: {err}"),
         }
     }
@@ -37,7 +49,7 @@ impl std::error::Error for NativeMessageError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(err) => Some(err),
-            Self::TooLarge | Self::Truncated | Self::TrailingBytes => None,
+            Self::TooLarge | Self::Truncated | Self::TrailingBytes | Self::InvalidUtf8 => None,
         }
     }
 }
@@ -111,12 +123,50 @@ pub fn decode_frame(bytes: &[u8]) -> Result<&[u8], NativeMessageError> {
     bytes.get(4..end).ok_or(NativeMessageError::Truncated)
 }
 
+/// Encodes a UTF-8 JSON message (the native-messaging payload) as one
+/// browser-to-host frame. The JSON syntax itself is validated by the host; this
+/// codec enforces the 32-bit length limit and UTF-8.
+///
+/// Spec: Chrome Extensions "Native messaging protocol".
+///
+/// # Errors
+/// Returns [`NativeMessageError::TooLarge`] when the payload exceeds the 32-bit
+/// frame limit, or [`NativeMessageError::Truncated`] is never returned here.
+pub fn encode_json_message(json: &str) -> Result<Vec<u8>, NativeMessageError> {
+    if json.len() > MAX_BROWSER_TO_HOST_MESSAGE_BYTES {
+        return Err(NativeMessageError::TooLarge);
+    }
+    let len = u32::try_from(json.len()).map_err(|_| NativeMessageError::TooLarge)?;
+    let capacity = 4_usize
+        .checked_add(json.len())
+        .ok_or(NativeMessageError::TooLarge)?;
+    let mut out = Vec::with_capacity(capacity);
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(json.as_bytes());
+    Ok(out)
+}
+
+/// Decodes one exact native-messaging JSON frame to a UTF-8 string.
+///
+/// Spec: Chrome Extensions "Native messaging protocol". Host-to-browser frames
+/// are capped at 1 MiB.
+///
+/// # Errors
+/// Returns [`NativeMessageError::TooLarge`], [`NativeMessageError::Truncated`],
+/// [`NativeMessageError::TrailingBytes`], or [`NativeMessageError::InvalidUtf8`].
+pub fn decode_json_message(bytes: &[u8]) -> Result<String, NativeMessageError> {
+    let payload = decode_frame(bytes)?;
+    let text = std::str::from_utf8(payload).map_err(|_| NativeMessageError::InvalidUtf8)?;
+    Ok(text.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
 
     use super::{
-        MAX_NATIVE_MESSAGE_BYTES, NativeMessageError, decode_frame, read_frame, write_frame,
+        MAX_NATIVE_MESSAGE_BYTES, NativeMessageError, decode_frame, decode_json_message,
+        encode_json_message, read_frame, write_frame,
     };
 
     #[test]
@@ -157,6 +207,24 @@ mod tests {
             decode_frame(&u32::MAX.to_le_bytes()),
             Err(NativeMessageError::TooLarge)
         ));
+    }
+
+    #[test]
+    fn json_messages_validate_utf8_and_round_trip() -> Result<(), NativeMessageError> {
+        let frame = encode_json_message("{\"type\":\"ping\",\"n\":1}")?;
+        assert_eq!(decode_json_message(&frame)?, "{\"type\":\"ping\",\"n\":1}");
+        let mut bad = 4_u32.to_le_bytes().to_vec();
+        bad.extend_from_slice(&[0xff, 0xfe, 0xfd, 0xfc]);
+        assert!(matches!(
+            decode_json_message(&bad),
+            Err(NativeMessageError::InvalidUtf8)
+        ));
+        // Browser-to-host frames can exceed the 1 MiB host-to-browser cap.
+        let large = format!("\"{}\"", "a".repeat(MAX_NATIVE_MESSAGE_BYTES + 8));
+        let frame = encode_json_message(&large)?;
+        assert!(frame.len() > MAX_NATIVE_MESSAGE_BYTES);
+        assert!(decode_json_message(&frame).is_err());
+        Ok(())
     }
 
     #[test]

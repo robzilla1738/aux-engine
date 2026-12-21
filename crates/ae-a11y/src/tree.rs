@@ -295,7 +295,11 @@ impl<'a> Tree<'a> {
             return (Kind::Object(role), None);
         }
         let implicit = self.implicit_role(id);
-        if self.exempt(id)
+        // WPT `role_none_conflict_resolution_spec_ambiguities`: a global
+        // ARIA attribute on a child that *inherits* `none` from an ancestor
+        // does not trigger §9.3 presentational-role conflict resolution; only
+        // focusability does.
+        if self.forest.node(id).is_some_and(is_focusable)
             && let Some(role) = implicit
         {
             return (Kind::Object(role), None);
@@ -309,12 +313,38 @@ impl<'a> Tree<'a> {
 
     /// Context-free rules for a node whose parent imposes no presentational
     /// role.
+    #[allow(clippy::too_many_lines)]
     fn regular_kind(&self, id: u32) -> (Kind, Option<Role>) {
-        if let Some(role) = self
-            .context_role(id)
-            .filter(|role| keeps_landmark_role(&self.forest, id, *role))
+        if let Some(role) = self.context_role(id) {
+            if keeps_landmark_role(&self.forest, id, role) {
+                let role = if role.is_generic_family() && minimum_role_element(&self.forest, id) {
+                    Role::Group
+                } else {
+                    role
+                };
+                return (Kind::Object(role), None);
+            }
+            // HTML-AAM minimum role: a generic element that gains a
+            // minimum-role attribute (`autofocus`, `draggable`, `popover`)
+            // computes as `group`; an unnamed conditional landmark otherwise
+            // flattens to generic instead of resurrecting through §9.3.
+            if minimum_role_element(&self.forest, id) {
+                return (Kind::Object(Role::Group), None);
+            }
+            return (Kind::Ignored, None);
+        }
+        if minimum_role_element(&self.forest, id) {
+            return (Kind::Object(Role::Group), None);
+        }
+        // HTML-AAM `el-summary`: an orphan or later summary is generic and
+        // does not inherit the details disclosure `button` role through the
+        // focusable-element conflict-resolution path.
+        if self
+            .forest
+            .node(id)
+            .is_some_and(|node| local_eq(node, "summary"))
         {
-            return (Kind::Object(role), None);
+            return (Kind::Ignored, None);
         }
         if self.exempt(id)
             && let Some(role) = self.implicit_role(id)
@@ -357,8 +387,9 @@ impl<'a> Tree<'a> {
 
     /// The role the element maps to without its `role` attribute, i.e. the
     /// implicit role WAI-ARIA §9.3 re-exposes when presentation loses. Host
-    /// presentation rules such as HTML-AAM's empty-`alt` `img` row are not
-    /// applied, so an `img` keeps its native image role.
+    /// presentation rules such as HTML-AAM's empty-`alt` `img` row are
+    /// applied so an `img` only re-exposes when an explicit presentational
+    /// role conflicts with a §9.3 exception.
     fn implicit_role(&self, id: u32) -> Option<Role> {
         let node = self.forest.node(id)?;
         let stripped = attribute(node, "role").is_some().then(|| SnapshotNode {
@@ -375,12 +406,18 @@ impl<'a> Tree<'a> {
         });
         let role = match &stripped {
             Some(probe) => mapped_role(probe),
-            None => mapped_role(node),
+            None => role_in_context(&self.forest, id),
         };
         if role.is_some() {
             return role;
         }
-        local_eq(node, "img").then_some(Role::Image)
+        // Only an explicit presentational `role` on an `img` is rescued by
+        // §9.3 conflict resolution; an empty-`alt` image stays presentational
+        // when no focusable/global conflict applies.
+        if stripped.is_some() && local_eq(node, "img") {
+            return Some(Role::Image);
+        }
+        None
     }
 
     /// Resolve `aria-owns` IDREFs (§7.3) into an owner -> targets map.
@@ -700,6 +737,16 @@ fn has_global_aria(node: &SnapshotNode) -> bool {
     })
 }
 
+/// HTML-AAM minimum role: generic elements become `group` when they carry
+/// `autofocus`, `draggable`, or `popover` (HTML AAM "Minimum Role").
+fn minimum_role_element(forest: &Forest<'_>, id: u32) -> bool {
+    forest.node(id).is_some_and(|node| {
+        ["autofocus", "draggable", "popover"]
+            .iter()
+            .any(|name| attribute(node, name).is_some())
+    })
+}
+
 /// WAI-ARIA 1.2 §5.2.9 / §7.1 roles whose descendants are presentational.
 fn children_presentational(role: Role) -> bool {
     matches!(
@@ -707,12 +754,17 @@ fn children_presentational(role: Role) -> bool {
         Role::Button
             | Role::Checkbox
             | Role::Image
+            | Role::MenuitemCheckbox
+            | Role::MenuitemRadio
             | Role::Meter
             | Role::Option
             | Role::Progressbar
             | Role::Radio
+            | Role::Scrollbar
             | Role::Separator
             | Role::Slider
+            | Role::Switch
+            | Role::Tab
     )
 }
 
@@ -835,9 +887,9 @@ fn checked_state(node: &SnapshotNode, role: Role) -> Option<Toggle> {
     }
     let aria = attribute(node, "aria-checked").and_then(toggle_token);
     match role {
-        // WAI-ARIA §6.6.2: `checkbox`/`radio` default to `false`, not
+        // WAI-ARIA §6.6.2: `checkbox`/`radio`/`switch` default to `false`, not
         // undefined.
-        Role::Checkbox | Role::Radio => Some(aria.unwrap_or(Toggle::False)),
+        Role::Checkbox | Role::Radio | Role::Switch => Some(aria.unwrap_or(Toggle::False)),
         _ => aria,
     }
 }
@@ -1027,6 +1079,9 @@ fn keeps_landmark_role(forest: &Forest<'_>, id: u32, role: Role) -> bool {
     let Some(node) = forest.node(id) else {
         return false;
     };
+    if crate::role::explicit_role_is(forest, id, role) {
+        return true;
+    }
     let conditional = (local_eq(node, "section") && matches!(role, Role::Region))
         || (local_eq(node, "form") && matches!(role, Role::Form))
         || (local_eq(node, "aside")
@@ -1399,7 +1454,7 @@ mod tests {
         let tree = tree_of(vec![
             element(1, None, "html", &[]),
             element(2, Some(1), "body", &[]),
-            element(3, Some(2), "p", &[]),
+            element(3, Some(2), "div", &[]),
             text(4, 3, "Loose text"),
             element(5, Some(2), "h2", &[]),
             text(6, 5, "Heading"),

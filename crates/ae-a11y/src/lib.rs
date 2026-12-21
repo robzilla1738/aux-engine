@@ -46,6 +46,20 @@ pub use role::{Role, mapped_role};
 pub use snapshot::{Attribute, Snapshot, SnapshotError, SnapshotNode};
 pub use tree::{AccessibleNode, Invalid, States, Toggle, accessibility_tree, panel_json};
 
+/// `AccName` 1.2 §4.1 accessible name computation for any snapshot node.
+///
+/// This computes the name from the snapshot even when the node itself is
+/// ignored in [`accessibility_tree`] (for example a `generic` container with
+/// author-provided naming). Hidden nodes contribute nothing unless referenced
+/// by the computation. Returns `None` when `id` is not in `snapshot`.
+#[must_use]
+pub fn accessible_name_of(snapshot: &Snapshot, id: u32) -> Option<String> {
+    let forest = snapshot::Forest::index(snapshot);
+    forest
+        .node(id)
+        .map(|_| name::accessible_name(&forest, id).text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -435,7 +449,7 @@ mod tests {
             ("option", Some(Role::Option)),
             ("div", None),
             ("span", None),
-            ("p", None),
+            ("p", Some(Role::Paragraph)),
         ];
         for (local, expected) in cases {
             let node = element(1, None, local, &[]);
@@ -935,7 +949,7 @@ mod tests {
     fn img_figure_figcaption_fallback() {
         let tree = tree_of(vec![
             element(1, None, "figure", &[]),
-            element(2, Some(1), "img", &[]),
+            element(2, Some(1), "img", &[("src", "a.png")]),
             element(3, Some(1), "figcaption", &[]),
             text(4, 3, "caption text"),
         ]);
@@ -947,7 +961,7 @@ mod tests {
         // Other non-whitespace content blocks the figcaption rule.
         let blocked = tree_of(vec![
             element(1, None, "figure", &[]),
-            element(2, Some(1), "img", &[]),
+            element(2, Some(1), "img", &[("src", "a.png")]),
             text(5, 1, "other content"),
             element(3, Some(1), "figcaption", &[]),
             text(4, 3, "caption text"),

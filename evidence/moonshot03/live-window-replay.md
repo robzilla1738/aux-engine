@@ -6,7 +6,7 @@ carrying its own verdict. A failing live run prints the receipt and exits 1, so
 a green result cannot be vacuous.
 
 ```
-ae-shell replay --surface macos --window [--renderer <bin>|--ipc-worker] [--json]
+ae-shell replay --surface macos --window [--renderer <bin>] [--json]
 ```
 
 Receipt from the acceptance run (abridged to the lines that carry a claim):

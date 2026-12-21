@@ -98,10 +98,10 @@ fn binary_replays_canonical_journey_across_surfaces() -> Result<(), String> {
         ("wayland", "\"surface\": \"wayland:"),
         ("headless", "\"surface\": \"headless:"),
     ] {
-        let json = run(&["replay", "--surface", surface, "--ipc-worker", "--json"])?;
+        let json = run(&["replay", "--surface", surface, "--json"])?;
         for needle in [
             surface_tag,
-            "\"launcher\": \"unix-socket-worker\"",
+            "\"launcher\": \"sandboxed-renderer\"",
             "\"steps_completed\": 8",
             "\"strict_process_isolation\": true",
             "\"strict_state_isolation\": true",
@@ -115,7 +115,7 @@ fn binary_replays_canonical_journey_across_surfaces() -> Result<(), String> {
             }
         }
     }
-    let summary = run(&["replay", "--surface", "headless", "--ipc-worker"])?;
+    let summary = run(&["replay", "--surface", "headless"])?;
     if !summary.contains("steps=8") && summary.trim().is_empty() {
         return Err(format!("unexpected replay summary: {summary}"));
     }

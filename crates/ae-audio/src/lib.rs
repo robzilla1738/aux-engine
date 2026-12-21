@@ -1,11 +1,19 @@
-#![forbid(unsafe_code)]
-
-//! In-process Web Audio mix of PCM buffers.
+//! In-process Web Audio API offline rendering and PCM mixing.
 //!
-//! Spec: W3C Web Audio API §2. Each buffer is multiplied by a scalar gain and
-//! summed into the destination. This crate does not open an audio device.
+//! Spec: W3C Web Audio API §1.4 (channel up/down-mixing), §1.6 (`AudioParam`
+//! automation), §1.8 (`OfflineAudioContext`), §1.9 (`OscillatorNode`), §1.10
+//! (`AudioBuffer`), §1.11 (`AudioBufferSourceNode`), §1.13 (`GainNode`), §1.15
+//! (`DelayNode`), §1.19 (`StereoPannerNode`), and §1.20
+//! (`ConstantSourceNode`). This crate renders graphs into memory; it does not
+//! open an audio device.
+
+mod offline;
+mod param;
 
 use std::fmt;
+
+pub use offline::{AudioBuffer, AudioRender, NodeId, OfflineAudioContext, Waveform};
+pub use param::{AudioParam, AutomationRate, ParamEvent};
 
 /// Largest number of interleaved samples one graph may render.
 pub const MAX_SAMPLES: usize = 1_048_576;
@@ -13,7 +21,10 @@ pub const MAX_SAMPLES: usize = 1_048_576;
 /// Highest channel count accepted by the mixer.
 pub const MAX_CHANNELS: u16 = 8;
 
-/// A gain-and-sum failure.
+/// Largest number of nodes in one offline graph, including the destination.
+pub const MAX_NODES: usize = 64;
+
+/// A gain-and-sum or offline-graph failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioError {
     /// Sample rate was zero or above 384 kHz.
@@ -28,6 +39,20 @@ pub enum AudioError {
     NonFinite,
     /// The destination would exceed [`MAX_SAMPLES`].
     Limit,
+    /// A scheduled time was negative or not finite.
+    Time,
+    /// An automation curve or ramp was invalid.
+    Param,
+    /// Scheduled automation events overlap or repeat a time.
+    Overlap,
+    /// A graph edge would create a cycle.
+    Cycle,
+    /// A node id is not part of this graph.
+    Node,
+    /// The requested connection or node kind is not valid here.
+    Connection,
+    /// A node was started, stopped, or connected in the wrong state.
+    State,
 }
 
 impl fmt::Display for AudioError {
@@ -39,6 +64,13 @@ impl fmt::Display for AudioError {
             Self::Length => formatter.write_str("PCM buffer length does not match the graph"),
             Self::NonFinite => formatter.write_str("audio sample or gain is not finite"),
             Self::Limit => formatter.write_str("audio buffer exceeds the sample limit"),
+            Self::Time => formatter.write_str("audio time is negative or not finite"),
+            Self::Param => formatter.write_str("audio parameter schedule is invalid"),
+            Self::Overlap => formatter.write_str("audio parameter events overlap"),
+            Self::Cycle => formatter.write_str("audio graph contains a cycle"),
+            Self::Node => formatter.write_str("audio node id is not in this graph"),
+            Self::Connection => formatter.write_str("audio node cannot be connected that way"),
+            Self::State => formatter.write_str("audio node is in the wrong state"),
         }
     }
 }

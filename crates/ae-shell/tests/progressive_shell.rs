@@ -68,6 +68,7 @@ impl ScriptedServer {
                     Ok((mut stream, _)) => {
                         let resp_fn = Arc::clone(&responder);
                         thread::spawn(move || {
+                            let _ = stream.set_nonblocking(false);
                             let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                             let mut buf = [0_u8; 4096];
                             let mut req = Vec::new();
@@ -132,13 +133,34 @@ fn http_reply(status: u16, content_type: &str, body: &[u8]) -> Vec<u8> {
     raw
 }
 
+/// The real renderer next to the test binary, for tests that read the child.
+fn launcher() -> ProcessLauncher {
+    let renderer = std::env::current_exe()
+        .ok()
+        .and_then(|exe| {
+            exe.parent()
+                .and_then(std::path::Path::parent)
+                .map(|debug| debug.join("ae-renderer"))
+        })
+        .unwrap_or_else(|| std::path::PathBuf::from("target/debug/ae-renderer"));
+    ProcessLauncher::SandboxedRenderer(renderer)
+}
+
 fn open_test_browser() -> Result<InteractiveBrowser, Box<dyn std::error::Error>> {
+    open_test_browser_with(launcher())
+}
+
+/// Opens the test browser with an explicit launcher (the in-process stub has no
+/// network, so subresource tests that need HTTP stay on it).
+fn open_test_browser_with(
+    launcher: ProcessLauncher,
+) -> Result<InteractiveBrowser, Box<dyn std::error::Error>> {
     Ok(InteractiveBrowser::open(
         HostSurface::Headless {
             width: 640,
             height: 480,
         },
-        ProcessLauncher::UnixSocketWorker,
+        launcher,
         "about:newtab",
         "<!doctype html><html><body>New Tab</body></html>",
     )?)
@@ -571,6 +593,7 @@ history.pushState({ route: "versions" }, "", "/versions");
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn preloaded_commit_loads_minified_module_imports_and_dcl_scripts_while_skipping_async()
 -> TestResult {
     // Serve the slow `<script async>` tracker on a distinct port (cross-origin)

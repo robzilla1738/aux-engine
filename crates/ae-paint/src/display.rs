@@ -135,6 +135,12 @@ pub struct ImageTile {
 /// hosts, data URLs the decoder rejects) stays unloadable by returning `None`.
 pub type UrlResolver = std::sync::Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
+/// Natural (intrinsic) width, height, and ratio of one image asset. A `None`
+/// axis is an absent intrinsic dimension; a `None` ratio an absent ratio.
+///
+/// Spec: CSS Images 3 §4.3.1.
+pub type ImageNaturalSize = (Option<f64>, Option<f64>, Option<f64>);
+
 /// Raster images available to paint, keyed by resolved URL.
 ///
 /// The offline renderer decodes each referenced file once (applying any ICC
@@ -149,6 +155,16 @@ pub struct ImagePaintStore {
     pub by_url: std::collections::HashMap<String, std::sync::Arc<ae_raster::scene::Image>>,
     /// DOM slots of `img` and CSS replacement elements to their image URL keys.
     pub by_slot: std::collections::HashMap<ae_base::NodeSlot, String>,
+    /// Natural (intrinsic) CSS-pixel dimensions of `by_url` assets whose
+    /// intrinsic size is not their raster size, by the same resolved key.
+    ///
+    /// A `None` axis is an image with no intrinsic dimension on that axis and a
+    /// `None` ratio an image with no intrinsic ratio; `background-size: auto`
+    /// resolves a missing axis with the ratio, then with the positioning area,
+    /// instead of using the decoded fallback bitmap size.
+    ///
+    /// Spec: CSS Images 3 §4.3.1, CSS Backgrounds 3 §3.9.
+    pub natural: std::collections::HashMap<String, ImageNaturalSize>,
     /// Resolves a raw `url()` reference to a `by_url` key, or `None`.
     pub resolve_url: Option<UrlResolver>,
     /// Native SVG shapes and text runs in paint order, local to the viewport.
@@ -173,6 +189,7 @@ impl std::fmt::Debug for ImagePaintStore {
             .field("by_url", &self.by_url.keys().collect::<Vec<_>>())
             .field("by_slot", &self.by_slot)
             .field("resolve_url", &self.resolve_url.is_some())
+            .field("natural", &self.natural)
             .field("svg", &self.svg.keys().collect::<Vec<_>>())
             .field("canvas", &self.canvas.keys().collect::<Vec<_>>())
             .field("frames", &self.frames.keys().collect::<Vec<_>>())

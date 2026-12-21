@@ -16,6 +16,11 @@ const TRANSPARENT_GIF: &[u8] = include_bytes!("fixtures/transparent.gif");
 const LOSSLESS_WEBP: &[u8] = include_bytes!("fixtures/lossless.webp");
 const LOSSY_WEBP: &[u8] = include_bytes!("fixtures/lossy.webp");
 const TINY_PNG: &[u8] = include_bytes!("fixtures/tiny.png");
+const CMYK_JPEG: &[u8] = include_bytes!("fixtures/cmyk.jpg");
+const ORIENTED_WEBP: &[u8] = include_bytes!("fixtures/oriented.webp");
+const TAGGED_WEBP: &[u8] = include_bytes!("fixtures/tagged.webp");
+const SOLID_BMP: &[u8] = include_bytes!("fixtures/solid.bmp");
+const SOLID_ICO: &[u8] = include_bytes!("fixtures/solid.ico");
 
 /// Straight RGBA8 pixel at `(x, y)`.
 fn pixel(image: &Image, x: u32, y: u32) -> Result<[u8; 4], CodecError> {
@@ -120,6 +125,39 @@ fn dispatches_png_through_the_same_entry_point() -> Result<(), CodecError> {
 }
 
 #[test]
+fn decodes_cmyk_jpeg_to_rgb() -> Result<(), CodecError> {
+    let image = decode_image(CMYK_JPEG)?;
+    assert_eq!((image.width(), image.height()), (8, 8));
+    assert_close(pixel(&image, 0, 0)?, [255, 0, 0, 255], 4);
+    assert_close(pixel(&image, 7, 7)?, [255, 0, 0, 255], 4);
+    Ok(())
+}
+
+#[test]
+fn applies_exif_orientation_from_webp_and_reads_icc() -> Result<(), CodecError> {
+    let image = decode_image(ORIENTED_WEBP)?;
+    assert_eq!((image.width(), image.height()), (4, 8));
+    assert_close(pixel(&image, 0, 0)?, [200, 100, 50, 255], 4);
+    assert_close(pixel(&image, 3, 7)?, [200, 100, 50, 255], 4);
+
+    let tagged = decode_image(TAGGED_WEBP)?;
+    assert_eq!((tagged.width(), tagged.height()), (8, 4));
+    assert_close(pixel(&tagged, 4, 2)?, [200, 100, 50, 255], 4);
+    Ok(())
+}
+
+#[test]
+fn decodes_bmp_and_ico_fixtures() -> Result<(), CodecError> {
+    for fixture in [SOLID_BMP, SOLID_ICO] {
+        let image = decode_image(fixture)?;
+        assert_eq!((image.width(), image.height()), (8, 8));
+        assert_close(pixel(&image, 0, 0)?, [200, 100, 50, 255], 4);
+        assert_close(pixel(&image, 7, 7)?, [200, 100, 50, 255], 4);
+    }
+    Ok(())
+}
+
+#[test]
 fn rejects_unknown_containers() {
     assert_eq!(decode_image(b""), Err(CodecError::UnknownFormat));
     assert_eq!(
@@ -140,9 +178,15 @@ fn untagged_fixtures_report_no_color_profile() -> Result<(), CodecError> {
         PROGRESSIVE_JPEG,
         TRANSPARENT_GIF,
         LOSSLESS_WEBP,
+        SOLID_BMP,
+        SOLID_ICO,
     ] {
         assert_eq!(extract_icc_profile(fixture)?, None);
     }
+    assert_eq!(
+        extract_icc_profile(TAGGED_WEBP)?,
+        Some(b"fake-icc-profile".to_vec())
+    );
     assert_eq!(
         extract_icc_profile(b"<html>not an image</html>"),
         Err(CodecError::UnknownFormat)
@@ -161,6 +205,11 @@ fn every_truncated_prefix_is_a_typed_error_or_a_short_frame() {
         LOSSLESS_WEBP,
         LOSSY_WEBP,
         TINY_PNG,
+        CMYK_JPEG,
+        ORIENTED_WEBP,
+        TAGGED_WEBP,
+        SOLID_BMP,
+        SOLID_ICO,
     ] {
         for end in 0..fixture.len() {
             let _ = decode_image(&fixture[..end]);

@@ -1,0 +1,7 @@
+CONDITION DRIFT against /Volumes/1TB/aux-engine/evidence/perf/moonshot03/conditions.json:
+  display.id: frozen=1 current=0
+  display.resolution_px: frozen=[3456, 2234] current=[0, 0]
+  display.scale: frozen=2.0 current=0.0
+  display.refresh_hz: frozen=120.0 current=None
+  power.low_power_mode: frozen='0' current='unknown'
+  thermal.pressure: frozen='scheduler_limit=unknown;Note: No thermal warning level has been recorded' current='scheduler_limit=unknown;Error:Failed to get thermal warning level with error code 0xe00002bc'

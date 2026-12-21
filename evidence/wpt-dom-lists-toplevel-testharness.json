@@ -1,0 +1,1112 @@
+{
+  "directories": {
+    ".": {
+      "error": 0,
+      "fail": 0,
+      "files": 5,
+      "pass": 189,
+      "subtests": 189,
+      "unsupported": 0
+    }
+  },
+  "files": [
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 6,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "DOMTokenList-Iterable.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "DOMTokenList has length method.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMTokenList has values method.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMTokenList has entries method.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMTokenList has forEach method.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMTokenList has Symbol.iterator.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMTokenList is iterable via for-of loop.",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 175,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "DOMTokenList-coverage-for-attributes.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "a.classList in http://www.w3.org/1999/xhtml namespace should be DOMTokenList.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "area.classList in http://www.w3.org/1999/xhtml namespace should be DOMTokenList.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "link.classList in http://www.w3.org/1999/xhtml namespace should be DOMTokenList.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "iframe.classList in http://www.w3.org/1999/xhtml namespace should be DOMTokenList.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "output.classList in http://www.w3.org/1999/xhtml namespace should be DOMTokenList.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "td.classList in http://www.w3.org/1999/xhtml namespace should be DOMTokenList.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "th.classList in http://www.w3.org/1999/xhtml namespace should be DOMTokenList.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "a.classList in http://www.w3.org/2000/svg namespace should be DOMTokenList.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "area.classList in http://www.w3.org/2000/svg namespace should be DOMTokenList.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "link.classList in http://www.w3.org/2000/svg namespace should be DOMTokenList.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "iframe.classList in http://www.w3.org/2000/svg namespace should be DOMTokenList.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "output.classList in http://www.w3.org/2000/svg namespace should be DOMTokenList.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "td.classList in http://www.w3.org/2000/svg namespace should be DOMTokenList.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "th.classList in http://www.w3.org/2000/svg namespace should be DOMTokenList.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "a.classList in http://www.w3.org/1998/Math/MathML namespace should be DOMTokenList.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "area.classList in http://www.w3.org/1998/Math/MathML namespace should be DOMTokenList.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "link.classList in http://www.w3.org/1998/Math/MathML namespace should be DOMTokenList.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "iframe.classList in http://www.w3.org/1998/Math/MathML namespace should be DOMTokenList.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "output.classList in http://www.w3.org/1998/Math/MathML namespace should be DOMTokenList.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "td.classList in http://www.w3.org/1998/Math/MathML namespace should be DOMTokenList.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "th.classList in http://www.w3.org/1998/Math/MathML namespace should be DOMTokenList.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "a.classList in http://example.com/ namespace should be DOMTokenList.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "area.classList in http://example.com/ namespace should be DOMTokenList.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "link.classList in http://example.com/ namespace should be DOMTokenList.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "iframe.classList in http://example.com/ namespace should be DOMTokenList.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "output.classList in http://example.com/ namespace should be DOMTokenList.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "td.classList in http://example.com/ namespace should be DOMTokenList.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "th.classList in http://example.com/ namespace should be DOMTokenList.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "a.classList in null namespace should be DOMTokenList.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "area.classList in null namespace should be DOMTokenList.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "link.classList in null namespace should be DOMTokenList.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "iframe.classList in null namespace should be DOMTokenList.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "output.classList in null namespace should be DOMTokenList.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "td.classList in null namespace should be DOMTokenList.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "th.classList in null namespace should be DOMTokenList.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "a.relList in http://www.w3.org/1999/xhtml namespace should be DOMTokenList.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "area.relList in http://www.w3.org/1999/xhtml namespace should be DOMTokenList.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "link.relList in http://www.w3.org/1999/xhtml namespace should be DOMTokenList.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "iframe.relList in http://www.w3.org/1999/xhtml namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "output.relList in http://www.w3.org/1999/xhtml namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "td.relList in http://www.w3.org/1999/xhtml namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "th.relList in http://www.w3.org/1999/xhtml namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "a.relList in http://www.w3.org/2000/svg namespace should be DOMTokenList.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "area.relList in http://www.w3.org/2000/svg namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "link.relList in http://www.w3.org/2000/svg namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "iframe.relList in http://www.w3.org/2000/svg namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "output.relList in http://www.w3.org/2000/svg namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "td.relList in http://www.w3.org/2000/svg namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "th.relList in http://www.w3.org/2000/svg namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "a.relList in http://www.w3.org/1998/Math/MathML namespace should be DOMTokenList.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "area.relList in http://www.w3.org/1998/Math/MathML namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "link.relList in http://www.w3.org/1998/Math/MathML namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "iframe.relList in http://www.w3.org/1998/Math/MathML namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "output.relList in http://www.w3.org/1998/Math/MathML namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "td.relList in http://www.w3.org/1998/Math/MathML namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "th.relList in http://www.w3.org/1998/Math/MathML namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "a.relList in http://example.com/ namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "area.relList in http://example.com/ namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "link.relList in http://example.com/ namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "iframe.relList in http://example.com/ namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "output.relList in http://example.com/ namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "td.relList in http://example.com/ namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "th.relList in http://example.com/ namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "a.relList in null namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "area.relList in null namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "link.relList in null namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "iframe.relList in null namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "output.relList in null namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "td.relList in null namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "th.relList in null namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "a.htmlFor in http://www.w3.org/1999/xhtml namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "area.htmlFor in http://www.w3.org/1999/xhtml namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "link.htmlFor in http://www.w3.org/1999/xhtml namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "iframe.htmlFor in http://www.w3.org/1999/xhtml namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "output.htmlFor in http://www.w3.org/1999/xhtml namespace should be DOMTokenList.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "td.htmlFor in http://www.w3.org/1999/xhtml namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "th.htmlFor in http://www.w3.org/1999/xhtml namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "a.htmlFor in http://www.w3.org/2000/svg namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "area.htmlFor in http://www.w3.org/2000/svg namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "link.htmlFor in http://www.w3.org/2000/svg namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "iframe.htmlFor in http://www.w3.org/2000/svg namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "output.htmlFor in http://www.w3.org/2000/svg namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "td.htmlFor in http://www.w3.org/2000/svg namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "th.htmlFor in http://www.w3.org/2000/svg namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "a.htmlFor in http://www.w3.org/1998/Math/MathML namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "area.htmlFor in http://www.w3.org/1998/Math/MathML namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "link.htmlFor in http://www.w3.org/1998/Math/MathML namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "iframe.htmlFor in http://www.w3.org/1998/Math/MathML namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "output.htmlFor in http://www.w3.org/1998/Math/MathML namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "td.htmlFor in http://www.w3.org/1998/Math/MathML namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "th.htmlFor in http://www.w3.org/1998/Math/MathML namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "a.htmlFor in http://example.com/ namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "area.htmlFor in http://example.com/ namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "link.htmlFor in http://example.com/ namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "iframe.htmlFor in http://example.com/ namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "output.htmlFor in http://example.com/ namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "td.htmlFor in http://example.com/ namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "th.htmlFor in http://example.com/ namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "a.htmlFor in null namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "area.htmlFor in null namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "link.htmlFor in null namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "iframe.htmlFor in null namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "output.htmlFor in null namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "td.htmlFor in null namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "th.htmlFor in null namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "a.sandbox in http://www.w3.org/1999/xhtml namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "area.sandbox in http://www.w3.org/1999/xhtml namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "link.sandbox in http://www.w3.org/1999/xhtml namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "iframe.sandbox in http://www.w3.org/1999/xhtml namespace should be DOMTokenList.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "output.sandbox in http://www.w3.org/1999/xhtml namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "td.sandbox in http://www.w3.org/1999/xhtml namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "th.sandbox in http://www.w3.org/1999/xhtml namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "a.sandbox in http://www.w3.org/2000/svg namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "area.sandbox in http://www.w3.org/2000/svg namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "link.sandbox in http://www.w3.org/2000/svg namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "iframe.sandbox in http://www.w3.org/2000/svg namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "output.sandbox in http://www.w3.org/2000/svg namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "td.sandbox in http://www.w3.org/2000/svg namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "th.sandbox in http://www.w3.org/2000/svg namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "a.sandbox in http://www.w3.org/1998/Math/MathML namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "area.sandbox in http://www.w3.org/1998/Math/MathML namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "link.sandbox in http://www.w3.org/1998/Math/MathML namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "iframe.sandbox in http://www.w3.org/1998/Math/MathML namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "output.sandbox in http://www.w3.org/1998/Math/MathML namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "td.sandbox in http://www.w3.org/1998/Math/MathML namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "th.sandbox in http://www.w3.org/1998/Math/MathML namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "a.sandbox in http://example.com/ namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "area.sandbox in http://example.com/ namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "link.sandbox in http://example.com/ namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "iframe.sandbox in http://example.com/ namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "output.sandbox in http://example.com/ namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "td.sandbox in http://example.com/ namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "th.sandbox in http://example.com/ namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "a.sandbox in null namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "area.sandbox in null namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "link.sandbox in null namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "iframe.sandbox in null namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "output.sandbox in null namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "td.sandbox in null namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "th.sandbox in null namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "a.sizes in http://www.w3.org/1999/xhtml namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "area.sizes in http://www.w3.org/1999/xhtml namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "link.sizes in http://www.w3.org/1999/xhtml namespace should be DOMTokenList.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "iframe.sizes in http://www.w3.org/1999/xhtml namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "output.sizes in http://www.w3.org/1999/xhtml namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "td.sizes in http://www.w3.org/1999/xhtml namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "th.sizes in http://www.w3.org/1999/xhtml namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "a.sizes in http://www.w3.org/2000/svg namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "area.sizes in http://www.w3.org/2000/svg namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "link.sizes in http://www.w3.org/2000/svg namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "iframe.sizes in http://www.w3.org/2000/svg namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "output.sizes in http://www.w3.org/2000/svg namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "td.sizes in http://www.w3.org/2000/svg namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "th.sizes in http://www.w3.org/2000/svg namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "a.sizes in http://www.w3.org/1998/Math/MathML namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "area.sizes in http://www.w3.org/1998/Math/MathML namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "link.sizes in http://www.w3.org/1998/Math/MathML namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "iframe.sizes in http://www.w3.org/1998/Math/MathML namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "output.sizes in http://www.w3.org/1998/Math/MathML namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "td.sizes in http://www.w3.org/1998/Math/MathML namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "th.sizes in http://www.w3.org/1998/Math/MathML namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "a.sizes in http://example.com/ namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "area.sizes in http://example.com/ namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "link.sizes in http://example.com/ namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "iframe.sizes in http://example.com/ namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "output.sizes in http://example.com/ namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "td.sizes in http://example.com/ namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "th.sizes in http://example.com/ namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "a.sizes in null namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "area.sizes in null namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "link.sizes in null namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "iframe.sizes in null namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "output.sizes in null namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "td.sizes in null namespace should be undefined.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "th.sizes in null namespace should be undefined.",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 6,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "DOMTokenList-iteration.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "classList",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "classList.keys",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "classList.values",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "classList.entries",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "classList.forEach",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "classList inheritance from Array.prototype",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "DOMTokenList-stringifier.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "<unnamed test>",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "DOMTokenList-value.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "<unnamed test>",
+          "status": "PASS"
+        }
+      ]
+    }
+  ],
+  "filter": null,
+  "harness": "aux-engine/wpt-dom-testharness",
+  "limit": null,
+  "missing_apis": [],
+  "schema": 1,
+  "tests": ".corpora/wpt/dom/lists",
+  "totals": {
+    "error": 0,
+    "fail": 0,
+    "files_executed": 5,
+    "files_selected": 5,
+    "files_with_subtests": 5,
+    "pass": 189,
+    "skipped_by_extension": 1,
+    "subtests": 189,
+    "unresolved_unsupported": 0,
+    "unsupported": 0
+  }
+}

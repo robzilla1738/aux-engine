@@ -994,8 +994,11 @@ mod tests {
     }
 
     fn present_after(trace: &mut CpuTraceCollector, delay_ms: u64, pixels: u64) {
-        if delay_ms > 0 {
-            std::thread::sleep(Duration::from_millis(delay_ms));
+        // Pin the previous present's timestamp to the exact requested gap so
+        // scheduler oversleep under parallel test load cannot turn an 8 ms gap
+        // into a 12.5 ms+ miss.
+        if trace.last_present_at.is_some() {
+            trace.last_present_at = Some(Instant::now() - Duration::from_millis(delay_ms));
         }
         trace.record_present(WindowVisibility::Visible, pixels, 100, 0);
     }
@@ -1081,10 +1084,17 @@ mod tests {
         let mut trace = collector(Some(120));
         let chrome = chrome_band_bytes(&trace);
         trace.record_wakeup(WakeReason::UserInput);
-        std::thread::sleep(Duration::from_millis(12));
+        // Backdate the stamps by the exact intended answer latencies instead of
+        // sleeping, so parallel test-load oversleep cannot leave the 8..=30 ms
+        // chrome window.
+        if let Some(stamp) = trace.pending_inputs.front_mut() {
+            stamp.at -= Duration::from_millis(12);
+        }
         trace.record_present(WindowVisibility::Visible, chrome, 10, 0);
         trace.stamp_input(true);
-        std::thread::sleep(Duration::from_millis(30));
+        if let Some(stamp) = trace.pending_inputs.front_mut() {
+            stamp.at -= Duration::from_millis(30);
+        }
         trace.record_present(WindowVisibility::Visible, 9_000, 10, 0);
         assert_eq!(trace.input_samples, 2);
         assert_eq!(trace.input_samples_from_os, 2);
@@ -1107,7 +1117,6 @@ mod tests {
     fn an_upload_free_present_does_not_close_an_input() {
         let mut trace = collector(Some(120));
         trace.record_wakeup(WakeReason::UserInput);
-        std::thread::sleep(Duration::from_millis(10));
         trace.record_present(WindowVisibility::Visible, 0, 10, 0);
         assert!(trace.to_json().contains("\"input_samples\": 0"));
         trace.record_present(WindowVisibility::Visible, 9_000, 10, 0);

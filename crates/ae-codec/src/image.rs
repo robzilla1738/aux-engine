@@ -4,8 +4,10 @@
 //! marker stream); `GIF89a` §17 (header); WebP Container Specification §2
 //! (RIFF layout).
 
+use crate::bmp::{BMP_PREFIX, decode_bmp};
 use crate::error::CodecError;
 use crate::gif_image::decode_gif;
+use crate::ico::decode_ico;
 use crate::jpeg::{JPEG_PREFIX, decode_jpeg};
 use crate::png::{Image, SIGNATURE as PNG_SIGNATURE, decode_png};
 use crate::webp::decode_webp;
@@ -22,6 +24,8 @@ pub(crate) enum Container {
     Jpeg,
     Gif,
     Webp,
+    Bmp,
+    Ico,
 }
 
 /// Identifies a supported container without decoding it.
@@ -38,16 +42,27 @@ pub(crate) fn sniff(bytes: &[u8]) -> Option<Container> {
     if bytes.starts_with(&RIFF) && bytes.get(8..12).is_some_and(|tag| tag.starts_with(&WEBP)) {
         return Some(Container::Webp);
     }
+    if bytes.starts_with(&BMP_PREFIX) {
+        return Some(Container::Bmp);
+    }
+    let ico_magic = bytes
+        .get(..4)
+        .is_some_and(|magic| magic == [0, 0, 1, 0] || magic == [0, 0, 2, 0]);
+    if bytes.len() >= 6 && ico_magic && bytes.get(4..6) != Some([0, 0].as_slice()) {
+        return Some(Container::Ico);
+    }
     None
 }
 
 /// Decodes one image of any supported container into straight RGBA8.
 ///
-/// Dispatches on the container magic. PNG keeps the clean-room decoder; JPEG
-/// accepts baseline and progressive 8-bit grayscale, YCbCr, and RGB frames and
-/// applies Exif orientation 1-8; GIF returns the first frame drawn on its
-/// logical screen; WebP accepts lossy, lossless, and extended still images and
-/// the first frame of animations.
+/// Dispatches on the container magic. PNG keeps the clean-room decoder
+/// (8/16-bit and Adam7 interlaced); JPEG accepts baseline and progressive
+/// 8-bit grayscale, YCbCr, RGB, and CMYK frames and applies Exif orientation
+/// 1-8; GIF returns the first frame drawn on its logical screen; WebP accepts
+/// lossy, lossless, and extended still images and the first frame of
+/// animations, applying Exif orientation; BMP and ICO decode `BI_RGB` and
+/// `BI_BITFIELDS` DIB payloads.
 ///
 /// # Errors
 /// Returns [`CodecError::UnknownFormat`] when no container signature matches,
@@ -59,6 +74,8 @@ pub fn decode_image(bytes: &[u8]) -> Result<Image, CodecError> {
         Some(Container::Jpeg) => decode_jpeg(bytes),
         Some(Container::Gif) => decode_gif(bytes),
         Some(Container::Webp) => decode_webp(bytes),
+        Some(Container::Bmp) => decode_bmp(bytes),
+        Some(Container::Ico) => decode_ico(bytes),
         None => Err(CodecError::UnknownFormat),
     }
 }

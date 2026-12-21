@@ -9,10 +9,12 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ae_base::{FrameId, ProcessId, StoragePartitionId};
-use ae_ipc_schema::{ErrorCode, ImeKind, KeyKind, NavId, PointerKind, TaskId, ViewId};
+use ae_ipc_schema::{
+    ErrorCode, ImeKind, KernelToRenderer, KeyKind, NavId, PointerKind, TaskId, ViewId,
+};
 use ae_url::Url;
 
 use crate::assign::{AgentClusterKey, IsolationError, IsolationMode};
@@ -21,7 +23,7 @@ use crate::inbound::InboundFrame;
 use crate::partition::PartitionRegistry;
 use crate::trace::{CounterKind, Trace, Val, redact_url};
 use crate::view::{StaleReason, ViewBook};
-use crate::{DEFAULT_REQUEST_TIMEOUT, Extent, KernelError, RendererHandle, RendererPool, Reply};
+use crate::{DEFAULT_REQUEST_TIMEOUT, Extent, KernelError, RendererHandle, RendererPool};
 
 /// Result of attaching an out-of-process child frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +65,89 @@ pub struct NavigationOutcome {
     pub child_elapsed_us: u64,
     /// Pixels.
     pub pixels: Vec<u8>,
+}
+
+/// Opaque handle for one submitted request; never reused.
+///
+/// `Default` is the never-issued id `0`, used where an outcome is not tied to a
+/// request (a poll transport failure).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct RequestId(u64);
+
+impl RequestId {
+    /// Raw value.
+    #[must_use]
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+}
+
+/// What a request was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Load,
+    Scroll,
+    Eval,
+    HitTest,
+    Focusables,
+    Text,
+    Pointer,
+    Key,
+    Ime,
+}
+
+impl Kind {
+    const fn paints(self) -> bool {
+        matches!(
+            self,
+            Self::Load | Self::Scroll | Self::Eval | Self::Pointer | Self::Key | Self::Ime
+        )
+    }
+}
+
+/// One request in flight.
+#[derive(Debug)]
+struct Pending {
+    id: RequestId,
+    frame: FrameId,
+    view: ViewId,
+    nav: NavId,
+    kind: Kind,
+    since: Instant,
+}
+
+/// A request whose outcome is known.
+#[derive(Debug)]
+pub struct Settled {
+    /// Id of the request.
+    pub id: RequestId,
+    /// Frame it was issued for.
+    pub frame: FrameId,
+    /// Its outcome, or why it did not produce one.
+    pub result: Result<Outcome, KernelError>,
+}
+
+/// What a request produced.
+#[derive(Debug)]
+pub enum Outcome {
+    /// A document finished loading.
+    Load(NavigationOutcome),
+    /// A tick ran; the frame, if any.
+    Tick(Option<NavigationOutcome>),
+    /// A scroll or pointer frame.
+    Scroll(NavigationOutcome),
+    /// An expression evaluated.
+    Eval(EvalOutcome),
+    /// A hit test answered.
+    Hit(HitTargetInfo),
+    /// Focus stops.
+    Focusables(Vec<(u32, String)>),
+    /// Rendered text.
+    Text(String),
+    /// An input was handled.
+    Input(InputOutcome),
+    /// The host cancelled it.
+    Cancelled,
 }
 
 /// One hit-test answer from a child.
@@ -288,6 +373,11 @@ pub struct IsolatedSession {
     commits: HashMap<FrameId, NavId>,
     /// Frames that have a shared-memory ring, and the view it belongs to.
     frame_ring: HashMap<FrameId, ViewId>,
+    /// Requests in flight, by id.
+    pending: HashMap<RequestId, Pending>,
+    /// Outcomes collected by a poll but not yet claimed, by id.
+    settled: HashMap<RequestId, Settled>,
+    next_request: u64,
 }
 
 impl IsolatedSession {
@@ -372,6 +462,9 @@ impl IsolatedSession {
             killed: Vec::new(),
             commits: HashMap::new(),
             frame_ring: HashMap::new(),
+            pending: HashMap::new(),
+            settled: HashMap::new(),
+            next_request: 1,
         })
     }
 
@@ -382,7 +475,12 @@ impl IsolatedSession {
     }
 
     /// Sets the device extent every new view is created with.
-    pub const fn set_extent(&mut self, extent: Extent) {
+    pub fn set_extent(&mut self, extent: Extent) {
+        if self.extent != extent {
+            // Rings are sized for the old extent; the next load must attach a
+            // fresh ring instead of reusing the old geometry.
+            self.frame_ring.clear();
+        }
         self.extent = extent;
     }
 
@@ -430,6 +528,39 @@ impl IsolatedSession {
         self.processes
             .os_process_id(process_id)
             .ok_or(KernelError::MissingProcess(process_id))
+    }
+
+    /// Re-offers a previously accepted frame tuple and reports why it is stale.
+    ///
+    /// # Errors
+    /// Returns [`KernelError::ProtocolViolation`] when the frame is still fresh.
+    pub fn reject_saved(
+        &mut self,
+        frame: FrameId,
+        view: ViewId,
+        nav: NavId,
+        seq: ae_ipc_schema::FrameSeq,
+        trace: &mut Trace,
+    ) -> Result<StaleReason, KernelError> {
+        match self.views.accept(frame, view, nav, seq) {
+            Ok(()) => Err(KernelError::ProtocolViolation("saved frame was not stale")),
+            Err(reason) => {
+                let os_pid = self
+                    .frame_process(frame)
+                    .ok()
+                    .and_then(|process| self.processes.os_process_id(process));
+                trace.counted(
+                    CounterKind::FrameMiss,
+                    Some(view.raw()),
+                    os_pid,
+                    &[
+                        ("frame", Val::Num(seq.raw())),
+                        ("why_stale", Val::Str(reason.as_str().to_owned())),
+                    ],
+                )?;
+                Ok(reason)
+            }
+        }
     }
 
     /// Current generation of `frame`, if it has one.
@@ -518,6 +649,12 @@ impl IsolatedSession {
     /// # Errors
     /// Returns [`KernelError`] on assignment, transport, deadline, validation or
     /// renderer failure.
+    /// Loads `html` into `frame` through its child and returns the accepted
+    /// frame. Synchronous wrapper over [`Self::submit_load`] + polling.
+    ///
+    /// # Errors
+    /// Returns [`KernelError`] on assignment, transport, deadline, validation or
+    /// renderer failure.
     pub fn load_in_frame(
         &mut self,
         frame: FrameId,
@@ -525,14 +662,43 @@ impl IsolatedSession {
         html: &str,
         trace: &mut Trace,
     ) -> Result<NavigationOutcome, KernelError> {
-        let process_id = self.frame_process(frame)?;
-        // Drop the previous document before the new generation is created: the
-        // renderer must forget the old Page, its DOM and its ring.
-        self.destroy_view_in_frame(frame)?;
-        let Some((view, nav, first_frame)) = self.views.open(frame, process_id) else {
-            return Err(KernelError::MissingView);
-        };
-        self.load_in_frame_at(frame, url, html, view, nav, first_frame, trace)
+        let id = self.submit_load(frame, url, html, trace, Instant::now())?;
+        match self.wait_for(id, trace)? {
+            Outcome::Load(outcome) => Ok(outcome),
+            _ => Err(KernelError::ProtocolViolation("unexpected load outcome")),
+        }
+    }
+
+    /// [`Self::load_in_frame`] with an explicit generation, so a caller can
+    /// re-issue the same navigation and observe duplicate-commit handling.
+    ///
+    /// # Errors
+    /// See [`Self::load_in_frame`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_in_frame_at(
+        &mut self,
+        frame: FrameId,
+        url: &str,
+        html: &str,
+        view: ViewId,
+        nav: NavId,
+        first_frame: u64,
+        trace: &mut Trace,
+    ) -> Result<NavigationOutcome, KernelError> {
+        let id = self.submit_load_at(
+            frame,
+            url,
+            html,
+            view,
+            nav,
+            first_frame,
+            trace,
+            Instant::now(),
+        )?;
+        match self.wait_for(id, trace)? {
+            Outcome::Load(outcome) => Ok(outcome),
+            _ => Err(KernelError::ProtocolViolation("unexpected load outcome")),
+        }
     }
 
     /// Releases `frame`'s current document in the renderer and forgets its ring.
@@ -554,13 +720,59 @@ impl IsolatedSession {
         Ok(())
     }
 
-    /// [`Self::load_in_frame`] with an explicit generation, so a caller can
-    /// re-issue the same navigation and observe duplicate-commit handling.
+    /// Bound on requests in flight for the whole session.
+    pub const MAX_PENDING: usize = 32;
+
+    /// Requests in flight on `frame`.
+    #[must_use]
+    pub fn pending_on(&self, frame: FrameId) -> usize {
+        self.pending
+            .values()
+            .filter(|entry| entry.frame == frame)
+            .count()
+    }
+
+    fn alloc_request(&mut self) -> Result<RequestId, KernelError> {
+        if self.pending.len() >= Self::MAX_PENDING {
+            return Err(KernelError::QueueFull);
+        }
+        let id = RequestId(self.next_request.max(1));
+        self.next_request = self.next_request.saturating_add(1);
+        Ok(id)
+    }
+
+    /// Opens a generation, releases the old document, and submits the load.
     ///
     /// # Errors
-    /// See [`Self::load_in_frame`].
+    /// See [`Self::submit_load_at`].
+    pub fn submit_load(
+        &mut self,
+        frame: FrameId,
+        url: &str,
+        html: &str,
+        trace: &mut Trace,
+        now: Instant,
+    ) -> Result<RequestId, KernelError> {
+        let process_id = self.frame_process(frame)?;
+        // A navigation supersedes everything still in flight on this frame.
+        self.settle_pending_on(
+            frame,
+            KernelError::Stale(StaleReason::SupersededView),
+            trace,
+        );
+        self.destroy_view_in_frame(frame)?;
+        let Some((view, nav, first_frame)) = self.views.open(frame, process_id) else {
+            return Err(KernelError::MissingView);
+        };
+        self.submit_load_at(frame, url, html, view, nav, first_frame, trace, now)
+    }
+
+    /// Submits a load for an explicit `(view, nav)`.
+    ///
+    /// # Errors
+    /// Returns [`KernelError`] on assignment, transport or bound failure.
     #[allow(clippy::too_many_arguments)]
-    pub fn load_in_frame_at(
+    pub fn submit_load_at(
         &mut self,
         frame: FrameId,
         url: &str,
@@ -569,11 +781,30 @@ impl IsolatedSession {
         nav: NavId,
         first_frame: u64,
         trace: &mut Trace,
-    ) -> Result<NavigationOutcome, KernelError> {
+        now: Instant,
+    ) -> Result<RequestId, KernelError> {
         let process_id = self.frame_process(frame)?;
         let task = self.alloc_task()?;
+        let id = self.alloc_request()?;
         let extent = self.extent;
         let handle = self.processes.handle(process_id)?;
+        handle.send(&KernelToRenderer::CreateView {
+            view,
+            width: extent.width,
+            height: extent.height,
+            scale_milli: extent.scale_milli,
+        })?;
+        handle.send(&KernelToRenderer::LoadDocument {
+            view,
+            nav,
+            task,
+            request: id.raw(),
+            url: url.to_owned(),
+            html: html.to_owned(),
+            scroll_x: 0,
+            scroll_y: 0,
+            first_frame,
+        })?;
         trace.event(
             "nav_started",
             Some(view.raw()),
@@ -581,93 +812,264 @@ impl IsolatedSession {
             &[
                 ("url_redacted", Val::Str(redact_url(url))),
                 ("frame", Val::Num(frame.raw())),
-                ("task", Val::Num(task.raw())),
+                ("request", Val::Num(id.raw())),
             ],
         )?;
-        let reply = handle.load_document(
+        self.pending.insert(
+            id,
+            Pending {
+                id,
+                frame,
+                view,
+                nav,
+                kind: Kind::Load,
+                since: now,
+            },
+        );
+        Ok(id)
+    }
+
+    /// Submits an expression evaluation.
+    ///
+    /// # Errors
+    /// Returns [`KernelError::Stale`] when the frame's generation is retired.
+    pub fn submit_eval(
+        &mut self,
+        frame: FrameId,
+        expr: &str,
+        trace: &mut Trace,
+        now: Instant,
+    ) -> Result<RequestId, KernelError> {
+        let (view, nav) = self.frame_view(frame).ok_or(KernelError::MissingView)?;
+        self.live(frame, view, nav, trace)?;
+        let process_id = self.frame_process(frame)?;
+        let task = self.alloc_task()?;
+        let id = self.alloc_request()?;
+        let handle = self.processes.handle(process_id)?;
+        handle.send(&KernelToRenderer::Eval {
             view,
             nav,
             task,
-            url,
-            html,
-            extent.width,
-            extent.height,
-            extent.scale_milli,
-            (0, 0),
-            first_frame,
-            self.request_deadline,
-        );
-        let os_pid = handle.os_process_id();
-        let reply = reply.map_err(|err| {
-            let _ = trace.counted(
-                CounterKind::Error,
-                Some(view.raw()),
-                os_pid,
-                &[
-                    ("what", Val::Str("load".to_owned())),
-                    ("detail", Val::Str(err.to_string())),
-                ],
-            );
-            if matches!(err, KernelError::Timeout) {
-                let _ = trace.counted(
-                    CounterKind::DeadlineExit,
-                    Some(view.raw()),
-                    os_pid,
-                    &[("what", Val::Str("load".to_owned()))],
-                );
-            }
-            err
+            request: id.raw(),
+            expr: expr.to_owned(),
         })?;
-        match reply {
-            Reply::DocLoaded {
-                nav,
-                dom_mutations,
-                script_errors,
-                elapsed_us,
-                frame: Some(frame_pixels),
-            } => {
-                if self.commits.get(&frame) == Some(&nav) {
-                    trace.counted(
-                        CounterKind::Error,
-                        Some(view.raw()),
-                        os_pid,
-                        &[("what", Val::Str("duplicate-commit".to_owned()))],
-                    )?;
-                    return Err(KernelError::DuplicateCommit);
-                }
-                self.commits.insert(frame, nav);
-                // Ring transport is attached lazily: `CreateView` precedes any
-                // ring request, so the first frame always travels as chunks.
-                let _ = self.attach_ring_for(frame, view, trace);
-                self.finish_frame(
-                    frame,
-                    view,
-                    nav,
-                    dom_mutations,
-                    script_errors,
-                    elapsed_us,
-                    frame_pixels,
-                    trace,
-                )
-            }
-            Reply::Cancelled => {
-                trace.counted(
-                    CounterKind::Cancelled,
-                    Some(view.raw()),
-                    os_pid,
-                    &[("what", Val::Str("load".to_owned()))],
-                )?;
-                Err(KernelError::Exited)
-            }
-            Reply::Failed { code, detail } => Err(KernelError::Renderer { code, detail }),
-            _ => Err(KernelError::ProtocolViolation("unexpected load reply")),
-        }
+        self.record(id, frame, view, nav, Kind::Eval, now);
+        Ok(id)
     }
 
-    /// Scrolls `frame` and returns the accepted frame.
+    /// Submits a hit test.
     ///
     /// # Errors
-    /// See [`Self::load_in_frame`].
+    /// See [`Self::submit_eval`].
+    pub fn submit_hit_test(
+        &mut self,
+        frame: FrameId,
+        x: f32,
+        y: f32,
+        trace: &mut Trace,
+        now: Instant,
+    ) -> Result<RequestId, KernelError> {
+        let (view, nav) = self.frame_view(frame).ok_or(KernelError::MissingView)?;
+        self.live(frame, view, nav, trace)?;
+        let process_id = self.frame_process(frame)?;
+        let id = self.alloc_request()?;
+        let handle = self.processes.handle(process_id)?;
+        handle.send(&KernelToRenderer::HitTest {
+            view,
+            nav,
+            request: id.raw(),
+            x,
+            y,
+        })?;
+        self.record(id, frame, view, nav, Kind::HitTest, now);
+        Ok(id)
+    }
+
+    /// Submits a focus-stop scan.
+    ///
+    /// # Errors
+    /// See [`Self::submit_eval`].
+    pub fn submit_focusables(
+        &mut self,
+        frame: FrameId,
+        trace: &mut Trace,
+        now: Instant,
+    ) -> Result<RequestId, KernelError> {
+        let (view, nav) = self.frame_view(frame).ok_or(KernelError::MissingView)?;
+        self.live(frame, view, nav, trace)?;
+        let process_id = self.frame_process(frame)?;
+        let id = self.alloc_request()?;
+        let handle = self.processes.handle(process_id)?;
+        handle.send(&KernelToRenderer::Focusables {
+            view,
+            nav,
+            request: id.raw(),
+        })?;
+        self.record(id, frame, view, nav, Kind::Focusables, now);
+        Ok(id)
+    }
+
+    /// Submits a rendered-text scan.
+    ///
+    /// # Errors
+    /// See [`Self::submit_eval`].
+    pub fn submit_visible_text(
+        &mut self,
+        frame: FrameId,
+        trace: &mut Trace,
+        now: Instant,
+    ) -> Result<RequestId, KernelError> {
+        let (view, nav) = self.frame_view(frame).ok_or(KernelError::MissingView)?;
+        self.live(frame, view, nav, trace)?;
+        let process_id = self.frame_process(frame)?;
+        let id = self.alloc_request()?;
+        let handle = self.processes.handle(process_id)?;
+        handle.send(&KernelToRenderer::VisibleText {
+            view,
+            nav,
+            request: id.raw(),
+        })?;
+        self.record(id, frame, view, nav, Kind::Text, now);
+        Ok(id)
+    }
+
+    /// Submits a scroll.
+    ///
+    /// # Errors
+    /// See [`Self::submit_eval`].
+    pub fn submit_scroll(
+        &mut self,
+        frame: FrameId,
+        x: i32,
+        y: i32,
+        trace: &mut Trace,
+        now: Instant,
+    ) -> Result<RequestId, KernelError> {
+        let (view, nav) = self.frame_view(frame).ok_or(KernelError::MissingView)?;
+        self.live(frame, view, nav, trace)?;
+        let process_id = self.frame_process(frame)?;
+        let id = self.alloc_request()?;
+        let handle = self.processes.handle(process_id)?;
+        handle.send(&KernelToRenderer::Scroll {
+            view,
+            request: id.raw(),
+            x,
+            y,
+        })?;
+        self.record(id, frame, view, nav, Kind::Scroll, now);
+        Ok(id)
+    }
+
+    /// Submits a pointer event.
+    ///
+    /// # Errors
+    /// See [`Self::submit_eval`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_pointer(
+        &mut self,
+        frame: FrameId,
+        pointer: PointerKind,
+        x: f32,
+        y: f32,
+        dx: f32,
+        dy: f32,
+        button: u8,
+        click_count: u8,
+        modifiers: u8,
+        trace: &mut Trace,
+        now: Instant,
+    ) -> Result<RequestId, KernelError> {
+        let (view, nav) = self.frame_view(frame).ok_or(KernelError::MissingView)?;
+        self.live(frame, view, nav, trace)?;
+        let process_id = self.frame_process(frame)?;
+        let id = self.alloc_request()?;
+        let handle = self.processes.handle(process_id)?;
+        handle.send(&KernelToRenderer::Pointer {
+            view,
+            nav,
+            request: id.raw(),
+            pointer,
+            x,
+            y,
+            dx,
+            dy,
+            button,
+            click_count,
+            modifiers,
+        })?;
+        self.record(id, frame, view, nav, Kind::Pointer, now);
+        Ok(id)
+    }
+
+    /// Submits a key transition.
+    ///
+    /// # Errors
+    /// See [`Self::submit_eval`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_key(
+        &mut self,
+        frame: FrameId,
+        key: KeyKind,
+        name: &str,
+        code: &str,
+        text: &str,
+        modifiers: u8,
+        repeat: bool,
+        trace: &mut Trace,
+        now: Instant,
+    ) -> Result<RequestId, KernelError> {
+        let (view, nav) = self.frame_view(frame).ok_or(KernelError::MissingView)?;
+        self.live(frame, view, nav, trace)?;
+        let process_id = self.frame_process(frame)?;
+        let id = self.alloc_request()?;
+        let handle = self.processes.handle(process_id)?;
+        handle.send(&KernelToRenderer::Key {
+            view,
+            nav,
+            request: id.raw(),
+            key,
+            name: name.to_owned(),
+            code: code.to_owned(),
+            text: text.to_owned(),
+            modifiers,
+            repeat,
+        })?;
+        self.record(id, frame, view, nav, Kind::Key, now);
+        Ok(id)
+    }
+
+    /// Submits an IME composition step.
+    ///
+    /// # Errors
+    /// See [`Self::submit_eval`].
+    pub fn submit_ime(
+        &mut self,
+        frame: FrameId,
+        ime: ImeKind,
+        text: &str,
+        trace: &mut Trace,
+        now: Instant,
+    ) -> Result<RequestId, KernelError> {
+        let (view, nav) = self.frame_view(frame).ok_or(KernelError::MissingView)?;
+        self.live(frame, view, nav, trace)?;
+        let process_id = self.frame_process(frame)?;
+        let id = self.alloc_request()?;
+        let handle = self.processes.handle(process_id)?;
+        handle.send(&KernelToRenderer::Ime {
+            view,
+            nav,
+            request: id.raw(),
+            ime,
+            text: text.to_owned(),
+        })?;
+        self.record(id, frame, view, nav, Kind::Ime, now);
+        Ok(id)
+    }
+
+    /// Scrolls `frame`. Synchronous wrapper over [`Self::submit_scroll`].
+    ///
+    /// # Errors
+    /// See [`Self::submit_scroll`].
     pub fn scroll_frame(
         &mut self,
         frame: FrameId,
@@ -675,117 +1077,744 @@ impl IsolatedSession {
         y: i32,
         trace: &mut Trace,
     ) -> Result<NavigationOutcome, KernelError> {
-        let (view, nav) = self.frame_view(frame).ok_or(KernelError::MissingView)?;
-        let process_id = self.frame_process(frame)?;
-        let handle = self.processes.handle(process_id)?;
-        let os_pid = handle.os_process_id();
-        let reply = handle
-            .scroll(view, nav, x, y, self.request_deadline)
-            .map_err(|err| {
-                let _ = trace.counted(
-                    CounterKind::Error,
-                    Some(view.raw()),
-                    os_pid,
-                    &[
-                        ("what", Val::Str("scroll".to_owned())),
-                        ("detail", Val::Str(err.to_string())),
-                    ],
-                );
-                if matches!(err, KernelError::Timeout) {
-                    let _ = trace.counted(
-                        CounterKind::DeadlineExit,
-                        Some(view.raw()),
-                        os_pid,
-                        &[("what", Val::Str("scroll".to_owned()))],
-                    );
-                }
-                err
-            })?;
-        match reply {
-            Reply::Frame(pixels) => self.finish_frame(frame, view, nav, 0, 0, 0, pixels, trace),
-            Reply::Failed { code, detail } => Err(KernelError::Renderer { code, detail }),
-            _ => Err(KernelError::ProtocolViolation("unexpected scroll reply")),
+        let id = self.submit_scroll(frame, x, y, trace, Instant::now())?;
+        match self.wait_for(id, trace)? {
+            Outcome::Scroll(outcome) => Ok(outcome),
+            _ => Err(KernelError::ProtocolViolation("unexpected scroll outcome")),
         }
     }
 
-    /// Runs timers on `frame`.
+    /// Evaluates `expr` in `frame`. Synchronous wrapper.
     ///
     /// # Errors
-    /// See [`Self::load_in_frame`].
+    /// See [`Self::submit_eval`].
+    pub fn eval_in_frame(
+        &mut self,
+        frame: FrameId,
+        view: ViewId,
+        nav: NavId,
+        expr: &str,
+        trace: &mut Trace,
+    ) -> Result<EvalOutcome, KernelError> {
+        self.live(frame, view, nav, trace)?;
+        let id = self.submit_eval(frame, expr, trace, Instant::now())?;
+        match self.wait_for(id, trace)? {
+            Outcome::Eval(outcome) => Ok(outcome),
+            _ => Err(KernelError::ProtocolViolation("unexpected eval outcome")),
+        }
+    }
+
+    /// Hit-tests `frame`. Synchronous wrapper.
+    ///
+    /// # Errors
+    /// See [`Self::submit_hit_test`].
+    pub fn hit_test_in_frame(
+        &mut self,
+        frame: FrameId,
+        view: ViewId,
+        nav: NavId,
+        x: f32,
+        y: f32,
+        trace: &mut Trace,
+    ) -> Result<HitTargetInfo, KernelError> {
+        self.live(frame, view, nav, trace)?;
+        let id = self.submit_hit_test(frame, x, y, trace, Instant::now())?;
+        match self.wait_for(id, trace)? {
+            Outcome::Hit(hit) => Ok(hit),
+            _ => Err(KernelError::ProtocolViolation(
+                "unexpected hit-test outcome",
+            )),
+        }
+    }
+
+    /// Focus stops of `frame`. Synchronous wrapper.
+    ///
+    /// # Errors
+    /// See [`Self::submit_focusables`].
+    pub fn focusables_in_frame(
+        &mut self,
+        frame: FrameId,
+        view: ViewId,
+        nav: NavId,
+        trace: &mut Trace,
+    ) -> Result<Vec<(u32, String)>, KernelError> {
+        self.live(frame, view, nav, trace)?;
+        let id = self.submit_focusables(frame, trace, Instant::now())?;
+        match self.wait_for(id, trace)? {
+            Outcome::Focusables(stops) => Ok(stops),
+            _ => Err(KernelError::ProtocolViolation(
+                "unexpected focusables outcome",
+            )),
+        }
+    }
+
+    /// Rendered text of `frame`. Synchronous wrapper.
+    ///
+    /// # Errors
+    /// See [`Self::submit_visible_text`].
+    pub fn visible_text_in_frame(
+        &mut self,
+        frame: FrameId,
+        view: ViewId,
+        nav: NavId,
+        trace: &mut Trace,
+    ) -> Result<String, KernelError> {
+        self.live(frame, view, nav, trace)?;
+        let id = self.submit_visible_text(frame, trace, Instant::now())?;
+        match self.wait_for(id, trace)? {
+            Outcome::Text(text) => Ok(text),
+            _ => Err(KernelError::ProtocolViolation("unexpected text outcome")),
+        }
+    }
+
+    /// Pointer event in `frame`. Synchronous wrapper.
+    ///
+    /// # Errors
+    /// See [`Self::submit_pointer`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn pointer_in_frame(
+        &mut self,
+        frame: FrameId,
+        view: ViewId,
+        nav: NavId,
+        pointer: PointerKind,
+        x: f32,
+        y: f32,
+        dx: f32,
+        dy: f32,
+        button: u8,
+        click_count: u8,
+        modifiers: u8,
+        trace: &mut Trace,
+    ) -> Result<InputOutcome, KernelError> {
+        self.live(frame, view, nav, trace)?;
+        let id = self.submit_pointer(
+            frame,
+            pointer,
+            x,
+            y,
+            dx,
+            dy,
+            button,
+            click_count,
+            modifiers,
+            trace,
+            Instant::now(),
+        )?;
+        match self.wait_for(id, trace)? {
+            Outcome::Input(outcome) => Ok(outcome),
+            _ => Err(KernelError::ProtocolViolation("unexpected input outcome")),
+        }
+    }
+
+    /// Key transition in `frame`. Synchronous wrapper.
+    ///
+    /// # Errors
+    /// See [`Self::submit_key`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn key_in_frame(
+        &mut self,
+        frame: FrameId,
+        view: ViewId,
+        nav: NavId,
+        key: KeyKind,
+        name: &str,
+        code: &str,
+        text: &str,
+        modifiers: u8,
+        repeat: bool,
+        trace: &mut Trace,
+    ) -> Result<InputOutcome, KernelError> {
+        self.live(frame, view, nav, trace)?;
+        let id = self.submit_key(
+            frame,
+            key,
+            name,
+            code,
+            text,
+            modifiers,
+            repeat,
+            trace,
+            Instant::now(),
+        )?;
+        match self.wait_for(id, trace)? {
+            Outcome::Input(outcome) => Ok(outcome),
+            _ => Err(KernelError::ProtocolViolation("unexpected input outcome")),
+        }
+    }
+
+    /// IME step in `frame`. Synchronous wrapper.
+    ///
+    /// # Errors
+    /// See [`Self::submit_ime`].
+    pub fn ime_in_frame(
+        &mut self,
+        frame: FrameId,
+        view: ViewId,
+        nav: NavId,
+        ime: ImeKind,
+        text: &str,
+        trace: &mut Trace,
+    ) -> Result<InputOutcome, KernelError> {
+        self.live(frame, view, nav, trace)?;
+        let id = self.submit_ime(frame, ime, text, trace, Instant::now())?;
+        match self.wait_for(id, trace)? {
+            Outcome::Input(outcome) => Ok(outcome),
+            _ => Err(KernelError::ProtocolViolation("unexpected input outcome")),
+        }
+    }
+
+    /// Runs timers on `frame`. Synchronous wrapper.
+    ///
+    /// # Errors
+    /// Returns [`KernelError`] on transport failure.
     pub fn tick_frame(
         &mut self,
         frame: FrameId,
         now_ms: u64,
-        trace: &mut Trace,
+        _trace: &mut Trace,
     ) -> Result<Option<NavigationOutcome>, KernelError> {
         let Some((view, nav)) = self.frame_view(frame) else {
             return Ok(None);
         };
         let process_id = self.frame_process(frame)?;
         let task = self.alloc_task()?;
-        let handle = self.processes.handle(process_id)?;
-        let os_pid = handle.os_process_id();
-        let reply = handle
-            .tick(view, nav, task, now_ms, self.request_deadline)
-            .map_err(|err| {
-                let _ = trace.counted(
-                    CounterKind::Error,
-                    Some(view.raw()),
-                    os_pid,
-                    &[
-                        ("what", Val::Str("tick".to_owned())),
-                        ("detail", Val::Str(err.to_string())),
-                    ],
-                );
-                if matches!(err, KernelError::Timeout) {
-                    let _ = trace.counted(
-                        CounterKind::DeadlineExit,
-                        Some(view.raw()),
-                        os_pid,
-                        &[("what", Val::Str("tick".to_owned()))],
-                    );
-                }
-                err
-            })?;
-        match reply {
-            Reply::TickDone {
-                dom_mutations,
-                painted: true,
-                frame: Some(pixels),
-            } => Ok(Some(self.finish_frame(
+        {
+            let handle = self.processes.handle(process_id)?;
+            handle.send(&KernelToRenderer::Tick { view, task, now_ms })?;
+        }
+        let _ = nav;
+        Ok(None)
+    }
+
+    fn record(
+        &mut self,
+        id: RequestId,
+        frame: FrameId,
+        view: ViewId,
+        nav: NavId,
+        kind: Kind,
+        now: Instant,
+    ) {
+        self.pending.insert(
+            id,
+            Pending {
+                id,
                 frame,
                 view,
                 nav,
-                dom_mutations,
-                0,
-                0,
-                pixels,
-                trace,
-            )?)),
-            Reply::TickDone { .. } => Ok(None),
-            Reply::Cancelled => {
-                trace.counted(
-                    CounterKind::Cancelled,
-                    Some(view.raw()),
-                    os_pid,
-                    &[("what", Val::Str("tick".to_owned()))],
-                )?;
-                Ok(None)
+                kind,
+                since: now,
+            },
+        );
+    }
+
+    /// Settles every pending request on `frame` with `err`.
+    #[allow(clippy::needless_pass_by_value)]
+    fn settle_pending_on(&mut self, frame: FrameId, err: KernelError, trace: &mut Trace) {
+        let ids: Vec<RequestId> = self
+            .pending
+            .values()
+            .filter(|entry| entry.frame == frame)
+            .map(|entry| entry.id)
+            .collect();
+        for id in ids {
+            if let Some(entry) = self.pending.remove(&id) {
+                if matches!(err, KernelError::Stale(_)) {
+                    let _ = trace.counted(
+                        CounterKind::StaleInput,
+                        Some(entry.view.raw()),
+                        None,
+                        &[("why_stale", Val::Str("superseded".to_owned()))],
+                    );
+                }
+                self.settled.insert(
+                    id,
+                    Settled {
+                        id,
+                        frame: entry.frame,
+                        result: Err(err.clone_for_settle()),
+                    },
+                );
             }
-            Reply::Failed { code, detail } => Err(KernelError::Renderer { code, detail }),
-            _ => Err(KernelError::ProtocolViolation("unexpected tick reply")),
         }
     }
 
-    /// Cancels the newest task on `frame`.
+    /// Settles requests whose deadline passed at `now`.
+    #[must_use]
+    pub fn poll_deadline(&mut self, now: Instant, trace: &mut Trace) -> Vec<Settled> {
+        let expired: Vec<RequestId> = self
+            .pending
+            .values()
+            .filter(|entry| now.saturating_duration_since(entry.since) >= self.request_deadline)
+            .map(|entry| entry.id)
+            .collect();
+        let mut out = Vec::new();
+        for id in expired {
+            if let Some(entry) = self.pending.remove(&id) {
+                let _ = trace.counted(
+                    CounterKind::DeadlineExit,
+                    Some(entry.view.raw()),
+                    None,
+                    &[("what", Val::Str("request".to_owned()))],
+                );
+                let settled = Settled {
+                    id,
+                    frame: entry.frame,
+                    result: Err(KernelError::Timeout),
+                };
+                self.settled.insert(
+                    id,
+                    Settled {
+                        id,
+                        frame: settled.frame,
+                        result: Err(KernelError::Timeout),
+                    },
+                );
+                out.push(settled);
+            }
+        }
+        out
+    }
+
+    /// Settles one request as cancelled.
+    #[must_use]
+    pub fn cancel_request(&mut self, id: RequestId) -> Option<Settled> {
+        let entry = self.pending.remove(&id)?;
+        let task = self.alloc_task().ok();
+        if let (Some(task), Ok(pid)) = (task, self.frame_process(entry.frame))
+            && let Ok(handle) = self.processes.handle(pid)
+        {
+            let _ = handle.cancel(task);
+        }
+        let settled = Settled {
+            id,
+            frame: entry.frame,
+            result: Ok(Outcome::Cancelled),
+        };
+        self.settled.insert(
+            id,
+            Settled {
+                id,
+                frame: settled.frame,
+                result: Ok(Outcome::Cancelled),
+            },
+        );
+        Some(settled)
+    }
+
+    /// Drains every completed request without blocking.
     ///
     /// # Errors
-    /// Returns [`KernelError`] when `frame` has no live child.
-    pub fn cancel_frame_task(&mut self, frame: FrameId) -> Result<(), KernelError> {
+    /// Returns [`KernelError`] on transport failure.
+    pub fn try_poll(&mut self, trace: &mut Trace) -> Result<Vec<Settled>, KernelError> {
+        let views: Vec<ViewId> = self
+            .pending
+            .values()
+            .map(|entry| entry.view)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        // Anything settled outside the socket (superseded, cancelled, expired)
+        // is handed over first.
+        let mut out: Vec<Settled> = self.settled.drain().map(|(_, settled)| settled).collect();
+        for view in views {
+            let Some(entry) = self.oldest_for(view) else {
+                continue;
+            };
+            let Ok(process_id) = self.frame_process(entry.frame) else {
+                continue;
+            };
+            let message = match self
+                .processes
+                .handle(process_id)
+                .and_then(RendererHandle::try_take)
+            {
+                Ok(Some(message)) => message,
+                Ok(None) => continue,
+                Err(err) => {
+                    let ids: Vec<RequestId> = self
+                        .pending
+                        .values()
+                        .filter(|entry| entry.view == view)
+                        .map(|entry| entry.id)
+                        .collect();
+                    for id in ids {
+                        if let Some(entry) = self.pending.remove(&id) {
+                            out.push(Settled {
+                                id,
+                                frame: entry.frame,
+                                result: Err(KernelError::Timeout),
+                            });
+                        }
+                    }
+                    let _ = err;
+                    continue;
+                }
+            };
+            self.handle_message(view, message, trace, &mut out)?;
+        }
+        Ok(out)
+    }
+
+    fn oldest_for(&self, view: ViewId) -> Option<Pending> {
+        self.pending
+            .values()
+            .filter(|entry| entry.view == view)
+            .min_by_key(|entry| entry.id)
+            .map(|entry| Pending {
+                id: entry.id,
+                frame: entry.frame,
+                view: entry.view,
+                nav: entry.nav,
+                kind: entry.kind,
+                since: entry.since,
+            })
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::unnecessary_wraps)]
+    fn handle_message(
+        &mut self,
+        view: ViewId,
+        message: ae_ipc_schema::RendererToKernel,
+        trace: &mut Trace,
+        out: &mut Vec<Settled>,
+    ) -> Result<(), KernelError> {
+        use ae_ipc_schema::RendererToKernel as M;
+        let request = match &message {
+            M::DocLoaded { request, .. }
+            | M::EvalDone { request, .. }
+            | M::HitTestDone { request, .. }
+            | M::FocusablesDone { request, .. }
+            | M::VisibleTextDone { request, .. }
+            | M::InputDone { request, .. }
+            | M::Cancelled { request, .. }
+            | M::Error { request, .. } => *request,
+            _ => 0,
+        };
+        // Ticks are fire-and-forget: their reply carries no request id.
+        if matches!(message, ae_ipc_schema::RendererToKernel::TickDone { .. }) {
+            return Ok(());
+        }
+        // A frame arriving before any reply is a scroll, which answers with the
+        // frame itself. Frames trailing a reply we already settled are noise.
+        if matches!(
+            message,
+            ae_ipc_schema::RendererToKernel::FrameHeader { .. }
+                | ae_ipc_schema::RendererToKernel::FrameReady { .. }
+        ) {
+            let Some(entry) = self.oldest_for(view) else {
+                return Ok(());
+            };
+            if entry.kind != Kind::Scroll {
+                return Ok(());
+            }
+            // A frame from a request that already expired carries its old nav;
+            // consume it without settling the newer request behind it.
+            let stale_nav = match &message {
+                ae_ipc_schema::RendererToKernel::FrameReady { nav, .. }
+                | ae_ipc_schema::RendererToKernel::FrameHeader { nav, .. } => *nav != entry.nav,
+                _ => false,
+            };
+            if stale_nav {
+                let nav = match &message {
+                    ae_ipc_schema::RendererToKernel::FrameReady { nav, .. }
+                    | ae_ipc_schema::RendererToKernel::FrameHeader { nav, .. } => *nav,
+                    _ => return Ok(()),
+                };
+                if let Ok(pid) = self.frame_process(entry.frame)
+                    && let Ok(handle) = self.processes.handle(pid)
+                {
+                    let _ = handle.complete_frame(view, nav, &message, self.request_deadline);
+                }
+                return Ok(());
+            }
+            self.pending.remove(&entry.id);
+            let nav = match &message {
+                ae_ipc_schema::RendererToKernel::FrameReady { nav, .. }
+                | ae_ipc_schema::RendererToKernel::FrameHeader { nav, .. } => *nav,
+                _ => return Ok(()),
+            };
+            let read = {
+                match self.frame_process(entry.frame) {
+                    Ok(pid) => match self.processes.handle(pid) {
+                        Ok(handle) => {
+                            handle.complete_frame(view, nav, &message, self.request_deadline)
+                        }
+                        Err(err) => Err(err),
+                    },
+                    Err(err) => Err(err),
+                }
+            };
+            let result = match read {
+                Ok(pixels) => self
+                    .finish_frame(entry.frame, view, nav, 0, 0, 0, pixels, trace)
+                    .map(Outcome::Scroll),
+                Err(err) => Err(err),
+            };
+            out.push(Settled {
+                id: entry.id,
+                frame: entry.frame,
+                result,
+            });
+            return Ok(());
+        }
+        if matches!(message, ae_ipc_schema::RendererToKernel::FrameChunk { .. }) {
+            return Ok(());
+        }
+        // A request that already settled (deadline/supersede) is not ours.
+        if request != 0 && !self.pending.contains_key(&RequestId(request)) {
+            return Ok(());
+        }
+        let Some(id) = (if request == 0 {
+            self.oldest_for(view).map(|entry| entry.id)
+        } else {
+            Some(RequestId(request))
+        }) else {
+            return Ok(());
+        };
+        let Some(entry) = self.pending.remove(&id) else {
+            return Ok(());
+        };
+        let result = match message {
+            M::DocLoaded {
+                nav,
+                dom_mutations,
+                script_errors,
+                elapsed_us,
+                ..
+            } => {
+                if self.commits.get(&entry.frame) == Some(&nav) {
+                    let _ = trace.counted(
+                        CounterKind::Error,
+                        Some(view.raw()),
+                        None,
+                        &[("what", Val::Str("duplicate-commit".to_owned()))],
+                    );
+                    Err(KernelError::DuplicateCommit)
+                } else {
+                    self.commits.insert(entry.frame, nav);
+                    // Read the frame before attaching: `attach_ring` waits for
+                    // its own reply, and the child is already streaming chunks.
+                    let read = self.read_following(entry.frame, view, nav);
+                    let _ = self.attach_ring_for(entry.frame, view, trace);
+                    match read {
+                        Ok(pixels) => self
+                            .finish_frame(
+                                entry.frame,
+                                view,
+                                nav,
+                                dom_mutations,
+                                script_errors,
+                                elapsed_us,
+                                pixels,
+                                trace,
+                            )
+                            .map(Outcome::Load),
+                        Err(err) => Err(err),
+                    }
+                }
+            }
+            M::EvalDone {
+                nav,
+                dom_mutations,
+                painted,
+                value,
+                ..
+            } => {
+                let frame_out = if painted {
+                    match self.read_following(entry.frame, view, nav) {
+                        Ok(pixels) => self
+                            .finish_frame(
+                                entry.frame,
+                                view,
+                                nav,
+                                dom_mutations,
+                                0,
+                                0,
+                                pixels,
+                                trace,
+                            )
+                            .ok(),
+                        Err(_) => None,
+                    }
+                } else {
+                    None
+                };
+                let _ = nav;
+                Ok(Outcome::Eval(EvalOutcome {
+                    value,
+                    dom_mutations,
+                    frame: frame_out,
+                }))
+            }
+            M::HitTestDone {
+                found,
+                tag,
+                dom_id,
+                href,
+                x,
+                y,
+                width,
+                height,
+                ..
+            } => Ok(Outcome::Hit(HitTargetInfo {
+                found,
+                tag,
+                dom_id,
+                href,
+                bounds: (x, y, width, height),
+            })),
+            M::FocusablesDone { stops, .. } => Ok(Outcome::Focusables(stops)),
+            M::VisibleTextDone { text, .. } => Ok(Outcome::Text(text)),
+            M::InputDone {
+                nav,
+                changed,
+                painted,
+                ..
+            } => {
+                let produced = if painted {
+                    match self.read_following(entry.frame, view, nav) {
+                        Ok(pixels) => self
+                            .finish_frame(entry.frame, view, nav, 0, 0, 0, pixels, trace)
+                            .ok(),
+                        Err(_) => None,
+                    }
+                } else {
+                    None
+                };
+                Ok(Outcome::Input(InputOutcome {
+                    changed,
+                    frame: produced,
+                }))
+            }
+            M::Cancelled { .. } => Ok(Outcome::Cancelled),
+            M::Error { code, detail, .. } => {
+                if matches!(code, ErrorCode::StaleGeneration) {
+                    let _ = trace.counted(
+                        CounterKind::StaleInput,
+                        Some(view.raw()),
+                        None,
+                        &[("why_stale", Val::Str("child-rejected".to_owned()))],
+                    );
+                    Err(KernelError::Stale(StaleReason::OlderNavigation))
+                } else {
+                    Err(KernelError::Renderer { code, detail })
+                }
+            }
+            _ => {
+                // A frame that trails a reply we already answered, or noise.
+                if !entry.kind.paints() {
+                    self.pending.insert(entry.id, entry);
+                }
+                return Ok(());
+            }
+        };
+        out.push(Settled {
+            id,
+            frame: entry.frame,
+            result,
+        });
+        Ok(())
+    }
+
+    fn read_following(
+        &mut self,
+        frame: FrameId,
+        view: ViewId,
+        nav: NavId,
+    ) -> Result<InboundFrame, KernelError> {
         let process_id = self.frame_process(frame)?;
-        let task = self.alloc_task()?;
         let handle = self.processes.handle(process_id)?;
-        handle.cancel(task)
+        handle.read_following_frame(view, nav, self.request_deadline)
+    }
+
+    /// Waits for one request to settle, polling without a blocking read.
+    ///
+    /// # Errors
+    /// Returns the request's own error, or [`KernelError::Timeout`].
+    pub fn wait_for(&mut self, id: RequestId, trace: &mut Trace) -> Result<Outcome, KernelError> {
+        let started = Instant::now();
+        loop {
+            if let Some(settled) = self.settled.remove(&id) {
+                return settled.result;
+            }
+            // Other requests may settle on the same tick; keep theirs for a
+            // later poll instead of dropping them.
+            for settled in self.try_poll(trace)? {
+                if settled.id == id {
+                    return settled.result;
+                }
+                self.settled.insert(settled.id, settled);
+            }
+            if started.elapsed() >= self.request_deadline {
+                let _ = self.poll_deadline(Instant::now(), trace);
+                if let Some(settled) = self.settled.remove(&id) {
+                    return settled.result;
+                }
+                return Err(KernelError::Timeout);
+            }
+            std::thread::sleep(Duration::from_micros(150));
+        }
+    }
+
+    /// Records a presented frame (host-side copy) in the trace and counters.
+    ///
+    /// # Errors
+    /// Returns [`KernelError::Ipc`] when the trace write fails.
+    /// Current generation of `frame`, or a stale error when the caller's
+    /// generation has already been retired.
+    fn live(
+        &self,
+        frame: FrameId,
+        view: ViewId,
+        nav: NavId,
+        trace: &mut Trace,
+    ) -> Result<(), KernelError> {
+        match self.views.current(frame) {
+            None => Err(KernelError::MissingView),
+            Some((live_view, live_nav, process)) => {
+                if live_view != view || live_nav != nav {
+                    let os_pid = self.processes.os_process_id(process);
+                    trace.counted(
+                        CounterKind::StaleInput,
+                        Some(view.raw()),
+                        os_pid,
+                        &[("why_stale", Val::Str("guarded-before-send".to_owned()))],
+                    )?;
+                    return Err(KernelError::Stale(StaleReason::OlderNavigation));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Attaches a shared-memory ring for `frame` once, if the renderer allows.
+    ///
+    /// # Errors
+    /// Returns [`KernelError`] on transport failure.
+    pub fn attach_ring_for(
+        &mut self,
+        frame: FrameId,
+        view: ViewId,
+        _trace: &mut Trace,
+    ) -> Result<bool, KernelError> {
+        if self.frame_ring.get(&frame) == Some(&view) {
+            return Ok(true);
+        }
+        let process_id = self.frame_process(frame)?;
+        let extent = self.extent;
+        let ok = match self.processes.handle(process_id) {
+            Ok(handle) => handle
+                .attach_ring(view, extent.width, extent.height, self.request_deadline)
+                .unwrap_or(false),
+            Err(_) => false,
+        };
+        if ok {
+            self.frame_ring.insert(frame, view);
+        }
+        Ok(ok)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -887,429 +1916,8 @@ impl IsolatedSession {
         })
     }
 
-    /// Re-offers a previously accepted frame tuple and reports why it is stale.
-    ///
     /// # Errors
-    /// Returns [`KernelError::ProtocolViolation`] when the frame is still fresh.
-    pub fn reject_saved(
-        &mut self,
-        frame: FrameId,
-        view: ViewId,
-        nav: NavId,
-        seq: ae_ipc_schema::FrameSeq,
-        trace: &mut Trace,
-    ) -> Result<StaleReason, KernelError> {
-        match self.views.accept(frame, view, nav, seq) {
-            Ok(()) => Err(KernelError::ProtocolViolation("saved frame was not stale")),
-            Err(reason) => {
-                let os_pid = self
-                    .frame_process(frame)
-                    .ok()
-                    .and_then(|process| self.processes.os_process_id(process));
-                trace.counted(
-                    CounterKind::FrameMiss,
-                    Some(view.raw()),
-                    os_pid,
-                    &[
-                        ("frame", Val::Num(seq.raw())),
-                        ("why_stale", Val::Str(reason.as_str().to_owned())),
-                    ],
-                )?;
-                Ok(reason)
-            }
-        }
-    }
-
-    /// Current generation of `frame`, or a stale error when the caller's
-    /// generation has already been retired.
-    fn live(
-        &self,
-        frame: FrameId,
-        view: ViewId,
-        nav: NavId,
-        trace: &mut Trace,
-    ) -> Result<(), KernelError> {
-        match self.views.current(frame) {
-            None => Err(KernelError::MissingView),
-            Some((live_view, live_nav, process)) => {
-                if live_view != view || live_nav != nav {
-                    let os_pid = self.processes.os_process_id(process);
-                    trace.counted(
-                        CounterKind::StaleInput,
-                        Some(view.raw()),
-                        os_pid,
-                        &[("why_stale", Val::Str("guarded-before-send".to_owned()))],
-                    )?;
-                    return Err(KernelError::Stale(StaleReason::OlderNavigation));
-                }
-                Ok(())
-            }
-        }
-    }
-
-    /// Attaches a shared-memory ring for `frame` once, if the renderer allows.
-    ///
-    /// # Errors
-    /// Returns [`KernelError`] on transport failure.
-    pub fn attach_ring_for(
-        &mut self,
-        frame: FrameId,
-        view: ViewId,
-        trace: &mut Trace,
-    ) -> Result<bool, KernelError> {
-        if self.frame_ring.get(&frame) == Some(&view) {
-            return Ok(true);
-        }
-        let process_id = self.frame_process(frame)?;
-        let extent = self.extent;
-        let Some((pid, ok)) = self.processes.handle(process_id).ok().map(|handle| {
-            (
-                handle.os_process_id(),
-                handle.attach_ring(view, extent.width, extent.height, self.request_deadline),
-            )
-        }) else {
-            return Ok(false);
-        };
-        let ok = ok.unwrap_or(false);
-        if ok {
-            self.frame_ring.insert(frame, view);
-        }
-        trace.event(
-            "attach",
-            Some(view.raw()),
-            pid,
-            &[
-                ("cycle", Val::Num(1)),
-                (
-                    "transport",
-                    Val::Str(if ok { "ring" } else { "chunk" }.to_owned()),
-                ),
-            ],
-        )?;
-        Ok(ok)
-    }
-
-    fn map_child_stale(
-        &self,
-        frame: FrameId,
-        view: ViewId,
-        err: KernelError,
-        trace: &mut Trace,
-    ) -> KernelError {
-        if let KernelError::Renderer {
-            code: ErrorCode::StaleGeneration,
-            ..
-        } = &err
-        {
-            let os_pid = self
-                .frame_process(frame)
-                .ok()
-                .and_then(|process| self.processes.os_process_id(process));
-            let _ = trace.counted(
-                CounterKind::StaleInput,
-                Some(view.raw()),
-                os_pid,
-                &[("why_stale", Val::Str("child-rejected".to_owned()))],
-            );
-            return KernelError::Stale(StaleReason::OlderNavigation);
-        }
-        err
-    }
-
-    /// Evaluates `expr` inside `frame`.
-    ///
-    /// # Errors
-    /// Returns [`KernelError::Stale`] when the caller's generation is retired.
-    pub fn eval_in_frame(
-        &mut self,
-        frame: FrameId,
-        view: ViewId,
-        nav: NavId,
-        expr: &str,
-        trace: &mut Trace,
-    ) -> Result<EvalOutcome, KernelError> {
-        self.live(frame, view, nav, trace)?;
-        let process_id = self.frame_process(frame)?;
-        let task = self.alloc_task()?;
-        let handle = self.processes.handle(process_id)?;
-        let reply = handle
-            .eval(view, nav, task, expr, self.request_deadline)
-            .map_err(|err| self.map_child_stale(frame, view, err, trace))?;
-        match reply {
-            Reply::EvalDone {
-                dom_mutations,
-                value,
-                frame: Some(pixels),
-                ..
-            } => {
-                let frame_out = Some(self.finish_frame(
-                    frame,
-                    view,
-                    nav,
-                    dom_mutations,
-                    0,
-                    0,
-                    pixels,
-                    trace,
-                )?);
-                Ok(EvalOutcome {
-                    value,
-                    dom_mutations,
-                    frame: frame_out,
-                })
-            }
-            Reply::EvalDone {
-                dom_mutations,
-                value,
-                ..
-            } => Ok(EvalOutcome {
-                value,
-                dom_mutations,
-                frame: None,
-            }),
-            Reply::Failed { code, detail } => Err(KernelError::Renderer { code, detail }),
-            Reply::Cancelled => Err(KernelError::Exited),
-            _ => Err(KernelError::ProtocolViolation("unexpected eval reply")),
-        }
-    }
-
-    /// Hit-tests a point inside `frame`.
-    ///
-    /// # Errors
-    /// See [`Self::eval_in_frame`].
-    pub fn hit_test_in_frame(
-        &mut self,
-        frame: FrameId,
-        view: ViewId,
-        nav: NavId,
-        x: f32,
-        y: f32,
-        trace: &mut Trace,
-    ) -> Result<HitTargetInfo, KernelError> {
-        self.live(frame, view, nav, trace)?;
-        let process_id = self.frame_process(frame)?;
-        let handle = self.processes.handle(process_id)?;
-        let reply = handle
-            .hit_test(view, nav, x, y, self.request_deadline)
-            .map_err(|err| self.map_child_stale(frame, view, err, trace))?;
-        match reply {
-            Reply::HitTestDone {
-                found,
-                tag,
-                dom_id,
-                href,
-                bounds,
-            } => Ok(HitTargetInfo {
-                found,
-                tag,
-                dom_id,
-                href,
-                bounds,
-            }),
-            Reply::Failed { code, detail } => Err(KernelError::Renderer { code, detail }),
-            _ => Err(KernelError::ProtocolViolation("unexpected hit-test reply")),
-        }
-    }
-
-    /// Lists `frame`'s focus stops.
-    ///
-    /// # Errors
-    /// See [`Self::eval_in_frame`].
-    pub fn focusables_in_frame(
-        &mut self,
-        frame: FrameId,
-        view: ViewId,
-        nav: NavId,
-        trace: &mut Trace,
-    ) -> Result<Vec<(u32, String)>, KernelError> {
-        self.live(frame, view, nav, trace)?;
-        let process_id = self.frame_process(frame)?;
-        let handle = self.processes.handle(process_id)?;
-        let reply = handle
-            .focusables(view, nav, self.request_deadline)
-            .map_err(|err| self.map_child_stale(frame, view, err, trace))?;
-        match reply {
-            Reply::FocusablesDone { stops } => Ok(stops),
-            Reply::Failed { code, detail } => Err(KernelError::Renderer { code, detail }),
-            _ => Err(KernelError::ProtocolViolation(
-                "unexpected focusables reply",
-            )),
-        }
-    }
-
-    /// Returns `frame`'s rendered text.
-    ///
-    /// # Errors
-    /// See [`Self::eval_in_frame`].
-    pub fn visible_text_in_frame(
-        &mut self,
-        frame: FrameId,
-        view: ViewId,
-        nav: NavId,
-        trace: &mut Trace,
-    ) -> Result<String, KernelError> {
-        self.live(frame, view, nav, trace)?;
-        let process_id = self.frame_process(frame)?;
-        let handle = self.processes.handle(process_id)?;
-        let reply = handle
-            .visible_text(view, nav, self.request_deadline)
-            .map_err(|err| self.map_child_stale(frame, view, err, trace))?;
-        match reply {
-            Reply::VisibleTextDone { text } => Ok(text),
-            Reply::Failed { code, detail } => Err(KernelError::Renderer { code, detail }),
-            _ => Err(KernelError::ProtocolViolation(
-                "unexpected visible-text reply",
-            )),
-        }
-    }
-
-    /// Sends a pointer event into `frame`.
-    ///
-    /// # Errors
-    /// See [`Self::eval_in_frame`].
-    #[allow(clippy::too_many_arguments)]
-    pub fn pointer_in_frame(
-        &mut self,
-        frame: FrameId,
-        view: ViewId,
-        nav: NavId,
-        pointer: PointerKind,
-        x: f32,
-        y: f32,
-        dx: f32,
-        dy: f32,
-        button: u8,
-        click_count: u8,
-        modifiers: u8,
-        trace: &mut Trace,
-    ) -> Result<InputOutcome, KernelError> {
-        self.live(frame, view, nav, trace)?;
-        let process_id = self.frame_process(frame)?;
-        let handle = self.processes.handle(process_id)?;
-        let reply = handle
-            .pointer(
-                view,
-                nav,
-                pointer,
-                x,
-                y,
-                dx,
-                dy,
-                button,
-                click_count,
-                modifiers,
-                self.request_deadline,
-            )
-            .map_err(|err| self.map_child_stale(frame, view, err, trace))?;
-        self.finish_input(frame, view, nav, reply, trace)
-    }
-
-    /// Sends a key transition into `frame`.
-    ///
-    /// # Errors
-    /// See [`Self::eval_in_frame`].
-    #[allow(clippy::too_many_arguments)]
-    pub fn key_in_frame(
-        &mut self,
-        frame: FrameId,
-        view: ViewId,
-        nav: NavId,
-        key: KeyKind,
-        name: &str,
-        code: &str,
-        text: &str,
-        modifiers: u8,
-        repeat: bool,
-        trace: &mut Trace,
-    ) -> Result<InputOutcome, KernelError> {
-        self.live(frame, view, nav, trace)?;
-        let process_id = self.frame_process(frame)?;
-        let handle = self.processes.handle(process_id)?;
-        let reply = handle
-            .key(
-                view,
-                nav,
-                key,
-                name,
-                code,
-                text,
-                modifiers,
-                repeat,
-                self.request_deadline,
-            )
-            .map_err(|err| self.map_child_stale(frame, view, err, trace))?;
-        self.finish_input(frame, view, nav, reply, trace)
-    }
-
-    /// Advances an IME composition in `frame`.
-    ///
-    /// # Errors
-    /// See [`Self::eval_in_frame`].
-    pub fn ime_in_frame(
-        &mut self,
-        frame: FrameId,
-        view: ViewId,
-        nav: NavId,
-        ime: ImeKind,
-        text: &str,
-        trace: &mut Trace,
-    ) -> Result<InputOutcome, KernelError> {
-        self.live(frame, view, nav, trace)?;
-        let process_id = self.frame_process(frame)?;
-        let handle = self.processes.handle(process_id)?;
-        let reply = handle
-            .ime(view, nav, ime, text, self.request_deadline)
-            .map_err(|err| self.map_child_stale(frame, view, err, trace))?;
-        self.finish_input(frame, view, nav, reply, trace)
-    }
-
-    fn finish_input(
-        &mut self,
-        frame: FrameId,
-        view: ViewId,
-        nav: NavId,
-        reply: Reply,
-        trace: &mut Trace,
-    ) -> Result<InputOutcome, KernelError> {
-        match reply {
-            Reply::InputDone { changed, painted } => {
-                let produced = if painted {
-                    self.take_frame(frame, view, nav, trace)?
-                } else {
-                    None
-                };
-                Ok(InputOutcome {
-                    changed,
-                    frame: produced,
-                })
-            }
-            Reply::Failed { code, detail } => Err(KernelError::Renderer { code, detail }),
-            Reply::Cancelled => Err(KernelError::Exited),
-            _ => Err(KernelError::ProtocolViolation("unexpected input reply")),
-        }
-    }
-
-    /// Reads the frame that trails a painted reply.
-    fn take_frame(
-        &mut self,
-        frame_id: FrameId,
-        view: ViewId,
-        nav: NavId,
-        trace: &mut Trace,
-    ) -> Result<Option<NavigationOutcome>, KernelError> {
-        let process_id = self.frame_process(frame_id)?;
-        let pixels = {
-            let handle = self.processes.handle(process_id)?;
-            handle.read_following_frame(view, nav, self.request_deadline)?
-        };
-        self.finish_frame(frame_id, view, nav, 0, 0, 0, pixels, trace)
-            .map(Some)
-    }
-
-    /// Records a presented frame (host-side copy) in the trace and counters.
-    ///
-    /// # Errors
-    /// Returns [`KernelError::Ipc`] when the trace write fails.
+    /// Returns [`KernelError`] when the trace cannot be written.
     pub fn note_presented(
         &mut self,
         outcome: &NavigationOutcome,
@@ -1544,6 +2152,13 @@ impl IsolatedSession {
     /// # Errors
     /// Returns [`KernelError`] when a child refuses the shutdown handshake.
     pub fn shutdown(mut self) -> Result<(), KernelError> {
+        // Let in-flight replies land so they do not arrive under the ack.
+        let mut trace = crate::Trace::sink();
+        let started = Instant::now();
+        while !self.pending.is_empty() && started.elapsed() < Duration::from_millis(500) {
+            let _ = self.try_poll(&mut trace);
+            std::thread::sleep(Duration::from_micros(200));
+        }
         self.processes.shutdown()
     }
 

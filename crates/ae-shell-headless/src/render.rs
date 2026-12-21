@@ -542,6 +542,7 @@ struct PageImages {
 /// each through the file roots. PNG decodes through `ae-codec` with any
 /// embedded ICC profile applied; anything else stays unloadable and keeps
 /// the typed refusal its use site always produced.
+#[allow(clippy::too_many_lines)]
 fn load_page_images(
     document: &Document,
     styles: &ae_render_tree::StyleMap,
@@ -575,32 +576,61 @@ fn load_page_images(
     }
     let mut svg_intrinsic: std::collections::HashMap<String, (u32, u32)> =
         std::collections::HashMap::new();
+    // Natural intrinsic axes per paint key for CSS `background-size: auto`
+    // (CSS Images 3 §4.3.1): a `None` axis is an image without an intrinsic
+    // dimension there, which resolves to the positioning area instead of the
+    // decoded fallback raster.
+    #[allow(clippy::type_complexity)]
+    let mut image_natural: std::collections::HashMap<
+        String,
+        (Option<f64>, Option<f64>, Option<f64>),
+    > = std::collections::HashMap::new();
     // Key URLs by their resolved absolute form so layout, paint, and the
     // `background-image` resolver all name one decode. A missing loader or a
     // failed read leaves the image out of the store.
     let mut load_url = |raw: &str| -> Option<String> {
         let loader = loader?;
         let key = loader.resolve_key(raw)?;
+        let mut record_natural = |key: &str| {
+            let bytes = loader.read_bytes(raw)?;
+            let size = ae_runtime::dom::svg::svg_intrinsic_size(&bytes)?;
+            let fragment_ratio = svg_view_fragment_ratio(&bytes, raw);
+            image_natural.insert(
+                key.to_owned(),
+                (
+                    size.width,
+                    size.height,
+                    size.aspect_ratio.or(fragment_ratio),
+                ),
+            );
+            if let Some(dims) = svg_natural_intrinsic_px(&bytes) {
+                svg_intrinsic.insert(key.to_owned(), dims);
+            }
+            Some(())
+        };
         if !pixels.contains_key(&key) {
             if let Some(image) = cache.as_deref().and_then(|c| c.get(&key)).cloned() {
                 pixels.insert(key.clone(), image);
-                if let Some(bytes) = loader.read_bytes(raw)
-                    && let Some(dims) = svg_natural_intrinsic_px(&bytes)
-                {
-                    svg_intrinsic.insert(key.clone(), dims);
-                }
+                record_natural(&key);
             } else if let Some(image) = loader.read_decoded_image(&key) {
                 if let Some(cached) = cache.as_deref_mut() {
                     cached.insert(key.clone(), std::sync::Arc::clone(&image));
                 }
                 pixels.insert(key.clone(), image);
-                if let Some(bytes) = loader.read_bytes(raw)
-                    && let Some(dims) = svg_natural_intrinsic_px(&bytes)
-                {
-                    svg_intrinsic.insert(key.clone(), dims);
-                }
+                record_natural(&key);
             } else {
                 let bytes = loader.read_bytes(raw)?;
+                if let Some(size) = ae_runtime::dom::svg::svg_intrinsic_size(&bytes) {
+                    image_natural.insert(
+                        key.clone(),
+                        (
+                            size.width,
+                            size.height,
+                            size.aspect_ratio
+                                .or_else(|| svg_view_fragment_ratio(&bytes, raw)),
+                        ),
+                    );
+                }
                 if let Some(dims) = svg_natural_intrinsic_px(&bytes) {
                     svg_intrinsic.insert(key.clone(), dims);
                 }
@@ -636,6 +666,7 @@ fn load_page_images(
         paint: ae_paint::ImagePaintStore {
             by_url: pixels,
             by_slot,
+            natural: image_natural,
             resolve_url: loader.map(PageLoader::url_resolver),
             canvas,
             frames: std::collections::HashMap::new(),
@@ -735,6 +766,47 @@ fn svg_natural_intrinsic_px(bytes: &[u8]) -> Option<(u32, u32)> {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let h_px = h.round().clamp(1.0, 16_384.0) as u32;
     Some((w_px, h_px))
+}
+
+/// Aspect ratio of the `<view>` element named by a `#fragment`, when a root
+/// `<svg>` has no `viewBox` of its own.
+///
+/// Spec: SVG 2 §7.2 (`<view>` establishes a viewport), SVG 2 §14.1.2 (SVG view
+/// fragment identifiers select that viewport).
+fn svg_view_fragment_ratio(bytes: &[u8], raw_url: &str) -> Option<f64> {
+    let fragment = raw_url.split_once('#')?.1;
+    let text = std::str::from_utf8(bytes).ok()?;
+    let mut rest = text;
+    while let Some(offset) = rest.find("<view") {
+        let tag = &rest[offset..];
+        let end = tag.find('>')?;
+        let tag = &tag[..end];
+        rest = &tag[end..];
+        let attribute = |name: &str| -> Option<&str> {
+            let start = tag.find(name)? + name.len();
+            let value = tag
+                .get(start..)?
+                .trim_start()
+                .strip_prefix('=')?
+                .trim_start();
+            let quote = value.chars().next().filter(|c| *c == '"' || *c == '\'')?;
+            let value = value.get(1..)?;
+            value.split_once(quote).map(|(value, _)| value)
+        };
+        if attribute("id") != Some(fragment) {
+            continue;
+        }
+        let view_box = attribute("viewBox")?;
+        let mut numbers = view_box
+            .split(|c: char| c.is_ascii_whitespace() || c == ',')
+            .filter(|part| !part.is_empty());
+        let _min_x = numbers.next()?.parse::<f64>().ok()?;
+        let _min_y = numbers.next()?.parse::<f64>().ok()?;
+        let width = numbers.next()?.parse::<f64>().ok()?;
+        let height = numbers.next()?.parse::<f64>().ok()?;
+        return (width > 0.0 && height > 0.0).then_some(width / height);
+    }
+    None
 }
 
 /// Decodes one raster image or standalone `.svg` asset to straight RGBA8.

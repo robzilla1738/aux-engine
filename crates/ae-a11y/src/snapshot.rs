@@ -206,7 +206,7 @@ impl<'a> Forest<'a> {
             let Some(label) = self.node(*candidate) else {
                 continue;
             };
-            if !local_eq(label, "label") {
+            if !local_eq(label, "label") || is_hidden(label) {
                 continue;
             }
             let for_target = attribute(label, "for").map(str::to_owned);

@@ -1,6 +1,6 @@
 /** Kotlin/JNI binding for `libaux_engine` (C ABI version 3).
  *
- * The two C symbols come from `bindings/c/aux_engine.h` and are implemented
+ * The four C symbols come from `bindings/c/aux_engine.h` and are implemented
  * by the `ae-embed-ffi` crate. Status codes mirror the header exactly; the
  * Kotlin names are idiomatic while the wire values never drift (see
  * `bindings/check.py`).
@@ -40,13 +40,24 @@ object AuxEngine {
     /** ABI version symbol in `bindings/c/aux_engine.h`. */
     const val ABI_VERSION_SYMBOL: String = "aux_engine_abi_version"
 
+    /** Host contract version symbol in `bindings/c/aux_engine.h`. */
+    const val CONTRACT_VERSION_SYMBOL: String = "aux_engine_contract_version"
+
+    /** Host roundtrip symbol in `bindings/c/aux_engine.h`. */
+    const val HOST_ROUNDTRIP_SYMBOL: String = "aux_engine_host_roundtrip"
+
     /** Eval symbol in `bindings/c/aux_engine.h`. */
     const val EVAL_SYMBOL: String = "aux_engine_eval"
 
     /** Expected ABI version from `aux_engine_abi_version`. */
-    const val ABI_VERSION: Int = 1
+    const val ABI_VERSION: Int = 3
+
+    /** Expected host contract version from `aux_engine_contract_version`. */
+    const val CONTRACT_VERSION: Int = 2
 
     private external fun nativeAbiVersion(): Int
+    private external fun nativeContractVersion(): Int
+    private external fun nativeHostRoundtrip(out: ByteArray): EvalResult
     private external fun nativeEval(expression: ByteArray, out: ByteArray): EvalResult
 
     /** Result of one raw native eval: status plus bytes written. */
@@ -54,6 +65,29 @@ object AuxEngine {
 
     /** The engine ABI version. Must equal [ABI_VERSION]. */
     fun abiVersion(): Int = nativeAbiVersion()
+
+    /** The host contract version. Must equal [CONTRACT_VERSION]. */
+    fun contractVersion(): Int = nativeContractVersion()
+
+    /** Drives the `ae_embed` host contract once and returns its JSON summary. */
+    fun hostRoundtrip(): String {
+        var capacity: Int = 256
+        repeat(2) {
+            val out = ByteArray(capacity)
+            val result: EvalResult = nativeHostRoundtrip(out)
+            val status: AuxEngineStatus = AuxEngineStatus.fromCode(result.status)
+                ?: throw AuxEngineError(AuxEngineStatus.CONTRACT_ERROR, "unknown status ${result.status}")
+            when (status) {
+                AuxEngineStatus.OK -> {
+                    val bytes: ByteArray = out.copyOf(minOf(result.written, out.size))
+                    return bytes.toString(Charsets.UTF_8)
+                }
+                AuxEngineStatus.TRUNCATED -> capacity = maxOf(result.written, 1)
+                else -> throw AuxEngineError(status, "host contract roundtrip failed")
+            }
+        }
+        throw AuxEngineError(AuxEngineStatus.TRUNCATED, "roundtrip did not fit after retry")
+    }
 
     /** Evaluates one JavaScript expression and returns its value string. */
     fun evaluate(expression: String): String {
@@ -75,7 +109,8 @@ object AuxEngine {
                 AuxEngineStatus.NULL_POINTER,
                 AuxEngineStatus.INVALID_UTF8,
                 AuxEngineStatus.EVAL_ERROR,
-                AuxEngineStatus.INVALID_LENGTH -> {
+                AuxEngineStatus.INVALID_LENGTH,
+                AuxEngineStatus.CONTRACT_ERROR -> {
                     throw AuxEngineError(status, "evaluation failed")
                 }
             }

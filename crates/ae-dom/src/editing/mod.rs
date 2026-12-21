@@ -79,7 +79,7 @@ pub struct Selection {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PointOrder {
+pub enum PointOrder {
     Before,
     Equal,
     After,
@@ -118,6 +118,14 @@ impl Range {
         Ok(Self { start, end })
     }
 
+    /// Builds a range from boundary points that were already validated, in the
+    /// order given. Callers validating points against different documents (a
+    /// selection spanning trees) use this instead of [`Self::set`].
+    #[must_use]
+    pub const fn from_points(start: BoundaryPoint, end: BoundaryPoint) -> Self {
+        Self { start, end }
+    }
+
     /// Start boundary.
     #[must_use]
     pub const fn start(self) -> BoundaryPoint {
@@ -142,10 +150,6 @@ impl Range {
             CollapseTo::Start => self.end = self.start,
             CollapseTo::End => self.start = self.end,
         }
-    }
-
-    pub(crate) const fn from_points(start: BoundaryPoint, end: BoundaryPoint) -> Self {
-        Self { start, end }
     }
 
     /// Selected string, using the WHATWG range stringifier.
@@ -182,6 +186,40 @@ impl Document {
             end_offset,
         )?);
         Ok(())
+    }
+
+    /// Stores an already-ordered range as the selection.
+    ///
+    /// Use this when the points were validated in their own documents; the two
+    /// ends may then belong to different trees.
+    pub fn set_selection_range(&mut self, range: Range) {
+        self.selection.range = Some(range);
+    }
+
+    /// Validates one boundary point against this document.
+    ///
+    /// # Errors
+    /// Returns [`DomError::InvalidNode`] for a stale slot,
+    /// [`DomError::InvalidNodeType`] for a doctype, [`DomError::IndexSize`] for an
+    /// offset past the node or inside a surrogate pair.
+    pub fn validate_boundary_point(
+        &self,
+        node: NodeSlot,
+        offset: u32,
+    ) -> Result<BoundaryPoint, DomError> {
+        validate_point(self, node, offset)
+    }
+
+    /// Order of two boundary points inside this document.
+    ///
+    /// # Errors
+    /// Returns [`DomError::WrongDocument`] when the points are in different trees.
+    pub fn compare_boundary_points(
+        &self,
+        start: BoundaryPoint,
+        end: BoundaryPoint,
+    ) -> Result<PointOrder, DomError> {
+        point_order(self, start, end)
     }
 
     /// A snapshot of the current selection.

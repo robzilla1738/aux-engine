@@ -355,11 +355,13 @@ def run_early_exit(root: Path) -> Outcome:
 
 def run_stale_frame(root: Path) -> Outcome:
     run_dir = root / "stale_frame"
-    body = ["wait_idle 6000", "scroll_down 300", "wait_ms 400",
+    # `wait_idle` returns as soon as the page settles (well under a second),
+    # so the kill deadline is anchored after a fixed hold, not after idle.
+    body = ["wait_idle 6000", "wait_ms 1500", "scroll_down 300", "wait_ms 400",
             "scroll_down 300", "wait_ms 400", "scroll_down 300", "wait_ms 400"]
     script = "\n".join(body) + "\nclose\n"
     result = replay.run_once("stale_frame", f"{ORIGIN}/tall", script, run_dir, 15_000,
-                             kill_child_after_ms=1000.0)
+                             kill_child_after_ms=700.0)
     raw = summarize_raw(result, run_dir)
     outcome = evaluate_stale_frame(raw["receipt"], raw["events"], raw["killed_at_ns"])
     outcome.evidence = str(run_dir)

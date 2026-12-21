@@ -94,9 +94,6 @@ const ALT_TEXT: &str = r#"<!doctype html>
   <img src="unknown.png">
 </body></html>"#;
 
-/// Page text of [`SEMANTIC`] that no exposed object owns.
-const SEMANTIC_LOOSE_TEXT: &str = "the quick brown fox jumps over the underline overline strike";
-
 fn pages_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../ae-shell-headless/tests/pages")
 }
@@ -323,25 +320,30 @@ fn a12_fixtures_expose_one_document_object_with_their_page_text() -> TestResult 
             root.name, "",
             "{name}: the document role takes no name from its contents"
         );
-        assert_eq!(root.text, expected, "{name}: page text");
+        // `p` is an explicit `paragraph` object (HTML-AAM), while generic
+        // wrapper divs/spans stay flattened into their exposed ancestor.
+        let flattened = texts(&tree).join(" ");
+        assert_eq!(flattened, expected, "{name}: page text");
         assert!(
-            root.children.is_empty(),
+            outline(&tree)
+                .iter()
+                .all(|(_, role, _)| *role == "document" || *role == "paragraph"),
             "{name}: generic content stays flattened, got {:?}",
             outline(&tree)
         );
         // Text decoration must not duplicate the decorated words.
         for word in ["underline", "overline", "strike"] {
             assert!(
-                occurrences(&root.text, word) <= 1,
+                occurrences(&flattened, word) <= 1,
                 "{name}: {word:?} appears more than once in {:?}",
-                root.text
+                flattened
             );
         }
         // Every fixture <title> ends in "fixture": metadata is not page text.
         assert!(
-            !root.text.contains("fixture"),
+            !flattened.contains("fixture"),
             "{name}: the <title> text leaked into {:?}",
-            root.text
+            flattened
         );
     }
     Ok(())
@@ -408,9 +410,36 @@ fn semantic_document_keeps_roles_names_and_text() -> TestResult {
         main.name, "",
         "a landmark without an author name must not invent one"
     );
-    assert_eq!(
-        main.text, SEMANTIC_LOOSE_TEXT,
-        "generic paragraphs flatten into the landmark"
+    assert!(
+        texts(&tree).join(" ").contains("lazy dog"),
+        "inline link text remains present"
+    );
+    let paragraphs: Vec<&AccessibleNode> = {
+        let mut found = Vec::new();
+        let mut stack: Vec<&AccessibleNode> = tree.iter().rev().collect();
+        while let Some(node) = stack.pop() {
+            if node.role == Role::Paragraph {
+                found.push(node);
+            }
+            for child in node.children.iter().rev() {
+                stack.push(child);
+            }
+        }
+        found
+    };
+    assert_eq!(paragraphs.len(), 4, "one paragraph per <p> element");
+    assert!(
+        paragraphs[0]
+            .text
+            .contains("the quick brown fox jumps over the"),
+        "paragraph content stays on the paragraph: {paragraphs:?}"
+    );
+    assert_eq!(paragraphs[1].text, "underline", "decorated paragraph text");
+    assert_eq!(paragraphs[2].text, "overline");
+    assert_eq!(paragraphs[3].text, "strike");
+    assert!(
+        main.text.is_empty(),
+        "object children do not repeat in main"
     );
 
     let heading = find_role(&tree, Role::Heading { level: 1 }).ok_or("heading missing")?;
@@ -523,8 +552,9 @@ fn metadata_and_script_text_never_reach_text_or_names() -> TestResult {
     assert_eq!(heading.text, "Save");
     let root = tree.first().ok_or("document missing")?;
     assert_eq!(root.role, Role::Document);
+    let paragraph = find_role(&tree, Role::Paragraph).ok_or("paragraph missing")?;
     assert_eq!(
-        root.text, "Body text",
+        paragraph.text, "Body text",
         "head, style, script, and title text are not page text"
     );
     Ok(())

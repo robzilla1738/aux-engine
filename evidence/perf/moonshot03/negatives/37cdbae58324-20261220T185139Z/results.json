@@ -1,0 +1,35 @@
+{
+  "schema": "aux-engine/moonshot03-negatives@1",
+  "base_sha": "37cdbae5832437dcace1067430203fe1e0dda9bb",
+  "results": [
+    {
+      "test": "stale_frame",
+      "result": "pass",
+      "checks": [
+        {
+          "check": "child_killed",
+          "ok": true,
+          "detail": "kill at 993727458 ns"
+        },
+        {
+          "check": "death_observed",
+          "ok": true,
+          "detail": "crashed='true'"
+        },
+        {
+          "check": "frames_rejected_after_death",
+          "ok": true,
+          "detail": "1 frame_rejected event(s)"
+        },
+        {
+          "check": "post_death_frames_marked",
+          "ok": true,
+          "detail": "0 frame(s) presented after death, 0 of them classified"
+        }
+      ],
+      "evidence": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/negatives/37cdbae58324-20261220T185139Z/stale_frame",
+      "base_sha": "37cdbae5832437dcace1067430203fe1e0dda9bb"
+    }
+  ],
+  "self_test": "rerun with --self-test"
+}

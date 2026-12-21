@@ -2803,10 +2803,17 @@ fn value_live_in(func: &ByteFunc, goal: Goal) -> Option<LiveOut> {
     // Size the sets by the largest register index any footprint names. Real
     // frames are dense in the opcode stream, so this stays small; an index
     // the footprints never name can never be a live-out or a guard input.
+    // `DynamicImport::options` is the one footprint operand that may carry the
+    // `u32::MAX` absent sentinel. Sizing the sets by it would allocate a
+    // four-billion-slot row per `pc`, so the sentinel is skipped here and the
+    // per-successor union below is bounded by the real frame instead.
     let mut registers = 0_usize;
     for op in &func.ops {
         let print = footprint(op, &[]);
         for register in print.reads.into_iter().chain(print.writes) {
+            if register == u32::MAX {
+                continue;
+            }
             registers = registers.max(usize::try_from(register).unwrap_or(0).saturating_add(1));
         }
     }

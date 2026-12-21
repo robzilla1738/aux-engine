@@ -286,9 +286,16 @@ impl<'gc> Interp<'gc> {
         new_target: Val<'gc>,
         construct: bool,
         custom: bool,
+        message: bool,
         arg_count: usize,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let name = if custom { "CustomEvent" } else { "Event" };
+        let name = if custom {
+            "CustomEvent"
+        } else if message {
+            "MessageEvent"
+        } else {
+            "Event"
+        };
         if arg_count == 0 {
             return Err(self.type_error("1 argument required, but only 0 present"));
         }
@@ -305,14 +312,17 @@ impl<'gc> Interp<'gc> {
             ),
             None => (false, false, false),
         };
-        let detail = if custom {
+        // Spec: WHATWG DOM §2.4 (`CustomEvent.detail`) and WHATWG HTML §7.3.2
+        // (`MessageEvent.data`) share the hidden value slot.
+        let detail = if custom || message {
+            let member = if message { "data" } else { "detail" };
             match dictionary {
                 Some(dictionary) => {
-                    let detail = self.get_str(dictionary, "detail")?;
-                    if self.is_undefined(detail) {
+                    let value = self.get_str(dictionary, member)?;
+                    if self.is_undefined(value) {
                         Val::null()
                     } else {
-                        detail
+                        value
                     }
                 }
                 None => Val::null(),
@@ -351,7 +361,7 @@ impl<'gc> Interp<'gc> {
         })?;
         let event = Val::from_cell(cell);
         self.dom_event_attach_own_is_trusted(event)?;
-        if custom {
+        if custom || message {
             self.dom_event_set_detail(cell, detail)?;
         }
         apply_new_target(self, event, new_target)

@@ -303,6 +303,15 @@ pub struct RuntimeDomHost {
     /// §Definition, "direction"). `ae-dom` stores the range in tree order, so
     /// the direction lives beside it.
     selection_backwards: bool,
+    /// The selection's live range: owning document, registry id, and the opaque
+    /// handle its wrapper uses. The selection is a real live range, so
+    /// `getRangeAt()` returns a view that mutations keep adjusting, and its points
+    /// may live in another document than the primary one.
+    selection_live: Option<(usize, LiveRangeId, u64)>,
+    /// Bumped on every mutating document borrow. The mutation epoch mixed into
+    /// live-collection cache keys also covers detached subtrees, which never bump
+    /// the document/layout epochs.
+    mutation_serial: std::cell::Cell<u64>,
     /// Host observers in creation order. The realm stores the returned index as
     /// the opaque observer handle; the identifier itself is not representation-
     /// stable across documents, so the host owns the mapping.
@@ -310,7 +319,11 @@ pub struct RuntimeDomHost {
     /// Live `Range` handles mapped to `(document_index, LiveRangeId)` so ranges
     /// created on secondary documents (e.g. `createHTMLDocument`) or moved
     /// across documents (WHATWG DOM §5.6) dispatch to their owning tree.
-    ranges: std::collections::HashMap<u64, (usize, LiveRangeId)>,
+    /// Range handle → (range document, live id, start document, end document).
+    ///
+    /// A range may hold one endpoint in another document (`setEnd` of a foreign
+    /// node), so each endpoint remembers the document that validates it.
+    ranges: std::collections::HashMap<u64, (usize, LiveRangeId, usize, usize)>,
     /// Monotonic counter for opaque host range handles.
     next_range_handle: u64,
     /// Shared eager-restyle hint with the window that owns this host.
@@ -364,6 +377,8 @@ impl RuntimeDomHost {
                 shared,
                 focused: None,
                 selection_backwards: false,
+                selection_live: None,
+                mutation_serial: std::cell::Cell::new(0),
                 observers: Vec::new(),
                 ranges: std::collections::HashMap::new(),
                 next_range_handle: 0,
@@ -379,7 +394,8 @@ impl RuntimeDomHost {
     fn register_range(&mut self, doc_index: usize, live_id: LiveRangeId) -> u64 {
         self.next_range_handle = self.next_range_handle.wrapping_add(1).max(1);
         let handle = self.next_range_handle;
-        self.ranges.insert(handle, (doc_index, live_id));
+        self.ranges
+            .insert(handle, (doc_index, live_id, doc_index, doc_index));
         handle
     }
 
@@ -387,7 +403,15 @@ impl RuntimeDomHost {
     fn lookup_range(&self, range: u64) -> Result<(usize, LiveRangeId), DomHostError> {
         self.ranges
             .get(&range)
-            .copied()
+            .map(|(document, id, _, _)| (*document, *id))
+            .ok_or_else(|| dom_host_error(DomError::NotFound))
+    }
+
+    /// Full endpoint documents of a range handle.
+    fn lookup_range_documents(&self, range: u64) -> Result<(usize, usize), DomHostError> {
+        self.ranges
+            .get(&range)
+            .map(|(_, _, start, end)| (*start, *end))
             .ok_or_else(|| dom_host_error(DomError::NotFound))
     }
 
@@ -417,8 +441,156 @@ impl RuntimeDomHost {
             }
         })?;
         let _ = self.with_at_no_layout(old_doc, |tree| tree.release_range(old_id));
-        self.ranges.insert(range, (target_doc, new_id));
+        self.ranges
+            .insert(range, (target_doc, new_id, target_doc, target_doc));
         Ok(value)
+    }
+
+    /// Gives a freshly inserted frame element its initial `about:blank`
+    /// document.
+    ///
+    /// Spec: WHATWG HTML §4.8.5 — a nested browsing context is created when the
+    /// element becomes a frame owner, synchronously with the insertion, so
+    /// `contentDocument` is already available in the same task.
+    fn ensure_frame_document(&mut self, node: ae_base::NodeSlot) -> Result<(), DomHostError> {
+        let is_frame = self.read_at(0, |document| {
+            Ok(matches!(
+                document.html_local_name(node)?,
+                Some("iframe" | "object" | "embed")
+            ))
+        })?;
+        if !is_frame {
+            return Ok(());
+        }
+        let known = {
+            let shared = self
+                .shared
+                .try_borrow()
+                .map_err(|_| DomHostError::Host("document table is busy".to_owned()))?;
+            shared.nested.contains_key(&(0, node))
+        };
+        if known {
+            return Ok(());
+        }
+        // The initial `about:blank` document carries the HTML skeleton, so
+        // `contentDocument.body` exists immediately (WHATWG HTML §13.2.6.4).
+        let mut child = Document::new().map_err(dom_host_error)?;
+        let root = child.root();
+        let html = child.create_element("html").map_err(dom_host_error)?;
+        child.append_child(root, html).map_err(dom_host_error)?;
+        let head = child.create_element("head").map_err(dom_host_error)?;
+        child.append_child(html, head).map_err(dom_host_error)?;
+        let body = child.create_element("body").map_err(dom_host_error)?;
+        child.append_child(html, body).map_err(dom_host_error)?;
+        let handle = self.push(child, DocumentMeta::html())?;
+        let child_index = unpack(handle).0;
+        self.shared
+            .try_borrow_mut()
+            .map_err(|_| DomHostError::Host("document table is busy".to_owned()))?
+            .nested
+            .insert((0, node), ("about:blank".to_owned(), child_index));
+        let _ = root;
+        Ok(())
+    }
+
+    /// Error for an insertion whose node or reference child belongs to another
+    /// document.
+    ///
+    /// Spec: WHATWG DOM §4.2.3 — the parent-kind rule (step 1) and the
+    /// reference-child rule (step 3) are decided in the parent's own document and
+    /// outrank the cross-document rules, so they run first. A `Document` node is
+    /// never adoptable and is therefore a hierarchy error; every other foreign
+    /// node is adoptable and only reaches here when the *child* was foreign.
+    fn document_insert_error(
+        &mut self,
+        index: usize,
+        parent: ae_base::NodeSlot,
+        child: Option<ae_base::NodeSlot>,
+        node_document: usize,
+        node_slot: ae_base::NodeSlot,
+    ) -> Result<DomHostError, DomHostError> {
+        let parent_document = index;
+        let parent_kind = self.read_at(parent_document, |document| document.node_type(parent))?;
+        if !matches!(parent_kind, 1 | 9 | 11) {
+            return Ok(DomHostError::HierarchyRequest(
+                "the parent cannot have children".to_owned(),
+            ));
+        }
+        if let Some(child) = child
+            && self.read_at(index, |document| document.parent(child))? != Some(parent)
+        {
+            return Ok(DomHostError::NotFound(
+                "node is not in the expected parent".to_owned(),
+            ));
+        }
+        let node_type = self.read_at(node_document, |document| document.node_type(node_slot))?;
+        if node_type != 9 {
+            return Ok(cross_document());
+        }
+        Ok(DomHostError::HierarchyRequest(
+            "a Document cannot be inserted".to_owned(),
+        ))
+    }
+
+    /// Applies a `setStart`/`setEnd` across documents.
+    ///
+    /// Spec: WHATWG DOM §5.6 — the new point must be validated in its own
+    /// document, the range collapses when the two endpoints sit in different
+    /// trees, and the stored range keeps the endpoint documents so later
+    /// comparisons read the right arena.
+    fn range_set_endpoint(
+        &mut self,
+        range: u64,
+        node: u64,
+        offset: u32,
+        is_start: bool,
+    ) -> Result<(), DomHostError> {
+        let (range_doc, id) = self.lookup_range(range)?;
+        let (start_doc, end_doc) = self.lookup_range_documents(range)?;
+        let (node_doc, node_slot) = unpack(node);
+        let point = self.read_at(node_doc, |document| {
+            document.validate_boundary_point(node_slot, offset)
+        })?;
+        let other_doc = if is_start { end_doc } else { start_doc };
+        let other = self.with_at_no_layout(range_doc, |document| document.range(id))?;
+        let other_point = if is_start { other.end() } else { other.start() };
+        let collapse = node_doc != other_doc || {
+            match self.read_at(node_doc, |document| {
+                let order = document.compare_boundary_points(point, other_point)?;
+                Ok(if is_start {
+                    order == ae_dom::PointOrder::After
+                } else {
+                    order == ae_dom::PointOrder::Before
+                })
+            }) {
+                Ok(collapse) => collapse,
+                // The comparison reports `WrongDocument` for endpoints in two
+                // different trees of one document (a detached subtree), which
+                // §5.6 treats exactly like a foreign document.
+                Err(DomHostError::WrongDocument(_)) => true,
+                Err(error) => return Err(error),
+            }
+        };
+        self.with_at_no_layout(range_doc, |document| {
+            if is_start {
+                document.range_set_start_collapsing(id, point, collapse)
+            } else {
+                document.range_set_end_collapsing(id, point, collapse)
+            }
+        })?;
+        if let Some(entry) = self.ranges.get_mut(&range) {
+            if is_start {
+                entry.2 = node_doc;
+            } else {
+                entry.3 = node_doc;
+            }
+            // A collapse put both endpoints at the new point.
+            if collapse {
+                entry.2 = node_doc;
+                entry.3 = node_doc;
+            }
+        }
+        Ok(())
     }
 
     /// Creates the realm host around an already parsed XML document.
@@ -457,6 +629,8 @@ impl RuntimeDomHost {
                 shared,
                 focused: None,
                 selection_backwards: false,
+                selection_live: None,
+                mutation_serial: std::cell::Cell::new(0),
                 observers: Vec::new(),
                 ranges: std::collections::HashMap::new(),
                 next_range_handle: 0,
@@ -493,6 +667,8 @@ impl RuntimeDomHost {
 const ELEMENT_NODE: u16 = 1;
 /// `Node.TEXT_NODE` (WHATWG DOM §4.4).
 const TEXT_NODE: u16 = 3;
+/// `Node.PROCESSING_INSTRUCTION_NODE` (WHATWG DOM §4.4).
+const PROCESSING_INSTRUCTION_NODE: u16 = 7;
 /// `Node.CDATA_SECTION_NODE` (WHATWG DOM §4.4).
 const CDATA_NODE: u16 = 4;
 /// `Node.DOCUMENT_FRAGMENT_NODE` (WHATWG DOM §4.4).
@@ -702,6 +878,8 @@ impl RuntimeDomHost {
         }
         let index = shared.documents.len();
         let root = document.root();
+        let mut document = document;
+        document.set_content_type(&meta.content_type);
         shared.documents.push(Rc::new(RefCell::new(document)));
         shared.meta.push(meta);
         Ok(pack_in(index, root))
@@ -1024,6 +1202,8 @@ impl RuntimeDomHost {
         let mut document = document
             .try_borrow_mut()
             .map_err(|_| DomHostError::Host("document is busy".to_owned()))?;
+        self.mutation_serial
+            .set(self.mutation_serial.get().wrapping_add(1));
         let out = call(&mut document).map_err(dom_host_error);
         if out.is_ok()
             && index == 0
@@ -1053,6 +1233,8 @@ impl RuntimeDomHost {
         let mut document = document
             .try_borrow_mut()
             .map_err(|_| DomHostError::Host("document is busy".to_owned()))?;
+        self.mutation_serial
+            .set(self.mutation_serial.get().wrapping_add(1));
         call(&mut document).map_err(dom_host_error)
     }
 
@@ -1683,6 +1865,16 @@ impl DomHost for RuntimeDomHost {
             .map(pack)
     }
 
+    /// `Document.createCDATASection(data)` on `document`, WHATWG DOM §4.11.
+    ///
+    /// Returns `NotSupported` for an HTML document, which the bridge maps onto
+    /// `NotSupportedError` (WHATWG DOM §4.5).
+    fn create_cdata_section_in(&mut self, document: u64, data: &str) -> Result<u64, DomHostError> {
+        let (index, _) = unpack(document);
+        self.with_at_no_layout(index, |target| target.create_cdata_section(data))
+            .map(|slot| pack_in(index, slot))
+    }
+
     fn create_comment_in(&mut self, document: u64, data: &str) -> Result<u64, DomHostError> {
         let (index, _) = unpack(document);
         self.with_at_no_layout(index, |target| target.create_comment(data))
@@ -1766,9 +1958,11 @@ impl DomHost for RuntimeDomHost {
         self.push(document, DocumentMeta::html())
     }
 
-    fn parse_xml_document(&mut self, text: &str) -> Result<u64, DomHostError> {
+    fn parse_xml_document(&mut self, text: &str, content_type: &str) -> Result<u64, DomHostError> {
         let document = Self::xml_document(text)?;
-        self.push(document, DocumentMeta::xml("application/xml"))
+        // Spec: WHATWG DOM Parsing §3 — the document's content type is the
+        // SupportedType it was parsed as.
+        self.push(document, DocumentMeta::xml(content_type))
     }
 
     fn create_html_document(&mut self, title: Option<&str>) -> Result<u64, DomHostError> {
@@ -1803,7 +1997,13 @@ impl DomHost for RuntimeDomHost {
         let (index, parent_slot) = unpack(parent);
         let (child_document, child_slot) = unpack(child);
         if child_document != index {
-            return Err(cross_document());
+            return Err(self.document_insert_error(
+                index,
+                parent_slot,
+                None,
+                child_document,
+                child_slot,
+            )?);
         }
         // Collected before the insertion: a fragment detaches its children as
         // it moves them, so the subtree is only readable now.
@@ -1835,6 +2035,9 @@ impl DomHost for RuntimeDomHost {
         self.clear_sheet_override(index, parent_slot);
         self.note_inserted_scripts(index, &scripts)?;
         self.note_inserted_stylesheet_links(index, &links)?;
+        if index == 0 {
+            self.ensure_frame_document(child_slot)?;
+        }
         Ok(())
     }
 
@@ -1846,19 +2049,37 @@ impl DomHost for RuntimeDomHost {
     ) -> Result<u64, DomHostError> {
         let (index, parent_slot) = unpack(parent);
         let (node_document, node_slot) = unpack(node);
-        if node_document != index {
-            return Err(cross_document());
-        }
         let child_slot = match child {
             Some(child) => {
                 let (child_document, slot) = unpack(child);
-                if child_document != index {
-                    return Err(cross_document());
+                if child_document != index || node_document != index {
+                    // The parent's document decides the rules; the error path
+                    // orders the parent-kind and reference-child checks before
+                    // the cross-document ones.
+                    return Err(self.document_insert_error(
+                        index,
+                        parent_slot,
+                        Some(slot),
+                        node_document,
+                        node_slot,
+                    )?);
                 }
                 Some(slot)
             }
             None => None,
         };
+        if node_document != index {
+            // Spec: WHATWG DOM §4.2.3 — a Document node is never adopted, and
+            // inserting one is invalid; the reference-child check (step 3) has to
+            // win first, so look at `child` before reporting the hierarchy error.
+            return Err(self.document_insert_error(
+                index,
+                parent_slot,
+                child_slot,
+                node_document,
+                node_slot,
+            )?);
+        }
         let (scripts, links) = self.read_at(index, |document| {
             Ok((
                 script_candidates(document, node_slot)?,
@@ -1887,6 +2108,9 @@ impl DomHost for RuntimeDomHost {
         self.clear_sheet_override(index, parent_slot);
         self.note_inserted_scripts(index, &scripts)?;
         self.note_inserted_stylesheet_links(index, &links)?;
+        if index == 0 {
+            self.ensure_frame_document(inserted)?;
+        }
         Ok(pack_in(index, inserted))
     }
 
@@ -1894,8 +2118,14 @@ impl DomHost for RuntimeDomHost {
         let (index, parent_slot) = unpack(parent);
         let (node_document, node_slot) = unpack(node);
         let (child_document, child_slot) = unpack(child);
-        if node_document != index || child_document != index {
-            return Err(cross_document());
+        if child_document != index || node_document != index {
+            return Err(self.document_insert_error(
+                index,
+                parent_slot,
+                Some(child_slot),
+                node_document,
+                node_slot,
+            )?);
         }
         let (scripts, links) = self.read_at(index, |document| {
             Ok((
@@ -1929,6 +2159,9 @@ impl DomHost for RuntimeDomHost {
         self.clear_sheet_override(index, parent_slot);
         self.note_inserted_scripts(index, &scripts)?;
         self.note_inserted_stylesheet_links(index, &links)?;
+        if index == 0 {
+            self.ensure_frame_document(node_slot)?;
+        }
         Ok(pack_in(index, replaced))
     }
 
@@ -2055,10 +2288,9 @@ impl DomHost for RuntimeDomHost {
 
     fn content_document(&mut self, element: u64) -> Result<Option<u64>, DomHostError> {
         let (index, slot) = unpack(element);
-        let connected = self.read_at(index, |document| document.is_connected(slot))?;
-        if !connected {
-            return Ok(None);
-        }
+        // Spec: WHATWG HTML §4.8.5 — the content document survives removal (it is
+        // only replaced or discarded by a later navigation), so a detached frame
+        // still reports it.
         let child_index = {
             let shared = self
                 .shared
@@ -2225,6 +2457,13 @@ impl DomHost for RuntimeDomHost {
     fn set_attribute(&mut self, handle: u64, name: &str, value: &str) -> Result<(), DomHostError> {
         let (index, slot) = unpack(handle);
         let (value_changed, layout_changed) = self.with_at_no_layout(index, |document| {
+            if document.node_type(slot) == Ok(PROCESSING_INSTRUCTION_NODE) {
+                let same =
+                    document.pi_attribute(slot, name).ok().flatten() == Some(value.to_owned());
+                document.pi_set_attribute(slot, name, value)?;
+                let connected = document.is_connected(slot)?;
+                return Ok((!same && connected, index == 0 && !same && connected));
+            }
             let same = document.attribute(slot, name).ok().flatten() == Some(value);
             document.set_attribute(slot, name, value)?;
             let connected = document.is_connected(slot)?;
@@ -2380,6 +2619,10 @@ impl DomHost for RuntimeDomHost {
     fn get_attribute(&mut self, handle: u64, name: &str) -> Result<Option<String>, DomHostError> {
         let (index, slot) = unpack(handle);
         self.read_at(index, |document| {
+            // A processing instruction answers from its pseudo-attributes.
+            if document.node_type(slot) == Ok(PROCESSING_INSTRUCTION_NODE) {
+                return document.pi_attribute(slot, name);
+            }
             document
                 .attribute(slot, name)
                 .map(|value| value.map(str::to_owned))
@@ -2436,6 +2679,12 @@ impl DomHost for RuntimeDomHost {
     fn remove_attribute(&mut self, handle: u64, name: &str) -> Result<(), DomHostError> {
         let (index, slot) = unpack(handle);
         let (existed_connected, changed) = self.with_at_no_layout(index, |document| {
+            if document.node_type(slot) == Ok(PROCESSING_INSTRUCTION_NODE) {
+                let existed = document.pi_has_attribute(slot, name).unwrap_or(false);
+                document.pi_remove_attribute(slot, name)?;
+                let is_conn = document.is_connected(slot)?;
+                return Ok((existed && is_conn, index == 0 && existed && is_conn));
+            }
             let existed = document.attribute(slot, name).ok().flatten().is_some();
             document.remove_attribute(slot, name)?;
             let is_conn = document.is_connected(slot)?;
@@ -2451,7 +2700,12 @@ impl DomHost for RuntimeDomHost {
 
     fn attribute_names(&mut self, handle: u64) -> Result<Vec<String>, DomHostError> {
         let (index, slot) = unpack(handle);
-        self.read_at(index, |document| document.attribute_names(slot))
+        self.read_at(index, |document| {
+            if document.node_type(slot) == Ok(PROCESSING_INSTRUCTION_NODE) {
+                return document.pi_attribute_names(slot);
+            }
+            document.attribute_names(slot)
+        })
     }
 
     fn attribute_names_ns(&mut self, handle: u64) -> Result<Vec<AttributeName>, DomHostError> {
@@ -2568,6 +2822,50 @@ impl DomHost for RuntimeDomHost {
         let (index, slot) = unpack(node);
         let created = self.with_at(index, |document| document.split_text(slot, offset))?;
         Ok(pack_in(index, created))
+    }
+
+    /// `CharacterData` replace-data, WHATWG DOM §4.10.
+    fn replace_data_range(
+        &mut self,
+        node: u64,
+        offset: u32,
+        count: u32,
+        data: &str,
+    ) -> Result<(), DomHostError> {
+        let (index, slot) = unpack(node);
+        self.with_at_no_layout(index, |document| {
+            document.replace_data(slot, offset, count, data)
+        })
+    }
+
+    /// `ParentNode.replaceChildren` core, WHATWG DOM §4.2.3 (`replace all`).
+    fn replace_all(&mut self, parent: u64, node: Option<u64>) -> Result<(), DomHostError> {
+        let (index, parent_slot) = unpack(parent);
+        let node_slot = node.map(|node| unpack(node).1);
+        let (scripts, links) = self.read_at(index, |document| {
+            Ok(match node_slot {
+                Some(node) => (
+                    script_candidates(document, node)?,
+                    stylesheet_link_candidates(document, node)?,
+                ),
+                None => (Vec::new(), Vec::new()),
+            })
+        })?;
+        self.with_at_no_layout(index, |document| {
+            document.replace_all(parent_slot, node_slot)
+        })?;
+        self.bump_primary_layout_epoch();
+        self.style.mark_dirty();
+        self.clear_sheet_override(index, parent_slot);
+        self.note_inserted_scripts(index, &scripts)?;
+        self.note_inserted_stylesheet_links(index, &links)?;
+        Ok(())
+    }
+
+    /// `Text.wholeText`, WHATWG DOM §4.11.
+    fn whole_text(&mut self, node: u64) -> Result<String, DomHostError> {
+        let (index, slot) = unpack(node);
+        self.read_at(index, |document| document.whole_text(slot))
     }
 
     fn normalize(&mut self, node: u64) -> Result<(), DomHostError> {
@@ -2906,9 +3204,10 @@ impl DomHost for RuntimeDomHost {
 
     fn range_start_container(&mut self, range: u64) -> Result<u64, DomHostError> {
         let (doc_index, live_id) = self.lookup_range(range)?;
+        let (start_doc, _) = self.lookup_range_documents(range)?;
         self.read_at(doc_index, |tree| {
             tree.range(live_id)
-                .map(|value| pack_in(doc_index, value.start().node))
+                .map(|value| pack_in(start_doc, value.start().node))
         })
     }
 
@@ -2921,9 +3220,10 @@ impl DomHost for RuntimeDomHost {
 
     fn range_end_container(&mut self, range: u64) -> Result<u64, DomHostError> {
         let (doc_index, live_id) = self.lookup_range(range)?;
+        let (_, end_doc) = self.lookup_range_documents(range)?;
         self.read_at(doc_index, |tree| {
             tree.range(live_id)
-                .map(|value| pack_in(doc_index, value.end().node))
+                .map(|value| pack_in(end_doc, value.end().node))
         })
     }
 
@@ -2948,15 +3248,11 @@ impl DomHost for RuntimeDomHost {
     }
 
     fn range_set_start(&mut self, range: u64, node: u64, offset: u32) -> Result<(), DomHostError> {
-        self.with_range_on_node(range, node, |tree, live_id, slot| {
-            tree.range_set_start(live_id, slot, offset)
-        })
+        self.range_set_endpoint(range, node, offset, true)
     }
 
     fn range_set_end(&mut self, range: u64, node: u64, offset: u32) -> Result<(), DomHostError> {
-        self.with_range_on_node(range, node, |tree, live_id, slot| {
-            tree.range_set_end(live_id, slot, offset)
-        })
+        self.range_set_endpoint(range, node, offset, false)
     }
 
     fn range_set_start_before(&mut self, range: u64, node: u64) -> Result<(), DomHostError> {
@@ -3145,8 +3441,16 @@ impl DomHost for RuntimeDomHost {
 
     fn range_clone(&mut self, range: u64) -> Result<u64, DomHostError> {
         let (doc_index, live_id) = self.lookup_range(range)?;
+        let (start_doc, end_doc) = self.lookup_range_documents(range)?;
         let cloned = self.with_at_no_layout(doc_index, |tree| tree.range_clone(live_id))?;
-        Ok(self.register_range(doc_index, cloned))
+        let handle = self.register_range(doc_index, cloned);
+        // The copy inherited the source's endpoints, so it inherits the
+        // documents that validate them.
+        if let Some(entry) = self.ranges.get_mut(&handle) {
+            entry.2 = start_doc;
+            entry.3 = end_doc;
+        }
+        Ok(handle)
     }
 
     fn range_detach(&mut self, range: u64) -> Result<(), DomHostError> {
@@ -3286,34 +3590,38 @@ impl DomHost for RuntimeDomHost {
 
     fn selection_anchor(&mut self) -> Result<Option<SelectionPoint>, DomHostError> {
         let backwards = self.selection_backwards;
-        self.read(|document| {
-            Ok(document.selection().range().map(|range| {
-                let point = if backwards {
-                    range.end()
-                } else {
-                    range.start()
-                };
-                SelectionPoint {
-                    node: pack(point.node),
-                    offset: point.offset,
-                }
+        let Some((index, id, _)) = self.selection_live else {
+            return Ok(None);
+        };
+        self.read_at(index, |document| {
+            let range = document.range(id)?;
+            let point = if backwards {
+                range.end()
+            } else {
+                range.start()
+            };
+            Ok(Some(SelectionPoint {
+                node: pack_in(index, point.node),
+                offset: point.offset,
             }))
         })
     }
 
     fn selection_focus(&mut self) -> Result<Option<SelectionPoint>, DomHostError> {
         let backwards = self.selection_backwards;
-        self.read(|document| {
-            Ok(document.selection().range().map(|range| {
-                let point = if backwards {
-                    range.start()
-                } else {
-                    range.end()
-                };
-                SelectionPoint {
-                    node: pack(point.node),
-                    offset: point.offset,
-                }
+        let Some((index, id, _)) = self.selection_live else {
+            return Ok(None);
+        };
+        self.read_at(index, |document| {
+            let range = document.range(id)?;
+            let point = if backwards {
+                range.start()
+            } else {
+                range.end()
+            };
+            Ok(Some(SelectionPoint {
+                node: pack_in(index, point.node),
+                offset: point.offset,
             }))
         })
     }
@@ -3321,19 +3629,21 @@ impl DomHost for RuntimeDomHost {
     fn selection_range(
         &mut self,
     ) -> Result<Option<(SelectionPoint, SelectionPoint)>, DomHostError> {
-        self.read(|document| {
-            Ok(document.selection().range().map(|range| {
-                (
-                    SelectionPoint {
-                        node: pack(range.start().node),
-                        offset: range.start().offset,
-                    },
-                    SelectionPoint {
-                        node: pack(range.end().node),
-                        offset: range.end().offset,
-                    },
-                )
-            }))
+        let Some((index, id, _)) = self.selection_live else {
+            return Ok(None);
+        };
+        self.read_at(index, |document| {
+            let range = document.range(id)?;
+            Ok(Some((
+                SelectionPoint {
+                    node: pack_in(index, range.start().node),
+                    offset: range.start().offset,
+                },
+                SelectionPoint {
+                    node: pack_in(index, range.end().node),
+                    offset: range.end().offset,
+                },
+            )))
         })
     }
 
@@ -3346,26 +3656,77 @@ impl DomHost for RuntimeDomHost {
         anchor: SelectionPoint,
         focus: SelectionPoint,
     ) -> Result<(), DomHostError> {
-        let anchor_node = slot_of(anchor.node);
-        let focus_node = slot_of(focus.node);
-        let ordered = self.with_no_layout(|document| {
-            document.set_selection(anchor_node, anchor.offset, focus_node, focus.offset)?;
-            Ok(document.selection().range())
+        let (anchor_doc, anchor_node) = unpack(anchor.node);
+        let (focus_doc, focus_node) = unpack(focus.node);
+        // Each point is validated in the document that owns it: a selection may
+        // span trees (`Selection.addRange` of another document's range).
+        let anchor_point = self.read_at(anchor_doc, |document| {
+            document.validate_boundary_point(anchor_node, anchor.offset)
         })?;
-        // Selection API §Definition: the anchor is the range's end only when the
-        // focus precedes it. A collapsed selection is directionless, which this
-        // model reports as forward.
-        self.selection_backwards = ordered.is_some_and(|range| {
-            !(range.start().node == anchor_node && range.start().offset == anchor.offset)
-        });
+        let focus_point = self.read_at(focus_doc, |document| {
+            document.validate_boundary_point(focus_node, focus.offset)
+        })?;
+        // Selection API §Definition: the anchor is the range's end when the focus
+        // precedes it. Points in different documents have no relative position, so
+        // document order decides; a collapsed selection reports forward.
+        let focus_precedes = if anchor_doc == focus_doc {
+            self.read_at(anchor_doc, |document| {
+                document.compare_boundary_points(focus_point, anchor_point)
+            })? == ae_dom::PointOrder::Before
+        } else {
+            focus_doc < anchor_doc
+        };
+        // The selection is stored as a live range in the document holding its
+        // points, so mutation bookkeeping updates it and `getRangeAt()` can hand
+        // back a live view (`Selection` is a live range in the spec).
+        let owner = if anchor_doc == focus_doc {
+            anchor_doc
+        } else {
+            0
+        };
+        let (start, end) = if focus_precedes {
+            (focus_point, anchor_point)
+        } else {
+            (anchor_point, focus_point)
+        };
+        self.release_selection()?;
+        let id = self.with_at_no_layout(owner, |document| {
+            document.create_range(start.node, start.offset, end.node, end.offset)
+        })?;
+        let handle = self.register_range(owner, id);
+        if let Some(entry) = self.ranges.get_mut(&handle) {
+            entry.2 = if start.node == anchor_node {
+                owner
+            } else {
+                anchor_doc
+            };
+            entry.3 = if end.node == anchor_node {
+                owner
+            } else {
+                focus_doc
+            };
+        }
+        self.selection_live = Some((owner, id, handle));
+        self.selection_backwards = focus_precedes;
+        Ok(())
+    }
+
+    /// The opaque handle of the selection's live range, for `getRangeAt`.
+    fn selection_range_handle(&mut self) -> Result<Option<u64>, DomHostError> {
+        Ok(self.selection_live.map(|(_, _, handle)| handle))
+    }
+
+    /// Releases the selection's live range, if any.
+    fn release_selection(&mut self) -> Result<(), DomHostError> {
+        if let Some((index, id, handle)) = self.selection_live.take() {
+            self.with_at_no_layout(index, |document| document.release_range(id))?;
+            self.ranges.remove(&handle);
+        }
         Ok(())
     }
 
     fn clear_selection(&mut self) -> Result<(), DomHostError> {
-        self.with_no_layout(|document| {
-            document.clear_selection();
-            Ok(())
-        })?;
+        self.release_selection()?;
         self.selection_backwards = false;
         Ok(())
     }
@@ -3843,7 +4204,11 @@ impl DomHost for RuntimeDomHost {
             let resample = self.resample_time_for_layout(document);
             let boxes =
                 hit_test::boxes_in(&cached.0, &cached.1, viewport, document, slot, resample)?;
-            Ok(hit_test::union_border_boxes(&boxes))
+            let mut rect = hit_test::union_border_boxes(&boxes);
+            let (scroll_x, scroll_y) = document.scroll_offset();
+            rect.x -= f64::from(scroll_x);
+            rect.y -= f64::from(scroll_y);
+            Ok(rect)
         })
     }
 
@@ -3957,6 +4322,7 @@ impl DomHost for RuntimeDomHost {
             shared.doc_epoch,
             shared.paint_epoch,
             self.style.epoch(),
+            self.mutation_serial.get(),
             (u64::from(scroll.0.cast_unsigned()) << 32) | u64::from(scroll.1.cast_unsigned()),
         ])
     }
@@ -4135,7 +4501,7 @@ impl DomHost for RuntimeDomHost {
         let hit = self.read_host_at(0, |doc| {
             let cached = self.cached_layout(doc, &overrides, &adopted)?;
             Ok(hit_test::unretargeted_element_from_point_in(
-                &cached.0, &cached.1, viewport, x, y,
+                &cached.0, &cached.1, viewport, doc, x, y,
             ))
         })?;
         let moved = self.with_at_no_layout(0, |doc| {

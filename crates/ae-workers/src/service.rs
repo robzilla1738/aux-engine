@@ -1,21 +1,34 @@
-//! Service worker registration, claim, and fetch interception.
+//! Service worker registration, lifecycle, claim, messaging, and fetch
+//! interception.
+//!
+//! Spec: WHATWG Service Workers §4.2 (registration lifecycle: installed,
+//! activating, activated, redundant), §4.4 (`skipWaiting`, `clients.claim`),
+//! §4.5 (`unregister`), §6.4 (`Client.postMessage`), and §5.2
+//! (`Cache`/fetch interception).
 //!
 //! `claim` marks clients that already exist and whose URL is inside the scope.
 //! A client added later stays unclaimed until the next `claim`. Interception
 //! returns a recorded response only for a claimed client and an exact method
 //! and URL inside the scope.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+
+use ae_storage::{Graph, NodeId};
 
 use crate::error::WorkerError;
+use crate::message::{decode_clone, encode_clone};
 
 /// Lifecycle of one registration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServiceState {
-    /// Installed, not yet allowed to claim clients.
+    /// Installed/waiting, not yet allowed to claim clients.
     Installed,
-    /// Allowed to claim and intercept.
+    /// Activation started and waiting for activation to finish.
+    Activating,
+    /// Allowed to claim, intercept, and message clients.
     Activated,
+    /// Unregistered; it can no longer claim, intercept, or receive messages.
+    Redundant,
 }
 
 /// Response bytes recorded for one exact request.
@@ -41,6 +54,8 @@ pub struct ServiceWorker {
     next_id: u64,
     clients: BTreeMap<u64, Client>,
     routes: BTreeMap<(String, String), RecordedResponse>,
+    worker_inbox: VecDeque<(u64, Vec<u8>)>,
+    client_inboxes: BTreeMap<u64, VecDeque<Vec<u8>>>,
 }
 
 impl ServiceWorker {
@@ -61,6 +76,8 @@ impl ServiceWorker {
             next_id: 1,
             clients: BTreeMap::new(),
             routes: BTreeMap::new(),
+            worker_inbox: VecDeque::new(),
+            client_inboxes: BTreeMap::new(),
         })
     }
 
@@ -78,9 +95,77 @@ impl ServiceWorker {
 
     /// Moves an installed worker to [`ServiceState::Activated`].
     ///
-    /// Calling this again leaves the worker activated.
+    /// Calling this again leaves an active worker activated. A redundant
+    /// worker stays redundant.
     pub const fn activate(&mut self) {
-        self.state = ServiceState::Activated;
+        if !matches!(self.state, ServiceState::Redundant) {
+            self.state = ServiceState::Activated;
+        }
+    }
+
+    /// Starts activation (`install`/`activate` event steps).
+    ///
+    /// Spec: WHATWG Service Workers §4.2.3 (Activate algorithm).
+    ///
+    /// # Errors
+    /// Returns [`WorkerError::Redundant`] after unregistration or
+    /// [`WorkerError::WrongState`] when the worker is not installed.
+    pub const fn start_activating(&mut self) -> Result<(), WorkerError> {
+        match self.state {
+            ServiceState::Installed => {
+                self.state = ServiceState::Activating;
+                Ok(())
+            }
+            ServiceState::Redundant => Err(WorkerError::Redundant),
+            _ => Err(WorkerError::WrongState),
+        }
+    }
+
+    /// Completes activation from [`ServiceState::Activating`].
+    ///
+    /// # Errors
+    /// Returns [`WorkerError::Redundant`] or [`WorkerError::WrongState`].
+    pub const fn finish_activate(&mut self) -> Result<(), WorkerError> {
+        match self.state {
+            ServiceState::Activating => {
+                self.state = ServiceState::Activated;
+                Ok(())
+            }
+            ServiceState::Redundant => Err(WorkerError::Redundant),
+            _ => Err(WorkerError::WrongState),
+        }
+    }
+
+    /// `skipWaiting()`: activates a waiting worker without waiting for old
+    /// clients to leave.
+    ///
+    /// Spec: WHATWG Service Workers §4.4.1 (`skipWaiting`).
+    ///
+    /// # Errors
+    /// Returns [`WorkerError::Redundant`] or [`WorkerError::WrongState`].
+    pub const fn skip_waiting(&mut self) -> Result<(), WorkerError> {
+        match self.state {
+            ServiceState::Installed | ServiceState::Activating => {
+                self.state = ServiceState::Activated;
+                Ok(())
+            }
+            ServiceState::Redundant => Err(WorkerError::Redundant),
+            ServiceState::Activated => Err(WorkerError::WrongState),
+        }
+    }
+
+    /// Unregisters the worker and moves it to [`ServiceState::Redundant`],
+    /// dropping routes and queued messages.
+    ///
+    /// Spec: WHATWG Service Workers §4.5 (`unregister`).
+    pub fn unregister(&mut self) {
+        self.state = ServiceState::Redundant;
+        self.routes.clear();
+        self.client_inboxes.clear();
+        self.worker_inbox.clear();
+        for client in self.clients.values_mut() {
+            client.claimed = false;
+        }
     }
 
     /// Adds an unclaimed client. Claim does not apply to clients added later
@@ -121,6 +206,9 @@ impl ServiceWorker {
     /// # Errors
     /// Returns [`WorkerError::NotActivated`] before [`Self::activate`].
     pub fn claim(&mut self) -> Result<Vec<u64>, WorkerError> {
+        if self.state == ServiceState::Redundant {
+            return Err(WorkerError::Redundant);
+        }
         if self.state != ServiceState::Activated {
             return Err(WorkerError::NotActivated);
         }
@@ -132,6 +220,106 @@ impl ServiceWorker {
             }
         }
         Ok(claimed)
+    }
+
+    /// Structured-clones a client message onto the service worker inbox.
+    ///
+    /// Spec: WHATWG Service Workers §6.4 (`Client.postMessage`) and HTML §9.5.
+    ///
+    /// # Errors
+    /// Returns [`WorkerError::Redundant`], [`WorkerError::NotActivated`],
+    /// [`WorkerError::UnknownClient`] for an absent or unclaimed client, or
+    /// [`WorkerError::DataClone`].
+    pub fn post_message_to_worker(
+        &mut self,
+        client: u64,
+        source: &mut Graph,
+        root: NodeId,
+        transfer: &[NodeId],
+    ) -> Result<(), WorkerError> {
+        if self.state == ServiceState::Redundant {
+            return Err(WorkerError::Redundant);
+        }
+        if self.state != ServiceState::Activated {
+            return Err(WorkerError::NotActivated);
+        }
+        let Some(record) = self.clients.get(&client) else {
+            return Err(WorkerError::UnknownClient);
+        };
+        if !record.claimed || !in_scope(&self.scope, &record.url) {
+            return Err(WorkerError::UnknownClient);
+        }
+        let bytes = encode_clone(source, root, transfer)?;
+        self.worker_inbox.push_back((client, bytes));
+        Ok(())
+    }
+
+    /// Deserializes the next cloned message for the service worker.
+    ///
+    /// # Errors
+    /// Returns [`WorkerError::DataClone`] when the queued bytes are not a
+    /// structured-clone record.
+    pub fn recv_worker_message(&mut self) -> Result<Option<(u64, Graph, NodeId)>, WorkerError> {
+        match self.worker_inbox.pop_front() {
+            Some((client, bytes)) => {
+                let (graph, root) = decode_clone(&bytes)?;
+                Ok(Some((client, graph, root)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Structured-clones a message from the service worker to a claimed client.
+    ///
+    /// Spec: WHATWG Service Workers §6.4 (`Client.postMessage`).
+    ///
+    /// # Errors
+    /// Returns [`WorkerError::Redundant`], [`WorkerError::NotActivated`],
+    /// [`WorkerError::UnknownClient`] for an absent or unclaimed client, or
+    /// [`WorkerError::DataClone`].
+    pub fn post_message_to_client(
+        &mut self,
+        client: u64,
+        source: &mut Graph,
+        root: NodeId,
+        transfer: &[NodeId],
+    ) -> Result<(), WorkerError> {
+        if self.state == ServiceState::Redundant {
+            return Err(WorkerError::Redundant);
+        }
+        if self.state != ServiceState::Activated {
+            return Err(WorkerError::NotActivated);
+        }
+        let Some(record) = self.clients.get(&client) else {
+            return Err(WorkerError::UnknownClient);
+        };
+        if !record.claimed || !in_scope(&self.scope, &record.url) {
+            return Err(WorkerError::UnknownClient);
+        }
+        let bytes = encode_clone(source, root, transfer)?;
+        let queue = self.client_inboxes.entry(client).or_default();
+        queue.push_back(bytes);
+        Ok(())
+    }
+
+    /// Deserializes the next cloned message for `client`.
+    ///
+    /// # Errors
+    /// Returns [`WorkerError::UnknownClient`] or [`WorkerError::DataClone`].
+    pub fn recv_client_message(
+        &mut self,
+        client: u64,
+    ) -> Result<Option<(Graph, NodeId)>, WorkerError> {
+        if !self.clients.contains_key(&client) {
+            return Err(WorkerError::UnknownClient);
+        }
+        let Some(queue) = self.client_inboxes.get_mut(&client) else {
+            return Ok(None);
+        };
+        match queue.pop_front() {
+            Some(bytes) => decode_clone(&bytes).map(Some),
+            None => Ok(None),
+        }
     }
 
     /// Records `response` for an exact method and URL, replacing a previous one.
@@ -173,7 +361,11 @@ impl ServiceWorker {
             .clients
             .get(&client)
             .ok_or(WorkerError::UnknownClient)?;
-        if !client.claimed || !in_scope(&self.scope, &client.url) || !in_scope(&self.scope, url) {
+        if self.state != ServiceState::Activated
+            || !client.claimed
+            || !in_scope(&self.scope, &client.url)
+            || !in_scope(&self.scope, url)
+        {
             return Ok(None);
         }
         Ok(self
@@ -258,6 +450,95 @@ mod tests {
             .intercept(page, "GET", "https://example.test/app/index.html")?
             .ok_or(WorkerError::UnknownClient)?;
         assert_eq!(still.body, b"ok");
+        Ok(())
+    }
+
+    #[test]
+    fn lifecycle_messaging_transfer_and_unregister_follow_service_worker_steps()
+    -> Result<(), WorkerError> {
+        use ae_storage::{Graph, ValueNode};
+
+        let mut worker = ServiceWorker::new("https://example.test/app/")?;
+        assert!(matches!(
+            worker.finish_activate(),
+            Err(WorkerError::WrongState)
+        ));
+        worker.start_activating()?;
+        assert_eq!(worker.state(), ServiceState::Activating);
+        assert!(matches!(
+            worker.start_activating(),
+            Err(WorkerError::WrongState)
+        ));
+        worker.finish_activate()?;
+        assert_eq!(worker.state(), ServiceState::Activated);
+        let page = worker.add_client("https://example.test/app/index.html")?;
+        assert_eq!(worker.claim()?, vec![page]);
+
+        let mut graph = Graph::new();
+        let buffer = graph.push(ValueNode::ArrayBuffer {
+            bytes: b"hello".to_vec(),
+            detached: false,
+        });
+        worker.post_message_to_worker(page, &mut graph, buffer, &[buffer])?;
+        assert_eq!(
+            graph.get(buffer),
+            Some(&ValueNode::ArrayBuffer {
+                bytes: Vec::new(),
+                detached: true,
+            })
+        );
+        let (sender, received, root) = worker
+            .recv_worker_message()?
+            .ok_or(WorkerError::UnknownClient)?;
+        assert_eq!(sender, page);
+        assert_eq!(
+            received.get(root),
+            Some(&ValueNode::ArrayBuffer {
+                bytes: b"hello".to_vec(),
+                detached: false,
+            })
+        );
+
+        let mut reply = Graph::new();
+        let buffer = reply.push(ValueNode::ArrayBuffer {
+            bytes: b"world".to_vec(),
+            detached: false,
+        });
+        worker.post_message_to_client(page, &mut reply, buffer, &[buffer])?;
+        let (received, root) = worker
+            .recv_client_message(page)?
+            .ok_or(WorkerError::UnknownClient)?;
+        assert_eq!(
+            received.get(root),
+            Some(&ValueNode::ArrayBuffer {
+                bytes: b"world".to_vec(),
+                detached: false,
+            })
+        );
+
+        let late = worker.add_client("https://example.test/app/late.html")?;
+        let mut small = Graph::new();
+        let root = small.push(ValueNode::Boolean(true));
+        assert!(matches!(
+            worker.post_message_to_worker(late, &mut small, root, &[]),
+            Err(WorkerError::UnknownClient)
+        ));
+
+        worker.unregister();
+        assert_eq!(worker.state(), ServiceState::Redundant);
+        assert!(matches!(worker.claim(), Err(WorkerError::Redundant)));
+        assert!(matches!(
+            worker.start_activating(),
+            Err(WorkerError::Redundant)
+        ));
+        assert!(
+            worker
+                .intercept(page, "GET", "https://example.test/app/index.html")?
+                .is_none()
+        );
+        let mut skipped = ServiceWorker::new("https://example.test/")?;
+        skipped.skip_waiting()?;
+        assert_eq!(skipped.state(), ServiceState::Activated);
         Ok(())
     }
 }

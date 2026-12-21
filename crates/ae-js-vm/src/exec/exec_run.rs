@@ -939,8 +939,19 @@ impl<'gc> Interp<'gc> {
                 return Ok(());
             }
             self.charge_step()?;
-            if self.jit_try_enter()? {
-                continue;
+            // A compiled region raises its exceptions from inside the entry
+            // gate, so they take the same path a thrown opcode does: the
+            // driver records the value and unwinds, which is what lets an
+            // enclosing `try` in the *interpreter* still catch it.
+            match self.jit_try_enter() {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(Fail::Throw(value)) => {
+                    self.exception = Some(value);
+                    self.raise()?;
+                    continue;
+                }
+                Err(fail) => return Err(fail),
             }
             match self.step() {
                 Ok(()) => {}
@@ -1392,9 +1403,15 @@ impl<'gc> Interp<'gc> {
                 }
                 let key_val = self.read_reg(key)?;
                 let value = self.read_reg(src)?;
+                // The index fast path writes the backing store directly, which
+                // throws on an immutable buffer. An immutable view must instead
+                // take `[[Set]]`, whose step 1.a.ii returns *false* without
+                // converting: sloppy code then continues silently and strict
+                // code throws from `set` (ECMA-262 §10.4.5.5, §13.15.1).
                 if let Some(cell) = obj.cell
                     && let Some(idx) = fast_u32_index(key_val.bits)
                     && self.scope.get(cell).map_err(fail_gc)?.kind == crate::cell::KIND_TYPED_ARRAY
+                    && !self.typed_array_immutable(cell)?
                 {
                     return self.typed_array_set_u32(cell, idx, value);
                 }

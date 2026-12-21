@@ -1,0 +1,632 @@
+{
+  "directories": {
+    ".": {
+      "error": 0,
+      "fail": 5,
+      "files": 12,
+      "pass": 50,
+      "subtests": 55,
+      "unsupported": 0
+    }
+  },
+  "files": [
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 2,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "HTMLCollection-as-prototype.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "HTMLCollection as a prototype should not allow getting .length on the base object",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "HTMLCollection as a prototype and setting own properties",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 4,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "HTMLCollection-delete.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Loose id",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Strict id",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Loose name",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Strict name",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 5,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "common/gc.js",
+          "status": "LOADED",
+          "url": "/common/gc.js"
+        }
+      ],
+      "notes": [],
+      "path": "HTMLCollection-detached-root-gc.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: collection is still live: expected 3 but got 2",
+          "name": "getElementsByTagName()",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: collection is still live: expected 3 but got 2",
+          "name": "getElementsByTagNameNS()",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: collection is still live: expected 4 but got 3",
+          "name": "getElementsByClassName()",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: collection is still live: expected 4 but got 3",
+          "name": "getElementsByTagName() rooted at a descendant",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: collection is still live: expected 4 but got 3",
+          "name": "children",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 7,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "HTMLCollection-empty-name.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Empty string as a name for Document.getElementsByTagName",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Empty string as a name for Element.getElementsByTagName",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Empty string as a name for Document.getElementsByTagNameNS",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Empty string as a name for Element.getElementsByTagNameNS",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Empty string as a name for Document.getElementsByClassName",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Empty string as a name for Element.getElementsByClassName",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Empty string as a name for Element.children",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 6,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "HTMLCollection-iterator.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "HTMLCollection has length method.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "HTMLCollection does not have iterable's values method.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "HTMLCollection does not have iterable's entries method.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "HTMLCollection does not have iterable's forEach method.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "HTMLCollection has Symbol.iterator.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "HTMLCollection is iterable via for-of loop.",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 2,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "HTMLCollection-live-item-removal.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "getElementsByClassName collection should update live when removing item(0)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "document.body.getElementsByClassName collection should update live when removing item(0)",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 8,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "HTMLCollection-own-props.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Setting non-array index while named property exists (loose)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Setting non-array index while named property exists (strict)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Setting non-array index while named property doesn't exist (loose)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Setting non-array index while named property doesn't exist (strict)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Setting array index while indexed property exists (loose)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Setting array index while indexed property exists (strict)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Setting array index while indexed property doesn't exist (loose)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Setting array index while indexed property doesn't exist (strict)",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 7,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "HTMLCollection-supported-property-indices.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Handling of property names that look like negative integers",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Handling of property names that look like small nonnegative integers",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Handling of property names that look like integers around 2^31",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Handling of property names that look like integers around 2^32",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Trying to set an expando that would shadow an already-existing indexed property",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Trying to set an expando with an indexed property name past the end of the list",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Trying to delete an indexed property name should never work",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 6,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "HTMLCollection-supported-property-names.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Object.getOwnPropertyNames on HTMLCollection",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Object.getOwnPropertyNames on HTMLCollection with non-HTML namespace",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Object.getOwnPropertyNames on HTMLCollection with expando object",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Trying to set an expando that would shadow an already-existing named property",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Trying to set an expando that shadows a named property that gets added later",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Trying to set a non-configurable expando that shadows a named property that gets added later",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "childnodes-messagechannel-crash.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 5,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "domstringmap-supported-property-names.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Object.getOwnPropertyNames on DOMStringMap, empty data attribute",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Object.getOwnPropertyNames on DOMStringMap, data attribute trailing hyphen",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Object.getOwnPropertyNames on DOMStringMap, multiple data attributes",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Object.getOwnPropertyNames on DOMStringMap, attribute set on dataset in JS",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Object.getOwnPropertyNames on DOMStringMap, attribute set on element in JS",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 3,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "namednodemap-supported-property-names.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Object.getOwnPropertyNames on NamedNodeMap",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Object.getOwnPropertyNames on NamedNodeMap of input",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Object.getOwnPropertyNames on NamedNodeMap after attribute removal",
+          "status": "PASS"
+        }
+      ]
+    }
+  ],
+  "filter": null,
+  "harness": "aux-engine/wpt-dom-testharness",
+  "limit": null,
+  "missing_apis": [],
+  "schema": 1,
+  "tests": ".corpora/wpt/dom/collections",
+  "totals": {
+    "error": 0,
+    "fail": 5,
+    "files_executed": 12,
+    "files_selected": 12,
+    "files_with_subtests": 11,
+    "pass": 50,
+    "skipped_by_extension": 2,
+    "subtests": 55,
+    "unresolved_unsupported": 0,
+    "unsupported": 0
+  }
+}

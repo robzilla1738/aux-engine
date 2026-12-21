@@ -80,7 +80,8 @@ impl<'gc> Interp<'gc> {
         let handle = match mime.as_str() {
             "text/html" => self.dom_host_call(|host| host.parse_html_document(&text))?,
             "text/xml" | "application/xml" | "application/xhtml+xml" | "image/svg+xml" => {
-                self.dom_host_call(|host| host.parse_xml_document(&text))?
+                let content_type = mime.clone();
+                self.dom_host_call(|host| host.parse_xml_document(&text, &content_type))?
             }
             _ => {
                 return Err(self.type_error(&format!(

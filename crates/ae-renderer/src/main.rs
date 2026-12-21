@@ -271,7 +271,7 @@ struct State {
     views: HashMap<ViewId, Page>,
     /// Frame rings, kept across documents so a navigation does not re-map one.
     rings: HashMap<ViewId, ae_ipc::shm::Ring>,
-    running: Option<TaskId>,
+    running: Option<(TaskId, u64)>,
 }
 
 impl State {
@@ -310,6 +310,7 @@ impl State {
                         wire,
                         &RendererToKernel::Error {
                             code: ErrorCode::TooManyViews,
+                            request: 0,
                             detail: format!("{MAX_LIVE_VIEWS} views in use"),
                         },
                     )?;
@@ -325,6 +326,7 @@ impl State {
                                 wire,
                                 &RendererToKernel::Error {
                                     code: err.code,
+                                    request: 0,
                                     detail: err.detail,
                                 },
                             )?;
@@ -336,6 +338,7 @@ impl State {
                 view,
                 nav,
                 task,
+                request,
                 url,
                 html,
                 scroll_x,
@@ -346,7 +349,7 @@ impl State {
                     return Self::fail_view(channel, wire, ErrorCode::UnknownView, view);
                 };
                 let (width, height, scale) = blank.geometry();
-                self.running = Some(task);
+                self.running = Some((task, request));
                 let mut pump = Pump::new(channel, queue, wire, task);
                 let started = Instant::now();
                 let parsed = Page::load(
@@ -367,7 +370,14 @@ impl State {
                     if let Ok((page, _)) = parsed {
                         self.views.insert(view, page);
                     }
-                    send(channel, wire, &RendererToKernel::Cancelled { task })?;
+                    send(
+                        channel,
+                        wire,
+                        &RendererToKernel::Cancelled {
+                            task,
+                            request: self.running.map_or(0, |(_, request)| request),
+                        },
+                    )?;
                     return Ok(None);
                 }
                 match parsed {
@@ -379,6 +389,7 @@ impl State {
                             &RendererToKernel::DocLoaded {
                                 view,
                                 nav,
+                                request,
                                 dom_mutations: report.dom_mutations,
                                 script_errors: page.script_error_count(),
                                 elapsed_us: report.elapsed_us,
@@ -394,6 +405,7 @@ impl State {
                             wire,
                             &RendererToKernel::Error {
                                 code: err.code,
+                                request,
                                 detail: format!("{} [{url}]", err.detail),
                             },
                         )?;
@@ -404,7 +416,7 @@ impl State {
                 let Some(page) = self.views.get_mut(&view) else {
                     return Self::fail_view(channel, wire, ErrorCode::UnknownView, view);
                 };
-                self.running = Some(task);
+                self.running = Some((task, 0));
                 let mut pump = Pump::new(channel, queue, wire, task);
                 let result = page.tick(now_ms);
                 let cancelled = pump.settle()?;
@@ -413,7 +425,14 @@ impl State {
                     return Ok(None);
                 };
                 if cancelled {
-                    send(channel, wire, &RendererToKernel::Cancelled { task })?;
+                    send(
+                        channel,
+                        wire,
+                        &RendererToKernel::Cancelled {
+                            task,
+                            request: self.running.map_or(0, |(_, request)| request),
+                        },
+                    )?;
                     return Ok(None);
                 }
                 match result {
@@ -440,13 +459,20 @@ impl State {
                             wire,
                             &RendererToKernel::Error {
                                 code: err.code,
+                                request: 0,
                                 detail: err.detail,
                             },
                         )?;
                     }
                 }
             }
-            KernelToRenderer::Scroll { view, x, y } => {
+            KernelToRenderer::Scroll {
+                view,
+                request,
+                x,
+                y,
+            } => {
+                let _ = request;
                 let Some(page) = self.views.get_mut(&view) else {
                     return Self::fail_view(channel, wire, ErrorCode::UnknownView, view);
                 };
@@ -461,6 +487,7 @@ impl State {
                             wire,
                             &RendererToKernel::Error {
                                 code: err.code,
+                                request: 0,
                                 detail: err.detail,
                             },
                         )?;
@@ -487,6 +514,7 @@ impl State {
                             wire,
                             &RendererToKernel::Error {
                                 code: err.code,
+                                request: 0,
                                 detail: err.detail,
                             },
                         )?;
@@ -495,7 +523,11 @@ impl State {
             }
             KernelToRenderer::Cancel { task } => {
                 // Arriving between tasks: it cancels nothing, but stays observable.
-                send(channel, wire, &RendererToKernel::Cancelled { task })?;
+                send(
+                    channel,
+                    wire,
+                    &RendererToKernel::Cancelled { task, request: 0 },
+                )?;
             }
             KernelToRenderer::Ping { nonce } => {
                 send(channel, wire, &RendererToKernel::Pong { nonce })?;
@@ -505,9 +537,10 @@ impl State {
                 view,
                 nav,
                 task,
+                request,
                 expr,
             } => {
-                let Some(page) = self.page_at(channel, wire, view, nav)? else {
+                let Some(page) = self.page_at(channel, wire, view, nav, request)? else {
                     return Ok(None);
                 };
                 match page.mutate(&expr) {
@@ -520,6 +553,7 @@ impl State {
                                 view,
                                 nav,
                                 task,
+                                request,
                                 dom_mutations: mutations,
                                 painted,
                                 value,
@@ -535,14 +569,21 @@ impl State {
                             wire,
                             &RendererToKernel::Error {
                                 code: err.code,
+                                request: 0,
                                 detail: err.detail,
                             },
                         )?;
                     }
                 }
             }
-            KernelToRenderer::HitTest { view, nav, x, y } => {
-                let Some(page) = self.page_at(channel, wire, view, nav)? else {
+            KernelToRenderer::HitTest {
+                view,
+                nav,
+                request,
+                x,
+                y,
+            } => {
+                let Some(page) = self.page_at(channel, wire, view, nav, request)? else {
                     return Ok(None);
                 };
                 match page.hit_test(x, y) {
@@ -575,6 +616,7 @@ impl State {
                             &RendererToKernel::HitTestDone {
                                 view,
                                 nav,
+                                request,
                                 found,
                                 tag,
                                 dom_id,
@@ -592,14 +634,15 @@ impl State {
                             wire,
                             &RendererToKernel::Error {
                                 code: err.code,
+                                request: 0,
                                 detail: err.detail,
                             },
                         )?;
                     }
                 }
             }
-            KernelToRenderer::Focusables { view, nav } => {
-                let Some(page) = self.page_at(channel, wire, view, nav)? else {
+            KernelToRenderer::Focusables { view, nav, request } => {
+                let Some(page) = self.page_at(channel, wire, view, nav, request)? else {
                     return Ok(None);
                 };
                 match page.focusables() {
@@ -607,7 +650,12 @@ impl State {
                         send(
                             channel,
                             wire,
-                            &RendererToKernel::FocusablesDone { view, nav, stops },
+                            &RendererToKernel::FocusablesDone {
+                                view,
+                                nav,
+                                request,
+                                stops,
+                            },
                         )?;
                     }
                     Err(err) => {
@@ -616,14 +664,15 @@ impl State {
                             wire,
                             &RendererToKernel::Error {
                                 code: err.code,
+                                request: 0,
                                 detail: err.detail,
                             },
                         )?;
                     }
                 }
             }
-            KernelToRenderer::VisibleText { view, nav } => {
-                let Some(page) = self.page_at(channel, wire, view, nav)? else {
+            KernelToRenderer::VisibleText { view, nav, request } => {
+                let Some(page) = self.page_at(channel, wire, view, nav, request)? else {
                     return Ok(None);
                 };
                 match page.visible_text() {
@@ -631,7 +680,12 @@ impl State {
                         send(
                             channel,
                             wire,
-                            &RendererToKernel::VisibleTextDone { view, nav, text },
+                            &RendererToKernel::VisibleTextDone {
+                                view,
+                                nav,
+                                request,
+                                text,
+                            },
                         )?;
                     }
                     Err(err) => {
@@ -640,6 +694,7 @@ impl State {
                             wire,
                             &RendererToKernel::Error {
                                 code: err.code,
+                                request: 0,
                                 detail: err.detail,
                             },
                         )?;
@@ -649,6 +704,7 @@ impl State {
             KernelToRenderer::Pointer {
                 view,
                 nav,
+                request,
                 pointer,
                 x,
                 y,
@@ -659,7 +715,7 @@ impl State {
                 modifiers,
             } => {
                 let _ = modifiers;
-                let Some(page) = self.page_at(channel, wire, view, nav)? else {
+                let Some(page) = self.page_at(channel, wire, view, nav, request)? else {
                     return Ok(None);
                 };
                 match page.pointer(pointer, x, y, dx, dy, button, click_count) {
@@ -670,6 +726,7 @@ impl State {
                             &RendererToKernel::InputDone {
                                 view,
                                 nav,
+                                request,
                                 changed: changed > 0,
                                 painted: changed > 0,
                             },
@@ -684,6 +741,7 @@ impl State {
                             wire,
                             &RendererToKernel::Error {
                                 code: err.code,
+                                request: 0,
                                 detail: err.detail,
                             },
                         )?;
@@ -693,6 +751,7 @@ impl State {
             KernelToRenderer::Key {
                 view,
                 nav,
+                request,
                 key,
                 name,
                 code,
@@ -700,7 +759,7 @@ impl State {
                 modifiers,
                 repeat,
             } => {
-                let Some(page) = self.page_at(channel, wire, view, nav)? else {
+                let Some(page) = self.page_at(channel, wire, view, nav, request)? else {
                     return Ok(None);
                 };
                 match page.key(key, &name, &code, &text, modifiers, repeat) {
@@ -711,6 +770,7 @@ impl State {
                             &RendererToKernel::InputDone {
                                 view,
                                 nav,
+                                request,
                                 changed: changed > 0,
                                 painted: changed > 0,
                             },
@@ -725,6 +785,7 @@ impl State {
                             wire,
                             &RendererToKernel::Error {
                                 code: err.code,
+                                request: 0,
                                 detail: err.detail,
                             },
                         )?;
@@ -734,10 +795,11 @@ impl State {
             KernelToRenderer::Ime {
                 view,
                 nav,
+                request,
                 ime,
                 text,
             } => {
-                let Some(page) = self.page_at(channel, wire, view, nav)? else {
+                let Some(page) = self.page_at(channel, wire, view, nav, request)? else {
                     return Ok(None);
                 };
                 match page.ime(ime, &text) {
@@ -748,6 +810,7 @@ impl State {
                             &RendererToKernel::InputDone {
                                 view,
                                 nav,
+                                request,
                                 changed: changed > 0,
                                 painted: changed > 0,
                             },
@@ -762,6 +825,7 @@ impl State {
                             wire,
                             &RendererToKernel::Error {
                                 code: err.code,
+                                request: 0,
                                 detail: err.detail,
                             },
                         )?;
@@ -827,6 +891,7 @@ impl State {
         wire: Wire,
         view: ViewId,
         nav: NavId,
+        pending: u64,
     ) -> Result<Option<&'a mut Page>, Fail> {
         let Some(page) = self.views.get_mut(&view) else {
             send(
@@ -834,6 +899,7 @@ impl State {
                 wire,
                 &RendererToKernel::Error {
                     code: ErrorCode::UnknownView,
+                    request: 0,
                     detail: format!("view {}", view.raw()),
                 },
             )?;
@@ -845,6 +911,7 @@ impl State {
                 wire,
                 &RendererToKernel::Error {
                     code: ErrorCode::StaleGeneration,
+                    request: pending,
                     detail: format!(
                         "view {} at nav {}, asked {}",
                         view.raw(),
@@ -869,6 +936,7 @@ impl State {
             wire,
             &RendererToKernel::Error {
                 code,
+                request: 0,
                 detail: format!("view {}", view.raw()),
             },
         )?;
@@ -927,6 +995,7 @@ impl<'a> Pump<'a> {
                 self.wire,
                 &RendererToKernel::Error {
                     code: ErrorCode::QueueFull,
+                    request: 0,
                     detail: format!("{} command(s) dropped", self.dropped),
                 },
             )?;

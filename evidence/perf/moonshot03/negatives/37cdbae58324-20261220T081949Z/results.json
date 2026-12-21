@@ -1,0 +1,50 @@
+{
+  "schema": "aux-engine/moonshot03-negatives@1",
+  "base_sha": "37cdbae5832437dcace1067430203fe1e0dda9bb",
+  "results": [
+    {
+      "test": "early_exit",
+      "result": "fail",
+      "checks": [
+        {
+          "check": "exit_zero",
+          "ok": false,
+          "detail": "exit=1"
+        },
+        {
+          "check": "terminal_close_receipt",
+          "ok": false,
+          "detail": "close_reason=None"
+        },
+        {
+          "check": "declared_step_count",
+          "ok": false,
+          "detail": "0 steps observed of 10 declared"
+        },
+        {
+          "check": "ordered_complete_sequence",
+          "ok": false,
+          "detail": "steps "
+        },
+        {
+          "check": "span_covers_declared_waits",
+          "ok": true,
+          "detail": "wall=2231 ms vs declared waits 1500 ms"
+        },
+        {
+          "check": "frame_after_last_input",
+          "ok": false,
+          "detail": "0 frame(s) after the last input"
+        },
+        {
+          "check": "detects_forced_early_exit",
+          "ok": true,
+          "detail": "forced SIGKILL at 700 ms is reported as a failure"
+        }
+      ],
+      "evidence": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/negatives/37cdbae58324-20261220T081949Z/early_exit",
+      "base_sha": "37cdbae5832437dcace1067430203fe1e0dda9bb"
+    }
+  ],
+  "self_test": "rerun with --self-test"
+}

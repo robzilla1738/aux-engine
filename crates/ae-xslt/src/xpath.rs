@@ -257,6 +257,37 @@ pub(crate) fn namespace_node_parts(
         })
 }
 
+/// Resolves `key()` against the partitions of a document.
+///
+/// Spec: XSLT 1.0 §12.2. Keys belong to documents, not to the primary source alone; the
+/// index is built lazily per document the first time that document is queried.
+pub(crate) trait KeyLookup: core::fmt::Debug {
+    /// Returns nodes in `context_doc` matching key `name_key` for any value in `values`.
+    ///
+    /// # Errors
+    /// Returns an error for a recursive key evaluation or a failure in a key expression.
+    fn lookup<'a, 'b>(
+        &'b self,
+        docs: &'a DocSet<'a>,
+        context_doc: u32,
+        name_key: &str,
+        values: &[String],
+        variables: &'b BTreeMap<String, XPathValue>,
+    ) -> Result<Vec<XNode>, XsltError>;
+}
+
+/// Resolves a top-level variable or parameter that is not yet in the current bindings.
+///
+/// Spec: XSLT 1.0 §11.4. Top-level variables are in scope throughout the stylesheet,
+/// including earlier declarations and templates invoked while another global is evaluated.
+pub(crate) trait GlobalLookup: core::fmt::Debug {
+    /// Returns the value of a top-level binding, or `None` when `name` is not a top-level binding.
+    ///
+    /// # Errors
+    /// Returns an error for a circular dependency or a failure evaluating the binding.
+    fn resolve(&self, name: &str) -> Result<Option<XPathValue>, XsltError>;
+}
+
 /// Runtime evaluation context.
 ///
 /// `current` is the XSLT current node (XSLT 1.0 §12.4). It stays fixed while `node` changes
@@ -272,6 +303,10 @@ pub(crate) struct XPathContext<'a, 'b> {
     pub variables: &'b BTreeMap<String, XPathValue>,
     pub namespaces: &'b BTreeMap<String, String>,
     pub decimal_formats: &'b BTreeMap<String, DecimalFormat>,
+    /// Key index for the transform, when evaluating inside a stylesheet. `XPath` alone has none.
+    pub key_lookup: Option<&'b dyn KeyLookup>,
+    /// Lazy top-level variable resolver used while a global binding is being instantiated.
+    pub global_lookup: Option<&'b dyn GlobalLookup>,
     /// Href of the stylesheet module that contains the expression being evaluated.
     pub module_base: &'a str,
 }
@@ -292,6 +327,8 @@ pub(crate) struct EvalEnv<'a, 'b> {
     pub docs: &'a DocSet<'a>,
     pub namespaces: &'b BTreeMap<String, String>,
     pub decimal_formats: &'b BTreeMap<String, DecimalFormat>,
+    pub key_lookup: Option<&'b dyn KeyLookup>,
+    pub global_lookup: Option<&'b dyn GlobalLookup>,
     pub module_base: &'a str,
 }
 
@@ -1442,11 +1479,17 @@ fn eval_expr(
     match expr {
         Expr::Literal(s) => Ok(XPathValue::String(s.clone())),
         Expr::Number(n) => Ok(XPathValue::Number(*n)),
-        Expr::Variable(name) => ctx
-            .variables
-            .get(name)
-            .cloned()
-            .ok_or_else(|| XsltError::new(format!("undefined XPath variable ${name}"))),
+        Expr::Variable(name) => {
+            if let Some(value) = ctx.variables.get(name) {
+                return Ok(value.clone());
+            }
+            if let Some(lookup) = ctx.global_lookup
+                && let Some(value) = lookup.resolve(name)?
+            {
+                return Ok(value);
+            }
+            Err(XsltError::new(format!("undefined XPath variable ${name}")))
+        }
         Expr::Unary(inner) => Ok(XPathValue::Number(
             -eval_expr(inner, ctx, depth + 1)?.number(ctx.docs),
         )),
@@ -1814,20 +1857,25 @@ fn eval_function(
         }
         "key" => {
             arity(2)?;
-            let key_name = values[0].string(ctx.docs);
+            // Spec: XSLT 1.0 §12.2. The name is a QName expanded per §2.4; the result is in
+            // the context node's document, not necessarily the primary source document.
+            let name_key = decimal_format_key(&values[0].string(ctx.docs), ctx.namespaces)?;
             let key_values: Vec<String> = match &values[1] {
                 XPathValue::Nodes(nodes) => {
                     nodes.iter().map(|n| node_string(ctx.docs, *n)).collect()
                 }
                 value => vec![value.string(ctx.docs)],
             };
-            let mut out = Vec::new();
-            for key_value in key_values {
-                let hidden = format!("\u{1}xslt-key:{key_name}:{key_value}");
-                if let Some(XPathValue::Nodes(nodes)) = ctx.variables.get(&hidden) {
-                    out.extend(nodes.iter().copied());
-                }
-            }
+            let mut out = match ctx.key_lookup {
+                Some(keys) => keys.lookup(
+                    ctx.docs,
+                    ctx.node.doc_id(),
+                    &name_key,
+                    &key_values,
+                    ctx.variables,
+                )?,
+                None => Vec::new(),
+            };
             sort_dedup(&mut out);
             Ok(XPathValue::Nodes(out))
         }
@@ -2345,6 +2393,8 @@ pub(crate) fn xslt_pattern_matches(
         variables,
         namespaces: env.namespaces,
         decimal_formats: env.decimal_formats,
+        key_lookup: env.key_lookup,
+        global_lookup: env.global_lookup,
         module_base: env.module_base,
     };
     pattern_expression_matches(&expression, &ctx, 0)
@@ -2383,6 +2433,8 @@ pub(crate) fn evaluate_xpath_expression_at(
         variables,
         namespaces: env.namespaces,
         decimal_formats: env.decimal_formats,
+        key_lookup: env.key_lookup,
+        global_lookup: env.global_lookup,
         module_base: env.module_base,
     };
     evaluate_parsed(&expr, &ctx)

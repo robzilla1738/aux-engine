@@ -130,47 +130,57 @@ pub(crate) fn format_number(
     pattern: &str,
     format: &DecimalFormat,
 ) -> Result<String, XsltError> {
+    // Spec: XSLT 1.0 §12.3. The pattern must not contain the currency sign, quoted or not.
+    if pattern.contains('\u{00A4}') {
+        return Err(XsltError::new(
+            "format-number pattern must not contain the currency sign",
+        ));
+    }
     let (positive, negative) = parse_pattern(pattern, format)?;
     if value.is_nan() {
         return Ok(format.nan.clone());
     }
-    let sub = if value.is_sign_negative() {
+    // Spec: XSLT 1.0 §12.3 and JDK 1.1 DecimalFormat. An explicit negative subpattern
+    // supplies only the negative prefix and suffix; its digits, minimum digits, grouping,
+    // and multiplier are ignored in favour of the positive subpattern's.
+    let explicit_negative = value.is_sign_negative() && negative.is_some();
+    let affix = if explicit_negative {
         negative.as_ref().unwrap_or(&positive)
     } else {
         &positive
     };
     if value.is_infinite() {
-        let mut out = sub.prefix.clone();
-        if value.is_sign_negative() && negative.is_none() {
+        let mut out = affix.prefix.clone();
+        if value.is_sign_negative() && !explicit_negative {
             out.push(format.minus_sign);
         }
         out.push_str(&format.infinity);
-        out.push_str(&sub.suffix);
+        out.push_str(&affix.suffix);
         return Ok(out);
     }
-    let magnitude = value.abs() * sub.multiplier;
-    let (int_digits, frac_digits) = round_digits(magnitude, sub.max_frac)?;
+    let magnitude = value.abs() * positive.multiplier;
+    let (int_digits, frac_digits) = round_digits(magnitude, positive.max_frac)?;
     let mut int_text = render_integer(
         &int_digits,
-        sub.min_int,
-        sub.group,
+        positive.min_int,
+        positive.group,
         format.grouping_separator,
     );
-    let frac_text = render_fraction(&frac_digits, sub.min_frac);
+    let frac_text = render_fraction(&frac_digits, positive.min_frac);
     if int_text.is_empty() && frac_text.is_empty() {
         int_text.push('0');
     }
     let mut out = String::new();
-    if value.is_sign_negative() && negative.is_none() {
+    if value.is_sign_negative() && !explicit_negative {
         out.push(format.minus_sign);
     }
-    out.push_str(&sub.prefix);
+    out.push_str(&affix.prefix);
     out.push_str(&map_digits(&int_text, format.zero_digit));
     if !frac_text.is_empty() {
         out.push(format.decimal_separator);
         out.push_str(&map_digits(&frac_text, format.zero_digit));
     }
-    out.push_str(&sub.suffix);
+    out.push_str(&affix.suffix);
     Ok(out)
 }
 
@@ -632,16 +642,16 @@ fn number_token(token: &str, alphabetic: bool) -> Result<NumberToken, XsltError>
     }
     // `i`/`I` are roman unless `letter-value="alphabetic"` selects an unsupported
     // alphabetic sequence, which §7.7.1 says to format with `1` (the final fallback).
-    if !alphabetic && token.chars().all(|ch| ch == 'i') {
+    if !alphabetic && token == "i" {
         return Ok(NumberToken::Roman { upper: false });
     }
-    if !alphabetic && token.chars().all(|ch| ch == 'I') {
+    if !alphabetic && token == "I" {
         return Ok(NumberToken::Roman { upper: true });
     }
-    if token.chars().all(|ch| ch == 'a') {
+    if token == "a" {
         return Ok(NumberToken::Letters { upper: false });
     }
-    if token.chars().all(|ch| ch == 'A') {
+    if token == "A" {
         return Ok(NumberToken::Letters { upper: true });
     }
     if let Some(zero) = decimal_token(token) {
@@ -656,27 +666,113 @@ fn number_token(token: &str, alphabetic: bool) -> Result<NumberToken, XsltError>
     })
 }
 
-/// A decimal token is a run of digits from one Unicode decade whose last digit value is 1.
+/// A decimal format token: its last character has Unicode decimal digit value 1 and
+/// every preceding character is the immediately preceding code point (the zero digit).
+///
+/// Spec: XSLT 1.0 §7.7.1.
 fn decimal_token(token: &str) -> Option<char> {
     let chars: Vec<char> = token.chars().collect();
     let last = *chars.last()?;
-    let last_value = unicode_digit_value(last)?;
-    if last_value != 1 {
+    if unicode_digit_value(last) != Some(1) {
         return None;
     }
-    let zero = char::from_u32(u32::from(last) - 1)?;
-    chars
-        .iter()
-        .all(|ch| {
-            unicode_digit_value(*ch).is_some_and(|value| {
-                char::from_u32(u32::from(zero) + value).is_some_and(|expected| expected == *ch)
-            })
-        })
-        .then_some(zero)
+    let zero = char::from_u32(u32::from(last).checked_sub(1)?)?;
+    if chars[..chars.len() - 1].iter().all(|ch| *ch == zero) {
+        Some(zero)
+    } else {
+        None
+    }
 }
 
+/// Unicode `Nd` digit value, covering every contiguous decimal digit block.
+///
+/// Spec: Unicode Character Database `Nd` property; XSLT 1.0 §7.7.1.
 fn unicode_digit_value(ch: char) -> Option<u32> {
-    ch.to_digit(10)
+    // Sorted (first, last) ranges. Every block starts at digit zero and has a length
+    // divisible by ten, so the digit value is the offset modulo ten.
+    const BLOCKS: &[(u32, u32)] = &[
+        (0x0030, 0x0039),
+        (0x0660, 0x0669),
+        (0x06F0, 0x06F9),
+        (0x07C0, 0x07C9),
+        (0x0966, 0x096F),
+        (0x09E6, 0x09EF),
+        (0x0A66, 0x0A6F),
+        (0x0AE6, 0x0AEF),
+        (0x0B66, 0x0B6F),
+        (0x0BE6, 0x0BEF),
+        (0x0C66, 0x0C6F),
+        (0x0CE6, 0x0CEF),
+        (0x0D66, 0x0D6F),
+        (0x0DE6, 0x0DEF),
+        (0x0E50, 0x0E59),
+        (0x0ED0, 0x0ED9),
+        (0x0F20, 0x0F29),
+        (0x1040, 0x1049),
+        (0x1090, 0x1099),
+        (0x17E0, 0x17E9),
+        (0x1810, 0x1819),
+        (0x1946, 0x194F),
+        (0x19D0, 0x19D9),
+        (0x1A80, 0x1A89),
+        (0x1A90, 0x1A99),
+        (0x1B50, 0x1B59),
+        (0x1BB0, 0x1BB9),
+        (0x1C40, 0x1C49),
+        (0x1C50, 0x1C59),
+        (0xA620, 0xA629),
+        (0xA8D0, 0xA8D9),
+        (0xA900, 0xA909),
+        (0xA9D0, 0xA9D9),
+        (0xA9F0, 0xA9F9),
+        (0xAA50, 0xAA59),
+        (0xABF0, 0xABF9),
+        (0xFF10, 0xFF19),
+        (0x104A0, 0x104A9),
+        (0x10D30, 0x10D39),
+        (0x11066, 0x1106F),
+        (0x110F0, 0x110F9),
+        (0x11136, 0x1113F),
+        (0x111D0, 0x111D9),
+        (0x112F0, 0x112F9),
+        (0x11450, 0x11459),
+        (0x114D0, 0x114D9),
+        (0x11650, 0x11659),
+        (0x116C0, 0x116C9),
+        (0x11730, 0x11739),
+        (0x118E0, 0x118E9),
+        (0x11950, 0x11959),
+        (0x11BF0, 0x11BF9),
+        (0x11C50, 0x11C59),
+        (0x11D50, 0x11D59),
+        (0x11DA0, 0x11DA9),
+        (0x11F50, 0x11F59),
+        (0x16130, 0x16139),
+        (0x16A60, 0x16A69),
+        (0x16AC0, 0x16AC9),
+        (0x16B50, 0x16B59),
+        (0x16D70, 0x16D79),
+        (0x1CCF0, 0x1CCF9),
+        (0x1D7CE, 0x1D7FF),
+        (0x1E140, 0x1E149),
+        (0x1E2F0, 0x1E2F9),
+        (0x1E4F0, 0x1E4F9),
+        (0x1E5F1, 0x1E5FA),
+        (0x1E950, 0x1E959),
+        (0x1FBF0, 0x1FBF9),
+    ];
+    let code = u32::from(ch);
+    let index = BLOCKS.binary_search_by(|&(first, last)| {
+        if code < first {
+            std::cmp::Ordering::Greater
+        } else if code > last {
+            std::cmp::Ordering::Less
+        } else {
+            std::cmp::Ordering::Equal
+        }
+    });
+    let (first, _) = *BLOCKS.get(index.ok()?)?;
+    Some((code - first) % 10)
 }
 
 fn render_xsl_token(

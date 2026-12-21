@@ -49,8 +49,7 @@ mod window_ui;
 const USAGE: &str = "usage: ae-shell [open <html-file> [--headless] | demo-tabs <html-file>... | \
                      eval <expression> | snapshot <html-file> | \
                      window [<html-file|url>...] [--timeout-ms N] [--width N] [--height N] [--theme light|dark] [--script <path>] | \
-                     replay [--surface auto|macos|wayland|headless] [--renderer <bin> | --ipc-worker] \
-                     [--window] [--json]]";
+                     replay [--surface auto|macos|wayland|headless] [--renderer <bin>] [--window] [--json]]";
 
 fn main() -> ExitCode {
     match run(std::env::args_os().skip(1)) {
@@ -648,7 +647,6 @@ fn command_window(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
 fn command_replay(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<String, String> {
     let mut surface = HostSurface::detect_or_headless(1024, 768);
     let mut renderer_override: Option<PathBuf> = None;
-    let mut use_ipc_worker = false;
     let mut emit_json = false;
     let mut live_window = false;
 
@@ -674,9 +672,6 @@ fn command_replay(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
                     .map_err(|_| "--renderer path is not utf-8".to_owned())?;
                 renderer_override = Some(PathBuf::from(value));
             }
-            "--ipc-worker" => {
-                use_ipc_worker = true;
-            }
             "--json" => {
                 emit_json = true;
             }
@@ -688,15 +683,7 @@ fn command_replay(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
             }
         }
     }
-    if renderer_override.is_some() && use_ipc_worker {
-        return Err(format!(
-            "--renderer and --ipc-worker are mutually exclusive\n{USAGE}"
-        ));
-    }
-
-    let launcher = if use_ipc_worker {
-        ProcessLauncher::UnixSocketWorker
-    } else if let Some(bin) = renderer_override {
+    let launcher = if let Some(bin) = renderer_override {
         ProcessLauncher::SandboxedRenderer(bin)
     } else {
         let bin = locate_renderer_binary().map_err(|err| err.to_string())?;
@@ -903,7 +890,6 @@ mod tests {
                 OsString::from("replay"),
                 OsString::from("--surface"),
                 OsString::from(surface),
-                OsString::from("--ipc-worker"),
             ])?;
             assert!(
                 summary
@@ -915,7 +901,6 @@ mod tests {
             OsString::from("replay"),
             OsString::from("--surface"),
             OsString::from("headless"),
-            OsString::from("--ipc-worker"),
             OsString::from("--json"),
         ])?;
         assert!(json.contains("\"bfcache_round_trip\": true"), "{json}");

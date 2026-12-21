@@ -34,9 +34,9 @@
 
 use ae_embed::host::{
     self, AccessibleHandle, ColourSpace, CommandId, DamageRect, Event, FrameDesc, FrameId,
-    FrameRequest, Host, HostConfig, HostError, NavigateRequest, PartitionHandle, PixelExtent,
-    RevokeReason, SubmitOutcome, SurfaceDescriptor, SurfaceGeneration, TickOutcome, ViewHandle,
-    ViewHealth, ViewportPoints,
+    FrameRequest, HitTarget, Host, HostConfig, HostError, InputEvent, InputReport, NavigateRequest,
+    PartitionHandle, PixelExtent, RevokeReason, SubmitOutcome, SurfaceDescriptor,
+    SurfaceGeneration, TickOutcome, ViewHandle, ViewHealth, ViewportPoints,
 };
 use ae_embed::sdk::PartitionSpec;
 
@@ -425,6 +425,30 @@ impl Engine {
     /// Propagates a handle rejection.
     pub fn committed_document(&self, view: ViewHandle) -> Result<Option<u64>, EngineError> {
         Ok(self.host.committed_document(view)?)
+    }
+
+    /// Finds a hit target by accessible name in the committed document.
+    ///
+    /// # Errors
+    /// Propagates a handle rejection.
+    pub fn find_target(
+        &self,
+        view: ViewHandle,
+        name: &str,
+    ) -> Result<Option<HitTarget>, EngineError> {
+        Ok(self.host.find_target(view, name)?)
+    }
+
+    /// Delivers one input event to the document.
+    ///
+    /// # Errors
+    /// Propagates an input or handle rejection.
+    pub fn dispatch_input(
+        &mut self,
+        view: ViewHandle,
+        event: InputEvent,
+    ) -> Result<InputReport, EngineError> {
+        Ok(self.host.dispatch_input(view, event)?)
     }
 
     /// Current surface generation.

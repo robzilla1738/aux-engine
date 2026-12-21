@@ -711,12 +711,41 @@ mod platform_impl {
         ))
     }
 
+    /// Layer frame for `descriptor`: the live content view when it has bounds,
+    /// otherwise the viewport the descriptor states.
+    ///
+    /// A window opened while the display is unreachable keeps a 0x0 content
+    /// view, and refusing every surface for that reason makes the whole host
+    /// unusable; the descriptor is still validated on its own terms.
+    fn surface_frame(platform: &PlatformWindow, descriptor: &SurfaceDescriptor) -> NsRect {
+        if let Ok(bounds) = surface_bounds(platform) {
+            return bounds;
+        }
+        NsRect {
+            x: 0.0,
+            y: 0.0,
+            width: descriptor.viewport.width,
+            height: descriptor.viewport.height,
+        }
+    }
+
     /// Checks that `descriptor` still describes the live view.
     fn check_descriptor(
         platform: &PlatformWindow,
         descriptor: &SurfaceDescriptor,
     ) -> Result<(), AppKitError> {
-        let bounds = surface_bounds(platform)?;
+        descriptor
+            .validate()
+            .map_err(|reject| AppKitError::Surface(reject.to_string()))?;
+        let Ok(bounds) = surface_bounds(platform) else {
+            // No live geometry to disagree with; the descriptor stands alone.
+            return Ok(());
+        };
+        if bounds.width <= 2.0 && bounds.height <= 2.0 {
+            // A display-less window keeps a degenerate content view; the
+            // descriptor still describes what the shell rasterizes.
+            return Ok(());
+        }
         let scale = ffi::send_f64_0(
             platform.window,
             required_selector(c"backingScaleFactor", "backingScaleFactor")?,
@@ -748,7 +777,7 @@ mod platform_impl {
             )));
         }
         check_descriptor(&borrowed, &descriptor)?;
-        let bounds = surface_bounds(&borrowed)?;
+        let bounds = surface_frame(&borrowed, &descriptor);
         let cls = required_class(c"CALayer")?;
         let layer = ffi::send_id0(cls, required_selector(c"layer", "layer")?);
         if layer.is_null() {
@@ -802,7 +831,7 @@ mod platform_impl {
             )));
         }
         check_descriptor(&borrowed, &descriptor)?;
-        let bounds = surface_bounds(&borrowed)?;
+        let bounds = surface_frame(&borrowed, &descriptor);
         let Some(previous) = borrowed.surfaces.remove(&(view, from)) else {
             return Err(AppKitError::Surface(format!(
                 "surface generation {} is not installed",
@@ -1137,6 +1166,69 @@ mod platform_impl {
         Ok(ffi::send_f64_0(
             ids.window,
             required_selector(c"backingScaleFactor", "backingScaleFactor")?,
+        ))
+    }
+
+    /// Sizes the window content view to `width` x `height` points.
+    ///
+    /// A window opened while the display is unreachable keeps a 1x1 content
+    /// view, which makes every frame "outside the surface"; sizing it first is
+    /// what lets a bound surface match the frames the shell produces.
+    pub(crate) fn set_content_size(
+        platform: &RefCell<PlatformWindow>,
+        width: f64,
+        height: f64,
+    ) -> Result<(), AppKitError> {
+        let ids = window_ids(platform)?;
+        // `setContentSize:` takes an `NSSize`, which is the same two-double
+        // layout `NsRect` already carries.
+        ffi::send_void1_rect(
+            ids.window,
+            required_selector(c"setContentSize:", "setContentSize:")?,
+            NsRect {
+                x: 0.0,
+                y: 0.0,
+                width,
+                height,
+            },
+        );
+        Ok(())
+    }
+
+    /// Builds a descriptor from explicit point geometry instead of the live
+    /// content view.
+    ///
+    /// A window opened while the display is unreachable reports a degenerate
+    /// content view, so the shell states the size it is going to rasterize.
+    pub(crate) fn surface_descriptor_for(
+        width_pts: f64,
+        height_pts: f64,
+        scale: f64,
+        colour_space: ColourSpace,
+        visible: bool,
+    ) -> Result<SurfaceDescriptor, AppKitError> {
+        if !width_pts.is_finite()
+            || !height_pts.is_finite()
+            || width_pts <= 0.0
+            || height_pts <= 0.0
+        {
+            return Err(AppKitError::Surface(format!(
+                "no positive viewport for a {width_pts}x{height_pts} surface"
+            )));
+        }
+        let scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let pixel = |points: f64| (points * scale).round().max(1.0) as u32;
+        Ok(SurfaceDescriptor::new(
+            scale,
+            ViewportPoints::new(width_pts, height_pts),
+            PixelExtent::new(pixel(width_pts), pixel(height_pts)),
+            colour_space,
+            visible,
         ))
     }
 
@@ -2003,6 +2095,24 @@ mod platform_impl {
         Err(AppKitError::UnsupportedPlatform)
     }
 
+    pub(crate) fn set_content_size(
+        _platform: &RefCell<PlatformWindow>,
+        _width: f64,
+        _height: f64,
+    ) -> Result<(), AppKitError> {
+        Err(AppKitError::UnsupportedPlatform)
+    }
+
+    pub(crate) fn surface_descriptor_for(
+        _width_pts: f64,
+        _height_pts: f64,
+        _scale: f64,
+        _colour_space: ae_embed::host::ColourSpace,
+        _visible: bool,
+    ) -> Result<ae_embed::host::SurfaceDescriptor, AppKitError> {
+        Err(AppKitError::UnsupportedPlatform)
+    }
+
     pub(crate) fn window_number(_platform: &RefCell<PlatformWindow>) -> Result<usize, AppKitError> {
         Err(AppKitError::UnsupportedPlatform)
     }
@@ -2177,9 +2287,9 @@ pub(crate) use platform_impl::{
     main_display_scale, miniaturize_window, open_about_panel, open_platform, post_key_down,
     post_mouse_event, present_platform, present_platform_bgra_opaque,
     present_platform_bgra_opaque_patch, present_surface_frame, present_surface_patch,
-    rekey_surface, run_platform_with, run_rich_platform_with_schedule, set_window_title,
-    surface_counters, surface_descriptor, suspend_surface, window_appearance, window_number,
-    window_visibility,
+    rekey_surface, run_platform_with, run_rich_platform_with_schedule, set_content_size,
+    set_window_title, surface_counters, surface_descriptor, surface_descriptor_for,
+    suspend_surface, window_appearance, window_number, window_visibility,
 };
 
 /// `(view, generation)` table key, re-exported for the collision test.

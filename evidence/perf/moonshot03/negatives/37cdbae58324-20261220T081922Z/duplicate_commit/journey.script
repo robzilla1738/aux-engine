@@ -1,0 +1,6 @@
+wait_idle 6000
+wait_ms 400
+screenshot /Volumes/1TB/aux-engine/evidence/perf/moonshot03/negatives/37cdbae58324-20261220T081922Z/duplicate_commit/shots/a.png
+wait_ms 500
+screenshot /Volumes/1TB/aux-engine/evidence/perf/moonshot03/negatives/37cdbae58324-20261220T081922Z/duplicate_commit/shots/b.png
+close

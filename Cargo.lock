@@ -123,6 +123,7 @@ version = "0.1.0"
 dependencies = [
  "ae-gc",
  "ae-js-vm",
+ "serde_json",
 ]
 
 [[package]]
@@ -448,6 +449,7 @@ dependencies = [
  "ae-base",
  "ae-codec",
  "ae-compositor",
+ "ae-dom",
  "ae-gc",
  "ae-html",
  "ae-ipc-schema",
@@ -522,6 +524,9 @@ version = "0.1.0"
 [[package]]
 name = "ae-workers"
 version = "0.1.0"
+dependencies = [
+ "ae-storage",
+]
 
 [[package]]
 name = "ae-xml"

@@ -19,16 +19,19 @@
 use super::{Fail, Interp, Val};
 
 const NODE_TYPE_TEXT: u16 = 3;
+/// `Node.CDATA_SECTION_NODE` (WHATWG DOM §4.4). `CDATASection` inherits `Text`.
+const NODE_TYPE_CDATA: u16 = 4;
 
 impl<'gc> Interp<'gc> {
     /// The receiver's handle, requiring the `Text` brand.
     ///
     /// Spec: WHATWG DOM §4.11: `splitText` is declared by `Text`, so a
-    /// `CharacterData` receiver that is not a `Text` is an illegal invocation.
+    /// `CharacterData` receiver that is not a `Text` (or its `CDATASection`
+    /// subclass) is an illegal invocation.
     fn dom_text_handle(&mut self, this: Val<'gc>) -> Result<u64, Fail<'gc>> {
         let handle = self.dom_handle(this)?;
         let node_type = self.dom_host_call(|host| host.node_type(handle))?;
-        if node_type != NODE_TYPE_TEXT {
+        if !matches!(node_type, NODE_TYPE_TEXT | NODE_TYPE_CDATA) {
             return Err(self.type_error("Illegal invocation"));
         }
         Ok(handle)
@@ -48,6 +51,14 @@ impl<'gc> Interp<'gc> {
         let offset = self.dom_unsigned_long(offset)?;
         let created = self.dom_host_call(|host| host.split_text(handle, offset))?;
         self.dom_wrap(created)
+    }
+
+    /// `Text.wholeText` getter (WHATWG DOM §4.11): the contiguous data around the
+    /// receiver, which is why a receiver's own data is always included.
+    pub(crate) fn dom_whole_text(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let handle = self.dom_text_handle(this)?;
+        let text = self.dom_host_call(|host| host.whole_text(handle))?;
+        self.new_string(&text)
     }
 
     /// `Node.normalize()` (WHATWG DOM §4.4).

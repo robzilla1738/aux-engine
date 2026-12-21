@@ -632,6 +632,7 @@ impl Document {
         Ok(out)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn serialize_xml_node(
         &self,
         slot: NodeSlot,
@@ -647,6 +648,17 @@ impl Document {
             }
             NodeKind::DocumentType => {
                 self.serialize_doctype(index, out)?;
+            }
+            NodeKind::Text if self.columns.cdata[index] => {
+                // Spec: W3C DOM Parsing & Serialization §3.2 — a CDATA section
+                // serializes verbatim between the section markers; the parser
+                // never lets `]]>` inside the data.
+                let data = self.columns.text[index]
+                    .as_deref()
+                    .ok_or(DomError::InvalidNode)?;
+                out.push_str("<![CDATA[");
+                out.push_str(data);
+                out.push_str("]]>");
             }
             NodeKind::Text => {
                 let data = self.columns.text[index]

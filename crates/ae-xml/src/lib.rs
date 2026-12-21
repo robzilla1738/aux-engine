@@ -96,6 +96,8 @@ enum OutputNode {
         public_id: Option<String>,
         system_id: Option<String>,
     },
+    /// Text node removed by XSLT whitespace stripping (XSLT 1.0 §3.4).
+    Removed,
 }
 
 /// XML element node.
@@ -194,7 +196,7 @@ impl XmlDocument {
             Some(OutputNode::Comment(_)) => Some(XmlNodeKind::Comment),
             Some(OutputNode::Pi { .. }) => Some(XmlNodeKind::ProcessingInstruction),
             Some(OutputNode::Doctype { .. }) => Some(XmlNodeKind::Doctype),
-            None => None,
+            Some(OutputNode::Removed) | None => None,
         }
     }
     /// Comment data if `node` is a comment.
@@ -217,6 +219,29 @@ impl XmlDocument {
     #[must_use]
     pub fn node_count(&self) -> usize {
         self.nodes.len()
+    }
+
+    /// Removes text nodes that XSLT whitespace stripping excluded from the tree.
+    ///
+    /// Spec: XSLT 1.0 §3.4. Removed nodes keep their index slot but no longer appear as
+    /// children, have no node kind, and contribute no text to string-values.
+    pub fn strip_text_nodes(&mut self, nodes: &[usize]) {
+        for &node in nodes {
+            if !matches!(self.nodes.get(node), Some(OutputNode::Text(_))) {
+                continue;
+            }
+            if let Some(Some(parent)) = self.parent.get(node).copied()
+                && let Some(children) = self.children.get_mut(parent)
+            {
+                children.retain(|&child| child != node);
+            }
+            if let Some(slot) = self.parent.get_mut(node) {
+                *slot = None;
+            }
+            if let Some(slot) = self.nodes.get_mut(node) {
+                *slot = OutputNode::Removed;
+            }
+        }
     }
 
     /// Concatenated descendant text.
@@ -1656,10 +1681,20 @@ impl<'a> XmlParser<'a> {
     }
 
     fn expand_char_reference(&mut self, body: &str) -> Result<String, XmlError> {
-        let value = if let Some(hex) = body.strip_prefix("#x").or_else(|| body.strip_prefix("#X")) {
+        // Spec: XML 1.0 §4.1 [66] CharRef ::= '&#' [0-9]+ ';' | '&#x' [0-9a-fA-F]+ ';'.
+        // The prefix is lowercase `x` only and no sign character is part of the grammar.
+        let value = if let Some(hex) = body.strip_prefix("#x") {
+            if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(self.err("invalid character reference"));
+            }
             u32::from_str_radix(hex, 16).ok()
+        } else if let Some(decimal) = body.strip_prefix('#') {
+            if decimal.is_empty() || !decimal.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(self.err("invalid character reference"));
+            }
+            decimal.parse::<u32>().ok()
         } else {
-            body.strip_prefix('#').and_then(|x| x.parse::<u32>().ok())
+            None
         };
         let Some(value) = value.and_then(char::from_u32) else {
             return Err(self.err("invalid character reference"));

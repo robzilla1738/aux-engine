@@ -26,6 +26,19 @@ use ae_shell_headless::render::RenderOptions;
 
 type TestResult = Result<(), String>;
 
+/// The real renderer next to the test binary, for tests that read the child.
+fn launcher() -> ProcessLauncher {
+    let renderer = std::env::current_exe()
+        .ok()
+        .and_then(|exe| {
+            exe.parent()
+                .and_then(std::path::Path::parent)
+                .map(|debug| debug.join("ae-renderer"))
+        })
+        .unwrap_or_else(|| std::path::PathBuf::from("target/debug/ae-renderer"));
+    ProcessLauncher::SandboxedRenderer(renderer)
+}
+
 fn cards_markup(count: usize, extra_in_header: &str, style_extra: &str) -> String {
     let mut cards = String::with_capacity(count * 120);
     for idx in 0..count {
@@ -150,7 +163,7 @@ fn static_interactive_browser_tick_reports_no_work() -> TestResult {
             width: 1120,
             height: 682,
         },
-        ProcessLauncher::UnixSocketWorker,
+        launcher(),
         "https://example.invalid/static",
         &html,
         None,
@@ -178,7 +191,7 @@ fn static_tick_scheduled_skips_animation_clock_and_script_activity() -> TestResu
             width: 1120,
             height: 682,
         },
-        ProcessLauncher::UnixSocketWorker,
+        launcher(),
         "https://example.invalid/static-idle",
         &html,
         None,
@@ -227,7 +240,7 @@ fn tick_scheduled_separates_noop_callbacks_from_dom_mutations() -> TestResult {
             width: 800,
             height: 600,
         },
-        ProcessLauncher::UnixSocketWorker,
+        launcher(),
         "https://example.invalid/noop-raf",
         noop_html,
         None,
@@ -256,7 +269,7 @@ fn tick_scheduled_separates_noop_callbacks_from_dom_mutations() -> TestResult {
             width: 800,
             height: 600,
         },
-        ProcessLauncher::UnixSocketWorker,
+        launcher(),
         "https://example.invalid/mutating-raf",
         mutating_html,
         None,
@@ -290,7 +303,7 @@ fn next_wake_deadline_ms_returns_none_for_idle_hydrated_scripts_and_exact_for_ti
             width: 800,
             height: 600,
         },
-        ProcessLauncher::UnixSocketWorker,
+        launcher(),
         "https://example.invalid/hydrated-idle",
         hydrated_html,
         None,
@@ -315,7 +328,7 @@ fn next_wake_deadline_ms_returns_none_for_idle_hydrated_scripts_and_exact_for_ti
             width: 800,
             height: 600,
         },
-        ProcessLauncher::UnixSocketWorker,
+        launcher(),
         "https://example.invalid/timed",
         timed_html,
         None,
@@ -446,7 +459,7 @@ fn advance_animation_clock_updates_timeline_without_running_script_timers() -> T
             width: 800,
             height: 600,
         },
-        ProcessLauncher::UnixSocketWorker,
+        launcher(),
         "https://example.invalid/anim-clock-fast-path",
         html,
         None,

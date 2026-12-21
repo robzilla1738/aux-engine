@@ -250,7 +250,15 @@ fn toascii_rows() -> Result<(Tally, Failures), String> {
 ///
 /// Spec: WHATWG URL §4.4 (basic URL parser).
 fn urltestdata_rows(name: &'static str) -> Result<(Tally, Failures), String> {
-    let root = corpus(name)?;
+    // The JavaScript-only rows use lone-surrogate escapes; WHATWG Infra
+    // converts the input to a scalar value string (replacing unpaired
+    // surrogates with U+FFFD and pairing valid surrogate pairs) before the URL
+    // parser runs, which `corpus_scalar` performs.
+    let root = if name.contains("javascript-only") {
+        corpus_scalar(name)?
+    } else {
+        corpus(name)?
+    };
     let cases = root.as_array().ok_or("urltestdata root must be an array")?;
     let rows = cases.iter().filter_map(|case| {
         case.as_object()?;
@@ -304,7 +312,7 @@ fn urltestdata_rows(name: &'static str) -> Result<(Tally, Failures), String> {
             }
         }
         if let Some(JsonValue::String(expected)) = case.get("searchParams") {
-            let actual = ae_url::UrlSearchParams::parse(&url.search()).serialize();
+            let actual = url.search_params().serialize();
             if actual != *expected {
                 mismatch.push(format!("searchParams: expected {expected}, got {actual}"));
             }
@@ -1003,6 +1011,10 @@ fn wpt_url_rows_are_measured_and_green() -> Result<(), String> {
         ("IdnaTestV2.json", idna_test_v2_rows()?),
         ("toascii.json", toascii_rows()?),
         ("urltestdata.json", urltestdata_rows("urltestdata.json")?),
+        (
+            "urltestdata-javascript-only.json",
+            urltestdata_rows("urltestdata-javascript-only.json")?,
+        ),
         ("setters_tests.json", setters_rows()?),
         ("url-setters-stripping.any.js", setter_stripping_rows()),
         ("url-statics-parse.any.js", statics_rows()),
@@ -1014,14 +1026,6 @@ fn wpt_url_rows_are_measured_and_green() -> Result<(), String> {
             failures.push(failed);
         }
     }
-    tallies.insert(
-        "urltestdata-javascript-only.json",
-        Tally {
-            pass: 0,
-            fail: 0,
-            unclaimed: 3,
-        },
-    );
     write_report(&tallies)?;
 
     if failures.is_empty() {

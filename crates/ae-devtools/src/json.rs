@@ -66,6 +66,24 @@ impl Json {
             Self::Number(_) | Self::Bool(_) | Self::Null | Self::Array(_) | Self::Object(_) => None,
         }
     }
+
+    pub(crate) fn as_f64(&self) -> Option<f64> {
+        match self {
+            Self::Number(token) => token.parse().ok(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_bool(&self) -> Option<bool> {
+        match self {
+            Self::Bool(value) => Some(*value),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn params_field(&self, key: &str) -> Option<&Json> {
+        self.field("params").and_then(|params| params.field(key))
+    }
 }
 
 pub(crate) fn parse(source: &str) -> Result<Json, JsonError> {

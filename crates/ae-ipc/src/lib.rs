@@ -224,13 +224,17 @@ impl Wire {
                     .ok_or_else(|| IpcError::Io(io::Error::from(io::ErrorKind::UnexpectedEof)))?;
                 let frame = payload.to_vec();
                 self.consumed = end;
-                if self.consumed == self.buffered.len() {
+                // Drop the consumed prefix so the accumulated buffer (and the
+                // oversize guard below) measures only bytes still pending.
+                if self.consumed >= self.buffered.len() {
                     self.buffered.clear();
-                    self.consumed = 0;
+                } else {
+                    self.buffered.drain(..self.consumed);
                 }
+                self.consumed = 0;
                 return Ok(frame);
             }
-            if self.buffered.len() > MAX_MESSAGE_BYTES + 4 {
+            if self.buffered.len().saturating_sub(self.consumed) > MAX_MESSAGE_BYTES + 4 {
                 return Err(IpcError::Wire(WireError::FrameTooLarge));
             }
             // 64 KiB stays below the 16 KiB stack-array lint threshold only when
@@ -350,6 +354,25 @@ impl KernelChannel {
     /// Returns [`IpcError`] on EOF or an oversized frame.
     pub fn recv_raw(&mut self) -> Result<Vec<u8>, IpcError> {
         self.wire.read_frame(None)
+    }
+
+    /// Receives the next message if one is already readable.
+    ///
+    /// Returns `Ok(None)` when nothing is buffered and nothing is readable now; a
+    /// partial frame is retained and continued by the next call.
+    ///
+    /// # Errors
+    /// Returns [`IpcError`] on EOF or a malformed frame.
+    pub fn try_recv(&mut self) -> Result<Option<RendererToKernel>, IpcError> {
+        if self.wire.has_complete_frame() {
+            let payload = self.wire.read_frame(None)?;
+            return Ok(Some(decode_renderer_message(&payload)?));
+        }
+        match self.wire.read_frame(Some(PROBE_DEADLINE)) {
+            Ok(payload) => Ok(Some(decode_renderer_message(&payload)?)),
+            Err(IpcError::Timeout) => Ok(None),
+            Err(err) => Err(err),
+        }
     }
 
     /// Receives the next message, giving up after `deadline`.

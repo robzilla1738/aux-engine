@@ -585,7 +585,7 @@ impl<'a> UnavailableProbe<'a> {
 
     fn probe(&mut self, name: &str) -> Result<bool, String> {
         if self.window.is_none() {
-            let mut window = ae_runtime::WindowProxy::with_config(ae_gc::GcConfig::default())
+            let mut window = ae_runtime::WindowProxy::with_config(crate::wpt_dom::gc_config())
                 .map_err(|error| error.to_string())?;
             window.set_instruction_fuel(crate::wpt_dom::INSTRUCTION_FUEL);
             window.install_dom().map_err(|error| error.to_string())?;
@@ -649,7 +649,7 @@ impl<'a> AstCache<'a> {
             return Ok(());
         };
         if self.window.is_none() {
-            let mut window = ae_runtime::WindowProxy::with_config(ae_gc::GcConfig::default())
+            let mut window = ae_runtime::WindowProxy::with_config(crate::wpt_dom::gc_config())
                 .map_err(|error| error.to_string())?;
             window.set_instruction_fuel(fuel);
             let parser = fs::read_to_string(self.root.join(PARSER_LIBRARY))

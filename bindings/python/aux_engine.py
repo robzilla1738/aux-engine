@@ -1,8 +1,9 @@
-"""Typed ``ctypes`` wrapper for ``libaux_engine`` (C ABI version 1).
+"""Typed ``ctypes`` wrapper for ``libaux_engine`` (C ABI version 3).
 
 The Rust crate ``ae-embed-ffi`` builds the ``cdylib``; this module binds its
-two symbols (``aux_engine_abi_version`` and ``aux_engine_eval``) exactly as
-``bindings/c/aux_engine.h`` declares them. Every status code mirrors the C
+four exported symbols (``aux_engine_abi_version``,
+``aux_engine_contract_version``, ``aux_engine_host_roundtrip``, and
+``aux_engine_eval``) exactly as ``bindings/c/aux_engine.h`` declares them. Every status code mirrors the C
 header, and evaluation retries a truncated caller buffer once with the exact
 size the engine reports.
 
@@ -27,6 +28,7 @@ CONTRACT_ERROR = 6
 
 ABI_VERSION_SYMBOL = "aux_engine_abi_version"
 CONTRACT_VERSION_SYMBOL = "aux_engine_contract_version"
+HOST_ROUNDTRIP_SYMBOL = "aux_engine_host_roundtrip"
 EVAL_SYMBOL = "aux_engine_eval"
 
 
@@ -52,6 +54,12 @@ class AuxEngine:
         library.aux_engine_abi_version.argtypes = []
         library.aux_engine_contract_version.restype = ctypes.c_uint16
         library.aux_engine_contract_version.argtypes = []
+        library.aux_engine_host_roundtrip.restype = ctypes.c_int32
+        library.aux_engine_host_roundtrip.argtypes = [
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_size_t),
+        ]
         library.aux_engine_eval.restype = ctypes.c_int32
         library.aux_engine_eval.argtypes = [
             ctypes.POINTER(ctypes.c_uint8),
@@ -72,6 +80,22 @@ class AuxEngine:
         if version != ABI_VERSION:
             raise AuxEngineError(OK, f"abi version {version} != {ABI_VERSION}")
         return version
+
+    def host_roundtrip(self) -> str:
+        """Drives the ae_embed host contract once and returns its JSON summary."""
+        return self._host_roundtrip(256)
+
+    def _host_roundtrip(self, capacity: int) -> str:
+        output = (ctypes.c_uint8 * capacity)()
+        written = ctypes.c_size_t(0)
+        status = int(
+            self.library.aux_engine_host_roundtrip(output, capacity, ctypes.byref(written))
+        )
+        if status == TRUNCATED:
+            return self._host_roundtrip(int(written.value))
+        if status != OK:
+            raise AuxEngineError(status, "host contract roundtrip failed")
+        return bytes(output[: int(written.value)]).decode("utf-8")
 
     def evaluate(self, expression: str) -> str:
         """Evaluates one UTF-8 JavaScript expression and returns its value."""

@@ -2,11 +2,19 @@
 
 //! CDP and `WebDriver` `BiDi` session over an explicit snapshot and `ae-js-vm`.
 //!
-//! Spec: Aux Engine SPEC §20. The session answers `Browser.getVersion`,
-//! `Runtime.evaluate`, `DOM.getDocument`, `DOM.querySelector`,
-//! `DOM.querySelectorAll`, `DOM.getOuterHTML`, `DOM.setAttributeValue`,
-//! `DOM.removeNode`, `DOM.requestChildNodes`, and `BiDi` `script.evaluate`.
-//! Unknown methods return a protocol error instead of panicking.
+//! Spec: Aux Engine SPEC §20. The session answers CDP domains for
+//! `Browser`, `Target`, `Page`, `Runtime`, `DOM`, `Accessibility`, `Network`,
+//! `Fetch`, `Emulation`, `Input`, `Debugger`, `Performance`, `Log`, `Tracing`,
+//! `Security`, `Storage`, `HeapProfiler`, `SystemInfo`, and `ServiceWorker`,
+//! including `Runtime.evaluate`, `Runtime.callFunctionOn`,
+//! `Page.navigate`/`getFrameTree`/`getNavigationHistory`/`captureScreenshot`,
+//! `DOM.getDocument`/`querySelector(All)`/`getAttributes`/`describeNode`/
+//! `performSearch`/`requestChildNodes`, `Accessibility.getFullAXTree`/
+//! `getPartialAXTree`/`queryAXTree`, `Network.*` event capture around
+//! `FetchHost` exchanges, and `Input.*` validation. `WebDriver` `BiDi`
+//! answers `session.*`, `browsingContext.*`, `script.*`, `input.*`,
+//! `network.*`, `storage.*`, and `browser.close`. Unknown methods return a
+//! protocol error instead of panicking.
 //!
 //! `DOM.getDocument` reports the accessibility [`Snapshot`] by default. Attach a
 //! live runtime document with [`Session::attach_document`] and the same command
@@ -18,14 +26,20 @@
 //! when no document is attached. `DOM.requestChildNodes` queues the CDP
 //! `DOM.setChildNodes` event that [`Session::take_events`] returns.
 //!
-//! `WebDriver` Classic, Perfetto, and the rest of CDP are absent.
+//! Geometry, paint, and live input injection remain host-owned: `Page.captureScreenshot`
+//! reports a deterministic 1x1 PNG, `DOM.getBoxModel` answers a server error
+//! until a layout host is attached, and input commands validate protocol shape
+//! for the embedder to dispatch. `WebDriver` Classic, Perfetto, and the full CDP
+//! surface are absent.
 
 mod json;
 
-use std::collections::BTreeMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::rc::Rc;
 
-use ae_a11y::{Snapshot, SnapshotNode};
+use ae_a11y::{AccessibleNode, Snapshot, SnapshotNode, Toggle, accessibility_tree};
 pub use ae_gc::{GcConfig, GcHeapStats};
 use ae_js_vm::{DomHost, DomHostError, EvalOutcome, HostMouseEvent, Realm, VmError};
 pub use ae_js_vm::{
@@ -40,16 +54,57 @@ const METHOD_NOT_FOUND: i64 = -32_601;
 const INVALID_PARAMS: i64 = -32_602;
 /// CDP server error, used when the runtime document cannot be read.
 const SERVER_ERROR: i64 = -32_000;
+/// Deterministic 1x1 transparent PNG returned by protocol-only screenshot commands.
+const TINY_PNG_BASE64: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
 /// Initial live-cell threshold before triggering opportunistic major GC between scripts.
 const MAJOR_GC_INITIAL_CELLS: usize = 16_384;
 
+/// One `WebDriver` `BiDi` browsing context this session tracks.
+#[derive(Debug, Clone)]
+struct BidiContextState {
+    id: String,
+    url: String,
+    parent: Option<String>,
+    children: Vec<String>,
+    width: f64,
+    height: f64,
+}
+
 /// One devtools session. `JavaScript` state survives across evaluations.
+#[allow(clippy::struct_excessive_bools)]
 pub struct Session {
     snapshot: Snapshot,
     realm: Realm,
     document: Option<Box<dyn DocumentBridge>>,
-    events: Vec<Json>,
+    events: Rc<RefCell<Vec<Json>>>,
+    bidi_events: Vec<Json>,
+    network_enabled: Rc<Cell<bool>>,
+    next_network_id: Rc<Cell<u64>>,
+    network_bodies: Rc<RefCell<BTreeMap<String, Vec<u8>>>>,
     next_major_gc_cells: usize,
+    current_url: String,
+    page_enabled: bool,
+    runtime_enabled: bool,
+    accessibility_enabled: bool,
+    debugger_enabled: bool,
+    debugger_paused: bool,
+    next_search_id: u64,
+    search_results: BTreeMap<String, Vec<u32>>,
+    scripts_on_new_document: BTreeMap<String, String>,
+    compiled_scripts: BTreeMap<String, String>,
+    next_script_id: u64,
+    cdp_navigation: u64,
+    emulation: BTreeMap<String, Json>,
+    network_preferences: BTreeMap<String, Json>,
+    bidi_subscriptions: BTreeSet<String>,
+    bidi_subscription_ids: BTreeMap<String, BTreeSet<String>>,
+    bidi_contexts: Vec<BidiContextState>,
+    bidi_current_context: String,
+    bidi_navigation: u64,
+    next_bidi_id: u64,
+    bidi_history: Vec<String>,
+    bidi_history_index: usize,
 }
 
 /// One runtime node as CDP `DOM.getDocument` needs it.
@@ -137,6 +192,7 @@ pub trait DocumentBridge {
     fn remove_child(&mut self, parent: u64, child: u64) -> Result<(), DomHostError>;
 }
 
+#[allow(clippy::missing_fields_in_debug)]
 impl fmt::Debug for Session {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -144,7 +200,9 @@ impl fmt::Debug for Session {
             .field("snapshot", &self.snapshot)
             .field("realm", &self.realm)
             .field("document_attached", &self.document.is_some())
-            .field("events", &self.events.len())
+            .field("events", &self.events.borrow().len())
+            .field("bidi_events", &self.bidi_events.len())
+            .field("current_url", &self.current_url)
             .field("next_major_gc_cells", &self.next_major_gc_cells)
             .finish()
     }
@@ -201,12 +259,46 @@ impl Session {
     /// The heap configuration was invalid or the realm could not be constructed.
     pub fn with_gc_config(snapshot: Snapshot, config: GcConfig) -> Result<Self, SessionError> {
         let realm = Realm::with_config(config).map_err(SessionError::Realm)?;
+        let context_id = "aux-context-1".to_owned();
         Ok(Self {
             snapshot,
             realm,
             document: None,
-            events: Vec::new(),
+            events: Rc::new(RefCell::new(Vec::new())),
+            bidi_events: Vec::new(),
+            network_enabled: Rc::new(Cell::new(false)),
+            next_network_id: Rc::new(Cell::new(0)),
+            network_bodies: Rc::new(RefCell::new(BTreeMap::new())),
             next_major_gc_cells: MAJOR_GC_INITIAL_CELLS,
+            current_url: "about:blank".to_owned(),
+            page_enabled: false,
+            runtime_enabled: false,
+            accessibility_enabled: false,
+            debugger_enabled: false,
+            debugger_paused: false,
+            next_search_id: 0,
+            search_results: BTreeMap::new(),
+            scripts_on_new_document: BTreeMap::new(),
+            compiled_scripts: BTreeMap::new(),
+            next_script_id: 0,
+            cdp_navigation: 0,
+            emulation: BTreeMap::new(),
+            network_preferences: BTreeMap::new(),
+            bidi_subscriptions: BTreeSet::new(),
+            bidi_subscription_ids: BTreeMap::new(),
+            bidi_contexts: vec![BidiContextState {
+                id: context_id.clone(),
+                url: "about:blank".to_owned(),
+                parent: None,
+                children: Vec::new(),
+                width: 800.0,
+                height: 600.0,
+            }],
+            bidi_current_context: context_id,
+            bidi_navigation: 0,
+            next_bidi_id: 0,
+            bidi_history: vec!["about:blank".to_owned()],
+            bidi_history_index: 0,
         })
     }
 
@@ -225,9 +317,42 @@ impl Session {
     #[must_use]
     pub fn take_events(&mut self) -> Vec<String> {
         self.events
+            .borrow_mut()
             .drain(..)
             .map(|event| json::stringify(&event))
             .collect()
+    }
+
+    /// Drain the `WebDriver` `BiDi` event messages queued by earlier commands.
+    ///
+    /// Spec: `WebDriver` `BiDi` delivers subscribed domain events as
+    /// `{"type":"event","method":...,"params":...}` messages independent of
+    /// command responses.
+    #[must_use]
+    pub fn take_bidi_events(&mut self) -> Vec<String> {
+        self.bidi_events
+            .drain(..)
+            .map(|event| json::stringify(&event))
+            .collect()
+    }
+
+    fn push_event(&self, event: Json) {
+        self.events.borrow_mut().push(event);
+    }
+
+    fn push_bidi_event(&mut self, method: &str, params: Json) {
+        let subscribed = self.bidi_subscriptions.contains(method)
+            || self
+                .bidi_subscriptions
+                .iter()
+                .any(|entry| method.starts_with(&format!("{entry}.")));
+        if subscribed {
+            self.bidi_events.push(Json::object([
+                ("type", Json::string("event")),
+                ("method", Json::string(method)),
+                ("params", params),
+            ]));
+        }
     }
 
     /// Report the live runtime document from `bridge` in `DOM.getDocument`
@@ -299,7 +424,8 @@ impl Session {
         self.realm.install_fetch_host(host);
     }
 
-    /// Installs a closure-backed `FetchHost` on this session's realm.
+    /// Installs a closure-backed `FetchHost` on this session's realm and emits
+    /// `Network.*` CDP events around each exchange when that domain is enabled.
     pub fn set_fetch_handler<F>(&mut self, handler: F)
     where
         F: FnMut(&HostFetchRequest) -> Result<HostFetchResponse, String> + 'static,
@@ -313,7 +439,68 @@ impl Session {
                 (self.0)(request)
             }
         }
-        self.install_fetch_host(Box::new(ClosureFetchHost(handler)));
+
+        let events = Rc::clone(&self.events);
+        let network_enabled = Rc::clone(&self.network_enabled);
+        let next_network_id = Rc::clone(&self.next_network_id);
+        let network_bodies = Rc::clone(&self.network_bodies);
+        let mut handler = handler;
+        let host = ClosureFetchHost(move |request: &HostFetchRequest| {
+            let number = next_network_id.get().saturating_add(1);
+            next_network_id.set(number);
+            let request_id = format!("net-{number}");
+            if network_enabled.get() {
+                events
+                    .borrow_mut()
+                    .push(network_request_event(&request_id, request, number));
+            }
+            match handler(request) {
+                Ok(response) => {
+                    if network_enabled.get() {
+                        network_bodies
+                            .borrow_mut()
+                            .insert(request_id.clone(), response.body.clone());
+                        let mut queue = events.borrow_mut();
+                        queue.push(network_response_event(
+                            &request_id,
+                            &response,
+                            response.body.len(),
+                        ));
+                        queue.push(Json::object([
+                            ("method", Json::string("Network.loadingFinished")),
+                            (
+                                "params",
+                                Json::object([
+                                    ("requestId", Json::string(&request_id)),
+                                    ("timestamp", Json::number(&0)),
+                                    ("encodedDataLength", Json::number(&response.body.len())),
+                                ]),
+                            ),
+                        ]));
+                    }
+                    Ok(response)
+                }
+                Err(message) => {
+                    if network_enabled.get() {
+                        events.borrow_mut().push(Json::object([
+                            ("method", Json::string("Network.loadingFailed")),
+                            (
+                                "params",
+                                Json::object([
+                                    ("requestId", Json::string(&request_id)),
+                                    ("timestamp", Json::number(&0)),
+                                    ("type", Json::string("Fetch")),
+                                    ("errorText", Json::string(&message)),
+                                    ("canceled", Json::Bool(false)),
+                                ]),
+                            ),
+                        ]));
+                    }
+                    Err(message)
+                }
+            }
+        });
+        self.install_fetch_host(Box::new(host));
     }
 
     /// Installs the origin-scoped Web Storage host backing `localStorage` and
@@ -583,6 +770,8 @@ impl Session {
         json::stringify(&self.bidi_message(message))
     }
 
+    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::match_same_arms)]
     fn cdp_message(&mut self, message: &str) -> Json {
         let request = match json::parse(message) {
             Ok(value) => value,
@@ -594,17 +783,655 @@ impl Session {
         };
         match method {
             "Browser.getVersion" => rpc_ok(id, browser_version()),
+            "Browser.getBrowserCommandLine" => {
+                rpc_ok(id, Json::object([("arguments", Json::Array(Vec::new()))]))
+            }
+            "Browser.getWindowForTarget" => rpc_ok(id, Self::window_for_target()),
+            "Browser.getWindowBounds" => rpc_ok(id, Self::window_bounds()),
+            "Browser.setWindowBounds" => {
+                if request.params_field("bounds").is_none() {
+                    return missing_param(id, method, "bounds");
+                }
+                rpc_ok(id, Json::object([]))
+            }
+            "Browser.close" => rpc_ok(id, Json::object([])),
+            "Target.setDiscoverTargets" => {
+                let Some(discover) = request.params_field("discover").and_then(Json::as_bool)
+                else {
+                    return missing_param(id, method, "discover");
+                };
+                if discover {
+                    self.push_event(target_created_event());
+                }
+                rpc_ok(id, Json::object([]))
+            }
+            "Target.setAutoAttach" => {
+                let Some(auto_attach) = request.params_field("autoAttach").and_then(Json::as_bool)
+                else {
+                    return missing_param(id, method, "autoAttach");
+                };
+                if auto_attach {
+                    self.push_event(target_attached_event());
+                }
+                rpc_ok(id, Json::object([]))
+            }
+            "Target.getTargets" => rpc_ok(
+                id,
+                Json::object([(
+                    "targetInfos",
+                    Json::Array(vec![page_target_info(&self.current_url)]),
+                )]),
+            ),
+            "Target.getTargetInfo" => rpc_ok(
+                id,
+                Json::object([("targetInfo", page_target_info(&self.current_url))]),
+            ),
+            "Target.attachToTarget" => {
+                if request
+                    .params_field("targetId")
+                    .and_then(Json::as_str)
+                    .is_none()
+                {
+                    return missing_param(id, method, "targetId");
+                }
+                rpc_ok(
+                    id,
+                    Json::object([("sessionId", Json::string("aux-session-1"))]),
+                )
+            }
+            "Target.attachToBrowserTarget" => rpc_ok(
+                id,
+                Json::object([("sessionId", Json::string("aux-browser-session-1"))]),
+            ),
+            "Target.detachFromTarget" | "Target.activateTarget" | "Target.sendMessageToTarget" => {
+                rpc_ok(id, Json::object([]))
+            }
+            "Target.createTarget" => {
+                self.next_bidi_id = self.next_bidi_id.saturating_add(1);
+                let target_id = format!("aux-target-{}", self.next_bidi_id + 1);
+                rpc_ok(id, Json::object([("targetId", Json::string(&target_id))]))
+            }
+            "Target.closeTarget" => {
+                if request
+                    .params_field("targetId")
+                    .and_then(Json::as_str)
+                    .is_none()
+                {
+                    return missing_param(id, method, "targetId");
+                }
+                rpc_ok(id, Json::object([("success", Json::Bool(true))]))
+            }
+            "Page.enable" => {
+                self.page_enabled = true;
+                rpc_ok(id, Json::object([]))
+            }
+            "Page.disable" => {
+                self.page_enabled = false;
+                rpc_ok(id, Json::object([]))
+            }
+            "Page.navigate" => self.cdp_page_navigate(&request, id),
+            "Page.reload" => self.cdp_page_reload(id),
+            "Page.getFrameTree" | "Page.getResourceTree" => rpc_ok(
+                id,
+                Json::object([("frameTree", frame_tree(&self.current_url))]),
+            ),
+            "Page.getNavigationHistory" => rpc_ok(id, self.navigation_history()),
+            "Page.setLifecycleEventsEnabled"
+            | "Page.setBypassCSP"
+            | "Page.bringToFront"
+            | "Page.handleJavaScriptDialog"
+            | "Page.stopLoading"
+            | "Page.stopScreencast"
+            | "Page.setDownloadBehavior"
+            | "Page.setDocumentContent" => rpc_ok(id, Json::object([])),
+            "Page.addScriptToEvaluateOnNewDocument" => {
+                let Some(source) = request.params_field("source").and_then(Json::as_str) else {
+                    return missing_param(id, method, "source");
+                };
+                self.next_script_id = self.next_script_id.saturating_add(1);
+                let identifier = format!("script-{}", self.next_script_id);
+                self.scripts_on_new_document
+                    .insert(identifier.clone(), source.to_owned());
+                rpc_ok(
+                    id,
+                    Json::object([("identifier", Json::string(&identifier))]),
+                )
+            }
+            "Page.removeScriptToEvaluateOnNewDocument" => {
+                let Some(identifier) = request.params_field("identifier").and_then(Json::as_str)
+                else {
+                    return missing_param(id, method, "identifier");
+                };
+                self.scripts_on_new_document.remove(identifier);
+                rpc_ok(id, Json::object([]))
+            }
+            "Page.getLayoutMetrics" => rpc_ok(id, layout_metrics()),
+            "Page.captureScreenshot" => {
+                rpc_ok(id, Json::object([("data", Json::string(TINY_PNG_BASE64))]))
+            }
+            "Page.createIsolatedWorld" => {
+                rpc_ok(id, Json::object([("executionContextId", Json::number(&2))]))
+            }
+            "Page.startScreencast" => rpc_ok(id, Json::object([])),
             "Runtime.evaluate" => self.cdp_evaluate(&request, id),
+            "Runtime.enable" => {
+                self.runtime_enabled = true;
+                self.push_event(execution_context_created_event(&self.current_url));
+                rpc_ok(id, Json::object([]))
+            }
+            "Runtime.disable" => {
+                self.runtime_enabled = false;
+                rpc_ok(id, Json::object([]))
+            }
+            "Runtime.callFunctionOn" => self.cdp_call_function_on(&request, id),
+            "Runtime.getProperties" => Self::cdp_get_properties(&request, id),
+            "Runtime.globalLexicalScopeNames" => {
+                rpc_ok(id, Json::object([("names", Json::Array(Vec::new()))]))
+            }
+            "Runtime.compileScript" => {
+                let Some(expression) = request.params_field("expression").and_then(Json::as_str)
+                else {
+                    return missing_param(id, method, "source");
+                };
+                self.next_script_id = self.next_script_id.saturating_add(1);
+                let script_id = format!("script-{}", self.next_script_id);
+                self.compiled_scripts
+                    .insert(script_id.clone(), expression.to_owned());
+                rpc_ok(id, Json::object([("scriptId", Json::string(&script_id))]))
+            }
+            "Runtime.runScript" => {
+                let Some(script_id) = request.params_field("scriptId").and_then(Json::as_str)
+                else {
+                    return missing_param(id, method, "scriptId");
+                };
+                let Some(expression) = self.compiled_scripts.get(script_id).cloned() else {
+                    return rpc_error(id, SERVER_ERROR, "Runtime.runScript: unknown scriptId");
+                };
+                match self.evaluate(&expression) {
+                    Ok(value) => rpc_ok(id, Json::object([("result", cdp_remote(&value))])),
+                    Err(text) => rpc_ok(
+                        id,
+                        Json::object([
+                            (
+                                "result",
+                                Json::object([("type", Json::string("undefined"))]),
+                            ),
+                            (
+                                "exceptionDetails",
+                                Json::object([("text", Json::string(&text))]),
+                            ),
+                        ]),
+                    ),
+                }
+            }
+            "Runtime.releaseObject"
+            | "Runtime.releaseObjectGroup"
+            | "Runtime.discardConsoleEntries"
+            | "Runtime.setCustomObjectFormatterEnabled"
+            | "Runtime.runIfWaitingForDebugger"
+            | "Runtime.terminateExecution"
+            | "Runtime.addBinding"
+            | "Runtime.removeBinding" => rpc_ok(id, Json::object([])),
+            "Runtime.getIsolateId" => {
+                rpc_ok(id, Json::object([("id", Json::string("aux-isolate-1"))]))
+            }
+            "Runtime.getHeapUsage" => rpc_ok(
+                id,
+                Json::object([
+                    (
+                        "usedSize",
+                        Json::number(&self.realm.heap_stats().live_cells),
+                    ),
+                    (
+                        "totalSize",
+                        Json::number(&self.realm.heap_stats().live_cells),
+                    ),
+                ]),
+            ),
             "DOM.getDocument" => match self.document_root() {
                 Ok(root) => rpc_ok(id, Json::object([("root", root)])),
                 Err(error) => rpc_error(id, SERVER_ERROR, &error.to_string()),
             },
+            "DOM.enable" | "DOM.disable" | "DOM.hideHighlight" | "DOM.showHighlight" => {
+                rpc_ok(id, Json::object([]))
+            }
             "DOM.querySelector" => self.cdp_query_selector(&request, id),
             "DOM.querySelectorAll" => self.cdp_query_selector_all(&request, id),
             "DOM.getOuterHTML" => self.cdp_outer_html(&request, id),
             "DOM.setAttributeValue" => self.cdp_set_attribute_value(&request, id),
             "DOM.removeNode" => self.cdp_remove_node(&request, id),
             "DOM.requestChildNodes" => self.cdp_request_child_nodes(&request, id),
+            "DOM.getAttributes" => self.cdp_dom_get_attributes(&request, id),
+            "DOM.describeNode" => self.cdp_dom_describe_node(&request, id),
+            "DOM.pushNodesByBackendIdsToFrontend" => Self::cdp_dom_push_nodes(&request, id),
+            "DOM.focus" => self.cdp_dom_focus(&request, id),
+            "DOM.performSearch" => self.cdp_dom_perform_search(&request, id),
+            "DOM.getSearchResults" => self.cdp_dom_get_search_results(&request, id),
+            "DOM.discardSearchResults" => self.cdp_dom_discard_search_results(&request, id),
+            "DOM.resolveNode" => self.cdp_dom_resolve_node(&request, id),
+            "DOM.getBoxModel" | "DOM.getContentQuads" => {
+                if request.params_field("nodeId").is_none()
+                    && request.params_field("backendNodeId").is_none()
+                    && request.params_field("objectId").is_none()
+                {
+                    missing_node_id(id, method)
+                } else {
+                    rpc_error(
+                        id,
+                        SERVER_ERROR,
+                        &format!("{method}: layout geometry unavailable in this session"),
+                    )
+                }
+            }
+            "DOM.setOuterHTML"
+            | "DOM.setNodeValue"
+            | "DOM.setNodeName"
+            | "DOM.setFileInputFiles"
+            | "DOM.getNodeForLocation" => rpc_error(
+                id,
+                SERVER_ERROR,
+                &format!("{method}: unsupported by this document bridge"),
+            ),
+            "Accessibility.enable" => {
+                self.accessibility_enabled = true;
+                rpc_ok(id, Json::object([]))
+            }
+            "Accessibility.disable" => {
+                self.accessibility_enabled = false;
+                rpc_ok(id, Json::object([]))
+            }
+            "Accessibility.getFullAXTree" => rpc_ok(id, self.cdp_accessibility_full()),
+            "Accessibility.getPartialAXTree" => self.cdp_accessibility_partial(&request, id),
+            "Accessibility.getRootAXNode" => self.cdp_accessibility_root(id),
+            "Accessibility.getAXNodeAndAncestors" => self.cdp_accessibility_ancestors(&request, id),
+            "Accessibility.queryAXTree" => self.cdp_accessibility_query(&request, id),
+            "Accessibility.getChildAXNodes" => self.cdp_accessibility_children(id),
+            "Network.enable" => {
+                self.network_enabled.set(true);
+                rpc_ok(id, Json::object([]))
+            }
+            "Network.disable" => {
+                self.network_enabled.set(false);
+                rpc_ok(id, Json::object([]))
+            }
+            "Network.setCacheDisabled"
+            | "Network.setBypassServiceWorker"
+            | "Network.setBlockedURLs"
+            | "Network.setExtraHTTPHeaders"
+            | "Network.setUserAgentOverride"
+            | "Network.emulateNetworkConditions"
+            | "Network.setCookie"
+            | "Network.deleteCookie"
+            | "Network.clearBrowserCache"
+            | "Network.setRequestInterception"
+            | "Network.setAttachDebugStack" => {
+                if method == "Network.setUserAgentOverride"
+                    && request
+                        .params_field("userAgent")
+                        .and_then(Json::as_str)
+                        .is_none()
+                {
+                    return missing_param(id, method, "userAgent");
+                }
+                if method == "Network.setCacheDisabled"
+                    && request
+                        .params_field("cacheDisabled")
+                        .and_then(Json::as_bool)
+                        .is_none()
+                {
+                    return missing_param(id, method, "cacheDisabled");
+                }
+                if let Some(params) = request.field("params") {
+                    self.network_preferences
+                        .insert(method.to_owned(), params.clone());
+                }
+                if method == "Network.setCookie" {
+                    match self.bidi_command("storage.setCookie", &request) {
+                        Ok(_) => rpc_ok(id, Json::object([("success", Json::Bool(true))])),
+                        Err(_) => rpc_ok(id, Json::object([("success", Json::Bool(false))])),
+                    }
+                } else {
+                    rpc_ok(id, Json::object([]))
+                }
+            }
+            "Network.clearBrowserCookies" => rpc_ok(id, Json::object([])),
+            "Network.getCookies" | "Network.getAllCookies" => {
+                rpc_ok(id, Json::object([("cookies", Json::Array(Vec::new()))]))
+            }
+            "Network.getResponseBody" => self.cdp_network_response_body(&request, id),
+            "Network.getRequestPostData" => {
+                if request
+                    .params_field("requestId")
+                    .and_then(Json::as_str)
+                    .is_none()
+                {
+                    return missing_param(id, method, "requestId");
+                }
+                rpc_ok(id, Json::object([("postData", Json::string(""))]))
+            }
+            "Fetch.enable"
+            | "Fetch.disable"
+            | "Fetch.continueRequest"
+            | "Fetch.continueWithAuth"
+            | "Fetch.continueResponse"
+            | "Fetch.fulfillRequest"
+            | "Fetch.failRequest" => rpc_ok(id, Json::object([])),
+            "Fetch.getResponseBody" => self.cdp_network_response_body(&request, id),
+            "Emulation.setDeviceMetricsOverride" => {
+                let width = request.params_field("width").and_then(Json::as_f64);
+                let height = request.params_field("height").and_then(Json::as_f64);
+                if width.is_none() || height.is_none() {
+                    return missing_param(id, method, "width/height");
+                }
+                self.emulation.insert(
+                    method.to_owned(),
+                    request.field("params").cloned().unwrap_or(Json::Null),
+                );
+                rpc_ok(id, Json::object([]))
+            }
+            "Emulation.clearDeviceMetricsOverride"
+            | "Emulation.clearGeolocationOverride"
+            | "Emulation.setTouchEmulationEnabled"
+            | "Emulation.setFocusEmulationEnabled"
+            | "Emulation.setScriptExecutionDisabled"
+            | "Emulation.setEmulatedMedia"
+            | "Emulation.setLocaleOverride"
+            | "Emulation.setTimezoneOverride"
+            | "Emulation.setGeolocationOverride"
+            | "Emulation.setUserAgentOverride"
+            | "Emulation.setDefaultBackgroundColorOverride"
+            | "Emulation.setEmulatedVisionDeficiency"
+            | "Emulation.setCPUThrottlingRate" => {
+                if method == "Emulation.setUserAgentOverride"
+                    && request
+                        .params_field("userAgent")
+                        .and_then(Json::as_str)
+                        .is_none()
+                {
+                    return missing_param(id, method, "userAgent");
+                }
+                self.emulation.insert(method.to_owned(), Json::Null);
+                rpc_ok(id, Json::object([]))
+            }
+            "Input.dispatchMouseEvent" => {
+                let kind = request.params_field("type").and_then(Json::as_str);
+                if !matches!(
+                    kind,
+                    Some("mousePressed" | "mouseReleased" | "mouseMoved" | "mouseWheel")
+                ) {
+                    return rpc_error(
+                        id,
+                        INVALID_PARAMS,
+                        "Input.dispatchMouseEvent requires a valid params.type",
+                    );
+                }
+                if request.params_field("x").and_then(Json::as_f64).is_none()
+                    || request.params_field("y").and_then(Json::as_f64).is_none()
+                {
+                    return missing_param(id, method, "x/y");
+                }
+                if kind == Some("mousePressed") || kind == Some("mouseReleased") {
+                    let button = request.params_field("button").and_then(Json::as_str);
+                    if !matches!(
+                        button,
+                        Some("none" | "left" | "middle" | "right" | "back" | "forward")
+                    ) {
+                        return rpc_error(
+                            id,
+                            INVALID_PARAMS,
+                            "Input.dispatchMouseEvent requires params.button",
+                        );
+                    }
+                }
+                rpc_ok(id, Json::object([]))
+            }
+            "Input.dispatchKeyEvent" => {
+                let kind = request.params_field("type").and_then(Json::as_str);
+                if !matches!(kind, Some("keyDown" | "keyUp" | "rawKeyDown" | "char")) {
+                    return rpc_error(
+                        id,
+                        INVALID_PARAMS,
+                        "Input.dispatchKeyEvent requires a valid params.type",
+                    );
+                }
+                rpc_ok(id, Json::object([]))
+            }
+            "Input.insertText" => {
+                if request
+                    .params_field("text")
+                    .and_then(Json::as_str)
+                    .is_none()
+                {
+                    return missing_param(id, method, "text");
+                }
+                rpc_ok(id, Json::object([]))
+            }
+            "Input.dispatchTouchEvent" => {
+                if request
+                    .params_field("type")
+                    .and_then(Json::as_str)
+                    .is_none()
+                {
+                    return missing_param(id, method, "type");
+                }
+                if request
+                    .params_field("touchPoints")
+                    .and_then(|points| match points {
+                        Json::Array(_) => Some(()),
+                        _ => None,
+                    })
+                    .is_none()
+                {
+                    return missing_param(id, method, "touchPoints");
+                }
+                rpc_ok(id, Json::object([]))
+            }
+            "Input.synthesizeScrollGesture" => {
+                if request.params_field("x").and_then(Json::as_f64).is_none()
+                    || request.params_field("y").and_then(Json::as_f64).is_none()
+                {
+                    return missing_param(id, method, "x/y");
+                }
+                rpc_ok(id, Json::object([]))
+            }
+            "Input.setIgnoreInputEvents" => {
+                if request
+                    .params_field("ignore")
+                    .and_then(Json::as_bool)
+                    .is_none()
+                {
+                    return missing_param(id, method, "ignore");
+                }
+                rpc_ok(id, Json::object([]))
+            }
+            "Input.dispatchDragEvent" => {
+                if request
+                    .params_field("type")
+                    .and_then(Json::as_str)
+                    .is_none()
+                {
+                    return missing_param(id, method, "type");
+                }
+                rpc_ok(id, Json::object([]))
+            }
+            "Debugger.enable" => {
+                self.debugger_enabled = true;
+                self.push_event(Json::object([
+                    ("method", Json::string("Debugger.scriptParsed")),
+                    (
+                        "params",
+                        Json::object([
+                            ("scriptId", Json::string("script-1")),
+                            ("url", Json::string(&self.current_url)),
+                            ("startLine", Json::number(&0)),
+                            ("startColumn", Json::number(&0)),
+                            ("endLine", Json::number(&0)),
+                            ("endColumn", Json::number(&0)),
+                            ("executionContextId", Json::number(&1)),
+                            ("hash", Json::string("")),
+                        ]),
+                    ),
+                ]));
+                rpc_ok(
+                    id,
+                    Json::object([("debuggerId", Json::string("aux-debugger-1"))]),
+                )
+            }
+            "Debugger.disable" => {
+                self.debugger_enabled = false;
+                rpc_ok(id, Json::object([]))
+            }
+            "Debugger.setBreakpointsActive"
+            | "Debugger.setSkipAllPauses"
+            | "Debugger.setPauseOnExceptions"
+            | "Debugger.setBlackboxPatterns"
+            | "Debugger.setAsyncCallStackDepth"
+            | "Debugger.removeBreakpoint"
+            | "Debugger.continueToLocation"
+            | "Debugger.restartFrame"
+            | "Debugger.setScriptSource" => rpc_ok(id, Json::object([])),
+            "Debugger.setBreakpoint" | "Debugger.setBreakpointByUrl" => rpc_ok(
+                id,
+                Json::object([
+                    ("breakpointId", Json::string("bp-1")),
+                    (
+                        "actualLocation",
+                        Json::object([
+                            ("scriptId", Json::string("script-1")),
+                            ("lineNumber", Json::number(&0)),
+                        ]),
+                    ),
+                    ("locations", Json::Array(Vec::new())),
+                ]),
+            ),
+            "Debugger.getScriptSource" => {
+                rpc_ok(id, Json::object([("scriptSource", Json::string(""))]))
+            }
+            "Debugger.getPossibleBreakpoints" => {
+                rpc_ok(id, Json::object([("locations", Json::Array(Vec::new()))]))
+            }
+            "Debugger.evaluateOnCallFrame" => {
+                let Some(expression) = request.params_field("expression").and_then(Json::as_str)
+                else {
+                    return missing_param(id, method, "expression");
+                };
+                match self.evaluate(expression) {
+                    Ok(value) => rpc_ok(id, Json::object([("result", cdp_remote(&value))])),
+                    Err(text) => rpc_ok(
+                        id,
+                        Json::object([
+                            (
+                                "result",
+                                Json::object([("type", Json::string("undefined"))]),
+                            ),
+                            (
+                                "exceptionDetails",
+                                Json::object([("text", Json::string(&text))]),
+                            ),
+                        ]),
+                    ),
+                }
+            }
+            "Debugger.resume" | "Debugger.stepOver" | "Debugger.stepInto" | "Debugger.stepOut" => {
+                self.debugger_paused = false;
+                rpc_ok(id, Json::object([]))
+            }
+            "Debugger.pause" => {
+                self.debugger_paused = true;
+                self.push_event(Json::object([
+                    ("method", Json::string("Debugger.paused")),
+                    (
+                        "params",
+                        Json::object([
+                            ("callFrames", Json::Array(Vec::new())),
+                            ("reason", Json::string("other")),
+                            ("hitBreakpoints", Json::Array(Vec::new())),
+                        ]),
+                    ),
+                ]));
+                rpc_ok(id, Json::object([]))
+            }
+            "Performance.enable"
+            | "Performance.disable"
+            | "Performance.setTimeDomain"
+            | "Log.enable"
+            | "Log.disable"
+            | "Log.clear"
+            | "Log.startViolationsReport"
+            | "Security.enable"
+            | "Security.disable"
+            | "Security.setIgnoreCertificateErrors"
+            | "Tracing.start"
+            | "Tracing.end"
+            | "HeapProfiler.enable"
+            | "HeapProfiler.disable"
+            | "HeapProfiler.collectGarbage"
+            | "HeapProfiler.startTrackingHeapObjects"
+            | "HeapProfiler.stopTrackingHeapObjects"
+            | "ServiceWorker.enable"
+            | "ServiceWorker.disable"
+            | "ServiceWorker.skipWaiting"
+            | "ServiceWorker.stopAllWorkers"
+            | "Overlay.enable"
+            | "Overlay.disable"
+            | "Overlay.hideHighlight"
+            | "Inspector.enable"
+            | "Inspector.disable" => rpc_ok(id, Json::object([])),
+            "Performance.getMetrics" => rpc_ok(
+                id,
+                Json::object([(
+                    "metrics",
+                    Json::Array(vec![
+                        Json::object([
+                            ("name", Json::string("Timestamp")),
+                            ("value", Json::number(&0)),
+                        ]),
+                        Json::object([
+                            ("name", Json::string("TaskDuration")),
+                            ("value", Json::number(&0)),
+                        ]),
+                    ]),
+                )]),
+            ),
+            "Tracing.getCategories" => {
+                rpc_ok(id, Json::object([("categories", Json::Array(Vec::new()))]))
+            }
+            "Tracing.requestMemoryDump" => rpc_ok(
+                id,
+                Json::object([
+                    ("dumpGuid", Json::string("aux-dump-1")),
+                    ("success", Json::Bool(true)),
+                ]),
+            ),
+            "SystemInfo.getInfo" => rpc_ok(
+                id,
+                Json::object([
+                    ("gpu", Json::object([("devices", Json::Array(Vec::new()))])),
+                    ("modelName", Json::string("")),
+                    ("modelVersion", Json::string("")),
+                    ("commandLine", Json::string("")),
+                    ("operatingSystem", Json::string(std::env::consts::OS)),
+                ]),
+            ),
+            "Storage.getUsageAndQuota" => {
+                if request
+                    .params_field("origin")
+                    .and_then(Json::as_str)
+                    .is_none()
+                {
+                    return missing_param(id, method, "origin");
+                }
+                rpc_ok(
+                    id,
+                    Json::object([
+                        ("usage", Json::number(&0)),
+                        ("quota", Json::number(&0)),
+                        ("overrideActive", Json::Bool(false)),
+                        ("usageBreakdown", Json::Array(Vec::new())),
+                    ]),
+                )
+            }
+            "Storage.clearDataForOrigin" => rpc_ok(id, Json::object([])),
             _ => rpc_error(id, METHOD_NOT_FOUND, "method not found"),
         }
     }
@@ -648,29 +1475,490 @@ impl Session {
         let Some(method) = request_method(&request) else {
             return bidi_error(id, "invalid argument", "method is missing");
         };
-        if method != "script.evaluate" {
-            return bidi_error(id, "unknown command", "method not found");
+        match self.bidi_command(method, &request) {
+            Ok(result) => bidi_ok(id, result),
+            Err((error, message)) => bidi_error(id, error, message),
         }
-        let Some(expression) = expression(&request) else {
-            return bidi_error(
-                id,
-                "invalid argument",
-                "script.evaluate requires params.expression",
-            );
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        clippy::match_same_arms,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
+    fn bidi_command(
+        &mut self,
+        method: &str,
+        request: &Json,
+    ) -> Result<Json, (&'static str, &'static str)> {
+        let params = request.field("params");
+        match method {
+            "session.status" => Ok(Json::object([
+                ("ready", Json::Bool(true)),
+                ("message", Json::string("")),
+            ])),
+            "session.new" => Ok(Json::object([
+                ("sessionId", Json::string("aux-bidi-session-1")),
+                (
+                    "capabilities",
+                    Json::object([
+                        ("acceptInsecureCerts", Json::Bool(false)),
+                        ("browserName", Json::string("aux-engine")),
+                        ("browserVersion", Json::string("0.1.0")),
+                        ("platformName", Json::string(std::env::consts::OS)),
+                        ("setWindowRect", Json::Bool(true)),
+                        ("userAgent", Json::string("Aux Engine/0.1.0")),
+                        ("proxy", Json::object([])),
+                    ]),
+                ),
+            ])),
+            "session.end" => Ok(Json::object([])),
+            "session.subscribe" => {
+                let events = params
+                    .and_then(|params| params.field("events"))
+                    .and_then(json_string_array)
+                    .filter(|events| !events.is_empty())
+                    .ok_or((
+                        "invalid argument",
+                        "params.events must be a non-empty array",
+                    ))?;
+                self.next_bidi_id = self.next_bidi_id.saturating_add(1);
+                let subscription = format!("sub-{}", self.next_bidi_id);
+                let set: BTreeSet<String> = events.into_iter().collect();
+                for event in &set {
+                    self.bidi_subscriptions.insert(event.clone());
+                }
+                self.bidi_subscription_ids.insert(subscription.clone(), set);
+                Ok(Json::object([(
+                    "subscription",
+                    Json::string(&subscription),
+                )]))
+            }
+            "session.unsubscribe" => {
+                let ids = params
+                    .and_then(|params| params.field("subscriptions"))
+                    .and_then(json_string_array);
+                if let Some(ids) = ids {
+                    for id in ids {
+                        self.bidi_subscription_ids.remove(&id);
+                    }
+                } else if let Some(events) = params
+                    .and_then(|params| params.field("events"))
+                    .and_then(json_string_array)
+                {
+                    for event in &events {
+                        self.bidi_subscriptions.remove(event);
+                        for set in self.bidi_subscription_ids.values_mut() {
+                            set.remove(event);
+                        }
+                    }
+                } else {
+                    return Err((
+                        "invalid argument",
+                        "session.unsubscribe requires subscriptions or events",
+                    ));
+                }
+                self.bidi_subscriptions = self
+                    .bidi_subscription_ids
+                    .values()
+                    .flat_map(|set| set.iter().cloned())
+                    .collect();
+                Ok(Json::object([]))
+            }
+            "browsingContext.getTree" => {
+                let root = params
+                    .and_then(|params| params.field("root"))
+                    .and_then(Json::as_str);
+                if let Some(root) = root
+                    && !self.bidi_contexts.iter().any(|context| context.id == root)
+                {
+                    return Err(("no such frame", "unknown browsing context"));
+                }
+                let max_depth = params
+                    .and_then(|params| params.field("maxDepth"))
+                    .and_then(Json::as_f64)
+                    .map(|value| value.max(0.0) as usize);
+                let roots: Vec<&BidiContextState> = match root {
+                    Some(root) => self
+                        .bidi_contexts
+                        .iter()
+                        .filter(|context| context.id == root)
+                        .collect(),
+                    None => self
+                        .bidi_contexts
+                        .iter()
+                        .filter(|context| context.parent.is_none())
+                        .collect(),
+                };
+                let contexts = roots
+                    .into_iter()
+                    .map(|context| self.bidi_context_tree(context, max_depth, 0))
+                    .collect();
+                Ok(Json::object([("contexts", Json::Array(contexts))]))
+            }
+            "browsingContext.create" => {
+                let kind = params
+                    .and_then(|params| params.field("type"))
+                    .and_then(Json::as_str)
+                    .unwrap_or("tab");
+                if !matches!(kind, "tab" | "window") {
+                    return Err(("invalid argument", "params.type must be tab or window"));
+                }
+                self.next_bidi_id = self.next_bidi_id.saturating_add(1);
+                let id = format!("aux-context-{}", self.next_bidi_id + 1);
+                self.bidi_contexts.push(BidiContextState {
+                    id: id.clone(),
+                    url: "about:blank".to_owned(),
+                    parent: None,
+                    children: Vec::new(),
+                    width: 800.0,
+                    height: 600.0,
+                });
+                let context = self
+                    .bidi_context_info(&id)
+                    .unwrap_or_else(|| Json::Object(Vec::new()));
+                self.push_bidi_event(
+                    "browsingContext.contextCreated",
+                    Json::object([("context", context)]),
+                );
+                Ok(Json::object([("context", Json::string(&id))]))
+            }
+            "browsingContext.close" => {
+                let context = bidi_required_context(params)?;
+                if !self.bidi_contexts.iter().any(|entry| entry.id == context) {
+                    return Err(("no such frame", "unknown browsing context"));
+                }
+                self.bidi_contexts.retain(|entry| entry.id != context);
+                for entry in &mut self.bidi_contexts {
+                    entry.children.retain(|child| child != context);
+                }
+                self.push_bidi_event(
+                    "browsingContext.contextDestroyed",
+                    Json::object([
+                        ("context", Json::string(context)),
+                        ("url", Json::string("about:blank")),
+                    ]),
+                );
+                Ok(Json::object([]))
+            }
+            "browsingContext.navigate" => {
+                let context = bidi_required_context(params)?;
+                let url = params
+                    .and_then(|params| params.field("url"))
+                    .and_then(Json::as_str)
+                    .filter(|url| !url.is_empty())
+                    .ok_or(("invalid argument", "params.url must be a non-empty string"))?;
+                let wait = params
+                    .and_then(|params| params.field("wait"))
+                    .and_then(Json::as_str)
+                    .unwrap_or("none");
+                if !matches!(wait, "none" | "interactive" | "complete") {
+                    return Err((
+                        "invalid argument",
+                        "params.wait must be none, interactive, or complete",
+                    ));
+                }
+                let context_index = self
+                    .bidi_contexts
+                    .iter()
+                    .position(|entry| entry.id == context)
+                    .ok_or(("no such frame", "unknown browsing context"))?;
+                self.bidi_navigation = self.bidi_navigation.saturating_add(1);
+                let navigation = format!("nav-{}", self.bidi_navigation);
+                url.clone_into(&mut self.bidi_contexts[context_index].url);
+                url.clone_into(&mut self.current_url);
+                self.bidi_history.truncate(self.bidi_history_index + 1);
+                self.bidi_history.push(url.to_owned());
+                self.bidi_history_index = self.bidi_history.len().saturating_sub(1);
+                self.push_bidi_event(
+                    "browsingContext.navigationStarted",
+                    Json::object([
+                        ("context", Json::string(context)),
+                        ("navigation", Json::string(&navigation)),
+                        ("url", Json::string(url)),
+                        ("timestamp", Json::number(&0)),
+                    ]),
+                );
+                if wait != "none" {
+                    self.push_bidi_event(
+                        "browsingContext.domContentLoaded",
+                        Json::object([
+                            ("context", Json::string(context)),
+                            ("navigation", Json::string(&navigation)),
+                            ("url", Json::string(url)),
+                            ("timestamp", Json::number(&0)),
+                        ]),
+                    );
+                }
+                if wait == "complete" {
+                    self.push_bidi_event(
+                        "browsingContext.load",
+                        Json::object([
+                            ("context", Json::string(context)),
+                            ("navigation", Json::string(&navigation)),
+                            ("url", Json::string(url)),
+                            ("timestamp", Json::number(&0)),
+                        ]),
+                    );
+                }
+                if self.page_enabled {
+                    self.push_event(frame_navigated_event(&self.current_url, "aux-frame-1"));
+                }
+                Ok(Json::object([
+                    ("navigation", Json::string(&navigation)),
+                    ("url", Json::string(url)),
+                ]))
+            }
+            "browsingContext.reload" => {
+                let context = bidi_required_context(params)?;
+                let index = self
+                    .bidi_contexts
+                    .iter()
+                    .position(|entry| entry.id == context)
+                    .ok_or(("no such frame", "unknown browsing context"))?;
+                let url = self.bidi_contexts[index].url.clone();
+                self.bidi_navigation = self.bidi_navigation.saturating_add(1);
+                let navigation = format!("nav-{}", self.bidi_navigation);
+                self.push_bidi_event(
+                    "browsingContext.navigationStarted",
+                    Json::object([
+                        ("context", Json::string(context)),
+                        ("navigation", Json::string(&navigation)),
+                        ("url", Json::string(&url)),
+                        ("timestamp", Json::number(&0)),
+                    ]),
+                );
+                Ok(Json::object([
+                    ("navigation", Json::string(&navigation)),
+                    ("url", Json::string(&url)),
+                ]))
+            }
+            "browsingContext.back" | "browsingContext.forward" => {
+                let context = bidi_required_context(params)?;
+                if !self.bidi_contexts.iter().any(|entry| entry.id == context) {
+                    return Err(("no such frame", "unknown browsing context"));
+                }
+                let go_back = method == "browsingContext.back";
+                if go_back {
+                    if self.bidi_history_index > 0 {
+                        self.bidi_history_index -= 1;
+                    }
+                } else if self.bidi_history_index + 1 < self.bidi_history.len() {
+                    self.bidi_history_index += 1;
+                }
+                let url = self
+                    .bidi_history
+                    .get(self.bidi_history_index)
+                    .cloned()
+                    .unwrap_or_else(|| "about:blank".to_owned());
+                if let Some(entry) = self
+                    .bidi_contexts
+                    .iter_mut()
+                    .find(|entry| entry.id == context)
+                {
+                    entry.url.clone_from(&url);
+                }
+                self.current_url.clone_from(&url);
+                self.bidi_navigation = self.bidi_navigation.saturating_add(1);
+                let navigation = format!("nav-{}", self.bidi_navigation);
+                Ok(Json::object([
+                    ("navigation", Json::string(&navigation)),
+                    ("url", Json::string(&url)),
+                ]))
+            }
+            "browsingContext.setViewport" => {
+                let context = bidi_required_context(params)?;
+                let viewport = params
+                    .and_then(|params| params.field("viewport"))
+                    .ok_or(("invalid argument", "params.viewport is required"))?;
+                let width = viewport
+                    .field("width")
+                    .and_then(Json::as_f64)
+                    .filter(|width| *width > 0.0)
+                    .ok_or(("invalid argument", "viewport.width must be positive"))?;
+                let height = viewport
+                    .field("height")
+                    .and_then(Json::as_f64)
+                    .filter(|height| *height > 0.0)
+                    .ok_or(("invalid argument", "viewport.height must be positive"))?;
+                let entry = self
+                    .bidi_contexts
+                    .iter_mut()
+                    .find(|entry| entry.id == context)
+                    .ok_or(("no such frame", "unknown browsing context"))?;
+                entry.width = width;
+                entry.height = height;
+                Ok(Json::object([]))
+            }
+            "browsingContext.captureScreenshot" => {
+                let context = bidi_required_context(params)?;
+                if !self.bidi_contexts.iter().any(|entry| entry.id == context) {
+                    return Err(("no such frame", "unknown browsing context"));
+                }
+                Ok(Json::object([("data", Json::string(TINY_PNG_BASE64))]))
+            }
+            "browsingContext.setBypassCSP" | "browsingContext.handleUserPrompt" => {
+                let _ = bidi_required_context(params)?;
+                Ok(Json::object([]))
+            }
+            "script.evaluate" => {
+                let expression = bidi_expression(params)
+                    .ok_or(("invalid argument", "params.expression is required"))?;
+                if let Some(target) = params.and_then(|params| params.field("target"))
+                    && let Some(context) = target.field("context").and_then(Json::as_str)
+                    && !self.bidi_contexts.iter().any(|entry| entry.id == context)
+                {
+                    return Err(("no such frame", "unknown browsing context"));
+                }
+                match self.evaluate(&expression) {
+                    Ok(value) => Ok(bidi_remote(&value)),
+                    Err(text) => Ok(Json::object([
+                        ("type", Json::string("exception")),
+                        (
+                            "exceptionDetails",
+                            Json::object([("text", Json::string(&text))]),
+                        ),
+                    ])),
+                }
+            }
+            "script.callFunction" => {
+                let declaration = params
+                    .and_then(|params| params.field("functionDeclaration"))
+                    .and_then(Json::as_str)
+                    .ok_or(("invalid argument", "params.functionDeclaration is required"))?;
+                let arguments = params
+                    .and_then(|params| params.field("arguments"))
+                    .and_then(|arguments| match arguments {
+                        Json::Array(items) => Some(items.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                let mut rendered = Vec::new();
+                for argument in &arguments {
+                    rendered.push(bidi_argument_literal(argument).ok_or((
+                        "invalid argument",
+                        "unsupported script.callFunction argument",
+                    ))?);
+                }
+                let source = format!("({declaration})({})", rendered.join(","));
+                match self.evaluate(&source) {
+                    Ok(value) => Ok(bidi_remote(&value)),
+                    Err(text) => Ok(Json::object([
+                        ("type", Json::string("exception")),
+                        (
+                            "exceptionDetails",
+                            Json::object([("text", Json::string(&text))]),
+                        ),
+                    ])),
+                }
+            }
+            "script.getRealms" => Ok(Json::object([(
+                "realms",
+                Json::Array(vec![Json::object([
+                    ("realm", Json::string("aux-realm-1")),
+                    ("origin", Json::string("null")),
+                    ("type", Json::string("window")),
+                    ("context", Json::string(&self.bidi_current_context)),
+                ])]),
+            )])),
+            "script.disown" => Ok(Json::object([])),
+            "script.addPreloadScript" => {
+                if params
+                    .and_then(|params| params.field("functionDeclaration"))
+                    .and_then(Json::as_str)
+                    .is_none()
+                {
+                    return Err(("invalid argument", "params.functionDeclaration is required"));
+                }
+                self.next_bidi_id = self.next_bidi_id.saturating_add(1);
+                Ok(Json::object([(
+                    "script",
+                    Json::string(&format!("preload-{}", self.next_bidi_id)),
+                )]))
+            }
+            "script.removePreloadScript" => Ok(Json::object([])),
+            "script.getPreloadScripts" => Ok(Json::object([("scripts", Json::Array(Vec::new()))])),
+            "input.performActions" | "input.releaseActions" | "input.setFiles" => {
+                let _ = bidi_required_context(params)?;
+                Ok(Json::object([]))
+            }
+            "network.addIntercept" => {
+                if params
+                    .and_then(|params| params.field("phases"))
+                    .and_then(json_string_array)
+                    .is_none()
+                {
+                    return Err(("invalid argument", "params.phases must be an array"));
+                }
+                self.next_bidi_id = self.next_bidi_id.saturating_add(1);
+                Ok(Json::object([(
+                    "intercept",
+                    Json::string(&format!("intercept-{}", self.next_bidi_id)),
+                )]))
+            }
+            "network.removeIntercept"
+            | "network.continueRequest"
+            | "network.continueResponse"
+            | "network.failRequest"
+            | "network.provideResponse"
+            | "network.setCacheBehavior" => Ok(Json::object([])),
+            "storage.getCookies" => Ok(Json::object([
+                ("cookies", Json::Array(Vec::new())),
+                ("partitionKey", Json::object([])),
+            ])),
+            "storage.setCookie" | "storage.deleteCookies" => {
+                Ok(Json::object([("partitionKey", Json::object([]))]))
+            }
+            "browser.close" => Ok(Json::object([])),
+            _ => Err(("unknown command", "method not found")),
+        }
+    }
+
+    fn bidi_context_info(&self, id: &str) -> Option<Json> {
+        let context = self.bidi_contexts.iter().find(|entry| entry.id == id)?;
+        let mut fields = vec![
+            ("context".to_owned(), Json::string(&context.id)),
+            ("url".to_owned(), Json::string(&context.url)),
+            ("children".to_owned(), Json::Array(Vec::new())),
+            ("clientWindow".to_owned(), Json::string("aux-window-1")),
+            ("originalOpener".to_owned(), Json::Null),
+            ("userPromptHandler".to_owned(), Json::object([])),
+        ];
+        if let Some(parent) = &context.parent {
+            fields.push(("parent".to_owned(), Json::string(parent)));
+        }
+        Some(Json::Object(fields))
+    }
+
+    fn bidi_context_tree(
+        &self,
+        context: &BidiContextState,
+        max_depth: Option<usize>,
+        depth: usize,
+    ) -> Json {
+        let children = if max_depth.is_some_and(|limit| depth >= limit) {
+            Vec::new()
+        } else {
+            context
+                .children
+                .iter()
+                .filter_map(|child| self.bidi_contexts.iter().find(|entry| &entry.id == child))
+                .map(|child| self.bidi_context_tree(child, max_depth, depth + 1))
+                .collect()
         };
-        match self.evaluate(expression) {
-            Ok(value) => bidi_ok(id, bidi_remote(&value)),
-            Err(text) => bidi_ok(
-                id,
-                Json::object([
-                    ("type", Json::string("exception")),
-                    (
-                        "exceptionDetails",
-                        Json::object([("text", Json::string(&text))]),
-                    ),
-                ]),
-            ),
+        let mut fields = vec![
+            ("context".to_owned(), Json::string(&context.id)),
+            ("url".to_owned(), Json::string(&context.url)),
+            ("children".to_owned(), Json::Array(children)),
+            ("clientWindow".to_owned(), Json::string("aux-window-1")),
+            ("originalOpener".to_owned(), Json::Null),
+            ("userPromptHandler".to_owned(), Json::object([])),
+        ];
+        if let Some(parent) = &context.parent {
+            fields.push(("parent".to_owned(), Json::string(parent)));
         }
+        Json::Object(fields)
     }
 
     fn evaluate(&mut self, expression: &str) -> Result<ScriptValue, String> {
@@ -812,11 +2100,591 @@ impl Session {
         };
         match collected {
             Ok(nodes) => {
-                self.events.push(child_nodes_event(handle, nodes));
+                self.push_event(child_nodes_event(handle, nodes));
                 rpc_ok(id, Json::Object(Vec::new()))
             }
             Err(error) => dom_error(id, METHOD, &error),
         }
+    }
+
+    fn cdp_page_navigate(&mut self, request: &Json, id: Json) -> Json {
+        let Some(url) = request
+            .params_field("url")
+            .and_then(Json::as_str)
+            .filter(|url| !url.is_empty())
+        else {
+            return missing_param(id, "Page.navigate", "url");
+        };
+        self.cdp_navigation = self.cdp_navigation.saturating_add(1);
+        let loader_id = format!("aux-loader-{}", self.cdp_navigation);
+        let frame_id = request
+            .params_field("frameId")
+            .and_then(Json::as_str)
+            .unwrap_or("aux-frame-1")
+            .to_owned();
+        url.clone_into(&mut self.current_url);
+        if let Some(context) = self
+            .bidi_contexts
+            .iter_mut()
+            .find(|context| context.id == self.bidi_current_context)
+        {
+            url.clone_into(&mut context.url);
+        }
+        self.bidi_history.truncate(self.bidi_history_index + 1);
+        self.bidi_history.push(url.to_owned());
+        self.bidi_history_index = self.bidi_history.len().saturating_sub(1);
+        self.push_event(Json::object([
+            ("method", Json::string("Page.frameStartedLoading")),
+            (
+                "params",
+                Json::object([("frameId", Json::string(&frame_id))]),
+            ),
+        ]));
+        self.push_event(frame_navigated_event(url, &frame_id));
+        for name in ["DOMContentLoaded", "load"] {
+            self.push_event(Json::object([
+                ("method", Json::string("Page.lifecycleEvent")),
+                (
+                    "params",
+                    Json::object([
+                        ("frameId", Json::string(&frame_id)),
+                        ("loaderId", Json::string(&loader_id)),
+                        ("name", Json::string(name)),
+                        ("timestamp", Json::number(&0)),
+                    ]),
+                ),
+            ]));
+        }
+        self.push_event(Json::object([
+            ("method", Json::string("Page.domContentEventFired")),
+            ("params", Json::object([("timestamp", Json::number(&0))])),
+        ]));
+        self.push_event(Json::object([
+            ("method", Json::string("Page.loadEventFired")),
+            ("params", Json::object([("timestamp", Json::number(&0))])),
+        ]));
+        if self.network_enabled.get() {
+            self.push_event(Json::object([
+                ("method", Json::string("Network.requestWillBeSent")),
+                (
+                    "params",
+                    Json::object([
+                        ("requestId", Json::string(&loader_id)),
+                        ("loaderId", Json::string(&loader_id)),
+                        ("documentURL", Json::string(url)),
+                        (
+                            "request",
+                            Json::object([
+                                ("url", Json::string(url)),
+                                ("method", Json::string("GET")),
+                                ("headers", Json::object([])),
+                            ]),
+                        ),
+                        ("type", Json::string("Document")),
+                        ("frameId", Json::string(&frame_id)),
+                    ]),
+                ),
+            ]));
+        }
+        rpc_ok(
+            id,
+            Json::object([
+                ("frameId", Json::string(&frame_id)),
+                ("loaderId", Json::string(&loader_id)),
+                ("isDownload", Json::Bool(false)),
+            ]),
+        )
+    }
+
+    fn cdp_page_reload(&mut self, id: Json) -> Json {
+        let url = self.current_url.clone();
+        self.push_event(frame_navigated_event(&url, "aux-frame-1"));
+        rpc_ok(
+            id,
+            Json::object([
+                ("frameId", Json::string("aux-frame-1")),
+                ("loaderId", Json::string("aux-loader-1")),
+            ]),
+        )
+    }
+
+    fn window_for_target() -> Json {
+        Json::object([
+            ("windowId", Json::number(&1)),
+            ("bounds", window_bounds_json()),
+        ])
+    }
+
+    fn window_bounds() -> Json {
+        Json::object([("bounds", window_bounds_json())])
+    }
+
+    fn navigation_history(&self) -> Json {
+        let entries = self
+            .bidi_history
+            .iter()
+            .enumerate()
+            .map(|(index, url)| {
+                Json::object([
+                    ("id", Json::number(&index)),
+                    ("url", Json::string(url)),
+                    ("userTypedURL", Json::string(url)),
+                    ("title", Json::string("")),
+                    ("transitionType", Json::string("typed")),
+                ])
+            })
+            .collect();
+        Json::object([
+            ("currentIndex", Json::number(&self.bidi_history_index)),
+            ("entries", Json::Array(entries)),
+        ])
+    }
+
+    fn cdp_call_function_on(&mut self, request: &Json, id: Json) -> Json {
+        let Some(declaration) = request
+            .params_field("functionDeclaration")
+            .and_then(Json::as_str)
+        else {
+            return missing_param(id, "Runtime.callFunctionOn", "functionDeclaration");
+        };
+        let arguments = match request.params_field("arguments") {
+            Some(Json::Array(items)) => items.clone(),
+            Some(_) => {
+                return rpc_error(
+                    id,
+                    INVALID_PARAMS,
+                    "Runtime.callFunctionOn params.arguments must be an array",
+                );
+            }
+            None => Vec::new(),
+        };
+        let mut literals = Vec::new();
+        for argument in &arguments {
+            let literal = if let Some(value) = argument.field("value") {
+                json_to_js_literal(value)
+            } else {
+                argument
+                    .field("unserializableValue")
+                    .and_then(Json::as_str)
+                    .map(str::to_owned)
+            };
+            let Some(literal) = literal else {
+                return rpc_error(
+                    id,
+                    INVALID_PARAMS,
+                    "Runtime.callFunctionOn argument must carry value or unserializableValue",
+                );
+            };
+            literals.push(literal);
+        }
+        let source = format!("({declaration})({})", literals.join(","));
+        match self.evaluate(&source) {
+            Ok(value) => rpc_ok(id, Json::object([("result", cdp_remote(&value))])),
+            Err(text) => rpc_ok(
+                id,
+                Json::object([
+                    (
+                        "result",
+                        Json::object([
+                            ("type", Json::string("object")),
+                            ("subtype", Json::string("error")),
+                            ("description", Json::string(&text)),
+                        ]),
+                    ),
+                    (
+                        "exceptionDetails",
+                        Json::object([("text", Json::string(&text))]),
+                    ),
+                ]),
+            ),
+        }
+    }
+
+    fn cdp_get_properties(request: &Json, id: Json) -> Json {
+        if request
+            .params_field("objectId")
+            .and_then(Json::as_str)
+            .is_none()
+        {
+            return missing_param(id, "Runtime.getProperties", "objectId");
+        }
+        rpc_ok(
+            id,
+            Json::object([
+                ("result", Json::Array(Vec::new())),
+                ("internalProperties", Json::Array(Vec::new())),
+            ]),
+        )
+    }
+
+    fn cdp_dom_get_attributes(&mut self, request: &Json, id: Json) -> Json {
+        let Some(handle) = node_id(request) else {
+            return missing_node_id(id, "DOM.getAttributes");
+        };
+        if let Some(bridge) = self.document.as_deref_mut() {
+            return match bridge.node(handle) {
+                Ok(node) => rpc_ok(
+                    id,
+                    Json::object([("attributes", attribute_pairs(node.attributes))]),
+                ),
+                Err(error) => dom_error(id, "DOM.getAttributes", &error),
+            };
+        }
+        let Some(node) = self
+            .snapshot
+            .nodes()
+            .iter()
+            .find(|node| u64::from(node.id) == handle)
+        else {
+            return rpc_error(
+                id,
+                SERVER_ERROR,
+                &format!("DOM.getAttributes: node {handle} not found"),
+            );
+        };
+        rpc_ok(id, Json::object([("attributes", attribute_list(node))]))
+    }
+
+    fn cdp_dom_describe_node(&mut self, request: &Json, id: Json) -> Json {
+        let Some(handle) = node_id(request) else {
+            return missing_node_id(id, "DOM.describeNode");
+        };
+        if let Some(bridge) = self.document.as_deref_mut() {
+            return match bridge_node(bridge, handle) {
+                Ok(node) => rpc_ok(id, Json::object([("node", node)])),
+                Err(error) => dom_error(id, "DOM.describeNode", &error),
+            };
+        }
+        let snapshot = self.snapshot.clone();
+        match snapshot_subtree_json(&snapshot, handle) {
+            Some(node) => rpc_ok(id, Json::object([("node", node)])),
+            None => rpc_error(
+                id,
+                SERVER_ERROR,
+                &format!("DOM.describeNode: node {handle} not found"),
+            ),
+        }
+    }
+
+    fn cdp_dom_push_nodes(request: &Json, id: Json) -> Json {
+        let Some(Json::Array(items)) = request.params_field("backendNodeIds") else {
+            return missing_param(id, "DOM.pushNodesByBackendIdsToFrontend", "backendNodeIds");
+        };
+        let mut node_ids = Vec::new();
+        for item in items {
+            let Some(handle) = json_u64(item) else {
+                return rpc_error(
+                    id,
+                    INVALID_PARAMS,
+                    "DOM.pushNodesByBackendIdsToFrontend backendNodeIds must be numbers",
+                );
+            };
+            node_ids.push(Json::number(&handle));
+        }
+        rpc_ok(id, Json::object([("nodeIds", Json::Array(node_ids))]))
+    }
+
+    fn cdp_dom_focus(&mut self, request: &Json, id: Json) -> Json {
+        let Some(handle) = node_id(request) else {
+            return missing_node_id(id, "DOM.focus");
+        };
+        let exists = if let Some(bridge) = self.document.as_deref_mut() {
+            bridge.node(handle).is_ok()
+        } else {
+            self.snapshot
+                .nodes()
+                .iter()
+                .any(|node| u64::from(node.id) == handle)
+        };
+        if exists {
+            rpc_ok(id, Json::object([]))
+        } else {
+            rpc_error(
+                id,
+                SERVER_ERROR,
+                &format!("DOM.focus: node {handle} not found"),
+            )
+        }
+    }
+
+    fn cdp_dom_perform_search(&mut self, request: &Json, id: Json) -> Json {
+        let Some(query) = request.params_field("query").and_then(Json::as_str) else {
+            return missing_param(id, "DOM.performSearch", "query");
+        };
+        let needle = query.to_ascii_lowercase();
+        let mut results = Vec::new();
+        if let Some(bridge) = self.document.as_deref_mut() {
+            let root = bridge.document();
+            let mut stack = vec![root];
+            while let Some(handle) = stack.pop() {
+                let Ok(node) = bridge.node(handle) else {
+                    continue;
+                };
+                let matched = node.node_name.to_ascii_lowercase().contains(&needle)
+                    || node
+                        .node_value
+                        .as_deref()
+                        .is_some_and(|value| value.to_ascii_lowercase().contains(&needle))
+                    || node.attributes.iter().any(|(name, value)| {
+                        name.to_ascii_lowercase().contains(&needle)
+                            || value.to_ascii_lowercase().contains(&needle)
+                    });
+                if matched {
+                    results.push(u32::try_from(handle).unwrap_or(u32::MAX));
+                }
+                for child in node.children.iter().rev() {
+                    stack.push(*child);
+                }
+            }
+        } else {
+            for node in self.snapshot.nodes() {
+                let matched = node.local_name.to_ascii_lowercase().contains(&needle)
+                    || node.text.to_ascii_lowercase().contains(&needle)
+                    || node.attributes.iter().any(|attribute| {
+                        attribute.name.to_ascii_lowercase().contains(&needle)
+                            || attribute.value.to_ascii_lowercase().contains(&needle)
+                    });
+                if matched {
+                    results.push(node.id);
+                }
+            }
+        }
+        self.next_search_id = self.next_search_id.saturating_add(1);
+        let search_id = format!("search-{}", self.next_search_id);
+        let count = results.len();
+        self.search_results.insert(search_id.clone(), results);
+        rpc_ok(
+            id,
+            Json::object([
+                ("searchId", Json::string(&search_id)),
+                ("resultCount", Json::number(&count)),
+            ]),
+        )
+    }
+
+    fn cdp_dom_get_search_results(&mut self, request: &Json, id: Json) -> Json {
+        let Some(search_id) = request.params_field("searchId").and_then(Json::as_str) else {
+            return missing_param(id, "DOM.getSearchResults", "searchId");
+        };
+        let Some(results) = self.search_results.get(search_id) else {
+            return rpc_error(
+                id,
+                SERVER_ERROR,
+                &format!("DOM.getSearchResults: unknown searchId {search_id}"),
+            );
+        };
+        let from = request
+            .params_field("fromIndex")
+            .and_then(json_u64)
+            .and_then(|value| usize::try_from(value).ok())
+            .unwrap_or(0);
+        let to = request
+            .params_field("toIndex")
+            .and_then(json_u64)
+            .and_then(|value| usize::try_from(value).ok())
+            .unwrap_or(results.len());
+        let slice = if from <= to && from <= results.len() {
+            &results[from..to.min(results.len())]
+        } else {
+            &[]
+        };
+        let node_ids: Vec<Json> = slice.iter().map(Json::number).collect();
+        rpc_ok(id, Json::object([("nodeIds", Json::Array(node_ids))]))
+    }
+
+    fn cdp_dom_discard_search_results(&mut self, request: &Json, id: Json) -> Json {
+        let Some(search_id) = request.params_field("searchId").and_then(Json::as_str) else {
+            return missing_param(id, "DOM.discardSearchResults", "searchId");
+        };
+        self.search_results.remove(search_id);
+        rpc_ok(id, Json::object([]))
+    }
+
+    fn cdp_dom_resolve_node(&mut self, request: &Json, id: Json) -> Json {
+        let Some(handle) = node_id(request) else {
+            return missing_node_id(id, "DOM.resolveNode");
+        };
+        let exists = if let Some(bridge) = self.document.as_deref_mut() {
+            bridge.node(handle).is_ok()
+        } else {
+            self.snapshot
+                .nodes()
+                .iter()
+                .any(|node| u64::from(node.id) == handle)
+        };
+        if !exists {
+            return rpc_error(
+                id,
+                SERVER_ERROR,
+                &format!("DOM.resolveNode: node {handle} not found"),
+            );
+        }
+        rpc_ok(
+            id,
+            Json::object([(
+                "object",
+                Json::object([
+                    ("type", Json::string("object")),
+                    ("subtype", Json::string("node")),
+                    ("className", Json::string("Node")),
+                    ("description", Json::string("Node")),
+                    ("objectId", Json::string(&format!("node-{handle}"))),
+                ]),
+            )]),
+        )
+    }
+
+    fn cdp_accessibility_full(&self) -> Json {
+        let tree = accessibility_tree(&self.snapshot);
+        Json::object([("nodes", Json::Array(all_ax_nodes(&tree)))])
+    }
+
+    fn cdp_accessibility_partial(&self, request: &Json, id: Json) -> Json {
+        let handle = node_id(request).or_else(|| {
+            request
+                .params_field("objectId")
+                .and_then(Json::as_str)
+                .and_then(|object| object.strip_prefix("node-"))
+                .and_then(|digits| digits.parse::<u64>().ok())
+        });
+        let Some(handle) = handle else {
+            return rpc_error(
+                id,
+                INVALID_PARAMS,
+                "Accessibility.getPartialAXTree requires nodeId, backendNodeId, or objectId",
+            );
+        };
+        let tree = accessibility_tree(&self.snapshot);
+        let fetch_relatives = request
+            .params_field("fetchRelatives")
+            .and_then(Json::as_bool)
+            .unwrap_or(true);
+        let mut selected = BTreeSet::new();
+        if let Some(entry) = flatten_ax(&tree)
+            .into_iter()
+            .find(|(_, _, node)| u64::from(node.id) == handle)
+        {
+            let node_id = entry.2.id;
+            selected.insert(node_id);
+            if fetch_relatives {
+                for (id, parent, _) in flatten_ax(&tree) {
+                    if id == node_id {
+                        let mut cursor = parent;
+                        while let Some(current) = cursor {
+                            selected.insert(current);
+                            cursor = flatten_ax(&tree)
+                                .into_iter()
+                                .find(|(id, _, _)| *id == current)
+                                .and_then(|(_, parent, _)| parent);
+                        }
+                    }
+                }
+                for (id, _, _) in flatten_ax(&tree) {
+                    if ax_descendant(&tree, node_id, id) {
+                        selected.insert(id);
+                    }
+                }
+            }
+        }
+        let nodes = all_ax_nodes_filtered(&tree, &selected);
+        rpc_ok(id, Json::object([("nodes", Json::Array(nodes))]))
+    }
+
+    fn cdp_accessibility_root(&self, id: Json) -> Json {
+        let tree = accessibility_tree(&self.snapshot);
+        let Some(root) = tree.first() else {
+            return rpc_error(id, SERVER_ERROR, "Accessibility.getRootAXNode: empty tree");
+        };
+        rpc_ok(id, Json::object([("node", ax_node_json(root, None))]))
+    }
+
+    fn cdp_accessibility_ancestors(&self, request: &Json, id: Json) -> Json {
+        let Some(handle) = node_id(request) else {
+            return missing_node_id(id, "Accessibility.getAXNodeAndAncestors");
+        };
+        let tree = accessibility_tree(&self.snapshot);
+        let flat = flatten_ax(&tree);
+        let Some((_, mut parent, _)) = flat
+            .iter()
+            .find(|(_, _, node)| u64::from(node.id) == handle)
+            .copied()
+        else {
+            return rpc_ok(id, Json::object([("nodes", Json::Array(Vec::new()))]));
+        };
+        let mut path = vec![u32::try_from(handle).unwrap_or(u32::MAX)];
+        while let Some(current) = parent {
+            path.push(current);
+            parent = flat
+                .iter()
+                .find(|(id, _, _)| *id == current)
+                .and_then(|(_, parent, _)| *parent);
+        }
+        path.reverse();
+        let nodes = all_ax_nodes_filtered(&tree, &path.into_iter().collect());
+        rpc_ok(id, Json::object([("nodes", Json::Array(nodes))]))
+    }
+
+    fn cdp_accessibility_query(&self, request: &Json, id: Json) -> Json {
+        let accessible_name = request
+            .params_field("accessibleName")
+            .and_then(Json::as_str)
+            .map(str::to_ascii_lowercase);
+        let role = request
+            .params_field("role")
+            .and_then(Json::as_str)
+            .map(str::to_ascii_lowercase);
+        if accessible_name.is_none() && role.is_none() {
+            return rpc_error(
+                id,
+                INVALID_PARAMS,
+                "Accessibility.queryAXTree requires accessibleName or role",
+            );
+        }
+        let tree = accessibility_tree(&self.snapshot);
+        let mut selected = BTreeSet::new();
+        for (node_id, _, node) in flatten_ax(&tree) {
+            if accessible_name
+                .as_deref()
+                .is_some_and(|needle| !node.name.to_ascii_lowercase().contains(needle))
+            {
+                continue;
+            }
+            if role
+                .as_deref()
+                .is_some_and(|expected| node.role.name() != expected)
+            {
+                continue;
+            }
+            selected.insert(node_id);
+        }
+        let nodes = all_ax_nodes_filtered(&tree, &selected);
+        rpc_ok(id, Json::object([("nodes", Json::Array(nodes))]))
+    }
+
+    fn cdp_accessibility_children(&self, id: Json) -> Json {
+        let tree = accessibility_tree(&self.snapshot);
+        let nodes = all_ax_nodes(&tree);
+        rpc_ok(id, Json::object([("nodes", Json::Array(nodes))]))
+    }
+
+    fn cdp_network_response_body(&self, request: &Json, id: Json) -> Json {
+        let Some(request_id) = request.params_field("requestId").and_then(Json::as_str) else {
+            return missing_param(id, "Network.getResponseBody", "requestId");
+        };
+        let Some(body) = self.network_bodies.borrow().get(request_id).cloned() else {
+            return rpc_error(
+                id,
+                SERVER_ERROR,
+                "Network.getResponseBody: no resource with given identifier",
+            );
+        };
+        rpc_ok(
+            id,
+            Json::object([
+                ("body", Json::string(&String::from_utf8_lossy(&body))),
+                ("base64Encoded", Json::Bool(false)),
+            ]),
+        )
     }
 }
 
@@ -1197,6 +3065,361 @@ fn missing_param(id: Json, method: &str, parameter: &str) -> Json {
     )
 }
 
+fn window_bounds_json() -> Json {
+    Json::object([
+        ("left", Json::number(&0)),
+        ("top", Json::number(&0)),
+        ("width", Json::number(&800)),
+        ("height", Json::number(&600)),
+        ("windowState", Json::string("normal")),
+    ])
+}
+
+fn frame_tree(url: &str) -> Json {
+    let frame = Json::object([
+        ("id", Json::string("aux-frame-1")),
+        ("loaderId", Json::string("aux-loader-1")),
+        ("url", Json::string(url)),
+        ("domainAndRegistry", Json::string("")),
+        ("securityOrigin", Json::string(url)),
+        ("mimeType", Json::string("text/html")),
+        ("secureContext", Json::Bool(true)),
+        ("isInMainFrame", Json::Bool(true)),
+    ]);
+    Json::object([("frame", frame), ("childFrames", Json::Array(Vec::new()))])
+}
+
+fn layout_metrics() -> Json {
+    let viewport = Json::object([
+        ("pageX", Json::number(&0)),
+        ("pageY", Json::number(&0)),
+        ("clientWidth", Json::number(&800)),
+        ("clientHeight", Json::number(&600)),
+    ]);
+    let visual = Json::object([
+        ("offsetX", Json::number(&0)),
+        ("offsetY", Json::number(&0)),
+        ("pageX", Json::number(&0)),
+        ("pageY", Json::number(&0)),
+        ("clientWidth", Json::number(&800)),
+        ("clientHeight", Json::number(&600)),
+        ("scale", Json::number(&1)),
+        ("zoom", Json::number(&1)),
+    ]);
+    let content = Json::object([
+        ("x", Json::number(&0)),
+        ("y", Json::number(&0)),
+        ("width", Json::number(&800)),
+        ("height", Json::number(&600)),
+    ]);
+    Json::object([
+        ("layoutViewport", viewport.clone()),
+        ("visualViewport", visual.clone()),
+        ("contentSize", content.clone()),
+        ("cssLayoutViewport", viewport),
+        ("cssVisualViewport", visual),
+        ("cssContentSize", content),
+    ])
+}
+
+fn page_target_info(url: &str) -> Json {
+    Json::object([
+        ("targetId", Json::string("aux-target-1")),
+        ("type", Json::string("page")),
+        ("title", Json::string("")),
+        ("url", Json::string(url)),
+        ("attached", Json::Bool(false)),
+        ("canAccessOpener", Json::Bool(false)),
+        ("browserContextId", Json::string("aux-browser-context-1")),
+    ])
+}
+
+fn target_created_event() -> Json {
+    Json::object([
+        ("method", Json::string("Target.targetCreated")),
+        (
+            "params",
+            Json::object([("targetInfo", page_target_info("about:blank"))]),
+        ),
+    ])
+}
+
+fn target_attached_event() -> Json {
+    Json::object([
+        ("method", Json::string("Target.attachedToTarget")),
+        (
+            "params",
+            Json::object([
+                ("sessionId", Json::string("aux-session-1")),
+                ("targetInfo", page_target_info("about:blank")),
+                ("waitingForDebugger", Json::Bool(false)),
+            ]),
+        ),
+    ])
+}
+
+fn execution_context_created_event(url: &str) -> Json {
+    Json::object([
+        ("method", Json::string("Runtime.executionContextCreated")),
+        (
+            "params",
+            Json::object([(
+                "context",
+                Json::object([
+                    ("id", Json::number(&1)),
+                    ("origin", Json::string(url)),
+                    ("name", Json::string("")),
+                    ("uniqueId", Json::string("aux-context-unique-1")),
+                    (
+                        "auxData",
+                        Json::object([
+                            ("isDefault", Json::Bool(true)),
+                            ("type", Json::string("default")),
+                            ("frameId", Json::string("aux-frame-1")),
+                        ]),
+                    ),
+                ]),
+            )]),
+        ),
+    ])
+}
+
+fn flatten_ax(tree: &[AccessibleNode]) -> Vec<(u32, Option<u32>, &AccessibleNode)> {
+    let mut flat = Vec::new();
+    let mut stack: Vec<(&AccessibleNode, Option<u32>)> =
+        tree.iter().rev().map(|node| (node, None)).collect();
+    while let Some((node, parent)) = stack.pop() {
+        flat.push((node.id, parent, node));
+        for child in node.children.iter().rev() {
+            stack.push((child, Some(node.id)));
+        }
+    }
+    flat
+}
+
+fn ax_descendant(tree: &[AccessibleNode], ancestor: u32, target: u32) -> bool {
+    let flat = flatten_ax(tree);
+    let mut cursor = flat
+        .iter()
+        .find(|(id, _, _)| *id == target)
+        .and_then(|(_, parent, _)| *parent);
+    while let Some(current) = cursor {
+        if current == ancestor {
+            return true;
+        }
+        cursor = flat
+            .iter()
+            .find(|(id, _, _)| *id == current)
+            .and_then(|(_, parent, _)| *parent);
+    }
+    false
+}
+
+fn ax_property(name: &str, kind: &str, value: Json) -> Json {
+    Json::object([
+        ("name", Json::string(name)),
+        (
+            "value",
+            Json::object([("type", Json::string(kind)), ("value", value)]),
+        ),
+    ])
+}
+
+fn ax_toggle_value(toggle: Toggle) -> &'static str {
+    match toggle {
+        Toggle::True => "true",
+        Toggle::False => "false",
+        Toggle::Mixed => "mixed",
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn ax_node_json(node: &AccessibleNode, parent: Option<u32>) -> Json {
+    let mut fields = vec![
+        (
+            "nodeId".to_owned(),
+            Json::string(&format!("ax-{}", node.id)),
+        ),
+        ("ignored".to_owned(), Json::Bool(false)),
+        (
+            "role".to_owned(),
+            Json::object([
+                ("type", Json::string("role")),
+                ("value", Json::string(node.role.name())),
+            ]),
+        ),
+        ("backendDOMNodeId".to_owned(), Json::number(&node.id)),
+        ("frameId".to_owned(), Json::string("aux-frame-1")),
+        (
+            "childIds".to_owned(),
+            Json::Array(
+                node.children
+                    .iter()
+                    .map(|child| Json::string(&format!("ax-{}", child.id)))
+                    .collect(),
+            ),
+        ),
+    ];
+    if let Some(parent) = parent {
+        fields.push(("parentId".to_owned(), Json::string(&format!("ax-{parent}"))));
+    }
+    if !node.name.is_empty() {
+        fields.push((
+            "name".to_owned(),
+            Json::object([
+                ("type", Json::string("computedString")),
+                ("value", Json::string(&node.name)),
+            ]),
+        ));
+    }
+    if !node.description.is_empty() {
+        fields.push((
+            "description".to_owned(),
+            Json::object([
+                ("type", Json::string("computedString")),
+                ("value", Json::string(&node.description)),
+            ]),
+        ));
+    }
+    let mut properties = Vec::new();
+    if node.states.checked.is_some() {
+        properties.push(ax_property(
+            "checked",
+            "tristate",
+            Json::string(ax_toggle_value(
+                node.states.checked.unwrap_or(Toggle::False),
+            )),
+        ));
+    }
+    if let Some(pressed) = node.states.pressed {
+        properties.push(ax_property(
+            "pressed",
+            "tristate",
+            Json::string(ax_toggle_value(pressed)),
+        ));
+    }
+    if let Some(expanded) = node.states.expanded {
+        properties.push(ax_property("expanded", "boolean", Json::Bool(expanded)));
+    }
+    if let Some(selected) = node.states.selected {
+        properties.push(ax_property("selected", "boolean", Json::Bool(selected)));
+    }
+    if node.states.disabled {
+        properties.push(ax_property("disabled", "boolean", Json::Bool(true)));
+    }
+    if node.states.required {
+        properties.push(ax_property("required", "boolean", Json::Bool(true)));
+    }
+    if node.states.readonly {
+        properties.push(ax_property("readonly", "boolean", Json::Bool(true)));
+    }
+    if node.states.modal {
+        properties.push(ax_property("modal", "boolean", Json::Bool(true)));
+    }
+    if node.states.busy {
+        properties.push(ax_property("busy", "boolean", Json::Bool(true)));
+    }
+    if node.states.multiple {
+        properties.push(ax_property("multiselectable", "boolean", Json::Bool(true)));
+    }
+    if node.states.focusable {
+        properties.push(ax_property("focusable", "boolean", Json::Bool(true)));
+    }
+    if let Some(current) = &node.states.current {
+        properties.push(ax_property("current", "string", Json::string(current)));
+    }
+    if let Some(live) = &node.states.live {
+        properties.push(ax_property("live", "string", Json::string(live)));
+    }
+    if let Some(invalid) = node.states.invalid {
+        properties.push(ax_property(
+            "invalid",
+            "string",
+            Json::string(match invalid {
+                ae_a11y::Invalid::True => "true",
+                ae_a11y::Invalid::Grammar => "grammar",
+                ae_a11y::Invalid::Spelling => "spelling",
+            }),
+        ));
+    }
+    fields.push(("properties".to_owned(), Json::Array(properties)));
+    Json::Object(fields)
+}
+
+fn all_ax_nodes(tree: &[AccessibleNode]) -> Vec<Json> {
+    flatten_ax(tree)
+        .into_iter()
+        .map(|(_, parent, node)| ax_node_json(node, parent))
+        .collect()
+}
+
+fn all_ax_nodes_filtered(tree: &[AccessibleNode], selected: &BTreeSet<u32>) -> Vec<Json> {
+    flatten_ax(tree)
+        .into_iter()
+        .filter(|(id, _, _)| selected.contains(id))
+        .map(|(_, parent, node)| ax_node_json(node, parent))
+        .collect()
+}
+
+fn snapshot_subtree_json(snapshot: &Snapshot, handle: u64) -> Option<Json> {
+    let target = u32::try_from(handle).ok()?;
+    let by_id: BTreeMap<u32, &SnapshotNode> = snapshot
+        .nodes()
+        .iter()
+        .map(|node| (node.id, node))
+        .collect();
+    if !by_id.contains_key(&target) {
+        return None;
+    }
+    let mut children: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for node in snapshot.nodes() {
+        if let Some(parent) = node.parent {
+            children.entry(parent).or_default().push(node.id);
+        }
+    }
+    snapshot_subtree_build(target, &by_id, &children)
+}
+
+fn snapshot_subtree_build(
+    id: u32,
+    by_id: &BTreeMap<u32, &SnapshotNode>,
+    children: &BTreeMap<u32, Vec<u32>>,
+) -> Option<Json> {
+    let node = by_id.get(&id)?;
+    let nested = children
+        .get(&id)
+        .into_iter()
+        .flatten()
+        .filter_map(|child| snapshot_subtree_build(*child, by_id, children))
+        .collect();
+    Some(dom_node(node, nested))
+}
+
+fn json_to_js_literal(value: &Json) -> Option<String> {
+    match value {
+        Json::Null => Some("null".to_owned()),
+        Json::Bool(true) => Some("true".to_owned()),
+        Json::Bool(false) => Some("false".to_owned()),
+        Json::Number(token) => Some(token.clone()),
+        Json::String(text) => Some(json::stringify(&Json::String(text.clone()))),
+        Json::Array(items) => {
+            let mut rendered = Vec::new();
+            for item in items {
+                rendered.push(json_to_js_literal(item)?);
+            }
+            Some(format!("[{}]", rendered.join(",")))
+        }
+        Json::Object(fields) => {
+            let mut rendered = Vec::new();
+            for (key, item) in fields {
+                let key_literal = json::stringify(&Json::String(key.clone()));
+                rendered.push(format!("{key_literal}:{}", json_to_js_literal(item)?));
+            }
+            Some(format!("{{{}}}", rendered.join(",")))
+        }
+    }
+}
+
 fn no_document(id: Json) -> Json {
     rpc_error(id, SERVER_ERROR, "no runtime document attached")
 }
@@ -1211,6 +3434,174 @@ fn request_id(request: &Json) -> Json {
 
 fn request_method(request: &Json) -> Option<&str> {
     request.field("method").and_then(Json::as_str)
+}
+
+fn json_string_array(value: &Json) -> Option<Vec<String>> {
+    match value {
+        Json::Array(items) => items
+            .iter()
+            .map(|item| item.as_str().map(str::to_owned))
+            .collect(),
+        _ => None,
+    }
+}
+
+fn bidi_required_context(params: Option<&Json>) -> Result<&str, (&'static str, &'static str)> {
+    params
+        .and_then(|params| params.field("context"))
+        .and_then(Json::as_str)
+        .filter(|context| !context.is_empty())
+        .ok_or(("invalid argument", "params.context is required"))
+}
+
+fn bidi_expression(params: Option<&Json>) -> Option<String> {
+    let expression = params?.field("expression")?;
+    match expression {
+        Json::String(value) => Some(value.clone()),
+        Json::Object(_) => {
+            let kind = expression.field("type")?.as_str()?;
+            match kind {
+                "string" => expression
+                    .field("value")
+                    .and_then(Json::as_str)
+                    .map(str::to_owned),
+                "undefined" => Some("undefined".to_owned()),
+                "number" => expression
+                    .field("value")
+                    .and_then(Json::as_f64)
+                    .map(|value| value.to_string()),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn bidi_argument_literal(argument: &Json) -> Option<String> {
+    let kind = argument.field("type")?.as_str()?;
+    match kind {
+        "string" => {
+            let value = argument.field("value")?.as_str()?;
+            Some(json::stringify(&Json::String(value.to_owned())))
+        }
+        "number" => {
+            let value = argument.field("value")?;
+            match value {
+                Json::Number(token) => Some(token.clone()),
+                _ => None,
+            }
+        }
+        "boolean" => {
+            let value = argument.field("value")?.as_bool()?;
+            Some(if value { "true" } else { "false" }.to_owned())
+        }
+        "null" => Some("null".to_owned()),
+        "undefined" => Some("undefined".to_owned()),
+        _ => None,
+    }
+}
+
+fn headers_json(headers: &[(String, String)]) -> Json {
+    Json::Object(
+        headers
+            .iter()
+            .map(|(name, value)| (name.clone(), Json::String(value.clone())))
+            .collect(),
+    )
+}
+
+fn network_request_event(request_id: &str, request: &HostFetchRequest, ordinal: u64) -> Json {
+    let initiator = Json::object([("type", Json::string("other"))]);
+    let mut request_fields = vec![
+        ("url".to_owned(), Json::string(&request.url)),
+        ("method".to_owned(), Json::string(&request.method)),
+        ("headers".to_owned(), headers_json(&request.headers)),
+        ("initialPriority".to_owned(), Json::string("High")),
+        (
+            "referrerPolicy".to_owned(),
+            Json::string("strict-origin-when-cross-origin"),
+        ),
+    ];
+    if !request.body.is_empty() {
+        request_fields.push((
+            "postData".to_owned(),
+            Json::string(&String::from_utf8_lossy(&request.body)),
+        ));
+        request_fields.push(("hasPostData".to_owned(), Json::Bool(true)));
+    }
+    let _ = ordinal;
+    Json::object([
+        ("method", Json::string("Network.requestWillBeSent")),
+        (
+            "params",
+            Json::object([
+                ("requestId", Json::string(request_id)),
+                ("loaderId", Json::string("aux-loader-1")),
+                ("documentURL", Json::string(&request.url)),
+                ("request", Json::Object(request_fields)),
+                ("timestamp", Json::number(&0)),
+                ("wallTime", Json::number(&0)),
+                ("initiator", initiator),
+                ("redirectHasExtraInfo", Json::Bool(false)),
+                ("type", Json::string("Fetch")),
+                ("frameId", Json::string("aux-frame-1")),
+                ("hasUserGesture", Json::Bool(false)),
+            ]),
+        ),
+    ])
+}
+
+fn network_response_event(request_id: &str, response: &HostFetchResponse, size: usize) -> Json {
+    Json::object([
+        ("method", Json::string("Network.responseReceived")),
+        (
+            "params",
+            Json::object([
+                ("requestId", Json::string(request_id)),
+                ("loaderId", Json::string("aux-loader-1")),
+                ("timestamp", Json::number(&0)),
+                ("type", Json::string("Fetch")),
+                (
+                    "response",
+                    Json::object([
+                        ("url", Json::string(&response.url)),
+                        ("status", Json::number(&response.status)),
+                        ("statusText", Json::string(&response.status_text)),
+                        ("headers", headers_json(&response.headers)),
+                        ("mimeType", Json::string("application/octet-stream")),
+                        ("connectionReused", Json::Bool(false)),
+                        ("connectionId", Json::number(&0)),
+                        ("encodedDataLength", Json::number(&size)),
+                        ("securityState", Json::string("unknown")),
+                    ]),
+                ),
+                ("hasExtraInfo", Json::Bool(false)),
+                ("frameId", Json::string("aux-frame-1")),
+            ]),
+        ),
+    ])
+}
+
+fn frame_navigated_event(url: &str, frame_id: &str) -> Json {
+    Json::object([
+        ("method", Json::string("Page.frameNavigated")),
+        (
+            "params",
+            Json::object([(
+                "frame",
+                Json::object([
+                    ("id", Json::string(frame_id)),
+                    ("loaderId", Json::string("aux-loader-1")),
+                    ("url", Json::string(url)),
+                    ("domainAndRegistry", Json::string("")),
+                    ("securityOrigin", Json::string(url)),
+                    ("mimeType", Json::string("text/html")),
+                    ("secureContext", Json::Bool(true)),
+                    ("isInMainFrame", Json::Bool(true)),
+                ]),
+            )]),
+        ),
+    ])
 }
 
 fn rpc_ok(id: Json, result: Json) -> Json {
@@ -1249,6 +3640,8 @@ fn bidi_error(id: Json, error: &str, message: &str) -> Json {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::too_many_lines)]
+
     use super::{DocumentBridge, Json, RuntimeNode, Session, json};
     use ae_a11y::{Attribute, Snapshot, SnapshotNode};
     use ae_js_vm::DomHostError;
@@ -1342,10 +3735,9 @@ mod tests {
         assert!(contains_string(root, "Go"));
         assert_eq!(string_at(root, &["nodeName"])?, "#document");
 
-        let unknown =
-            parsed(&session.cdp(
-                r#"{"id":6,"method":"Page.navigate","params":{"url":"https://example.test"}}"#,
-            ))?;
+        let unknown = parsed(
+            &session.cdp(r#"{"id":6,"method":"Emulation.experimentalNotACommand","params":{}}"#),
+        )?;
         assert_eq!(number_at(&unknown, &["error", "code"])?, "-32601");
 
         let broken = parsed(&session.cdp("{"))?;
@@ -1354,8 +3746,9 @@ mod tests {
         let missing = parsed(&session.cdp(r#"{"id":10,"method":"Runtime.evaluate","params":{}}"#))?;
         assert_eq!(number_at(&missing, &["error", "code"])?, "-32602");
 
-        let bidi_unknown =
-            parsed(&session.bidi(r#"{"id":7,"method":"browsingContext.navigate","params":{}}"#))?;
+        let bidi_unknown = parsed(
+            &session.bidi(r#"{"id":7,"method":"browsingContext.doesNotExist","params":{}}"#),
+        )?;
         assert_eq!(string_at(&bidi_unknown, &["type"])?, "error");
         assert_eq!(string_at(&bidi_unknown, &["error"])?, "unknown command");
 
@@ -1417,6 +3810,457 @@ mod tests {
         let details = string_at(&thrown, &["result", "exceptionDetails", "text"])?;
         assert!(details.contains("ReferenceError"), "{details}");
         assert!(thrown.field("error").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn cdp_domain_shapes_and_events() -> Result<(), String> {
+        let mut session = session()?;
+        let runtime = parsed(&session.cdp(r#"{"id":1,"method":"Runtime.enable"}"#))?;
+        assert_eq!(runtime.field("result"), Some(&Json::Object(Vec::new())));
+        let events = session.take_events();
+        assert_eq!(events.len(), 1, "Runtime.enable emits one context event");
+        let context = parsed(&events[0])?;
+        assert_eq!(
+            string_at(&context, &["method"])?,
+            "Runtime.executionContextCreated"
+        );
+        assert!(context.field("id").is_none(), "events carry no JSON-RPC id");
+        assert_eq!(number_at(&context, &["params", "context", "id"])?, "1");
+        assert!(contains_string(&context, "aux-frame-1"));
+
+        let page = parsed(&session.cdp(r#"{"id":2,"method":"Page.enable"}"#))?;
+        assert!(page.field("error").is_none());
+        let navigation = parsed(&session.cdp(
+            r#"{"id":3,"method":"Page.navigate","params":{"url":"https://example.test/app"}}"#,
+        ))?;
+        assert_eq!(
+            string_at(&navigation, &["result", "frameId"])?,
+            "aux-frame-1"
+        );
+        assert_eq!(
+            string_at(&navigation, &["result", "loaderId"])?,
+            "aux-loader-1"
+        );
+        let events = session.take_events();
+        let methods: Vec<String> = events
+            .iter()
+            .map(|event| {
+                parsed(event).and_then(|value| string_at(&value, &["method"]).map(str::to_owned))
+            })
+            .collect::<Result<_, _>>()?;
+        assert_eq!(
+            &methods[..4],
+            [
+                "Page.frameStartedLoading",
+                "Page.frameNavigated",
+                "Page.lifecycleEvent",
+                "Page.lifecycleEvent"
+            ]
+        );
+        assert_eq!(methods[4], "Page.domContentEventFired");
+        assert_eq!(methods[5], "Page.loadEventFired");
+        assert!(contains_string(
+            &parsed(&events[1])?,
+            "https://example.test/app"
+        ));
+
+        let history = parsed(&session.cdp(r#"{"id":4,"method":"Page.getNavigationHistory"}"#))?;
+        let entries = array_at(&history, &["result", "entries"])?;
+        assert_eq!(
+            string_at(entries.last().ok_or("missing history entry")?, &["url"])?,
+            "https://example.test/app"
+        );
+        let tree = parsed(&session.cdp(r#"{"id":5,"method":"Page.getFrameTree"}"#))?;
+        assert_eq!(
+            string_at(&tree, &["result", "frameTree", "frame", "id"])?,
+            "aux-frame-1"
+        );
+        let metrics = parsed(&session.cdp(r#"{"id":6,"method":"Page.getLayoutMetrics"}"#))?;
+        assert_eq!(
+            number_at(&metrics, &["result", "layoutViewport", "clientWidth"])?,
+            "800"
+        );
+        let screenshot = parsed(&session.cdp(r#"{"id":7,"method":"Page.captureScreenshot"}"#))?;
+        assert!(string_at(&screenshot, &["result", "data"])?.len() > 20);
+
+        let script = parsed(&session.cdp(
+            r#"{"id":8,"method":"Page.addScriptToEvaluateOnNewDocument","params":{"source":"window.__preload=1"}}"#,
+        ))?;
+        assert_eq!(string_at(&script, &["result", "identifier"])?, "script-1");
+        let removed = parsed(&session.cdp(
+            r#"{"id":9,"method":"Page.removeScriptToEvaluateOnNewDocument","params":{"identifier":"script-1"}}"#,
+        ))?;
+        assert!(removed.field("error").is_none());
+
+        let missing_url =
+            parsed(&session.cdp(r#"{"id":10,"method":"Page.navigate","params":{}}"#))?;
+        assert_eq!(number_at(&missing_url, &["error", "code"])?, "-32602");
+        assert_eq!(
+            string_at(&missing_url, &["error", "message"])?,
+            "Page.navigate requires params.url"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cdp_runtime_target_and_input_protocol() -> Result<(), String> {
+        let mut session = session()?;
+        let called = parsed(&session.cdp(
+            r#"{"id":1,"method":"Runtime.callFunctionOn","params":{"functionDeclaration":"function(a,b){return a+b;}","arguments":[{"value":2},{"value":3}]}}"#,
+        ))?;
+        assert_eq!(number_at(&called, &["result", "result", "value"])?, "5");
+        let missing_fn =
+            parsed(&session.cdp(r#"{"id":2,"method":"Runtime.callFunctionOn","params":{}}"#))?;
+        assert_eq!(number_at(&missing_fn, &["error", "code"])?, "-32602");
+
+        let props = parsed(
+            &session
+                .cdp(r#"{"id":3,"method":"Runtime.getProperties","params":{"objectId":"node-1"}}"#),
+        )?;
+        assert_eq!(array_at(&props, &["result", "result"])?.len(), 0);
+        let missing_object =
+            parsed(&session.cdp(r#"{"id":4,"method":"Runtime.getProperties","params":{}}"#))?;
+        assert_eq!(number_at(&missing_object, &["error", "code"])?, "-32602");
+
+        let compiled = parsed(&session.cdp(
+            r#"{"id":5,"method":"Runtime.compileScript","params":{"expression":"6*7","sourceURL":""}}"#,
+        ))?;
+        assert_eq!(string_at(&compiled, &["result", "scriptId"])?, "script-1");
+        let ran = parsed(
+            &session
+                .cdp(r#"{"id":6,"method":"Runtime.runScript","params":{"scriptId":"script-1"}}"#),
+        )?;
+        assert_eq!(number_at(&ran, &["result", "result", "value"])?, "42");
+        let unknown_script = parsed(
+            &session
+                .cdp(r#"{"id":7,"method":"Runtime.runScript","params":{"scriptId":"missing"}}"#),
+        )?;
+        assert_eq!(number_at(&unknown_script, &["error", "code"])?, "-32000");
+
+        let discover = parsed(
+            &session
+                .cdp(r#"{"id":8,"method":"Target.setDiscoverTargets","params":{"discover":true}}"#),
+        )?;
+        assert!(discover.field("error").is_none());
+        let auto_attach = parsed(&session.cdp(
+            r#"{"id":9,"method":"Target.setAutoAttach","params":{"autoAttach":true,"waitForDebuggerOnStart":false,"flatten":true}}"#,
+        ))?;
+        assert!(auto_attach.field("error").is_none());
+        let events = session.take_events();
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            string_at(&parsed(&events[0])?, &["method"])?,
+            "Target.targetCreated"
+        );
+        assert_eq!(
+            string_at(&parsed(&events[1])?, &["method"])?,
+            "Target.attachedToTarget"
+        );
+        let targets = parsed(&session.cdp(r#"{"id":10,"method":"Target.getTargets"}"#))?;
+        let infos = array_at(&targets, &["result", "targetInfos"])?;
+        assert_eq!(string_at(&infos[0], &["targetId"])?, "aux-target-1");
+        let attached = parsed(&session.cdp(
+            r#"{"id":11,"method":"Target.attachToTarget","params":{"targetId":"aux-target-1","flatten":true}}"#,
+        ))?;
+        assert_eq!(
+            string_at(&attached, &["result", "sessionId"])?,
+            "aux-session-1"
+        );
+        let missing_target = parsed(
+            &session.cdp(r#"{"id":12,"method":"Target.attachToTarget","params":{"flatten":true}}"#),
+        )?;
+        assert_eq!(number_at(&missing_target, &["error", "code"])?, "-32602");
+
+        let mouse = parsed(&session.cdp(
+            r#"{"id":13,"method":"Input.dispatchMouseEvent","params":{"type":"mousePressed","x":4,"y":5,"button":"left","clickCount":1}}"#,
+        ))?;
+        assert!(mouse.field("error").is_none());
+        let bad_mouse = parsed(&session.cdp(
+            r#"{"id":14,"method":"Input.dispatchMouseEvent","params":{"type":"tap","x":4,"y":5}}"#,
+        ))?;
+        assert_eq!(number_at(&bad_mouse, &["error", "code"])?, "-32602");
+        let key = parsed(&session.cdp(
+            r#"{"id":15,"method":"Input.dispatchKeyEvent","params":{"type":"keyDown","key":"Enter","code":"Enter","windowsVirtualKeyCode":13}}"#,
+        ))?;
+        assert!(key.field("error").is_none());
+        let text = parsed(
+            &session.cdp(r#"{"id":16,"method":"Input.insertText","params":{"text":"hello"}}"#),
+        )?;
+        assert!(text.field("error").is_none());
+        let missing_text =
+            parsed(&session.cdp(r#"{"id":17,"method":"Input.insertText","params":{}}"#))?;
+        assert_eq!(number_at(&missing_text, &["error", "code"])?, "-32602");
+        Ok(())
+    }
+
+    #[test]
+    fn cdp_dom_extensions_and_network_shapes() -> Result<(), String> {
+        let mut session = session()?;
+        let attributes =
+            parsed(&session.cdp(r#"{"id":1,"method":"DOM.getAttributes","params":{"nodeId":1}}"#))?;
+        assert_eq!(
+            array_at(&attributes, &["result", "attributes"])?,
+            [Json::String("id".to_owned()), Json::String("go".to_owned())]
+        );
+        let described =
+            parsed(&session.cdp(r#"{"id":2,"method":"DOM.describeNode","params":{"nodeId":1}}"#))?;
+        assert_eq!(
+            string_at(&described, &["result", "node", "nodeName"])?,
+            "BUTTON"
+        );
+        let pushed = parsed(&session.cdp(
+            r#"{"id":3,"method":"DOM.pushNodesByBackendIdsToFrontend","params":{"backendNodeIds":[1,2]}}"#,
+        ))?;
+        let ids = array_at(&pushed, &["result", "nodeIds"])?;
+        assert_eq!(ids.len(), 2);
+        let missing_ids = parsed(
+            &session.cdp(r#"{"id":4,"method":"DOM.pushNodesByBackendIdsToFrontend","params":{}}"#),
+        )?;
+        assert_eq!(number_at(&missing_ids, &["error", "code"])?, "-32602");
+
+        let search = parsed(
+            &session.cdp(r#"{"id":5,"method":"DOM.performSearch","params":{"query":"Go"}}"#),
+        )?;
+        let search_id = string_at(&search, &["result", "searchId"])?.to_owned();
+        assert_eq!(number_at(&search, &["result", "resultCount"])?, "2");
+        let results = parsed(&session.cdp(&format!(
+            r#"{{"id":6,"method":"DOM.getSearchResults","params":{{"searchId":"{search_id}","fromIndex":0,"toIndex":2}}}}"#
+        )))?;
+        assert_eq!(array_at(&results, &["result", "nodeIds"])?.len(), 2);
+        let discarded = parsed(&session.cdp(&format!(
+            r#"{{"id":7,"method":"DOM.discardSearchResults","params":{{"searchId":"{search_id}"}}}}"#
+        )))?;
+        assert!(discarded.field("error").is_none());
+        let stale = parsed(&session.cdp(&format!(
+            r#"{{"id":8,"method":"DOM.getSearchResults","params":{{"searchId":"{search_id}","fromIndex":0,"toIndex":1}}}}"#
+        )))?;
+        assert_eq!(number_at(&stale, &["error", "code"])?, "-32000");
+
+        let resolved =
+            parsed(&session.cdp(r#"{"id":9,"method":"DOM.resolveNode","params":{"nodeId":1}}"#))?;
+        assert_eq!(
+            string_at(&resolved, &["result", "object", "objectId"])?,
+            "node-1"
+        );
+        let missing_node =
+            parsed(&session.cdp(r#"{"id":10,"method":"DOM.resolveNode","params":{"nodeId":99}}"#))?;
+        assert_eq!(number_at(&missing_node, &["error", "code"])?, "-32000");
+        let box_model =
+            parsed(&session.cdp(r#"{"id":11,"method":"DOM.getBoxModel","params":{"nodeId":1}}"#))?;
+        assert_eq!(number_at(&box_model, &["error", "code"])?, "-32000");
+        assert!(string_at(&box_model, &["error", "message"])?.contains("layout geometry"));
+        let unsupported = parsed(&session.cdp(
+            r#"{"id":12,"method":"DOM.setOuterHTML","params":{"nodeId":1,"outerHTML":"<p>x</p>"}}"#,
+        ))?;
+        assert_eq!(number_at(&unsupported, &["error", "code"])?, "-32000");
+
+        let network = parsed(
+            &session
+                .cdp(r#"{"id":13,"method":"Network.enable","params":{"maxTotalBufferSize":1000}}"#),
+        )?;
+        assert!(network.field("error").is_none());
+        let cache = parsed(&session.cdp(
+            r#"{"id":14,"method":"Network.setCacheDisabled","params":{"cacheDisabled":true}}"#,
+        ))?;
+        assert!(cache.field("error").is_none());
+        let missing_cache =
+            parsed(&session.cdp(r#"{"id":15,"method":"Network.setCacheDisabled","params":{}}"#))?;
+        assert_eq!(number_at(&missing_cache, &["error", "code"])?, "-32602");
+        let cookies = parsed(&session.cdp(
+            r#"{"id":16,"method":"Network.getCookies","params":{"urls":["https://example.test"]}}"#,
+        ))?;
+        assert_eq!(array_at(&cookies, &["result", "cookies"])?.len(), 0);
+        let body = parsed(&session.cdp(
+            r#"{"id":17,"method":"Network.getResponseBody","params":{"requestId":"missing"}}"#,
+        ))?;
+        assert_eq!(number_at(&body, &["error", "code"])?, "-32000");
+        Ok(())
+    }
+
+    #[test]
+    fn cdp_accessibility_tree_shapes() -> Result<(), String> {
+        let mut session = session()?;
+        let enabled = parsed(&session.cdp(r#"{"id":1,"method":"Accessibility.enable"}"#))?;
+        assert!(enabled.field("error").is_none());
+        let full = parsed(&session.cdp(r#"{"id":2,"method":"Accessibility.getFullAXTree"}"#))?;
+        let nodes = array_at(&full, &["result", "nodes"])?;
+        assert_eq!(nodes.len(), 1);
+        let node = &nodes[0];
+        assert_eq!(number_at(node, &["backendDOMNodeId"])?, "1");
+        assert_eq!(string_at(node, &["role", "value"])?, "button");
+        assert_eq!(string_at(node, &["name", "value"])?, "Go");
+        assert_eq!(string_at(node, &["nodeId"])?, "ax-1");
+        assert_eq!(node.field("ignored"), Some(&Json::Bool(false)));
+        let partial = parsed(&session.cdp(
+            r#"{"id":3,"method":"Accessibility.getPartialAXTree","params":{"backendNodeId":1,"fetchRelatives":true}}"#,
+        ))?;
+        assert_eq!(array_at(&partial, &["result", "nodes"])?.len(), 1);
+        let root = parsed(&session.cdp(r#"{"id":4,"method":"Accessibility.getRootAXNode"}"#))?;
+        assert_eq!(
+            string_at(&root, &["result", "node", "role", "value"])?,
+            "button"
+        );
+        let query = parsed(&session.cdp(
+            r#"{"id":5,"method":"Accessibility.queryAXTree","params":{"role":"button","accessibleName":"go"}}"#,
+        ))?;
+        assert_eq!(array_at(&query, &["result", "nodes"])?.len(), 1);
+        let no_match = parsed(
+            &session
+                .cdp(r#"{"id":6,"method":"Accessibility.queryAXTree","params":{"role":"link"}}"#),
+        )?;
+        assert_eq!(array_at(&no_match, &["result", "nodes"])?.len(), 0);
+        let missing = parsed(
+            &session.cdp(r#"{"id":7,"method":"Accessibility.getPartialAXTree","params":{}}"#),
+        )?;
+        assert_eq!(number_at(&missing, &["error", "code"])?, "-32602");
+        Ok(())
+    }
+
+    #[test]
+    fn bidi_session_browsing_context_and_script_protocol() -> Result<(), String> {
+        let mut session = session()?;
+        let status = parsed(&session.bidi(r#"{"id":1,"method":"session.status","params":{}}"#))?;
+        assert_eq!(string_at(&status, &["type"])?, "success");
+        assert_eq!(
+            status.field("result").and_then(|r| r.field("ready")),
+            Some(&Json::Bool(true))
+        );
+        let new = parsed(
+            &session.bidi(r#"{"id":2,"method":"session.new","params":{"capabilities":{}}}"#),
+        )?;
+        assert_eq!(
+            string_at(&new, &["result", "capabilities", "browserName"])?,
+            "aux-engine"
+        );
+        assert_eq!(
+            string_at(&new, &["result", "sessionId"])?,
+            "aux-bidi-session-1"
+        );
+
+        let subscribe = parsed(&session.bidi(
+            r#"{"id":3,"method":"session.subscribe","params":{"events":["browsingContext.navigationStarted","browsingContext.domContentLoaded","browsingContext.load"]}}"#,
+        ))?;
+        let subscription = string_at(&subscribe, &["result", "subscription"])?.to_owned();
+        assert!(subscription.starts_with("sub-"), "{subscription}");
+        let navigate = parsed(&session.bidi(
+            r#"{"id":4,"method":"browsingContext.navigate","params":{"context":"aux-context-1","url":"https://example.test/page","wait":"complete"}}"#,
+        ))?;
+        assert_eq!(string_at(&navigate, &["result", "navigation"])?, "nav-1");
+        assert_eq!(
+            string_at(&navigate, &["result", "url"])?,
+            "https://example.test/page"
+        );
+        let events = session.take_bidi_events();
+        assert_eq!(events.len(), 3);
+        let methods: Vec<String> = events
+            .iter()
+            .map(|event| {
+                parsed(event).and_then(|value| {
+                    assert_eq!(string_at(&value, &["type"])?, "event");
+                    string_at(&value, &["method"]).map(str::to_owned)
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        assert_eq!(
+            methods,
+            [
+                "browsingContext.navigationStarted",
+                "browsingContext.domContentLoaded",
+                "browsingContext.load"
+            ]
+        );
+        assert!(contains_string(&parsed(&events[0])?, "nav-1"));
+
+        let tree =
+            parsed(&session.bidi(r#"{"id":5,"method":"browsingContext.getTree","params":{}}"#))?;
+        let contexts = array_at(&tree, &["result", "contexts"])?;
+        assert_eq!(string_at(&contexts[0], &["context"])?, "aux-context-1");
+        assert_eq!(
+            string_at(&contexts[0], &["url"])?,
+            "https://example.test/page"
+        );
+        let back = parsed(&session.bidi(
+            r#"{"id":6,"method":"browsingContext.back","params":{"context":"aux-context-1"}}"#,
+        ))?;
+        assert_eq!(string_at(&back, &["result", "url"])?, "about:blank");
+        let forward = parsed(&session.bidi(
+            r#"{"id":7,"method":"browsingContext.forward","params":{"context":"aux-context-1"}}"#,
+        ))?;
+        assert_eq!(
+            string_at(&forward, &["result", "url"])?,
+            "https://example.test/page"
+        );
+
+        let source = parsed(&session.bidi(
+            r#"{"id":8,"method":"script.evaluate","params":{"expression":{"type":"string","value":"2+3"}}}"#,
+        ))?;
+        assert_eq!(number_at(&source, &["result", "value"])?, "5");
+        let call = parsed(&session.bidi(
+            r#"{"id":9,"method":"script.callFunction","params":{"functionDeclaration":"function(a,b){return a*b;}","arguments":[{"type":"number","value":6},{"type":"number","value":7}]}}"#,
+        ))?;
+        assert_eq!(number_at(&call, &["result", "value"])?, "42");
+        let realms = parsed(&session.bidi(r#"{"id":10,"method":"script.getRealms","params":{}}"#))?;
+        assert_eq!(array_at(&realms, &["result", "realms"])?.len(), 1);
+
+        let bad_eval =
+            parsed(&session.bidi(r#"{"id":11,"method":"script.evaluate","params":{}}"#))?;
+        assert_eq!(string_at(&bad_eval, &["type"])?, "error");
+        assert_eq!(string_at(&bad_eval, &["error"])?, "invalid argument");
+        let bad_navigate =
+            parsed(&session.bidi(r#"{"id":12,"method":"browsingContext.navigate","params":{}}"#))?;
+        assert_eq!(string_at(&bad_navigate, &["error"])?, "invalid argument");
+        let bad_viewport = parsed(&session.bidi(
+            r#"{"id":13,"method":"browsingContext.setViewport","params":{"context":"aux-context-1","viewport":{"width":0,"height":600}}}"#,
+        ))?;
+        assert_eq!(string_at(&bad_viewport, &["error"])?, "invalid argument");
+        let viewport = parsed(&session.bidi(
+            r#"{"id":14,"method":"browsingContext.setViewport","params":{"context":"aux-context-1","viewport":{"width":1024,"height":768}}}"#,
+        ))?;
+        assert!(viewport.field("error").is_none());
+        let unknown_context = parsed(&session.bidi(
+            r#"{"id":15,"method":"browsingContext.navigate","params":{"context":"missing","url":"https://example.test/"}}"#,
+        ))?;
+        assert_eq!(string_at(&unknown_context, &["error"])?, "no such frame");
+
+        let _ = parsed(&session.bidi(&format!(
+            r#"{{"id":16,"method":"session.unsubscribe","params":{{"subscriptions":["{subscription}"]}}}}"#
+        )))?;
+        let create = parsed(
+            &session.bidi(r#"{"id":17,"method":"browsingContext.create","params":{"type":"tab"}}"#),
+        )?;
+        let created_context = string_at(&create, &["result", "context"])?.to_owned();
+        assert!(created_context.starts_with("aux-context-"));
+        Ok(())
+    }
+
+    #[test]
+    fn bidi_subscribed_events_follow_subscription_state() -> Result<(), String> {
+        let mut session = session()?;
+        let created = parsed(
+            &session.bidi(r#"{"id":1,"method":"browsingContext.create","params":{"type":"tab"}}"#),
+        )?;
+        assert!(created.field("result").is_some());
+        assert!(
+            session.take_bidi_events().is_empty(),
+            "unsubscribed events are not sent"
+        );
+        let subscribe = parsed(&session.bidi(
+            r#"{"id":2,"method":"session.subscribe","params":{"events":["browsingContext"]}}"#,
+        ))?;
+        assert!(subscribe.field("error").is_none());
+        let _ = parsed(
+            &session.bidi(r#"{"id":3,"method":"browsingContext.create","params":{"type":"tab"}}"#),
+        )?;
+        let events = session.take_bidi_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            string_at(&parsed(&events[0])?, &["method"])?,
+            "browsingContext.contextCreated"
+        );
+        let malformed = parsed(&session.bidi("{"))?;
+        assert_eq!(string_at(&malformed, &["type"])?, "error");
+        assert_eq!(string_at(&malformed, &["error"])?, "invalid argument");
         Ok(())
     }
 

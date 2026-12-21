@@ -27,6 +27,15 @@ pub struct Decision {
     pub blocker: Option<Blocker>,
 }
 
+/// Request-side fields a declarative rule condition can inspect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RequestContext<'a> {
+    /// Host of the request URL, if the request URL has a host.
+    pub request_domain: Option<&'a str>,
+    /// Host of the document that initiated the request.
+    pub initiator_domain: Option<&'a str>,
+}
+
 #[derive(Debug)]
 struct Listener {
     extension: ExtensionId,
@@ -118,13 +127,29 @@ impl FilterEngine {
     /// Returns [`ExtensionError`] when a listener's host is missing, its script
     /// fails, or its decision is not cancel, continue, or a legal redirect.
     pub fn intercept(&mut self, url: &str, kind: ResourceKind) -> Result<Decision, ExtensionError> {
+        let context = RequestContext::default();
+        self.intercept_with_context(url, kind, context)
+    }
+
+    /// Runs blocking listeners, then declarative rules with explicit request
+    /// and initiator domains (Chrome `declarativeNetRequest` `requestDomains`,
+    /// `excludedRequestDomains`, and `initiatorDomains`).
+    ///
+    /// # Errors
+    /// Same as [`Self::intercept`].
+    pub fn intercept_with_context(
+        &mut self,
+        url: &str,
+        kind: ResourceKind,
+        context: RequestContext<'_>,
+    ) -> Result<Decision, ExtensionError> {
         if url.len() > 8192 {
             return Err(ExtensionError::UrlTooLarge);
         }
         if let Some(decision) = self.blocking(url, kind)? {
             return Ok(decision);
         }
-        Ok(self.declarative(url, kind))
+        Ok(self.declarative(url, kind, context))
     }
 
     fn blocking(
@@ -154,10 +179,21 @@ impl FilterEngine {
         Ok(None)
     }
 
-    fn declarative(&self, url: &str, kind: ResourceKind) -> Decision {
+    fn declarative(&self, url: &str, kind: ResourceKind, context: RequestContext<'_>) -> Decision {
         let mut winner: Option<&DeclarativeRule> = None;
         for rule in &self.rules {
-            if !rule.applies(url, kind) {
+            let matches = if context.request_domain.is_none() && context.initiator_domain.is_none()
+            {
+                rule.applies(url, kind)
+            } else {
+                rule.applies_with_context(
+                    url,
+                    kind,
+                    context.request_domain,
+                    context.initiator_domain,
+                )
+            };
+            if !matches {
                 continue;
             }
             winner = Some(match winner {

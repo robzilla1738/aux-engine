@@ -20,7 +20,9 @@
 //!
 //! Spec: `AccName` 1.2 §4.3 (`w3c.github.io/accname/`), HTML-AAM §4.1.
 
-use ae_a11y::{AccessibleNode, Attribute, Role, Snapshot, SnapshotNode, accessibility_tree};
+use ae_a11y::{
+    AccessibleNode, Attribute, Role, Snapshot, SnapshotNode, accessibility_tree, accessible_name_of,
+};
 
 fn element(
     id: u32,
@@ -361,8 +363,7 @@ fn name_of_markup(markup: &str, testname: Option<&str>) -> String {
     let Ok(snapshot) = Snapshot::new(nodes) else {
         return String::new();
     };
-    let tree = accessibility_tree(&snapshot);
-    name_of(&tree, target).unwrap_or_default()
+    accessible_name_of(&snapshot, target).unwrap_or_default()
 }
 
 fn check_corpus(rows: &[CorpusRow]) {

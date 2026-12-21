@@ -22,6 +22,53 @@ Other sections cover [WebCrypto](#webcrypto-on-cryptosubtle),
 [resource loading](#offline-and-network-rendering),
 [CSSOM](#cssom-and-hit-testing) and [agent APIs](#agent-native-engine-primitives).
 
+### December 19–20 resumed wave (after `37cdbae58`)
+
+Parallel lanes closed the parked list and the roadmap's open lines; details and
+receipts are in [MOONSHOT-03-STATUS.md](MOONSHOT-03-STATUS.md#resumed-wave-2026-12-1920-after-37cdbae58)
+and `evidence/moonshot03/`. Highlights:
+
+- **Wasm (N16)**: current-spec core **65,492/65,492** (259 files); `WebAssembly/threads`
+  13 files **459/459**; atomics on unshared memory no longer rejected (only wait traps).
+- **Test262 / JIT (N08/N13)**: tier 0 restored to **52,336/52,336** after fixing a
+  built-in enumerability regression introduced by the Moonshot commit (ECMA built-ins
+  non-enumerable; Web IDL members enumerable); typed-array immutable-buffer `[[Set]]`
+  fixed; async runner gate removed → nine-suite native union **1,311/1,328**
+  (never-native 17, all parse-phase negatives); two tier-2 dynamic-import bugs fixed
+  (`u32::MAX` sentinel in planner liveness; native throws inside regions now catchable).
+- **CSS**: `css-backgrounds` reftests **270 → 359 pass** (per-layer origin/clip boxes;
+  SVG natural size + `background-size` rules); four committed ratchets still 0
+  regressions (677/678 recursive pairs).
+- **WPT DOM**: fresh baselines in `evidence/wpt-dom-2026-12-19.md`; harness fixes
+  (`step_func` this, `async_test()`, `generate_tests`, `EventWatcher`, nested-document
+  attachment). `dom/ranges` **24,619 → 27,484 pass**; `dom/nodes` full 371 files
+  **14,033 subtests: 11,333 pass / 1,690 fail / 28 error / 982 unsupported** (from
+  4,217 baseline); `dom/collections` 55/55; `dom/traversal` 1,579/1,606.
+- **URL / Encoding / MIME**: URL corpus **4,338/4,338**; WPT URLSearchParams **78/78**;
+  WPT Encoding **3,889/3,889**; MIME minimized 37/37 + groups 146/146; `Url::search_params`
+  `??` query bug fixed.
+- **A11y / DevTools**: static WPT accessibility assertions **1,088/1,088** across five
+  corpora (accname/wai-aria/html-aam/core-aam/svg-aam; 110 skipped for missing harness);
+  CDP + BiDi surface with 17 protocol tests.
+- **Storage / workers / net / media / extensions / SDK / agent / XML/XSLT**: durable WAL
+  store + recovery/compaction, quota/LRU, Cache/OPFS/IDB additions, worker clone
+  transfer/lifecycle; crate tests 46 → 100 for media leaves, 83 → 94 XML/XSLT;
+  extensions match patterns/manifests/storage/messaging/DNR; SDK delegate contracts
+  and binding exports; agent action model.
+- **Renderer/kernel/host**: non-blocking submit/poll IPC (`ASYNC-IPC-API.md`); parent-side
+  resource broker so the sandbox stays deny-by-default; shadow API 47 → 37 call sites;
+  8 child proofs green; `stale_frame` negative passes; `progressive_shell` 9/9;
+  headless eight-step replay 8/8 with BFCache from the child DOM. Fixed after the lane
+  checkpoint: IPC wire buffer compaction (chunked first frames no longer trip the message
+  cap), request-deadline frame reads, child-first hit resolution, CSS transforms and
+  document scroll in `elementFromPoint`/`getBoundingClientRect`, password snapshot
+  redaction, ring re-attach on extent change, and deterministic scripted/CPU-trace test
+  timing. `ae-shell` lib 71/71 (10 parallel runs), bin 25/25 and all integration suites
+  pass; `ae-ipc` 6/6, `ae-kernel` 17/17, `ae-runtime` 135/135 lib tests pass; fmt clean.
+- Open: window replay steps blocked by `NSWindow windowNumber == 0` in the dead GUI
+  session; `shape-outside`; Linux arm64/Wayland; full `cargo xtask verify` pending on
+  this tree; DOM remaining classes listed in `evidence/moonshot03/`.
+
 ### December 17 Moonshot 03 M1 slice (`2b35a9270`)
 
 `cargo xtask verify` passed on macOS arm64 (`rustc 1.99.0`) at
@@ -1361,7 +1408,7 @@ taken from. Do not merge that commit again.
 [Run the replay locally](../README.md#replay-a-browser-session) to inspect the trace.
 
 [`ae-shell`](../crates/ae-shell/src/lib.rs) (`ae-shell replay --surface
-macos|wayland|headless [--ipc-worker] [--json]`) replays a canonical eight-step
+macos|wayland|headless [--renderer <bin>] [--json]`) replays a canonical eight-step
 interactive journey across `macos:layer-0`, `wayland:surface-0`, and
 `headless:1024x768`: site-per-process renderer assignment from the spare pool,
 cross-site out-of-process child frame (`OOPIF`) attachment and storage-partition

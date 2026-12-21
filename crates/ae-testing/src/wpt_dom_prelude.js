@@ -75,6 +75,17 @@
     if (type === "function") {
       return "function " + (value.name || "<anonymous>");
     }
+    // An error-like object has no own enumerable keys, so the generic object
+    // path below would print `{}` and hide both the class and the message.
+    // `assert_throws_js` renders the caught value this way, which is how a
+    // wrong-type throw reaches the report.
+    if (value instanceof Error || (typeof value.name === "string" && typeof value.message === "string")) {
+      var described = String(value.name || "Error");
+      if (value.message) {
+        described += ": " + String(value.message);
+      }
+      return described;
+    }
     if (!seen) {
       seen = [];
     }
@@ -364,21 +375,29 @@
           fail(entry, error);
         }
       },
-      step_func: function (func) {
+      // Spec: `testharness.js` `Test.prototype.step_func(func, this_obj)`. The
+      // wrapped callback runs with `this_obj`, defaulting to the test object --
+      // not to whatever `this` the caller happened to have. Event-listener
+      // tests depend on that: they wrap a handler with `this.step_func(...)`
+      // and the handler's own `this` is the event target, so the nested
+      // `this.step_func(...)` inside the handler must still be the test.
+      step_func: function (func, this_obj) {
+        var bound = this_obj === undefined ? object : this_obj;
         return function () {
           try {
-            return func.apply(this, arguments);
+            return func.apply(bound, arguments);
           } catch (error) {
             fail(entry, error);
             return undefined;
           }
         };
       },
-      step_func_done: function (func) {
+      step_func_done: function (func, this_obj) {
+        var bound = this_obj === undefined ? object : this_obj;
         return function () {
           try {
             if (typeof func === "function") {
-              func.apply(this, arguments);
+              func.apply(bound, arguments);
             }
           } catch (error) {
             fail(entry, error);
@@ -411,7 +430,10 @@
   }
 
   function call(func, entry) {
-    var object = make_test_object(entry);
+    return call_with(func, make_test_object(entry), entry);
+  }
+
+  function call_with(func, object, entry) {
     var previous = current_entry;
     current_entry = entry;
     try {
@@ -433,16 +455,17 @@
       func = null;
     }
     var entry = begin(test_name(func, name), "test");
+    var object = make_test_object(entry);
     if (typeof func !== "function") {
       settle(entry, "ERROR", "test() requires a function", "TypeError");
-      return;
+      return object;
     }
     var value;
     try {
-      value = call(func, entry);
+      value = call_with(func, object, entry);
     } catch (error) {
       fail(entry, error);
-      return;
+      return object;
     }
     if (value !== undefined) {
       settle(
@@ -451,9 +474,129 @@
         "test body returned a value; use promise_test for thenables",
         "TypeError"
       );
-      return;
+      return object;
     }
     settle(entry, "PASS", "", "");
+    return object;
+  }
+
+  // Spec: `testharness.js` `EventWatcher`, `expose`d as a global. Tests wait for
+  // an event sequence and assert on what arrived; the watcher turns a stray or
+  // mistyped event into a step failure instead of a timeout.
+  function EventWatcher(test, watchedNode, eventTypes, timeoutPromise) {
+    if (typeof eventTypes === "string") {
+      eventTypes = [eventTypes];
+    }
+    var waitingFor = null;
+    var recordedEvents = null;
+    var eventHandler = test.step_func(function (evt) {
+      assert_true(!!waitingFor, "Not expecting event, but got " + evt.type + " event");
+      assert_equals(
+        evt.type,
+        waitingFor.types[0],
+        "Expected " + waitingFor.types[0] + " event, but got " + evt.type + " event instead"
+      );
+      if (Array.isArray(recordedEvents)) {
+        recordedEvents.push(evt);
+      }
+      if (waitingFor.types.length > 1) {
+        waitingFor.types.shift();
+        return;
+      }
+      // Clear `waitingFor` before resolving: a resolve handler may wait again.
+      var resolveFunc = waitingFor.resolve;
+      waitingFor = null;
+      var result = recordedEvents || evt;
+      recordedEvents = null;
+      resolveFunc(result);
+    });
+    for (var index = 0; index < eventTypes.length; index++) {
+      watchedNode.addEventListener(eventTypes[index], eventHandler, false);
+    }
+    this.wait_for = function (types, options) {
+      if (waitingFor) {
+        return Promise.reject("Already waiting for an event or events");
+      }
+      if (typeof types === "string") {
+        types = [types];
+      }
+      if (options && options.record === "all") {
+        recordedEvents = [];
+      }
+      return new Promise(function (resolve, reject) {
+        var timeout = test.step_func(function () {
+          // A timeout that lands after the events arrived, or during a later
+          // `wait_for`, is stale and ignored.
+          if (!waitingFor || waitingFor.resolve !== resolve) {
+            return;
+          }
+          assert_true(
+            waitingFor.types.length === 0,
+            "Timed out waiting for " + waitingFor.types.join(", ")
+          );
+          var result = recordedEvents;
+          recordedEvents = null;
+          var resolveFunc = waitingFor.resolve;
+          waitingFor = null;
+          resolveFunc(result);
+        });
+        if (timeoutPromise) {
+          timeoutPromise().then(timeout);
+        }
+        waitingFor = { types: types, resolve: resolve, reject: reject };
+      });
+    };
+    this.stop_watching = function () {
+      for (var index = 0; index < eventTypes.length; index++) {
+        watchedNode.removeEventListener(eventTypes[index], eventHandler, false);
+      }
+    };
+    if (typeof test.add_cleanup === "function") {
+      test.add_cleanup(this.stop_watching);
+    }
+    return this;
+  }
+
+  // Spec: `testharness.js` global `generate_tests(func, args, properties)`.
+  //
+  // `args` entries are `[name, ...arguments]`; each becomes one `test` whose body
+  // applies `func` to those arguments with the test object as `this`. The body's
+  // return value is discarded -- the corpus helper does not return it, and
+  // generated range tests return things, so returning it would turn them into
+  // "test body returned a value" errors. `properties` is one object per entry (or
+  // one object for all) and lands on the generated test.
+  function generate_tests(func, args, properties) {
+    if (Array.isArray(func) && args === undefined) {
+      // Tolerate the `generate_tests(tests)` shorthand.
+      args = func;
+      func = null;
+    }
+    if (!Array.isArray(args)) {
+      note("generate_tests()", "ERROR", "generate_tests() needs an array", "TypeError");
+      return;
+    }
+    for (var index = 0; index < args.length; index++) {
+      var entry = args[index];
+      if (!Array.isArray(entry) || typeof entry[0] !== "string") {
+        note(
+          "generate_tests()",
+          "ERROR",
+          "generate_tests() entry " + index + " is not [name, ...arguments]",
+          "TypeError"
+        );
+        continue;
+      }
+      var body = make_generated_body(func, entry);
+      test(body, entry[0], Array.isArray(properties) ? properties[index] : properties);
+    }
+  }
+
+  function make_generated_body(func, entry) {
+    return function () {
+      if (typeof func === "function") {
+        func.apply(this, entry.slice(1));
+      }
+    };
   }
 
   function promise_test(func, name, _properties) {
@@ -508,6 +651,11 @@
   function async_test(func, name, _properties) {
     if (typeof func === "string" && name === undefined) {
       name = func;
+      func = null;
+    }
+    if (func === undefined) {
+      // `async_test()` with no arguments at all: the body is supplied later
+      // through `t.step(...)`, exactly like the `async_test(name)` form.
       func = null;
     }
     var entry = begin(test_name(func, name), "async");
@@ -1924,6 +2072,151 @@
     }
   };
 
+  // ---------------------------------------------------------------------
+  // Frame views
+  //
+  // The bridge is one realm: a nested document is real, but the child has no
+  // realm of its own, so `contentWindow` is a window-shaped object the engine
+  // builds. The runner calls this after it attaches a nested document; it hands
+  // that object the realm's own intrinsics (so `new iframe.contentWindow.Event`
+  // and `contentWindow.Object` work), an `eval`, a `location` whose `href`
+  // records a new navigation for the runner, and a `postMessage` that delivers a
+  // `message` event to the frame's `onmessage` on the next task. Alongside it
+  // publishes `window.frames` (WHATWG HTML §7.3.2) over the document's iframes.
+  //
+  // Documented limits: `parent`/`top` inside a frame's own scripts are the
+  // parent realm (there is no child global), and a `postMessage` reaches
+  // `onmessage` only, not `addEventListener("message")` listeners on the frame.
+  const FRAME_INTRINSICS = [
+    "Object", "Array", "Function", "String", "Number", "Boolean", "Symbol", "Promise",
+    "Error", "TypeError", "RangeError", "DOMException", "Event", "CustomEvent",
+    "MessageEvent", "EventTarget", "Node", "Element", "HTMLElement", "Document",
+    "DocumentFragment", "Text", "Range", "Selection", "DOMParser", "XMLSerializer",
+    "getSelection", "requestAnimationFrame", "setTimeout", "clearTimeout",
+    "queueMicrotask", "structuredClone"
+  ];
+
+  function frameElements() {
+    var list;
+    try {
+      list = document.querySelectorAll("iframe, object, embed");
+    } catch (error) {
+      return [];
+    }
+    return list;
+  }
+
+  state.syncFrames = function () {
+    var frames = [];
+    var elements = frameElements();
+    for (var index = 0; index < elements.length; index++) {
+      var element = elements[index];
+      var view = null;
+      try {
+        view = element.contentWindow;
+      } catch (error) {
+        view = null;
+      }
+      if (!view) {
+        continue;
+      }
+      frames.push(view);
+      decorateFrame(element, view);
+    }
+    window.frames = frames;
+    return frames.length;
+  };
+
+  function decorateFrame(element, view) {
+    if (view.__wptFrame) {
+      return;
+    }
+    try {
+      Object.defineProperty(view, "__wptFrame", { value: true });
+    } catch (error) {
+      return;
+    }
+    for (var index = 0; index < FRAME_INTRINSICS.length; index++) {
+      var name = FRAME_INTRINSICS[index];
+      if (typeof window[name] !== "undefined" && typeof view[name] === "undefined") {
+        try {
+          view[name] = window[name];
+        } catch (error) {
+          // A non-writable property keeps the engine's own value.
+        }
+      }
+    }
+    // `location.href = target` is a navigation. Record it so the runner can
+    // attach the new document on its next sync; `about:blank` reloads empty.
+    var location = {
+      get href() {
+        return element.getAttribute("src") || "about:blank";
+      },
+      set href(target) {
+        element.setAttribute("src", String(target));
+        element.removeAttribute("srcdoc");
+        element.__wptNavigated = true;
+      },
+      toString: function () {
+        return this.href;
+      }
+    };
+    try {
+      Object.defineProperty(view, "location", { value: location, configurable: true });
+    } catch (error) {
+      view.location = location;
+    }
+    // The child object is not an EventTarget in the engine, so its listeners are
+    // kept here instead of crossing into the VM's dispatch path.
+    var listeners = [];
+    view.addEventListener = function (type, listener) {
+      if (type === "message" && typeof listener === "function") {
+        listeners.push(listener);
+      }
+    };
+    view.removeEventListener = function (type, listener) {
+      var at = listeners.indexOf(listener);
+      if (type === "message" && at !== -1) {
+        listeners.splice(at, 1);
+      }
+    };
+    view.dispatchEvent = function (event) {
+      if (event.type === "message") {
+        if (typeof view.onmessage === "function") {
+          view.onmessage(event);
+        }
+        for (var index = 0; index < listeners.length; index++) {
+          listeners[index].call(view, event);
+        }
+      }
+      return true;
+    };
+    view.postMessage = function (data, origin) {
+      var message = new MessageEvent("message", {
+        data: data,
+        origin: typeof origin === "string" ? origin : "*",
+        source: window
+      });
+      // `MessageEvent`'s `data` init slot is not read back by the engine yet, so
+      // carry the values as own properties over the prototype accessors.
+      try {
+        Object.defineProperty(message, "data", { value: data });
+        Object.defineProperty(message, "origin", {
+          value: typeof origin === "string" ? origin : "*"
+        });
+        Object.defineProperty(message, "source", { value: window });
+      } catch (error) {
+        // Keep the constructed event as-is.
+      }
+      window.setTimeout(function () {
+        view.dispatchEvent(message);
+      }, 0);
+    };
+    view.eval = function (source) {
+      return window.eval(source);
+    };
+  }
+
   state.singleError = function (name, message) {
     if (state.single === null) {
       return false;
@@ -2033,6 +2326,8 @@
     window.promise_setup = promise_setup;
     window.done = done;
     window.step_timeout = step_timeout;
+    window.generate_tests = generate_tests;
+    window.EventWatcher = EventWatcher;
     window.format_value = format_value;
     window.same_value = same_value;
     window.assert_true = assert_true;

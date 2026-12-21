@@ -324,7 +324,8 @@ impl<'gc> Interp<'gc> {
         self.set_str(init, "bubbles", Val::bool(true), false)?;
         self.set_str(init, "cancelable", Val::bool(true), false)?;
         let type_arg = self.new_string(event_type)?;
-        let event = self.dom_event_constructor(type_arg, init, Val::undef(), true, false, 1)?;
+        let event =
+            self.dom_event_constructor(type_arg, init, Val::undef(), true, false, false, 1)?;
         let target = self.dom_wrap(target)?;
         self.dom_dispatch_event(target, event, 1)?;
         let prevented = self.dom_event_default_prevented(event)?;

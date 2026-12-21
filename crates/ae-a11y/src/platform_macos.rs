@@ -182,17 +182,17 @@ pub fn mac_role(role: Role) -> MacRole {
         Role::Document => ax("AXWebArea", None),
         Role::Textbox => ax("AXTextField", None),
         Role::Searchbox => ax("AXTextField", Some("AXSearchField")),
-        Role::Image => ax("AXImage", None),
-        Role::Checkbox => ax("AXCheckBox", None),
-        Role::Radio => ax("AXRadioButton", None),
+        Role::Image | Role::GraphicsDocument | Role::GraphicsSymbol => ax("AXImage", None),
+        Role::Checkbox | Role::Switch => ax("AXCheckBox", None),
+        Role::Radio | Role::Tab => ax("AXRadioButton", None),
         Role::Combobox => ax("AXComboBox", None),
-        Role::Listbox => ax("AXList", None),
-        Role::Option => ax("AXStaticText", None),
+        Role::Listbox | Role::Feed => ax("AXList", None),
+        Role::Option | Role::Mark | Role::Term | Role::Time => ax("AXStaticText", None),
         Role::Slider => ax("AXSlider", None),
         Role::SpinButton => ax("AXIncrementor", None),
         Role::List => ax("AXList", Some("AXContentList")),
         Role::Table | Role::Grid | Role::TreeGrid => ax("AXTable", None),
-        Role::Row => ax("AXRow", None),
+        Role::Row | Role::TreeItem => ax("AXRow", None),
         Role::Cell | Role::ColumnHeader | Role::RowHeader | Role::GridCell => ax("AXCell", None),
         // Core-AAM gives `rowgroup` no mapping and `listitem`, `caption`,
         // `figure`, `generic`, and `paragraph` the plain `AXGroup` container.
@@ -201,7 +201,19 @@ pub fn mac_role(role: Role) -> MacRole {
         | Role::Caption
         | Role::Figure
         | Role::Generic
-        | Role::Paragraph => ax("AXGroup", None),
+        | Role::Paragraph
+        | Role::Alert
+        | Role::Application
+        | Role::Blockquote
+        | Role::Comment
+        | Role::Definition
+        | Role::Log
+        | Role::Marquee
+        | Role::Math
+        | Role::Note
+        | Role::Tabpanel
+        | Role::Timer
+        | Role::HtmlCite => ax("AXGroup", None),
         Role::Code => ax("AXGroup", Some("AXCodeStyleGroup")),
         Role::Deletion => ax("AXGroup", Some("AXDeleteStyleGroup")),
         Role::Emphasis => ax("AXGroup", Some("AXEmphasisStyleGroup")),
@@ -226,6 +238,16 @@ pub fn mac_role(role: Role) -> MacRole {
         Role::Article => ax("AXGroup", Some("AXDocumentArticle")),
         Role::SectionHeader => ax("AXGroup", Some("AXSectionHeader")),
         Role::SectionFooter => ax("AXGroup", Some("AXSectionFooter")),
+        Role::AlertDialog => ax("AXSheet", None),
+        Role::Menu => ax("AXMenu", None),
+        Role::Menubar => ax("AXMenuBar", None),
+        Role::Menuitem | Role::MenuitemCheckbox | Role::MenuitemRadio => ax("AXMenuItem", None),
+        Role::Radiogroup => ax("AXRadioGroup", None),
+        Role::Scrollbar => ax("AXScrollBar", None),
+        Role::Tablist => ax("AXTabGroup", None),
+        Role::Toolbar => ax("AXToolbar", None),
+        Role::Tooltip => ax("AXHelpTag", None),
+        Role::Tree => ax("AXOutline", None),
     }
 }
 

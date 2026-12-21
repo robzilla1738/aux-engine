@@ -103,8 +103,14 @@ pub struct DomHit {
     pub frame_id: FrameId,
     /// Renderer process owning `frame_id`.
     pub process_id: ProcessId,
-    /// Frame-local DOM element slot, if an element border box matched.
+    /// Frame-local DOM element slot when the shadow document still has the
+    /// element (the child reports ids, the host resolves them for its own
+    /// selection model).
     pub element: Option<NodeSlot>,
+    /// Child-reported element `id`, when it has one.
+    pub dom_id: Option<String>,
+    /// Nearest enclosing link `href`, when the hit is inside a link.
+    pub href: Option<String>,
     /// Matched element local tag name (for example `"input"` or `"button"`).
     pub tag_name: Option<String>,
     /// Matched element `id` attribute, if present.
@@ -164,6 +170,9 @@ pub struct ClickOutcome {
     pub navigation: Option<ClickNavigation>,
     /// Whether the click's default action ran (no listener canceled it).
     pub activated: bool,
+    /// Whether the child reported any observable change. A `false` answer is
+    /// an ignored click (nothing changed, nothing activated).
+    pub applied: bool,
 }
 
 /// Output of painting and compositing one frame's live document.
@@ -482,6 +491,7 @@ fn resolve_container_slot(root: &ae_layout::ElementNode<'_>, path: &[usize]) -> 
     current.node
 }
 
+#[allow(dead_code)]
 pub(super) fn hit_test_element(
     laid: &LaidDocument,
     document: &Document,
@@ -972,6 +982,7 @@ fn is_non_rendered_in_layout(document: &Document, styles: &StyleMap, slot: NodeS
 /// Collects visible text from `document`, skipping non-rendered subtrees
 /// (`head`, `script`, `style`, `noscript`, `template`, `title`, and computed
 /// `display: none` / `[hidden]` elements).
+#[allow(dead_code)]
 pub(super) fn collect_visible_text(
     document: &Document,
     styles: Option<&StyleMap>,
@@ -1022,7 +1033,7 @@ pub(super) fn url_origin(raw: &str) -> Option<String> {
     }
 }
 
-fn is_unsafe_journey_href(href_lower: &str) -> bool {
+pub(super) fn is_unsafe_journey_href(href_lower: &str) -> bool {
     let path_lower = href_lower.split(['?', '#']).next().unwrap_or(href_lower);
     let has_binary_extension = [
         ".pdf", ".dmg", ".pkg", ".zip", ".exe", ".msi", ".tar.gz", ".tar", ".gz", ".bz2", ".xz",
@@ -1111,7 +1122,7 @@ fn is_active_navigation_anchor(document: &Document, slot: NodeSlot) -> Result<bo
     Ok(false)
 }
 
-fn normalized_pathname(raw: &str) -> Option<String> {
+pub(super) fn normalized_pathname(raw: &str) -> Option<String> {
     let parsed = Url::parse(raw).ok()?;
     let pathname = parsed.pathname();
     let trimmed = pathname.trim_end_matches('/');
@@ -1126,6 +1137,7 @@ fn normalized_pathname(raw: &str) -> Option<String> {
 /// navigating to a different URL within `allowed_origins` (or the current
 /// document's origin when `allowed_origins` is empty), preferring links with
 /// a distinct pathname and readable label over same-path query/logo links.
+#[allow(dead_code)]
 pub(super) fn find_visible_same_origin_link_point(
     laid: &LaidDocument,
     document: &Document,
@@ -1254,6 +1266,7 @@ pub(super) fn find_visible_same_origin_link_point_with_scene(
 
 /// Locates a clickable viewport point `(vx, vy)` for the first visible enabled
 /// text/search `<input>` or `<textarea>` control.
+#[allow(dead_code)]
 pub(super) fn find_visible_text_input_point(
     laid: &LaidDocument,
     document: &Document,
@@ -1441,6 +1454,7 @@ fn push_children_reversed(
 ///
 /// Only returns links whose transformed, clipped fragment rects lie inside the
 /// current viewport and whose hit-test point actually lands inside that link.
+#[allow(dead_code)]
 pub(super) fn find_visible_link_point(
     laid: &LaidDocument,
     document: &Document,

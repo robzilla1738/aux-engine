@@ -25,7 +25,7 @@ use ae_base::{FrameId, StoragePartitionId};
 use ae_ipc_schema::{FrameSeq, NavId, ViewId};
 use ae_kernel::{
     CounterKind, Extent, FrameBox, IsolatedSession, IsolationMode, KernelError, NavigationOutcome,
-    StaleReason, Trace, Val,
+    Outcome, StaleReason, Trace, Val,
 };
 
 const PAGE_A: &str = r"<!doctype html><html><head><style>
@@ -201,6 +201,7 @@ fn run(args: &[String]) -> Result<(), String> {
         "suspend" => suspend(&binary, &out_dir, &mut trace),
         "terminate" => terminate(&binary, &out_dir, &mut trace),
         "version-mismatch" => version_mismatch(&binary, &mut trace),
+        "async" => async_seam(&binary, out_dir.as_path(), &mut trace),
         "legacy-handshake" => legacy_handshake(&binary, &mut trace),
         "interaction" => interaction(&binary, out_dir.as_path(), &mut trace),
         "endurance" => endurance(&binary, &mut trace),
@@ -927,6 +928,119 @@ fn endurance(binary: &Path, trace: &mut Trace) -> Result<(), String> {
     Ok(())
 }
 
+/// Non-blocking seam: submit without waiting, poll later, and let a navigation
+/// supersede what is in flight.
+#[allow(clippy::too_many_lines)]
+fn async_seam(binary: &Path, out: &Path, trace: &mut Trace) -> Result<(), String> {
+    use std::time::{Duration, Instant};
+
+    let mut session = session(binary)?;
+    let frame = session.root_frame();
+    let started = Instant::now();
+    let load = session
+        .submit_load(
+            frame,
+            "https://site-a.test/async",
+            PAGE_C,
+            trace,
+            Instant::now(),
+        )
+        .map_err(|err| err.to_string())?;
+    let submit_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    println!("submit_load returned in {submit_us} us, id {}", load.raw());
+    // Nothing was waited for: the call returned before the child answered.
+    let mut settled = None;
+    for _ in 0..2000 {
+        let done = session.try_poll(trace).map_err(|err| err.to_string())?;
+        if let Some(hit) = done.into_iter().find(|entry| entry.id == load) {
+            settled = Some(hit);
+            break;
+        }
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    let load = settled.ok_or("load never settled")?;
+    let outcome = load.result.map_err(|err| err.to_string())?;
+    let Outcome::Load(loaded) = outcome else {
+        return Err("load settled as another outcome".to_owned());
+    };
+    println!(
+        "polled load outcome: view {} nav {} frame {}",
+        loaded.view.raw(),
+        loaded.nav.raw(),
+        loaded.frame_seq.raw()
+    );
+    let mut surface = Surface::new(WIDTH, HEIGHT);
+    surface.present(&loaded).map_err(|err| err.to_string())?;
+    session
+        .note_presented(&loaded, trace)
+        .map_err(|err| err.to_string())?;
+
+    // Two queries in flight, answered in order.
+    let a = session
+        .submit_eval(frame, "String(1 + 1)", trace, Instant::now())
+        .map_err(|err| err.to_string())?;
+    let b = session
+        .submit_eval(frame, "String(2 + 2)", trace, Instant::now())
+        .map_err(|err| err.to_string())?;
+    let mut answers = Vec::new();
+    for _ in 0..2000 {
+        for done in session.try_poll(trace).map_err(|err| err.to_string())? {
+            if done.id == a || done.id == b {
+                let value = match done.result.map_err(|err| err.to_string())? {
+                    Outcome::Eval(eval) => eval.value,
+                    _ => return Err("eval settled as another outcome".to_owned()),
+                };
+                answers.push((done.id, value));
+            }
+        }
+        if answers.len() == 2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    println!("eval answers: {answers:?}");
+    if answers.first().map(|(id, _)| *id) != Some(a)
+        || answers.get(1).map(|(_, v)| v.as_str()) != Some("4")
+    {
+        return Err("eval outcomes did not arrive in order".to_owned());
+    }
+
+    // A navigation supersedes a pending query.
+    let pending = session
+        .submit_visible_text(frame, trace, Instant::now())
+        .map_err(|err| err.to_string())?;
+    let _ = session
+        .submit_load(
+            frame,
+            "https://site-a.test/next",
+            PAGE_C,
+            trace,
+            Instant::now(),
+        )
+        .map_err(|err| err.to_string())?;
+    let mut superseded = None;
+    for _ in 0..2000 {
+        let done = session.try_poll(trace).map_err(|err| err.to_string())?;
+        let empty = done.is_empty();
+        if let Some(hit) = done.into_iter().find(|entry| entry.id == pending) {
+            superseded = Some(hit);
+            break;
+        }
+        let _ = empty;
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    let pending = superseded.ok_or("pending text request never settled")?;
+    match pending.result {
+        Err(KernelError::Stale(why)) => {
+            println!("superseded request settled stale: {}", why.as_str());
+        }
+        other => return Err(format!("expected Stale, got {other:?}")),
+    }
+    let _ = out;
+    session.shutdown().map_err(|err| err.to_string())?;
+    Ok(())
+}
+
 /// Version 1 compatibility: a peer that predates negotiation opens with
 /// `InitRenderer` and must still get a working child.
 fn legacy_handshake(binary: &Path, trace: &mut Trace) -> Result<(), String> {
@@ -1012,17 +1126,17 @@ fn version_mismatch(binary: &Path, trace: &mut Trace) -> Result<(), String> {
         binary.to_path_buf(),
         StoragePartitionId::new(7),
         "https://site-a.test/",
-        3,
-        3,
+        4,
+        4,
     ) {
         Ok(session) => {
             session.shutdown().map_err(|e| e.to_string())?;
-            return Err("session at v3..=3 unexpectedly succeeded".to_owned());
+            return Err("session at v4..=4 unexpectedly succeeded".to_owned());
         }
         Err(err) => err,
     };
     let text = err.to_string();
-    println!("v3..=3 against the real child: {text}");
+    println!("v4..=4 against the real child: {text}");
     trace
         .counted(
             CounterKind::Error,
@@ -1037,7 +1151,7 @@ fn version_mismatch(binary: &Path, trace: &mut Trace) -> Result<(), String> {
     match err {
         KernelError::Negotiation { offered, spoke } => {
             println!("offered {offered:?} spoke {spoke:?}");
-            if offered != (3, 3) {
+            if offered != (4, 4) {
                 return Err("offered range not reported".to_owned());
             }
         }

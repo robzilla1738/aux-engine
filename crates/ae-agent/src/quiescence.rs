@@ -69,6 +69,12 @@ impl Quiescence {
     pub const fn is_quiet(&self) -> bool {
         self.open == 0
     }
+
+    /// Number of currently open tasks.
+    #[must_use]
+    pub const fn open_tasks(&self) -> u64 {
+        self.open
+    }
 }
 
 #[cfg(test)]

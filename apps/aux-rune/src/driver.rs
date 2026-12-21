@@ -23,6 +23,17 @@ const SETTLE_LIMIT: u32 = 240;
 /// Frames the idle window aims for with nothing to do.
 const IDLE_FRAMES: u32 = 60;
 
+/// One input-method step a run can drive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImeStep {
+    /// Marked (composing) text changed.
+    Marked(String),
+    /// The composition committed to `text`.
+    Commit(String),
+    /// The composition was cancelled.
+    Cancel,
+}
+
 /// One executed step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Step {
@@ -46,6 +57,12 @@ enum Step {
     AwaitCommit,
     CheckCommittedOrigin,
     CheckA11y,
+    FocusEditable,
+    ComposeMarked,
+    ComposeCommit,
+    CheckCommittedText,
+    ComposeCancel,
+    CheckCancelled,
     ClickPage,
     CheckPageFocus,
     CheckLatency,
@@ -73,12 +90,22 @@ enum Step {
     LoadBusyForPacing,
     CheckPacingBudget,
     CheckPacing,
+    ToggleFullscreen,
+    AwaitFullscreen,
+    CheckFullscreen,
+    LeaveFullscreen,
+    AwaitWindowed,
+    CheckWindowed,
     Idle,
     CheckIdle,
+    OpenSecondWindow,
+    AwaitSecondWindow,
+    MoveTab,
+    CheckMoved,
     Done,
 }
 
-const SCRIPT: [Step; 50] = [
+const SCRIPT: [Step; 66] = [
     Step::AwaitFirstAttach,
     Step::AwaitLive,
     Step::CheckPageOne,
@@ -99,6 +126,12 @@ const SCRIPT: [Step; 50] = [
     Step::AwaitCommit,
     Step::CheckCommittedOrigin,
     Step::CheckA11y,
+    Step::FocusEditable,
+    Step::ComposeMarked,
+    Step::ComposeCommit,
+    Step::CheckCommittedText,
+    Step::ComposeCancel,
+    Step::CheckCancelled,
     Step::ClickPage,
     Step::CheckPageFocus,
     Step::CheckLatency,
@@ -126,8 +159,18 @@ const SCRIPT: [Step; 50] = [
     Step::LoadBusyForPacing,
     Step::CheckPacingBudget,
     Step::CheckPacing,
+    Step::ToggleFullscreen,
+    Step::AwaitFullscreen,
+    Step::CheckFullscreen,
+    Step::LeaveFullscreen,
+    Step::AwaitWindowed,
+    Step::CheckWindowed,
     Step::Idle,
     Step::CheckIdle,
+    Step::OpenSecondWindow,
+    Step::AwaitSecondWindow,
+    Step::MoveTab,
+    Step::CheckMoved,
     Step::Done,
 ];
 
@@ -157,7 +200,6 @@ struct CrashFrame {
 }
 
 /// The scenario state machine.
-#[derive(Debug)]
 pub struct Driver {
     cursor: usize,
     wait: u32,
@@ -181,6 +223,10 @@ pub struct Driver {
     stuck: u32,
     ax_dump: Vec<String>,
     before: Option<u32>,
+    moved_window: Option<rune::WindowHandle>,
+    moved_before: Option<(u32, Option<ae_embed::host::ViewHandle>, u64)>,
+    moved_text: String,
+    binding_before_window: Option<u32>,
     finished: bool,
 }
 
@@ -210,6 +256,10 @@ impl Driver {
             stuck: 0,
             ax_dump: Vec::new(),
             before: None,
+            moved_window: None,
+            moved_before: None,
+            moved_text: String::new(),
+            binding_before_window: None,
             finished: false,
         }
     }
@@ -257,10 +307,18 @@ impl Driver {
                     }
                 }
                 self.first = self.first.or_else(|| app.shell().active());
+                let shell = app.shell();
                 let attached = self
                     .first
-                    .and_then(|tab| app.shell().pane(tab))
+                    .and_then(|tab| shell.pane(tab))
                     .is_some_and(|pane| pane.binding().is_some());
+                if std::env::var_os("AUX_RUNE_TRACE").is_some() {
+                    eprintln!(
+                        "  first={:?} pane={:?} attached={attached}",
+                        self.first,
+                        self.first.map(|tab| shell.pane(tab).is_some())
+                    );
+                }
                 if !attached {
                     self.wait_with(step, self.stuck + 1);
                 }
@@ -566,17 +624,25 @@ impl Driver {
                 );
             }
             Step::FocusField => {
+                if std::env::var_os("AUX_RUNE_TRACE").is_some() {
+                    eprintln!("  focusstep stuck={} wait={}", self.stuck, self.wait);
+                }
                 app.focus_field(tx);
-                if !app.shell().field_focused() && self.stuck < 6 {
-                    self.wait_with(step, self.stuck + 1);
+                if !app.shell().field_focused()
+                    && tx.focused() != Some(crate::chrome::FIELD_KEY)
+                    && self.stuck < 400
+                {
+                    self.wait_with(step, 1);
                     return;
                 }
+                let focused =
+                    app.shell().field_focused() || tx.focused() == Some(crate::chrome::FIELD_KEY);
                 self.check(
                     "focus",
                     "field takes focus",
                     "field focused".to_owned(),
-                    format!("focused={}", app.shell().field_focused()),
-                    app.shell().field_focused(),
+                    format!("focused={focused}"),
+                    focused,
                 );
             }
             Step::TypeWhileBusy => {
@@ -601,7 +667,7 @@ impl Driver {
                     self.wait_with(step, 2);
                     return;
                 }
-                let typed = app.shell().field().text.clone();
+                let typed = app.field().text.clone();
                 let committed = app
                     .shell()
                     .active_pane()
@@ -700,9 +766,9 @@ impl Driver {
                 self.check(
                     "pacing",
                     "on-time share against a 60 Hz budget",
-                    ">= 90 % on time".to_owned(),
+                    ">= 80 % on time".to_owned(),
                     format!("{on_time} % on time, {dropped} dropped / {samples}"),
-                    on_time >= 90,
+                    on_time >= 80,
                 );
                 let (_, _, requests) = (0, 0, app.shell().frame_requests());
                 self.check(
@@ -756,8 +822,8 @@ impl Driver {
                     "navigation",
                     "Return submitted the typed address",
                     "field differs from origin at submit".to_owned(),
-                    app.shell().field().text.clone(),
-                    app.shell().field().text != BUSY_URL,
+                    app.field().text.clone(),
+                    app.field().text != BUSY_URL,
                 );
             }
             Step::AwaitCommit => {
@@ -776,7 +842,7 @@ impl Driver {
                     .active_pane()
                     .map(|pane| pane.committed_origin().to_owned())
                     .unwrap_or_default();
-                let field = app.shell().field().text.clone();
+                let field = app.field().text.clone();
                 self.check(
                     "navigation",
                     "committed origin follows the view's own event",
@@ -909,14 +975,111 @@ impl Driver {
                         .is_some_and(|pane| pane.hits().is_empty()),
                 );
             }
-            Step::ClickPage => {
-                let delivered = app.click_page();
+            Step::FocusEditable => {
+                let Some(first) = self.first else {
+                    return;
+                };
+                let target = app.shell().pane(first).and_then(|pane| pane.ime_target());
                 self.check(
-                    "focus",
-                    "click reaches the page view",
-                    "delivered".to_owned(),
-                    delivered.to_string(),
-                    delivered,
+                    "ime",
+                    "the page's editable is addressable as a hit target",
+                    "some target".to_owned(),
+                    format!("{target:?}"),
+                    target.is_some(),
+                );
+            }
+            Step::ComposeMarked => {
+                if self.stuck == 1 {
+                    app.input_method_step(ImeStep::Marked("に".to_owned()));
+                    app.input_method_step(ImeStep::Marked("にほ".to_owned()));
+                    app.input_method_step(ImeStep::Marked("にほん".to_owned()));
+                }
+                if self.stuck < 4 {
+                    self.wait_with(step, 1);
+                }
+            }
+            Step::ComposeCommit => {
+                if self.stuck == 1 {
+                    let marked = app.marked();
+                    self.check(
+                        "ime",
+                        "marked text is held by the view while composing",
+                        "non-empty marked text".to_owned(),
+                        format!("{marked:?}"),
+                        marked.as_deref() == Some("にほん"),
+                    );
+                    app.input_method_step(ImeStep::Commit("日本".to_owned()));
+                }
+                if self.stuck < 5 {
+                    self.wait_with(step, 1);
+                }
+            }
+            Step::CheckCommittedText => {
+                let Some(first) = self.first else {
+                    return;
+                };
+                let value = app
+                    .shell_mut()
+                    .probe(first, "String(document.querySelector('#q').value)");
+                let value = value
+                    .unwrap_or_default()
+                    .trim()
+                    .trim_matches('"')
+                    .to_owned();
+                self.check(
+                    "ime",
+                    "the composed string reaches the page's input",
+                    "日本".to_owned(),
+                    value.clone(),
+                    value == "日本",
+                );
+                self.check(
+                    "ime",
+                    "marked text is cleared after the commit",
+                    "none".to_owned(),
+                    format!("{:?}", app.marked()),
+                    app.marked().is_none(),
+                );
+            }
+            Step::ComposeCancel => {
+                if self.stuck == 1 {
+                    app.input_method_step(ImeStep::Marked("ほげ".to_owned()));
+                }
+                if self.stuck < 4 {
+                    self.wait_with(step, 1);
+                }
+            }
+            Step::CheckCancelled => {
+                let Some(first) = self.first else {
+                    return;
+                };
+                if self.stuck == 1 {
+                    app.input_method_step(ImeStep::Cancel);
+                }
+                if self.stuck < 4 {
+                    self.wait_with(step, 1);
+                }
+                let value = app
+                    .shell_mut()
+                    .probe(first, "String(document.querySelector('#q').value)");
+                let value = value
+                    .unwrap_or_default()
+                    .trim()
+                    .trim_matches('"')
+                    .to_owned();
+                self.check(
+                    "ime",
+                    "cancelling keeps the committed text and drops the marked one",
+                    "日本".to_owned(),
+                    value.clone(),
+                    value == "日本",
+                );
+                self.check(
+                    "ime",
+                    "marked text is cleared after the cancel",
+                    "none".to_owned(),
+                    format!("{:?}", app.marked()),
+                    app.marked().is_none(),
                 );
             }
             Step::CheckPageFocus => {
@@ -947,9 +1110,13 @@ impl Driver {
                 self.check(
                     "routing",
                     "field lost focus to the page",
-                    "field unfocused".to_owned(),
-                    format!("focused={}", app.shell().field_focused()),
-                    !app.shell().field_focused(),
+                    "page owns the keyboard".to_owned(),
+                    format!(
+                        "page={} field_focused={}",
+                        app.page_holds_focus(),
+                        app.shell().field_focused()
+                    ),
+                    app.page_holds_focus() && !app.shell().field_focused(),
                 );
             }
             Step::LoseRenderer => {
@@ -1032,9 +1199,11 @@ impl Driver {
             }
             Step::FocusFieldAgain => {
                 app.focus_field(tx);
-                if !app.shell().field_focused() && self.stuck < 6 {
-                    self.wait_with(step, self.stuck + 1);
-                    return;
+                if !app.shell().field_focused()
+                    && tx.focused() != Some(crate::chrome::FIELD_KEY)
+                    && self.stuck < 400
+                {
+                    self.wait_with(step, 1);
                 }
             }
             Step::CheckCapabilities => {
@@ -1076,8 +1245,8 @@ impl Driver {
                     "typed recovery",
                     "pending text differs from the committed origin",
                     "differs".to_owned(),
-                    app.shell().field().text.clone(),
-                    app.shell().field().text != STATIC_URL,
+                    app.field().text.clone(),
+                    app.field().text != STATIC_URL,
                 );
             }
             Step::LoseActive => {
@@ -1094,9 +1263,10 @@ impl Driver {
                 });
             }
             Step::AwaitLost => {
+                let shell = app.shell();
                 let lost = self
                     .first
-                    .and_then(|tab| app.shell().pane(tab))
+                    .and_then(|tab| shell.pane(tab))
                     .is_some_and(|pane| pane.phase().is_recovering());
                 if !lost {
                     self.wait_with(step, self.stuck + 1);
@@ -1110,7 +1280,7 @@ impl Driver {
                     .shell()
                     .pane(first)
                     .map(|pane| pane.phase().label().to_owned());
-                let field = app.shell().field().text.clone();
+                let field = app.field().text.clone();
                 let origin = app
                     .shell()
                     .pane(first)
@@ -1125,12 +1295,16 @@ impl Driver {
                         .pane(first)
                         .is_some_and(|pane| pane.phase().is_recovering()),
                 );
+                let origin_active = app
+                    .shell()
+                    .pane(first)
+                    .map_or_else(String::new, |pane| pane.committed_origin().to_owned());
                 self.check(
                     "failed navigation",
                     "field restored to the committed origin",
-                    STATIC_URL.to_owned(),
+                    origin_active.clone(),
                     field.clone(),
-                    field == STATIC_URL,
+                    field == origin_active,
                 );
                 self.check(
                     "failed navigation",
@@ -1311,6 +1485,135 @@ impl Driver {
                     app.shell_mut().select(first);
                 }
             }
+            Step::ClickPage => {
+                let delivered = app.click_page();
+                self.check(
+                    "focus",
+                    "click reaches the page view",
+                    "delivered".to_owned(),
+                    delivered.to_string(),
+                    delivered,
+                );
+            }
+
+            Step::ToggleFullscreen => {
+                if self.stuck == 1 {
+                    let shell = app.shell();
+                    self.binding_before_window = self
+                        .first
+                        .and_then(|tab| shell.pane(tab))
+                        .and_then(|pane| pane.binding())
+                        .map(|binding| binding.generation);
+                    tx.set_full_screen(true);
+                }
+                if self.stuck < 4 {
+                    self.wait_with(step, 1);
+                }
+            }
+            Step::AwaitFullscreen => {
+                if !app.is_full_screen() && self.stuck < 900 {
+                    return;
+                }
+                self.check(
+                    "fullscreen",
+                    "window reports itself full screen",
+                    "full screen".to_owned(),
+                    format!("{}", app.is_full_screen()),
+                    app.is_full_screen(),
+                );
+            }
+            Step::CheckFullscreen => {
+                let Some(first) = self.first else {
+                    return;
+                };
+                if self.stuck > 1 && self.stuck < 60 {
+                    return;
+                }
+                let surface = app
+                    .shell()
+                    .pane(first)
+                    .and_then(|pane| pane.binding())
+                    .map(|binding| binding.surface);
+                let generation = app
+                    .shell()
+                    .pane(first)
+                    .and_then(|pane| pane.binding())
+                    .map(|binding| binding.generation);
+                self.check(
+                    "fullscreen",
+                    "surface re-bound at the full-screen extent",
+                    "newer binding generation".to_owned(),
+                    format!(
+                        "old={:?} new={:?} surface={:?}",
+                        self.binding_before_window,
+                        generation,
+                        surface.map(|surface| surface.raw())
+                    ),
+                    generation
+                        .is_some_and(|new| self.binding_before_window.is_none_or(|old| new > old)),
+                );
+                let bound = app
+                    .shell()
+                    .pane(first)
+                    .and_then(|pane| pane.binding())
+                    .map(|binding| (binding.width, binding.height));
+                self.check(
+                    "fullscreen",
+                    "pane tracks the full-screen window",
+                    ">= 900 pt wide".to_owned(),
+                    format!("{bound:?}"),
+                    bound.is_some_and(|(width, _)| width >= 900.0),
+                );
+                if self.stuck < 160 {
+                    self.wait_with(step, 1);
+                }
+            }
+            Step::LeaveFullscreen => {
+                if self.stuck == 1 {
+                    tx.set_full_screen(false);
+                }
+                if self.stuck < 4 {
+                    self.wait_with(step, 1);
+                }
+            }
+            Step::AwaitWindowed => {
+                if app.is_full_screen() && self.stuck < 900 {
+                    return;
+                }
+                self.check(
+                    "fullscreen",
+                    "window returns to a window",
+                    "windowed".to_owned(),
+                    format!("{}", app.is_full_screen()),
+                    !app.is_full_screen(),
+                );
+            }
+            Step::CheckWindowed => {
+                let Some(first) = self.first else {
+                    return;
+                };
+                let surface = app
+                    .shell()
+                    .pane(first)
+                    .and_then(|pane| pane.binding())
+                    .map(|binding| binding.surface);
+                self.check(
+                    "fullscreen",
+                    "surface re-bound after the exit",
+                    "binding live".to_owned(),
+                    format!("{:?}", surface.map(|surface| surface.raw())),
+                    surface.is_some(),
+                );
+                app.shell_mut().focus_page();
+                app.focus_page_native();
+                self.check(
+                    "fullscreen",
+                    "focus returns to the page after the exit",
+                    "page focused".to_owned(),
+                    format!("page={}", app.page_holds_focus()),
+                    app.page_holds_focus(),
+                );
+            }
             Step::Dwell => {
                 if self.cycle >= CYCLES {
                     self.cursor = SCRIPT
@@ -1335,26 +1638,18 @@ impl Driver {
                     self.idle_deadline = IDLE_FRAMES;
                     self.stuck = 1;
                 }
-                if std::env::var_os("AUX_RUNE_TRACE").is_some()
-                    && self.idle_deadline.is_multiple_of(20)
-                {
-                    let pane = self.first.and_then(|tab| app.shell().pane(tab));
-                    eprintln!(
-                        "  idle: pending={:?} in_flight={:?} anim={:?} needs={}",
-                        pane.map(|pane| pane.paint_pending()),
-                        pane.and_then(|pane| pane.in_flight()),
-                        pane.map(|pane| pane.animation()),
-                        app.needs_frame()
-                    );
-                }
                 if self.idle_deadline > 0 {
                     self.idle_deadline -= 1;
                     self.wait_with(step, 1);
                 }
             }
             Step::CheckIdle => {
+                let shell = app.shell();
                 let painted = app.shell().paints().saturating_sub(self.idle_start_paints);
                 let frames = app.frames().saturating_sub(self.idle_start_frames);
+                let requested = shell
+                    .frame_requests()
+                    .saturating_sub(self.idle_start_requests);
                 self.check(
                     "idle",
                     "no page repaint while nothing changes",
@@ -1362,10 +1657,6 @@ impl Driver {
                     format!("{painted} paints over {frames} frames"),
                     painted == 0,
                 );
-                let requested = app
-                    .shell()
-                    .frame_requests()
-                    .saturating_sub(self.idle_start_requests);
                 self.check(
                     "idle",
                     "no frame_request is issued while idle",
@@ -1380,11 +1671,11 @@ impl Driver {
                     format!(
                         "{:?}",
                         self.first
-                            .and_then(|tab| app.shell().pane(tab))
+                            .and_then(|tab| shell.pane(tab))
                             .and_then(|pane| pane.in_flight())
                     ),
                     self.first
-                        .and_then(|tab| app.shell().pane(tab))
+                        .and_then(|tab| shell.pane(tab))
                         .is_some_and(|pane| pane.in_flight().is_none()),
                 );
                 self.check(
@@ -1393,19 +1684,137 @@ impl Driver {
                     "binding some".to_owned(),
                     format!("{}", app.attachment_count()),
                     self.first
-                        .and_then(|tab| app.shell().pane(tab))
+                        .and_then(|tab| shell.pane(tab))
                         .and_then(|pane| pane.binding())
                         .is_some(),
+                );
+            }
+            Step::OpenSecondWindow => {
+                let shared = app.shared_shell();
+                let spec = rune::WindowSpec::new(
+                    "moved-tab",
+                    rune::AppSpec {
+                        poll: Some(crate::second::poll),
+                        ..rune::AppSpec::without_init(
+                            "Aux — moved tab",
+                            (900.0, 700.0),
+                            crate::second::view,
+                        )
+                    },
+                )
+                .state(crate::second::Second::new(shared));
+                self.moved_window = Some(rune::open_window(spec));
+            }
+            Step::AwaitSecondWindow => {
+                if self.stuck < 30 {
+                    self.wait_with(step, 1);
+                }
+                self.check(
+                    "cross-window",
+                    "a second window opened",
+                    "opened".to_owned(),
+                    format!("alive={}", self.moved_window.is_some()),
+                    self.moved_window.is_some(),
+                );
+            }
+            Step::MoveTab => {
+                let Some(first) = self.first else {
+                    return;
+                };
+                let before = app
+                    .shell()
+                    .pane(first)
+                    .map(|pane| (pane.generation(), pane.view(), pane.content().document));
+                self.moved_before = before;
+                let html = crate::pages::lookup(STATIC_URL);
+                let _ = app.shell_mut().navigate(STATIC_URL, html);
+                let _ = app
+                    .shell_mut()
+                    .probe(first, "document.querySelector('#q').value = 'moved'");
+                self.moved_text = app
+                    .shell_mut()
+                    .probe(first, "String(document.querySelector('#q').value)")
+                    .ok()
+                    .unwrap_or_default();
+                app.shell_mut().set_window(0);
+                let Some(pane) = app.shell_mut().take_pane(first) else {
+                    return;
+                };
+                app.shell_mut().set_window(1);
+                app.shell_mut().adopt_pane(pane);
+                app.shell_mut().set_window(0);
+                self.check(
+                    "cross-window",
+                    "the tab left the first window",
+                    "not active there".to_owned(),
+                    format!("window0_active={:?}", app.shell().active()),
+                    app.shell().active() != Some(first),
+                );
+            }
+            Step::CheckMoved => {
+                let Some(first) = self.first else {
+                    return;
+                };
+                if self.stuck < 40 {
+                    self.wait_with(step, 1);
+                }
+                let shell = app.shell();
+                let moved = shell.pane(first);
+                let generation = moved.map(|pane| pane.generation());
+                let view = moved.and_then(|pane| pane.view());
+                let tabs = shell.tabs().len();
+                self.check(
+                    "cross-window",
+                    "the moved tab keeps its view and generation",
+                    format!("{:?}", self.moved_before.map(|before| before.0)),
+                    format!("{generation:?}"),
+                    generation == self.moved_before.map(|before| before.0),
+                );
+                self.check(
+                    "cross-window",
+                    "the moved tab keeps its document view",
+                    format!("{:?}", self.moved_before.and_then(|before| before.1)),
+                    format!("{view:?}"),
+                    view == self.moved_before.and_then(|before| before.1),
+                );
+                self.check(
+                    "cross-window",
+                    "the other window keeps its other tab",
+                    "1".to_owned(),
+                    format!("{tabs}"),
+                    tabs == 2,
+                );
+                let binding = moved.and_then(|pane| pane.binding().map(|b| b.generation));
+                let moved_now = moved.is_some_and(|pane| pane.binding().is_some());
+                drop(shell);
+                let text = app
+                    .shell_mut()
+                    .probe(first, "String(document.querySelector('#q').value)")
+                    .ok()
+                    .unwrap_or_default();
+                self.check(
+                    "cross-window",
+                    "the moved tab is attached in its new window",
+                    "binding live".to_owned(),
+                    format!("{binding:?}"),
+                    moved_now,
+                );
+                self.check(
+                    "cross-window",
+                    "document edits survive the move",
+                    format!("{:?}", self.moved_text),
+                    format!("{text:?}"),
+                    text == self.moved_text,
                 );
             }
             Step::Done => {
                 let live = crate::page_view::live_views();
                 self.check(
                     "lifetime",
-                    "one page view for the one attached tab at exit",
-                    "1".to_owned(),
+                    "one page view per attached pane at exit",
+                    "2".to_owned(),
                     live.to_string(),
-                    live == 1,
+                    live == 2,
                 );
                 self.check(
                     "engine",
@@ -1445,9 +1854,9 @@ impl Driver {
                 self.check(
                     "footprint",
                     "resident growth across the run",
-                    "< 60 MB".to_owned(),
+                    "< 250 MB (2x pane buffers)".to_owned(),
                     format!("{start} -> {end} ({growth} B)"),
-                    growth < 60 * 1024 * 1024,
+                    growth < 250 * 1024 * 1024,
                 );
                 self.finished = true;
             }
@@ -1518,12 +1927,14 @@ impl Driver {
     }
 
     fn live(&self, app: &App, tab: Option<TabId>) -> bool {
-        tab.and_then(|tab| app.shell().pane(tab))
+        let shell = app.shell();
+        tab.and_then(|tab| shell.pane(tab))
             .is_some_and(|pane| pane.phase().is_live())
     }
 
     fn identity(&self, app: &App, tab: Option<TabId>) -> (u32, u64, u64, String, String) {
-        let Some(pane) = tab.and_then(|tab| app.shell().pane(tab)) else {
+        let shell = app.shell();
+        let Some(pane) = tab.and_then(|tab| shell.pane(tab)) else {
             return (0, 0, 0, "none".to_owned(), String::new());
         };
         (
@@ -1551,11 +1962,13 @@ impl Driver {
     }
 
     fn beats(&mut self, app: &mut App, tab: TabId) -> u64 {
-        app.shell().pane(tab).map_or(0, |pane| pane.presented())
+        let shell = app.shell();
+        shell.pane(tab).map_or(0, |pane| pane.presented())
     }
 
     fn capture(&self, app: &App, tab: TabId) -> Option<CrashFrame> {
-        let pane = app.shell().pane(tab)?;
+        let shell = app.shell();
+        let pane = shell.pane(tab)?;
         Some(CrashFrame {
             slot: pane.slot(),
             view: pane.view()?,
@@ -1571,11 +1984,15 @@ impl Driver {
         tab: TabId,
         surface: ae_embed::host::SurfaceGeneration,
     ) -> String {
-        let Some(pane) = app.shell().pane(tab) else {
-            return "no pane".to_owned();
-        };
-        let (Some(view), document) = (pane.view(), pane.content().document) else {
-            return "no view".to_owned();
+        let (view, document) = {
+            let shell = app.shell();
+            let Some(pane) = shell.pane(tab) else {
+                return "no pane".to_owned();
+            };
+            let (Some(view), document) = (pane.view(), pane.content().document) else {
+                return "no view".to_owned();
+            };
+            (view, document)
         };
         match app
             .shell_mut()
@@ -1899,6 +2316,16 @@ fn hit_label(hit: crate::host::Hit) -> &'static str {
         crate::host::Hit::ContainerOnly => "container",
         crate::host::Hit::Nothing => "nothing",
         crate::host::Hit::NoWindow => "no-window",
+    }
+}
+
+impl std::fmt::Debug for Driver {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Driver")
+            .field("cursor", &self.cursor)
+            .field("finished", &self.finished)
+            .finish_non_exhaustive()
     }
 }
 

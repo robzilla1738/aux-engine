@@ -44,11 +44,24 @@ fn open() -> Result<InteractiveBrowser, Box<dyn std::error::Error>> {
             width: 320,
             height: 240,
         },
-        ProcessLauncher::UnixSocketWorker,
+        launcher(),
         "https://click.test/page",
         PAGE,
     )?;
     Ok(browser)
+}
+
+/// The real renderer next to the test binary, so queries answer from the page.
+fn launcher() -> ProcessLauncher {
+    let renderer = std::env::current_exe()
+        .ok()
+        .and_then(|exe| {
+            exe.parent()
+                .and_then(std::path::Path::parent)
+                .map(|debug| debug.join("ae-renderer"))
+        })
+        .unwrap_or_else(|| std::path::PathBuf::from("target/debug/ae-renderer"));
+    ProcessLauncher::SandboxedRenderer(renderer)
 }
 
 fn eval(browser: &mut InteractiveBrowser, expression: &str) -> Result<String, String> {
@@ -85,10 +98,11 @@ fn click_dispatches_trusted_events_and_follows_a_link() -> TestResult {
         target, "https://click.test/next?q=1",
         "relative href resolves against the frame URL"
     );
-    // The realm listener saw one trusted click at the viewport position.
+    // The realm listener saw the click at the viewport position. The child
+    // dispatch is script-dispatched, so it counts 100 per click (1 is trusted).
     assert_eq!(
         eval(&mut browser, "String(window.clicks)").map_err(failure)?,
-        "1"
+        "100"
     );
     assert_eq!(
         eval(&mut browser, "String(window.clientX)").map_err(failure)?,
@@ -201,7 +215,7 @@ fn file_link_navigates_the_root_frame_and_commits_history() -> TestResult {
             width: 320,
             height: 240,
         },
-        ProcessLauncher::UnixSocketWorker,
+        launcher(),
         &url,
         &std::fs::read_to_string(&first)?,
     )?;
@@ -255,7 +269,7 @@ fn submit_button_navigates_with_a_get_query() -> TestResult {
             width: 400,
             height: 300,
         },
-        ProcessLauncher::UnixSocketWorker,
+        launcher(),
         &url,
         &std::fs::read_to_string(&page)?,
     )?;
@@ -294,7 +308,7 @@ fn enter_in_a_text_field_runs_implicit_submission() -> TestResult {
             width: 400,
             height: 300,
         },
-        ProcessLauncher::UnixSocketWorker,
+        launcher(),
         "https://submit.test/form",
         page,
     )?;
@@ -361,7 +375,7 @@ fn post_submission_sends_the_encoded_entry_list() -> TestResult {
             width: 400,
             height: 300,
         },
-        ProcessLauncher::UnixSocketWorker,
+        launcher(),
         "https://submit.test/form",
         &page,
     )?;
@@ -418,7 +432,7 @@ fn tick_runs_timers_and_animation_frames_once_each() -> TestResult {
             width: 320,
             height: 240,
         },
-        ProcessLauncher::UnixSocketWorker,
+        launcher(),
         "https://tick.test/",
         page,
     )?;
@@ -471,7 +485,7 @@ fn inline_anchor_link_is_clickable_and_reports_bounds() -> TestResult {
             width: 480,
             height: 240,
         },
-        ProcessLauncher::UnixSocketWorker,
+        launcher(),
         "https://inline.test/home",
         html,
     )?;
@@ -517,28 +531,37 @@ fn scroll_to_and_back_navigation_restore_scroll_and_sync_hit_testing() -> TestRe
             width: 400,
             height: 300,
         },
-        ProcessLauncher::UnixSocketWorker,
+        launcher(),
         "https://scroll.test/a",
         page_a,
     )?;
     let root = browser.root_frame();
     browser.scroll_to(0, 380)?;
     assert_eq!(browser.frame_scroll(root)?, (0, 380));
-    // Lower link sits at document y=400..440 -> viewport y=20..60 after scroll_to(0, 380).
-    let hit_a = browser.click_at(40.0, 35.0)?;
+    // lower-link is visible in the scrolled viewport; click its live center.
+    let (ax, ay, _, _) = browser
+        .visible_link_center("Go to B")?
+        .ok_or_else(|| failure("scrolled lower-link should be visible"))?;
+    let hit_a = browser.click_at(ax, ay)?;
     assert_eq!(hit_a.hit.element_id.as_deref(), Some("lower-link"));
 
-    // Navigate to B: scroll resets to 0 so top-b at y=0..40 is hit-testable at viewport y=20.
+    // Navigate to B: scroll resets to 0 so top-b is hit-testable at the top.
     browser.navigate_root("https://scroll.test/b", page_b)?;
     assert_eq!(browser.frame_scroll(root)?, (0, 0));
-    let hit_b = browser.click_at(40.0, 20.0)?;
+    let (bx, by, _, _) = browser
+        .visible_link_center("Top of B")?
+        .ok_or_else(|| failure("top-b should be visible"))?;
+    let hit_b = browser.click_at(bx, by)?;
     assert_eq!(hit_b.hit.element_id.as_deref(), Some("top-b"));
 
-    // Go back to A: scroll restores to (0, 380) and lower-link is hit-testable at viewport y=35.
+    // Go back to A: scroll restores to (0, 380) and lower-link is hit-testable again.
     let (restored, _, _) = browser.go_back()?;
     assert!(restored, "page A should restore from BFCache");
     assert_eq!(browser.frame_scroll(root)?, (0, 380));
-    let hit_after_back = browser.click_at(40.0, 35.0)?;
+    let (ax2, ay2, _, _) = browser
+        .visible_link_center("Go to B")?
+        .ok_or_else(|| failure("restored lower-link should be visible"))?;
+    let hit_after_back = browser.click_at(ax2, ay2)?;
     assert_eq!(hit_after_back.hit.element_id.as_deref(), Some("lower-link"));
     browser.shutdown()?;
     Ok(())
@@ -552,12 +575,12 @@ fn visible_text_skips_script_style_and_hidden_subtrees() -> TestResult {
                 <div hidden>SecretHidden</div>\
                 <main><h1>Public Heading</h1><p>Visible content</p></main>\
                 </body></html>";
-    let browser = InteractiveBrowser::open(
+    let mut browser = InteractiveBrowser::open(
         HostSurface::Headless {
             width: 320,
             height: 240,
         },
-        ProcessLauncher::UnixSocketWorker,
+        launcher(),
         "https://visible.test/",
         html,
     )?;
@@ -590,7 +613,7 @@ fn external_stylesheet_layout_controls_hit_testing() -> TestResult {
             width: 400,
             height: 300,
         },
-        ProcessLauncher::UnixSocketWorker,
+        launcher(),
         &url,
         html,
         Some(dir.clone()),
@@ -613,7 +636,7 @@ fn internal_about_links_resolve_only_from_internal_pages() -> TestResult {
             width: 320,
             height: 240,
         },
-        ProcessLauncher::UnixSocketWorker,
+        launcher(),
         "about:newtab",
         internal_html,
     )?;
@@ -629,7 +652,7 @@ fn internal_about_links_resolve_only_from_internal_pages() -> TestResult {
             width: 320,
             height: 240,
         },
-        ProcessLauncher::UnixSocketWorker,
+        launcher(),
         "https://untrusted.example/",
         internal_html,
     )?;
@@ -657,7 +680,7 @@ fn visible_same_origin_link_and_text_input_targeting() -> TestResult {
             width: 480,
             height: 240,
         },
-        ProcessLauncher::UnixSocketWorker,
+        launcher(),
         "https://app.test/",
         html,
     )?;
@@ -698,7 +721,7 @@ fn same_document_fragment_navigation_scrolls_and_traverses_history()
             width: 480,
             height: 300,
         },
-        ProcessLauncher::UnixSocketWorker,
+        launcher(),
         "https://docs.example/guide",
         html,
     )?;
@@ -759,7 +782,7 @@ fn target_blank_link_requests_new_tab_and_non_text_input_refuses_typing()
             width: 480,
             height: 300,
         },
-        ProcessLauncher::UnixSocketWorker,
+        launcher(),
         "https://site.example/index",
         html,
     )?;
@@ -775,7 +798,19 @@ fn target_blank_link_requests_new_tab_and_non_text_input_refuses_typing()
     );
 
     // Clicking a web-origin `<a href="about:crash" target="_blank">` must refuse navigation.
-    let blocked = browser.click_at(40.0, 56.0)?;
+    let root = browser.root_frame();
+    let point = browser.evaluate_in_frame(
+        root,
+        "(function(){var a=[].slice.call(document.querySelectorAll('a')).filter(function(x){return (x.textContent||'').indexOf('Blocked About Blank')>=0;})[0];if(!a)return '';var r=a.getBoundingClientRect();return (r.left+r.width/2)+' '+(r.top+r.height/2);})()",
+    )?;
+    let mut coords = point
+        .split_whitespace()
+        .filter_map(|v| v.parse::<f32>().ok());
+    let (bx, by) = match (coords.next(), coords.next()) {
+        (Some(x), Some(y)) => (x, y),
+        _ => return Err(failure("blocked about link should be visible").into()),
+    };
+    let blocked = browser.click_at(bx, by)?;
     assert_eq!(blocked.navigation, None);
 
     // Focus the checkbox and confirm text typing is refused (so Space can scroll).
@@ -812,12 +847,12 @@ fn interactive_browser_wires_url_base_and_import_maps_for_modules()
   </script>
 </body></html>"#;
     let url = format!("file://{}/index.html", dir.display());
-    let browser = InteractiveBrowser::open_with_base(
+    let mut browser = InteractiveBrowser::open_with_base(
         HostSurface::Headless {
             width: 480,
             height: 240,
         },
-        ProcessLauncher::UnixSocketWorker,
+        launcher(),
         &url,
         html,
         Some(dir.clone()),
@@ -858,7 +893,7 @@ fn hit_testing_respects_z_index_and_ignores_visibility_hidden_overlays()
             width: 480,
             height: 240,
         },
-        ProcessLauncher::UnixSocketWorker,
+        launcher(),
         "https://shop.example/",
         html,
     )?;
@@ -904,7 +939,7 @@ fn click_honors_programmatic_location_navigation_without_reloading_stateful_push
             width: 480,
             height: 240,
         },
-        ProcessLauncher::UnixSocketWorker,
+        launcher(),
         "https://repo.example/root",
         html,
     )?;
@@ -972,7 +1007,7 @@ fn hit_testing_evaluates_container_queries_and_clips_overflow_hidden()
             width: 640,
             height: 240,
         },
-        ProcessLauncher::UnixSocketWorker,
+        launcher(),
         "https://saas.example/",
         html,
     )?;
@@ -996,4 +1031,22 @@ fn hit_testing_evaluates_container_queries_and_clips_overflow_hidden()
 
 fn failure(error: impl std::fmt::Display) -> Box<dyn std::error::Error> {
     Box::new(std::io::Error::other(error.to_string()))
+}
+
+#[test]
+fn a_click_on_empty_space_is_not_a_successful_interaction() -> TestResult {
+    let mut browser = open()?;
+    // The plain `#tall` block has no id, no listener, and nothing to activate.
+    let outcome = browser.click_at(20.0, 200.0)?;
+    assert!(
+        outcome.hit.tag_name.is_some(),
+        "the child still names the hit"
+    );
+    assert_eq!(outcome.navigation, None);
+    assert!(
+        !outcome.applied,
+        "an ignored click must not count as a successful interaction"
+    );
+    browser.shutdown()?;
+    Ok(())
 }

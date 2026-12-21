@@ -1465,7 +1465,7 @@ impl<'gc> Interp<'gc> {
         let handle = if is_html {
             self.dom_host_call(|h| h.parse_html_document(&text))
         } else {
-            self.dom_host_call(|h| h.parse_xml_document(&text))
+            self.dom_host_call(|h| h.parse_xml_document(&text, "application/xml"))
         };
         let doc = match handle {
             Ok(h) => self.dom_wrap(h)?,

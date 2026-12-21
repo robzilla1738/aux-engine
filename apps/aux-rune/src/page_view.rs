@@ -38,6 +38,38 @@ thread_local! {
     static NODES: RefCell<BTreeMap<usize, (Id, u64)>> = const { RefCell::new(BTreeMap::new()) };
     /// Arrival timestamp of the last page input the view received.
     static INPUT: Cell<Option<(InputClass, u64)>> = const { Cell::new(None) };
+    /// Marked (composing) text the input method has put in the view.
+    static MARKED: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// Pending input-method operation for the host to forward.
+    static IME: RefCell<Vec<ImeOp>> = const { RefCell::new(Vec::new()) };
+}
+
+/// One input-method operation, in the order the input method produced it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImeOp {
+    /// A composition started.
+    Start,
+    /// Marked text changed.
+    Update(String),
+    /// The composition committed.
+    Commit,
+    /// The composition was cancelled.
+    Cancel,
+}
+
+/// Drains the pending input-method operations.
+pub fn take_ime() -> Vec<ImeOp> {
+    IME.with(|ops| std::mem::take(&mut *ops.borrow_mut()))
+}
+
+/// Marked text currently in the view, for the strip.
+#[must_use]
+pub fn marked_text() -> Option<String> {
+    MARKED.with(|marked| marked.borrow().clone())
+}
+
+fn set_marked(text: Option<String>) {
+    MARKED.with(|marked| *marked.borrow_mut() = text);
 }
 
 /// Which kind of page input arrived.
@@ -69,8 +101,10 @@ struct Screen {
     roots: Vec<u64>,
     /// Live elements per node index.
     elements: BTreeMap<u64, Id>,
-    /// Last blitted pixels, so a probe can read back what was applied.
+    /// Last blitted pixels, kept only when a probe asked for readback.
     last: Vec<u8>,
+    /// Whether the next blits keep their pixels for a probe.
+    readback: bool,
 }
 
 /// Number of live page views.
@@ -127,6 +161,7 @@ pub unsafe fn set_content(view: Id, content: Content) {
                 roots: Vec::new(),
                 elements: BTreeMap::new(),
                 last: Vec::new(),
+                readback: false,
             },
         );
     });
@@ -175,8 +210,10 @@ pub unsafe fn blit(view: Id, bytes: &[u8], extent: PixelExtent, damage: Option<D
             screen.image = Some(image);
             screen.extent = extent;
             screen.damage = damage;
-            screen.last.clear();
-            screen.last.extend_from_slice(bytes);
+            if screen.readback {
+                screen.last.clear();
+                screen.last.extend_from_slice(bytes);
+            }
         }
     });
     // Damage in device pixels -> points, with a pixel of slack for rounding.
@@ -410,6 +447,18 @@ pub fn a11y_node(_view: Id, index: u64) -> Option<(u16, String, String, String, 
     })
 }
 
+/// Keeps the pixels of later blits so `pixel_at` can read them back.
+///
+/// # Safety
+/// `view` must be a live page view on the main thread.
+pub unsafe fn arm_readback(view: Id) {
+    SCREENS.with(|map| {
+        if let Some(screen) = map.borrow_mut().get_mut(&token_of(view)) {
+            screen.readback = true;
+        }
+    });
+}
+
 /// One pixel of the last applied frame, as RGBA.
 #[must_use]
 pub fn pixel_at(view: Id, x: u32, y: u32) -> Option<[u8; 4]> {
@@ -631,6 +680,124 @@ extern "C-unwind" fn node_frame(this: Id, _sel: Sel) -> CGRect {
     };
     // Element frames follow the painted block grid: depth indents, order stacks.
     CGRect::new([8.0, 30.0 + (index as f64 / 64.0) * 18.0, 400.0, 16.0])
+}
+
+// ---- NSTextInputClient -------------------------------------------------------------
+//
+// An input method drives these. Marked text is shown in the strip and forwarded to the host
+// contract as Ime input events, which is where the document edits happen.
+
+extern "C-unwind" fn view_has_marked_text(_this: Id, _sel: Sel) -> i8 {
+    if marked_text().is_some() { YES } else { NO }
+}
+
+extern "C-unwind" fn view_marked_range(_this: Id, _sel: Sel) -> objc::NSRange {
+    match marked_text() {
+        Some(text) => objc::NSRange {
+            location: 0,
+            length: text.chars().count(),
+        },
+        None => objc::NSRange {
+            location: objc::NOT_FOUND,
+            length: 0,
+        },
+    }
+}
+
+extern "C-unwind" fn view_selected_range(_this: Id, _sel: Sel) -> objc::NSRange {
+    match marked_text() {
+        Some(text) => objc::NSRange {
+            location: text.chars().count(),
+            length: 0,
+        },
+        None => objc::NSRange {
+            location: 0,
+            length: 0,
+        },
+    }
+}
+
+extern "C-unwind" fn view_set_marked_text(
+    this: Id,
+    _sel: Sel,
+    text: Id,
+    _selected: objc::NSRange,
+    _replacement: objc::NSRange,
+) {
+    note_input(InputClass::Key);
+    // SAFETY: `text` is the NSString the input method passed.
+    let value = unsafe { objc::string_value(text) }.unwrap_or_default();
+    let first = marked_text().is_none();
+    set_marked(if value.is_empty() {
+        None
+    } else {
+        Some(value.clone())
+    });
+    IME.with(|ops| {
+        let mut ops = ops.borrow_mut();
+        if first {
+            ops.push(ImeOp::Start);
+        }
+        ops.push(ImeOp::Update(value));
+    });
+    // SAFETY: `this` is a live view; the repaint takes a BOOL.
+    unsafe { objc::send1::<(), i8>(this, objc::set_needs_display(), YES) };
+}
+
+extern "C-unwind" fn view_insert_text(this: Id, _sel: Sel, text: Id, _replacement: objc::NSRange) {
+    note_input(InputClass::Key);
+    // SAFETY: `text` is the NSString the input method passed.
+    let value = unsafe { objc::string_value(text) }.unwrap_or_default();
+    set_marked(None);
+    IME.with(|ops| {
+        let mut ops = ops.borrow_mut();
+        if ops.last() != Some(&ImeOp::Start) && !ops.iter().any(|op| op == &ImeOp::Start) {
+            ops.push(ImeOp::Start);
+        }
+        if !value.is_empty() {
+            ops.push(ImeOp::Update(value));
+        }
+        ops.push(ImeOp::Commit);
+    });
+    // SAFETY: as above.
+    unsafe { objc::send1::<(), i8>(this, objc::set_needs_display(), YES) };
+}
+
+extern "C-unwind" fn view_do_command(this: Id, _sel: Sel, command: objc::Sel) {
+    // Cancel and newline both end a composition that the app still holds.
+    let name = objc::class_name_of_selector(command);
+    if (name == "cancelOperation:" || name == "insertNewline:") && marked_text().is_some() {
+        {
+            set_marked(None);
+            IME.with(|ops| ops.borrow_mut().push(ImeOp::Cancel));
+            // SAFETY: `this` is live.
+            unsafe { objc::send1::<(), i8>(this, objc::set_needs_display(), YES) };
+        }
+    }
+}
+
+extern "C-unwind" fn view_first_rect(
+    this: Id,
+    _sel: Sel,
+    _range: objc::NSRange,
+    _actual: *mut objc::NSRange,
+) -> CGRect {
+    // Candidate window anchor: the strip, in screen coordinates.
+    // SAFETY: `this` is live; `bounds` is borrowed and the conversion returns a value.
+    unsafe {
+        let bounds: CGRect = objc::send0(this, objc::bounds());
+        let local = CGRect::new([8.0, 8.0, 240.0, 18.0]);
+        let window_rect: CGRect = objc::convert_rect_to_window(this, local);
+        let _ = bounds;
+        match objc::view_window(this) {
+            Some(window) => objc::convert_rect_to_screen(window, window_rect),
+            None => window_rect,
+        }
+    }
+}
+
+extern "C-unwind" fn view_valid_attributes(_this: Id, _sel: Sel) -> Id {
+    objc::id_array(&[])
 }
 
 /// The node class: one element per engine handle.
@@ -879,6 +1046,46 @@ fn class() -> Option<Id> {
             ),
             (objc::dealloc(), imp(page_dealloc as *const ()), "v@:"),
             (
+                objc::has_marked_text(),
+                imp(view_has_marked_text as *const ()),
+                "B@:",
+            ),
+            (
+                objc::marked_range(),
+                imp(view_marked_range as *const ()),
+                "{_NSRange=QQ}@:",
+            ),
+            (
+                objc::selected_range(),
+                imp(view_selected_range as *const ()),
+                "{_NSRange=QQ}@:",
+            ),
+            (
+                objc::set_marked_text(),
+                imp(view_set_marked_text as *const ()),
+                "v@:@{_NSRange=QQ}{_NSRange=QQ}",
+            ),
+            (
+                objc::insert_text(),
+                imp(view_insert_text as *const ()),
+                "v@:@{_NSRange=QQ}",
+            ),
+            (
+                objc::do_command(),
+                imp(view_do_command as *const ()),
+                "v@::",
+            ),
+            (
+                objc::first_rect_for_range(),
+                imp(view_first_rect as *const ()),
+                "{CGRect={CGPoint=dd}{CGSize=dd}}@:{_NSRange=QQ}^v",
+            ),
+            (
+                objc::valid_attributes(),
+                imp(view_valid_attributes as *const ()),
+                "@@:",
+            ),
+            (
                 objc::accessibility_children(),
                 imp(page_accessibility_children as *const ()),
                 "@@:",
@@ -940,6 +1147,7 @@ pub unsafe fn alloc(frame: CGRect) -> Option<Id> {
                 roots: Vec::new(),
                 elements: BTreeMap::new(),
                 last: Vec::new(),
+                readback: false,
             },
         );
     });

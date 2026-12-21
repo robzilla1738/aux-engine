@@ -283,6 +283,14 @@ pub enum TraceEvent {
         /// Whether the window was visible at present time.
         visible: bool,
     },
+    /// A frame was refused because the child that produced it is gone, or its
+    /// document/generation is no longer the committed one.
+    FrameRejected {
+        /// Child frame sequence the refused frame carried.
+        frame: u64,
+        /// Why it was refused (`child-died`, `dead-document`, `stale-surface`).
+        why_stale: &'static str,
+    },
     /// Scripted native journey step execution result.
     JourneyStep {
         /// 1-based step number in the journey script.
@@ -315,6 +323,7 @@ impl TraceEvent {
             Self::NavigationFail { .. } => "nav_fail",
             Self::HistoryTraverse { .. } => "history_traverse",
             Self::FramePresent { .. } => "frame_present",
+            Self::FrameRejected { .. } => "frame_rejected",
             Self::JourneyStep { .. } => "journey_step",
         }
     }
@@ -620,6 +629,13 @@ fn write_event_fields(out: &mut String, event: &TraceEvent) {
         | TraceEvent::NavigationCancel { .. }
         | TraceEvent::NavigationFail { .. }
         | TraceEvent::HistoryTraverse { .. } => write_navigation_event_fields(out, event),
+        TraceEvent::FrameRejected { frame, why_stale } => {
+            let _ = write!(
+                out,
+                ",\"frame\":{frame},\"why_stale\":\"{}\"",
+                escape_json_str(why_stale)
+            );
+        }
         TraceEvent::FramePresent {
             outcome,
             pixels_uploaded,

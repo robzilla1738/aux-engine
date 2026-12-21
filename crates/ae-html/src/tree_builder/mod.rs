@@ -1043,7 +1043,30 @@ impl<'a> TreeBuilder<'a> {
         ProcessResult::Done
     }
 
+    /// Splits the data of an HTML "bogus comment" token that came from `<?…?>` into
+    /// a processing instruction's `(target, data)`.
+    ///
+    /// Spec: WHATWG HTML §13.2.5.42 (bogus comment, which `<?` enters) with the
+    /// declarative-partial-updates processing-instruction extension. The marker is the
+    /// `?` the tokenizer leaves at each end of the bogus comment; `<!--?x?-->` is
+    /// therefore also taken as an instruction, which is the ambiguity the extension
+    /// leaves open. Data after the target is kept verbatim, minus the separating run
+    /// of whitespace.
+    fn processing_instruction_parts(text: &str) -> Option<(String, String)> {
+        let inner = text.strip_prefix('?')?.strip_suffix('?')?;
+        let split = inner
+            .find([' ', '\t', '\n', '\r', '\x0c'])
+            .unwrap_or(inner.len());
+        let target = &inner[..split];
+        let data = inner[split..].trim_start_matches([' ', '\t', '\n', '\r', '\x0c']);
+        Some((target.to_owned(), data.to_owned()))
+    }
+
     pub(super) fn append_comment(&mut self, text: String) -> ProcessResult {
+        if let Some((target, data)) = Self::processing_instruction_parts(&text) {
+            self.insert_processing_instruction(target, data);
+            return ProcessResult::Done;
+        }
         let Some(comment) = self.document.create_comment(text) else {
             self.capacity_failure();
             return ProcessResult::Done;
@@ -1079,6 +1102,10 @@ impl<'a> TreeBuilder<'a> {
     }
 
     pub(super) fn append_comment_to_doc(&mut self, text: String) -> ProcessResult {
+        if let Some((target, data)) = Self::processing_instruction_parts(&text) {
+            self.insert_processing_instruction(target, data);
+            return ProcessResult::Done;
+        }
         if let Some(comment) = self.document.create_comment(text) {
             let root = self.document.root();
             self.document.append_child(root, comment);
@@ -1089,6 +1116,10 @@ impl<'a> TreeBuilder<'a> {
     }
 
     pub(super) fn append_comment_to_html(&mut self, text: String) -> ProcessResult {
+        if let Some((target, data)) = Self::processing_instruction_parts(&text) {
+            self.insert_processing_instruction(target, data);
+            return ProcessResult::Done;
+        }
         let Some(comment) = self.document.create_comment(text) else {
             self.capacity_failure();
             return ProcessResult::Done;
@@ -1537,14 +1568,6 @@ impl<'a> TreeBuilder<'a> {
             "font-face-name",
             "missing-glyph",
         ];
-        fn pcen_char(c: char) -> bool {
-            matches!(c,
-                '-' | '.' | '0'..='9' | '_' | 'a'..='z'
-                | '\u{b7}' | '\u{c0}'..='\u{d6}' | '\u{d8}'..='\u{f6}' | '\u{f8}'..='\u{37d}'
-                | '\u{37f}'..='\u{1fff}' | '\u{200c}'..='\u{200d}' | '\u{203f}'..='\u{2040}'
-                | '\u{2070}'..='\u{218f}' | '\u{2c00}'..='\u{2fef}' | '\u{3001}'..='\u{d7ff}'
-                | '\u{f900}'..='\u{fdcf}' | '\u{fdf0}'..='\u{fffd}' | '\u{10000}'..='\u{effff}')
-        }
         let mut chars = name.chars();
         if !chars.next().is_some_and(|c| c.is_ascii_lowercase())
             || !chars.all(pcen_char)
@@ -2424,6 +2447,14 @@ impl<'a> TreeBuilder<'a> {
     }
 }
 
+fn pcen_char(c: char) -> bool {
+    matches!(c,
+        '-' | '.' | '0'..='9' | '_' | 'a'..='z'
+        | '\u{b7}' | '\u{c0}'..='\u{d6}' | '\u{d8}'..='\u{f6}' | '\u{f8}'..='\u{37d}'
+        | '\u{37f}'..='\u{1fff}' | '\u{200c}'..='\u{200d}' | '\u{203f}'..='\u{2040}'
+        | '\u{2070}'..='\u{218f}' | '\u{2c00}'..='\u{2fef}' | '\u{3001}'..='\u{d7ff}'
+        | '\u{f900}'..='\u{fdcf}' | '\u{fdf0}'..='\u{fffd}' | '\u{10000}'..='\u{effff}')
+}
 #[cfg(test)]
 mod tests {
     use crate::{

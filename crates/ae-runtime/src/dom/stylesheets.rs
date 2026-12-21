@@ -193,11 +193,20 @@ impl FileLoader {
             return None;
         }
         let href = href.split(['#', '?']).next().unwrap_or("");
-        if href.is_empty()
-            || href.contains("://")
-            || href.starts_with("data:")
-            || href.starts_with("//")
-        {
+        if href.is_empty() || href.starts_with("data:") || href.starts_with("//") {
+            return None;
+        }
+        // An already-absolute `file:` reference resolves straight to disk; the
+        // document root still bounds it.
+        if let Some(rest) = href.strip_prefix("file://") {
+            let path = std::path::PathBuf::from(rest).canonicalize().ok()?;
+            if let Some(dir) = &self.document_dir {
+                let root = dir.canonicalize().ok()?;
+                return path.starts_with(&root).then_some(path);
+            }
+            return Some(path);
+        }
+        if href.contains("://") {
             return None;
         }
         // Spec: WHATWG URL §4.4 (relative state, path state). The

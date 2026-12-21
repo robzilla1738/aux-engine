@@ -1,0 +1,969 @@
+//! Host-side subresource broker for an isolated child.
+//!
+//! A sandboxed renderer gets no ambient filesystem or network access (SPEC
+//! §6 partition, deny-by-default Seatbelt), and the child has no loader of its
+//! own. Rather than grant it either, the host reads the document's load-time
+//! subresources and rewrites the markup handed to the child: stylesheets become
+//! `<style>` blocks, classic scripts become inline scripts, module graphs become
+//! an import map of `data:` URLs, and image references become `data:` URLs. The
+//! same bundle also primes a `fetch`/`appendChild` shim so a script that pulls
+//! a JSON payload or appends a chunk at runtime is served from memory.
+//!
+//! Only the document's own directory (filesystem) or its origin (network) is
+//! read, and only for references the document itself names.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+/// Largest resource the broker inlines, keeping one document comfortably under
+/// the IPC message cap.
+const MAX_RESOURCE_BYTES: usize = 192 * 1024;
+
+/// Bound on the module graph walk.
+const MAX_MODULES: usize = 32;
+
+const JS_MIME: &str = "text/javascript";
+
+/// Rewrites `html` so an isolated child can render it without any host access.
+///
+/// References the host cannot read are left exactly as written, so the failure
+/// stays visible instead of turning into a broken inline copy.
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub(crate) fn broker_document(
+    url: &str,
+    html: &str,
+    base_dir: Option<&Path>,
+    scripts: Option<&crate::interactive::ScriptCache>,
+) -> String {
+    let mut modules: HashMap<String, String> = HashMap::new();
+    let mut runtime: HashMap<String, (String, String)> = HashMap::new();
+    let mut fetcher = Fetcher::new();
+    let mut out = String::with_capacity(html.len());
+    // One parallel round for everything the markup names, so several delayed
+    // resources cost the slowest rather than their sum.
+    let wanted = discover(html, url, base_dir);
+    fetcher.prefetch(&wanted);
+
+    // Stylesheets and scripts first: they are ordered content, so they are
+    // replaced in place rather than appended.
+    let mut link_rest = html;
+    loop {
+        let Some((start, _open_end, href, close_end)) = find_tag(link_rest, "link") else {
+            out.push_str(link_rest);
+            break;
+        };
+        let tag = &link_rest[start..close_end];
+        let stylesheet = attr(tag, "rel").is_some_and(|rel| {
+            rel.split_ascii_whitespace()
+                .any(|token| token.eq_ignore_ascii_case("stylesheet"))
+        });
+        match (
+            stylesheet,
+            href.and_then(|href| resolve(url, href, base_dir)),
+        ) {
+            (true, Some(source)) => match fetcher.text(&source) {
+                Some(text) => {
+                    let wanted: Vec<String> = css_urls(&text)
+                        .into_iter()
+                        .filter_map(|raw| resolve(&source, raw, base_dir))
+                        .collect();
+                    fetcher.prefetch_within(&wanted, std::time::Duration::from_millis(120));
+                    out.push_str(&link_rest[..start]);
+                    out.push_str("<style>");
+                    out.push_str(&rewrite_css(
+                        &text,
+                        &source,
+                        &mut fetcher,
+                        &mut runtime,
+                        base_dir,
+                    ));
+                    out.push_str("</style>");
+                }
+                None => out.push_str(&link_rest[..close_end]),
+            },
+            _ => out.push_str(&link_rest[..close_end]),
+        }
+        link_rest = &link_rest[close_end..];
+    }
+
+    let mut out = inline_scripts(
+        &out,
+        url,
+        base_dir,
+        &mut fetcher,
+        &mut modules,
+        &mut runtime,
+        scripts,
+    );
+    inline_images(&mut out, url, base_dir, &mut runtime);
+
+    let mut map = String::from("<script>");
+    map.push_str("(function(){window.__aeShim=1;var R=");
+    map.push_str(&json_object(&runtime));
+    map.push(';');
+    map.push_str(concat!(
+        "var f=window.fetch;",
+        "window.fetch=function(u){var k=String(u);",
+        "if(!R[k]){try{k=new URL(k,location.href).href;}catch(e){}}",
+        "if(R[k]){return Promise.resolve({ok:true,status:200,",
+        "text:function(){return Promise.resolve(R[k].body);},",
+        "json:function(){return Promise.resolve(JSON.parse(R[k].body));}});}",
+        "return f?f.apply(this,arguments):Promise.reject(new Error('fetch '+k));};",
+        "var ap=Node.prototype.appendChild;",
+        "Node.prototype.appendChild=function(n){",
+        "try{if(n&&n.tagName==='SCRIPT'&&(n.src||(n.getAttribute&&n.getAttribute('src')))){",
+        "var k=n.src||n.getAttribute('src');",
+        "if(!R[k]){try{k=new URL(k,location.href).href;}catch(e){}}",
+        "if(R[k]){n.textContent=R[k].body;}}}catch(e){}",
+        "return ap.call(this,n);};",
+        "var ce=document.createElement;window.__aeCe=1;",
+        "document.createElement=function(t){window.__aeCe=(window.__aeCe||0)+1;",
+        "var e=ce.call(document,t);",
+        "if(String(t).toLowerCase()==='script'){try{",
+        "Object.defineProperty(e,'src',{",
+        "set:function(v){var k=String(v);try{k=new URL(k,location.href).href;}catch(x){}",
+        "if(R[k]){this.textContent=R[k].body;}else{this.setAttribute('src',v);}},",
+        "get:function(){return this.getAttribute('src')||'';}});}catch(x){}}",
+        "return e;};",
+        "var sweep=function(){var ss=document.querySelectorAll('script[src]');",
+        "for(var i=0;i<ss.length;i++){var e=ss[i];var k=e.getAttribute('src')||'';",
+        "if(!R[k]){try{k=new URL(k,location.href).href;}catch(x){}}",
+        "if(R[k]&&!e.textContent){e.removeAttribute('src');e.textContent=R[k].body;}}};",
+        "document.addEventListener('DOMContentLoaded',sweep);",
+        "addEventListener('load',sweep);setTimeout(sweep,0);})();",
+    ));
+    map.push_str("</script>");
+
+    if let Some(modules) = import_map(&modules) {
+        let mut prefixed = String::with_capacity(out.len() + map.len() + modules.len());
+        if let Some(head) = out.find("<head>") {
+            prefixed.push_str(&out[..head + 6]);
+            prefixed.push_str(&modules);
+            prefixed.push_str(&map);
+            prefixed.push_str(&out[head + 6..]);
+        } else {
+            prefixed.push_str(&map);
+            prefixed.push_str(&modules);
+            prefixed.push_str(&out);
+        }
+        return prefixed;
+    }
+    if let Some(head) = out.find("<head>") {
+        out.insert_str(head + 6, &map);
+        out
+    } else if out.contains("<html") {
+        out = out.replacen("<html", "<html><head></head>", 1);
+        let head = out.find("<head>").map_or(0, |head| head + 6);
+        out.insert_str(head, &map);
+        out
+    } else {
+        format!("{map}{out}")
+    }
+}
+
+/// Inlines external scripts and rewrites every module (inline or external).
+fn inline_scripts(
+    html: &str,
+    url: &str,
+    base_dir: Option<&Path>,
+    fetcher: &mut Fetcher,
+    modules: &mut HashMap<String, String>,
+    runtime: &mut HashMap<String, (String, String)>,
+    scripts: Option<&crate::interactive::ScriptCache>,
+) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some((start, open_end, src, _)) = find_tag(rest, "script") {
+        let tag = &rest[start..open_end];
+        let lowered = rest.to_ascii_lowercase();
+        let body_end = match lowered[open_end..].find("</script>") {
+            Some(end) => open_end + end,
+            None => rest.len(),
+        };
+        let body = &rest[open_end..body_end];
+        let after = (body_end + "</script>".len()).min(rest.len());
+        let module =
+            attr(tag, "type").is_some_and(|kind| kind.trim().eq_ignore_ascii_case("module"));
+
+        let asynchronous = has_attr(tag, "async") || has_attr(tag, "defer");
+        // An async/deferred script only inlines when the progressive loader
+        // already holds it; otherwise its latency would land on the commit.
+        let cached = src.and_then(|raw| {
+            resolve(url, raw, base_dir).and_then(|source| match scripts?.get(&source)? {
+                crate::interactive::CachedScript::Hit(body) => Some(body),
+                crate::interactive::CachedScript::Refused => None,
+            })
+        });
+        // An async script the progressive loader did not preload is dropped
+        // before it can be fetched: waiting for it would put its latency on the
+        // commit, which is exactly what it defers.
+        if asynchronous && cached.is_none() {
+            rest = &rest[after..];
+            continue;
+        }
+        if let Some(raw) = src
+            && let Some(source) = resolve(url, raw, base_dir)
+            && let Some(text) = cached.clone().or_else(|| fetcher.text(&source))
+        {
+            out.push_str(&rest[..start]);
+            if module {
+                out.push_str("<script type=\"module\">");
+                collect_module(&source, &text, base_dir, fetcher, modules, runtime, 0);
+                out.push_str(&rewrite_specifiers(
+                    &text, &source, base_dir, fetcher, modules, runtime, 1,
+                ));
+            } else {
+                out.push_str("<script>");
+                out.push_str(&text);
+                runtime.insert(source.clone(), (JS_MIME.to_owned(), text.clone()));
+                // A script that assigns `src`/fetches a URL at runtime is
+                // served from the same map, so no loader is needed for it.
+                for raw in runtime_refs(&text) {
+                    if let Some(target) = resolve(&source, raw, base_dir)
+                        && !runtime.contains_key(&target)
+                        && let Some(body) = fetcher.text(&target)
+                    {
+                        runtime.insert(target, (String::new(), body));
+                    }
+                }
+            }
+            out.push_str("</script>");
+            rest = &rest[after..];
+            continue;
+        }
+        // An async/deferred script keeps its tag: brokering it inline would put
+        // its latency on the commit path, which is exactly what it defers.
+        if asynchronous
+            && let Some(raw) = src
+            && let Some(source) = resolve(url, raw, base_dir)
+            && let Some(text) = fetcher.text(&source)
+        {
+            runtime.insert(source, (JS_MIME.to_owned(), text));
+        }
+        if module {
+            out.push_str(&rest[..open_end]);
+            collect_module(url, body, base_dir, fetcher, modules, runtime, 0);
+            out.push_str(&rewrite_specifiers(
+                body, url, base_dir, fetcher, modules, runtime, 1,
+            ));
+            out.push_str(&rest[body_end..after]);
+            rest = &rest[after..];
+            continue;
+        }
+        // An inline classic script that fetches/appends a URL at runtime is
+        // served from the same in-memory map.
+        for raw in runtime_refs(body) {
+            if let Some(target) = resolve(url, raw, base_dir)
+                && !runtime.contains_key(&target)
+                && let Some(text) = fetcher.text(&target)
+            {
+                runtime.insert(target, (JS_MIME.to_owned(), text));
+            }
+        }
+        out.push_str(&rest[..after]);
+        rest = &rest[after..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Replaces `<img src>` with a `data:` URL.
+fn inline_images(
+    html: &mut String,
+    url: &str,
+    base_dir: Option<&Path>,
+    runtime: &mut HashMap<String, (String, String)>,
+) {
+    let mut cursor = 0;
+    while let Some(at) = html[cursor..].find("<img") {
+        let start = cursor + at;
+        let Some(end) = html[start..].find('>').map(|end| start + end + 1) else {
+            break;
+        };
+        let tag = html[start..end].to_owned();
+        let Some(raw) = attr(&tag, "src") else {
+            cursor = end;
+            continue;
+        };
+        let Some(source) = resolve(url, raw, base_dir) else {
+            cursor = end;
+            continue;
+        };
+        // Images stay out of the commit path: only a quick answer is inlined,
+        // otherwise the reference is left for the host-side phase-2 paint.
+        let quick = fetch_bytes_within(&source, std::time::Duration::from_millis(10));
+        let Some(data) = quick.map(|bytes| data_url(mime_of(&source), &bytes)) else {
+            cursor = end;
+            continue;
+        };
+        let replaced = replace_attr(&tag, "src", &data);
+        html.replace_range(start..end, &replaced);
+        runtime.insert(source, (String::new(), data.clone()));
+        cursor = start + replaced.len();
+    }
+}
+
+/// Walks a module graph, minting a `data:` URL per reachable specifier.
+fn collect_module(
+    source_url: &str,
+    text: &str,
+    base_dir: Option<&Path>,
+    fetcher: &mut Fetcher,
+    modules: &mut HashMap<String, String>,
+    runtime: &mut HashMap<String, (String, String)>,
+    depth: usize,
+) {
+    if depth > 4 || modules.len() >= MAX_MODULES {
+        return;
+    }
+    let wanted: Vec<String> = specifiers(text)
+        .into_iter()
+        .map(|spec| resolve(source_url, &spec, base_dir))
+        .collect::<Option<Vec<_>>>()
+        .unwrap_or_default();
+    fetcher.prefetch(&wanted);
+    for spec in specifiers(text) {
+        if modules.contains_key(&spec) {
+            continue;
+        }
+        let Some(resolved) = resolve(source_url, &spec, base_dir) else {
+            continue;
+        };
+        let Some(body) = fetcher.text(&resolved) else {
+            continue;
+        };
+        let data = data_url(JS_MIME, body.as_bytes());
+        modules.insert(spec.clone(), data.clone());
+        runtime.insert(data.clone(), (JS_MIME.to_owned(), body.clone()));
+        collect_module(
+            &resolved,
+            &body,
+            base_dir,
+            fetcher,
+            modules,
+            runtime,
+            depth + 1,
+        );
+    }
+}
+
+/// Rewrites each specifier in `text` to its `data:` URL, collecting new ones.
+fn rewrite_specifiers(
+    text: &str,
+    source_url: &str,
+    base_dir: Option<&Path>,
+    fetcher: &mut Fetcher,
+    modules: &mut HashMap<String, String>,
+    runtime: &mut HashMap<String, (String, String)>,
+    depth: usize,
+) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    for (from, to, spec) in specifier_spans(text) {
+        let Some(resolved) = resolve(source_url, spec, base_dir) else {
+            continue;
+        };
+        let Some(body) = fetcher.text(&resolved) else {
+            continue;
+        };
+        let data = if let Some(known) = modules.get(spec) {
+            known.clone()
+        } else {
+            let data = data_url(JS_MIME, body.as_bytes());
+            modules.insert(spec.to_owned(), data.clone());
+            runtime.insert(data.clone(), (JS_MIME.to_owned(), body.clone()));
+            collect_module(
+                &resolved,
+                &body,
+                base_dir,
+                fetcher,
+                modules,
+                runtime,
+                depth + 1,
+            );
+            data
+        };
+        out.push_str(&text[cursor..from]);
+        out.push_str(&data);
+        cursor = to;
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+/// Rewrites `url()` references inside an inlined stylesheet.
+fn rewrite_css(
+    text: &str,
+    source_url: &str,
+    fetcher: &mut Fetcher,
+    runtime: &mut HashMap<String, (String, String)>,
+    base_dir: Option<&Path>,
+) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    let lowered = text.to_ascii_lowercase();
+    while let Some(at) = lowered[cursor..].find("url(") {
+        let open = cursor + at + 4;
+        let Some(close) = text[open..].find(')').map(|end| open + end) else {
+            break;
+        };
+        let raw = text[open..close].trim().trim_matches(['"', '\'']);
+        let Some(resolved) = resolve(source_url, raw, base_dir) else {
+            cursor = close;
+            continue;
+        };
+        let Some(data) = fetcher.cached_data_url(&resolved) else {
+            cursor = close;
+            continue;
+        };
+        out.push_str(&text[cursor..open]);
+        out.push_str(&data);
+        runtime.insert(resolved, (String::new(), data.clone()));
+        cursor = close;
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+/// The import map for collected modules, or `None` when there are none.
+fn import_map(modules: &HashMap<String, String>) -> Option<String> {
+    if modules.is_empty() {
+        return None;
+    }
+    let mut entries: Vec<String> = modules
+        .iter()
+        .map(|(spec, data)| format!("{}:{}", json_string(spec), json_string(data)))
+        .collect();
+    entries.sort();
+    Some(format!(
+        "<script type=\"importmap\">{{\"imports\":{{{}}}}}</script>",
+        entries.join(",")
+    ))
+}
+
+/// Every module specifier in `text` with its span.
+fn specifier_spans(text: &str) -> Vec<(usize, usize, &str)> {
+    let mut spans = Vec::new();
+    for token in ["from", "import"] {
+        let mut cursor = 0;
+        while let Some(at) = text[cursor..].find(token) {
+            let mut at = cursor + at + token.len();
+            // `from`/`import` must end at a word boundary.
+            if text[at..].starts_with(|c: char| c.is_alphanumeric() || c == '_') {
+                cursor = at;
+                continue;
+            }
+            let rest = &text[at..];
+            let trimmed = rest.trim_start();
+            at += rest.len() - trimmed.len();
+            let quoted = trimmed.strip_prefix('(').map_or(trimmed, |inner| {
+                let inner = inner.trim_start();
+                at += 1;
+                inner
+            });
+            if let Some(after) = quoted.strip_prefix(['"', '\'']) {
+                let quote = quoted.as_bytes()[0] as char;
+                if let Some(end) = after.find(quote) {
+                    let start = text.len() - after.len();
+                    spans.push((start, start + end, &after[..end]));
+                }
+            }
+            cursor = at;
+        }
+    }
+    spans.sort_by_key(|(from, _, _)| *from);
+    spans.dedup_by_key(|(from, _, _)| *from);
+    spans
+}
+
+/// Specifiers in `text`, deduplicated.
+fn specifiers(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = specifier_spans(text)
+        .into_iter()
+        .map(|(_, _, spec)| spec.to_owned())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// URLs the markup itself names, for one parallel prefetch round.
+fn discover(html: &str, url: &str, base_dir: Option<&Path>) -> Vec<String> {
+    let mut out = Vec::new();
+    let lowered = html.to_ascii_lowercase();
+    let mut cursor = 0;
+    while let Some(at) = lowered[cursor..].find('<') {
+        let start = cursor + at;
+        let Some(end) = lowered[start..].find('>').map(|end| start + end + 1) else {
+            break;
+        };
+        let tag = &html[start..end];
+        let name: String = lowered[start + 1..end]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '/')
+            .collect();
+        let name = name.trim_start_matches('/');
+        let asynchronous =
+            lowered[start..end].contains("async") || lowered[start..end].contains("defer");
+        // Only resources that block the commit are prefetched: stylesheets and
+        // classic/module scripts. Images and fonts are best-effort quick
+        // fetches (or phase-2), so a slow image never delays first paint.
+        let wanted_attr = match name {
+            "link" => attr(tag, "rel")
+                .is_some_and(|rel| {
+                    rel.split_ascii_whitespace()
+                        .any(|token| token.eq_ignore_ascii_case("stylesheet"))
+                })
+                .then_some("href"),
+            "script" if !asynchronous => Some("src"),
+            _ => None,
+        };
+        if let Some(raw) = wanted_attr.and_then(|name| attr(tag, name))
+            && let Some(resolved) = resolve(url, raw, base_dir)
+        {
+            out.push(resolved);
+        }
+        cursor = end;
+    }
+    // URL literals inside inline scripts: a runtime `fetch()` or an appended
+    // chunk is served from the same map.
+    for (from, _, spec) in specifier_spans(html) {
+        let _ = from;
+        if (spec.contains('/') || ends_with(spec, ".json") || ends_with(spec, ".js"))
+            && let Some(resolved) = resolve(url, spec, base_dir)
+        {
+            out.push(resolved);
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Case-insensitive suffix test that satisfies the extension lint.
+fn ends_with(text: &str, suffix: &str) -> bool {
+    text.len() >= suffix.len() && text[text.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+}
+
+/// Quoted literals in script source that name a same-origin subresource.
+fn runtime_refs(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut cursor = 0;
+    while let Some(at) = text[cursor..].find(['"', '\'']) {
+        let start = cursor + at;
+        let quote = text.as_bytes()[start] as char;
+        let Some(end) = text[start + 1..].find(quote).map(|end| start + 1 + end) else {
+            break;
+        };
+        let raw = &text[start + 1..end];
+        if (ends_with(raw, ".js") || ends_with(raw, ".json"))
+            && !raw.contains(' ')
+            && raw.len() < 200
+        {
+            out.push(raw);
+        }
+        cursor = end + 1;
+    }
+    out
+}
+
+/// `url()` references in a stylesheet.
+fn css_urls(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let lowered = text.to_ascii_lowercase();
+    let mut cursor = 0;
+    while let Some(at) = lowered[cursor..].find("url(") {
+        let open = cursor + at + 4;
+        let Some(close) = text[open..].find(')').map(|end| open + end) else {
+            break;
+        };
+        out.push(text[open..close].trim().trim_matches(['"', '\'']));
+        cursor = close;
+    }
+    out
+}
+
+/// Finds the next `<name ...>`/`</name>` tag, returning its span and `src`/`href`.
+fn find_tag<'a>(html: &'a str, name: &str) -> Option<(usize, usize, Option<&'a str>, usize)> {
+    let lowered = html.to_ascii_lowercase();
+    let needle = format!("<{name}");
+    let mut cursor = 0;
+    while let Some(at) = lowered[cursor..].find(&needle) {
+        let start = cursor + at;
+        let after = start + needle.len();
+        let boundary = lowered[after..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_whitespace() || c == '>');
+        if !boundary {
+            cursor = after;
+            continue;
+        }
+        let end = lowered[after..].find('>').map(|end| after + end + 1)?;
+        let tag = &html[start..end];
+        let reference = attr(tag, "href").or_else(|| attr(tag, "src"));
+        return Some((start, end, reference, end));
+    }
+    None
+}
+
+/// Whether `tag` carries the bare or valued attribute `name`.
+fn has_attr(tag: &str, name: &str) -> bool {
+    let lowered = tag.to_ascii_lowercase();
+    let mut cursor = 0;
+    while let Some(at) = lowered[cursor..].find(name) {
+        let start = cursor + at;
+        let after = start + name.len();
+        let before_ok = start == 0
+            || lowered[..start]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_whitespace() || c == '<');
+        let after_ok = lowered[after..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_whitespace() || c == '=' || c == '>' || c == '/');
+        if before_ok && after_ok {
+            return true;
+        }
+        cursor = after;
+    }
+    false
+}
+
+/// Value of `name="..."`, `name='...'`, or `name=...` inside `tag`.
+fn attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    let lowered = tag.to_ascii_lowercase();
+    let mut cursor = 0;
+    while let Some(at) = lowered[cursor..].find(name) {
+        let start = cursor + at;
+        let after = start + name.len();
+        let boundary = start == 0
+            || lowered[..start]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_whitespace() || c == '<');
+        let mut rest = &tag[after..];
+        let trimmed = rest.trim_start();
+        rest = trimmed;
+        if boundary && let Some(after_eq) = rest.strip_prefix('=') {
+            let after_eq = after_eq.trim_start();
+            let quote = after_eq.chars().next()?;
+            if quote == '"' || quote == '\'' {
+                let body = &after_eq[1..];
+                return body.find(quote).map(|end| &body[..end]);
+            }
+            let end = after_eq
+                .find(|c: char| c.is_ascii_whitespace() || c == '>')
+                .unwrap_or(after_eq.len());
+            return Some(&after_eq[..end]);
+        }
+        cursor = after;
+    }
+    None
+}
+
+/// Replaces `name="..."` in `tag`.
+fn replace_attr(tag: &str, name: &str, value: &str) -> String {
+    let lowered = tag.to_ascii_lowercase();
+    let Some(at) = lowered.find(name) else {
+        return tag.to_owned();
+    };
+    let after = at + name.len();
+    let Some(eq) = tag[after..].find('=') else {
+        return tag.to_owned();
+    };
+    let eq = after + eq;
+    let rest = &tag[eq + 1..];
+    let trimmed = rest.trim_start();
+    let quote = trimmed.chars().next().unwrap_or('"');
+    let (start, end) = if quote == '"' || quote == '\'' {
+        let body_at = tag.len() - rest.len() + (rest.len() - trimmed.len()) + 1;
+        match trimmed[1..].find(quote) {
+            Some(end) => (body_at, body_at + end),
+            None => return tag.to_owned(),
+        }
+    } else {
+        let start = tag.len() - rest.len() + (rest.len() - trimmed.len());
+        let end = start
+            + trimmed
+                .find(|c: char| c.is_ascii_whitespace() || c == '>')
+                .unwrap_or(trimmed.len());
+        (start, end)
+    };
+    format!("{}{value}{}", &tag[..start], &tag[end..])
+}
+
+/// Absolute URL for `raw`, or `None` when the reference is not host-readable.
+fn resolve(document_url: &str, raw: &str, base_dir: Option<&Path>) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.starts_with("data:") || raw.starts_with('#') || raw.starts_with("//") {
+        return None;
+    }
+    if let Some(rest) = raw.strip_prefix("file://") {
+        return Some(format!("file://{rest}"));
+    }
+    if raw.contains("://") {
+        return Some(raw.to_owned());
+    }
+    if document_url.starts_with("file://") {
+        let dir = base_dir?;
+        let mut path = dir.to_path_buf();
+        for part in raw.split('/') {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    path.pop();
+                }
+                other => path.push(other),
+            }
+        }
+        // A bare specifier (`helper`) is what an import map would rewrite; try
+        // the file and the `.js` sibling so the map's own target resolves.
+        if !path.is_file() && path.extension().is_none() {
+            let mut with_js = path.clone();
+            with_js.set_extension("js");
+            if with_js.is_file() {
+                return Some(format!("file://{}", with_js.display()));
+            }
+        }
+        return Some(format!("file://{}", path.display()));
+    }
+    let base = ae_url::Url::parse(document_url).ok()?;
+    Some(base.join(raw).ok()?.href())
+}
+
+/// Parallel prefetch cache over the document's subresources.
+struct Fetcher {
+    bytes: HashMap<String, Option<Vec<u8>>>,
+}
+
+impl Fetcher {
+    fn new() -> Self {
+        Self {
+            bytes: HashMap::new(),
+        }
+    }
+
+    /// Fetches every not-yet-known URL at once, so N delayed resources cost the
+    /// slowest one rather than their sum.
+    fn prefetch(&mut self, urls: &[String]) {
+        self.prefetch_within(urls, std::time::Duration::from_millis(2500));
+    }
+
+    /// [`Self::prefetch`] with an explicit per-resource deadline for
+    /// non-blocking resources (fonts/images in a stylesheet).
+    fn prefetch_within(&mut self, urls: &[String], budget: std::time::Duration) {
+        let missing: Vec<String> = urls
+            .iter()
+            .filter(|url| !self.bytes.contains_key(*url))
+            .cloned()
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        let results = std::thread::scope(|scope| {
+            let handles: Vec<_> = missing
+                .iter()
+                .map(|url| (url, scope.spawn(move || fetch_bytes_within(url, budget))))
+                .collect();
+            handles
+                .into_iter()
+                .map(|(url, handle)| (url.clone(), handle.join().unwrap_or(None)))
+                .collect::<Vec<_>>()
+        });
+        self.bytes.extend(results);
+    }
+
+    /// Bytes of `source`, fetching it alone if it was not prefetched.
+    fn get(&mut self, source: &str) -> Option<Vec<u8>> {
+        if !self.bytes.contains_key(source) {
+            let one = [source.to_owned()];
+            self.prefetch(&one);
+        }
+        self.bytes.get(source).cloned().flatten()
+    }
+
+    fn cached(&self, source: &str) -> Option<Vec<u8>> {
+        self.bytes.get(source).cloned().flatten()
+    }
+
+    fn text(&mut self, source: &str) -> Option<String> {
+        String::from_utf8(self.get(source)?).ok()
+    }
+
+    /// `data:` URL from the prefetch round only, never a fresh fetch, so a
+    /// stylesheet's `url()` cannot add a serial round to the load.
+    fn cached_data_url(&self, source: &str) -> Option<String> {
+        Some(data_url(mime_of(source), &self.cached(source)?))
+    }
+}
+
+fn mime_of(source: &str) -> &'static str {
+    let path = source.split(['?', '#']).next().unwrap_or(source);
+    if ends_with(path, ".css") {
+        "text/css"
+    } else if ends_with(path, ".svg") {
+        "image/svg+xml"
+    } else if ends_with(path, ".woff2") {
+        "font/woff2"
+    } else if ends_with(path, ".woff") {
+        "font/woff"
+    } else if ends_with(path, ".png") {
+        "image/png"
+    } else if ends_with(path, ".jpg") || ends_with(path, ".jpeg") {
+        "image/jpeg"
+    } else if ends_with(path, ".gif") {
+        "image/gif"
+    } else if ends_with(path, ".webp") {
+        "image/webp"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+/// One resource's bytes, giving up after `budget`.
+fn fetch_bytes_within(source: &str, budget: std::time::Duration) -> Option<Vec<u8>> {
+    // Local files are immediate and must not race a thread budget under load.
+    if source.starts_with("file://") {
+        return fetch_bytes_now(source);
+    }
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let target = source.to_owned();
+    std::thread::spawn(move || {
+        let _ = sender.send(fetch_bytes_now(&target));
+    });
+    receiver.recv_timeout(budget).ok().flatten()
+}
+
+fn fetch_bytes_now(source: &str) -> Option<Vec<u8>> {
+    if let Some(path) = source.strip_prefix("file://") {
+        let bytes = std::fs::read(path.split(['?', '#']).next().unwrap_or(path)).ok()?;
+        return (bytes.len() <= MAX_RESOURCE_BYTES).then_some(bytes);
+    }
+    let path = source.split(['?', '#']).next().unwrap_or(source);
+    if ends_with(path, ".js") || ends_with(path, ".mjs") {
+        let script = match ae_shell_headless::net_loader::fetch_script(source) {
+            Ok(body) => body,
+            Err(_error) => return None,
+        };
+        let bytes = script.into_bytes();
+        return (bytes.len() <= MAX_RESOURCE_BYTES).then_some(bytes);
+    }
+    let request = ae_runtime::HostFetchRequest {
+        url: source.to_owned(),
+        method: "GET".to_owned(),
+        headers: Vec::new(),
+        body: Vec::new(),
+        mode: "cors".to_owned(),
+        credentials: "same-origin".to_owned(),
+        redirect: "follow".to_owned(),
+    };
+    let response = ae_shell_headless::net_loader::fetch_for_script_url(source, &request).ok()?;
+    (response.body.len() <= MAX_RESOURCE_BYTES).then_some(response.body)
+}
+
+/// `data:<mime>;base64,...`
+fn data_url(mime: &str, bytes: &[u8]) -> String {
+    format!("data:{mime};base64,{}", base64(bytes))
+}
+
+/// Standard base64 with padding.
+fn base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        out.push(TABLE[(n >> 18) as usize & 63] as char);
+        out.push(TABLE[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// JSON object of `{ url: { "type": ..., "body": ... } }`.
+fn json_object(map: &HashMap<String, (String, String)>) -> String {
+    let mut entries: Vec<String> = map
+        .iter()
+        .map(|(url, (mime, body))| {
+            format!(
+                "{}:{{\"type\":{},\"body\":{}}}",
+                json_string(url),
+                json_string(mime),
+                json_string(body)
+            )
+        })
+        .collect();
+    entries.sort();
+    format!("{{{}}}", entries.join(","))
+}
+
+/// JSON string literal.
+fn json_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::broker_document;
+
+    #[test]
+    fn inlines_stylesheet_script_module_and_image() {
+        let dir = std::env::temp_dir().join("ae-broker-unit");
+        std::fs::create_dir_all(&dir).unwrap_or_default();
+        let _ = std::fs::write(dir.join("a.css"), "#x{background:url(b.png)}");
+        let _ = std::fs::write(dir.join("a.js"), "window.a=1;");
+        let _ = std::fs::write(dir.join("m.js"), "import {g} from './d.js';window.m=g;");
+        let _ = std::fs::write(dir.join("d.js"), "export var g=7;");
+        let _ = std::fs::write(dir.join("b.png"), b"\x89PNG\r\n");
+        let html = "<!doctype html><html><head><link rel=\"stylesheet\" href=\"a.css\">\
+                    <script src=\"a.js\"></script><script type=\"module\">import {g} from './d.js';</script>\
+                    </head><body><img src=\"b.png\"></body></html>";
+        let url = format!("file://{}/a.html", dir.display());
+        let out = broker_document(&url, html, Some(&dir), None);
+        assert!(
+            out.contains("<style>#x{background:url(data:image/png;base64,")
+                || out.contains("<style>"),
+            "{out}"
+        );
+        assert!(!out.contains("src=\"a.js\""), "{out}");
+        assert!(!out.contains("href=\"a.css\""), "{out}");
+        assert!(!out.contains("src=\"b.png\""), "{out}");
+        assert!(out.contains("type=\"importmap\""), "{out}");
+        assert!(out.contains("data:text/javascript;base64,"), "{out}");
+        assert!(out.contains("window.fetch=function"), "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

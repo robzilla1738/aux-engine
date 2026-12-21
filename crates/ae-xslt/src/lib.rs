@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::sync::Arc;
 
-use ae_xml::{XmlDocument, XmlNodeKind, XmlParser};
+use ae_xml::{XmlDocument, XmlName, XmlNodeKind, XmlParser};
 
 mod assemble;
 mod docs;
@@ -23,8 +23,9 @@ mod xpath;
 use docs::DocSet;
 use number::{apply_decimal_format_attribute, empty_decimal_formats, format_xsl_numbers};
 use xpath::{
-    EvalEnv, XNode, XPathValue, evaluate_xpath_expression, evaluate_xpath_expression_at,
-    string_value, xpath_parse_number, xpath_round, xslt_pattern_matches,
+    EvalEnv, GlobalLookup, KeyLookup, XNode, XPathValue, evaluate_xpath_expression,
+    evaluate_xpath_expression_at, string_value, xpath_parse_number, xpath_round,
+    xslt_pattern_matches,
 };
 
 /// `XPath` and XSLT recursion backstop.
@@ -114,6 +115,8 @@ struct ExecContext<'a, 'b> {
     pos: EvalPosition,
     mode: Option<&'b str>,
     globals: &'b BTreeMap<String, Value>,
+    /// Lazy top-level binding lookup while the global values map is still being built.
+    global_lookup: Option<&'b dyn GlobalLookup>,
     current_rule: Option<CurrentRule>,
     /// Href of the stylesheet module that contains the instruction being evaluated.
     module_base: &'a str,
@@ -305,6 +308,45 @@ fn place_result(roots: &mut Vec<ResultNode>, stack: &mut [PartialResultElement],
     }
 }
 
+/// In-scope namespace nodes of a source element, nearest declaration wins.
+///
+/// Spec: XSLT 1.0 §7.1.1, §7.5, and `XPath` 1.0 §5.4. A copied element keeps all namespace
+/// nodes it has in the source tree, not only declarations written on that element tag.
+fn source_element_namespaces(
+    doc: &XmlDocument,
+    element_node: usize,
+) -> Vec<(Option<String>, Option<String>)> {
+    let mut map: BTreeMap<Option<String>, Option<String>> = BTreeMap::new();
+    let mut current = Some(element_node);
+    while let Some(node) = current {
+        if let Some(element) = doc.element(node) {
+            for (prefix, uri) in &element.namespace_declarations {
+                map.entry(prefix.clone()).or_insert_with(|| uri.clone());
+            }
+        }
+        current = doc.parent(node);
+    }
+    map.retain(|prefix, _| !matches!(prefix.as_deref(), Some("xml" | "xmlns")));
+    if let Some(element) = doc.element(element_node) {
+        let mut ensure = |prefix: Option<String>, uri: &Option<String>| {
+            if let Some(uri) = uri
+                && uri != "http://www.w3.org/2000/xmlns/"
+                && prefix.as_deref() != Some("xml")
+                && prefix.as_deref() != Some("xmlns")
+            {
+                map.entry(prefix).or_insert_with(|| Some(uri.clone()));
+            }
+        };
+        ensure(element.name.prefix.clone(), &element.name.namespace);
+        for attribute in &element.attributes {
+            if attribute.name.namespace.is_some() {
+                ensure(attribute.name.prefix.clone(), &attribute.name.namespace);
+            }
+        }
+    }
+    map.into_iter().collect()
+}
+
 fn copy_source_xnode(doc: &XmlDocument, node: XNode, deep: bool) -> ResultFragment {
     if !deep {
         return match node {
@@ -315,7 +357,7 @@ fn copy_source_xnode(doc: &XmlDocument, node: XNode, deep: bool) -> ResultFragme
                     };
                     ResultFragment::node(ResultNode::Element {
                         name: qname(element.name.prefix.as_deref(), &element.name.local),
-                        namespace_declarations: element.namespace_declarations.clone(),
+                        namespace_declarations: source_element_namespaces(doc, index),
                         attributes: Vec::new(),
                         children: Vec::new(),
                     })
@@ -336,7 +378,24 @@ fn copy_source_xnode(doc: &XmlDocument, node: XNode, deep: bool) -> ResultFragme
                 _ => ResultFragment::default(),
             },
             XNode::Attribute { .. } => {
-                ResultFragment::attribute(source_name(doc, node), string_value(doc, node))
+                let declaration = match node {
+                    XNode::Attribute { owner, index, .. } => doc
+                        .element(owner)
+                        .and_then(|element| element.attributes.get(index))
+                        .and_then(|attribute| {
+                            attribute
+                                .name
+                                .prefix
+                                .clone()
+                                .zip(attribute.name.namespace.clone())
+                        }),
+                    _ => None,
+                };
+                ResultFragment::attribute(
+                    source_name(doc, node),
+                    string_value(doc, node),
+                    declaration,
+                )
             }
             XNode::Namespace { .. } => ResultFragment::text(string_value(doc, node), false),
         };
@@ -369,7 +428,7 @@ fn copy_source_xnode(doc: &XmlDocument, node: XNode, deep: bool) -> ResultFragme
                         };
                         stack.push(PartialResultElement {
                             name: qname(element.name.prefix.as_deref(), &element.name.local),
-                            namespace_declarations: element.namespace_declarations.clone(),
+                            namespace_declarations: source_element_namespaces(doc, index),
                             attributes: element
                                 .attributes
                                 .iter()
@@ -463,7 +522,13 @@ fn escape_text(input: &str) -> String {
         .replace('>', "&gt;")
 }
 fn escape_attr(input: &str) -> String {
-    escape_text(input).replace('"', "&quot;")
+    // Spec: XSLT 1.0 §7.1.3 and §16.1. Literal tabs/newlines/CRs in an attribute value
+    // would be normalized to spaces by an XML parser, so they must be character references.
+    escape_text(input)
+        .replace('"', "&quot;")
+        .replace('\t', "&#9;")
+        .replace('\n', "&#10;")
+        .replace('\r', "&#13;")
 }
 fn qname(prefix: Option<&str>, local: &str) -> String {
     prefix.map_or_else(|| local.to_owned(), |p| format!("{p}:{local}"))
@@ -528,7 +593,12 @@ enum ResultNode {
 #[derive(Debug, Clone, PartialEq)]
 enum ResultEvent {
     Node(ResultNode),
-    Attribute { name: String, value: String },
+    Attribute {
+        name: String,
+        value: String,
+        /// Optional `(prefix, namespace URI)` declaration required by this attribute.
+        declaration: Option<(String, String)>,
+    },
 }
 
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -550,11 +620,16 @@ impl ResultFragment {
         })
     }
 
-    fn attribute(name: impl Into<String>, value: impl Into<String>) -> Self {
+    fn attribute(
+        name: impl Into<String>,
+        value: impl Into<String>,
+        declaration: Option<(String, String)>,
+    ) -> Self {
         Self {
             events: vec![ResultEvent::Attribute {
                 name: name.into(),
                 value: value.into(),
+                declaration,
             }],
         }
     }
@@ -616,6 +691,7 @@ impl ResultFragment {
     /// still open and rejecting attributes generated after non-attribute content.
     fn consume_into_element(self, element: &mut ResultNode) -> Result<(), XsltError> {
         let ResultNode::Element {
+            namespace_declarations,
             attributes,
             children,
             ..
@@ -625,11 +701,29 @@ impl ResultFragment {
         };
         for event in self.events {
             match event {
-                ResultEvent::Attribute { name, value } => {
+                ResultEvent::Attribute {
+                    name,
+                    value,
+                    declaration,
+                } => {
                     if !children.is_empty() {
                         return Err(XsltError::new(
                             "xsl:attribute cannot be generated after element content",
                         ));
+                    }
+                    if let Some((prefix, uri)) = declaration {
+                        if let Some((_, existing)) = namespace_declarations
+                            .iter()
+                            .find(|(declared, _)| declared.as_deref() == Some(prefix.as_str()))
+                        {
+                            if existing.as_deref() != Some(uri.as_str()) {
+                                return Err(XsltError::new(format!(
+                                    "attribute prefix {prefix} conflicts with an existing namespace binding"
+                                )));
+                            }
+                        } else {
+                            namespace_declarations.push((Some(prefix), Some(uri)));
+                        }
                     }
                     if let Some(existing) = attributes.iter_mut().find(|(n, _)| *n == name) {
                         existing.1 = value;
@@ -686,7 +780,14 @@ fn serialize_result_node(node: &ResultNode, method: &str, out: &mut String, raw_
             out.push('<');
             out.push_str(name);
             for (prefix, uri) in namespace_declarations {
-                let Some(uri) = uri else { continue };
+                let Some(uri) = uri else {
+                    // Spec: Namespaces in XML 1.0 §6.2. Default-namespace undeclaration is
+                    // significant when copying a subtree into a default namespace.
+                    if prefix.is_none() {
+                        out.push_str(" xmlns=\"\"");
+                    }
+                    continue;
+                };
                 let xmlns = prefix
                     .as_ref()
                     .map_or_else(|| "xmlns".to_owned(), |p| format!("xmlns:{p}"));
@@ -700,32 +801,42 @@ fn serialize_result_node(node: &ResultNode, method: &str, out: &mut String, raw_
                 return;
             }
             out.push('>');
+            let html_name = (!name.contains(':')).then(|| name.to_ascii_lowercase());
             for child in children {
                 serialize_result_node(
                     child,
                     method,
                     out,
-                    raw_text || (method == "html" && matches!(name.as_str(), "script" | "style")),
+                    raw_text
+                        || (method == "html"
+                            && html_name
+                                .as_deref()
+                                .is_some_and(|html| matches!(html, "script" | "style"))),
                 );
             }
             let html_void = method == "html"
-                && matches!(
-                    name.as_str(),
-                    "area"
-                        | "base"
-                        | "br"
-                        | "col"
-                        | "embed"
-                        | "hr"
-                        | "img"
-                        | "input"
-                        | "link"
-                        | "meta"
-                        | "param"
-                        | "source"
-                        | "track"
-                        | "wbr"
-                );
+                && html_name.as_deref().is_some_and(|html| {
+                    matches!(
+                        html,
+                        "area"
+                            | "base"
+                            | "basefont"
+                            | "br"
+                            | "col"
+                            | "embed"
+                            | "frame"
+                            | "hr"
+                            | "img"
+                            | "input"
+                            | "isindex"
+                            | "link"
+                            | "meta"
+                            | "param"
+                            | "source"
+                            | "track"
+                            | "wbr"
+                    )
+                });
             if !html_void {
                 let _ = write!(out, "</{name}>");
             }
@@ -745,9 +856,11 @@ fn serialize_result_node(node: &ResultNode, method: &str, out: &mut String, raw_
         }
         ResultNode::ProcessingInstruction { target, data } => {
             if data.is_empty() {
-                let _ = write!(out, "<?{target}?>");
+                let terminator = if method == "html" { ">" } else { "?>" };
+                let _ = write!(out, "<?{target}{terminator}");
             } else {
-                let _ = write!(out, "<?{target} {data}?>");
+                let terminator = if method == "html" { ">" } else { "?>" };
+                let _ = write!(out, "<?{target} {data}{terminator}");
             }
         }
     }
@@ -790,6 +903,8 @@ fn serialize_node(doc: &XmlDocument, node: usize) -> String {
                 .as_ref()
                 .map_or_else(|| "xmlns".to_owned(), |p| format!("xmlns:{p}"));
             let _ = write!(out, " {name}=\"{}\"", escape_attr(uri));
+        } else if prefix.is_none() {
+            out.push_str(" xmlns=\"\"");
         }
     }
     for a in &el.attributes {
@@ -843,6 +958,8 @@ fn evaluate_xpath_on_stack(source_xml: &str, expression: &str) -> Result<XPathRe
         docs: &docs,
         namespaces: &namespaces,
         decimal_formats: empty_decimal_formats(),
+        key_lookup: None,
+        global_lookup: None,
         module_base: "",
     };
     match evaluate_xpath_expression(&env, expression, XNode::tree(0), &variables)? {
@@ -866,11 +983,42 @@ fn evaluate_xpath_on_stack(source_xml: &str, expression: &str) -> Result<XPathRe
 
 #[derive(Debug, Clone)]
 struct KeyDefinition {
-    name: String,
+    /// Expanded key name: namespace URI, NUL, local name. Spec: XSLT 1.0 §2.4 and §12.2.
+    name_key: String,
     pattern: String,
     use_expression: String,
     /// Stylesheet element that declared the key. Its module is the `use` expression's base.
     node: usize,
+}
+
+/// Expanded element `NameTest` for `xsl:strip-space` / `xsl:preserve-space`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StripNameTest {
+    Any,
+    NamespaceWildcard(String),
+    /// Empty namespace means no namespace (unprefixed `QName` in `XPath` 1.0).
+    Name {
+        namespace: String,
+        local: String,
+    },
+}
+
+/// One `xsl:strip-space` / `xsl:preserve-space` `NameTest`. Spec: XSLT 1.0 §3.4.
+#[derive(Debug, Clone)]
+struct StripRule {
+    test: StripNameTest,
+    preserve: bool,
+    precedence: u32,
+    priority: f64,
+    order: usize,
+}
+
+/// One `xsl:attribute-set` definition. Spec: XSLT 1.0 §7.1.4.
+#[derive(Debug, Clone)]
+struct AttributeSetDef {
+    node: usize,
+    precedence: u32,
+    order: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -904,12 +1052,23 @@ impl Drop for CallGuard<'_> {
     }
 }
 
+type KeyPartition = BTreeMap<String, Vec<XNode>>;
+type KeyCache = BTreeMap<(u32, String), KeyPartition>;
+type NamespaceDeclarations = Vec<(Option<String>, Option<String>)>;
+
 /// Compiled XSLT stylesheet.
 #[derive(Debug)]
 pub struct XsltStylesheet {
     templates: Vec<Template>,
     named_templates: BTreeMap<String, usize>,
     key_definitions: Vec<KeyDefinition>,
+    /// Cached key partitions per `(document id, expanded key name)`. Spec: XSLT 1.0 §12.2.
+    key_cache: RefCell<KeyCache>,
+    /// Keys currently being built, for recursive `key()` detection.
+    key_building: RefCell<Vec<(u32, String)>>,
+    strip_rules: Vec<StripRule>,
+    /// Expanded attribute-set name -> definitions in ascending precedence/document order.
+    attribute_sets: BTreeMap<String, Vec<AttributeSetDef>>,
     top_level_bindings: Vec<usize>,
     source: Arc<XmlDocument>,
     /// Top-level element → href of the module that contributed it. The main sheet is `""`.
@@ -1035,6 +1194,9 @@ fn value_match(left: &Value, right: &Value) -> bool {
 }
 
 fn namespace_binding_at(doc: &XmlDocument, mut node: usize, prefix: &str) -> Option<String> {
+    if prefix == "xml" {
+        return Some("http://www.w3.org/XML/1998/namespace".to_owned());
+    }
     loop {
         if let Some(element) = doc.element(node) {
             for (declared, uri) in &element.namespace_declarations {
@@ -1063,6 +1225,245 @@ fn decimal_format_name_key(
     Ok(format!("{uri}\u{0}{local}"))
 }
 
+/// Parses one `xsl:strip-space` / `xsl:preserve-space` `NameTest` and its default priority.
+///
+/// Spec: XSLT 1.0 §3.4 and §5.5 (default priority of a `NameTest`).
+fn parse_strip_name_test(
+    test: &str,
+    doc: &XmlDocument,
+    node: usize,
+) -> Result<(f64, StripNameTest), XsltError> {
+    if test == "*" {
+        return Ok((-0.5, StripNameTest::Any));
+    }
+    if let Some(prefix) = test.strip_suffix(":*") {
+        if prefix.is_empty() || !valid_ncname(prefix) {
+            return Err(XsltError::new(format!(
+                "invalid xsl:strip-space NameTest {test:?}"
+            )));
+        }
+        let uri = namespace_binding_at(doc, node, prefix).ok_or_else(|| {
+            XsltError::new(format!(
+                "unbound namespace prefix {prefix} in xsl:strip-space"
+            ))
+        })?;
+        return Ok((-0.25, StripNameTest::NamespaceWildcard(uri)));
+    }
+    let (prefix, local) = split_valid_qname(test)?;
+    let namespace = match prefix {
+        Some(prefix) => namespace_binding_at(doc, node, prefix).ok_or_else(|| {
+            XsltError::new(format!(
+                "unbound namespace prefix {prefix} in xsl:strip-space"
+            ))
+        })?,
+        None => String::new(),
+    };
+    Ok((
+        0.0,
+        StripNameTest::Name {
+            namespace,
+            local: local.to_owned(),
+        },
+    ))
+}
+
+fn strip_name_test_matches(test: &StripNameTest, name: &XmlName) -> bool {
+    match test {
+        StripNameTest::Any => true,
+        StripNameTest::NamespaceWildcard(uri) => name.namespace.as_deref() == Some(uri.as_str()),
+        StripNameTest::Name { namespace, local } => {
+            name.local == *local && name.namespace.as_deref().unwrap_or("") == namespace
+        }
+    }
+}
+
+/// Nearest `xml:space` setting on an element or its ancestors.
+/// `Some(true)` is `preserve`, `Some(false)` is `default`, `None` is undeclared.
+fn xml_space_setting(doc: &XmlDocument, mut node: usize) -> Option<bool> {
+    const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
+    loop {
+        if let Some(value) = doc.attribute(node, Some(XML_NS), "space") {
+            match value {
+                "preserve" => return Some(true),
+                "default" => return Some(false),
+                _ => {}
+            }
+        }
+        node = doc.parent(node)?;
+    }
+}
+
+fn is_stylesheet_whitespace_only(text: &str) -> bool {
+    text.chars().all(|c| matches!(c, ' ' | '\t' | '\r' | '\n'))
+}
+
+/// Strips whitespace-only text nodes from a stylesheet document as required by XSLT 1.0 §3.4.
+///
+/// The whitespace-preserving element set for stylesheets is just `xsl:text`; `xml:space`
+/// `preserve` still overrides stripping for any other subtree.
+pub(crate) fn strip_stylesheet_whitespace(doc: &mut XmlDocument) {
+    let mut remove = Vec::new();
+    for node in 0..doc.node_count() {
+        let Some(text) = doc.text(node) else {
+            continue;
+        };
+        if !is_stylesheet_whitespace_only(text) {
+            continue;
+        }
+        let Some(parent) = doc.parent(node) else {
+            continue;
+        };
+        let Some(parent_element) = doc.element(parent) else {
+            continue;
+        };
+        let is_xsl_text = parent_element.name.namespace.as_deref() == Some(XSLT_NAMESPACE)
+            && parent_element.name.local == "text";
+        if is_xsl_text || xml_space_setting(doc, parent) == Some(true) {
+            continue;
+        }
+        remove.push(node);
+    }
+    doc.strip_text_nodes(&remove);
+}
+
+impl KeyLookup for XsltStylesheet {
+    fn lookup<'a, 'b>(
+        &'b self,
+        docs: &'a DocSet<'a>,
+        context_doc: u32,
+        name_key: &str,
+        values: &[String],
+        variables: &'b BTreeMap<String, Value>,
+    ) -> Result<Vec<XNode>, XsltError> {
+        let cache_key = (context_doc, name_key.to_owned());
+        if let Some(partition) = self.key_cache.borrow().get(&cache_key) {
+            let mut out = Vec::new();
+            for value in values {
+                if let Some(nodes) = partition.get(value) {
+                    out.extend(nodes.iter().copied());
+                }
+            }
+            return Ok(out);
+        }
+        if self
+            .key_building
+            .borrow()
+            .iter()
+            .any(|key| key == &cache_key)
+        {
+            return Err(XsltError::new(
+                "recursive key() evaluation during key index build",
+            ));
+        }
+        self.key_building.borrow_mut().push(cache_key.clone());
+        let build = (|| -> Result<KeyPartition, XsltError> {
+            let document = docs.get(context_doc);
+            let mut candidates = Vec::new();
+            for index in 0..document.node_count() {
+                match document.node_kind(index) {
+                    Some(XmlNodeKind::Doctype) | None => continue,
+                    Some(_) => {}
+                }
+                candidates.push(XNode::at(context_doc, index));
+                if let Some(element) = document.element(index) {
+                    for attribute_index in 0..element.attributes.len() {
+                        candidates.push(XNode::Attribute {
+                            doc: context_doc,
+                            owner: index,
+                            index: attribute_index,
+                        });
+                    }
+                }
+            }
+            let mut partition: KeyPartition = BTreeMap::new();
+            for key in &self.key_definitions {
+                if key.name_key != name_key {
+                    continue;
+                }
+                let module_base = docs.module_base_at(key.node);
+                for candidate in candidates.iter().copied() {
+                    let key_ctx = ExecContext {
+                        docs,
+                        node: candidate,
+                        pos: EvalPosition::SINGLE,
+                        mode: None,
+                        globals: variables,
+                        global_lookup: None,
+                        current_rule: None,
+                        module_base,
+                    };
+                    if !self.pattern_matches(key_ctx, candidate, &key.pattern, variables)? {
+                        continue;
+                    }
+                    let value = self.eval_at(
+                        key_ctx,
+                        &key.use_expression,
+                        candidate,
+                        EvalPosition::SINGLE,
+                        variables,
+                    )?;
+                    let items = match value {
+                        Value::Nodes(nodes) => nodes
+                            .iter()
+                            .map(|node| string_value(&docs.get(node.doc_id()), *node))
+                            .collect::<Vec<_>>(),
+                        other => vec![other.string(docs)],
+                    };
+                    for item in items {
+                        partition.entry(item).or_default().push(candidate);
+                    }
+                }
+            }
+            Ok(partition)
+        })();
+        self.key_building.borrow_mut().pop();
+        let partition = build?;
+        let mut out = Vec::new();
+        for value in values {
+            if let Some(nodes) = partition.get(value) {
+                out.extend(nodes.iter().copied());
+            }
+        }
+        self.key_cache.borrow_mut().insert(cache_key, partition);
+        Ok(out)
+    }
+}
+
+#[derive(Debug)]
+struct GlobalRuntime<'s, 'a> {
+    sheet: &'s XsltStylesheet,
+    docs: &'a DocSet<'a>,
+    values: RefCell<BTreeMap<String, Value>>,
+    resolving: RefCell<Vec<String>>,
+}
+
+impl GlobalLookup for GlobalRuntime<'_, '_> {
+    fn resolve(&self, name: &str) -> Result<Option<Value>, XsltError> {
+        if let Some(value) = self.values.borrow().get(name) {
+            return Ok(Some(value.clone()));
+        }
+        let Some(binding) = self.sheet.global_binding_named(name) else {
+            return Ok(None);
+        };
+        if self.resolving.borrow().iter().any(|active| active == name) {
+            return Err(XsltError::new(format!(
+                "circular top-level variable dependency involving ${name}"
+            )));
+        }
+        self.resolving.borrow_mut().push(name.to_owned());
+        let snapshot = self.values.borrow().clone();
+        let result =
+            self.sheet
+                .instantiate_global_binding(self.docs, binding, &snapshot, Some(self));
+        self.resolving.borrow_mut().pop();
+        let value = result?;
+        self.values
+            .borrow_mut()
+            .insert(name.to_owned(), value.clone());
+        Ok(Some(value))
+    }
+}
+
 impl XsltStylesheet {
     /// Compiles a strict XML XSLT stylesheet.
     ///
@@ -1084,7 +1485,8 @@ impl XsltStylesheet {
         loader: &mut dyn StylesheetLoader,
     ) -> Result<Self, XsltError> {
         let prepared = assemble::prepare(stylesheet_xml, loader)?;
-        let doc = prepared.document;
+        let mut doc = prepared.document;
+        strip_stylesheet_whitespace(&mut doc);
         let precedence = prepared.precedence;
         let module_bases = prepared.module_bases;
         let import_floors = prepared.import_floors;
@@ -1094,6 +1496,8 @@ impl XsltStylesheet {
         let mut templates = Vec::new();
         let mut named_templates = BTreeMap::new();
         let mut key_definitions = Vec::new();
+        let mut strip_rules = Vec::new();
+        let mut attribute_sets: BTreeMap<String, Vec<AttributeSetDef>> = BTreeMap::new();
         let mut top_level_bindings = Vec::new();
         let mut decimal_formats = BTreeMap::new();
         let mut output_method = "xml".to_owned();
@@ -1151,16 +1555,36 @@ impl XsltStylesheet {
                     }
                 }
                 "key" => {
-                    if let (Some(name), Some(pattern), Some(use_expression)) = (
-                        doc.attribute(n, None, "name"),
-                        doc.attribute(n, None, "match"),
-                        doc.attribute(n, None, "use"),
-                    ) {
-                        key_definitions.push(KeyDefinition {
-                            name: name.to_owned(),
-                            pattern: pattern.to_owned(),
-                            use_expression: use_expression.to_owned(),
-                            node: n,
+                    let name = doc
+                        .attribute(n, None, "name")
+                        .ok_or_else(|| XsltError::new("xsl:key lacks name"))?;
+                    let pattern = doc
+                        .attribute(n, None, "match")
+                        .ok_or_else(|| XsltError::new("xsl:key lacks match"))?;
+                    let use_expression = doc
+                        .attribute(n, None, "use")
+                        .ok_or_else(|| XsltError::new("xsl:key lacks use"))?;
+                    let name_key = decimal_format_name_key(&doc, n, name)?;
+                    key_definitions.push(KeyDefinition {
+                        name_key,
+                        pattern: pattern.to_owned(),
+                        use_expression: use_expression.to_owned(),
+                        node: n,
+                    });
+                }
+                "strip-space" | "preserve-space" => {
+                    let preserve = el.name.local == "preserve-space";
+                    let tokens = doc.attribute(n, None, "elements").ok_or_else(|| {
+                        XsltError::new("xsl:strip-space or xsl:preserve-space lacks elements")
+                    })?;
+                    for test in tokens.split_whitespace() {
+                        let (priority, parsed) = parse_strip_name_test(test, &doc, n)?;
+                        strip_rules.push(StripRule {
+                            test: parsed,
+                            preserve,
+                            precedence: prec,
+                            priority,
+                            order,
                         });
                     }
                 }
@@ -1207,6 +1631,20 @@ impl XsltStylesheet {
                         omit_rank = Some(rank);
                     }
                 }
+                "attribute-set" => {
+                    let name = doc
+                        .attribute(n, None, "name")
+                        .ok_or_else(|| XsltError::new("xsl:attribute-set lacks name"))?;
+                    let name_key = decimal_format_name_key(&doc, n, name)?;
+                    attribute_sets
+                        .entry(name_key)
+                        .or_default()
+                        .push(AttributeSetDef {
+                            node: n,
+                            precedence: prec,
+                            order,
+                        });
+                }
                 "decimal-format" => {
                     let attributes = doc
                         .element(n)
@@ -1242,12 +1680,19 @@ impl XsltStylesheet {
             }
         }
         decimal_formats.entry(String::new()).or_default();
+        for definitions in attribute_sets.values_mut() {
+            definitions.sort_by_key(|definition| (definition.precedence, definition.order));
+        }
         let mut namespaces = BTreeMap::new();
         collect_stylesheet_namespaces(&doc, root, &mut namespaces);
         Ok(Self {
             templates,
             named_templates,
             key_definitions,
+            key_cache: RefCell::new(BTreeMap::new()),
+            key_building: RefCell::new(Vec::new()),
+            strip_rules,
+            attribute_sets,
             top_level_bindings,
             source: Arc::new(doc),
             module_bases,
@@ -1258,11 +1703,65 @@ impl XsltStylesheet {
             calls: RefCell::new(Vec::new()),
         })
     }
+    fn should_strip_element(&self, doc: &XmlDocument, element: usize) -> bool {
+        let Some(name) = doc.element(element).map(|el| el.name.clone()) else {
+            return false;
+        };
+        let mut best: Option<&StripRule> = None;
+        for rule in &self.strip_rules {
+            if !strip_name_test_matches(&rule.test, &name) {
+                continue;
+            }
+            let outranks = match best {
+                None => true,
+                Some(incumbent) => {
+                    rule.precedence > incumbent.precedence
+                        || (rule.precedence == incumbent.precedence
+                            && (rule.priority > incumbent.priority
+                                || (rule.priority.total_cmp(&incumbent.priority)
+                                    == std::cmp::Ordering::Equal
+                                    && rule.order >= incumbent.order)))
+                }
+            };
+            if outranks {
+                best = Some(rule);
+            }
+        }
+        best.is_some_and(|rule| !rule.preserve)
+    }
+
+    fn apply_source_whitespace_stripping(&self, doc: &mut XmlDocument) {
+        if self.strip_rules.is_empty() {
+            return;
+        }
+        let mut remove = Vec::new();
+        for node in 0..doc.node_count() {
+            let Some(text) = doc.text(node) else {
+                continue;
+            };
+            if !is_stylesheet_whitespace_only(text) {
+                continue;
+            }
+            let Some(parent) = doc.parent(node) else {
+                continue;
+            };
+            if doc.element(parent).is_none() || xml_space_setting(doc, parent) == Some(true) {
+                continue;
+            }
+            if self.should_strip_element(doc, parent) {
+                remove.push(node);
+            }
+        }
+        doc.strip_text_nodes(&remove);
+    }
+
     fn expression_env<'a, 'b>(&'b self, ctx: ExecContext<'a, 'b>) -> EvalEnv<'a, 'b> {
         EvalEnv {
             docs: ctx.docs,
             namespaces: &self.namespaces,
             decimal_formats: &self.decimal_formats,
+            key_lookup: Some(self),
+            global_lookup: ctx.global_lookup,
             module_base: ctx.module_base,
         }
     }
@@ -1324,6 +1823,8 @@ impl XsltStylesheet {
         loader: &mut dyn StylesheetLoader,
     ) -> Result<String, XsltError> {
         self.calls.borrow_mut().clear();
+        self.key_cache.borrow_mut().clear();
+        self.key_building.borrow_mut().clear();
         with_stack_protection(|| self.transform_on_stack(source_xml, parameters, loader))?
     }
 
@@ -1333,8 +1834,9 @@ impl XsltStylesheet {
         parameters: &BTreeMap<String, String>,
         loader: &mut dyn StylesheetLoader,
     ) -> Result<String, XsltError> {
-        let parsed =
+        let mut parsed =
             XmlParser::parse_document(source_xml).map_err(|e| XsltError::new(e.to_string()))?;
+        self.apply_source_whitespace_stripping(&mut parsed);
         let source = Arc::new(parsed);
         let docs = DocSet::new(
             Arc::clone(&source),
@@ -1342,7 +1844,7 @@ impl XsltStylesheet {
             self.module_bases.clone(),
             loader,
         );
-        let mut vars: BTreeMap<String, Value> = parameters
+        let initial_globals: BTreeMap<String, Value> = parameters
             .iter()
             .map(|(k, v)| (k.clone(), Value::String(v.clone())))
             .collect();
@@ -1355,58 +1857,23 @@ impl XsltStylesheet {
                     .map(str::to_owned)
             })
             .collect();
-        for name in global_names {
-            self.resolve_global_variable(&docs, &name, &mut vars, &mut Vec::new())?;
+        let runtime = GlobalRuntime {
+            sheet: self,
+            docs: &docs,
+            values: RefCell::new(initial_globals),
+            resolving: RefCell::new(Vec::new()),
+        };
+        for name in &global_names {
+            runtime.resolve(name)?;
         }
-        for key in &self.key_definitions {
-            let module_base = docs.module_base_at(key.node);
-            for index in 0..source.node_count() {
-                if source.element(index).is_none() {
-                    continue;
-                }
-                let candidate = XNode::tree(index);
-                let key_ctx = ExecContext {
-                    docs: &docs,
-                    node: candidate,
-                    pos: EvalPosition::SINGLE,
-                    mode: None,
-                    globals: &vars,
-                    current_rule: None,
-                    module_base,
-                };
-                if !self.pattern_matches(key_ctx, candidate, &key.pattern, &vars)? {
-                    continue;
-                }
-                let value = self.eval_at(
-                    key_ctx,
-                    &key.use_expression,
-                    candidate,
-                    EvalPosition::SINGLE,
-                    &vars,
-                )?;
-                let values = match value {
-                    Value::Nodes(nodes) => nodes
-                        .iter()
-                        .map(|node| string_value(&docs.get(node.doc_id()), *node))
-                        .collect::<Vec<_>>(),
-                    other => vec![other.string(&docs)],
-                };
-                for item in values {
-                    let slot = format!("\u{1}xslt-key:{}:{item}", key.name);
-                    if let Value::Nodes(nodes) =
-                        vars.entry(slot).or_insert_with(|| Value::Nodes(Vec::new()))
-                    {
-                        nodes.push(candidate);
-                    }
-                }
-            }
-        }
+        let vars = runtime.values.borrow().clone();
         let ctx = ExecContext {
             docs: &docs,
             node: XNode::tree(0),
             pos: EvalPosition::SINGLE,
             mode: None,
             globals: &vars,
+            global_lookup: Some(&runtime),
             current_rule: None,
             module_base: "",
         };
@@ -1422,75 +1889,12 @@ impl XsltStylesheet {
             Ok(body)
         }
     }
-    /// Finds a top-level variable or parameter binding by `QName` string.
-    fn global_binding_named(&self, name: &str) -> Option<usize> {
-        self.top_level_bindings
-            .iter()
-            .copied()
-            .find(|binding| self.source.attribute(*binding, None, "name") == Some(name))
-    }
-
-    /// Scans `XPath` expressions and AVT-containing attributes for `$name` tokens. The scan is
-    /// deliberately conservative: a false positive only causes another top-level binding to be
-    /// resolved earlier, while a false negative would incorrectly reject legal forward references.
-    fn scan_variable_tokens(text: &str, out: &mut Vec<String>) {
-        let bytes = text.as_bytes();
-        let mut pos = 0usize;
-        while pos < bytes.len() {
-            if bytes[pos] != b'$' {
-                pos += 1;
-                continue;
-            }
-            pos += 1;
-            let start = pos;
-            while pos < bytes.len()
-                && (bytes[pos].is_ascii_alphanumeric()
-                    || matches!(bytes[pos], b'_' | b'-' | b'.' | b':'))
-            {
-                pos += 1;
-            }
-            if pos > start {
-                let name = &text[start..pos];
-                if !out.iter().any(|x| x == name) {
-                    out.push(name.to_owned());
-                }
-            }
-        }
-    }
-
-    fn node_is_within(&self, ancestor: usize, mut node: usize) -> bool {
-        if node == ancestor {
-            return true;
-        }
-        while let Some(parent) = self.source.parent(node) {
-            if parent == ancestor {
-                return true;
-            }
-            node = parent;
-        }
-        false
-    }
-
-    fn global_binding_dependencies(&self, binding: usize) -> Vec<String> {
-        let mut out = Vec::new();
-        for node in 0..self.source.node_count() {
-            if !self.node_is_within(binding, node) {
-                continue;
-            }
-            if let Some(element) = self.source.element(node) {
-                for attribute in &element.attributes {
-                    Self::scan_variable_tokens(&attribute.value, &mut out);
-                }
-            }
-        }
-        out
-    }
-
     fn instantiate_global_binding<'a, 'b>(
         &'b self,
         docs: &'a DocSet<'a>,
         binding: usize,
         vars: &'b BTreeMap<String, Value>,
+        global_lookup: Option<&'b dyn GlobalLookup>,
     ) -> Result<Value, XsltError> {
         let ctx = ExecContext {
             docs,
@@ -1498,6 +1902,7 @@ impl XsltStylesheet {
             pos: EvalPosition::SINGLE,
             mode: None,
             globals: vars,
+            global_lookup,
             current_rule: None,
             module_base: docs.module_base_at(binding),
         };
@@ -1510,51 +1915,12 @@ impl XsltStylesheet {
         }
     }
 
-    /// Resolves top-level variables lazily in dependency order. XSLT top-level variables are in
-    /// scope throughout the stylesheet, including in lexically earlier declarations; circular
-    /// dependencies remain errors.
-    fn resolve_global_variable<'a>(
-        &self,
-        docs: &'a DocSet<'a>,
-        name: &str,
-        vars: &mut BTreeMap<String, Value>,
-        resolving: &mut Vec<String>,
-    ) -> Result<Value, XsltError> {
-        if let Some(value) = vars.get(name) {
-            return Ok(value.clone());
-        }
-        let Some(binding) = self.global_binding_named(name) else {
-            return Err(XsltError::new(format!("undefined XPath variable ${name}")));
-        };
-        if resolving.iter().any(|x| x == name) {
-            return Err(XsltError::new(format!(
-                "circular top-level variable dependency involving ${name}"
-            )));
-        }
-        resolving.push(name.to_owned());
-        let mut result = None;
-        for dependency in self.global_binding_dependencies(binding) {
-            if dependency != name
-                && self.global_binding_named(&dependency).is_some()
-                && !vars.contains_key(&dependency)
-                && let Err(error) = self.resolve_global_variable(docs, &dependency, vars, resolving)
-            {
-                result = Some(Err(error));
-                break;
-            }
-        }
-        if result.is_none() {
-            result = Some(self.instantiate_global_binding(docs, binding, vars));
-        }
-        resolving.pop();
-        let Some(value_result) = result else {
-            return Err(XsltError::new(
-                "top-level variable resolution produced no value",
-            ));
-        };
-        let value = value_result?;
-        vars.insert(name.to_owned(), value.clone());
-        Ok(value)
+    /// Finds a top-level variable or parameter binding by `QName` string.
+    fn global_binding_named(&self, name: &str) -> Option<usize> {
+        self.top_level_bindings
+            .iter()
+            .copied()
+            .find(|binding| self.source.attribute(*binding, None, "name") == Some(name))
     }
 
     /// Pushes one template application. The guard pops it on every return path.
@@ -1957,6 +2323,209 @@ impl XsltStylesheet {
         prefix.and_then(|p| self.namespaces.get(p).cloned())
     }
 
+    /// In-scope namespace declarations at a stylesheet node, nearest binding wins.
+    fn stylesheet_namespaces_in_scope(
+        &self,
+        mut node: usize,
+    ) -> BTreeMap<Option<String>, Option<String>> {
+        let mut map = BTreeMap::new();
+        loop {
+            if let Some(element) = self.source.element(node) {
+                for (prefix, uri) in &element.namespace_declarations {
+                    map.entry(prefix.clone()).or_insert_with(|| uri.clone());
+                }
+            }
+            let Some(parent) = self.source.parent(node) else {
+                break;
+            };
+            node = parent;
+        }
+        map
+    }
+
+    /// Picks an existing lexical prefix bound to `uri`, or a fresh synthetic prefix.
+    fn preferred_stylesheet_prefix(&self, node: usize, uri: &str) -> String {
+        let in_scope = self.stylesheet_namespaces_in_scope(node);
+        for (prefix, bound) in &in_scope {
+            if let (Some(prefix), Some(bound)) = (prefix, bound)
+                && bound == uri
+                && prefix != "xml"
+                && prefix != "xmlns"
+            {
+                return prefix.clone();
+            }
+        }
+        let mut index = 0_usize;
+        loop {
+            let candidate = format!("ns{index}");
+            if !in_scope.contains_key(&Some(candidate.clone())) {
+                return candidate;
+            }
+            index += 1;
+        }
+    }
+
+    fn literal_excluded_uris(&self, node: usize) -> Result<Vec<String>, XsltError> {
+        let mut excluded = Vec::new();
+        let mut current = Some(node);
+        while let Some(ancestor) = current {
+            let Some(element) = self.source.element(ancestor) else {
+                current = self.source.parent(ancestor);
+                continue;
+            };
+            let is_stylesheet_root = element.name.namespace.as_deref() == Some(XSLT_NAMESPACE)
+                && matches!(element.name.local.as_str(), "stylesheet" | "transform");
+            for attribute in &element.attributes {
+                let is_exclude = (attribute.name.namespace.as_deref() == Some(XSLT_NAMESPACE)
+                    && attribute.name.local == "exclude-result-prefixes")
+                    || (is_stylesheet_root
+                        && attribute.name.namespace.is_none()
+                        && attribute.name.local == "exclude-result-prefixes");
+                let is_extension = (attribute.name.namespace.as_deref() == Some(XSLT_NAMESPACE)
+                    && attribute.name.local == "extension-element-prefixes")
+                    || (is_stylesheet_root
+                        && attribute.name.namespace.is_none()
+                        && attribute.name.local == "extension-element-prefixes");
+                if !is_exclude && !is_extension {
+                    continue;
+                }
+                let in_scope = self.stylesheet_namespaces_in_scope(ancestor);
+                for token in attribute.value.split_whitespace() {
+                    let key = if token == "#default" {
+                        None
+                    } else {
+                        Some(token.to_owned())
+                    };
+                    let uri = in_scope.get(&key).and_then(Clone::clone).ok_or_else(|| {
+                        XsltError::new(format!(
+                            "exclude-result-prefixes prefix {token} is not bound in scope"
+                        ))
+                    })?;
+                    if !excluded.contains(&uri) {
+                        excluded.push(uri);
+                    }
+                }
+            }
+            current = self.source.parent(ancestor);
+        }
+        Ok(excluded)
+    }
+
+    fn literal_result_namespaces(
+        &self,
+        node: usize,
+        el: &ae_xml::XmlElement,
+    ) -> Result<NamespaceDeclarations, XsltError> {
+        let in_scope = self.stylesheet_namespaces_in_scope(node);
+        let excluded = self.literal_excluded_uris(node)?;
+        let mut declarations: BTreeMap<Option<String>, Option<String>> = BTreeMap::new();
+        for (prefix, uri) in in_scope {
+            if prefix.as_deref() == Some("xml") || prefix.as_deref() == Some("xmlns") {
+                continue;
+            }
+            let Some(uri_value) = uri.as_deref() else {
+                continue;
+            };
+            if uri_value == XSLT_NAMESPACE || excluded.iter().any(|value| value == uri_value) {
+                continue;
+            }
+            declarations.insert(prefix, uri);
+        }
+        // Spec: XSLT 1.0 §16.1. An output may need namespace declarations not copied as
+        // namespace nodes so the element and its attributes remain namespace-well-formed.
+        let ensure = |prefix: Option<String>,
+                      uri: &Option<String>,
+                      map: &mut BTreeMap<Option<String>, Option<String>>| {
+            let Some(uri) = uri else {
+                return;
+            };
+            // The xml prefix is implicitly bound and must not be declared in output.
+            if prefix.as_deref() == Some("xml")
+                || prefix.as_deref() == Some("xmlns")
+                || uri == XSLT_NAMESPACE
+                || uri == "http://www.w3.org/XML/1998/namespace"
+            {
+                return;
+            }
+            map.entry(prefix).or_insert_with(|| Some(uri.clone()));
+        };
+        ensure(
+            el.name.prefix.clone(),
+            &el.name.namespace,
+            &mut declarations,
+        );
+        for attribute in &el.attributes {
+            if attribute.name.namespace.is_some()
+                && attribute.name.namespace.as_deref() != Some(XSLT_NAMESPACE)
+            {
+                ensure(
+                    attribute.name.prefix.clone(),
+                    &attribute.name.namespace,
+                    &mut declarations,
+                );
+            }
+        }
+        Ok(declarations.into_iter().collect())
+    }
+
+    /// Convenience wrapper matching `decimal_format_name_key` for stylesheet `QName`s.
+    fn stylesheet_qname_key(&self, node: usize, qname: &str) -> Result<String, XsltError> {
+        decimal_format_name_key(&self.source, node, qname)
+    }
+
+    /// Appends the attributes of a named attribute set, recursively through use-attribute-sets.
+    ///
+    /// Spec: XSLT 1.0 §7.1.4. Definitions merge in import-precedence order; the template in
+    /// each xsl:attribute sees the caller's current node and only top-level variables.
+    fn expand_attribute_set<'b>(
+        &'b self,
+        ctx: ExecContext<'_, 'b>,
+        name_key: &str,
+        out: &mut ResultFragment,
+        stack: &mut Vec<String>,
+    ) -> Result<(), XsltError> {
+        let definitions = self.attribute_sets.get(name_key).cloned().ok_or_else(|| {
+            XsltError::new(format!(
+                "unknown attribute set {}",
+                name_key.rsplit('\0').next().unwrap_or(name_key)
+            ))
+        })?;
+        if stack.iter().any(|active| active == name_key) {
+            return Err(XsltError::new("xsl:attribute-set uses itself recursively"));
+        }
+        stack.push(name_key.to_owned());
+        let result = (|| -> Result<(), XsltError> {
+            for definition in &definitions {
+                let module_base = ctx.docs.module_base_at(definition.node);
+                let definition_ctx = ctx.with_module(module_base);
+                if let Some(uses) =
+                    self.source
+                        .attribute(definition.node, None, "use-attribute-sets")
+                {
+                    for token in uses.split_whitespace() {
+                        let key = self.stylesheet_qname_key(definition.node, token)?;
+                        self.expand_attribute_set(definition_ctx, &key, out, stack)?;
+                    }
+                }
+                for &child in self.source.children(definition.node) {
+                    let is_attribute = self.source.element(child).is_some_and(|element| {
+                        element.name.namespace.as_deref() == Some(XSLT_NAMESPACE)
+                            && element.name.local == "attribute"
+                    });
+                    if !is_attribute {
+                        continue;
+                    }
+                    let mut globals_only = ctx.globals.clone();
+                    let fragment = self.instruction(definition_ctx, child, &mut globals_only)?;
+                    out.append(fragment);
+                }
+            }
+            Ok(())
+        })();
+        stack.pop();
+        result
+    }
+
     fn literal_element<'b>(
         &'b self,
         ctx: ExecContext<'_, 'b>,
@@ -1967,20 +2536,39 @@ impl XsltStylesheet {
             return Ok(ResultFragment::default());
         };
         let name = qname(el.name.prefix.as_deref(), &el.name.local);
-        let mut attributes = Vec::new();
+        let namespace_declarations = self.literal_result_namespaces(n, &el)?;
+        let mut fragment = ResultFragment::default();
+        if let Some(uses) = el.attributes.iter().find(|attribute| {
+            attribute.name.namespace.as_deref() == Some(XSLT_NAMESPACE)
+                && attribute.name.local == "use-attribute-sets"
+        }) {
+            for token in uses.value.split_whitespace() {
+                let key = self.stylesheet_qname_key(n, token)?;
+                self.expand_attribute_set(ctx, &key, &mut fragment, &mut Vec::new())?;
+            }
+        }
         for attr in &el.attributes {
+            // Spec: XSLT 1.0 §7.1.1. Attributes in the XSLT namespace are instructions
+            // (use-attribute-sets, exclude-result-prefixes, version) and are not copied.
+            if attr.name.namespace.as_deref() == Some(XSLT_NAMESPACE) {
+                continue;
+            }
             let attr_name = qname(attr.name.prefix.as_deref(), &attr.name.local);
             let value = self.eval_avt(&attr.value, ctx, vars)?;
-            attributes.push((attr_name, value));
+            fragment.events.push(ResultEvent::Attribute {
+                name: attr_name,
+                value,
+                declaration: None,
+            });
         }
+        fragment.append(self.child_sequence(ctx, n, vars)?);
         let mut element = ResultNode::Element {
             name,
-            namespace_declarations: el.namespace_declarations,
-            attributes,
+            namespace_declarations,
+            attributes: Vec::new(),
             children: Vec::new(),
         };
-        self.child_sequence(ctx, n, vars)?
-            .consume_into_element(&mut element)?;
+        fragment.consume_into_element(&mut element)?;
         Ok(ResultFragment::node(element))
     }
 
@@ -2007,7 +2595,11 @@ impl XsltStylesheet {
         } else {
             match self.eval_at(ctx, select, ctx.node, ctx.pos, vars)? {
                 Value::Nodes(nodes) => nodes,
-                _ => Vec::new(),
+                _ => {
+                    return Err(XsltError::new(
+                        "xsl:apply-templates select is not a node-set",
+                    ));
+                }
             }
         };
         let selected_mode = self.source.attribute(n, None, "mode");
@@ -2059,8 +2651,15 @@ impl XsltStylesheet {
             attributes: Vec::new(),
             children: Vec::new(),
         };
-        self.child_sequence(ctx, n, vars)?
-            .consume_into_element(&mut element)?;
+        let mut fragment = ResultFragment::default();
+        if let Some(uses) = self.source.attribute(n, None, "use-attribute-sets") {
+            for token in uses.split_whitespace() {
+                let key = self.stylesheet_qname_key(n, token)?;
+                self.expand_attribute_set(ctx, &key, &mut fragment, &mut Vec::new())?;
+            }
+        }
+        fragment.append(self.child_sequence(ctx, n, vars)?);
+        fragment.consume_into_element(&mut element)?;
         Ok(ResultFragment::node(element))
     }
 
@@ -2079,12 +2678,19 @@ impl XsltStylesheet {
                         .ok_or_else(|| XsltError::new("xsl:copy element kind mismatch"))?;
                     let mut element = ResultNode::Element {
                         name: qname(current.name.prefix.as_deref(), &current.name.local),
-                        namespace_declarations: current.namespace_declarations.clone(),
+                        namespace_declarations: source_element_namespaces(&document, index),
                         attributes: Vec::new(),
                         children: Vec::new(),
                     };
-                    self.child_sequence(ctx, n, vars)?
-                        .consume_into_element(&mut element)?;
+                    let mut fragment = ResultFragment::default();
+                    if let Some(uses) = self.source.attribute(n, None, "use-attribute-sets") {
+                        for token in uses.split_whitespace() {
+                            let key = self.stylesheet_qname_key(n, token)?;
+                            self.expand_attribute_set(ctx, &key, &mut fragment, &mut Vec::new())?;
+                        }
+                    }
+                    fragment.append(self.child_sequence(ctx, n, vars)?);
+                    fragment.consume_into_element(&mut element)?;
                     Ok(ResultFragment::node(element))
                 }
                 Some(XmlNodeKind::Document) => self.child_sequence(ctx, n, vars),
@@ -2093,10 +2699,26 @@ impl XsltStylesheet {
                 ) => Ok(copy_source_xnode(&document, ctx.node, false)),
                 _ => Ok(ResultFragment::default()),
             },
-            XNode::Attribute { .. } => Ok(ResultFragment::attribute(
-                source_name(&document, ctx.node),
-                string_value(&document, ctx.node),
-            )),
+            XNode::Attribute { .. } => {
+                let declaration = match ctx.node {
+                    XNode::Attribute { owner, index, .. } => document
+                        .element(owner)
+                        .and_then(|element| element.attributes.get(index))
+                        .and_then(|attribute| {
+                            attribute
+                                .name
+                                .prefix
+                                .clone()
+                                .zip(attribute.name.namespace.clone())
+                        }),
+                    _ => None,
+                };
+                Ok(ResultFragment::attribute(
+                    source_name(&document, ctx.node),
+                    string_value(&document, ctx.node),
+                    declaration,
+                ))
+            }
             XNode::Namespace { .. } => Ok(copy_source_xnode(&document, ctx.node, false)),
         }
     }
@@ -2485,9 +3107,24 @@ impl XsltStylesheet {
                         let mut out = ResultFragment::default();
                         for node in nodes {
                             if matches!(node, XNode::Attribute { .. }) {
+                                let source_doc = ctx.doc_of(node);
+                                let declaration = match node {
+                                    XNode::Attribute { owner, index, .. } => source_doc
+                                        .element(owner)
+                                        .and_then(|element| element.attributes.get(index))
+                                        .and_then(|attribute| {
+                                            attribute
+                                                .name
+                                                .prefix
+                                                .clone()
+                                                .zip(attribute.name.namespace.clone())
+                                        }),
+                                    _ => None,
+                                };
                                 out.append(ResultFragment::attribute(
-                                    source_name(&ctx.doc_of(node), node),
-                                    string_value(&ctx.doc_of(node), node),
+                                    source_name(&source_doc, node),
+                                    string_value(&source_doc, node),
+                                    declaration,
                                 ));
                             } else {
                                 out.append(copy_source_xnode(&ctx.doc_of(node), node, true));
@@ -2593,21 +3230,54 @@ impl XsltStylesheet {
                     .attribute(n, None, "name")
                     .ok_or_else(|| XsltError::new("xsl:attribute lacks name"))?;
                 let name = self.eval_avt(name_avt, ctx, vars)?;
-                let (prefix, _) = split_valid_qname(&name)?;
+                let (prefix, local) = split_valid_qname(&name)?;
                 if name == "xmlns" || prefix == Some("xmlns") {
                     return Err(XsltError::new(
                         "xsl:attribute cannot directly create namespace declarations",
                     ));
                 }
-                if prefix.is_some() && self.stylesheet_namespace(n, prefix).is_none() {
-                    return Err(XsltError::new(format!(
-                        "xsl:attribute QName {name} uses an unbound namespace prefix"
-                    )));
-                }
+                // Spec: XSLT 1.0 §7.1.3. The default namespace is not used by an unprefixed
+                // attribute QName. A `namespace` attribute overrides lexical prefix binding.
+                let namespace =
+                    if let Some(namespace_avt) = self.source.attribute(n, None, "namespace") {
+                        let uri = self.eval_avt(namespace_avt, ctx, vars)?;
+                        if uri.is_empty() { None } else { Some(uri) }
+                    } else if let Some(prefix) = prefix {
+                        Some(self.stylesheet_namespace(n, Some(prefix)).ok_or_else(|| {
+                            XsltError::new(format!(
+                                "xsl:attribute QName {name} uses an unbound namespace prefix"
+                            ))
+                        })?)
+                    } else {
+                        None
+                    };
+                let (resolved_name, declaration) = match (prefix, namespace) {
+                    (Some(prefix), Some(uri)) => {
+                        let declared_prefix = prefix.to_owned();
+                        (name, Some((declared_prefix, uri)))
+                    }
+                    (Some(_), None) => {
+                        return Err(XsltError::new(format!(
+                            "xsl:attribute QName {name} uses an unbound namespace prefix"
+                        )));
+                    }
+                    (None, None) => (name, None),
+                    (None, Some(uri)) => {
+                        let prefix = self.preferred_stylesheet_prefix(n, &uri);
+                        (qname(Some(&prefix), local), Some((prefix, uri)))
+                    }
+                };
                 let value = self.child_sequence(ctx, n, vars)?.text_value()?;
-                Ok(ResultFragment::attribute(name, value))
+                Ok(ResultFragment::attribute(resolved_name, value, declaration))
             }
-            "message" | "sort" | "with-param" => Ok(ResultFragment::default()),
+            "message" => {
+                // Spec: XSLT 1.0 §13. `terminate="yes"` terminates processing.
+                if self.source.attribute(n, None, "terminate") == Some("yes") {
+                    return Err(XsltError::new("xsl:message terminated the transformation"));
+                }
+                Ok(ResultFragment::default())
+            }
+            "sort" | "with-param" => Ok(ResultFragment::default()),
             "comment" => {
                 let text = self.child_sequence(ctx, n, vars)?.text_value()?;
                 if text.contains("--") || text.ends_with('-') {

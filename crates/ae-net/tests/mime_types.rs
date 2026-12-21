@@ -116,3 +116,118 @@ fn generated_mime_types_json_matches_the_shipped_parser() -> Result<(), String> 
     check("generated-mime-types.json")?;
     Ok(())
 }
+
+// MIME Sniffing §4.2: minimize a supported MIME type. The vendored corpus is a
+// separate table from `mime-types.json`; every row compares the shipped
+// `MimeType::minimized` result against the expected serialization.
+fn check_minimized(name: &str) -> Result<usize, String> {
+    let root = corpus(name)?;
+    let cases = root
+        .as_array()
+        .ok_or_else(|| format!("{name} root must be an array"))?;
+    let mut ran = 0usize;
+    let mut failures = Vec::new();
+    for (index, case) in cases.iter().enumerate() {
+        if case.as_object().is_none() {
+            return Err(format!("{name} entry {index} is not an object"));
+        }
+        let input = case
+            .get("input")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| format!("{name} entry {index} is missing input"))?;
+        let expected = case
+            .get("output")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| format!("{name} entry {index} is missing output"))?;
+        ran += 1;
+        let actual = MimeType::parse(input)
+            .map(|mime| mime.minimized())
+            .unwrap_or_default();
+        if actual != expected {
+            failures.push(format!(
+                "{name} {input:?}: expected {expected:?}, got {actual:?}"
+            ));
+        }
+    }
+    if ran == 0 {
+        return Err(format!("{name} contained no cases"));
+    }
+    if failures.is_empty() {
+        return Ok(ran);
+    }
+    let mut report = format!("{} of {ran} {name} cases failed\n", failures.len());
+    for failure in failures.iter().take(20) {
+        report.push_str(failure);
+        report.push('\n');
+    }
+    Err(report)
+}
+
+#[test]
+fn mime_types_minimized_json_matches_the_shipped_minimizer() -> Result<(), String> {
+    check_minimized("mime-types-minimized.json")?;
+    Ok(())
+}
+
+// MIME Sniffing §4.6: MIME type groups. String entries are comments; object
+// entries assert exact group membership with no additions or omissions.
+fn check_groups(name: &str) -> Result<usize, String> {
+    let root = corpus(name)?;
+    let cases = root
+        .as_array()
+        .ok_or_else(|| format!("{name} root must be an array"))?;
+    let mut ran = 0usize;
+    let mut failures = Vec::new();
+    for (index, case) in cases.iter().enumerate() {
+        if case.as_str().is_some() {
+            continue;
+        }
+        if case.as_object().is_none() {
+            return Err(format!("{name} entry {index} is not a string or object"));
+        }
+        let input = case
+            .get("input")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| format!("{name} entry {index} is missing input"))?;
+        let expected = case
+            .get("groups")
+            .and_then(JsonValue::as_array)
+            .ok_or_else(|| format!("{name} entry {index} is missing groups"))?
+            .iter()
+            .map(|group| {
+                group
+                    .as_str()
+                    .ok_or_else(|| format!("{name} entry {index} has a non-string group"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        ran += 1;
+        let Some(mime) = MimeType::parse(input) else {
+            failures.push(format!("{name} {input:?}: parse failed"));
+            continue;
+        };
+        let actual = mime.groups();
+        if actual != expected {
+            failures.push(format!(
+                "{name} {input:?}: expected {expected:?}, got {actual:?}"
+            ));
+        }
+    }
+    if ran == 0 {
+        return Err(format!("{name} contained no cases"));
+    }
+    if failures.is_empty() {
+        return Ok(ran);
+    }
+    let mut report = format!("{} of {ran} {name} cases failed\n", failures.len());
+    for failure in failures.iter().take(20) {
+        report.push_str(failure);
+        report.push('\n');
+    }
+    Err(report)
+}
+
+#[test]
+fn mime_groups_json_matches_the_shipped_group_model() -> Result<(), String> {
+    check_groups("mime-groups.json")?;
+    Ok(())
+}

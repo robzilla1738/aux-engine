@@ -1,14 +1,14 @@
 """Smoke test for the ``aux_engine`` Python binding.
 
 Usage: ``python3 bindings/python/smoke.py <libaux_engine.dylib>``.
-Exits non-zero on any mismatch; prints ``version=1 value=3`` on success.
+Exits non-zero on any mismatch; prints ``version=3 contract=2 value=3`` on success.
 """
 
 import sys
 
 sys.path.insert(0, "bindings/python")
 
-from aux_engine import ABI_VERSION, AuxEngine
+from aux_engine import ABI_VERSION, CONTRACT_VERSION, AuxEngine
 
 
 def main() -> int:
@@ -17,6 +17,22 @@ def main() -> int:
         return 2
     engine = AuxEngine.open(sys.argv[1])
     version = engine.abi_version()
+    contract = engine.contract_version()
+    if contract != CONTRACT_VERSION:
+        print(f"contract version {contract} != {CONTRACT_VERSION}")
+        return 1
+    summary = engine.host_roundtrip()
+    for needle in (
+        '"value":"3"',
+        '"stale_rejected":true',
+        '"history_typed":true',
+        '"lost":true',
+        '"recovered":true',
+        '"revoked":true',
+    ):
+        if needle not in summary:
+            print(f"host roundtrip missing {needle}: {summary}")
+            return 1
     value = engine.evaluate("1+2")
     if value != "3":
         print(f"eval value {value!r} != '3'")
@@ -32,7 +48,7 @@ def main() -> int:
     else:
         print("exception should have raised")
         return 1
-    print(f"version={version} value={value}")
+    print(f"version={version} contract={contract} value={value}")
     if version != ABI_VERSION:
         return 1
     return 0

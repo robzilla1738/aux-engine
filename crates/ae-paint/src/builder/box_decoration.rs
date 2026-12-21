@@ -290,16 +290,15 @@ pub(super) fn emit_box(
                     slot,
                     images,
                     diagnostics,
+                    &mut clips,
                     items,
                 );
             } else {
                 diagnostics.unresolved_backgrounds += 1;
             }
-            let (img_rect, img_corners) = clip_box.unwrap_or((rect, corners));
             emit_background_image(
-                img_rect,
-                fragment.padding_origin(),
-                img_corners,
+                rect,
+                clip_box.map_or(corners, |(_, clip_corners)| clip_corners),
                 padding_box,
                 computed,
                 slot,
@@ -538,6 +537,8 @@ pub(super) fn emit_inline_box(
         corners.bottom_right = Radius { x: 0.0, y: 0.0 };
     }
     if has_bg {
+        // Inline backgrounds paint no images here, so the clip items a
+        // background could need are already applied through `corners`.
         emit_background(
             rect,
             corners,
@@ -545,6 +546,7 @@ pub(super) fn emit_inline_box(
             slot,
             images,
             &mut inline_diag,
+            &mut Vec::new(),
             items,
         );
     }
@@ -1469,9 +1471,9 @@ fn radius_shorthand(value: &PropertyValue) -> Result<[RadiusSpec; 4], ()> {
 /// Emits the background item for a box.
 ///
 /// Spec: CSS Backgrounds 3 §3.7 — the initial `background-clip` is `border-box`,
-/// so the background covers the border box, clipped by the corner radii. A
-/// non-default clip changes the painted area and is counted instead of
-/// overpainted.
+/// so the background covers the border box, clipped by the corner radii. The
+/// caller passes the already-resolved background painting area.
+#[allow(clippy::too_many_arguments)]
 fn emit_background(
     rect: BoxRect,
     corners: Corners,
@@ -1479,6 +1481,7 @@ fn emit_background(
     slot: NodeSlot,
     images: Option<&crate::display::ImagePaintStore>,
     diagnostics: &mut BuildDiagnostics,
+    clips: &mut Vec<ItemClip>,
     items: &mut Vec<DisplayItem>,
 ) {
     let rgba = match background_color(computed) {
@@ -1513,7 +1516,16 @@ fn emit_background(
         diagnostics.unresolved_images += 1;
         return;
     }
-    if emit_gradient_masked_background(rect, corners, computed, color, slot, diagnostics, items) {
+    if emit_gradient_masked_background(
+        rect,
+        corners,
+        computed,
+        color,
+        slot,
+        diagnostics,
+        clips,
+        items,
+    ) {
         return;
     }
     if corners.is_zero() {
@@ -2056,11 +2068,11 @@ pub(super) fn build_text_clip_background_layers(
         slot,
         images,
         diagnostics,
+        &mut clips,
         &mut items,
     );
     emit_background_image_inner(
         rect,
-        fragment.padding_origin(),
         corners,
         padding_box,
         computed,
@@ -2082,7 +2094,6 @@ pub(super) fn build_text_clip_background_layers(
 #[allow(clippy::too_many_arguments)]
 fn emit_background_image(
     rect: BoxRect,
-    origin: (f64, f64),
     corners: Corners,
     padding_box: BoxRect,
     computed: &ComputedStyle,
@@ -2094,7 +2105,6 @@ fn emit_background_image(
 ) {
     emit_background_image_inner(
         rect,
-        origin,
         corners,
         padding_box,
         computed,
@@ -2107,10 +2117,138 @@ fn emit_background_image(
     );
 }
 
+/// One `background-origin`/`background-clip` box keyword.
+///
+/// Spec: CSS Backgrounds and Borders 3 §3.7 (`background-origin`) and §3.8
+/// (`background-clip`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BackgroundBox {
+    Border,
+    Padding,
+    Content,
+}
+
+/// Reads the box keyword of one background layer, or `None` when unsupported.
+///
+/// `background-origin` and `background-clip` are per-layer lists like every
+/// other background longhand, so a shorter list repeats and an unsupported
+/// keyword makes only its own layer fall back to the diagnostic counter. `None`
+/// as the layer index selects the final layer, which is where the spec takes
+/// the box for a single-valued `background-color`.
+///
+/// Spec: CSS Backgrounds and Borders 3 §2.2 (comma-separated layers), §3.7, §3.8.
+fn background_box_keyword(
+    computed: &ComputedStyle,
+    property: &str,
+    layer: Option<usize>,
+    default: BackgroundBox,
+) -> Option<BackgroundBox> {
+    fn parse(keyword: &str) -> Option<BackgroundBox> {
+        // Spec: CSS Backgrounds and Borders 3 §3.8 — `text` paints inside the
+        // border box and masks to the element's own glyphs, which the text
+        // background path applies through the recorded glyph runs.
+        if keyword.eq_ignore_ascii_case("border-box") || keyword.eq_ignore_ascii_case("text") {
+            Some(BackgroundBox::Border)
+        } else if keyword.eq_ignore_ascii_case("padding-box") {
+            Some(BackgroundBox::Padding)
+        } else if keyword.eq_ignore_ascii_case("content-box") {
+            Some(BackgroundBox::Content)
+        } else {
+            None
+        }
+    }
+    let keyword = match computed.get(property) {
+        None => return Some(default),
+        Some(PropertyValue::Keyword(keyword)) => keyword.clone(),
+        Some(PropertyValue::Tokens(_)) => {
+            let slice = if let Some(layer_idx) = layer {
+                property_layer_slice(computed, property, layer_idx)?
+            } else {
+                let PropertyValue::Tokens(tokens) = computed.get(property)? else {
+                    return None;
+                };
+                split_top_level_commas(tokens).last().copied()?
+            };
+            let mut idents = slice.iter().filter_map(|token| match token {
+                ComponentValue::PreservedToken(Token::Whitespace | Token::Comma) => None,
+                ComponentValue::PreservedToken(Token::Ident(ident)) => Some(ident.as_str()),
+                _ => Some(""),
+            });
+            let first = idents.next()?;
+            if idents.next().is_some() {
+                return None;
+            }
+            first.to_owned()
+        }
+        Some(_) => return None,
+    };
+    parse(&keyword)
+}
+
+/// Resolves one background box keyword to its rectangle and shrunken corners.
+///
+/// The padding and content boxes inset the border box by the border and padding
+/// edges; a radius shrinks by the same insets and is clamped to the smaller box.
+///
+/// Spec: CSS Backgrounds and Borders 3 §3.7–§3.8 (the three boxes are the
+/// border, padding and content boxes of CSS Box Model §2).
+fn background_area(
+    box_kind: BackgroundBox,
+    rect: BoxRect,
+    corners: Corners,
+    padding_box: BoxRect,
+    content_box: BoxRect,
+) -> (BoxRect, Corners) {
+    let shrink = |target: BoxRect| {
+        if corners.is_zero() || target.is_empty() {
+            return (target, Corners::default());
+        }
+        let inset = Edges {
+            top: target.y0 - rect.y0,
+            right: rect.x1 - target.x1,
+            bottom: rect.y1 - target.y1,
+            left: target.x0 - rect.x0,
+        };
+        let corners =
+            shrink_corners_by_edges(corners, inset).normalize(target.width(), target.height());
+        (target, corners)
+    };
+    match box_kind {
+        BackgroundBox::Border => (rect, corners),
+        BackgroundBox::Padding => shrink(padding_box),
+        BackgroundBox::Content => shrink(content_box),
+    }
+}
+
+/// Content box of `rect`, resolved from the padding longhands.
+///
+/// Spec: CSS Box Model §2.1 (content box), CSS Backgrounds 3 §3.8.
+fn content_box_of(
+    computed: &ComputedStyle,
+    rect: BoxRect,
+    padding_box: BoxRect,
+    ctx: &ValueContext,
+) -> BoxRect {
+    let pct_ctx = ValueContext {
+        percentage_basis: Some(rect.width()),
+        ..*ctx
+    };
+    let pad = |prop: &str| match computed.get(prop) {
+        Some(PropertyValue::LengthPercentage(lp)) => lp.resolve(&pct_ctx).unwrap_or(0.0).max(0.0),
+        Some(PropertyValue::Percentage(p)) => (rect.width() * p / 100.0).max(0.0),
+        _ => 0.0,
+    };
+    padding_box.inset(Edges {
+        top: pad("padding-top"),
+        right: pad("padding-right"),
+        bottom: pad("padding-bottom"),
+        left: pad("padding-left"),
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_background_image_inner(
     rect: BoxRect,
-    origin: (f64, f64),
     corners: Corners,
     padding_box: BoxRect,
     computed: &ComputedStyle,
@@ -2127,14 +2265,42 @@ fn emit_background_image_inner(
     let layers = split_top_level_commas(tokens);
     let ctx = gradient::gradient_value_context(computed);
     let current = computed.current_color();
-    let grad_box = if padding_box.is_empty() {
+    let padding_box = if padding_box.is_empty() {
         rect
     } else {
         padding_box
     };
+    let content_box = content_box_of(computed, rect, padding_box, &ctx);
 
     // Spec: CSS Backgrounds 3 §3.2 — layer 0 is topmost; paint from bottom to top.
     for (layer_idx, layer) in layers.iter().enumerate().rev() {
+        // Spec: CSS Backgrounds and Borders 3 §3.7 (positioning area defaults to
+        // the padding box) and §3.8 (painting area defaults to the border box).
+        let Some(origin_kind) = background_box_keyword(
+            computed,
+            "background-origin",
+            Some(layer_idx),
+            BackgroundBox::Padding,
+        ) else {
+            diagnostics.unresolved_images += 1;
+            continue;
+        };
+        let Some(clip_kind) = background_box_keyword(
+            computed,
+            "background-clip",
+            Some(layer_idx),
+            BackgroundBox::Border,
+        ) else {
+            diagnostics.unresolved_images += 1;
+            continue;
+        };
+        let (pos_box, pos_corners) =
+            background_area(origin_kind, rect, corners, padding_box, content_box);
+        let (clip_box, clip_corners) =
+            background_area(clip_kind, rect, corners, padding_box, content_box);
+        if pos_box.is_empty() || clip_box.is_empty() {
+            continue;
+        }
         if gradient::layer_has_url(layer) {
             let Some(url) = first_url(layer) else {
                 if images.is_some() {
@@ -2145,10 +2311,9 @@ fn emit_background_image_inner(
             emit_url_background_layer(
                 &url,
                 layer_idx,
-                rect,
-                origin,
-                corners,
-                padding_box,
+                pos_box,
+                clip_box,
+                clip_corners,
                 computed,
                 &ctx,
                 slot,
@@ -2159,10 +2324,7 @@ fn emit_background_image_inner(
             );
             continue;
         }
-        if grad_box.is_empty() {
-            continue;
-        }
-        match gradient::resolve_single_layer(layer, shorthand, grad_box, current, &ctx) {
+        match gradient::resolve_single_layer(layer, shorthand, pos_box, current, &ctx) {
             gradient::LayerResult::Skip => {}
             gradient::LayerResult::Unsupported => {
                 diagnostics.unresolved_images += 1;
@@ -2174,8 +2336,8 @@ fn emit_background_image_inner(
                 }
                 if let Some(mask_url) = mask_image_url(computed) {
                     if !emit_masked_gradient_layer(
-                        grad_box,
-                        corners,
+                        pos_box,
+                        pos_corners,
                         computed,
                         resolved,
                         &mask_url,
@@ -2188,7 +2350,17 @@ fn emit_background_image_inner(
                     }
                     continue;
                 }
-                emit_gradient_layers(corners, grad_box, vec![resolved], slot, diagnostics, items);
+                emit_gradient_layers(
+                    pos_box,
+                    pos_corners,
+                    clip_box,
+                    clip_corners,
+                    vec![resolved],
+                    slot,
+                    diagnostics,
+                    clips,
+                    items,
+                );
             }
         }
     }
@@ -2288,13 +2460,107 @@ fn resolve_bg_len_pct(comp: &ComponentValue, basis: f64, ctx: &ValueContext) -> 
     }
 }
 
+/// Intrinsic (natural) size of one background image layer.
+///
+/// A `None` axis means the image has no intrinsic dimension there, which the
+/// `auto` sizing keyword resolves with the intrinsic ratio, or to the
+/// background positioning area when there is no ratio either.
+///
+/// Spec: CSS Images 3 §4.3.1 (intrinsic dimensions and ratio),
+/// CSS Backgrounds and Borders 3 §3.9.
+#[derive(Clone, Copy, Default)]
+struct BackgroundIntrinsic {
+    width: Option<f64>,
+    height: Option<f64>,
+    /// Authored intrinsic ratio (`viewBox` for SVG).
+    ratio: Option<f64>,
+}
+
+impl BackgroundIntrinsic {
+    /// Intrinsic ratio.
+    ///
+    /// Authored dimensions win over the authored ratio: an SVG with a `viewBox`
+    /// and explicit `width`/`height` intrinsic sizes to those dimensions, and
+    /// the `viewBox` only supplies the ratio when a dimension is missing.
+    ///
+    /// Spec: SVG 2 §7.2 (intrinsic dimensions), CSS Images 3 §4.3.1.
+    fn ratio(self) -> Option<f64> {
+        if let (Some(w), Some(h)) = (self.width, self.height)
+            && w > 0.0
+            && h > 0.0
+        {
+            return Some(w / h);
+        }
+        self.ratio.filter(|r| r.is_finite() && *r > 0.0)
+    }
+
+    /// Resolves `auto` axes and ratios for `background-size`.
+    ///
+    /// `auto` uses the natural dimension; a missing dimension uses the
+    /// intrinsic ratio, and only an image with neither falls back to the
+    /// positioning area — so an SVG with only a percentage width fills the area
+    /// height instead of the decoded fallback bitmap.
+    ///
+    /// Spec: CSS Backgrounds and Borders 3 §3.9.
+    fn size(self, specified: (Option<f64>, Option<f64>), area_w: f64, area_h: f64) -> (f64, f64) {
+        let ratio = self.ratio();
+        let (width, height) = match (specified.0, specified.1) {
+            (Some(width), Some(height)) => (width, height),
+            // The specified axis and the intrinsic ratio decide the other one;
+            // only a ratio-less image falls back to its dimension, then the area.
+            (Some(width), None) => (
+                width,
+                ratio.map_or_else(|| self.height.unwrap_or(area_h), |ratio| width / ratio),
+            ),
+            (None, Some(height)) => (
+                ratio.map_or_else(|| self.width.unwrap_or(area_w), |ratio| height * ratio),
+                height,
+            ),
+            (None, None) => {
+                let height = self
+                    .height
+                    .or_else(|| ratio.and_then(|ratio| self.width.map(|width| width / ratio)))
+                    .unwrap_or(area_h);
+                let width = self
+                    .width
+                    .or_else(|| ratio.map(|ratio| height * ratio))
+                    .unwrap_or(area_w);
+                (width, height)
+            }
+        };
+        (width.max(0.0), height.max(0.0))
+    }
+
+    /// `cover` size: the smallest ratio-preserving rect that covers the area.
+    ///
+    /// Spec: CSS Backgrounds and Borders 3 §3.9 (`cover`).
+    fn cover(area_w: f64, area_h: f64, ratio: Option<f64>) -> (f64, f64) {
+        let Some(ratio) = ratio else {
+            return (area_w, area_h);
+        };
+        let width = (area_w).max(area_h * ratio);
+        (width, width / ratio)
+    }
+
+    /// `contain` size: the largest ratio-preserving rect inside the area.
+    ///
+    /// Spec: CSS Backgrounds and Borders 3 §3.9 (`contain`).
+    fn contain(area_w: f64, area_h: f64, ratio: Option<f64>) -> (f64, f64) {
+        let Some(ratio) = ratio else {
+            return (area_w, area_h);
+        };
+        let width = (area_w).min(area_h * ratio);
+        (width, width / ratio)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn background_layer_size(
     computed: &ComputedStyle,
     layer_idx: usize,
     area_w: f64,
     area_h: f64,
-    img_w: f64,
-    img_h: f64,
+    intrinsic: BackgroundIntrinsic,
     ctx: &ValueContext,
 ) -> Option<(f64, f64)> {
     let parse_axis = |comp: &ComponentValue, basis: f64| -> Option<Option<f64>> {
@@ -2305,23 +2571,24 @@ fn background_layer_size(
         }
         resolve_bg_len_pct(comp, basis, ctx).map(|px| Some(px.max(0.0)))
     };
-    let cover_size = || {
-        let scale = (area_w / img_w).max(area_h / img_h);
-        (img_w * scale, img_h * scale)
-    };
-    let contain_size = || {
-        let scale = (area_w / img_w).min(area_h / img_h);
-        (img_w * scale, img_h * scale)
-    };
+    let auto_size = || intrinsic.size((None, None), area_w, area_h);
     match computed.get("background-size") {
-        None => Some((img_w, img_h)),
+        None => Some(auto_size()),
         Some(PropertyValue::Keyword(kw)) => {
             if kw.eq_ignore_ascii_case("auto") {
-                Some((img_w, img_h))
+                Some(auto_size())
             } else if kw.eq_ignore_ascii_case("cover") {
-                Some(cover_size())
+                Some(BackgroundIntrinsic::cover(
+                    area_w,
+                    area_h,
+                    intrinsic.ratio(),
+                ))
             } else if kw.eq_ignore_ascii_case("contain") {
-                Some(contain_size())
+                Some(BackgroundIntrinsic::contain(
+                    area_w,
+                    area_h,
+                    intrinsic.ratio(),
+                ))
             } else {
                 None
             }
@@ -2332,7 +2599,7 @@ fn background_layer_size(
         // lengths, and bare `0` as typed `PropertyValue` variants rather than `Tokens`.
         Some(PropertyValue::Percentage(pct)) => {
             let w = (area_w * *pct / 100.0).max(0.0);
-            Some((w, (w * img_h / img_w).max(0.0)))
+            Some(intrinsic.size((Some(w), None), area_w, area_h))
         }
         Some(PropertyValue::LengthPercentage(lp)) => {
             let context = ValueContext {
@@ -2340,7 +2607,7 @@ fn background_layer_size(
                 ..*ctx
             };
             let w = lp.resolve(&context)?.max(0.0);
-            Some((w, (w * img_h / img_w).max(0.0)))
+            Some(intrinsic.size((Some(w), None), area_w, area_h))
         }
         Some(PropertyValue::Number(value)) if *value == 0.0 => Some((0.0, 0.0)),
         Some(PropertyValue::Tokens(_)) => {
@@ -2350,29 +2617,33 @@ fn background_layer_size(
                 .filter(|t| !matches!(t, ComponentValue::PreservedToken(Token::Whitespace)))
                 .collect();
             match comps.as_slice() {
-                [] => Some((img_w, img_h)),
+                [] => Some(auto_size()),
                 [ComponentValue::PreservedToken(Token::Ident(kw))] => {
                     if kw.eq_ignore_ascii_case("auto") {
-                        Some((img_w, img_h))
+                        Some(auto_size())
                     } else if kw.eq_ignore_ascii_case("cover") {
-                        Some(cover_size())
+                        Some(BackgroundIntrinsic::cover(
+                            area_w,
+                            area_h,
+                            intrinsic.ratio(),
+                        ))
                     } else if kw.eq_ignore_ascii_case("contain") {
-                        Some(contain_size())
+                        Some(BackgroundIntrinsic::contain(
+                            area_w,
+                            area_h,
+                            intrinsic.ratio(),
+                        ))
                     } else {
                         None
                     }
                 }
-                [single] => match parse_axis(single, area_w)? {
-                    None => Some((img_w, img_h)),
-                    Some(w) => Some((w, (w * img_h / img_w).max(0.0))),
-                },
+                [single] => {
+                    let w = parse_axis(single, area_w)?;
+                    Some(intrinsic.size((w, None), area_w, area_h))
+                }
                 [first, second] => {
-                    match (parse_axis(first, area_w)?, parse_axis(second, area_h)?) {
-                        (None, None) => Some((img_w, img_h)),
-                        (Some(w), None) => Some((w, (w * img_h / img_w).max(0.0))),
-                        (None, Some(h)) => Some(((h * img_w / img_h).max(0.0), h)),
-                        (Some(w), Some(h)) => Some((w, h)),
-                    }
+                    let specified = (parse_axis(first, area_w)?, parse_axis(second, area_h)?);
+                    Some(intrinsic.size(specified, area_w, area_h))
                 }
                 _ => None,
             }
@@ -2569,10 +2840,9 @@ fn resolve_position_property(
 fn emit_url_background_layer(
     url: &str,
     layer_idx: usize,
-    rect: BoxRect,
-    origin: (f64, f64),
-    corners: Corners,
-    padding_box: BoxRect,
+    pos_area: BoxRect,
+    clip_box: BoxRect,
+    clip_corners: Corners,
     computed: &ComputedStyle,
     ctx: &ValueContext,
     slot: NodeSlot,
@@ -2604,22 +2874,26 @@ fn emit_url_background_layer(
         diagnostics.unresolved_images += 1;
         return;
     };
-    let pos_area = if padding_box.is_empty() {
-        rect
-    } else {
-        padding_box
-    };
     let area_w = pos_area.width().max(0.0);
     let area_h = pos_area.height().max(0.0);
-    let Some((tile_w, tile_h)) = background_layer_size(
-        computed,
-        layer_idx,
-        area_w,
-        area_h,
-        f64::from(image.width),
-        f64::from(image.height),
-        ctx,
-    ) else {
+    // A bitmap's intrinsic size is its pixel size; an asset with an authored
+    // intrinsic size (SVG) or with no intrinsic axis overrides it.
+    // Spec: CSS Images 3 §4.3.1.
+    let intrinsic = store.natural.get(&key).map_or(
+        BackgroundIntrinsic {
+            width: Some(f64::from(image.width)),
+            height: Some(f64::from(image.height)),
+            ratio: None,
+        },
+        |(width, height, ratio)| BackgroundIntrinsic {
+            width: *width,
+            height: *height,
+            ratio: *ratio,
+        },
+    );
+    let Some((tile_w, tile_h)) =
+        background_layer_size(computed, layer_idx, area_w, area_h, intrinsic, ctx)
+    else {
         diagnostics.unresolved_images += 1;
         return;
     };
@@ -2632,23 +2906,16 @@ fn emit_url_background_layer(
         diagnostics.unresolved_images += 1;
         return;
     };
-    let Some(clip_area) = rect.raster() else {
+    let Some(clip_area) = clip_box.raster() else {
         diagnostics.invalid_rects += 1;
         return;
     };
     if clip_area.x1 <= clip_area.x0 || clip_area.y1 <= clip_area.y0 {
         return;
     }
-    let tile_origin_x = if padding_box.is_empty() {
-        rect.x0
-    } else {
-        origin.0
-    };
-    let tile_origin_y = if padding_box.is_empty() {
-        rect.y0
-    } else {
-        origin.1
-    };
+    // Spec: CSS Backgrounds and Borders 3 §3.7 — positions and repeated tiles
+    // are measured from the background positioning area's own top-left corner.
+    let (tile_origin_x, tile_origin_y) = (pos_area.x0, pos_area.y0);
     let tile = Rect {
         x0: (tile_origin_x + pos_x) as f32,
         y0: (tile_origin_y + pos_y) as f32,
@@ -2744,27 +3011,32 @@ fn emit_url_background_layer(
                 || tile.y0 < clip_area.y0
                 || tile.x1 > clip_area.x1
                 || tile.y1 > clip_area.y1);
-        if !corners.is_zero() || overflows {
+        if !clip_corners.is_zero() || overflows || clip_box != pos_area {
             clips.push(ItemClip {
-                shape: clip_shape_for_corners(clip_area, corners),
+                shape: clip_shape_for_corners(clip_area, clip_corners),
                 items: start..items.len(),
             });
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_gradient_layers(
-    corners: Corners,
     box_rect: BoxRect,
+    corners: Corners,
+    clip_rect: BoxRect,
+    clip_corners: Corners,
     layers: Vec<gradient::ResolvedGradient>,
     slot: NodeSlot,
     diagnostics: &mut BuildDiagnostics,
+    clips: &mut Vec<ItemClip>,
     items: &mut Vec<DisplayItem>,
 ) {
     let Some(area) = box_rect.raster() else {
         diagnostics.invalid_rects += 1;
         return;
     };
+    let start = items.len();
     let shape_path = if corners.is_zero() {
         None
     } else {
@@ -2858,6 +3130,19 @@ fn emit_gradient_layers(
             }
         }
     }
+    // Spec: CSS Backgrounds and Borders 3 §3.8 — a layer paints inside its
+    // background painting area (`background-clip`), which defaults to the
+    // border box and can be the padding or content box. A shape that already
+    // follows the painting area needs no second clip.
+    if items.len() > start
+        && (box_rect != clip_rect || clip_corners != corners)
+        && let Some(clip_area) = clip_rect.raster()
+    {
+        clips.push(ItemClip {
+            shape: clip_shape_for_corners(clip_area, clip_corners),
+            items: start..items.len(),
+        });
+    }
 }
 
 fn gradient_box_supported_inner(computed: &ComputedStyle, allow_text_clip: bool) -> bool {
@@ -2926,6 +3211,7 @@ fn gradient_box_supported_inner(computed: &ComputedStyle, allow_text_clip: bool)
 /// Paints a `background-color` modulated by a gradient `mask-image` when
 /// CSS Masking 1 §7.4 applies. Returns `true` when a gradient mask handled
 /// (or skipped as unsupported) painting so solid unmasked fallback does not run.
+#[allow(clippy::too_many_arguments)]
 fn emit_gradient_masked_background(
     rect: BoxRect,
     corners: Corners,
@@ -2933,6 +3219,7 @@ fn emit_gradient_masked_background(
     base: LinearColor,
     slot: NodeSlot,
     diagnostics: &mut BuildDiagnostics,
+    clips: &mut Vec<ItemClip>,
     items: &mut Vec<DisplayItem>,
 ) -> bool {
     let gradient::BackgroundGradients::Layers(mut layers) =
@@ -2979,7 +3266,17 @@ fn emit_gradient_masked_background(
             }
         }
     }
-    emit_gradient_layers(corners, rect, layers, slot, diagnostics, items);
+    emit_gradient_layers(
+        rect,
+        corners,
+        rect,
+        corners,
+        layers,
+        slot,
+        diagnostics,
+        clips,
+        items,
+    );
     true
 }
 
@@ -6612,7 +6909,12 @@ mod tests {
             "background-position".to_owned(),
             value("background-position", "50%"),
         );
-        let (w, h) = background_layer_size(&pct_size, 0, 150.0, 25.0, 176.0, 880.0, &ctx)
+        let natural = BackgroundIntrinsic {
+            width: Some(176.0),
+            height: Some(880.0),
+            ratio: None,
+        };
+        let (w, h) = background_layer_size(&pct_size, 0, 150.0, 25.0, natural, &ctx)
             .ok_or_else(|| "expected background-size: 100% to resolve".to_owned())?;
         assert!((w - 150.0).abs() < 1e-6);
         assert!((h - 750.0).abs() < 1e-6);
@@ -6631,7 +6933,18 @@ mod tests {
             value("background-position", "0"),
         );
         assert_eq!(
-            background_layer_size(&zero_style, 0, 100.0, 50.0, 200.0, 100.0, &ctx),
+            background_layer_size(
+                &zero_style,
+                0,
+                100.0,
+                50.0,
+                BackgroundIntrinsic {
+                    width: Some(200.0),
+                    height: Some(100.0),
+                    ratio: None,
+                },
+                &ctx,
+            ),
             Some((0.0, 0.0))
         );
         assert_eq!(
@@ -6639,6 +6952,57 @@ mod tests {
             Some((0.0, 20.0))
         );
         Ok(())
+    }
+
+    #[test]
+    fn auto_background_size_falls_back_to_the_area_without_intrinsic_axes() {
+        // Spec: CSS Backgrounds 3 §3.9 — `auto` uses the intrinsic dimension,
+        // and a missing intrinsic dimension (or a missing intrinsic ratio)
+        // resolves to the background positioning area instead of the decoded
+        // fallback bitmap. An SVG with only a percentage width therefore fills
+        // the area height.
+        let ctx = ValueContext::default();
+        let no_intrinsic = BackgroundIntrinsic::default();
+        let assert_size = |style: &ComputedStyle, expected: (f64, f64)| {
+            let got = background_layer_size(style, 0, 128.0, 384.0, no_intrinsic, &ctx)
+                .unwrap_or((f64::NAN, f64::NAN));
+            assert!(
+                (got.0 - expected.0).abs() < 1e-6 && (got.1 - expected.1).abs() < 1e-6,
+                "got {got:?}, expected {expected:?}"
+            );
+        };
+        let style = |text: &str| {
+            let mut style = ComputedStyle::default();
+            style
+                .properties
+                .insert("background-size".to_owned(), value("background-size", text));
+            style
+        };
+
+        assert_size(&style("auto"), (128.0, 384.0));
+        assert_size(&style("16px auto"), (16.0, 384.0));
+        assert_size(&style("auto 40px"), (128.0, 40.0));
+        assert_size(&style("cover"), (128.0, 384.0));
+        assert_size(&style("contain"), (128.0, 384.0));
+
+        // A known ratio still wins over the area fallback.
+        let ratio = BackgroundIntrinsic {
+            width: Some(1.0),
+            height: Some(2.0),
+            ratio: None,
+        };
+        let got = background_layer_size(&style("16px auto"), 0, 128.0, 384.0, ratio, &ctx)
+            .unwrap_or((f64::NAN, f64::NAN));
+        assert!(
+            (got.0 - 16.0).abs() < 1e-6 && (got.1 - 32.0).abs() < 1e-6,
+            "{got:?}"
+        );
+        let got = background_layer_size(&style("auto"), 0, 128.0, 384.0, ratio, &ctx)
+            .unwrap_or((f64::NAN, f64::NAN));
+        assert!(
+            (got.0 - 1.0).abs() < 1e-6 && (got.1 - 2.0).abs() < 1e-6,
+            "{got:?}"
+        );
     }
 
     #[test]

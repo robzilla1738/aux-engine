@@ -82,6 +82,34 @@ impl Trace {
         })
     }
 
+    /// A trace that only counts, for callers that have no file to write.
+    ///
+    /// Writes to a per-process sink so the counters stay meaningful in tests and
+    /// in shutdown paths that run outside a measurement.
+    ///
+    /// # Panics
+    /// Panics when even `/dev/null` cannot be opened.
+    #[must_use]
+    #[allow(clippy::unwrap_used)]
+    pub fn sink() -> Self {
+        let path =
+            std::env::temp_dir().join(format!("ae-kernel-trace-sink-{}.jsonl", std::process::id()));
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .or_else(|_| File::create(&path))
+            .unwrap_or_else(|_| File::create("/dev/null").unwrap());
+        Self {
+            file,
+            base: Instant::now(),
+            seq: 0,
+            node: "P",
+            host: "headless",
+            counters: Counters::default(),
+        }
+    }
+
     /// Counters so far.
     #[must_use]
     pub const fn counters(&self) -> Counters {

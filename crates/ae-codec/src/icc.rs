@@ -440,9 +440,9 @@ fn multiply_3x3_vector(matrix: [[f64; 3]; 3], vector: [f64; 3]) -> [f64; 3] {
 /// Extracts the embedded color profile of an image, if it has one.
 ///
 /// PNG profiles come from `iCCP`; JPEG profiles are reassembled from the APP2
-/// `ICC_PROFILE` chunks that precede the first scan. GIF has no profile
-/// container. WebP `ICCP` chunks are not extracted yet, so a tagged WebP also
-/// returns `Ok(None)`. Untagged PNG and JPEG files return `Ok(None)`.
+/// `ICC_PROFILE` chunks that precede the first scan; WebP profiles come from
+/// the `ICCP` RIFF chunk. GIF, BMP, and ICO return `Ok(None)`. Untagged PNG,
+/// JPEG, and WebP files return `Ok(None)`.
 ///
 /// The profile bytes are the raw ICC profile (suitable for
 /// [`parse_icc_profile`]).
@@ -455,7 +455,12 @@ pub fn extract_icc_profile(bytes: &[u8]) -> Result<Option<Vec<u8>>, CodecError> 
     match crate::image::sniff(bytes) {
         Some(crate::image::Container::Png) => extract_png_profile(bytes),
         Some(crate::image::Container::Jpeg) => crate::jpeg::extract_icc_profile(bytes),
-        Some(crate::image::Container::Gif | crate::image::Container::Webp) => Ok(None),
+        Some(crate::image::Container::Webp) => crate::webp::extract_icc_profile(bytes),
+        Some(
+            crate::image::Container::Gif
+            | crate::image::Container::Bmp
+            | crate::image::Container::Ico,
+        ) => Ok(None),
         None => Err(CodecError::UnknownFormat),
     }
 }

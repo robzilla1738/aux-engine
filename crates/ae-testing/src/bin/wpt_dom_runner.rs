@@ -9,6 +9,7 @@
 //!
 //! Usage:
 //! `wpt_dom_runner --tests <dir-or-file> --out <json> [--filter <substring>] [--limit N]`
+//! `                [--fuel N]`
 //! `                [--baseline-out <json>]`
 //! `                [--baseline <json> --ratchet-out <json>]`
 //!
@@ -44,11 +45,13 @@ struct RunnerArgs {
     limit: Option<usize>,
     top_level_only: bool,
     testharness_only: bool,
+    fuel: Option<u64>,
     baseline_out: Option<PathBuf>,
     baseline: Option<PathBuf>,
     ratchet_out: Option<PathBuf>,
 }
 
+#[allow(clippy::too_many_lines)]
 fn parse_args(args: &[String]) -> Result<RunnerArgs, String> {
     let mut tests = None;
     let mut corpus_root = None;
@@ -57,6 +60,7 @@ fn parse_args(args: &[String]) -> Result<RunnerArgs, String> {
     let mut limit = None;
     let mut top_level_only = false;
     let mut testharness_only = false;
+    let mut fuel = None;
     let mut baseline_out = None;
     let mut baseline = None;
     let mut ratchet_out = None;
@@ -98,6 +102,15 @@ fn parse_args(args: &[String]) -> Result<RunnerArgs, String> {
             "--testharness-only" => {
                 testharness_only = true;
             }
+            "--fuel" => {
+                index += 1;
+                fuel = Some(
+                    args.get(index)
+                        .ok_or("missing --fuel value")?
+                        .parse::<u64>()
+                        .map_err(|_| "--fuel must be a non-negative integer")?,
+                );
+            }
             "--baseline-out" => {
                 index += 1;
                 baseline_out = Some(PathBuf::from(
@@ -137,6 +150,7 @@ fn parse_args(args: &[String]) -> Result<RunnerArgs, String> {
         limit,
         top_level_only,
         testharness_only,
+        fuel,
         baseline_out,
         baseline,
         ratchet_out,
@@ -161,6 +175,7 @@ fn execute() -> Result<(), String> {
         limit: parsed.limit,
         top_level_only: parsed.top_level_only,
         testharness_only: parsed.testharness_only,
+        fuel: parsed.fuel,
     })
     .map_err(|error| error.to_string())?;
     write_json(&parsed.out, &report_json(&report))?;

@@ -9,6 +9,12 @@ pub enum WorkerError {
     Closed,
     /// The service worker has not been activated.
     NotActivated,
+    /// The service worker was unregistered and is now redundant.
+    Redundant,
+    /// The worker lifecycle transition is not valid from its current state.
+    WrongState,
+    /// Structured clone rejected the value or transfer list.
+    DataClone,
     /// The client id is not connected.
     UnknownClient,
     /// The scope was empty or contained a NUL.
@@ -30,6 +36,9 @@ impl fmt::Display for WorkerError {
         let message = match self {
             Self::Closed => "worker channel is closed",
             Self::NotActivated => "service worker is not activated",
+            Self::Redundant => "service worker is redundant",
+            Self::WrongState => "service worker lifecycle transition is not allowed",
+            Self::DataClone => "structured clone rejected the message",
             Self::UnknownClient => "worker client was not found",
             Self::InvalidScope => "service worker scope is empty or contains NUL",
             Self::InvalidRequest => "worker request is empty or contains NUL",

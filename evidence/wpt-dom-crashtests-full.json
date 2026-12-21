@@ -1,0 +1,108 @@
+{
+  "directories": {
+    ".": {
+      "error": 2,
+      "fail": 0,
+      "files": 4,
+      "pass": 0,
+      "subtests": 2,
+      "unsupported": 0
+    }
+  },
+  "files": [
+    {
+      "counts": {
+        "ERROR": 1,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [],
+      "path": "adoptNode-reparenting.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "TypeError: Cannot read properties of null or undefined (reading 'createElementNS')",
+          "name": "<script #1 line 5>",
+          "status": "ERROR"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "append-child-recurse.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "appendChild-document.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 1,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [],
+      "path": "normalize-crash.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "TypeError: Value is not a function (undefined reading 'extend')",
+          "name": "<script #1 line 6>",
+          "status": "ERROR"
+        }
+      ]
+    }
+  ],
+  "filter": null,
+  "harness": "aux-engine/wpt-dom-testharness",
+  "limit": null,
+  "missing_apis": [],
+  "schema": 1,
+  "tests": ".corpora/wpt/dom/crashtests",
+  "totals": {
+    "error": 2,
+    "fail": 0,
+    "files_executed": 4,
+    "files_selected": 4,
+    "files_with_subtests": 2,
+    "pass": 0,
+    "skipped_by_extension": 0,
+    "subtests": 2,
+    "unresolved_unsupported": 0,
+    "unsupported": 0
+  }
+}

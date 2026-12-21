@@ -342,14 +342,30 @@ pub(super) fn unretargeted_elements_from_point_in(
     styles: &StyleMap,
     root: &Fragment,
     viewport: (f64, f64),
+    document: &Document,
     x: f64,
     y: f64,
 ) -> Vec<NodeSlot> {
     if !in_viewport(viewport, x, y) {
         return Vec::new();
     }
+    let root_font_px = root_font_size_px(document, styles, viewport);
+    let (scroll_x, scroll_y) = document.scroll_offset();
+    // Layout fragments stay in document coordinates; a viewport point reaches
+    // the scrolled content at (x + scroll_x, y + scroll_y).
+    let doc_x = x + f64::from(scroll_x);
+    let doc_y = y + f64::from(scroll_y);
     let mut hits = Vec::new();
-    visit(root, x, y, styles, &mut hits);
+    visit(
+        root,
+        styles,
+        viewport,
+        root_font_px,
+        Affine2D::IDENTITY,
+        doc_x,
+        doc_y,
+        &mut hits,
+    );
     hits.reverse();
     hits.dedup();
     hits
@@ -359,10 +375,11 @@ pub(super) fn unretargeted_element_from_point_in(
     styles: &StyleMap,
     root: &Fragment,
     viewport: (f64, f64),
+    document: &Document,
     x: f64,
     y: f64,
 ) -> Option<NodeSlot> {
-    unretargeted_elements_from_point_in(styles, root, viewport, x, y)
+    unretargeted_elements_from_point_in(styles, root, viewport, document, x, y)
         .first()
         .copied()
 }
@@ -375,7 +392,7 @@ pub(super) fn element_from_point_in(
     x: f64,
     y: f64,
 ) -> Result<Option<NodeSlot>, DomHostError> {
-    let hit = unretargeted_element_from_point_in(styles, root, viewport, x, y);
+    let hit = unretargeted_element_from_point_in(styles, root, viewport, document, x, y);
     // CSSOM View §5 and WHATWG DOM §2.9. A document hit must never
     // expose a node inside a shadow root, even if the root is open.
     hit.map(|node| document.retarget(node, document.root()))
@@ -391,7 +408,7 @@ pub(super) fn elements_from_point_in(
     x: f64,
     y: f64,
 ) -> Result<Vec<NodeSlot>, DomHostError> {
-    let hits = unretargeted_elements_from_point_in(styles, root, viewport, x, y);
+    let hits = unretargeted_elements_from_point_in(styles, root, viewport, document, x, y);
     let mut out = Vec::new();
     for hit in hits {
         let retargeted = document
@@ -1055,15 +1072,49 @@ impl DocumentView for FileDocumentView {
 
 /// Later fragments paint above earlier ones, so the last containing box wins.
 /// `::before` and `::after` boxes hit-test targeting their originating element.
-fn visit(fragment: &Fragment, x: f64, y: f64, styles: &StyleMap, hits: &mut Vec<NodeSlot>) {
+fn visit(
+    fragment: &Fragment,
+    styles: &StyleMap,
+    viewport: (f64, f64),
+    root_font_px: f64,
+    parent_affine: Affine2D,
+    x: f64,
+    y: f64,
+    hits: &mut Vec<NodeSlot>,
+) {
+    let own_affine = if let Some(node) = border_box(fragment) {
+        parent_affine.multiply(fragment_local_affine(
+            styles,
+            node,
+            fragment.rect,
+            viewport,
+            root_font_px,
+            None,
+        ))
+    } else {
+        parent_affine
+    };
     if let Some(node) = hit_box(fragment)
-        && contains(fragment.rect, x, y)
-        && !pointer_events_none_for_fragment(styles, node, fragment.box_pseudo)
+        && let Some(inverse) = own_affine.invert()
     {
-        hits.push(node);
+        let (lx, ly) = inverse.map_point(x, y);
+        if contains(fragment.rect, lx, ly)
+            && !pointer_events_none_for_fragment(styles, node, fragment.box_pseudo)
+        {
+            hits.push(node);
+        }
     }
     for child in &fragment.children {
-        visit(child, x, y, styles, hits);
+        visit(
+            child,
+            styles,
+            viewport,
+            root_font_px,
+            own_affine,
+            x,
+            y,
+            hits,
+        );
     }
 }
 
@@ -1640,6 +1691,25 @@ impl Affine2D {
             self.a * x + self.c * y + self.e,
             self.b * x + self.d * y + self.f,
         )
+    }
+
+    fn invert(self) -> Option<Self> {
+        let det = self.a * self.d - self.b * self.c;
+        if det.abs() < f64::EPSILON || !det.is_finite() {
+            return None;
+        }
+        let a = self.d / det;
+        let b = -self.b / det;
+        let c = -self.c / det;
+        let d = self.a / det;
+        Some(Self {
+            a,
+            b,
+            c,
+            d,
+            e: -(a * self.e + c * self.f),
+            f: -(b * self.e + d * self.f),
+        })
     }
 
     fn map_rect(self, rect: PhysicalRect) -> PhysicalRect {

@@ -16,10 +16,14 @@ use ae_net::security::{
     csp_source_allows, method_requires_preflight, parse_csp,
 };
 use ae_net::{HeaderName, HeaderValue, Headers};
-use ae_shell::{InteractiveBrowser, ProcessLauncher};
+use ae_shell::{InteractiveBrowser, ProcessLauncher, locate_renderer_binary};
 use ae_shell_headless::net_loader::{fetch_document_with, fetch_script};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+fn launcher() -> Result<ProcessLauncher, Box<dyn std::error::Error>> {
+    Ok(ProcessLauncher::SandboxedRenderer(locate_renderer_binary()?))
+}
 
 /// RFC 1952 gzip payload for:
 /// `<!doctype html><title>Compressed</title><body><p>Gzip decoded cleanly</p></body>`
@@ -184,7 +188,7 @@ fn local_redirect_chain_compression_chunked_mime_cancel_and_retry() -> TestResul
             width: 640,
             height: 400,
         },
-        ProcessLauncher::UnixSocketWorker,
+        launcher()?,
         "about:blank",
         "<!doctype html><body>init</body>",
     )?;
@@ -234,7 +238,7 @@ fn cookies_storage_cache_cors_credentials_csp_and_tab_cleanup() -> TestResult {
             width: 640,
             height: 400,
         },
-        ProcessLauncher::UnixSocketWorker,
+        launcher()?,
         "https://alpha.example/app",
         "<!doctype html><body>alpha</body>",
     )?;
@@ -243,7 +247,7 @@ fn cookies_storage_cache_cors_credentials_csp_and_tab_cleanup() -> TestResult {
             width: 640,
             height: 400,
         },
-        ProcessLauncher::UnixSocketWorker,
+        launcher()?,
         "https://beta.example/app",
         "<!doctype html><body>beta</body>",
     )?;

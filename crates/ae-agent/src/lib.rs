@@ -23,6 +23,7 @@
 //!   and 100% bit-identical session record/replay (`AgentSessionRunner`,
 //!   `SessionRecording`).
 
+mod action;
 mod fork;
 mod provenance;
 mod quiescence;
@@ -32,6 +33,10 @@ mod som;
 mod tree;
 mod webmcp;
 
+pub use action::{
+    ActionError, ActionFrame, ActionResult, AgentAction, PreparedAction, perform_action,
+    prepare_action,
+};
 pub use fork::{AgentStore, EphemeralFork};
 pub use provenance::{
     HiddenTextReason, NodeBounds, NodeProvenance, Rgba8, StyleProbe, TrustTier, ViewportRect,

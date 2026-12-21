@@ -19,6 +19,7 @@ mod host;
 mod objc;
 mod page_view;
 mod pages;
+mod second;
 mod shell;
 mod timing;
 
@@ -27,6 +28,9 @@ use rune::{AppSpec, Tx};
 use app::App;
 
 fn main() {
+    std::panic::set_hook(Box::new(|info| {
+        eprintln!("PANIC: {info}");
+    }));
     AppSpec {
         scenes: &[],
         poll: Some(poll),
@@ -46,7 +50,14 @@ fn die(message: &str) -> ! {
 }
 
 fn poll(state: &mut App, _dt: f64, tx: &mut Tx) -> bool {
+    let trace = std::env::var_os("AUX_RUNE_TRACE").is_some();
+    if trace {
+        eprintln!("  poll enter");
+    }
     let dirty = state.pump(tx);
+    if trace {
+        eprintln!("  poll exit");
+    }
     if state.driver_finished() {
         after_finish(state, tx);
         return dirty;
@@ -69,11 +80,12 @@ fn after_finish(state: &mut App, tx: &mut Tx) {
         state.start_afterwards();
         write_evidence(state);
         if std::env::var_os("AUX_RUNE_TRACE").is_some() {
-            let tab = state.shell().active();
+            let shell = state.shell();
+            let tab = shell.active();
             eprintln!(
                 "  ax-ready: active={:?} handles={} view_a11y={:?}",
                 tab,
-                tab.and_then(|tab| state.shell().pane(tab))
+                tab.and_then(|tab| shell.pane(tab))
                     .map_or(0, |pane| pane.a11y().len()),
                 tab.map(|tab| state.a11y_children(tab))
             );

@@ -872,6 +872,33 @@ impl Store {
         )))
     }
 
+    /// Create host-owned 32-bit shared linear memory in this store.
+    ///
+    /// A shared memory requires a declared maximum. The image length and
+    /// `maximum` are page counts in the 32-bit index space.
+    ///
+    /// # Errors
+    /// The image is not page-aligned, the declared maximum is below the
+    /// image's page count, or the maximum exceeds the 32-bit page bound.
+    pub fn new_shared_memory(&self, bytes: Vec<u8>, maximum: u32) -> Result<SharedMemory, Error> {
+        if !bytes.len().is_multiple_of(65_536) {
+            return Err(Error::invalid("memory maximum"));
+        }
+        let pages = u64::try_from(bytes.len() / 65_536).map_err(|_| Error::resource("memory"))?;
+        let maximum = u64::from(maximum);
+        if pages > maximum || maximum > MAX_I32_PAGES {
+            return Err(Error::invalid("memory maximum"));
+        }
+        Ok(SharedMemory::new(LinearMemory::new(
+            bytes,
+            pages,
+            Some(maximum),
+            false,
+            true,
+            65_536,
+        )))
+    }
+
     /// Create host-owned 64-bit linear memory in this store.
     ///
     /// The memory uses the memory64 index type: 64-bit addresses and page
@@ -902,6 +929,35 @@ impl Store {
             maximum,
             true,
             false,
+            crate::memory64::MEMORY64_PAGE_SIZE,
+        )))
+    }
+
+    /// Create host-owned 64-bit shared linear memory in this store.
+    ///
+    /// A shared memory requires a declared maximum. The image length and
+    /// `maximum` are page counts in the 64-bit index space.
+    ///
+    /// # Errors
+    /// The image is not page-aligned, the declared maximum is below the
+    /// image's page count, or the maximum exceeds the 64-bit page bound.
+    pub fn new_shared_memory64(&self, bytes: Vec<u8>, maximum: u64) -> Result<SharedMemory, Error> {
+        let pagesize = usize::try_from(crate::memory64::MEMORY64_PAGE_SIZE)
+            .map_err(|_| Error::invalid("memory maximum"))?;
+        if !bytes.len().is_multiple_of(pagesize) {
+            return Err(Error::invalid("memory maximum"));
+        }
+        let pages = u64::try_from(bytes.len() / pagesize).map_err(|_| Error::resource("memory"))?;
+        let bound = crate::types::max_pages(true, crate::memory64::MEMORY64_PAGE_SIZE);
+        if pages > maximum || maximum > bound {
+            return Err(Error::invalid("memory maximum"));
+        }
+        Ok(SharedMemory::new(LinearMemory::new(
+            bytes,
+            pages,
+            Some(maximum),
+            true,
+            true,
             crate::memory64::MEMORY64_PAGE_SIZE,
         )))
     }
@@ -4611,9 +4667,11 @@ impl StoreInner {
     }
 
     /// Atomic memory accesses execute with the same single-agent semantics
-    /// as their plain counterparts plus read-modify-write composition: one
-    /// agent's operations are indivisible because no other agent can observe
-    /// the store between the load and the store.
+    /// as their plain counterparts plus read-modify-write composition: each
+    /// read-modify-write reads, modifies, and writes under one memory-core
+    /// lock, so other agents never observe the intermediate value. They are
+    /// valid on shared and unshared memories; alignment traps when the
+    /// effective address is not a multiple of the access size.
     /// Spec: WebAssembly threads proposal (atomic execution).
     #[allow(clippy::cast_possible_truncation)]
     fn atomic_memory_op(
@@ -4713,10 +4771,11 @@ impl StoreInner {
 
     /// `memory.atomic.wait32/64`: returns 1 when the memory value differs
     /// from the expected operand, 2 when the timeout expires before any
-    /// notify, and 0 when woken by a notify. One agent cannot be woken by
-    /// another inside this runtime, so a matching wait with a finite timeout
-    /// expires and an infinite timeout suspends forever — which is the exact
-    /// semantics an embedder observes with no notifying agent.
+    /// notify, and 0 when woken by a notify. A matching wait suspends this
+    /// agent until another agent notifies the same effective address or the
+    /// finite timeout elapses; wait traps on unshared memory.
+    ///
+    /// Spec: WebAssembly threads proposal (wait and notify operators).
     fn atomic_wait(
         &mut self,
         env: usize,
@@ -4757,9 +4816,12 @@ impl StoreInner {
         Ok(())
     }
 
-    /// `memory.atomic.notify`: returns the count of woken waiters. One agent
-    /// never has waiters inside this runtime, so the count is zero whenever
-    /// the addressed memory location exists.
+    /// `memory.atomic.notify`: marks up to `count` waiters at the effective
+    /// address in FIFO order and returns how many were marked. It is allowed
+    /// on shared and unshared memory; an unshared memory has no waiters from
+    /// wasm, so the count is zero.
+    ///
+    /// Spec: WebAssembly threads proposal (notify operator).
     fn atomic_notify(
         &mut self,
         env: usize,

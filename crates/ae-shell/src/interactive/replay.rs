@@ -188,7 +188,7 @@ pub struct InteractionDigest {
 pub struct InteractionTrace {
     /// Surface description (`macos`, `wayland`, `headless`, `offscreen-gpu`).
     pub surface: String,
-    /// Renderer launcher kind (`sandboxed-renderer` or `unix-socket-worker`).
+    /// Renderer launcher kind (`sandboxed-renderer`).
     pub launcher: &'static str,
     /// Recorded interaction steps in execution order.
     pub steps: Vec<InteractionStep>,
@@ -683,20 +683,31 @@ mod tests {
     use super::{HitTargetSummary, replay_canonical_journey};
     use crate::ProcessLauncher;
 
+    /// Real renderer beside the test binary: the journey reads and types in the
+    /// child, which the in-process stub does not implement.
+    fn launcher() -> ProcessLauncher {
+        let renderer = std::env::current_exe()
+            .ok()
+            .and_then(|exe| {
+                exe.parent()
+                    .and_then(std::path::Path::parent)
+                    .map(|debug| debug.join("ae-renderer"))
+            })
+            .unwrap_or_else(|| std::path::PathBuf::from("target/debug/ae-renderer"));
+        ProcessLauncher::SandboxedRenderer(renderer)
+    }
+
     #[test]
     fn canonical_interaction_replays_identically_across_macos_wayland_and_headless()
     -> Result<(), String> {
-        let macos = replay_canonical_journey(
-            HostSurface::MacOS { layer_id: 7 },
-            ProcessLauncher::UnixSocketWorker,
-        )
-        .map_err(|err| err.to_string())?;
+        let macos = replay_canonical_journey(HostSurface::MacOS { layer_id: 7 }, launcher())
+            .map_err(|err| err.to_string())?;
         let wayland = replay_canonical_journey(
             HostSurface::Wayland {
                 display: Some("wayland-0".to_owned()),
                 surface_id: 11,
             },
-            ProcessLauncher::UnixSocketWorker,
+            launcher(),
         )
         .map_err(|err| err.to_string())?;
         let headless = replay_canonical_journey(
@@ -704,7 +715,7 @@ mod tests {
                 width: 1024,
                 height: 768,
             },
-            ProcessLauncher::UnixSocketWorker,
+            launcher(),
         )
         .map_err(|err| err.to_string())?;
 

@@ -42,10 +42,10 @@ use ae_base::{CapabilityToken, ProcessId, SiteKey, StoragePartitionId};
 pub const PROTOCOL_LEGACY_VERSION: u16 = 1;
 
 /// Lowest protocol version this revision can speak.
-pub const PROTOCOL_MIN_VERSION: u16 = 2;
+pub const PROTOCOL_MIN_VERSION: u16 = 3;
 
 /// Highest protocol version this revision can speak.
-pub const PROTOCOL_MAX_VERSION: u16 = 2;
+pub const PROTOCOL_MAX_VERSION: u16 = 3;
 
 /// Version written into every outbound frame header.
 pub const PROTOCOL_VERSION: u16 = PROTOCOL_MAX_VERSION;
@@ -415,6 +415,8 @@ pub enum KernelToRenderer {
         nav: NavId,
         /// Cancellable task id.
         task: TaskId,
+        /// Request this answer will name.
+        request: u64,
         /// Document URL, absolute.
         url: String,
         /// Document markup.
@@ -442,6 +444,8 @@ pub enum KernelToRenderer {
     Scroll {
         /// Target view.
         view: ViewId,
+        /// Request this answer will name.
+        request: u64,
         /// Absolute scroll offset in CSS pixels.
         x: i32,
         /// Absolute scroll offset in CSS pixels.
@@ -481,6 +485,8 @@ pub enum KernelToRenderer {
         nav: NavId,
         /// Cancellable task id.
         task: TaskId,
+        /// Request this answer will name.
+        request: u64,
         /// Source text.
         expr: String,
     },
@@ -490,6 +496,8 @@ pub enum KernelToRenderer {
         view: ViewId,
         /// Generation of the document the caller believes is current.
         nav: NavId,
+        /// Request this answer will name.
+        request: u64,
         /// Horizontal position.
         x: f32,
         /// Vertical position.
@@ -501,6 +509,8 @@ pub enum KernelToRenderer {
         view: ViewId,
         /// Generation of the document the caller believes is current.
         nav: NavId,
+        /// Request this answer will name.
+        request: u64,
     },
     /// Returns the page's rendered text.
     VisibleText {
@@ -508,6 +518,8 @@ pub enum KernelToRenderer {
         view: ViewId,
         /// Generation of the document the caller believes is current.
         nav: NavId,
+        /// Request this answer will name.
+        request: u64,
     },
     /// Dispatches a pointer event.
     Pointer {
@@ -515,6 +527,8 @@ pub enum KernelToRenderer {
         view: ViewId,
         /// Generation of the document the caller believes is current.
         nav: NavId,
+        /// Request this answer will name.
+        request: u64,
         /// What the pointer did.
         pointer: PointerKind,
         /// Horizontal position in CSS pixels.
@@ -538,6 +552,8 @@ pub enum KernelToRenderer {
         view: ViewId,
         /// Generation of the document the caller believes is current.
         nav: NavId,
+        /// Request this answer will name.
+        request: u64,
         /// Pressed or released.
         key: KeyKind,
         /// DOM `key` value.
@@ -573,6 +589,8 @@ pub enum KernelToRenderer {
         view: ViewId,
         /// Generation of the document the caller believes is current.
         nav: NavId,
+        /// Request this answer will name.
+        request: u64,
         /// Which composition step.
         ime: ImeKind,
         /// Composition text, empty for `Cancel`.
@@ -615,6 +633,8 @@ pub enum RendererToKernel {
         view: ViewId,
         /// Navigation.
         nav: NavId,
+        /// Request being answered.
+        request: u64,
         /// DOM mutations the page's own scripts performed, counted in-process.
         dom_mutations: u32,
         /// Script failures recorded while loading.
@@ -673,6 +693,8 @@ pub enum RendererToKernel {
     Cancelled {
         /// Cancelled task.
         task: TaskId,
+        /// Request being settled, zero when it was a bare cancel.
+        request: u64,
     },
     /// A command failed.
     Error {
@@ -680,6 +702,8 @@ pub enum RendererToKernel {
         code: ErrorCode,
         /// Redaction-safe detail, short.
         detail: String,
+        /// Request being settled, zero when not tied to one.
+        request: u64,
     },
     /// Liveness response matching a kernel `Ping`.
     Pong {
@@ -699,6 +723,8 @@ pub enum RendererToKernel {
         nav: NavId,
         /// Echoed task id.
         task: TaskId,
+        /// Request being answered.
+        request: u64,
         /// DOM mutations the evaluation performed.
         dom_mutations: u32,
         /// Whether a frame follows.
@@ -712,6 +738,8 @@ pub enum RendererToKernel {
         view: ViewId,
         /// Navigation.
         nav: NavId,
+        /// Request being answered.
+        request: u64,
         /// Whether anything was hit.
         found: bool,
         /// Element tag name, empty when `found` is false.
@@ -735,6 +763,8 @@ pub enum RendererToKernel {
         view: ViewId,
         /// Navigation.
         nav: NavId,
+        /// Request being answered.
+        request: u64,
         /// Focus stops in tree order: opaque local id plus element description.
         stops: Vec<(u32, String)>,
     },
@@ -744,6 +774,8 @@ pub enum RendererToKernel {
         view: ViewId,
         /// Navigation.
         nav: NavId,
+        /// Request being answered.
+        request: u64,
         /// Rendered text.
         text: String,
     },
@@ -782,6 +814,8 @@ pub enum RendererToKernel {
         view: ViewId,
         /// Navigation.
         nav: NavId,
+        /// Request being answered.
+        request: u64,
         /// Whether observable document state changed.
         changed: bool,
         /// Whether a frame follows.
@@ -924,6 +958,7 @@ pub fn encode_kernel_message(msg: &KernelToRenderer) -> Result<Vec<u8>, WireErro
             view,
             nav,
             task,
+            request,
             url,
             html,
             scroll_x,
@@ -934,6 +969,7 @@ pub fn encode_kernel_message(msg: &KernelToRenderer) -> Result<Vec<u8>, WireErro
             out.extend_from_slice(&view.raw().to_le_bytes());
             out.extend_from_slice(&nav.raw().to_le_bytes());
             out.extend_from_slice(&task.raw().to_le_bytes());
+            out.extend_from_slice(&request.to_le_bytes());
             write_str(&mut out, url)?;
             write_blob(&mut out, html.as_bytes(), MAX_HTML_BYTES)?;
             out.extend_from_slice(&scroll_x.to_le_bytes());
@@ -946,9 +982,15 @@ pub fn encode_kernel_message(msg: &KernelToRenderer) -> Result<Vec<u8>, WireErro
             out.extend_from_slice(&task.raw().to_le_bytes());
             out.extend_from_slice(&now_ms.to_le_bytes());
         }
-        KernelToRenderer::Scroll { view, x, y } => {
+        KernelToRenderer::Scroll {
+            view,
+            request,
+            x,
+            y,
+        } => {
             out.push(7);
             out.extend_from_slice(&view.raw().to_le_bytes());
+            out.extend_from_slice(&request.to_le_bytes());
             out.extend_from_slice(&x.to_le_bytes());
             out.extend_from_slice(&y.to_le_bytes());
         }
@@ -980,23 +1022,32 @@ pub fn encode_kernel_message(msg: &KernelToRenderer) -> Result<Vec<u8>, WireErro
             view,
             nav,
             task,
+            request,
             expr,
         } => {
             out.push(12);
             out.extend_from_slice(&view.raw().to_le_bytes());
             out.extend_from_slice(&nav.raw().to_le_bytes());
             out.extend_from_slice(&task.raw().to_le_bytes());
+            out.extend_from_slice(&request.to_le_bytes());
             write_blob(&mut out, expr.as_bytes(), MAX_EXPR_BYTES)?;
         }
-        KernelToRenderer::HitTest { view, nav, x, y } => {
+        KernelToRenderer::HitTest {
+            view,
+            nav,
+            request,
+            x,
+            y,
+        } => {
             out.push(13);
             out.extend_from_slice(&view.raw().to_le_bytes());
             out.extend_from_slice(&nav.raw().to_le_bytes());
+            out.extend_from_slice(&request.to_le_bytes());
             write_f32(&mut out, *x);
             write_f32(&mut out, *y);
         }
-        KernelToRenderer::Focusables { view, nav }
-        | KernelToRenderer::VisibleText { view, nav } => {
+        KernelToRenderer::Focusables { view, nav, request }
+        | KernelToRenderer::VisibleText { view, nav, request } => {
             out.push(if matches!(msg, KernelToRenderer::Focusables { .. }) {
                 14
             } else {
@@ -1004,10 +1055,12 @@ pub fn encode_kernel_message(msg: &KernelToRenderer) -> Result<Vec<u8>, WireErro
             });
             out.extend_from_slice(&view.raw().to_le_bytes());
             out.extend_from_slice(&nav.raw().to_le_bytes());
+            out.extend_from_slice(&request.to_le_bytes());
         }
         KernelToRenderer::Pointer {
             view,
             nav,
+            request,
             pointer,
             x,
             y,
@@ -1020,6 +1073,7 @@ pub fn encode_kernel_message(msg: &KernelToRenderer) -> Result<Vec<u8>, WireErro
             out.push(16);
             out.extend_from_slice(&view.raw().to_le_bytes());
             out.extend_from_slice(&nav.raw().to_le_bytes());
+            out.extend_from_slice(&request.to_le_bytes());
             out.push(pointer.as_byte());
             write_f32(&mut out, *x);
             write_f32(&mut out, *y);
@@ -1032,6 +1086,7 @@ pub fn encode_kernel_message(msg: &KernelToRenderer) -> Result<Vec<u8>, WireErro
         KernelToRenderer::Key {
             view,
             nav,
+            request,
             key,
             name,
             code,
@@ -1042,6 +1097,7 @@ pub fn encode_kernel_message(msg: &KernelToRenderer) -> Result<Vec<u8>, WireErro
             out.push(17);
             out.extend_from_slice(&view.raw().to_le_bytes());
             out.extend_from_slice(&nav.raw().to_le_bytes());
+            out.extend_from_slice(&request.to_le_bytes());
             out.push(key.as_byte());
             write_str(&mut out, name)?;
             write_str(&mut out, code)?;
@@ -1063,12 +1119,14 @@ pub fn encode_kernel_message(msg: &KernelToRenderer) -> Result<Vec<u8>, WireErro
         KernelToRenderer::Ime {
             view,
             nav,
+            request,
             ime,
             text,
         } => {
             out.push(18);
             out.extend_from_slice(&view.raw().to_le_bytes());
             out.extend_from_slice(&nav.raw().to_le_bytes());
+            out.extend_from_slice(&request.to_le_bytes());
             out.push(ime.as_byte());
             write_str(&mut out, text)?;
         }
@@ -1119,6 +1177,7 @@ pub fn decode_kernel_message(bytes: &[u8]) -> Result<KernelToRenderer, WireError
             view: decode_view(reader.read_u64()?)?,
             nav: NavId::new(reader.read_u64()?),
             task: decode_task(reader.read_u64()?)?,
+            request: decode_request(reader.read_u64()?)?,
             url: reader.read_str()?.to_owned(),
             html: reader.read_blob_str(MAX_HTML_BYTES)?.to_owned(),
             scroll_x: reader.read_i32()?,
@@ -1132,6 +1191,7 @@ pub fn decode_kernel_message(bytes: &[u8]) -> Result<KernelToRenderer, WireError
         },
         7 => KernelToRenderer::Scroll {
             view: decode_view(reader.read_u64()?)?,
+            request: decode_request(reader.read_u64()?)?,
             x: reader.read_i32()?,
             y: reader.read_i32()?,
         },
@@ -1154,25 +1214,30 @@ pub fn decode_kernel_message(bytes: &[u8]) -> Result<KernelToRenderer, WireError
             view: decode_view(reader.read_u64()?)?,
             nav: NavId::new(reader.read_u64()?),
             task: decode_task(reader.read_u64()?)?,
+            request: decode_request(reader.read_u64()?)?,
             expr: reader.read_blob_str(MAX_EXPR_BYTES)?.to_owned(),
         },
         13 => KernelToRenderer::HitTest {
             view: decode_view(reader.read_u64()?)?,
             nav: NavId::new(reader.read_u64()?),
+            request: decode_request(reader.read_u64()?)?,
             x: reader.read_f32()?,
             y: reader.read_f32()?,
         },
         14 => KernelToRenderer::Focusables {
             view: decode_view(reader.read_u64()?)?,
             nav: NavId::new(reader.read_u64()?),
+            request: decode_request(reader.read_u64()?)?,
         },
         15 => KernelToRenderer::VisibleText {
             view: decode_view(reader.read_u64()?)?,
             nav: NavId::new(reader.read_u64()?),
+            request: decode_request(reader.read_u64()?)?,
         },
         16 => KernelToRenderer::Pointer {
             view: decode_view(reader.read_u64()?)?,
             nav: NavId::new(reader.read_u64()?),
+            request: decode_request(reader.read_u64()?)?,
             pointer: decode_pointer_kind(reader.read_u8()?)?,
             x: reader.read_f32()?,
             y: reader.read_f32()?,
@@ -1185,6 +1250,7 @@ pub fn decode_kernel_message(bytes: &[u8]) -> Result<KernelToRenderer, WireError
         17 => KernelToRenderer::Key {
             view: decode_view(reader.read_u64()?)?,
             nav: NavId::new(reader.read_u64()?),
+            request: decode_request(reader.read_u64()?)?,
             key: decode_key_kind(reader.read_u8()?)?,
             name: reader.read_str()?.to_owned(),
             code: reader.read_str()?.to_owned(),
@@ -1207,6 +1273,7 @@ pub fn decode_kernel_message(bytes: &[u8]) -> Result<KernelToRenderer, WireError
         18 => KernelToRenderer::Ime {
             view: decode_view(reader.read_u64()?)?,
             nav: NavId::new(reader.read_u64()?),
+            request: decode_request(reader.read_u64()?)?,
             ime: decode_ime_kind(reader.read_u8()?)?,
             text: reader.read_str()?.to_owned(),
         },
@@ -1264,6 +1331,7 @@ pub fn encode_renderer_message(msg: &RendererToKernel) -> Result<Vec<u8>, WireEr
         RendererToKernel::DocLoaded {
             view,
             nav,
+            request,
             dom_mutations,
             script_errors,
             elapsed_us,
@@ -1271,6 +1339,7 @@ pub fn encode_renderer_message(msg: &RendererToKernel) -> Result<Vec<u8>, WireEr
             out.push(5);
             out.extend_from_slice(&view.raw().to_le_bytes());
             out.extend_from_slice(&nav.raw().to_le_bytes());
+            out.extend_from_slice(&request.to_le_bytes());
             out.extend_from_slice(&dom_mutations.to_le_bytes());
             out.extend_from_slice(&script_errors.to_le_bytes());
             out.extend_from_slice(&elapsed_us.to_le_bytes());
@@ -1328,13 +1397,19 @@ pub fn encode_renderer_message(msg: &RendererToKernel) -> Result<Vec<u8>, WireEr
             out.extend_from_slice(&dom_mutations.to_le_bytes());
             out.push(u8::from(*painted));
         }
-        RendererToKernel::Cancelled { task } => {
+        RendererToKernel::Cancelled { task, request } => {
             out.push(9);
             out.extend_from_slice(&task.raw().to_le_bytes());
+            out.extend_from_slice(&request.to_le_bytes());
         }
-        RendererToKernel::Error { code, detail } => {
+        RendererToKernel::Error {
+            code,
+            detail,
+            request,
+        } => {
             out.push(10);
             out.push(code.as_byte());
+            out.extend_from_slice(&request.to_le_bytes());
             write_str(&mut out, detail)?;
         }
         RendererToKernel::Pong { nonce } => {
@@ -1349,6 +1424,7 @@ pub fn encode_renderer_message(msg: &RendererToKernel) -> Result<Vec<u8>, WireEr
             view,
             nav,
             task,
+            request,
             dom_mutations,
             painted,
             value,
@@ -1357,6 +1433,7 @@ pub fn encode_renderer_message(msg: &RendererToKernel) -> Result<Vec<u8>, WireEr
             out.extend_from_slice(&view.raw().to_le_bytes());
             out.extend_from_slice(&nav.raw().to_le_bytes());
             out.extend_from_slice(&task.raw().to_le_bytes());
+            out.extend_from_slice(&request.to_le_bytes());
             out.extend_from_slice(&dom_mutations.to_le_bytes());
             out.push(u8::from(*painted));
             write_blob(&mut out, value.as_bytes(), MAX_EXPR_BYTES)?;
@@ -1364,6 +1441,7 @@ pub fn encode_renderer_message(msg: &RendererToKernel) -> Result<Vec<u8>, WireEr
         RendererToKernel::HitTestDone {
             view,
             nav,
+            request,
             found,
             tag,
             dom_id,
@@ -1376,6 +1454,7 @@ pub fn encode_renderer_message(msg: &RendererToKernel) -> Result<Vec<u8>, WireEr
             out.push(14);
             out.extend_from_slice(&view.raw().to_le_bytes());
             out.extend_from_slice(&nav.raw().to_le_bytes());
+            out.extend_from_slice(&request.to_le_bytes());
             out.push(u8::from(*found));
             write_str(&mut out, tag)?;
             write_str(&mut out, dom_id)?;
@@ -1385,10 +1464,16 @@ pub fn encode_renderer_message(msg: &RendererToKernel) -> Result<Vec<u8>, WireEr
             write_f32(&mut out, *width);
             write_f32(&mut out, *height);
         }
-        RendererToKernel::FocusablesDone { view, nav, stops } => {
+        RendererToKernel::FocusablesDone {
+            view,
+            nav,
+            request,
+            stops,
+        } => {
             out.push(15);
             out.extend_from_slice(&view.raw().to_le_bytes());
             out.extend_from_slice(&nav.raw().to_le_bytes());
+            out.extend_from_slice(&request.to_le_bytes());
             let count = u16::try_from(stops.len()).map_err(|_| WireError::BlobTooLong)?;
             out.extend_from_slice(&count.to_le_bytes());
             for (local, description) in stops {
@@ -1396,10 +1481,16 @@ pub fn encode_renderer_message(msg: &RendererToKernel) -> Result<Vec<u8>, WireEr
                 write_str(&mut out, description)?;
             }
         }
-        RendererToKernel::VisibleTextDone { view, nav, text } => {
+        RendererToKernel::VisibleTextDone {
+            view,
+            nav,
+            request,
+            text,
+        } => {
             out.push(16);
             out.extend_from_slice(&view.raw().to_le_bytes());
             out.extend_from_slice(&nav.raw().to_le_bytes());
+            out.extend_from_slice(&request.to_le_bytes());
             write_blob(&mut out, text.as_bytes(), MAX_EXPR_BYTES)?;
         }
         RendererToKernel::RingAttached { view, name, bytes } => {
@@ -1436,12 +1527,14 @@ pub fn encode_renderer_message(msg: &RendererToKernel) -> Result<Vec<u8>, WireEr
         RendererToKernel::InputDone {
             view,
             nav,
+            request,
             changed,
             painted,
         } => {
             out.push(17);
             out.extend_from_slice(&view.raw().to_le_bytes());
             out.extend_from_slice(&nav.raw().to_le_bytes());
+            out.extend_from_slice(&request.to_le_bytes());
             out.push(u8::from(*changed));
             out.push(u8::from(*painted));
         }
@@ -1482,6 +1575,7 @@ pub fn decode_renderer_message(bytes: &[u8]) -> Result<RendererToKernel, WireErr
         5 => RendererToKernel::DocLoaded {
             view: decode_view(reader.read_u64()?)?,
             nav: NavId::new(reader.read_u64()?),
+            request: decode_request(reader.read_u64()?)?,
             dom_mutations: reader.read_u32()?,
             script_errors: reader.read_u16()?,
             elapsed_us: reader.read_u64()?,
@@ -1518,9 +1612,11 @@ pub fn decode_renderer_message(bytes: &[u8]) -> Result<RendererToKernel, WireErr
         },
         9 => RendererToKernel::Cancelled {
             task: decode_task(reader.read_u64()?)?,
+            request: reader.read_u64()?,
         },
         10 => RendererToKernel::Error {
             code: decode_error_code(reader.read_u8()?)?,
+            request: reader.read_u64()?,
             detail: reader.read_str()?.to_owned(),
         },
         11 => RendererToKernel::Pong {
@@ -1533,6 +1629,7 @@ pub fn decode_renderer_message(bytes: &[u8]) -> Result<RendererToKernel, WireErr
             view: decode_view(reader.read_u64()?)?,
             nav: NavId::new(reader.read_u64()?),
             task: decode_task(reader.read_u64()?)?,
+            request: decode_request(reader.read_u64()?)?,
             dom_mutations: reader.read_u32()?,
             painted: reader.read_bool()?,
             value: reader.read_blob_str(MAX_EXPR_BYTES)?.to_owned(),
@@ -1540,6 +1637,7 @@ pub fn decode_renderer_message(bytes: &[u8]) -> Result<RendererToKernel, WireErr
         14 => RendererToKernel::HitTestDone {
             view: decode_view(reader.read_u64()?)?,
             nav: NavId::new(reader.read_u64()?),
+            request: decode_request(reader.read_u64()?)?,
             found: reader.read_bool()?,
             tag: reader.read_str()?.to_owned(),
             dom_id: reader.read_str()?.to_owned(),
@@ -1552,16 +1650,23 @@ pub fn decode_renderer_message(bytes: &[u8]) -> Result<RendererToKernel, WireErr
         15 => {
             let view = decode_view(reader.read_u64()?)?;
             let nav = NavId::new(reader.read_u64()?);
+            let request = decode_request(reader.read_u64()?)?;
             let count = usize::from(reader.read_u16()?);
             let mut stops = Vec::with_capacity(count);
             for _ in 0..count {
                 stops.push((reader.read_u32()?, reader.read_str()?.to_owned()));
             }
-            RendererToKernel::FocusablesDone { view, nav, stops }
+            RendererToKernel::FocusablesDone {
+                view,
+                nav,
+                request,
+                stops,
+            }
         }
         16 => RendererToKernel::VisibleTextDone {
             view: decode_view(reader.read_u64()?)?,
             nav: NavId::new(reader.read_u64()?),
+            request: decode_request(reader.read_u64()?)?,
             text: reader.read_blob_str(MAX_EXPR_BYTES)?.to_owned(),
         },
         18 => RendererToKernel::RingAttached {
@@ -1602,6 +1707,7 @@ pub fn decode_renderer_message(bytes: &[u8]) -> Result<RendererToKernel, WireErr
         17 => RendererToKernel::InputDone {
             view: decode_view(reader.read_u64()?)?,
             nav: NavId::new(reader.read_u64()?),
+            request: decode_request(reader.read_u64()?)?,
             changed: reader.read_bool()?,
             painted: reader.read_bool()?,
         },
@@ -1646,6 +1752,13 @@ fn decode_ime_kind(byte: u8) -> Result<ImeKind, WireError> {
 
 fn write_f32(out: &mut Vec<u8>, value: f32) {
     out.extend_from_slice(&value.to_bits().to_le_bytes());
+}
+
+fn decode_request(raw: u64) -> Result<u64, WireError> {
+    if raw == 0 {
+        return Err(WireError::InvalidDomainValue);
+    }
+    Ok(raw)
 }
 
 fn decode_view(raw: u64) -> Result<ViewId, WireError> {
@@ -2093,6 +2206,7 @@ mod tests {
                 view: view()?,
                 nav: NavId::new(2),
                 task: task()?,
+                request: 7,
                 url: "https://example.org/".to_owned(),
                 html: "<!doctype html><p>hi".to_owned(),
                 scroll_x: -4,
@@ -2106,6 +2220,7 @@ mod tests {
             },
             KernelToRenderer::Scroll {
                 view: view()?,
+                request: 7,
                 x: 1,
                 y: 2,
             },
@@ -2124,25 +2239,30 @@ mod tests {
                 view: view()?,
                 nav: NavId::new(3),
                 task: task()?,
+                request: 7,
                 expr: "document.title".to_owned(),
             },
             KernelToRenderer::HitTest {
                 view: view()?,
                 nav: NavId::new(3),
+                request: 7,
                 x: 12.5,
                 y: -3.25,
             },
             KernelToRenderer::Focusables {
                 view: view()?,
                 nav: NavId::new(3),
+                request: 7,
             },
             KernelToRenderer::VisibleText {
                 view: view()?,
                 nav: NavId::new(3),
+                request: 7,
             },
             KernelToRenderer::Pointer {
                 view: view()?,
                 nav: NavId::new(3),
+                request: 7,
                 pointer: PointerKind::Wheel,
                 x: 1.0,
                 y: 2.0,
@@ -2155,6 +2275,7 @@ mod tests {
             KernelToRenderer::Key {
                 view: view()?,
                 nav: NavId::new(3),
+                request: 7,
                 key: KeyKind::Down,
                 name: "a".to_owned(),
                 code: "KeyA".to_owned(),
@@ -2165,6 +2286,7 @@ mod tests {
             KernelToRenderer::Ime {
                 view: view()?,
                 nav: NavId::new(3),
+                request: 7,
                 ime: ImeKind::Commit,
                 text: "日本".to_owned(),
             },
@@ -2209,6 +2331,7 @@ mod tests {
             RendererToKernel::DocLoaded {
                 view: view()?,
                 nav: NavId::new(1),
+                request: 7,
                 dom_mutations: 3,
                 script_errors: 0,
                 elapsed_us: 400,
@@ -2238,9 +2361,13 @@ mod tests {
                 dom_mutations: 0,
                 painted: true,
             },
-            RendererToKernel::Cancelled { task: task()? },
+            RendererToKernel::Cancelled {
+                task: task()?,
+                request: 7,
+            },
             RendererToKernel::Error {
                 code: ErrorCode::UnknownView,
+                request: 7,
                 detail: "view 4".to_owned(),
             },
             RendererToKernel::Pong { nonce: 99 },
@@ -2251,6 +2378,7 @@ mod tests {
                 view: view()?,
                 nav: NavId::new(1),
                 task: task()?,
+                request: 7,
                 dom_mutations: 2,
                 painted: true,
                 value: "Example".to_owned(),
@@ -2258,6 +2386,7 @@ mod tests {
             RendererToKernel::HitTestDone {
                 view: view()?,
                 nav: NavId::new(1),
+                request: 7,
                 found: true,
                 tag: "a".to_owned(),
                 dom_id: "next".to_owned(),
@@ -2270,16 +2399,19 @@ mod tests {
             RendererToKernel::FocusablesDone {
                 view: view()?,
                 nav: NavId::new(1),
+                request: 7,
                 stops: vec![(1, "a#next".to_owned()), (2, "input#q".to_owned())],
             },
             RendererToKernel::VisibleTextDone {
                 view: view()?,
                 nav: NavId::new(1),
+                request: 7,
                 text: "hello".to_owned(),
             },
             RendererToKernel::InputDone {
                 view: view()?,
                 nav: NavId::new(1),
+                request: 7,
                 changed: true,
                 painted: false,
             },
@@ -2316,14 +2448,14 @@ mod tests {
             decode_kernel_message(&[99, 0, 11, 0]),
             Err(WireError::UnsupportedVersion(99))
         );
-        // v2 header with an unknown tag. A v1 header decodes only through
+        // Current header with an unknown tag. A v1 header decodes only through
         // `decode_kernel_message_any`, which is the entry point peers use.
         assert_eq!(
-            decode_kernel_message(&[2, 0, 250]),
+            decode_kernel_message(&[3, 0, 250]),
             Err(WireError::UnknownTag(250))
         );
         assert_eq!(
-            decode_kernel_message_any(&[2, 0, 250]),
+            decode_kernel_message_any(&[3, 0, 250]),
             Err(WireError::UnknownTag(250))
         );
         assert_eq!(
@@ -2331,18 +2463,18 @@ mod tests {
             Err(WireError::UnsupportedVersion(7))
         );
         assert_eq!(
-            decode_kernel_message(&[2, 0, 11, 0, 0xFF]),
+            decode_kernel_message(&[3, 0, 11, 0, 0xFF]),
             Err(WireError::TrailingBytes)
         );
         // Non-boolean byte for sandbox_enforced.
         assert_eq!(
-            decode_renderer_message(&[2, 0, 3, 1, 0, 0, 0, 0, 0, 0, 0, 2]),
+            decode_renderer_message(&[3, 0, 3, 1, 0, 0, 0, 0, 0, 0, 0, 2]),
             Err(WireError::UnknownVariant(2))
         );
         // Zero view id.
         assert_eq!(
             decode_kernel_message(&[
-                2, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0
+                3, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0
             ]),
             Err(WireError::InvalidDomainValue)
         );
@@ -2437,6 +2569,7 @@ mod tests {
                 view: ViewId::new(1).unwrap_or(ViewId(1)),
                 nav: NavId::new(1),
                 task: TaskId::new(1).unwrap_or(TaskId(1)),
+                request: 1,
                 url: "https://a.test/".to_owned(),
                 html: too_big,
                 scroll_x: 0,

@@ -1,0 +1,35 @@
+{
+  "schema": "aux-engine/moonshot03-negatives@1",
+  "base_sha": "37cdbae5832437dcace1067430203fe1e0dda9bb",
+  "results": [
+    {
+      "test": "ignored_input",
+      "result": "fail",
+      "checks": [
+        {
+          "check": "wheel_reached_host",
+          "ok": false,
+          "detail": "0 scroll input event(s)"
+        },
+        {
+          "check": "scroll_caused_present",
+          "ok": false,
+          "detail": "no upload within 100.0 ms of any scroll"
+        },
+        {
+          "check": "scroll_changed_pixels",
+          "ok": false,
+          "detail": "no captures"
+        },
+        {
+          "check": "receipt_scroll_reflects_input",
+          "ok": false,
+          "detail": "scroll_y=None"
+        }
+      ],
+      "evidence": "/Volumes/1TB/aux-engine/evidence/perf/moonshot03/negatives/37cdbae58324-20261220T081945Z/ignored_input",
+      "base_sha": "37cdbae5832437dcace1067430203fe1e0dda9bb"
+    }
+  ],
+  "self_test": "rerun with --self-test"
+}

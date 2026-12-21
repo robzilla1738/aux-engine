@@ -1,17 +1,19 @@
 #![forbid(unsafe_code)]
 
-//! Clean-room PNG decoder, JPEG/GIF/WebP container dispatch, and bounded zlib
-//! inflater.
+//! Clean-room PNG decoder, JPEG/GIF/WebP/BMP/ICO container dispatch, and
+//! bounded zlib inflater.
 //!
 //! Spec: PNG Specification (Second Edition); RFC 1950; RFC 1951; ITU-T T.81;
-//! `GIF89a`; WebP Container Specification.
+//! `GIF89a`; WebP Container Specification; Microsoft BMP and ICO formats.
 //! Tier 0: no unchecked byte reads. JPEG, GIF, and WebP delegate to pure-Rust
 //! crates that expose no C dependencies and no `unsafe` API.
 
+mod bmp;
 mod brotli;
 mod error;
 mod gif_image;
 mod icc;
+mod ico;
 mod image;
 mod inflate;
 mod jpeg;

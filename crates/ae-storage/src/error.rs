@@ -38,6 +38,15 @@ pub enum StorageError {
     TransactionInactive,
     /// The operation is not allowed in this transaction mode.
     InvalidMode,
+    /// An `IndexedDB` cursor advance count was zero.
+    InvalidAdvance,
+    /// A versionchange or delete request is blocked by open connections.
+    UpgradeBlocked {
+        /// Connections still open on the database.
+        open: u32,
+    },
+    /// The storage manager does not know that origin.
+    UnknownOrigin,
     /// An `IndexedDB` version was 0.
     InvalidVersion,
     /// The requested version was not above the stored version.
@@ -101,6 +110,16 @@ impl fmt::Display for StorageError {
             Self::InvalidMode => {
                 formatter.write_str("operation is not allowed in this transaction mode")
             }
+            Self::InvalidAdvance => {
+                formatter.write_str("IndexedDB cursor advance count must be positive")
+            }
+            Self::UpgradeBlocked { open } => {
+                write!(
+                    formatter,
+                    "IndexedDB upgrade is blocked by {open} open connection(s)"
+                )
+            }
+            Self::UnknownOrigin => formatter.write_str("unknown storage origin"),
             Self::InvalidVersion => formatter.write_str("IndexedDB version must be at least 1"),
             Self::VersionError {
                 requested,
@@ -140,6 +159,8 @@ impl From<KvError> for StorageError {
             KvError::Conflict { base, current } => Self::Conflict { base, current },
             KvError::LengthOverflow => Self::TooLarge,
             KvError::Corrupt => Self::Corrupt,
+            KvError::NotFound => Self::NotFound,
+            KvError::AlreadyExists => Self::AlreadyExists,
             KvError::Io(message) => Self::Io(message),
         }
     }

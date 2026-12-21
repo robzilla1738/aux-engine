@@ -374,6 +374,35 @@ impl StorageTx {
         records_in(self.read(), database, store, &IdbKeyRange::all())
     }
 
+    /// Removes every record and index entry in `store`, keeping the store and
+    /// its declared indexes (`IDBObjectStore.clear`). Returns the number of
+    /// records removed.
+    ///
+    /// Spec: W3C `IndexedDB` 3.0 §3.4.4 (`IDBObjectStore.clear`).
+    ///
+    /// # Errors
+    /// Returns catalog, quota, read-only, or decode errors.
+    pub fn clear_store(&mut self, database: &str, store: &str) -> Result<usize, StorageError> {
+        self.mutate(|tx| clear_records(tx, database, store))
+    }
+
+    /// Primary keys inside `range`, optionally truncated to `limit`
+    /// (`IDBObjectStore.getAllKeys`).
+    ///
+    /// Spec: W3C `IndexedDB` 3.0 §3.4.4 (`IDBObjectStore.getAllKeys`).
+    ///
+    /// # Errors
+    /// Returns catalog and decode errors.
+    pub fn record_keys(
+        &self,
+        database: &str,
+        store: &str,
+        range: &IdbKeyRange,
+        limit: Option<usize>,
+    ) -> Result<Vec<Vec<u8>>, StorageError> {
+        record_keys_in(self.read(), database, store, range, limit)
+    }
+
     /// Records inside `range`, in primary-key byte order.
     ///
     /// # Errors
@@ -530,6 +559,59 @@ pub(crate) fn count_records(
     range: &IdbKeyRange,
 ) -> Result<usize, StorageError> {
     records_in(reader, database, store, range).map(|rows| rows.len())
+}
+
+pub(crate) fn record_keys_in(
+    reader: &impl KvRead,
+    database: &str,
+    store: &str,
+    range: &IdbKeyRange,
+    limit: Option<usize>,
+) -> Result<Vec<Vec<u8>>, StorageError> {
+    load_meta(reader, database, store)?;
+    let prefix = record_prefix(database, store);
+    let mut out = Vec::new();
+    for (key, _) in reader.prefix(&prefix) {
+        let parts = codec::rest_parts(&key, TAG_RECORD).ok_or(StorageError::Corrupt)?;
+        if parts.len() != 3 {
+            return Err(StorageError::Corrupt);
+        }
+        let primary = parts.get(2).ok_or(StorageError::Corrupt)?;
+        if !range.contains(primary) {
+            continue;
+        }
+        if let Some(limit) = limit
+            && out.len() >= limit
+        {
+            break;
+        }
+        out.push(primary.clone());
+    }
+    Ok(out)
+}
+
+pub(crate) fn clear_records(
+    tx: &mut Transaction,
+    database: &str,
+    store: &str,
+) -> Result<usize, StorageError> {
+    load_meta(&*tx, database, store)?;
+    let prefix = record_prefix(database, store);
+    let keys: Vec<Vec<u8>> = prefix_scan(tx.scan(&prefix_range(&prefix)), &prefix)
+        .into_iter()
+        .map(|(key, _)| key)
+        .collect();
+    let mut removed = 0usize;
+    for key in keys {
+        let parts = codec::rest_parts(&key, TAG_RECORD).ok_or(StorageError::Corrupt)?;
+        if parts.len() != 3 {
+            return Err(StorageError::Corrupt);
+        }
+        let primary = parts.get(2).ok_or(StorageError::Corrupt)?;
+        clear_record(tx, database, store, primary)?;
+        removed = removed.saturating_add(1);
+    }
+    Ok(removed)
 }
 
 pub(crate) fn index_entries_in(

@@ -1,6 +1,6 @@
-/// Swift binding for `libaux_engine` (C ABI version 3).
+/// Swift binding for `libaux_engine` (C ABI version 3, host contract 2).
 ///
-/// The two C symbols come from `bindings/c/aux_engine.h` and are implemented
+/// The four C symbols come from `bindings/c/aux_engine.h` and are implemented
 /// by the `ae-embed-ffi` crate. Status codes mirror the header exactly; the
 /// Swift names are idiomatic while the wire values never drift (see
 /// `bindings/check.py`).
@@ -33,8 +33,23 @@ public struct AuxEngineError: Error, CustomStringConvertible {
     }
 }
 
+/// ABI version returned by `aux_engine_abi_version`.
+public let ABI_VERSION: UInt32 = 3
+/// Host contract version returned by `aux_engine_contract_version`.
+public let CONTRACT_VERSION: UInt16 = 2
+
 @_silgen_name("aux_engine_abi_version")
 private func cAuxEngineABIVersion() -> UInt32
+
+@_silgen_name("aux_engine_contract_version")
+private func cAuxEngineContractVersion() -> UInt16
+
+@_silgen_name("aux_engine_host_roundtrip")
+private func cAuxEngineHostRoundtrip(
+    _ out: UnsafeMutablePointer<UInt8>?,
+    _ capacity: Int,
+    _ outLen: UnsafeMutablePointer<Int>?
+) -> Int32
 
 @_silgen_name("aux_engine_eval")
 private func cAuxEngineEval(
@@ -49,9 +64,43 @@ private func cAuxEngineEval(
 public struct AuxEngine {
     public init() {}
 
-    /// The engine ABI version. Must equal 1.
+    /// The engine ABI version. Must equal `ABI_VERSION` (3).
     public func abiVersion() -> UInt32 {
         return cAuxEngineABIVersion()
+    }
+
+    /// The host contract version. Must equal `CONTRACT_VERSION` (2).
+    public func contractVersion() -> UInt16 {
+        return cAuxEngineContractVersion()
+    }
+
+    /// Drives the `ae_embed` host contract once and returns its JSON summary.
+    public func hostRoundtrip() throws -> String {
+        var capacity = 256
+        for _ in 0..<2 {
+            var output = [UInt8](repeating: 0, count: capacity)
+            var written = 0
+            let status = output.withUnsafeMutableBufferPointer { outBuf in
+                cAuxEngineHostRoundtrip(outBuf.baseAddress, outBuf.count, &written)
+            }
+            guard let code = AuxEngineStatus(rawValue: status) else {
+                throw AuxEngineError(status: .contractError, message: "unknown status \(status)")
+            }
+            switch code {
+            case .ok:
+                let bytes = output.prefix(max(0, min(written, output.count)))
+                guard let value = String(bytes: bytes, encoding: .utf8) else {
+                    throw AuxEngineError(status: .invalidUTF8, message: "roundtrip is not UTF-8")
+                }
+                return value
+            case .truncated:
+                capacity = max(written, 1)
+                continue
+            case .nullPointer, .invalidUTF8, .evalError, .invalidLength, .contractError:
+                throw AuxEngineError(status: code, message: "host contract roundtrip failed")
+            }
+        }
+        throw AuxEngineError(status: .truncated, message: "roundtrip did not fit after retry")
     }
 
     /// Evaluates one JavaScript expression and returns its value string.
@@ -83,7 +132,7 @@ public struct AuxEngine {
             case .truncated:
                 capacity = max(written, 1)
                 continue
-            case .nullPointer, .invalidUTF8, .evalError, .invalidLength:
+            case .nullPointer, .invalidUTF8, .evalError, .invalidLength, .contractError:
                 throw AuxEngineError(status: code, message: "evaluation failed")
             }
         }

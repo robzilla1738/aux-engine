@@ -25,11 +25,29 @@ impl UrlSearchParams {
 
     /// Parses an `application/x-www-form-urlencoded` string (stripping an optional leading `?`).
     ///
-    /// Spec: WHATWG URL §5.1 (`application/x-www-form-urlencoded` parser).
+    /// This is the constructor-style entry point: `new URLSearchParams("?a=b")`
+    /// removes one leading `?` before invoking the parser, while a second `?`
+    /// remains data (`"??a=b"` parses to the name `"?a"`).
+    ///
+    /// Spec: WHATWG URL §6.2 (`URLSearchParams` constructor) and §5.1
+    /// (`application/x-www-form-urlencoded` parser).
     #[must_use]
     pub fn parse(input: &str) -> Self {
         let stripped = input.strip_prefix('?').unwrap_or(input);
         Self::parse_bytes(stripped.as_bytes())
+    }
+
+    /// Parses a URL's raw query string without removing a leading `?`.
+    ///
+    /// `URL.prototype.searchParams` parses the URL's query directly, so a URL
+    /// like `https://example/? ?a=b` (query `"?a=b"`) yields the name `"?a"`.
+    /// Removing the leading `?` here would lose that code point.
+    ///
+    /// Spec: WHATWG URL §6.2 (`URL.searchParams` getter) and §5.1
+    /// (`application/x-www-form-urlencoded` parser).
+    #[must_use]
+    pub fn parse_query(query: &str) -> Self {
+        Self::parse_bytes(query.as_bytes())
     }
 
     /// Parses raw `application/x-www-form-urlencoded` bytes.

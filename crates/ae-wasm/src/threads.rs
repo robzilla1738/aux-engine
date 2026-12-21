@@ -10,8 +10,10 @@
 //! declare a maximum and must use the default 64 KiB page size, because every
 //! 64-bit atomic access must be able to observe a naturally aligned cell.
 //! Atomic memory instructions carry the natural alignment as their memory
-//! argument and require the selected memory to be shared; `memory.atomic.fence`
-//! names no memory.
+//! argument; `memory.atomic.fence` names no memory. Atomic loads, stores,
+//! read-modify-writes, compare-exchange, and notify are valid on both shared
+//! and unshared memories; only `memory.atomic.wait32/64` traps when the
+//! selected memory is unshared.
 //!
 //! The interpreter executes the same instruction set over its shared store in
 //! `exec`. This module names the encoding, the value semantics, and the
@@ -345,21 +347,25 @@ impl AtomicInstruction {
         }
     }
 
-    /// Whether the selected memory must be shared.
+    /// Whether `memory.atomic.wait32/64` requires the selected memory to be
+    /// shared. The wait operators trap when used with an unshared memory; all
+    /// other atomic memory instructions (including `notify` and `fence`) are
+    /// valid on both shared and unshared memories.
     ///
-    /// Spec: WebAssembly threads proposal (atomic instruction validation).
+    /// Spec: WebAssembly threads proposal (wait and notify operators).
     #[must_use]
     pub const fn requires_shared_memory(self) -> bool {
-        !matches!(self, Self::Fence)
+        matches!(self, Self::Wait32 | Self::Wait64)
     }
 
-    /// Validate this instruction's memory requirement against `memory`.
+    /// Whether executing this instruction against `memory` traps because a
+    /// wait targets unshared memory.
     ///
     /// # Errors
-    /// The instruction accesses memory and `memory` is not shared.
+    /// The instruction is a wait and `memory` is not shared.
     pub fn check_memory(self, memory: MemType) -> Result<(), Error> {
         if self.requires_shared_memory() && !memory.shared {
-            return Err(Error::invalid("atomic access requires shared memory"));
+            return Err(Trap::UnsharedMemory.into());
         }
         Ok(())
     }
@@ -417,10 +423,12 @@ const fn rmw_base(kind: RmwOp) -> u32 {
 /// A byte-addressed memory view with the atomic value semantics of the threads
 /// proposal.
 ///
-/// Every access must be naturally aligned and in bounds, and the memory must be
-/// shared; otherwise the access traps. A single agent observes the same
-/// indivisible read-modify-write behavior the interpreter's shared store
-/// provides, because each operation reads and writes under one call.
+/// Every atomic access must be naturally aligned and in bounds; otherwise it
+/// traps. Loads, stores, read-modify-writes, compare-exchange, and notify are
+/// valid on both shared and unshared memories; a wait on unshared memory
+/// traps. A single agent observes the same indivisible read-modify-write
+/// behavior the interpreter's shared store provides, because each operation
+/// reads and writes under one call.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AtomicMemory {
     bytes: Vec<u8>,
@@ -447,10 +455,10 @@ impl AtomicMemory {
     }
 
     /// `i32.atomic.load` and friends: read `access` bytes little-endian and
-    /// zero-extend.
+    /// zero-extend. Allowed on shared and unshared memories.
     ///
     /// # Errors
-    /// The access is unaligned, out of bounds, or the memory is not shared.
+    /// The access is unaligned or out of bounds.
     pub fn load(&self, access: AtomicAccess, address: u64) -> Result<u64, Error> {
         let range = self.range(access.bytes(), address)?;
         let bytes = self.bytes.get(range).ok_or(Error::broken("atomic load"))?;
@@ -458,10 +466,10 @@ impl AtomicMemory {
     }
 
     /// `i32.atomic.store` and friends: write the low `access` bytes of `value`
-    /// little-endian.
+    /// little-endian. Allowed on shared and unshared memories.
     ///
     /// # Errors
-    /// The access is unaligned, out of bounds, or the memory is not shared.
+    /// The access is unaligned or out of bounds.
     pub fn store(&mut self, access: AtomicAccess, address: u64, value: u64) -> Result<(), Error> {
         let range = self.range(access.bytes(), address)?;
         let mask = width_mask(access.bytes());
@@ -474,10 +482,11 @@ impl AtomicMemory {
     }
 
     /// One atomic read-modify-write: compute from the masked old value, write
-    /// the result, and return the masked old value.
+    /// the result, and return the masked old value. Allowed on shared and
+    /// unshared memories.
     ///
     /// # Errors
-    /// The access is unaligned, out of bounds, or the memory is not shared.
+    /// The access is unaligned or out of bounds.
     pub fn rmw(
         &mut self,
         op: RmwOp,
@@ -510,10 +519,11 @@ impl AtomicMemory {
     }
 
     /// `cmpxchg`: store `replacement` when the masked memory value equals the
-    /// masked `expected`, and always return the masked old value.
+    /// masked `expected`, and always return the masked old value. Allowed on
+    /// shared and unshared memories.
     ///
     /// # Errors
-    /// The access is unaligned, out of bounds, or the memory is not shared.
+    /// The access is unaligned or out of bounds.
     pub fn compare_exchange(
         &mut self,
         access: AtomicAccess,
@@ -539,23 +549,25 @@ impl AtomicMemory {
     }
 
     /// `memory.atomic.notify` in a single-agent view. No agent can be waiting
-    /// on this view, so the woken count is zero; alignment, bounds, and the
-    /// shared-memory check still apply.
+    /// on this view, so the woken count is zero; alignment and bounds still
+    /// apply. Allowed on shared and unshared memories.
     ///
     /// # Errors
-    /// The address is unaligned, out of bounds, or the memory is not shared.
+    /// The address is unaligned or out of bounds.
     pub fn notify(&self, address: u64) -> Result<u32, Error> {
         self.range(4, address)?;
         Ok(0)
     }
 
     /// Execute `instruction` at `address` with its stack operands in push
-    /// order. Loads, stores, read-modify-writes, compare-exchange, notify, and
-    /// fence run; wait is refused because suspension belongs to the shared
-    /// store and this view has no waiter queue.
+    /// order. Loads, stores, read-modify-writes, compare-exchange, notify,
+    /// fence, and finite or not-equal waits run. A matching infinite wait is
+    /// refused because this single-agent view has no waiter queue that another
+    /// agent could notify.
     ///
     /// # Errors
-    /// The instruction traps, its operands are missing, or it is a wait.
+    /// The instruction traps, its operands are missing, or a matching infinite
+    /// wait is requested.
     pub fn execute(
         &mut self,
         instruction: AtomicInstruction,
@@ -585,20 +597,41 @@ impl AtomicMemory {
                 self.notify(address).map(|woken| Some(u64::from(woken)))
             }
             AtomicInstruction::Wait32 | AtomicInstruction::Wait64 => {
-                Err(Error::unsupported("atomic wait"))
+                let wide = matches!(instruction, AtomicInstruction::Wait64);
+                let expected = operand(operands, 0)?;
+                let timeout = operand(operands, 1)?;
+                let size = if wide { 8 } else { 4 };
+                self.check_alignment(size, address)?;
+                if !self.shared {
+                    return Err(Trap::UnsharedMemory.into());
+                }
+                let range = self.range(size, address)?;
+                let mask = width_mask(size);
+                let loaded =
+                    read_bits(self.bytes.get(range).ok_or(Error::broken("atomic wait"))?) & mask;
+                if loaded != (expected & mask) {
+                    return Ok(Some(1));
+                }
+                if timeout.cast_signed() < 0 {
+                    return Err(Error::unsupported("atomic wait"));
+                }
+                Ok(Some(2))
             }
         }
     }
 
-    /// Validate the shared-memory requirement, natural alignment, and bounds.
-    fn range(&self, size: u32, address: u64) -> Result<Range<usize>, Error> {
-        if !self.shared {
-            return Err(Trap::UnsharedMemory.into());
-        }
+    fn check_alignment(&self, size: u32, address: u64) -> Result<(), Error> {
         let width = u64::from(size);
         if width > 1 && !address.is_multiple_of(width) {
             return Err(Trap::UnalignedAtomic.into());
         }
+        Ok(())
+    }
+
+    /// Check natural alignment and bounds.
+    fn range(&self, size: u32, address: u64) -> Result<Range<usize>, Error> {
+        self.check_alignment(size, address)?;
+        let width = u64::from(size);
         let end = address
             .checked_add(width)
             .ok_or(Error::Trap(Trap::OutOfBoundsMemory))?;
@@ -728,7 +761,12 @@ mod tests {
     }
 
     #[test]
-    fn every_decoded_access_uses_its_natural_alignment_and_shared_memory() {
+    fn every_decoded_access_uses_its_natural_alignment_and_only_waits_need_shared_memory() {
+        let shared_mem = shared(0, 1, false);
+        let unshared_mem = MemType {
+            shared: false,
+            ..shared_mem
+        };
         for subopcode in 0x00..=0x4E_u32 {
             let Some(instruction) = AtomicInstruction::decode(subopcode) else {
                 continue;
@@ -736,33 +774,31 @@ mod tests {
             if instruction == AtomicInstruction::Fence {
                 assert!(!instruction.requires_shared_memory());
                 assert_eq!(instruction.access_size(), 0);
+                assert!(instruction.check_memory(unshared_mem).is_ok());
                 continue;
             }
-            assert!(instruction.requires_shared_memory());
+            let wait = matches!(
+                instruction,
+                AtomicInstruction::Wait32 | AtomicInstruction::Wait64
+            );
+            assert_eq!(instruction.requires_shared_memory(), wait);
             assert_eq!(
                 1u32 << instruction.alignment(),
                 instruction.access_size(),
                 "subopcode {subopcode:#04X}"
             );
-            assert!(instruction.check_memory(shared(0, 1, false)).is_ok());
-            assert!(matches!(
-                instruction.check_memory(MemType {
-                    shared: false,
-                    ..shared(0, 1, false)
-                }),
-                Err(Error::Invalid {
-                    detail: "atomic access requires shared memory"
-                })
-            ));
+            assert!(instruction.check_memory(shared_mem).is_ok());
+            if wait {
+                assert_eq!(
+                    instruction.check_memory(unshared_mem),
+                    Err(Error::Trap(Trap::UnsharedMemory))
+                );
+            } else {
+                // The threads proposal allows every atomic operation except
+                // wait to run on unshared memory.
+                assert!(instruction.check_memory(unshared_mem).is_ok());
+            }
         }
-        assert!(
-            AtomicInstruction::Fence
-                .check_memory(MemType {
-                    shared: false,
-                    ..shared(0, 1, false)
-                })
-                .is_ok()
-        );
     }
 
     #[test]
@@ -899,7 +935,8 @@ mod tests {
     }
 
     #[test]
-    fn atomic_accesses_trap_on_alignment_bounds_and_unshared_memory() -> Result<(), Error> {
+    fn atomic_accesses_trap_on_alignment_bounds_and_wait_traps_on_unshared_memory()
+    -> Result<(), Error> {
         let memory = AtomicMemory::new(vec![0; 8], true);
         assert_eq!(
             memory.load(AtomicAccess::I64, 4),
@@ -923,26 +960,28 @@ mod tests {
             Err(Error::Trap(Trap::OutOfBoundsMemory))
         );
 
+        // The threads proposal allows atomic loads, stores, RMWs, cmpxchg,
+        // and notify on unshared memory; only wait traps.
         let mut unshared = AtomicMemory::new(vec![0; 8], false);
         assert!(!unshared.is_shared());
+        unshared.store(AtomicAccess::I32, 0, 0x1122_3344)?;
+        assert_eq!(unshared.load(AtomicAccess::I32, 0)?, 0x1122_3344);
         assert_eq!(
-            unshared.load(AtomicAccess::I32, 0),
+            unshared.rmw(RmwOp::Add, AtomicAccess::I32, 0, 1)?,
+            0x1122_3344
+        );
+        assert_eq!(
+            unshared.compare_exchange(AtomicAccess::I32, 0, 0x1122_3345, 7)?,
+            0x1122_3345
+        );
+        assert_eq!(unshared.load(AtomicAccess::I32, 0)?, 7);
+        assert_eq!(unshared.notify(0)?, 0);
+        assert_eq!(
+            unshared.execute(AtomicInstruction::Wait32, 0, &[7, 0]),
             Err(Error::Trap(Trap::UnsharedMemory))
         );
         assert_eq!(
-            unshared.store(AtomicAccess::I32, 0, 1),
-            Err(Error::Trap(Trap::UnsharedMemory))
-        );
-        assert_eq!(
-            unshared.rmw(RmwOp::Add, AtomicAccess::I32, 0, 1),
-            Err(Error::Trap(Trap::UnsharedMemory))
-        );
-        assert_eq!(
-            unshared.compare_exchange(AtomicAccess::I32, 0, 0, 1),
-            Err(Error::Trap(Trap::UnsharedMemory))
-        );
-        assert_eq!(
-            unshared.execute(AtomicInstruction::Notify, 0, &[1]),
+            unshared.execute(AtomicInstruction::Wait64, 0, &[7, 0]),
             Err(Error::Trap(Trap::UnsharedMemory))
         );
         Ok(())
@@ -985,12 +1024,29 @@ mod tests {
             Ok(Some(0))
         );
         assert_eq!(memory.execute(AtomicInstruction::Fence, 0, &[]), Ok(None));
-        assert!(matches!(
+        // wait32/64 on a single-agent view compare the loaded value first,
+        // report not-equal as 1, and report a finite matching wait as a
+        // timeout (2); a matching infinite wait has no notifier here.
+        assert_eq!(
+            memory.execute(AtomicInstruction::Wait32, 0, &[7, 0]),
+            Ok(Some(2))
+        );
+        assert_eq!(
             memory.execute(AtomicInstruction::Wait32, 0, &[0, 0]),
+            Ok(Some(1))
+        );
+        assert_eq!(
+            memory.execute(AtomicInstruction::Wait64, 0, &[7, u64::MAX]),
             Err(Error::Unsupported {
                 detail: "atomic wait"
             })
-        ));
+        );
+        assert_eq!(
+            memory.execute(AtomicInstruction::Wait32, 0, &[7]),
+            Err(Error::Broken {
+                detail: "atomic operands"
+            })
+        );
         assert_eq!(
             memory.execute(AtomicInstruction::Store(AtomicAccess::I32), 0, &[]),
             Err(Error::Broken {
@@ -1579,6 +1635,33 @@ mod tests {
         assert_eq!(
             only_i32(unshared.invoke("notify", &[value_i32(0), value_i32(1)])?)?,
             0
+        );
+
+        // Every atomic memory operation except wait is valid and executes on
+        // unshared memory.
+        unshared.invoke("store32", &[value_i32(0), value_i32(bits(123))])?;
+        assert_eq!(
+            only_i32(unshared.invoke("load32", &[value_i32(0)])?)?,
+            bits(123)
+        );
+        assert_eq!(
+            only_i32(unshared.invoke("rmw_add", &[value_i32(0), value_i32(4)])?)?,
+            bits(123)
+        );
+        assert_eq!(
+            only_i32(unshared.invoke("load32", &[value_i32(0)])?)?,
+            bits(127)
+        );
+        assert_eq!(
+            only_i32(unshared.invoke(
+                "cas32",
+                &[value_i32(0), value_i32(bits(127)), value_i32(bits(9)),]
+            )?)?,
+            bits(127)
+        );
+        assert_eq!(
+            only_i32(unshared.invoke("load32", &[value_i32(0)])?)?,
+            bits(9)
         );
         Ok(())
     }

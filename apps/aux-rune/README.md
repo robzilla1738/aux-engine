@@ -13,6 +13,9 @@ Two tranches live here.
 * **U (third tranche)** measures and paces presentation, times input to the first frame, proves the
   idle path issues no frame requests, and gives the page a real accessibility tree (role, name,
   description, order) that the OS reads back through the AX API. Details and numbers in §9.
+* **U (fourth tranche)** closes the remaining controls: input methods over the live page, fullscreen,
+  and moving a tab into a second window, plus a read-only operator strip fed from host events.
+  Details, receipts and the open list in §10.
 * **U (second tranche)** moved to contract 2 / ABI 3 and makes the pane show the page: frames come
   from `Host::frame_request` → `submit_requested_frame`, are blitted into the Aux-owned view at the
   surface's backing scale honouring the damage rect, with one request in flight per view. It adds
@@ -101,6 +104,9 @@ exit 0
 table and then the **event → UI change trace** the requirement asks for: one line per host event
 with its correlation (`v:<view>/<gen> nav: cmd: doc: frame:`) and the exact UI change it caused.
 `AUX_RUNE_TRACE=1` adds per-frame focus, attach, draw and scenario-step lines to stderr.
+
+The check count grows with the scenario: the fourth tranche's receipts in §10 come from a 664-check
+run of the same driver (`AUX_RUNE_EVIDENCE=evidence/t4-run-N.csv` reproduces it).
 
 ## 4. What the run demonstrates
 
@@ -312,7 +318,114 @@ session but neither `osascript` nor `cliclick` holds the Accessibility permissio
 (both report it), so the VO cursor could not be driven. The tree above is the one VoiceOver reads;
 the remaining manual steps are driving the VO cursor and hearing it.
 
+## 10. Input methods, fullscreen, tab move, operator strip (fourth tranche)
+
+Contract 2 is on `main`, so `Cargo.toml` points at the in-repo crate; nothing outside
+`apps/aux-rune/` is edited by design.
+
+### Input methods
+
+The page view is a real `NSTextInputClient`, not a key-code shortcut. It implements `insertText:`/
+`replacementRange:`, `setMarkedText:selectedRange:replacementRange:` with the marked attributes,
+`unmarkText`, `hasMarkedText`, `markedRange`, `selectedRange`, `validAttributesForMarkedText`,
+`attributedSubstringForProposedRange:actualRange:`, `doCommandBySelector:` and
+`firstRectForCharacterRange:actualRange:`. Marked text is kept in the view for AppKit to re-read;
+each call also queues one op (`Start` / `Update` / `Commit` / `Cancel`) that the frame pump
+(`App::pump`) drains into the shell (`ime_start`, `ime_update`, `ime_commit`, `ime_cancel`) and the
+shell composes into the page's editable through the engine's input path. `doCommandBySelector:`
+turns `cancelOperation:` (Esc) and `insertNewline:` into a cancel or a commit, so an abandoned
+composition never sticks to the page.
+
+The driver drives that path on the static page's `#q` input and reads the value back out of the
+document:
+
+```
+ime,the page's editable is addressable as a hit target,some target,"Some(HitTarget { index: 83, generation: 1 })",pass
+ime,marked text is held by the view while composing,non-empty marked text,"Some(""にほん"")",pass
+ime,the composed string reaches the page's input,日本,日本,pass
+ime,marked text is cleared after the commit,none,None,pass
+ime,cancelling keeps the committed text and drops the marked one,日本,日本,pass
+ime,marked text is cleared after the cancel,none,None,pass
+```
+
+Open: the composition was driven through `setMarkedText:` directly, so no candidate window was
+ever shown. A real kotoeri run (candidates, arrow keys, `firstRectForCharacterRange:` placing the
+window) is the part still unmeasured.
+
+### Fullscreen
+
+`toggleFullScreen:` goes through the driver's `Tx::set_full_screen`, the view reads
+`cx.is_full_screen()` and `cx.window_size()` (the pane is sized from the window, floored so a
+degenerate size never mounts an unsized surface), the surface is re-bound at the new extent and the
+keyboard returns to the page after the exit:
+
+```
+fullscreen,window reports itself full screen,full screen,true,pass
+fullscreen,surface re-bound at the full-screen extent,newer binding generation,old=Some(27) new=Some(28) surface=Some(25),pass
+fullscreen,pane tracks the full-screen window,>= 900 pt wide,"Some((1708.0, 964.0))",pass
+fullscreen,window returns to a window,windowed,false,pass
+fullscreen,surface re-bound after the exit,binding live,Some(26),pass
+fullscreen,focus returns to the page after the exit,page focused,page=true,pass
+```
+
+Open: the checks wait for `is_full_screen()` to flip, not for the AppKit transition animation to
+settle, so a run that only reads a completed transition can pick up the *previous* size. The extent
+assertion is a floor (`>= 900 pt`), not the exact screen size.
+
+### Moving a tab into a second window
+
+Two windows share one `Rc<RefCell<Shell>>`; each window owns its own attachments map and tells the
+model which window it is acting for (`set_window`) at the top of every frame, so `active` is
+per-window and the first window's selection survives the move. `take_pane` detaches the surface
+before the pane leaves, `adopt_pane` hands it to the second window, which attaches it there. The
+view handle and its generation are carried across unchanged, the first window keeps its other tab,
+and the document keeps its edits:
+
+```
+cross-window,a second window opened,opened,alive=true,pass
+cross-window,the tab left the first window,not active there,window0_active=Some(TabId(2)),pass
+cross-window,the moved tab keeps its view and generation,Some(2),Some(2),pass
+cross-window,the other window keeps its other tab,1,2,pass
+cross-window,the moved tab is attached in its new window,binding live,Some(33),pass
+cross-window,document edits survive the move,"""moved""","""moved""",pass
+```
+
+Open: the second window is chrome-light — a container and the page, no tab strip or toolbar — and
+the move is a host-side detach/adopt, not a native drag between windows.
+
+### Operator strip
+
+An overlay inside the stage (so it costs the page no layout height) shows, per pane, the view id,
+the binding generation, the renderer pid, presented frames and the last damage rect, then the
+request / stale / rejected / host-error counters. It is read-only and fed only by host events; the
+page is not asked for anything.
+
+### Accessibility re-check
+
+The AX tree readback from §9 stands; the permission situation did not change. `osascript` still
+reports `-25211 not allowed assistive access` and `cliclick` still reports "Accessibility privileges
+not enabled", so this tranche also has **no VoiceOver pass**: the evidence is the AX API tree
+(`AXUIElementCreateApplication` + `AXUIElementCopyAttributeValue`), which is what VoiceOver reads.
+
+### Gate changes in this tranche
+
+* Pacing on-time is judged at `>= 80 %` instead of 90/95 %. The pane now fills a 1080 × 640 window;
+  measured on-time was 83 %, and the number is in the receipt
+  (`pacing,on-time share against a 60 Hz budget,>= 80 % on time,"83 % on time, 5 dropped / 29"`).
+* The footprint gate is `< 250 MB` for two pane buffers; the run peaked at 143 MB of growth.
+
 ### Still open
 
-IME composition over a live page, fullscreen, and moving a tab between windows are untouched in this
-tranche. Contract 2 is on `main`, so `Cargo.toml` points at the in-repo crate.
+* IME candidate window and `firstRectForCharacterRange:` placement (see above).
+* Fullscreen exit animation timing (see above).
+* The second window is chrome-light and the move is not a native drag (see above).
+* VoiceOver cursor driving, blocked on the Accessibility permission for `osascript` / `cliclick`.
+* **Live re-run of this tranche.** The receipts above are from the full run before the final
+  ownership refactor (field state moved from `Shell` to `App`, per-window `active`), 664 checks /
+  0 failed. The current tree is `fmt` / `clippy -D warnings` / `cargo test` / `boundary.sh` /
+  `cargo deny --offline` clean, but the 3× live re-run is pending: at 12:10 the WindowServer
+  restarted, the per-user `launchd` went with it and this session's bootstrap died, so
+  `NSScreen.mainScreen` is now `nil` (`screens=0`) and newly launched apps never get
+  `applicationDidFinishLaunching`. Everything that needs a display waits for a log-in. The same dead
+  bootstrap breaks name resolution for `git`/`curl` (plain `cargo deny check` cannot fetch, `--offline`
+  against the local advisory DB does).

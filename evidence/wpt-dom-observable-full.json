@@ -1,0 +1,2291 @@
+{
+  "directories": {
+    "tentative": {
+      "error": 0,
+      "fail": 49,
+      "files": 24,
+      "pass": 2,
+      "subtests": 274,
+      "unsupported": 223
+    },
+    "tentative/crashtests": {
+      "error": 0,
+      "fail": 0,
+      "files": 2,
+      "pass": 0,
+      "subtests": 9,
+      "unsupported": 9
+    },
+    "tentative/resources": {
+      "error": 1,
+      "fail": 0,
+      "files": 2,
+      "pass": 0,
+      "subtests": 1,
+      "unsupported": 0
+    }
+  },
+  "files": [
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 8
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 0,
+          "path": "common/gc.js",
+          "status": "LOADED",
+          "url": "/common/gc.js"
+        }
+      ],
+      "notes": [],
+      "path": "tentative/crashtests/observable-gc.any.js",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "toArray(): does not crash on observable being GCed",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "forEach(): does not crash on observable being GCed",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "first(): does not crash on observable being GCed",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "last(): does not crash on observable being GCed",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "some(): does not crash on observable being GCed",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "every(): does not crash on observable being GCed",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "find(): does not crash on observable being GCed",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "reduce(): does not crash on observable being GCed",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 1
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [],
+      "path": "tentative/crashtests/observable-takeUntil-toArray.any.js",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "takeUntil correctly passes error on inner observable to outer observables",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 34,
+        "PASS": 2,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 2,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "resources/webidl2/lib/webidl2.js",
+          "status": "LOADED",
+          "url": "/resources/WebIDLParser.js"
+        },
+        {
+          "ordinal": 4,
+          "path": "resources/idlharness.js",
+          "status": "LOADED",
+          "url": "/resources/idlharness.js"
+        }
+      ],
+      "notes": [],
+      "path": "tentative/idlharness.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "idl_test setup",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "idl_test validation",
+          "status": "PASS"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_own_property: self does not have own property \"Subscriber\": expected property \"Subscriber\" missing",
+          "name": "Subscriber interface: existence and properties of interface object",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_own_property: self does not have own property \"Subscriber\": expected property \"Subscriber\" missing",
+          "name": "Subscriber interface object length",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_own_property: self does not have own property \"Subscriber\": expected property \"Subscriber\" missing",
+          "name": "Subscriber interface object name",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_own_property: self does not have own property \"Subscriber\": expected property \"Subscriber\" missing",
+          "name": "Subscriber interface: existence and properties of interface prototype object",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_own_property: self does not have own property \"Subscriber\": expected property \"Subscriber\" missing",
+          "name": "Subscriber interface: existence and properties of interface prototype object's \"constructor\" property",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_own_property: self does not have own property \"Subscriber\": expected property \"Subscriber\" missing",
+          "name": "Subscriber interface: existence and properties of interface prototype object's @@unscopables property",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_own_property: self does not have own property \"Subscriber\": expected property \"Subscriber\" missing",
+          "name": "Subscriber interface: operation next(any)",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_own_property: self does not have own property \"Subscriber\": expected property \"Subscriber\" missing",
+          "name": "Subscriber interface: operation error(any)",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_own_property: self does not have own property \"Subscriber\": expected property \"Subscriber\" missing",
+          "name": "Subscriber interface: operation complete()",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_own_property: self does not have own property \"Subscriber\": expected property \"Subscriber\" missing",
+          "name": "Subscriber interface: operation addTeardown(VoidFunction)",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_own_property: self does not have own property \"Subscriber\": expected property \"Subscriber\" missing",
+          "name": "Subscriber interface: attribute active",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_own_property: self does not have own property \"Subscriber\": expected property \"Subscriber\" missing",
+          "name": "Subscriber interface: attribute signal",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Unexpected exception when evaluating object: expected null but got ReferenceError: Observable is not defined",
+          "name": "Subscriber must be primary interface of (() => { let s = null; new Observable(_s => s = _s).subscribe({}); return s })()",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Unexpected exception when evaluating object: expected null but got ReferenceError: Observable is not defined",
+          "name": "Stringification of (() => { let s = null; new Observable(_s => s = _s).subscribe({}); return s })()",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Unexpected exception when evaluating object: expected null but got ReferenceError: Observable is not defined",
+          "name": "Subscriber interface: (() => { let s = null; new Observable(_s => s = _s).subscribe({}); return s })() must inherit property \"next(any)\" with the proper type",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Unexpected exception when evaluating object: expected null but got ReferenceError: Observable is not defined",
+          "name": "Subscriber interface: calling next(any) on (() => { let s = null; new Observable(_s => s = _s).subscribe({}); return s })() with too few arguments must throw TypeError",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Unexpected exception when evaluating object: expected null but got ReferenceError: Observable is not defined",
+          "name": "Subscriber interface: (() => { let s = null; new Observable(_s => s = _s).subscribe({}); return s })() must inherit property \"error(any)\" with the proper type",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Unexpected exception when evaluating object: expected null but got ReferenceError: Observable is not defined",
+          "name": "Subscriber interface: calling error(any) on (() => { let s = null; new Observable(_s => s = _s).subscribe({}); return s })() with too few arguments must throw TypeError",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Unexpected exception when evaluating object: expected null but got ReferenceError: Observable is not defined",
+          "name": "Subscriber interface: (() => { let s = null; new Observable(_s => s = _s).subscribe({}); return s })() must inherit property \"complete()\" with the proper type",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Unexpected exception when evaluating object: expected null but got ReferenceError: Observable is not defined",
+          "name": "Subscriber interface: (() => { let s = null; new Observable(_s => s = _s).subscribe({}); return s })() must inherit property \"addTeardown(VoidFunction)\" with the proper type",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Unexpected exception when evaluating object: expected null but got ReferenceError: Observable is not defined",
+          "name": "Subscriber interface: calling addTeardown(VoidFunction) on (() => { let s = null; new Observable(_s => s = _s).subscribe({}); return s })() with too few arguments must throw TypeError",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Unexpected exception when evaluating object: expected null but got ReferenceError: Observable is not defined",
+          "name": "Subscriber interface: (() => { let s = null; new Observable(_s => s = _s).subscribe({}); return s })() must inherit property \"active\" with the proper type",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Unexpected exception when evaluating object: expected null but got ReferenceError: Observable is not defined",
+          "name": "Subscriber interface: (() => { let s = null; new Observable(_s => s = _s).subscribe({}); return s })() must inherit property \"signal\" with the proper type",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_own_property: self does not have own property \"Observable\": expected property \"Observable\" missing",
+          "name": "Observable interface: existence and properties of interface object",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_own_property: self does not have own property \"Observable\": expected property \"Observable\" missing",
+          "name": "Observable interface object length",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_own_property: self does not have own property \"Observable\": expected property \"Observable\" missing",
+          "name": "Observable interface object name",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_own_property: self does not have own property \"Observable\": expected property \"Observable\" missing",
+          "name": "Observable interface: existence and properties of interface prototype object",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_own_property: self does not have own property \"Observable\": expected property \"Observable\" missing",
+          "name": "Observable interface: existence and properties of interface prototype object's \"constructor\" property",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_own_property: self does not have own property \"Observable\": expected property \"Observable\" missing",
+          "name": "Observable interface: existence and properties of interface prototype object's @@unscopables property",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_own_property: self does not have own property \"Observable\": expected property \"Observable\" missing",
+          "name": "Observable interface: operation subscribe(optional ObserverUnion, optional SubscribeOptions)",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Unexpected exception when evaluating object: expected null but got ReferenceError: Observable is not defined",
+          "name": "Observable must be primary interface of new Observable(() => {})",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Unexpected exception when evaluating object: expected null but got ReferenceError: Observable is not defined",
+          "name": "Stringification of new Observable(() => {})",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Unexpected exception when evaluating object: expected null but got ReferenceError: Observable is not defined",
+          "name": "Observable interface: new Observable(() => {}) must inherit property \"subscribe(optional ObserverUnion, optional SubscribeOptions)\" with the proper type",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Unexpected exception when evaluating object: expected null but got ReferenceError: Observable is not defined",
+          "name": "Observable interface: calling subscribe(optional ObserverUnion, optional SubscribeOptions) on new Observable(() => {}) with too few arguments must throw TypeError",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 9
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [],
+      "path": "tentative/observable-catch.any.js",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "catch(): Returns an Observable that is a pass-through for next()/complete()",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "catch(): Handle errors from source and flatten to a new Observable",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "catch(): Errors thrown in the catch() callback are sent to the consumer's error handler",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "catch(): CatchHandler can return an empty iterable",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "catch(): CatchHandler can return a Promise",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "catch(): should handle returning an async iterable",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "catch(): CatchHandler emits an error if the value returned is not convertible to an Observable",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "catch(): CatchHandler returns an Observable that throws immediately on subscription",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "catch(): Abort order between outer AbortSignal and inner CatchHandler subscriber's AbortSignal",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 2,
+        "PASS": 0,
+        "UNSUPPORTED": 42
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [],
+      "path": "tentative/observable-constructor.any.js",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_implements: The Observable interface is not implemented",
+          "name": "Observable constructor",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "subscribe() can be called with no arguments",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_implements: The Subscriber interface is not implemented",
+          "name": "Subscriber interface is not constructible",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "Subscribe with just a function as the next handler",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "Observable constructor calls initializer on subscribe",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "Observable error path called synchronously",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "Subscriber must have receiver",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "Subscriber next & error must recieve argument",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "Subscriber complete() will set active to false, and abort signal",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "Subscriber active is readonly",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "Subscriber signal is readonly",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "Observable should error if initializer throws",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "Subscription is inactive after complete()",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "Subscription is inactive after error()",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "Subscription is inactive when aborted signal is passed in",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "Subscriber#signal is not the same AbortSignal as the one passed into `subscribe()`",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "Subscription does not emit values after completion",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "Subscription does not emit values after error",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "Completing or nexting a subscriber after an error does nothing",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "Errors pushed to the subscriber that are not handled by the subscription are reported to the global",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "Errors thrown in the initializer that are not handled by the subscription are reported to the global",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "Subscription reports errors that are pushed after subscriber is closed by completion",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "Errors thrown by initializer function after subscriber is closed by completion are reported",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "Errors thrown by initializer function after subscriber is closed by error are reported",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "Errors pushed by initializer function after subscriber is closed by error are reported",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "Subscriber#complete() cannot re-entrantly invoke itself",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "Subscriber#error() cannot re-entrantly invoke itself",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "Unsubscription lifecycle",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "Teardowns are called in upstream->downstream order on consumer-initiated unsubscription",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "Teardowns are called in downstream->upstream order on consumer-initiated unsubscription with pre-aborted Signal",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "Producer-initiated unsubscription in a downstream Observable fires abort events before each teardown, in downstream->upstream order",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "Subscriber#error() value is stored as Subscriber's AbortSignal's reason",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "Aborting a subscription should stop emitting values",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "Calling subscribe should never throw an error synchronously, initializer throws error",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "Calling subscribe should never throw an error synchronously, subscriber pushes error",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "Teardown should be called when subscription is aborted",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "Teardowns should be called when subscription is closed by completion",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "Teardowns should be called when subscription is closed by subscriber pushing an error",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "Teardowns should be called when subscription is closed by subscriber throwing error",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "Teardowns should be called synchronously during addTeardown() if the subscription is inactive",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "Multiple subscriptions share the same producer and teardown runs only after last subscription abort",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "New subscription after complete creates new producer",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "Teardown runs after last unsubscribe regardless of unsubscription order",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "Subscriber iterates over a snapshot of its internal observers",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 7
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [],
+      "path": "tentative/observable-drop.any.js",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "drop(): Observable should skip the first n values from the source observable, then pass through the rest of the values and completion",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "drop(): Observable passes through errors from source Observable",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "drop(): Observable passes through errors from source observable even before drop count is met",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "drop(): Observable passes through completions from source observable even before drop count is met",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "drop(): Unsubscribing from the Observable returned by drop() also unsubscribes from the source Observable",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "drop(): A drop amount of 0 simply mirrors the source Observable",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "drop(): Passing negative value wraps to maximum value ",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 4,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "common/get-host-info.sub.js",
+          "status": "LOADED",
+          "url": "/common/get-host-info.sub.js"
+        }
+      ],
+      "notes": [],
+      "path": "tentative/observable-event-target-incumbent.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "test did not settle before the runner finished",
+          "name": "Cross-origin focus() -> blur preserves subscription incumbent in EventTarget.when().first()",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "test did not settle before the runner finished",
+          "name": "Removing a data: iframe preserves its opaque incumbent during pagehide",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "test did not settle before the runner finished",
+          "name": "Same-origin multi-realm EventTarget.when() preserves subscribing incumbent",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "test did not settle before the runner finished",
+          "name": "Detached subscribing incumbent does not fall back to dispatching or target frame",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 2
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [],
+      "path": "tentative/observable-event-target.any.js",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_implements: The EventTarget interface has an `when` method",
+          "name": "EventTarget.when() returns an Observable",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function (undefined reading 'when')",
+          "name": "Aborting the subscription should stop the emission of events",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function (undefined reading 'when')",
+          "name": "EventTarget Observables can multicast subscriptions for event handling",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 10
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [],
+      "path": "tentative/observable-every.any.js",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "every(): Promise resolves to true if all values pass the predicate",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "every(): Promise resolves to false if any value fails the predicate",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "every(): Abort the subscription to the source if the predicate does not pass",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "every(): Lifecycle checks when all values pass the predicate",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "every(): Lifecycle checks when any value fails the predicate",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "every(): Resolves with true if the observable completes without emitting a value",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "every(): Rejects with any error emitted from the source observable",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "every(): Rejects with any error thrown from the predicate",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "every(): Index is passed into the predicate",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "every(): Rejects with a DOMException if the source Observable is aborted",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 6
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [],
+      "path": "tentative/observable-filter.any.js",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "filter(): Returned Observable filters out results based on predicate",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "filter(): Errors thrown in filter predicate are emitted to Observer error() handler",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "filter(): Passes complete() through from source Observable",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "filter(): Passes error() through from source Observable",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "filter(): Upon source completion, source Observable teardown sequence happens after downstream filter complete() is called",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "filter(): Index is passed correctly to predicate",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 10
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [],
+      "path": "tentative/observable-finally.any.js",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "finally(): Mirrors all values and completions from source",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "finally(): Mirrors all values and errors from the source",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "finally(): Callback handler fires BEFORE the source observable completes",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "finally(): Callback handler fires BEFORE the source observable errors",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "finally(): Handlers run in composition order",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "finally(): Errors thrown in the finally handler (during Subscriber#error()) are reported to the global immediately",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "finally(): Errors thrown in the finally handler (during Subscriber#complete()) are reported to the global immediately",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "finally(): Callback is run if consumer aborts the subscription",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "finally(): Callback is run before next inner subscription in flatMap()",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "finally(): Callback is run before next inner subscription in switchMap()",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 6
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [],
+      "path": "tentative/observable-find.any.js",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "find(): Promise resolves with the first value that passes the predicate",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "find(): Promise resolves with undefined if no value passes the predicate",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "find(): Promise rejects with the error emitted from the source Observable",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "find(): Promise rejects with any error thrown from the predicate",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "find(): Passes the index of the value to the predicate",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "find(): Rejects with AbortError when the signal is aborted",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 5
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [],
+      "path": "tentative/observable-first.any.js",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "first(): Promise resolves with the first value from the source Observable",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "first(): Promise rejects with the error emitted from the source Observable",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "first(): Promise rejects with RangeError when source Observable completes without emitting any values",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "first(): Aborting a signal rejects the Promise with an AbortError DOMException",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "first(): Lifecycle",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 7
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [],
+      "path": "tentative/observable-flatMap.any.js",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "flatMap(): Flattens simple source Observable properly",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "flatMap(): Returned Observable passes through source Observable errors",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "flatMap(): Outer Subscription synchronously becomes inactive when an 'inner' Observable emits an error",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "flatMap(): Outer Subscription synchronously becomes inactive when an 'inner' Observable throws an error",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "flatMap(): result Observable does not complete until source and inner Observables all complete",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "flatMap(): result Observable does not complete after source Observable completes while there are still queued inner Observables to process Observables all complete",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "flatMap(): source and inner active Observables are both unsubscribed from once the outer subscription signal is aborted",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 6
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [],
+      "path": "tentative/observable-forEach.any.js",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "forEach(): Visitor callback called synchronously for each value",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "Errors thrown by Observable reject the returned promise",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "Errors pushed by Observable reject the returned promise",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "Errors thrown in the visitor callback reject the promise and unsubscribe from the source",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "forEach visitor callback rejection microtask ordering",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "forEach() promise resolves with undefined",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 4,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "common/get-host-info.sub.js",
+          "status": "LOADED",
+          "url": "/common/get-host-info.sub.js"
+        }
+      ],
+      "notes": [],
+      "path": "tentative/observable-from-iterable-abort-incumbent.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "test did not settle before the runner finished",
+          "name": "Cross-origin navigation cancel preserves Observable.from(asyncIterable) subscription incumbent",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "test did not settle before the runner finished",
+          "name": "Same-origin multi-realm Observable.from(asyncIterable) abort preserves subscribing incumbent",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "test did not settle before the runner finished",
+          "name": "Same-origin multi-realm Observable.from(syncIterable) abort preserves subscribing incumbent",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "test did not settle before the runner finished",
+          "name": "Detached subscribing incumbent does not fall back to aborting or target frame on iterable abort",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 4,
+        "PASS": 0,
+        "UNSUPPORTED": 44
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [],
+      "path": "tentative/observable-from.any.js",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "from(): Observable.from() is a function",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_throws_js: Number cannot convert to an Observable: threw ReferenceError: Observable is not defined (\"ReferenceError\") expected instance of \"TypeError\"",
+          "name": "from(): Failed conversions",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function (undefined reading 'when')",
+          "name": "from(): Given an observable, it returns that exact observable",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "from(): Given an array",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "from(): Iterable converts to Observable",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "from(): [Symbol.iterator] side-effects (one observable)",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_true: expected true got false",
+          "name": "from(): [Symbol.iterator] not callable",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "from(): [Symbol.iterator] not callable AFTER SUBSCRIBE throws",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "from(): [Symbol.iterator] returns null AFTER SUBSCRIBE throws",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "from(): [Symbol.iterator] is not cached",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "from(): [Symbol.iterator] side-effects (many observables)",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "from(): [Symbol.iterator] next() throws error",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "from(): Converts Promise to Observable",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "from(): Converts rejected Promise to Observable. No `unhandledrejection` event when error is handled by subscription",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_not_equals: Error was reported to the global: got disallowed value null",
+          "name": "from(): Rejections not handled by subscription are reported to the global, and still not sent as an unhandledrejection event",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "from(): Observable that implements @@iterator protocol gets converted as an Observable, not iterator",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "from(): Promise that implements @@iterator protocol gets converted as an iterable, not Promise",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "from(): Promise whose [Symbol.iterator] returns null converts as Promise",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected Error: thrown from @@iterator getter but got ReferenceError: Observable is not defined",
+          "name": "from(): Rethrows the error when Converting an object whose @@iterator method *getter* throws an error",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "from(): Async iterable protocol null, converts as iterator",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "from(): Asynchronous iterable conversion",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "from(): Asynchronous iterable multiple in-flight subscriptions",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "from(): Sync iterable multiple in-flight subscriptions",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "from(): Asynchronous generator conversion: can only be used once",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "from(): Promise-wrapping semantics of IteratorResult interface",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "from(): Errors thrown in Symbol.asyncIterator() are propagated synchronously",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "from(): Errors thrown in async iterator's next() GETTER are propagated in a microtask",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "from(): Errors thrown in async iterator's next() are propagated in a microtask",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "from(): Aborting sync iterable midway through iteration both stops iteration and invokes `IteratorRecord#return()",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "from(): Aborting async iterable midway through iteration both stops iteration and invokes `IteratorRecord#return()",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "from(): Sync iterable: `Iterator#return()` must return an Object, or an error is thrown",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "from(): Async iterable: `Iterator#return()` must return an Object, or a Promise rejects asynchronously",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "from(): Asynchronous iterable conversion, with synchronous iterable fallback",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "from(): Generator finally block runs when subscription is aborted",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "from(): Generator finally block run when Observable completes",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "from(): Generator finally block run when Observable errors",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "from(): Async generator finally block run when subscription is aborted",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "from(): Async generator finally block runs when Observable completes",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "from(): Async generator finally block run when Observable errors",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "from(): Sync iterable: error thrown from IteratorRecord#return() can be synchronously caught",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "from(): Async iterable: error thrown from IteratorRecord#return() is wrapped in rejected Promise",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "from(): Subscribing to an iterable Observable with an aborted signal does not call next()",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "from(): When iterable conversion aborts the subscription, next() is never called",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "from(): Aborting an async iterable subscription stops subsequent next() calls, but old next() Promise reactions are web-observable",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "from(): Abort after complete does NOT call IteratorRecord#return()",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "Invalid async iterator protocol error is surfaced before Subscriber#signal is consulted",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "Invalid iterator protocol error is surfaced before Subscriber#signal is consulted",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "No error is reported when aborting a subscription to a sync iterator that has no `return()` implementation",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 13
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [],
+      "path": "tentative/observable-inspect.any.js",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "inspect(): Provides a pre-subscription subscribe callback",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "inspect(): Provides a way to tap into the values and completions of the source observable using an observer",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "inspect(): Error handler does not stop error from being reported to the global, when subscriber does not pass error handler",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "inspect(): Provides a way to tap into the values and errors of the source observable using an observer. Errors are passed through",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "inspect(): ObserverCallback passed in",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "inspect(): Throwing an error in the observer next handler is caught and sent to the error callback of the result observable",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "inspect(): Throwing an error in the observer error handler in inspect() is caught and sent to the error callback of the result observable",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "inspect(): Throwing an error in the observer complete handler is caught and sent to the error callback of the result observable",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "inspect(): Throwing an error in the next handler function in do should be caught and sent to the error callback of the result observable",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "inspect(): Errors thrown in subscribe() Inspector handler subscribe handler are caught and sent to error callback",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "inspect(): Provides a way to tap into the moment a source observable is unsubscribed from",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "inspect(): Inspector abort() handler is not called if the source completes before the result is unsubscribed from",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "inspect(): Errors thrown from inspect()'s abort() handler are caught and reported to the global, because the subscription is already closed by the time the handler runs",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 5
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [],
+      "path": "tentative/observable-last.any.js",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "last(): Promise resolves to last value",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "last(): Promise rejects with emitted error",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "last(): Promise rejects with RangeError when source Observable completes without emitting any values",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "last(): Aborting a signal rejects the Promise with an AbortError DOMException",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "last(): Lifecycle",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 6
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [],
+      "path": "tentative/observable-map.any.js",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "map(): Maps values correctly",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "map(): Mapper errors are emitted to Observer error() handler",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "map(): Passes complete() through from source Observable",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "map(): Passes error() through from source Observable",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "map(): Upon source completion, source Observable teardown sequence happens before downstream mapper complete() is called",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "map(): Map observable unsubscription causes source Observable unsubscription. Mapper Observer's complete()/error() are not called",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 8
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [],
+      "path": "tentative/observable-reduce.any.js",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "reduce(): Reduces the values of the Observable, starting with the initial seed value",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "reduce(): Rejects if the source observable emits an error",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "reduce(): Seeds with the first value of the source, if no initial value is provided",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "reduce(): Errors thrown in reducer reject the promise and abort the source",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "reduce(): When source is empty, promise resolves with initial value",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "reduce(): When source is empty, AND no seed value is provided, the promise rejects with a TypeError",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "reduce(): Reject with an AbortError if the subscription is aborted before the source completes",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "reduce(): Reduces the values for different objects",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 7
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [],
+      "path": "tentative/observable-some.any.js",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "some(): subscriber is inactive after the first value that passes the predicate, because the source was unsubscribed from",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "<unnamed test>",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "<unnamed test>",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "some(): The returned promise rejects with an error if the predicate errors",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "some(): The returned promise rejects with an error if the source observable errors",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "some(): The returned promise resolves as false if the source observable completes without emitting a value",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "some(): The return promise rejects with a DOMException if the signal is aborted",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 6
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [],
+      "path": "tentative/observable-switchMap.any.js",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "switchMap(): result subscribes to one inner observable at a time, unsubscribing from the previous active one when a new one replaces it",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "switchMap(): result does not complete when the source observable completes, if the inner observable is still active",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "switchMap(): result emits an error if Mapper callback throws an error",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "switchMap(): result emits an error if the source observable emits an error",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "switchMap(): result emits an error if the inner observable emits an error",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "switchMap(): should unsubscribe in the correct order when user aborts the subscription",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 6
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [],
+      "path": "tentative/observable-take.any.js",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "take(): Takes the first N values from the source observable, then completes",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "take(): Forwards complete()s that happen before the take count is met, and unsubscribes from source Observable",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "take(): Should forward errors from the source observable",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "take(): take(0) should not subscribe to the source observable, and should return an observable that immediately completes",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "take(): Negative count is treated as maximum value",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "take(): No crash when take(1) unsubscribes from its source when next() is called, and the Subscriber iterates over the rest of the Observables",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 12
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [],
+      "path": "tentative/observable-takeUntil.any.js",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "takeUntil subscribes to source Observable and mirrors it uninterrupted",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "takeUntil subscribes to notifier",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "takeUntil: notifier next() unsubscribes from notifier",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "takeUntil: notifier error() unsubscribes from notifier",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "takeUntil: notifier throw Error unsubscribes from notifier",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "takeUntil: notifier next() unsubscribes from notifier & source observable",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "takeUntil()'s AbortSignal unsubscribes from notifier & source observable",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "takeUntil: source never subscribed to when notifier synchronously emits a value",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "takeUntil: source never subscribed to when notifier synchronously emits error",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "takeUntil: source is uninterrupted when notifier completes, even synchronously",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "takeUntil() mirrors the source Observable until its first next() value",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "takeUntil: notifier calls `Subscriber#error()` twice; second goes to global error handler",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 6
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [],
+      "path": "tentative/observable-toArray.any.js",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "toArray(): basic next/complete",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "toArray(): first error() rejects promise; subsequent error()s report the exceptions",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "toArray(): complete() resolves promise; subsequent error()s report the exceptions",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "toArray(): Subscribing with an aborted signal returns an immediately rejected promise",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "toArray(): Aborting the passed-in signal rejects the returned promise",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Observable is not defined",
+          "name": "Operator Promise abort ordering",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "tentative/resources/focus-frame.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 1,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [],
+      "path": "tentative/resources/navigate-abort-frame.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "ReferenceError: navigation is not defined",
+          "name": "<script #1 line 3>",
+          "status": "ERROR"
+        }
+      ]
+    }
+  ],
+  "filter": null,
+  "harness": "aux-engine/wpt-dom-testharness",
+  "limit": null,
+  "missing_apis": [
+    {
+      "files": [
+        "tentative/crashtests/observable-gc.any.js",
+        "tentative/crashtests/observable-takeUntil-toArray.any.js",
+        "tentative/observable-catch.any.js",
+        "tentative/observable-constructor.any.js",
+        "tentative/observable-drop.any.js",
+        "tentative/observable-every.any.js",
+        "tentative/observable-filter.any.js",
+        "tentative/observable-finally.any.js",
+        "tentative/observable-find.any.js",
+        "tentative/observable-first.any.js",
+        "tentative/observable-flatMap.any.js",
+        "tentative/observable-forEach.any.js",
+        "tentative/observable-from.any.js",
+        "tentative/observable-inspect.any.js",
+        "tentative/observable-last.any.js",
+        "tentative/observable-map.any.js",
+        "tentative/observable-reduce.any.js",
+        "tentative/observable-some.any.js",
+        "tentative/observable-switchMap.any.js",
+        "tentative/observable-take.any.js",
+        "tentative/observable-takeUntil.any.js",
+        "tentative/observable-toArray.any.js"
+      ],
+      "name": "Observable",
+      "occurrences": 229
+    }
+  ],
+  "schema": 1,
+  "tests": ".corpora/wpt/dom/observable",
+  "totals": {
+    "error": 1,
+    "fail": 49,
+    "files_executed": 28,
+    "files_selected": 28,
+    "files_with_subtests": 27,
+    "pass": 2,
+    "skipped_by_extension": 8,
+    "subtests": 284,
+    "unresolved_unsupported": 3,
+    "unsupported": 232
+  }
+}

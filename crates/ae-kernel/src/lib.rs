@@ -1,6 +1,4 @@
 #![forbid(unsafe_code)]
-// Diagnostics under construction still print to stderr.
-#![allow(clippy::print_stderr)]
 
 //! Trusted UI-free browser kernel broker: process lifecycle, pre-warmed spare
 //! renderer pool, site-per-process assignment, out-of-process frames,
@@ -20,9 +18,9 @@ use std::time::{Duration, Instant};
 use ae_base::{CapabilityToken, ProcessId, SiteKey, StoragePartitionId};
 use ae_ipc::{IpcError, KernelChannel, RendererChannel, channel_pair};
 use ae_ipc_schema::{
-    DamageRect, ErrorCode, FrameSeq, ImeKind, KernelToRenderer, KeyKind, MAX_FRAME_BYTES, NavId,
-    PROTOCOL_MAX_VERSION, PROTOCOL_MIN_VERSION, PointerKind, RendererToKernel, ShutdownReason,
-    TaskId, ViewId, negotiate_version,
+    DamageRect, ErrorCode, FrameSeq, KernelToRenderer, MAX_FRAME_BYTES, NavId,
+    PROTOCOL_MAX_VERSION, PROTOCOL_MIN_VERSION, RendererToKernel, ShutdownReason, TaskId, ViewId,
+    negotiate_version,
 };
 use ae_sandbox::{SandboxError, SandboxProfile, SandboxedChild, spawn_sandboxed_child};
 use ae_url::UrlError;
@@ -36,6 +34,7 @@ mod session;
 mod trace;
 mod view;
 
+pub use ae_ipc_schema::{ImeKind, KeyKind, PointerKind};
 pub use assign::{AgentClusterKey, IsolationError, IsolationMode};
 pub use frame::{FocusTarget, FrameBox, FrameError, FramePoint, FrameTree, HitTarget};
 pub use history::{
@@ -44,7 +43,10 @@ pub use history::{
 };
 pub use inbound::{Assembly, InboundFrame};
 pub use partition::{PartitionError, PartitionRegistry, StoragePartition, StoragePartitionKey};
-pub use session::{ChildExit, ChildFrame, IsolatedSession, NavigationOutcome, error_code_name};
+pub use session::{
+    ChildExit, ChildFrame, EvalOutcome, HitTargetInfo, InputOutcome, IsolatedSession,
+    NavigationOutcome, Outcome, RequestId, Settled, error_code_name,
+};
 pub use trace::{CounterKind, Counters, SCHEMA, Trace, Val, redact_url};
 pub use view::{StaleReason, ViewBook};
 
@@ -80,6 +82,8 @@ pub enum KernelError {
     Stale(StaleReason),
     /// The same navigation committed twice in one generation.
     DuplicateCommit,
+    /// The pending-request bound is reached.
+    QueueFull,
     /// The renderer reported a typed failure.
     Renderer {
         /// Reported code.
@@ -119,6 +123,7 @@ impl fmt::Display for KernelError {
             Self::Inbound(what) => write!(f, "invalid inbound frame: {what}"),
             Self::Stale(why) => write!(f, "stale frame: {}", why.as_str()),
             Self::DuplicateCommit => f.write_str("navigation committed twice"),
+            Self::QueueFull => f.write_str("too many requests in flight"),
             Self::Renderer { code, detail } => write!(f, "renderer error {code:?}: {detail}"),
             Self::Isolation(err) => write!(f, "site isolation error: {err}"),
             Self::Frame(err) => write!(f, "frame tree error: {err}"),
@@ -148,6 +153,7 @@ impl std::error::Error for KernelError {
             | Self::Inbound(_)
             | Self::Stale(_)
             | Self::DuplicateCommit
+            | Self::QueueFull
             | Self::Renderer { .. }
             | Self::MissingProcess(_)
             | Self::MissingView => None,
@@ -182,6 +188,39 @@ impl From<UrlError> for KernelError {
 impl From<SandboxError> for KernelError {
     fn from(err: SandboxError) -> Self {
         Self::Sandbox(err)
+    }
+}
+
+impl KernelError {
+    /// A copy for settling a request while keeping the original for reporting.
+    #[must_use]
+    pub fn clone_for_settle(&self) -> Self {
+        match self {
+            Self::Stale(reason) => Self::Stale(*reason),
+            Self::DuplicateCommit => Self::DuplicateCommit,
+            Self::QueueFull => Self::QueueFull,
+            Self::MissingView => Self::MissingView,
+            Self::Renderer { code, detail } => Self::Renderer {
+                code: *code,
+                detail: detail.clone(),
+            },
+            Self::ProtocolViolation(reason) => Self::ProtocolViolation(reason),
+            Self::Inbound(what) => Self::Inbound(what),
+            Self::Negotiation { offered, spoke } => Self::Negotiation {
+                offered: *offered,
+                spoke: *spoke,
+            },
+            Self::Exited => Self::Exited,
+            Self::MissingProcess(pid) => Self::MissingProcess(*pid),
+            Self::Timeout
+            | Self::Isolation(_)
+            | Self::Frame(_)
+            | Self::Partition(_)
+            | Self::Url(_)
+            | Self::Sandbox(_)
+            | Self::Ipc(_)
+            | Self::Trace(_) => Self::Timeout,
+        }
     }
 }
 
@@ -339,7 +378,7 @@ impl RendererHandle {
             capability_token,
         })?;
 
-        if let Reply::SiteAssigned = self.read_terminal(HANDSHAKE_TIMEOUT, &Expect::default())? {
+        if let RendererToKernel::SiteAssigned { .. } = self.read_any(HANDSHAKE_TIMEOUT)? {
             self.assigned_site = Some(site);
             return Ok(());
         }
@@ -355,237 +394,39 @@ impl RendererHandle {
     /// Returns [`KernelError`] on IPC error or mismatched nonce (terminating the child).
     pub fn ping(&mut self, nonce: u64) -> Result<(), KernelError> {
         self.channel.send(&KernelToRenderer::Ping { nonce })?;
-        if let Reply::Pong = self.read_terminal(DEFAULT_REQUEST_TIMEOUT, &Expect::default())? {
+        if let RendererToKernel::Pong { .. } = self.read_any(DEFAULT_REQUEST_TIMEOUT)? {
             return Ok(());
         }
         self.kill_and_reap();
         Err(KernelError::ProtocolViolation("mismatched Pong nonce"))
     }
 
-    /// Creates a view generation and loads a document into it.
+    /// Writes one command without waiting for the reply.
     ///
     /// # Errors
-    /// Returns [`KernelError`] on IPC failure, a deadline exit or a renderer
-    /// error. A failed load leaves no view bound.
-    #[allow(clippy::too_many_arguments)]
-    pub fn load_document(
-        &mut self,
-        view: ViewId,
-        nav: NavId,
-        task: TaskId,
-        url: &str,
-        html: &str,
-        width: u32,
-        height: u32,
-        scale_milli: u32,
-        scroll: (i32, i32),
-        first_frame: u64,
-        deadline: Duration,
-    ) -> Result<Reply, KernelError> {
-        self.channel.send(&KernelToRenderer::CreateView {
-            view,
-            width,
-            height,
-            scale_milli,
-        })?;
-        self.channel.send(&KernelToRenderer::LoadDocument {
-            view,
-            nav,
-            task,
-            url: url.to_owned(),
-            html: html.to_owned(),
-            scroll_x: scroll.0,
-            scroll_y: scroll.1,
-            first_frame,
-        })?;
-        self.exchange(deadline, &Expect::view(view, nav))
+    /// Returns [`KernelError`] when the command cannot be encoded or written.
+    pub fn send(&mut self, msg: &KernelToRenderer) -> Result<(), KernelError> {
+        Ok(self.channel.send(msg)?)
     }
 
-    /// Runs timers on a view.
+    /// Reads one reply if the child has already produced one.
     ///
     /// # Errors
-    /// See [`Self::load_document`].
-    pub fn tick(
-        &mut self,
-        view: ViewId,
-        nav: NavId,
-        task: TaskId,
-        now_ms: u64,
-        deadline: Duration,
-    ) -> Result<Reply, KernelError> {
-        self.channel
-            .send(&KernelToRenderer::Tick { view, task, now_ms })?;
-        self.exchange(deadline, &Expect::view(view, nav))
+    /// Returns [`KernelError`] on a transport failure.
+    pub fn try_take(&mut self) -> Result<Option<RendererToKernel>, KernelError> {
+        match self.channel.try_recv() {
+            Ok(message) => Ok(message),
+            Err(IpcError::Timeout) => Ok(None),
+            Err(err) => Err(KernelError::from(err)),
+        }
     }
 
-    /// Scrolls a view.
-    ///
-    /// # Errors
-    /// See [`Self::load_document`].
-    pub fn scroll(
-        &mut self,
-        view: ViewId,
-        nav: NavId,
-        x: i32,
-        y: i32,
-        deadline: Duration,
-    ) -> Result<Reply, KernelError> {
-        self.channel
-            .send(&KernelToRenderer::Scroll { view, x, y })?;
-        self.exchange(deadline, &Expect::view(view, nav))
-    }
-
-    /// Evaluates an expression in the page realm.
-    ///
-    /// # Errors
-    /// See [`Self::load_document`].
-    pub fn eval(
-        &mut self,
-        view: ViewId,
-        nav: NavId,
-        task: TaskId,
-        expr: &str,
-        deadline: Duration,
-    ) -> Result<Reply, KernelError> {
-        self.channel.send(&KernelToRenderer::Eval {
-            view,
-            nav,
-            task,
-            expr: expr.to_owned(),
-        })?;
-        self.exchange(deadline, &Expect::view(view, nav))
-    }
-
-    /// Hit-tests a viewport point.
-    ///
-    /// # Errors
-    /// See [`Self::load_document`].
-    pub fn hit_test(
-        &mut self,
-        view: ViewId,
-        nav: NavId,
-        x: f32,
-        y: f32,
-        deadline: Duration,
-    ) -> Result<Reply, KernelError> {
-        self.channel
-            .send(&KernelToRenderer::HitTest { view, nav, x, y })?;
-        self.exchange(deadline, &Expect::view(view, nav))
-    }
-
-    /// Lists the document's focus stops.
-    ///
-    /// # Errors
-    /// See [`Self::load_document`].
-    pub fn focusables(
-        &mut self,
-        view: ViewId,
-        nav: NavId,
-        deadline: Duration,
-    ) -> Result<Reply, KernelError> {
-        self.channel
-            .send(&KernelToRenderer::Focusables { view, nav })?;
-        self.exchange(deadline, &Expect::view(view, nav))
-    }
-
-    /// Returns the page's rendered text.
-    ///
-    /// # Errors
-    /// See [`Self::load_document`].
-    pub fn visible_text(
-        &mut self,
-        view: ViewId,
-        nav: NavId,
-        deadline: Duration,
-    ) -> Result<Reply, KernelError> {
-        self.channel
-            .send(&KernelToRenderer::VisibleText { view, nav })?;
-        self.exchange(deadline, &Expect::view(view, nav))
-    }
-
-    /// Dispatches a pointer event.
-    ///
-    /// # Errors
-    /// See [`Self::load_document`].
-    #[allow(clippy::too_many_arguments)]
-    pub fn pointer(
-        &mut self,
-        view: ViewId,
-        nav: NavId,
-        pointer: PointerKind,
-        x: f32,
-        y: f32,
-        dx: f32,
-        dy: f32,
-        button: u8,
-        click_count: u8,
-        modifiers: u8,
-        deadline: Duration,
-    ) -> Result<Reply, KernelError> {
-        self.channel.send(&KernelToRenderer::Pointer {
-            view,
-            nav,
-            pointer,
-            x,
-            y,
-            dx,
-            dy,
-            button,
-            click_count,
-            modifiers,
-        })?;
-        self.exchange(deadline, &Expect::view(view, nav))
-    }
-
-    /// Dispatches a key transition.
-    ///
-    /// # Errors
-    /// See [`Self::load_document`].
-    #[allow(clippy::too_many_arguments)]
-    pub fn key(
-        &mut self,
-        view: ViewId,
-        nav: NavId,
-        key: KeyKind,
-        name: &str,
-        code: &str,
-        text: &str,
-        modifiers: u8,
-        repeat: bool,
-        deadline: Duration,
-    ) -> Result<Reply, KernelError> {
-        self.channel.send(&KernelToRenderer::Key {
-            view,
-            nav,
-            key,
-            name: name.to_owned(),
-            code: code.to_owned(),
-            text: text.to_owned(),
-            modifiers,
-            repeat,
-        })?;
-        self.exchange(deadline, &Expect::view(view, nav))
-    }
-
-    /// Advances an IME composition.
-    ///
-    /// # Errors
-    /// See [`Self::load_document`].
-    pub fn ime(
-        &mut self,
-        view: ViewId,
-        nav: NavId,
-        ime: ImeKind,
-        text: &str,
-        deadline: Duration,
-    ) -> Result<Reply, KernelError> {
-        self.channel.send(&KernelToRenderer::Ime {
-            view,
-            nav,
-            ime,
-            text: text.to_owned(),
-        })?;
-        self.exchange(deadline, &Expect::view(view, nav))
+    /// Reads one message with a deadline, for the lifecycle handshakes.
+    fn read_any(&mut self, deadline: Duration) -> Result<RendererToKernel, KernelError> {
+        match self.channel.recv_within(deadline) {
+            Ok(message) => Ok(message),
+            Err(err) => Err(KernelError::from(err)),
+        }
     }
 
     /// Drops a view generation in the renderer (fire and forget, idempotent).
@@ -605,208 +446,9 @@ impl RendererHandle {
         Ok(self.channel.send(&KernelToRenderer::Cancel { task })?)
     }
 
-    /// Sends a request and reads until its terminal reply, assembling any frame.
-    fn exchange(&mut self, deadline: Duration, expect: &Expect) -> Result<Reply, KernelError> {
-        if self.pending_reply {
-            // A previous request expired; its reply is still queued. Consume it
-            // so this one does not read the wrong frame.
-            self.drain_inflight(Duration::from_millis(500))?;
-        }
-        let outcome = self.collect_reply(deadline, expect);
-        self.pending_reply = matches!(outcome, Err(KernelError::Timeout));
-        outcome
-    }
-
-    fn collect_reply(&mut self, deadline: Duration, expect: &Expect) -> Result<Reply, KernelError> {
-        let started = Instant::now();
-        self.read_terminal(deadline, expect).and_then(|reply| {
-            let remaining = deadline.saturating_sub(started.elapsed());
-            match reply {
-                Reply::DocLoaded {
-                    nav,
-                    dom_mutations,
-                    script_errors,
-                    elapsed_us,
-                    frame: None,
-                } => {
-                    let frame = self.read_frame(remaining, expect)?;
-                    Ok(Reply::DocLoaded {
-                        nav,
-                        dom_mutations,
-                        script_errors,
-                        elapsed_us,
-                        frame: Some(frame),
-                    })
-                }
-                Reply::TickDone {
-                    dom_mutations,
-                    painted: true,
-                    frame: None,
-                } => {
-                    let frame = self.read_frame(remaining, expect)?;
-                    Ok(Reply::TickDone {
-                        dom_mutations,
-                        painted: true,
-                        frame: Some(frame),
-                    })
-                }
-                Reply::EvalDone {
-                    task,
-                    dom_mutations,
-                    painted: true,
-                    value,
-                    frame: None,
-                } => {
-                    let frame = self.read_frame(remaining, expect)?;
-                    Ok(Reply::EvalDone {
-                        task,
-                        dom_mutations,
-                        painted: true,
-                        value,
-                        frame: Some(frame),
-                    })
-                }
-                other => Ok(other),
-            }
-        })
-    }
-
     /// Reads until a non-frame terminal message arrives.
     #[allow(clippy::never_loop)]
     #[allow(clippy::too_many_lines)]
-    fn read_terminal(&mut self, deadline: Duration, expect: &Expect) -> Result<Reply, KernelError> {
-        let started = Instant::now();
-        loop {
-            let remaining = deadline.saturating_sub(started.elapsed());
-            if remaining.is_zero() {
-                return Err(KernelError::Timeout);
-            }
-            let message = self.channel.recv_within(remaining)?;
-            match message {
-                RendererToKernel::SiteAssigned { .. } => return Ok(Reply::SiteAssigned),
-                RendererToKernel::EvalDone {
-                    view,
-                    task,
-                    dom_mutations,
-                    painted,
-                    value,
-                    ..
-                } => {
-                    Self::check_view(expect, view)?;
-                    return Ok(Reply::EvalDone {
-                        task,
-                        dom_mutations,
-                        painted,
-                        value,
-                        frame: None,
-                    });
-                }
-                RendererToKernel::HitTestDone {
-                    view,
-                    found,
-                    tag,
-                    dom_id,
-                    href,
-                    x,
-                    y,
-                    width,
-                    height,
-                    ..
-                } => {
-                    Self::check_view(expect, view)?;
-                    return Ok(Reply::HitTestDone {
-                        found,
-                        tag,
-                        dom_id,
-                        href,
-                        bounds: (x, y, width, height),
-                    });
-                }
-                RendererToKernel::FocusablesDone { view, stops, .. } => {
-                    Self::check_view(expect, view)?;
-                    return Ok(Reply::FocusablesDone { stops });
-                }
-                RendererToKernel::VisibleTextDone { view, text, .. } => {
-                    Self::check_view(expect, view)?;
-                    return Ok(Reply::VisibleTextDone { text });
-                }
-                RendererToKernel::InputDone {
-                    view,
-                    changed,
-                    painted,
-                    ..
-                } => {
-                    Self::check_view(expect, view)?;
-                    return Ok(Reply::InputDone { changed, painted });
-                }
-                RendererToKernel::Pong { .. } => return Ok(Reply::Pong),
-                RendererToKernel::ShuttingDown { .. } => return Ok(Reply::ShuttingDown),
-                RendererToKernel::Cancelled { .. } => return Ok(Reply::Cancelled),
-                RendererToKernel::Error { code, detail } => {
-                    return Ok(Reply::Failed { code, detail });
-                }
-                RendererToKernel::DocLoaded {
-                    view,
-                    nav,
-                    dom_mutations,
-                    script_errors,
-                    elapsed_us,
-                } => {
-                    Self::check_generation(expect, view, nav)?;
-                    return Ok(Reply::DocLoaded {
-                        nav,
-                        dom_mutations,
-                        script_errors,
-                        elapsed_us,
-                        frame: None,
-                    });
-                }
-                RendererToKernel::TickDone {
-                    view,
-                    task: _,
-                    dom_mutations,
-                    painted,
-                } => {
-                    Self::check_view(expect, view)?;
-                    return Ok(Reply::TickDone {
-                        dom_mutations,
-                        painted,
-                        frame: None,
-                    });
-                }
-                RendererToKernel::FrameHeader {
-                    view, nav, frame, ..
-                } => {
-                    let assembly = self.open_assembly(view, nav, frame, &message)?;
-                    return Ok(Reply::Frame(
-                        self.finish_assembly(assembly, deadline, expect)?,
-                    ));
-                }
-                RendererToKernel::FrameReady {
-                    view,
-                    nav,
-                    frame,
-                    copied,
-                    damage,
-                } => {
-                    let pixels = self.read_ringed(view, nav, frame, copied, &damage, expect)?;
-                    return Ok(Reply::Frame(pixels));
-                }
-                other => {
-                    eprintln!("terminal saw {other:?}");
-                    return Err(KernelError::ProtocolViolation(match other {
-                        RendererToKernel::FrameChunk { .. } => "chunk without a header",
-                        RendererToKernel::RendererReady { .. } => "duplicate handshake",
-                        RendererToKernel::HelloAck { .. } | RendererToKernel::Reject { .. } => {
-                            "handshake after InitRenderer"
-                        }
-                        _ => "unexpected renderer message",
-                    }));
-                }
-            }
-        }
-    }
-
     /// Reads one whole frame for `expect`.
     #[allow(clippy::never_loop)]
     fn read_frame(
@@ -831,12 +473,11 @@ impl RendererHandle {
                     return self.read_ringed(view, nav, frame, copied, &damage, expect);
                 }
                 message @ RendererToKernel::FrameHeader { .. } => break message,
-                RendererToKernel::Error { code, detail } => {
+                RendererToKernel::Error { code, detail, .. } => {
                     return Err(KernelError::Renderer { code, detail });
                 }
                 RendererToKernel::Cancelled { .. } => return Err(KernelError::Exited),
                 other => {
-                    eprintln!("terminal saw {other:?}");
                     return Err(KernelError::ProtocolViolation(match other {
                         RendererToKernel::FrameChunk { .. } => "chunk without a header",
                         _ => "expected a frame header",
@@ -923,7 +564,7 @@ impl RendererHandle {
                     bytes,
                     ..
                 } => assembly.push(frame, index, &bytes)?,
-                RendererToKernel::Error { code, detail } => {
+                RendererToKernel::Error { code, detail, .. } => {
                     return Err(KernelError::Renderer { code, detail });
                 }
                 other => {
@@ -999,7 +640,9 @@ impl RendererHandle {
                 self.rings.remove(&view);
                 Ok(false)
             }
-            RendererToKernel::Error { code, detail } => Err(KernelError::Renderer { code, detail }),
+            RendererToKernel::Error { code, detail, .. } => {
+                Err(KernelError::Renderer { code, detail })
+            }
             other => {
                 let _ = other;
                 Err(KernelError::ProtocolViolation("expected a ring answer"))
@@ -1116,6 +759,33 @@ impl RendererHandle {
         self.read_frame(deadline, &Expect::view(view, nav))
     }
 
+    /// Finishes a frame whose start message the caller already consumed.
+    ///
+    /// # Errors
+    /// Returns [`KernelError`] on transport or validation failure.
+    pub fn complete_frame(
+        &mut self,
+        view: ViewId,
+        nav: NavId,
+        start: &RendererToKernel,
+        deadline: Duration,
+    ) -> Result<InboundFrame, KernelError> {
+        let expect = Expect::view(view, nav);
+        match start {
+            RendererToKernel::FrameReady {
+                frame,
+                copied,
+                damage,
+                ..
+            } => self.read_ringed(view, nav, *frame, *copied, damage, &expect),
+            RendererToKernel::FrameHeader { frame, .. } => {
+                let assembly = self.open_assembly(view, nav, *frame, start)?;
+                self.finish_assembly(assembly, deadline, &expect)
+            }
+            _ => Err(KernelError::ProtocolViolation("not a frame start")),
+        }
+    }
+
     /// Consumes one expired reply, discarding its frame, if anything is queued.
     ///
     /// # Errors
@@ -1139,7 +809,7 @@ impl RendererHandle {
                     Some(left) => chunks_left = Some(left.saturating_sub(1)),
                     None => return Ok(()),
                 },
-                Ok(RendererToKernel::Error { code, detail }) => {
+                Ok(RendererToKernel::Error { code, detail, .. }) => {
                     return Err(KernelError::Renderer { code, detail });
                 }
                 // A non-frame terminal without a frame ends the expired reply.
@@ -1194,14 +864,8 @@ impl RendererHandle {
             }
             match self.channel.recv_within(remaining) {
                 Ok(RendererToKernel::ShuttingDown { .. }) | Err(IpcError::Closed) => break,
-                // A late frame from a task that already expired.
-                Ok(RendererToKernel::FrameHeader { .. } | RendererToKernel::FrameChunk { .. }) => {}
-                Ok(_) => {
-                    self.kill_and_reap();
-                    return Err(KernelError::ProtocolViolation(
-                        "unexpected response to Shutdown",
-                    ));
-                }
+                // Anything still in flight from an earlier request.
+                Ok(_) => {}
                 Err(err) => {
                     self.kill_and_reap();
                     return Err(KernelError::from(err));
@@ -1509,6 +1173,7 @@ fn stub_matches(
     channel
         .send(&RendererToKernel::Error {
             code: ErrorCode::StaleGeneration,
+            request: 0,
             detail: "stub stale".to_owned(),
         })
         .is_ok()
@@ -1626,7 +1291,11 @@ fn run_socket_renderer_worker(mut channel: RendererChannel) -> bool {
                     .is_ok();
             }
             Ok(KernelToRenderer::LoadDocument {
-                view, nav, html, ..
+                view,
+                nav,
+                request,
+                html,
+                ..
             }) => {
                 current = Some((view, nav));
                 let mutations = u32::try_from(html.matches('<').count()).unwrap_or(0);
@@ -1634,6 +1303,7 @@ fn run_socket_renderer_worker(mut channel: RendererChannel) -> bool {
                     .send(&RendererToKernel::DocLoaded {
                         view,
                         nav,
+                        request,
                         dom_mutations: mutations,
                         script_errors: 0,
                         elapsed_us: 0,
@@ -1644,7 +1314,9 @@ fn run_socket_renderer_worker(mut channel: RendererChannel) -> bool {
                     return false;
                 }
             }
-            Ok(KernelToRenderer::Eval { view, nav, .. }) => {
+            Ok(KernelToRenderer::Eval {
+                view, nav, request, ..
+            }) => {
                 if !stub_matches(current.as_ref(), view, nav, &mut channel) {
                     return false;
                 }
@@ -1653,6 +1325,7 @@ fn run_socket_renderer_worker(mut channel: RendererChannel) -> bool {
                         view,
                         nav,
                         task: TaskId::FIRST,
+                        request,
                         value: "stub".to_owned(),
                         dom_mutations: 0,
                         painted: false,
@@ -1662,7 +1335,13 @@ fn run_socket_renderer_worker(mut channel: RendererChannel) -> bool {
                     return false;
                 }
             }
-            Ok(KernelToRenderer::HitTest { view, nav, x, y }) => {
+            Ok(KernelToRenderer::HitTest {
+                view,
+                nav,
+                request,
+                x,
+                y,
+            }) => {
                 if !stub_matches(current.as_ref(), view, nav, &mut channel) {
                     return false;
                 }
@@ -1670,6 +1349,7 @@ fn run_socket_renderer_worker(mut channel: RendererChannel) -> bool {
                     .send(&RendererToKernel::HitTestDone {
                         view,
                         nav,
+                        request,
                         found: true,
                         tag: "a".to_owned(),
                         dom_id: "stub".to_owned(),
@@ -1684,7 +1364,7 @@ fn run_socket_renderer_worker(mut channel: RendererChannel) -> bool {
                     return false;
                 }
             }
-            Ok(KernelToRenderer::Focusables { view, nav }) => {
+            Ok(KernelToRenderer::Focusables { view, nav, request }) => {
                 if !stub_matches(current.as_ref(), view, nav, &mut channel) {
                     return false;
                 }
@@ -1692,6 +1372,7 @@ fn run_socket_renderer_worker(mut channel: RendererChannel) -> bool {
                     .send(&RendererToKernel::FocusablesDone {
                         view,
                         nav,
+                        request,
                         stops: vec![(1, "a#stub".to_owned())],
                     })
                     .is_err()
@@ -1699,7 +1380,7 @@ fn run_socket_renderer_worker(mut channel: RendererChannel) -> bool {
                     return false;
                 }
             }
-            Ok(KernelToRenderer::VisibleText { view, nav }) => {
+            Ok(KernelToRenderer::VisibleText { view, nav, request }) => {
                 if !stub_matches(current.as_ref(), view, nav, &mut channel) {
                     return false;
                 }
@@ -1707,6 +1388,7 @@ fn run_socket_renderer_worker(mut channel: RendererChannel) -> bool {
                     .send(&RendererToKernel::VisibleTextDone {
                         view,
                         nav,
+                        request,
                         text: "stub text".to_owned(),
                     })
                     .is_err()
@@ -1715,9 +1397,15 @@ fn run_socket_renderer_worker(mut channel: RendererChannel) -> bool {
                 }
             }
             Ok(
-                KernelToRenderer::Pointer { view, nav, .. }
-                | KernelToRenderer::Key { view, nav, .. }
-                | KernelToRenderer::Ime { view, nav, .. },
+                KernelToRenderer::Pointer {
+                    view, nav, request, ..
+                }
+                | KernelToRenderer::Key {
+                    view, nav, request, ..
+                }
+                | KernelToRenderer::Ime {
+                    view, nav, request, ..
+                },
             ) => {
                 if !stub_matches(current.as_ref(), view, nav, &mut channel) {
                     return false;
@@ -1726,6 +1414,7 @@ fn run_socket_renderer_worker(mut channel: RendererChannel) -> bool {
                     .send(&RendererToKernel::InputDone {
                         view,
                         nav,
+                        request,
                         changed: true,
                         painted: false,
                     })

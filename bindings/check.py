@@ -79,6 +79,7 @@ def main() -> int:
     for symbol in (
         "aux_engine_abi_version",
         "aux_engine_contract_version",
+        "aux_engine_host_roundtrip",
         "aux_engine_eval",
     ):
         if symbol not in header:
@@ -94,6 +95,7 @@ def main() -> int:
     for symbol in (
         "aux_engine_abi_version",
         "aux_engine_contract_version",
+        "aux_engine_host_roundtrip",
         "aux_engine_eval",
     ):
         if symbol not in typescript:
@@ -113,6 +115,7 @@ def main() -> int:
     for symbol in (
         "aux_engine_abi_version",
         "aux_engine_contract_version",
+        "aux_engine_host_roundtrip",
         "aux_engine_eval",
     ):
         if symbol not in python:
@@ -129,6 +132,18 @@ def main() -> int:
             return fail(f"Swift is missing {SWIFT_NAMES[code]}")
         if int(match.group(1)) != expected[code]:
             return fail(f"Swift {SWIFT_NAMES[code]} drifted from the C header")
+    for symbol in (
+        "aux_engine_abi_version",
+        "aux_engine_contract_version",
+        "aux_engine_host_roundtrip",
+        "aux_engine_eval",
+    ):
+        if symbol not in swift:
+            return fail(f"Swift is missing {symbol}")
+    for name, expected_version in (("ABI_VERSION", abi_version), ("CONTRACT_VERSION", contract_version)):
+        match = re.search(rf"{name}: (?:UInt32|UInt16) = (\d+)", swift)
+        if match is None or int(match.group(1)) != expected_version:
+            return fail(f"Swift {name} drifted from the C header")
 
     kotlin = read("kotlin/AuxEngine.kt")
     for code in CODES:
@@ -137,7 +152,12 @@ def main() -> int:
             return fail(f"Kotlin is missing {KOTLIN_NAMES[code]}")
         if int(match.group(1)) != expected[code]:
             return fail(f"Kotlin {KOTLIN_NAMES[code]} drifted from the C header")
-    for symbol in ("aux_engine_abi_version", "aux_engine_eval"):
+    for symbol in (
+        "aux_engine_abi_version",
+        "aux_engine_contract_version",
+        "aux_engine_host_roundtrip",
+        "aux_engine_eval",
+    ):
         if symbol not in kotlin:
             return fail(f"Kotlin is missing {symbol}")
 

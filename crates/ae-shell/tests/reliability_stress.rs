@@ -13,7 +13,7 @@ use ae_shell::window_chrome::{
     ChromeHit, ChromeState, ChromeTab, FindBarState, OmniboxEditState, ThemeMode,
     chrome_html_scaled, hit_test_state, new_tab_html, resolve_omnibox_input,
 };
-use ae_shell::{InteractiveBrowser, ProcessLauncher};
+use ae_shell::{InteractiveBrowser, ProcessLauncher, locate_renderer_binary};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -51,12 +51,13 @@ fn current_rss_kib() -> Option<u64> {
 }
 
 fn open_tab(url: &str, html: &str) -> Result<InteractiveBrowser, Box<dyn std::error::Error>> {
+    let launcher = ProcessLauncher::SandboxedRenderer(locate_renderer_binary()?);
     let browser = InteractiveBrowser::open(
         HostSurface::Headless {
             width: 1120,
             height: 760,
         },
-        ProcessLauncher::UnixSocketWorker,
+        launcher,
         url,
         html,
     )?;

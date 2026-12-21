@@ -2,9 +2,10 @@
 
 //! In-process worker mailboxes.
 //!
-//! Spec: HTML dedicated workers, shared workers, and service workers, plus a
-//! worklet message port. These types are queues and a frame clock. They are
-//! not OS threads, a JavaScript realm, or a display.
+//! Spec: HTML §10 dedicated workers, shared workers, and service workers, plus
+//! a worklet message port, and HTML §9.5 structured clone transfer. These
+//! types are queues and a frame clock. They are not OS threads, a JavaScript
+//! realm, or a display.
 //!
 //! A service worker claims only clients that already exist, and only after
 //! activation. `intercept` returns a recorded response for a claimed client
@@ -17,6 +18,7 @@
 
 mod dedicated;
 mod error;
+mod message;
 mod service;
 mod shared;
 mod worklet;

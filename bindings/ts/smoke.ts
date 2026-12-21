@@ -4,12 +4,17 @@ import {
   AUX_ENGINE_EVAL_ERROR,
   AUX_ENGINE_OK,
   AUX_ENGINE_TRUNCATED,
+  CONTRACT_VERSION,
+  HOST_ROUNDTRIP_SYMBOL,
   AuxEngine,
   EvalError,
   abiVersion,
+  contractVersion,
+  contractVersionBinding,
   encodeExpression,
   evaluateOrThrow,
   finishEval,
+  hostRoundtripBinding,
   isEvalStatus,
 } from "./aux-engine.ts";
 
@@ -20,6 +25,10 @@ function check(condition: boolean, message: string): void {
 }
 
 check(abiVersion() === ABI_VERSION, "abiVersion must equal ABI_VERSION");
+check(contractVersion() === CONTRACT_VERSION, "contractVersion must equal CONTRACT_VERSION");
+check(contractVersionBinding().symbol === "aux_engine_contract_version", "contract symbol");
+check(hostRoundtripBinding().symbol === HOST_ROUNDTRIP_SYMBOL, "host roundtrip symbol");
+check(HOST_ROUNDTRIP_SYMBOL === "aux_engine_host_roundtrip", "host roundtrip C symbol");
 check(isEvalStatus(AUX_ENGINE_OK), "OK must be a status");
 check(!isEvalStatus(999), "999 must not be a status");
 

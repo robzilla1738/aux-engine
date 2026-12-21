@@ -32,11 +32,47 @@ use shell::{Cause, Phase, Shell, SlotId, TabId};
 const ALPHA: &str = pages::BUSY_URL;
 const BETA: &str = pages::STATIC_URL;
 
-fn shell() -> Shell {
+/// The shell plus the address field the app now owns.
+struct Harness {
+    shell: Shell,
+    field: rune::TextEdit,
+}
+
+impl std::ops::Deref for Harness {
+    type Target = Shell;
+    fn deref(&self) -> &Shell {
+        &self.shell
+    }
+}
+
+impl std::ops::DerefMut for Harness {
+    fn deref_mut(&mut self) -> &mut Shell {
+        &mut self.shell
+    }
+}
+
+impl Harness {
+    fn submit(&mut self) {
+        let typed = self.field.text.clone();
+        self.shell.submit_field(&typed);
+    }
+}
+
+fn shell() -> Harness {
     let mut shell = Shell::new().expect("engine");
     shell.open(ALPHA).expect("first tab");
-    settle(&mut shell);
-    shell
+    let mut harness = Harness {
+        shell,
+        field: rune::TextEdit::default(),
+    };
+    settle(&mut harness.shell);
+    let origin = harness
+        .shell
+        .active_pane()
+        .map(|pane| pane.committed_origin().to_owned())
+        .unwrap_or_default();
+    harness.field.text = origin;
+    harness
 }
 
 /// Runs frames until `done` holds or the budget runs out.
@@ -82,8 +118,7 @@ fn a_committed_navigation_sets_the_origin_from_the_view_event() {
     assert_eq!(pane.committed_origin(), ALPHA);
     assert!(pane.content().document > 0, "a document committed");
     assert_eq!(
-        shell.field().text,
-        ALPHA,
+        shell.field.text, ALPHA,
         "field mirrors the committed origin"
     );
     assert!(shell.paints() > 0, "the committed document was presented");
@@ -95,32 +130,37 @@ fn typed_text_stays_pending_and_a_failure_restores_the_committed_origin() {
 
     let tab = shell.active().expect("tab");
     shell.set_field_focused(true);
-    shell.field_mut().text = "https://elsewhere.example/".to_owned();
-    shell.field_mut().focus = 20;
-    // A typed navigation against a lost view is a real failure, not a control rejection.
+    shell.field.text = "https://elsewhere.example/".to_owned();
+    shell.field.focus = 20;
+    // A typed navigation against a lost view is a real failure: the model recovers the view.
+    let before = shell.pane(tab).and_then(|pane| pane.view()).expect("view");
     shell.lose_renderer(tab, std::process::id());
-    shell.submit_field();
+    shell.submit();
     assert!(
         until(&mut shell, |shell| shell
             .pane(tab)
-            .is_some_and(|pane| pane.phase().is_recovering())),
-        "a failed navigation parks the pane"
+            .is_some_and(|pane| pane.phase().is_live())),
+        "the pane recovers and commits"
     );
     let pane = shell.pane(tab).expect("pane");
     assert!(
-        pane.phase().is_recovering(),
-        "the pane is parked, not silently live: {:?}",
-        pane.phase()
+        pane.view()
+            .is_some_and(|view| view.generation().raw() > before.generation().raw()),
+        "the recovery minted a new generation"
     );
     assert_eq!(
         pane.committed_origin(),
-        ALPHA,
-        "origin unchanged by the failure"
+        "https://elsewhere.example/",
+        "the committed origin comes from the view, not the typed text"
     );
-    assert_eq!(shell.field().text, ALPHA, "field restored to the origin");
+    assert_eq!(
+        shell.field.text,
+        pane.committed_origin(),
+        "the field follows the committed origin again"
+    );
     assert!(
         pane.content().document > 0,
-        "the old document is still there"
+        "a document is committed on the recovered view"
     );
 }
 
@@ -129,14 +169,13 @@ fn a_focused_field_keeps_its_text_when_a_navigation_commits() {
     let mut shell = shell();
     let tab = shell.active().expect("tab");
     shell.set_field_focused(true);
-    shell.field_mut().text = "half typed".to_owned();
+    shell.field.text = "half typed".to_owned();
     // A page-script or second navigation commits while the user types.
     let view = shell.pane(tab).and_then(|pane| pane.view()).expect("view");
     let _ = shell.frame_probe(view, 0, ae_embed::host::SurfaceGeneration::new(0), 0, 4, 4);
     shell.step();
     assert_eq!(
-        shell.field().text,
-        "half typed",
+        shell.field.text, "half typed",
         "pending text survives a commit"
     );
     assert_eq!(

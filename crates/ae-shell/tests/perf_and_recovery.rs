@@ -49,6 +49,20 @@ const SCROLL_ANIM_DOC: &str = r#"<!doctype html>
 </body>
 </html>"#;
 
+/// Real renderer beside the test binary: `visible_text_input_center` and the
+/// typed values read the child, which the in-process stub does not implement.
+fn launcher() -> ProcessLauncher {
+    let renderer = std::env::current_exe()
+        .ok()
+        .and_then(|exe| {
+            exe.parent()
+                .and_then(std::path::Path::parent)
+                .map(|debug| debug.join("ae-renderer"))
+        })
+        .unwrap_or_else(|| std::path::PathBuf::from("target/debug/ae-renderer"));
+    ProcessLauncher::SandboxedRenderer(renderer)
+}
+
 fn measure_input_latency_ms(
     browser: &mut InteractiveBrowser,
     renderer: &mut ViewportRenderer,
@@ -149,7 +163,7 @@ fn retina_scroll_and_animation_frame_deadlines_and_input_latency() -> TestResult
             width: vw,
             height: vh,
         },
-        ProcessLauncher::UnixSocketWorker,
+        launcher(),
         "https://bench.local/scroll-anim",
         SCROLL_ANIM_DOC,
         None,
@@ -262,7 +276,7 @@ fn renderer_termination_preserves_unrelated_tabs_and_blocks_leakage() -> TestRes
             width: 640,
             height: 400,
         },
-        ProcessLauncher::UnixSocketWorker,
+        launcher(),
         "https://alpha.local/private",
         alpha_html,
     )?;
@@ -271,7 +285,7 @@ fn renderer_termination_preserves_unrelated_tabs_and_blocks_leakage() -> TestRes
             width: 640,
             height: 400,
         },
-        ProcessLauncher::UnixSocketWorker,
+        launcher(),
         "https://beta.local/dashboard",
         beta_html,
     )?;

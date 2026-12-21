@@ -347,6 +347,45 @@ impl<'gc> Interp<'gc> {
         Ok(Val::undef())
     }
 
+    /// `Selection.extend(node, offset)` (Selection API §5.2).
+    ///
+    /// The anchor stays put and the focus moves; `set_selection` re-derives the
+    /// direction. With no anchor yet the point becomes both ends.
+    pub(crate) fn dom_selection_extend(
+        &mut self,
+        this: Val<'gc>,
+        node: Val<'gc>,
+        offset: Val<'gc>,
+        arg_count: usize,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_selection_cell(this)?;
+        if arg_count == 0 {
+            return Err(self.type_error("1 argument required, but only 0 present"));
+        }
+        let handle = self.dom_handle(node)?;
+        if self.dom_host_call(|host| host.node_type(handle))? == NODE_TYPE_DOCUMENT_TYPE {
+            return Err(self.dom_exception(
+                "InvalidNodeTypeError",
+                "a DocumentType cannot be a selection boundary",
+            ));
+        }
+        let offset = if arg_count < 2 {
+            0
+        } else {
+            self.selection_offset_argument(offset)?
+        };
+        let point = SelectionPoint {
+            node: handle,
+            offset,
+        };
+        let anchor = self.dom_host_call(|host| host.selection_anchor())?;
+        match anchor {
+            Some(anchor) => self.dom_host_call(|host| host.set_selection(anchor, point))?,
+            None => self.dom_host_call(|host| host.set_selection(point, point))?,
+        }
+        Ok(Val::undef())
+    }
+
     /// `Selection.collapseToStart()` / `collapseToEnd()`.
     pub(crate) fn dom_selection_collapse_to(
         &mut self,
@@ -424,12 +463,31 @@ impl<'gc> Interp<'gc> {
             .scope
             .handle_from_named_root::<JsCell>(DOM_CACHE_ROOT)
             .map_err(fail_gc)?;
+        // Prefer the live range that backs the selection, so the returned wrapper
+        // sees later mutations exactly like the spec's live range. The cached
+        // wrapper is only reusable while the selection still holds its range.
+        let live = self.dom_host_call(|host| host.selection_range_handle())?;
         let cached = self.get_str(Val::from_cell(cache), CACHE_SELECTION_RANGE)?;
         if !self.is_undefined(cached) {
-            return Ok(cached);
+            match live {
+                None => return Ok(cached),
+                Some(live) => {
+                    if self
+                        .dom_range_handle(cached)
+                        .is_ok_and(|handle| handle == live)
+                    {
+                        return Ok(cached);
+                    }
+                }
+            }
         }
-        let document = self.dom_host_call(|host| Ok(host.handle_of_document()))?;
-        let handle = self.dom_host_call(|host| host.create_range(document))?;
+        let handle = match live {
+            Some(handle) => handle,
+            None => {
+                let document = self.dom_host_call(|host| Ok(host.handle_of_document()))?;
+                self.dom_host_call(|host| host.create_range(document))?
+            }
+        };
         let value = self.dom_wrap_range(handle)?;
         self.def_val(
             cache,

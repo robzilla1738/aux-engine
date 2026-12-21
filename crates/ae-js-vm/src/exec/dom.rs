@@ -102,11 +102,46 @@ use crate::{DomHost, DomHostError};
 
 const NODE_TYPE_ELEMENT: u16 = 1;
 const NODE_TYPE_TEXT: u16 = 3;
+/// `Node.CDATA_SECTION_NODE` (WHATWG DOM §4.4). A `Text` subclass.
+const NODE_TYPE_CDATA: u16 = 4;
 const NODE_TYPE_PI: u16 = 7;
 const NODE_TYPE_COMMENT: u16 = 8;
 const NODE_TYPE_DOCUMENT: u16 = 9;
 const NODE_TYPE_DOCUMENT_TYPE: u16 = 10;
 const NODE_TYPE_FRAGMENT: u16 = 11;
+
+/// Whether the string value `value` holds an unpaired surrogate.
+pub(crate) fn value_has_unpaired_surrogate<'gc>(
+    vm: &mut Interp<'gc>,
+    value: Val<'gc>,
+) -> Result<bool, Fail<'gc>> {
+    let units = vm.string_units(value)?;
+    Ok(has_unpaired_surrogate(&units))
+}
+
+/// Whether `units` holds a high surrogate without a following low surrogate, or a
+/// low surrogate without a preceding high one (ECMA-262 §6.1.4).
+fn has_unpaired_surrogate(units: &[u16]) -> bool {
+    let mut index = 0;
+    while index < units.len() {
+        let unit = units[index];
+        if (0xD800..=0xDBFF).contains(&unit) {
+            if !units
+                .get(index + 1)
+                .is_some_and(|next| (0xDC00..=0xDFFF).contains(next))
+            {
+                return true;
+            }
+            index += 2;
+            continue;
+        }
+        if (0xDC00..=0xDFFF).contains(&unit) {
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
 
 /// A `NodeList`/`HTMLCollection` over a fixed array captured at creation
 /// (`querySelectorAll`, WHATWG DOM §4.2.6).
@@ -442,6 +477,22 @@ impl<'gc> Interp<'gc> {
         self.dom_wrap(handle)
     }
 
+    /// `Document.createCDATASection(data)` (WHATWG DOM §4.11).
+    ///
+    /// The host rejects HTML documents, which the bridge surfaces as
+    /// `NotSupportedError`; a CDATA section is otherwise an ordinary `Text`
+    /// subclass wrapper.
+    pub(crate) fn dom_create_cdata_section(
+        &mut self,
+        this: Val<'gc>,
+        data: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let document = self.dom_document_handle(this)?;
+        let data = self.to_string(data)?;
+        let handle = self.dom_host_call(|host| host.create_cdata_section_in(document, &data))?;
+        self.dom_wrap(handle)
+    }
+
     /// `Document.createProcessingInstruction(target, data)` (WHATWG DOM §4.5).
     pub(crate) fn dom_create_processing_instruction(
         &mut self,
@@ -516,6 +567,20 @@ impl<'gc> Interp<'gc> {
     pub(crate) fn dom_element_handle(&mut self, this: Val<'gc>) -> Result<u64, Fail<'gc>> {
         let handle = self.dom_handle(this)?;
         if self.dom_host_call(|host| host.node_type(handle))? != NODE_TYPE_ELEMENT {
+            return Err(self.type_error("Illegal invocation"));
+        }
+        Ok(handle)
+    }
+
+    /// The receiver's handle for the attribute methods.
+    ///
+    /// Spec: WICG declarative-partial-updates extends the `Element` attribute
+    /// family to `ProcessingInstruction`, whose pseudo-attributes live in its
+    /// data. Every other node type is an illegal invocation.
+    fn dom_attribute_receiver_handle(&mut self, this: Val<'gc>) -> Result<u64, Fail<'gc>> {
+        let handle = self.dom_handle(this)?;
+        let node_type = self.dom_host_call(|host| host.node_type(handle))?;
+        if !matches!(node_type, NODE_TYPE_ELEMENT | NODE_TYPE_PI) {
             return Err(self.type_error("Illegal invocation"));
         }
         Ok(handle)
@@ -1318,13 +1383,16 @@ impl<'gc> Interp<'gc> {
         self.dom_reject_attribute_child(node)?;
         let mut node = self.dom_node_argument(node)?;
         let child = self.dom_node_argument(child)?;
-        if self.dom_host_call(|host| host.parent(node))?.is_some() {
+        // Spec: WHATWG DOM §4.2.3, replace steps 11–14. The host runs the whole
+        // operation and queues one tree mutation record; only a detached or
+        // foreign `node` needs the pre-removal here, because `node === child`
+        // must stay linked for the host to find the child.
+        if node != child && self.dom_host_call(|host| host.parent(node))?.is_some() {
             self.dom_pre_remove_node(node)?;
         }
         node = self.dom_adopt_into_parent(parent, node)?;
-        self.dom_pre_remove_child_of(parent, child)?;
-        let replaced = self.dom_host_call(|host| host.replace_child(parent, node, child))?;
-        self.dom_wrap(replaced)
+        self.dom_host_call(|host| host.replace_child(parent, node, child))?;
+        self.dom_wrap(child)
     }
 
     /// Spec: WHATWG HTML §4.12.3, HTMLTemplateElement.content [SameObject].
@@ -1453,7 +1521,9 @@ impl<'gc> Interp<'gc> {
         let child_a = chain_a[ia - 1];
         let child_b = chain_b[ib - 1];
         let b_precedes_a = self.dom_host_call(|host| {
-            for child in host.children(lca)? {
+            // Spec: WHATWG DOM §4.4 — sibling order is over child *nodes*, so a
+            // doctype between the document element and a later element counts.
+            for child in host.child_nodes(lca)? {
                 if child == child_b {
                     return Ok(true);
                 }
@@ -1517,11 +1587,12 @@ impl<'gc> Interp<'gc> {
         let parent = self.dom_handle(this)?;
         let document = self.dom_document_of(parent)?;
         let fragment = self.dom_build_fragment(args, document)?;
+        // Spec: WHATWG DOM §4.2.3, replace all — the host suppresses both halves
+        // and queues one tree mutation record for the whole operation.
         for child in self.dom_host_call(|host| host.child_nodes(parent))? {
             self.dom_pre_remove_node(child)?;
-            self.dom_host_call(|host| host.remove_child(parent, child))?;
         }
-        self.dom_host_call(|host| host.append_child(parent, fragment))?;
+        self.dom_host_call(|host| host.replace_all(parent, Some(fragment)))?;
         Ok(Val::undef())
     }
 
@@ -1531,8 +1602,20 @@ impl<'gc> Interp<'gc> {
         name: Val<'gc>,
         value: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let handle = self.dom_handle(this)?;
+        let handle = self.dom_attribute_receiver_handle(this)?;
         let name = self.to_string(name)?;
+        // A processing instruction's pseudo-attribute value must be XML `Char`,
+        // and the host stores text as UTF-8, so an unpaired surrogate — which
+        // `to_string` would replace — has to be rejected before the round trip.
+        if self.dom_host_call(|host| host.node_type(handle))? == NODE_TYPE_PI {
+            let units = self.string_units(value)?;
+            if has_unpaired_surrogate(&units) {
+                return Err(self.dom_exception(
+                    "InvalidCharacterError",
+                    "the value contains an unpaired surrogate",
+                ));
+            }
+        }
         let value = self.to_string(value)?;
         self.dom_host_call(|host| host.set_attribute(handle, &name, &value))?;
         // WHATWG HTML §7.4.1: body/frameset event-handler content attributes
@@ -1548,7 +1631,7 @@ impl<'gc> Interp<'gc> {
         this: Val<'gc>,
         name: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let handle = self.dom_handle(this)?;
+        let handle = self.dom_attribute_receiver_handle(this)?;
         let name = self.to_string(name)?;
         match self.dom_host_call(|host| host.get_attribute(handle, &name))? {
             Some(value) => self.new_string(&value),
@@ -1832,7 +1915,7 @@ impl<'gc> Interp<'gc> {
         this: Val<'gc>,
         name: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let element = self.dom_element_handle(this)?;
+        let element = self.dom_attribute_receiver_handle(this)?;
         let name = self.to_string(name)?;
         let present = self
             .dom_host_call(|host| host.get_attribute(element, &name))?
@@ -1848,7 +1931,7 @@ impl<'gc> Interp<'gc> {
         this: Val<'gc>,
         name: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let element = self.dom_element_handle(this)?;
+        let element = self.dom_attribute_receiver_handle(this)?;
         let name = self.to_string(name)?;
         self.dom_remove_attribute_with_wrappers(element, &name)?;
         let lowered = name.to_ascii_lowercase();
@@ -1862,7 +1945,7 @@ impl<'gc> Interp<'gc> {
         &mut self,
         this: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let element = self.dom_element_handle(this)?;
+        let element = self.dom_attribute_receiver_handle(this)?;
         let names = self.dom_host_call(|host| host.attribute_names(element))?;
         let array = self.new_array()?;
         for (index, name) in names.iter().enumerate() {
@@ -1885,7 +1968,7 @@ impl<'gc> Interp<'gc> {
         name: Val<'gc>,
         force: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let element = self.dom_element_handle(this)?;
+        let element = self.dom_attribute_receiver_handle(this)?;
         let name = self.to_string(name)?;
         let force = if self.is_undefined(force) {
             None
@@ -2519,7 +2602,7 @@ impl<'gc> Interp<'gc> {
         let event = if type_name == "click" {
             self.dom_mouse_event_constructor(name, init, Val::undef(), true, 2)?
         } else {
-            self.dom_event_constructor(name, init, Val::undef(), true, false, 2)?
+            self.dom_event_constructor(name, init, Val::undef(), true, false, false, 2)?
         };
         self.dom_dispatch_event(target, event, 1)?;
         Ok(())
@@ -2603,7 +2686,10 @@ impl<'gc> Interp<'gc> {
     fn dom_character_data_handle(&mut self, this: Val<'gc>) -> Result<u64, Fail<'gc>> {
         let handle = self.dom_handle(this)?;
         let node_type = self.dom_host_call(|host| host.node_type(handle))?;
-        if !matches!(node_type, NODE_TYPE_TEXT | NODE_TYPE_PI | NODE_TYPE_COMMENT) {
+        if !matches!(
+            node_type,
+            NODE_TYPE_TEXT | NODE_TYPE_CDATA | NODE_TYPE_PI | NODE_TYPE_COMMENT
+        ) {
             return Err(self.type_error("Illegal invocation"));
         }
         Ok(handle)
@@ -2613,16 +2699,6 @@ impl<'gc> Interp<'gc> {
     fn dom_data_units(&mut self, handle: u64) -> Result<Vec<u16>, Fail<'gc>> {
         let data = self.dom_host_call(|host| host.text_content(handle))?;
         Ok(data.encode_utf16().collect())
-    }
-
-    /// Replaces the node's data from UTF-16 code units.
-    ///
-    /// The host stores text as UTF-8, so a lone surrogate is written as the
-    /// replacement character; JavaScript still observes the exact units through
-    /// [`Interp::new_string_units`] until the value round-trips through the host.
-    fn dom_store_data_units(&mut self, handle: u64, units: &[u16]) -> Result<(), Fail<'gc>> {
-        let data = String::from_utf16_lossy(units);
-        self.dom_host_call(|host| host.set_text_content(handle, &data))
     }
 
     /// Web IDL `unsigned long` conversion (WHATWG Web IDL §3.2.7).
@@ -2671,7 +2747,9 @@ impl<'gc> Interp<'gc> {
         } else {
             self.to_string(value)?
         };
-        self.dom_host_call(|host| host.set_text_content(handle, &data))?;
+        let length = self.dom_host_call(|host| host.text_content(handle))?;
+        let length = u32::try_from(length.encode_utf16().count()).unwrap_or(u32::MAX);
+        self.dom_host_call(|host| host.replace_data_range(handle, 0, length, &data))?;
         Ok(Val::undef())
     }
 
@@ -2695,10 +2773,11 @@ impl<'gc> Interp<'gc> {
         if arg_count == 0 {
             return Err(self.type_error("1 argument required, but only 0 present"));
         }
-        let appended = self.string_units(data)?;
-        let mut units = self.dom_data_units(handle)?;
-        units.extend_from_slice(&appended);
-        self.dom_store_data_units(handle, &units)?;
+        // Spec: WHATWG DOM §4.10 — appendData is replace data at the end.
+        let appended = String::from_utf16_lossy(&self.string_units(data)?);
+        let length = self.dom_host_call(|host| host.text_content(handle))?;
+        let length = u32::try_from(length.encode_utf16().count()).unwrap_or(u32::MAX);
+        self.dom_host_call(|host| host.replace_data_range(handle, length, 0, &appended))?;
         Ok(Val::undef())
     }
 
@@ -2715,15 +2794,9 @@ impl<'gc> Interp<'gc> {
             return Err(self.type_error("2 arguments required, but fewer present"));
         }
         let offset = self.dom_unsigned_long(offset)?;
-        let inserted = self.string_units(data)?;
-        let mut units = self.dom_data_units(handle)?;
-        let length = u32::try_from(units.len()).unwrap_or(u32::MAX);
-        if offset > length {
-            return Err(self.dom_index_size_error());
-        }
-        let at = usize::try_from(offset).unwrap_or(usize::MAX);
-        units.splice(at..at, inserted);
-        self.dom_store_data_units(handle, &units)?;
+        // Spec: WHATWG DOM §4.10 — insert data is replace data with a zero count.
+        let inserted = String::from_utf16_lossy(&self.string_units(data)?);
+        self.dom_host_call(|host| host.replace_data_range(handle, offset, 0, &inserted))?;
         Ok(Val::undef())
     }
 
@@ -2741,17 +2814,9 @@ impl<'gc> Interp<'gc> {
         }
         let offset = self.dom_unsigned_long(offset)?;
         let count = self.dom_unsigned_long(count)?;
-        let mut units = self.dom_data_units(handle)?;
-        let length = u32::try_from(units.len()).unwrap_or(u32::MAX);
-        if offset > length {
-            return Err(self.dom_index_size_error());
-        }
-        let at = usize::try_from(offset).unwrap_or(usize::MAX);
-        let end = usize::try_from(offset.saturating_add(count))
-            .unwrap_or(usize::MAX)
-            .min(units.len());
-        units.drain(at..end);
-        self.dom_store_data_units(handle, &units)?;
+        // Spec: WHATWG DOM §4.10 — delete data is replace data with empty data;
+        // the host clamps a count that runs past the data.
+        self.dom_host_call(|host| host.replace_data_range(handle, offset, count, ""))?;
         Ok(Val::undef())
     }
 
@@ -2770,18 +2835,8 @@ impl<'gc> Interp<'gc> {
         }
         let offset = self.dom_unsigned_long(offset)?;
         let count = self.dom_unsigned_long(count)?;
-        let replacement = self.string_units(data)?;
-        let mut units = self.dom_data_units(handle)?;
-        let length = u32::try_from(units.len()).unwrap_or(u32::MAX);
-        if offset > length {
-            return Err(self.dom_index_size_error());
-        }
-        let at = usize::try_from(offset).unwrap_or(usize::MAX);
-        let end = usize::try_from(offset.saturating_add(count))
-            .unwrap_or(usize::MAX)
-            .min(units.len());
-        units.splice(at..end, replacement);
-        self.dom_store_data_units(handle, &units)?;
+        let replacement = String::from_utf16_lossy(&self.string_units(data)?);
+        self.dom_host_call(|host| host.replace_data_range(handle, offset, count, &replacement))?;
         Ok(Val::undef())
     }
 
@@ -2822,7 +2877,7 @@ impl<'gc> Interp<'gc> {
         let node_type = self.dom_host_call(|host| host.node_type(handle))?;
         if !matches!(
             node_type,
-            NODE_TYPE_ELEMENT | NODE_TYPE_TEXT | NODE_TYPE_PI | NODE_TYPE_COMMENT
+            NODE_TYPE_ELEMENT | NODE_TYPE_TEXT | NODE_TYPE_CDATA | NODE_TYPE_PI | NODE_TYPE_COMMENT
         ) {
             return Err(self.type_error("Illegal invocation"));
         }
@@ -4455,7 +4510,7 @@ impl<'gc> Interp<'gc> {
 
     /// `Element.hasAttributes()` (WHATWG DOM §4.6).
     pub(crate) fn dom_has_attributes(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
-        let element = self.dom_element_handle(this)?;
+        let element = self.dom_attribute_receiver_handle(this)?;
         let names = self.dom_host_call(|host| host.attribute_names(element))?;
         Ok(Val::bool(!names.is_empty()))
     }

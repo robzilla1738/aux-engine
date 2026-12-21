@@ -1423,6 +1423,88 @@ fn background_clip_padding_box_and_content_box_inset_painted_rect() -> TestResul
 }
 
 #[test]
+fn background_origin_moves_the_area_and_clip_bounds_the_painted_layer() -> TestResult {
+    // Spec: CSS Backgrounds 3 §3.7 — `background-origin` selects the
+    // positioning area (default `padding-box`), so `content-box` sizes and
+    // positions the layer inside the content box; §3.8 — `background-clip`
+    // selects the painting area (default `border-box`), so `padding-box` adds
+    // a clip that hides the border strip even without a radius.
+    let root_style = styles(&[("padding", "0px")]);
+    let box_style = |origin: &str, clip: &str| {
+        styles(&[
+            ("display", "block"),
+            ("box-sizing", "border-box"),
+            ("width", "100px"),
+            ("height", "50px"),
+            ("border-top-width", "4px"),
+            ("border-right-width", "4px"),
+            ("border-bottom-width", "4px"),
+            ("border-left-width", "4px"),
+            ("border-top-style", "solid"),
+            ("border-right-style", "solid"),
+            ("border-bottom-style", "solid"),
+            ("border-left-style", "solid"),
+            ("padding-top", "6px"),
+            ("padding-right", "6px"),
+            ("padding-bottom", "6px"),
+            ("padding-left", "6px"),
+            (
+                "background-image",
+                "linear-gradient(90deg, rgb(255, 0, 0), rgb(0, 0, 255))",
+            ),
+            ("background-size", "100% 100%"),
+            ("background-repeat", "no-repeat"),
+            ("background-origin", origin),
+            ("background-clip", clip),
+        ])
+    };
+    // A layer whose positioning area differs from its painting area needs a
+    // clip; when both are the same box and there is no radius, it does not.
+    for (origin, clip, expected_rect, clipped) in [
+        (
+            "content-box",
+            "border-box",
+            (10.0_f32, 10.0, 90.0, 40.0),
+            true,
+        ),
+        ("padding-box", "padding-box", (4.0, 4.0, 96.0, 46.0), false),
+    ] {
+        let style = box_style(origin, clip);
+        let tree = layout_document(
+            &root_style,
+            vec![Node::Element(element(&style, Vec::new()))],
+        )?;
+        let all = fragments(&tree);
+        let map = style_map(&all, |index, _| (index == 1).then(|| style.clone()))?;
+        let mut builder = ae_paint::DisplayListBuilder::new(&tree, &map);
+        let list = builder.build();
+        assert_eq!(builder.diagnostics().unresolved_images, 0);
+        let (item, rect) = list
+            .items
+            .iter()
+            .find_map(|item| match &item.kind {
+                DisplayItemKind::LinearGradientRect { rect, .. } => Some((item, *rect)),
+                _ => None,
+            })
+            .ok_or("expected gradient layer")?;
+        let (x0, y0, x1, y1) = expected_rect;
+        for (label, actual, expected) in [
+            ("x0", rect.x0, x0),
+            ("y0", rect.y0, y0),
+            ("x1", rect.x1, x1),
+            ("y1", rect.y1, y1),
+        ] {
+            assert!(
+                (actual - expected).abs() < 0.05,
+                "{origin}/{clip}: {label}={actual}"
+            );
+        }
+        assert_eq!(item.clip.is_some(), clipped, "{origin}/{clip}: clip");
+    }
+    Ok(())
+}
+
+#[test]
 fn border_width_radius_and_outline_offset_resolve_rem_and_math_functions() -> TestResult {
     // Spec: CSS Backgrounds 3 §4.3 & §5.1, CSS UI 4 §4.4, CSS Values 4 §6 & §10 —
     // relative lengths (`rem`, `em`) and math functions (`max()`, `calc()`) must

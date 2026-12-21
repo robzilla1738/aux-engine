@@ -892,3 +892,280 @@ fn apply_imports_uses_the_imported_template_range() -> Result<(), String> {
     );
     Ok(())
 }
+
+#[test]
+fn stylesheet_and_source_whitespace_stripping_follow_xslt_section_3_4() -> Result<(), String> {
+    // Spec: XSLT 1.0 §3.4. Whitespace-only text nodes in the stylesheet are stripped
+    // except inside xsl:text; xml:space="preserve" keeps them.
+    let pretty = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0">
+  <xsl:output method="xml" omit-xml-declaration="yes"/>
+  <xsl:template match="/">
+    <out>
+      <xsl:text>  </xsl:text>
+      <x/>
+      <y xml:space="preserve">  </y>
+    </out>
+  </xsl:template>
+</xsl:stylesheet>"#;
+    let out = transform(pretty, "<r/>", &[])?;
+    assert_eq!(out, "<out>  <x/><y xml:space=\"preserve\">  </y></out>");
+
+    let strip = |extras: &str| {
+        format!(
+            r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0">
+            <xsl:output method="text"/>{extras}
+            <xsl:template match="/"><xsl:for-each select="/r/node()"><xsl:value-of select="position()"/>=<xsl:value-of select="."/>;</xsl:for-each></xsl:template>
+            </xsl:stylesheet>"#
+        )
+    };
+    let source = "<r> <a>A</a> <b>B</b> </r>";
+    let kept = transform(&strip(""), source, &[])?;
+    assert_eq!(kept, "1= ;2=A;3= ;4=B;5= ;");
+    let stripped = transform(&strip(r#"<xsl:strip-space elements="r"/>"#), source, &[])?;
+    assert_eq!(stripped, "1=A;2=B;");
+    // xsl:preserve-space at higher precedence/priority restores whitespace for r.
+    let preserved = transform(
+        &strip(r#"<xsl:strip-space elements="*"/><xsl:preserve-space elements="r"/>"#),
+        source,
+        &[],
+    )?;
+    assert_eq!(preserved, "1= ;2=A;3= ;4=B;5= ;");
+    // xml:space="preserve" overrides xsl:strip-space on its element.
+    let xml_space = transform(
+        &strip(r#"<xsl:strip-space elements="*"/>"#),
+        r#"<r xml:space="preserve"> <a>A</a> </r>"#,
+        &[],
+    )?;
+    assert_eq!(xml_space, "1= ;2=A;3= ;");
+    // Unprefixed NameTest matches no-namespace elements only; a prefixed name uses its binding.
+    let ns_strip = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" xmlns:p="urn:p" version="1.0">
+        <xsl:output method="text"/>
+        <xsl:strip-space elements="p:r"/>
+        <xsl:template match="/"><xsl:for-each select="/p:r/node()"><xsl:value-of select="position()"/>;</xsl:for-each></xsl:template>
+    </xsl:stylesheet>"#;
+    assert_eq!(
+        transform(ns_strip, r#"<p:r xmlns:p="urn:p"> <p:a/> </p:r>"#, &[])?,
+        "1;"
+    );
+    Ok(())
+}
+
+#[test]
+fn key_uses_expanded_names_and_the_context_document() -> Result<(), String> {
+    let sheet = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" xmlns:p="urn:keys" xmlns:other="urn:other" version="1.0">
+        <xsl:key name="p:k" match="item" use="@id"/>
+        <xsl:output method="text"/>
+        <xsl:template match="/"><out><xsl:value-of select="key('p:k','x')/name"/>|<xsl:for-each select="document('a.xml')"><xsl:value-of select="key('p:k','x')/name"/></xsl:for-each>|<xsl:value-of select="count(key('other:k','x'))"/></out></xsl:template>
+    </xsl:stylesheet>"#;
+    let (text, calls) = transform_documents(
+        sheet,
+        &[(
+            "a.xml",
+            r#"<root><item id="x"><name>DOC</name></item></root>"#,
+        )],
+        r#"<root><item id="x"><name>SRC</name></item></root>"#,
+    )?;
+    assert_eq!(text, "SRC|DOC|0", "{text}");
+    assert_eq!(calls, vec![("a.xml".to_owned(), String::new())]);
+    Ok(())
+}
+
+#[test]
+fn key_is_available_in_top_level_variables_and_for_attribute_matches() -> Result<(), String> {
+    let global_key = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0">
+        <xsl:key name="by-id" match="item" use="@id"/>
+        <xsl:variable name="found" select="key('by-id','b')/name"/>
+        <xsl:output method="text"/>
+        <xsl:template match="/"><xsl:value-of select="$found"/></xsl:template>
+    </xsl:stylesheet>"#;
+    assert_eq!(
+        transform(
+            global_key,
+            r#"<doc><item id="b"><name>B</name></item></doc>"#,
+            &[]
+        )?,
+        "B"
+    );
+    let attribute_key = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0">
+        <xsl:key name="attr" match="@code" use="."/>
+        <xsl:output method="text"/>
+        <xsl:template match="/"><xsl:value-of select="count(key('attr','c1'))"/></xsl:template>
+    </xsl:stylesheet>"#;
+    assert_eq!(transform(attribute_key, r#"<doc code="c1"/>"#, &[])?, "1");
+    let multiple = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0">
+        <xsl:key name="k" match="item" use="@a"/>
+        <xsl:key name="k" match="item" use="@b"/>
+        <xsl:output method="text"/>
+        <xsl:template match="/"><xsl:for-each select="key('k', /r/ref/@v)"><xsl:value-of select="@id"/></xsl:for-each></xsl:template>
+    </xsl:stylesheet>"#;
+    assert_eq!(
+        transform(
+            multiple,
+            r#"<r><ref v="one"/><ref v="two"/><item id="1" a="one"/><item id="2" b="two"/><item id="3" a="two"/></r>"#,
+            &[],
+        )?,
+        "123"
+    );
+    let recursive = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0">
+        <xsl:key name="k" match="item" use="key('k', @id)/@id"/>
+        <xsl:template match="/"><xsl:value-of select="count(key('k','a'))"/></xsl:template>
+    </xsl:stylesheet>"#;
+    assert!(transform(recursive, r#"<r><item id="a"/></r>"#, &[]).is_err());
+    Ok(())
+}
+
+#[test]
+fn format_number_negative_subpattern_uses_positive_digits_and_rejects_quoted_currency()
+-> Result<(), String> {
+    let sheet = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0">
+        <xsl:output method="text"/>
+        <xsl:template match="/"><xsl:value-of select="format-number(1.5, '0.0;(0.000)')"/>|<xsl:value-of select="format-number(-1.5, '0.0;(0.000)')"/>|<xsl:value-of select="format-number(-1.5, '0.0;(0.0)')"/></xsl:template>
+    </xsl:stylesheet>"#;
+    assert_eq!(transform(sheet, "<r/>", &[])?, "1.5|(1.5)|(1.5)");
+    let quoted_currency = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0">
+        <xsl:template match="/"><xsl:value-of select="format-number(1, &quot;'¤'0&quot;)"/></xsl:template>
+    </xsl:stylesheet>"#;
+    assert!(transform(quoted_currency, "<r/>", &[]).is_err());
+    Ok(())
+}
+
+#[test]
+fn xsl_number_unicode_digits_and_exact_token_matching_follow_section_7_7_1() -> Result<(), String> {
+    let sheet = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0">
+        <xsl:output method="text"/>
+        <xsl:template match="/"><xsl:number value="12" format="&#x0660;&#x0661;"/>|<xsl:number value="12" format="&#x0E51;"/>|<xsl:number value="3" format="aa"/>|<xsl:number value="3" format="ii"/>|<xsl:number value="3" format="a"/>|<xsl:number value="3" format="i"/>|<xsl:number value="3" format="&#x0660;&#x0661;&#x0661;"/></xsl:template>
+    </xsl:stylesheet>"#;
+    // 0660/0661 Arabic-Indic 0/1 -> ١٢; 0E51 Thai digit 1 -> ๑๒;
+    // "aa", "ii", and malformed 0660 0661 0661 are unsupported tokens and fall back to
+    // the decimal token "1", so the number 3 formats as "3".
+    assert_eq!(transform(sheet, "<r/>", &[])?, "١٢|๑๒|3|3|c|iii|3");
+    Ok(())
+}
+
+#[test]
+fn attribute_sets_and_use_attribute_sets_follow_section_7_1_4() -> Result<(), String> {
+    let sheet = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" xmlns:p="urn:p" version="1.0">
+        <xsl:output method="xml" omit-xml-declaration="yes"/>
+        <xsl:variable name="global" select="'G'"/>
+        <xsl:attribute-set name="base" use-attribute-sets="inner">
+            <xsl:attribute name="a">base-<xsl:value-of select="$global"/></xsl:attribute>
+            <xsl:attribute name="b">from-base</xsl:attribute>
+        </xsl:attribute-set>
+        <xsl:attribute-set name="inner">
+            <xsl:attribute name="c"><xsl:value-of select="@id"/></xsl:attribute>
+            <xsl:attribute name="a">inner</xsl:attribute>
+        </xsl:attribute-set>
+        <xsl:template match="/"><xsl:apply-templates select="/r"/></xsl:template>
+        <xsl:template match="r">
+            <out xsl:use-attribute-sets="base" a="literal"><xsl:attribute name="d">child</xsl:attribute></out>
+            <xsl:element name="made" use-attribute-sets="base"/>
+        </xsl:template>
+    </xsl:stylesheet>"#;
+    let out = transform(sheet, r#"<r id="X"/>"#, &[])?;
+    assert!(
+        out.contains(r#"<out xmlns:p="urn:p" c="X" a="literal" b="from-base" d="child"/>"#),
+        "{out}"
+    );
+    assert!(
+        out.contains(r#"<made c="X" a="base-G" b="from-base"/>"#),
+        "{out}"
+    );
+
+    let recursion = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0">
+        <xsl:attribute-set name="a" use-attribute-sets="b"/>
+        <xsl:attribute-set name="b" use-attribute-sets="a"/>
+        <xsl:template match="/"><out xsl:use-attribute-sets="a"/></xsl:template>
+    </xsl:stylesheet>"#;
+    assert!(transform(recursion, "<r/>", &[]).is_err());
+    let local_scope = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0">
+        <xsl:attribute-set name="s"><xsl:attribute name="x"><xsl:value-of select="$local"/></xsl:attribute></xsl:attribute-set>
+        <xsl:template match="/"><xsl:variable name="local" select="'L'"/><out xsl:use-attribute-sets="s"/></xsl:template>
+    </xsl:stylesheet>"#;
+    assert!(transform(local_scope, "<r/>", &[]).is_err());
+    Ok(())
+}
+
+#[test]
+fn literal_result_namespaces_attributes_and_serialization_are_well_formed() -> Result<(), String> {
+    let sheet = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" xmlns:p="urn:p" xmlns:drop="urn:drop" exclude-result-prefixes="drop" version="1.0">
+        <xsl:output method="xml" omit-xml-declaration="yes"/>
+        <xsl:template match="/"><p:out xmlns:keep="urn:keep" p:a="v" xsl:exclude-result-prefixes="keep"><xsl:element name="made"><xsl:attribute name="p:x">attr</xsl:attribute><xsl:attribute name="lang" namespace="urn:lang">en</xsl:attribute></xsl:element></p:out></xsl:template>
+    </xsl:stylesheet>"#;
+    let out = transform(sheet, "<r/>", &[])?;
+    assert!(out.contains(r#"xmlns:p="urn:p""#), "{out}");
+    assert!(!out.contains("urn:drop"), "{out}");
+    assert!(!out.contains("urn:keep"), "{out}");
+    assert!(out.contains(r#"p:a="v""#), "{out}");
+    assert!(!out.contains("exclude-result-prefixes"), "{out}");
+    assert!(out.contains("p:x=\"attr\""), "{out}");
+    assert!(out.contains(r#"xmlns:p="urn:p""#), "{out}");
+    assert!(out.contains(":lang=\"en\""), "{out}");
+    assert!(out.contains("xmlns:ns"), "{out}");
+
+    // Attribute newlines are character references, not literals. Spec: XSLT 1.0 §7.1.3.
+    let newline = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0">
+        <xsl:output method="xml" omit-xml-declaration="yes"/>
+        <xsl:template match="/"><out><xsl:attribute name="a">x
+y</xsl:attribute></out></xsl:template>
+    </xsl:stylesheet>"#;
+    let out = transform(newline, "<r/>", &[])?;
+    assert!(out.contains("a=\"x&#10;y\""), "{out}");
+
+    // Default-namespace undeclaration is preserved by copy-of. Spec: Namespaces in XML 1.0 §6.2.
+    let undeclare = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0">
+        <xsl:output method="xml" omit-xml-declaration="yes"/>
+        <xsl:template match="/"><xsl:copy-of select="/*"/></xsl:template>
+    </xsl:stylesheet>"#;
+    let out = transform(undeclare, r#"<a xmlns="urn:a"><b xmlns=""/></a>"#, &[])?;
+    assert!(out.contains(r#"<b xmlns=""/>"#), "{out:?}");
+    // Inherited namespaces on copied source elements are copied as namespace nodes.
+    let inherited = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0">
+        <xsl:output method="xml" omit-xml-declaration="yes"/>
+        <xsl:template match="/"><xsl:copy-of select="/*/*"/></xsl:template>
+    </xsl:stylesheet>"#;
+    let out = transform(
+        inherited,
+        r#"<a xmlns="urn:a" xmlns:p="urn:p"><b p:x="v"/></a>"#,
+        &[],
+    )?;
+    assert!(out.contains(r#"xmlns="urn:a""#), "{out:?}");
+    assert!(out.contains(r#"xmlns:p="urn:p""#), "{out:?}");
+
+    // xsl:message terminate="yes" terminates. Spec: XSLT 1.0 §13.
+    let terminate = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0">
+        <xsl:template match="/"><xsl:message terminate="yes">stop</xsl:message><out/></xsl:template>
+    </xsl:stylesheet>"#;
+    assert!(transform(terminate, "<r/>", &[]).is_err());
+    Ok(())
+}
+
+#[test]
+fn top_level_variables_resolve_lazily_through_called_templates() -> Result<(), String> {
+    // Spec: XSLT 1.0 §11.4. Top-level variables are in scope throughout the stylesheet,
+    // even inside a template invoked while an earlier top-level variable is instantiated.
+    let sheet = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0">
+        <xsl:output method="text"/>
+        <xsl:variable name="a"><xsl:call-template name="use-b"/></xsl:variable>
+        <xsl:variable name="b" select="'B'"/>
+        <xsl:template name="use-b"><xsl:value-of select="$b"/></xsl:template>
+        <xsl:template match="/"><xsl:value-of select="$a"/></xsl:template>
+    </xsl:stylesheet>"#;
+    assert_eq!(transform(sheet, "<r/>", &[])?, "B");
+    // A true cycle through templates is still detected.
+    let cyclic = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0">
+        <xsl:variable name="a"><xsl:call-template name="use-b"/></xsl:variable>
+        <xsl:variable name="b"><xsl:call-template name="use-a"/></xsl:variable>
+        <xsl:template name="use-a"><xsl:value-of select="$a"/></xsl:template>
+        <xsl:template name="use-b"><xsl:value-of select="$b"/></xsl:template>
+        <xsl:template match="/"><xsl:value-of select="$a"/></xsl:template>
+    </xsl:stylesheet>"#;
+    let result = transform(cyclic, "<r/>", &[]);
+    assert!(
+        result
+            .as_ref()
+            .err()
+            .is_some_and(|e| e.contains("circular")),
+        "{result:?}"
+    );
+    Ok(())
+}

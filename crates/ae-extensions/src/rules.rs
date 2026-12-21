@@ -385,6 +385,35 @@ pub enum RequestAction {
     Redirect(RedirectUrl),
 }
 
+/// Additional Chrome `declarativeNetRequest.RuleCondition` filters.
+///
+/// Spec: Chrome Extensions `declarativeNetRequest`
+/// (<https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest>).
+/// `requestDomains` matches the request URL's host or any subdomain;
+/// `excludedRequestDomains` excludes such hosts; `initiatorDomains` matches the
+/// initiating document host or any subdomain. Domain names are lowercase ASCII.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RuleCondition {
+    request: Vec<String>,
+    excluded_request: Vec<String>,
+    initiator: Vec<String>,
+}
+
+impl RuleCondition {
+    fn matches(&self, request_host: Option<&str>, initiator_host: Option<&str>) -> bool {
+        if !self.request.is_empty() && !domain_matches_any(request_host, &self.request) {
+            return false;
+        }
+        if domain_matches_any(request_host, &self.excluded_request) {
+            return false;
+        }
+        if !self.initiator.is_empty() && !domain_matches_any(initiator_host, &self.initiator) {
+            return false;
+        }
+        true
+    }
+}
+
 /// One declarative rule. Higher priority wins. At the same priority, allow
 /// beats redirect, which beats block. A further tie takes the lower id.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -394,6 +423,7 @@ pub struct DeclarativeRule {
     action: RuleAction,
     filter: UrlFilter,
     kinds: Vec<ResourceKind>,
+    condition: RuleCondition,
 }
 
 impl DeclarativeRule {
@@ -414,7 +444,39 @@ impl DeclarativeRule {
             action,
             filter: UrlFilter::parse(url_filter)?,
             kinds: kinds.to_vec(),
+            condition: RuleCondition::default(),
         })
+    }
+
+    /// Restricts the rule to requests whose host is `domains` or a subdomain.
+    ///
+    /// # Errors
+    /// Returns [`ExtensionError::InvalidFilter`] for an empty or invalid domain
+    /// list (`*` is not allowed in `requestDomains`).
+    pub fn with_request_domains(mut self, domains: &[&str]) -> Result<Self, ExtensionError> {
+        self.condition.request = parse_domains(domains)?;
+        Ok(self)
+    }
+
+    /// Excludes requests whose host is `domains` or a subdomain.
+    ///
+    /// # Errors
+    /// Returns [`ExtensionError::InvalidFilter`] for an empty or invalid list.
+    pub fn with_excluded_request_domains(
+        mut self,
+        domains: &[&str],
+    ) -> Result<Self, ExtensionError> {
+        self.condition.excluded_request = parse_domains(domains)?;
+        Ok(self)
+    }
+
+    /// Restricts the rule to requests initiated by `domains` or a subdomain.
+    ///
+    /// # Errors
+    /// Returns [`ExtensionError::InvalidFilter`] for an empty or invalid list.
+    pub fn with_initiator_domains(mut self, domains: &[&str]) -> Result<Self, ExtensionError> {
+        self.condition.initiator = parse_domains(domains)?;
+        Ok(self)
     }
 
     pub(crate) const fn id(&self) -> u32 {
@@ -422,7 +484,26 @@ impl DeclarativeRule {
     }
 
     pub(crate) fn applies(&self, url: &str, kind: ResourceKind) -> bool {
-        (self.kinds.is_empty() || self.kinds.contains(&kind)) && self.filter.matches(url)
+        if !self.kinds.is_empty() && !self.kinds.contains(&kind) {
+            return false;
+        }
+        if !self.filter.matches(url) {
+            return false;
+        }
+        let request_host = url_host(url);
+        self.condition.matches(request_host.as_deref(), None)
+    }
+
+    pub(crate) fn applies_with_context(
+        &self,
+        url: &str,
+        kind: ResourceKind,
+        request_host: Option<&str>,
+        initiator_host: Option<&str>,
+    ) -> bool {
+        (self.kinds.is_empty() || self.kinds.contains(&kind))
+            && self.filter.matches(url)
+            && self.condition.matches(request_host, initiator_host)
     }
 
     pub(crate) fn outranks(&self, other: &Self) -> bool {
@@ -443,6 +524,67 @@ impl DeclarativeRule {
         };
         (action, self.id)
     }
+}
+
+fn parse_domains(domains: &[&str]) -> Result<Vec<String>, ExtensionError> {
+    if domains.is_empty() || domains.len() > 1024 {
+        return Err(ExtensionError::InvalidFilter);
+    }
+    let mut out = Vec::with_capacity(domains.len());
+    for domain in domains {
+        if domain.is_empty() || domain.len() > 253 || domain.contains('*') {
+            return Err(ExtensionError::InvalidFilter);
+        }
+        let lower = domain.to_ascii_lowercase();
+        if lower.starts_with('.')
+            || lower.ends_with('.')
+            || lower.contains("..")
+            || !lower
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+        {
+            return Err(ExtensionError::InvalidFilter);
+        }
+        out.push(lower);
+    }
+    Ok(out)
+}
+
+fn domain_matches_any(host: Option<&str>, domains: &[String]) -> bool {
+    let Some(host) = host else {
+        return false;
+    };
+    let host = host.to_ascii_lowercase();
+    domains.iter().any(|domain| {
+        host == *domain
+            || host
+                .strip_suffix(domain.as_str())
+                .is_some_and(|prefix| prefix.ends_with('.'))
+    })
+}
+
+fn url_host(url: &str) -> Option<String> {
+    let (_, rest) = url.split_once("://")?;
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = rest.get(..end)?;
+    let host_port = match authority.rfind('@') {
+        Some(index) => authority.get(index + 1..)?,
+        None => authority,
+    };
+    let host = if host_port.starts_with('[') {
+        host_port
+            .find(']')
+            .and_then(|i| host_port.get(..=i))
+            .unwrap_or(host_port)
+    } else {
+        match host_port.rfind(':') {
+            Some(index) if host_port[index + 1..].bytes().all(|b| b.is_ascii_digit()) => {
+                host_port.get(..index)?
+            }
+            _ => host_port,
+        }
+    };
+    Some(host.to_ascii_lowercase())
 }
 
 fn action_rank(action: &RuleAction) -> u8 {
@@ -539,6 +681,42 @@ mod tests {
         assert!(redirect.outranks(&block_high_id));
         assert!(block_low_id.outranks(&block_high_id));
         assert!(!block_high_id.outranks(&block_low_id));
+        Ok(())
+    }
+
+    #[test]
+    fn request_and_initiator_domain_conditions_filter_rules() -> Result<(), ExtensionError> {
+        let rule = block(1, 1, "||cdn.test^")?
+            .with_request_domains(&["cdn.test"])?
+            .with_excluded_request_domains(&["private.cdn.test"])?
+            .with_initiator_domains(&["app.example"])?;
+        assert!(rule.applies_with_context(
+            "https://cdn.test/a.js",
+            ResourceKind::Script,
+            Some("cdn.test"),
+            Some("app.example")
+        ));
+        assert!(rule.applies_with_context(
+            "https://cdn.test/a.js",
+            ResourceKind::Script,
+            Some("cdn.test"),
+            Some("sub.app.example")
+        ));
+        assert!(!rule.applies_with_context(
+            "https://cdn.test/a.js",
+            ResourceKind::Script,
+            Some("cdn.test"),
+            Some("evil.example")
+        ));
+        assert!(!rule.applies_with_context(
+            "https://private.cdn.test/a.js",
+            ResourceKind::Script,
+            Some("private.cdn.test"),
+            Some("app.example")
+        ));
+        assert!(rule.clone().with_request_domains(&[]).is_err());
+        assert!(rule.clone().with_request_domains(&["*.example"]).is_err());
+        assert!(rule.with_initiator_domains(&["bad host"]).is_err());
         Ok(())
     }
 

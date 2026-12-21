@@ -1,6 +1,7 @@
 //! Interactive headed browser session over [`ae_embed::sdk`], [`ae_kernel`],
 //! [`ae_compositor`], [`ae_a11y`], and [`ae_dom`].
 
+mod broker;
 mod geometry;
 mod input_edit;
 mod replay;
@@ -11,7 +12,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::ViewportRenderer;
 use ae_base::{FrameId, NodeSlot, ProcessId, StoragePartitionId};
@@ -29,7 +30,7 @@ use ae_js_vm::{DomHostError, HostMouseEvent};
 use ae_kernel::{
     BfcachePolicy, ChildFrame, DocumentSnapshot, FocusTarget, FrameBox, HistoryError, HistoryEvent,
     HistoryOutcome, IsolatedSession, IsolationMode, KernelError, NavigateDisposition,
-    SessionHistory,
+    SessionHistory, StaleReason,
 };
 use ae_net::Headers;
 use ae_net::NetworkPartitionKey;
@@ -89,8 +90,10 @@ fn device_axis(points: u32, scale: f64) -> u32 {
 fn open_kernel_trace() -> ae_kernel::Trace {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let ordinal = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // Two writers sharing one file interleave partial lines, so the kernel
+    // stream gets a sibling file when the host trace is redirected.
     let path = match std::env::var_os("AUX_TRACE_JSONL") {
-        Some(path) => PathBuf::from(path),
+        Some(path) => PathBuf::from(path).with_extension("kernel.jsonl"),
         None => std::env::temp_dir().join(format!(
             "ae-shell-kernel-{}-{ordinal}.jsonl",
             std::process::id()
@@ -134,8 +137,6 @@ pub struct TickOutcome {
 pub enum ProcessLauncher {
     /// Spawns real OS-sandboxed `ae-renderer` child processes via [`ae_sandbox`].
     SandboxedRenderer(PathBuf),
-    /// Spawns dedicated Unix-socket IPC workers speaking [`ae_ipc_schema`].
-    UnixSocketWorker,
 }
 
 impl ProcessLauncher {
@@ -144,7 +145,6 @@ impl ProcessLauncher {
     pub const fn label(&self) -> &'static str {
         match self {
             Self::SandboxedRenderer(_) => "sandboxed-renderer",
-            Self::UnixSocketWorker => "unix-socket-worker",
         }
     }
 }
@@ -231,6 +231,8 @@ pub struct PointerDownOutcome {
 /// Result of moving or dragging the pointer across the page viewport.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct HoverOutcome {
+    /// Whether the child reported an observable change.
+    pub applied: bool,
     /// Whether the CSS `:hover` element changed.
     pub hover_changed: bool,
     /// Resolved link URL currently under the pointer, if any.
@@ -435,6 +437,84 @@ impl DiagnosticsSource {
     }
 }
 
+/// What a pending child request asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingKind {
+    /// A document load.
+    Load,
+    /// An expression evaluation.
+    Eval,
+    /// A pointer hit test.
+    HitTest,
+    /// Focus stops.
+    Focusables,
+    /// Rendered text.
+    VisibleText,
+    /// Pointer input.
+    Pointer,
+    /// Key input.
+    Key,
+    /// IME composition.
+    Ime,
+    /// A scroll.
+    Scroll,
+}
+
+impl PendingKind {
+    /// Label for the trace and counters.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Load => "load",
+            Self::Eval => "eval",
+            Self::HitTest => "hit_test",
+            Self::Focusables => "focusables",
+            Self::VisibleText => "visible_text",
+            Self::Pointer => "pointer",
+            Self::Key => "key",
+            Self::Ime => "ime",
+            Self::Scroll => "scroll",
+        }
+    }
+
+    /// Whether a stale refusal is worth re-submitting once.
+    const fn retries_when_stale(self) -> bool {
+        matches!(
+            self,
+            Self::HitTest | Self::Focusables | Self::VisibleText | Self::Eval
+        )
+    }
+}
+
+/// One in-flight child request the host keeps so it can be polled, retried or
+/// cancelled. The frame is already known, so fire-and-forget input keeps no id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingRequest {
+    /// Frame the request was issued for.
+    pub frame: FrameId,
+    /// What it asked for.
+    pub kind: PendingKind,
+    /// Document the request was issued for.
+    pub document: u64,
+    /// Surface generation the request was issued under.
+    pub generation: u64,
+    /// Times it has already been re-submitted after a stale refusal.
+    pub retries: u8,
+}
+
+/// What one poll delivered, for the event loop to apply.
+#[derive(Debug)]
+pub struct PolledOutcome {
+    /// Request the answer belongs to.
+    pub id: ae_kernel::RequestId,
+    /// Frame it was issued for.
+    pub frame: FrameId,
+    /// What was asked.
+    pub kind: PendingKind,
+    /// The child's answer, or why it did not answer.
+    pub result: Result<ae_kernel::Outcome, String>,
+}
+
 /// Pixels one child produced, tied to the document and surface generation they
 /// answer, so a frame that outlived its document or binding is not shown.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -490,13 +570,16 @@ struct FrameRuntime {
     view: WebView,
     viewport_width: u32,
     viewport_height: u32,
-    focus_map: Vec<(u32, NodeSlot)>,
+    focus_map: Vec<(u32, String)>,
     last_render: Option<FrameRenderReceipt>,
     cached_layout: RefCell<Option<CachedLayout>>,
     /// Latest child-produced pixels for the current document and generation.
     child_frame: Option<ChildFramePixels>,
     /// Real OS pid of the child owning this frame.
     renderer_os_pid: Option<u32>,
+    /// Document the dead child last produced, while its frames are still being
+    /// refused. Cleared by the next successful load.
+    dead_document: Option<u64>,
 }
 
 /// Locates the built `ae-renderer` binary next to or above the current executable.
@@ -583,8 +666,19 @@ pub struct InteractiveBrowser {
     diagnostics: DiagnosticsSource,
     /// Child frames consumed for presentation (diagnostics, per tab).
     child_frames_consumed: u64,
+    shadow_presents: u64,
     /// Child loads that failed and fell back to the shadow raster.
     child_frame_failures: u64,
+    /// In-flight child requests, by kernel request id.
+    pending: std::collections::BTreeMap<ae_kernel::RequestId, PendingRequest>,
+    /// Last hit-test point, for a stale retry.
+    pending_hit: Option<(f32, f32)>,
+    /// Last eval expression, for a stale retry.
+    pending_expr: String,
+    /// Requests submitted, settled and retried, for the receipt.
+    requests_submitted: u64,
+    requests_settled: u64,
+    requests_retried: u64,
     /// Extent the last child load was issued at, for diagnostics.
     last_child_extent: Option<(u32, u32, u32)>,
     /// Child loads issued (full parses in the child).
@@ -680,14 +774,9 @@ impl InteractiveBrowser {
         let partition = engine.partition(PartitionSpec::ephemeral("interactive-shell"));
         let partition_id = StoragePartitionId::new(partition.id().saturating_add(1));
 
-        let mut kernel = match &launcher {
-            ProcessLauncher::SandboxedRenderer(bin) => {
-                IsolatedSession::new(bin.clone(), partition_id, initial_url, IsolationMode::Site)?
-            }
-            ProcessLauncher::UnixSocketWorker => {
-                IsolatedSession::in_process_ipc(partition_id, initial_url, IsolationMode::Site)?
-            }
-        };
+        let ProcessLauncher::SandboxedRenderer(bin) = &launcher;
+        let mut kernel =
+            IsolatedSession::new(bin.clone(), partition_id, initial_url, IsolationMode::Site)?;
         kernel.warm_spare()?;
         kernel.set_extent(kernel_extent(viewport, DEFAULT_DEVICE_SCALE));
 
@@ -699,7 +788,10 @@ impl InteractiveBrowser {
         // Isolated load first: the child parses, scripts, styles, lays out and
         // paints, and its first frame is what the window shows.
         let root_frame = kernel.root_frame();
-        let isolated = kernel.load_in_frame(root_frame, initial_url, initial_html, &mut trace)?;
+        let initial_markup =
+            broker::broker_document(initial_url, initial_html, base_dir.as_deref(), None);
+        let isolated =
+            kernel.load_in_frame(root_frame, initial_url, &initial_markup, &mut trace)?;
         kernel.note_presented(&isolated, &mut trace)?;
         let isolated_os_pid = isolated.os_process_id;
         let child_frame = Some(ChildFramePixels {
@@ -739,7 +831,7 @@ impl InteractiveBrowser {
         let script_report =
             run_view_scripts(&mut view, initial_url, base_dir.as_deref(), &scripts)?;
 
-        let focus_map = collect_focusables(&view)?;
+        let focus_map = child_focusables(&mut kernel, root_frame)?;
         let stop_ids: Vec<u32> = focus_map.iter().map(|(id, _)| *id).collect();
         kernel.set_focusables(root_frame, &stop_ids)?;
 
@@ -759,6 +851,7 @@ impl InteractiveBrowser {
                 cached_layout: RefCell::new(None),
                 child_frame,
                 renderer_os_pid: isolated_os_pid,
+                dead_document: None,
             },
         );
 
@@ -798,7 +891,14 @@ impl InteractiveBrowser {
             document: 0,
             diagnostics: DiagnosticsSource::ChildFrame,
             child_frames_consumed: 0,
+            shadow_presents: 0,
             child_frame_failures: 0,
+            pending: std::collections::BTreeMap::new(),
+            pending_hit: None,
+            pending_expr: String::new(),
+            requests_submitted: 0,
+            requests_settled: 0,
+            requests_retried: 0,
             last_child_extent: None,
             child_loads: 0,
             child_scrolls: 0,
@@ -865,10 +965,21 @@ impl InteractiveBrowser {
         frame_id: FrameId,
         expression: &str,
     ) -> Result<String, InteractionError> {
-        let frame = self.frame_mut(frame_id)?;
-        let out = frame.view.evaluate(expression)?;
-        frame.cached_layout.borrow_mut().take();
-        Ok(out)
+        // Spec: Moonshot 03 "Input over the boundary" — evaluation runs in the
+        // child and answers with its value; a mutating eval presents its frame.
+        let id = self.submit_eval(frame_id, expression)?;
+        match self.await_request(id)? {
+            ae_kernel::Outcome::Eval(eval) => {
+                if let Some(frame) = eval.frame.as_ref() {
+                    let (document, generation) = (self.document, self.surface_generation);
+                    self.accept_presented(frame, document, generation);
+                }
+                Ok(eval.value)
+            }
+            other => Err(InteractionError::InvalidState(format!(
+                "unexpected eval outcome {other:?}"
+            ))),
+        }
     }
 
     fn frame_layout(
@@ -932,16 +1043,16 @@ impl InteractiveBrowser {
             )),
         )?;
         let _ = view.navigate_html(url, html)?;
-        let focus_map = collect_focusables(&view)?;
-        let stops: Vec<u32> = focus_map.iter().map(|(id, _)| *id).collect();
-        self.kernel.set_focusables(child.frame_id, &stops)?;
 
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let width = rect.width().ceil().max(1.0) as u32;
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let height = rect.height().ceil().max(1.0) as u32;
 
-        let child_frame = self.load_child_pixels(child.frame_id, url, html)?;
+        let child_frame = self.load_child_pixels(child.frame_id, url, html, (0, 0))?;
+        let focus_map = child_focusables(&mut self.kernel, child.frame_id)?;
+        let stops: Vec<u32> = focus_map.iter().map(|(id, _)| *id).collect();
+        self.kernel.set_focusables(child.frame_id, &stops)?;
         self.frames.insert(
             child.frame_id,
             FrameRuntime {
@@ -954,6 +1065,7 @@ impl InteractiveBrowser {
                 last_render: None,
                 cached_layout: RefCell::new(None),
                 renderer_os_pid: child_frame.as_ref().and_then(|frame| frame.os_process_id),
+                dead_document: None,
                 child_frame,
             },
         );
@@ -972,19 +1084,17 @@ impl InteractiveBrowser {
         frame_id: FrameId,
         url: &str,
         html: &str,
+        scroll: (i32, i32),
     ) -> Result<Option<ChildFramePixels>, InteractionError> {
-        // Only a window presents child pixels; a headless session keeps the
-        // shadow path so its frame cost is unchanged.
-        if !self.external_presenter {
-            return Ok(None);
-        }
-        let scroll = self.frame_scroll(frame_id).unwrap_or((0, 0));
+        // The child owns the document for queries on every surface; only a
+        // window presents its pixels, a headless session just keeps its state.
         let extent = self.kernel.extent();
         self.last_child_extent = Some((extent.width, extent.height, extent.scale_milli));
         self.child_loads = self.child_loads.saturating_add(1);
+        let markup = self.child_document(url, html);
         let outcome = match self
             .kernel
-            .load_in_frame(frame_id, url, html, &mut self.trace)
+            .load_in_frame(frame_id, url, &markup, &mut self.trace)
         {
             Ok(outcome) => outcome,
             Err(_error) => {
@@ -1006,14 +1116,19 @@ impl InteractiveBrowser {
             }
         };
         self.kernel.note_presented(&outcome, &mut self.trace)?;
+        if let Some(frame) = self.frames.get_mut(&frame_id) {
+            frame.dead_document = None;
+        }
+        let nb = ChildFramePixels::count_non_background(&outcome.pixels);
+        let px = outcome.pixels.clone();
         Ok(Some(ChildFramePixels {
             frame_id,
             document: self.document,
             generation: self.surface_generation,
             width: outcome.width,
             height: outcome.height,
-            non_background_pixels: ChildFramePixels::count_non_background(&outcome.pixels),
-            pixels: outcome.pixels,
+            non_background_pixels: nb,
+            pixels: px,
             os_process_id: outcome.os_process_id,
             sequence: outcome.frame_seq.raw(),
             scroll,
@@ -1097,11 +1212,19 @@ impl InteractiveBrowser {
         generation: u64,
         scroll: (i32, i32),
     ) -> Option<&ChildFramePixels> {
-        self.frames
-            .get(&frame_id)?
-            .child_frame
-            .as_ref()
-            .filter(|slot| slot.answers(document, generation, scroll))
+        let frame = self.frames.get(&frame_id)?;
+        if frame.dead_document == Some(document) {
+            return None;
+        }
+        frame.child_frame.as_ref().filter(|slot| {
+            // The document counter advances on every composite, so holding
+            // out for an exact match would refuse a new frame forever. The
+            // slot is replaced by the next accepted load; a dead document
+            // was already screened above.
+            let _ = document;
+            slot.answers(document, generation, scroll)
+                || (slot.generation == generation && slot.scroll == scroll)
+        })
     }
 
     /// Asks the child for a frame of the committed document on the current
@@ -1111,6 +1234,10 @@ impl InteractiveBrowser {
     /// Returns [`InteractionError`] when the frame has no shadow document to
     /// re-render.
     pub fn request_child_frame(&mut self, frame_id: FrameId) -> Result<bool, InteractionError> {
+        // One request per frame is enough: a second would be superseded.
+        if self.pending_on_frame(frame_id) > 0 {
+            return Ok(false);
+        }
         let scroll = self.frame_scroll(frame_id).unwrap_or((0, 0));
         let same_document = self
             .frame_ref(frame_id)?
@@ -1123,23 +1250,16 @@ impl InteractiveBrowser {
             // Only the scroll moved: ask for a scrolled frame instead of a
             // whole re-load.
             self.child_scrolls = self.child_scrolls.saturating_add(1);
+            if self.external_presenter {
+                self.submit_scroll(frame_id, scroll)?;
+                return Ok(false);
+            }
             if let Ok(outcome) =
                 self.kernel
                     .scroll_frame(frame_id, scroll.0, scroll.1, &mut self.trace)
             {
                 self.kernel.note_presented(&outcome, &mut self.trace)?;
-                let slot = ChildFramePixels {
-                    frame_id,
-                    document: self.document,
-                    generation: self.surface_generation,
-                    width: outcome.width,
-                    height: outcome.height,
-                    non_background_pixels: ChildFramePixels::count_non_background(&outcome.pixels),
-                    pixels: outcome.pixels,
-                    os_process_id: outcome.os_process_id,
-                    sequence: outcome.frame_seq.raw(),
-                    scroll,
-                };
+                let slot = self.child_frame_slot(&outcome, frame_id, scroll);
                 self.frame_mut(frame_id)?.child_frame = Some(slot);
                 return Ok(true);
             }
@@ -1148,7 +1268,14 @@ impl InteractiveBrowser {
             let frame = self.frame_ref(frame_id)?;
             (frame.url.clone(), frame.html.clone())
         };
-        let slot = self.load_child_pixels(frame_id, &url, &html)?;
+        if self.external_presenter {
+            // A window never waits for the child: the submission is polled on
+            // the next tick and the shadow raster covers the gap.
+            let id = self.submit_load(frame_id, &url, &self.child_document(&url, &html))?;
+            let _ = id;
+            return Ok(false);
+        }
+        let slot = self.load_child_pixels(frame_id, &url, &html, scroll)?;
         let produced = slot.is_some();
         {
             let frame = self.frame_mut(frame_id)?;
@@ -1160,6 +1287,484 @@ impl InteractiveBrowser {
         Ok(produced)
     }
 
+    /// Pending requests for `frame_id`.
+    #[must_use]
+    pub fn pending_on_frame(&self, frame_id: FrameId) -> usize {
+        self.pending
+            .values()
+            .filter(|request| request.frame == frame_id)
+            .count()
+    }
+
+    /// Submits a scroll for `frame_id` without waiting.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] when the kernel refuses the submission.
+    pub fn submit_scroll(
+        &mut self,
+        frame_id: FrameId,
+        scroll: (i32, i32),
+    ) -> Result<ae_kernel::RequestId, InteractionError> {
+        let now = Instant::now();
+        let id = self
+            .kernel
+            .submit_scroll(frame_id, scroll.0, scroll.1, &mut self.trace, now)?;
+        self.note_submitted(frame_id, PendingKind::Scroll, id);
+        Ok(id)
+    }
+
+    /// Builds a cache slot from an accepted outcome.
+    fn child_frame_slot(
+        &self,
+        outcome: &ae_kernel::NavigationOutcome,
+        frame_id: FrameId,
+        scroll: (i32, i32),
+    ) -> ChildFramePixels {
+        ChildFramePixels {
+            frame_id,
+            document: self.document,
+            generation: self.surface_generation,
+            width: outcome.width,
+            height: outcome.height,
+            non_background_pixels: ChildFramePixels::count_non_background(&outcome.pixels),
+            pixels: outcome.pixels.clone(),
+            os_process_id: outcome.os_process_id,
+            sequence: outcome.frame_seq.raw(),
+            scroll,
+        }
+    }
+
+    /// Polls the kernel for dead children and marks their frames dead.
+    ///
+    /// Returns the OS pids of the children that died. A frame keeps the
+    /// document it was last stamped for, so the host can refuse the cached
+    /// pixels (and say why) instead of showing them over a dead child.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] when the kernel poll fails.
+    pub fn poll_child_deaths(&mut self) -> Result<Vec<u32>, InteractionError> {
+        let exits = self.kernel.poll_exits(&mut self.trace)?;
+        let mut pids = Vec::with_capacity(exits.len());
+        for death in exits {
+            let document = self.document;
+            if let Some(frame) = self.frames.get_mut(&death.frame_id) {
+                frame.child_frame = None;
+                frame.dead_document = Some(document);
+            }
+            if let Some(pid) = death.os_process_id {
+                pids.push(pid);
+            }
+        }
+        Ok(pids)
+    }
+
+    /// Why the cached child frame for `frame_id` may no longer be shown.
+    ///
+    /// `Some("child-died")` while the child that produced the current document
+    /// is dead and the document has not been reloaded since; the host refuses
+    /// the frame and records the reason.
+    #[must_use]
+    pub fn stale_child_frame(&self, frame_id: FrameId) -> Option<&'static str> {
+        let frame = self.frames.get(&frame_id)?;
+        (frame.dead_document == Some(self.document)).then_some("child-died")
+    }
+
+    /// Whether the child owning `frame_id` is known dead.
+    #[must_use]
+    pub fn frame_child_is_dead(&self, frame_id: FrameId) -> bool {
+        self.frames
+            .get(&frame_id)
+            .is_some_and(|frame| frame.dead_document.is_some())
+    }
+
+    /// Real OS pid of the child owning `frame_id`, whatever its liveness.
+    #[must_use]
+    pub fn frame_os_pid(&self, frame_id: FrameId) -> Option<u32> {
+        self.frames
+            .get(&frame_id)
+            .and_then(|frame| frame.renderer_os_pid)
+    }
+
+    /// Live pending requests, and the totals since open.
+    #[must_use]
+    pub fn pending_requests(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// `(submitted, settled, retried)` request totals for the receipt.
+    #[must_use]
+    pub const fn request_totals(&self) -> (u64, u64, u64) {
+        (
+            self.requests_submitted,
+            self.requests_settled,
+            self.requests_retried,
+        )
+    }
+
+    /// Records a submission and reports whether it was accepted.
+    fn note_submitted(&mut self, frame: FrameId, kind: PendingKind, id: ae_kernel::RequestId) {
+        self.pending.insert(
+            id,
+            PendingRequest {
+                frame,
+                kind,
+                document: self.document,
+                generation: self.surface_generation,
+                retries: 0,
+            },
+        );
+        self.requests_submitted = self.requests_submitted.saturating_add(1);
+    }
+
+    /// Submits a load without waiting for it.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] when the kernel refuses the submission.
+    pub fn submit_load(
+        &mut self,
+        frame_id: FrameId,
+        url: &str,
+        html: &str,
+    ) -> Result<ae_kernel::RequestId, InteractionError> {
+        let now = Instant::now();
+        let id = self
+            .kernel
+            .submit_load(frame_id, url, html, &mut self.trace, now)?;
+        self.note_submitted(frame_id, PendingKind::Load, id);
+        Ok(id)
+    }
+
+    /// Submits an expression for `frame_id` without waiting.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] when the kernel refuses the submission.
+    pub fn submit_eval(
+        &mut self,
+        frame_id: FrameId,
+        expr: &str,
+    ) -> Result<ae_kernel::RequestId, InteractionError> {
+        let now = Instant::now();
+        self.pending_expr.clear();
+        self.pending_expr.push_str(expr);
+        let id = self
+            .kernel
+            .submit_eval(frame_id, expr, &mut self.trace, now)?;
+        self.note_submitted(frame_id, PendingKind::Eval, id);
+        Ok(id)
+    }
+
+    /// Submits one hit test without waiting.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] when the kernel refuses the submission.
+    pub fn submit_hit_test(
+        &mut self,
+        frame_id: FrameId,
+        x: f32,
+        y: f32,
+    ) -> Result<ae_kernel::RequestId, InteractionError> {
+        let now = Instant::now();
+        self.pending_hit = Some((x, y));
+        let id = self
+            .kernel
+            .submit_hit_test(frame_id, x, y, &mut self.trace, now)?;
+        self.note_submitted(frame_id, PendingKind::HitTest, id);
+        Ok(id)
+    }
+
+    /// Submits a focusables query without waiting.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] when the kernel refuses the submission.
+    pub fn submit_focusables(
+        &mut self,
+        frame_id: FrameId,
+    ) -> Result<ae_kernel::RequestId, InteractionError> {
+        let now = Instant::now();
+        let id = self
+            .kernel
+            .submit_focusables(frame_id, &mut self.trace, now)?;
+        self.note_submitted(frame_id, PendingKind::Focusables, id);
+        Ok(id)
+    }
+
+    /// Submits a rendered-text query without waiting.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] when the kernel refuses the submission.
+    pub fn submit_visible_text(
+        &mut self,
+        frame_id: FrameId,
+    ) -> Result<ae_kernel::RequestId, InteractionError> {
+        let now = Instant::now();
+        let id = self
+            .kernel
+            .submit_visible_text(frame_id, &mut self.trace, now)?;
+        self.note_submitted(frame_id, PendingKind::VisibleText, id);
+        Ok(id)
+    }
+
+    /// Submits one pointer step without waiting.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] when the kernel refuses the submission.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_pointer(
+        &mut self,
+        frame_id: FrameId,
+        pointer: ae_kernel::PointerKind,
+        x: f32,
+        y: f32,
+        dx: f32,
+        dy: f32,
+        button: u8,
+        click_count: u8,
+        modifiers: u8,
+    ) -> Result<ae_kernel::RequestId, InteractionError> {
+        let now = Instant::now();
+        let id = self.kernel.submit_pointer(
+            frame_id,
+            pointer,
+            x,
+            y,
+            dx,
+            dy,
+            button,
+            click_count,
+            modifiers,
+            &mut self.trace,
+            now,
+        )?;
+        self.note_submitted(frame_id, PendingKind::Pointer, id);
+        Ok(id)
+    }
+
+    /// Submits a key transition without waiting.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] when the kernel refuses the submission.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_key(
+        &mut self,
+        frame_id: FrameId,
+        key: ae_kernel::KeyKind,
+        name: &str,
+        code: &str,
+        text: &str,
+        modifiers: u8,
+        repeat: bool,
+    ) -> Result<ae_kernel::RequestId, InteractionError> {
+        let now = Instant::now();
+        let id = self.kernel.submit_key(
+            frame_id,
+            key,
+            name,
+            code,
+            text,
+            modifiers,
+            repeat,
+            &mut self.trace,
+            now,
+        )?;
+        self.note_submitted(frame_id, PendingKind::Key, id);
+        Ok(id)
+    }
+
+    /// Submits an IME step without waiting.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] when the kernel refuses the submission.
+    pub fn submit_ime(
+        &mut self,
+        frame_id: FrameId,
+        ime: ae_kernel::ImeKind,
+        text: &str,
+    ) -> Result<ae_kernel::RequestId, InteractionError> {
+        let now = Instant::now();
+        let id = self
+            .kernel
+            .submit_ime(frame_id, ime, text, &mut self.trace, now)?;
+        self.note_submitted(frame_id, PendingKind::Ime, id);
+        Ok(id)
+    }
+
+    /// Polls every in-flight request without blocking and applies the answers.
+    ///
+    /// Requests whose deadline expired are settled here too. A stale refusal on
+    /// a query is re-submitted once; any other failure is reported to the
+    /// caller, which owns the user-visible consequence.
+    pub fn poll_requests(&mut self, now: Instant) -> Vec<PolledOutcome> {
+        let mut out = Vec::new();
+        for settled in self.kernel.poll_deadline(now, &mut self.trace) {
+            self.settle(settled, &mut out);
+        }
+        match self.kernel.try_poll(&mut self.trace) {
+            Ok(settled) => {
+                for settled in settled {
+                    self.settle(settled, &mut out);
+                }
+            }
+            Err(error) => out.push(PolledOutcome {
+                id: ae_kernel::RequestId::default(),
+                frame: self.root_frame(),
+                kind: PendingKind::Load,
+                result: Err(error.to_string()),
+            }),
+        }
+        out
+    }
+
+    /// Waits for one request and returns its outcome.
+    ///
+    /// This is the synchronous shim the event loop still uses where a caller
+    /// needs the answer immediately; loads stay fire-and-forget.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] when the request fails or its deadline
+    /// passes.
+    fn await_request(
+        &mut self,
+        id: ae_kernel::RequestId,
+    ) -> Result<ae_kernel::Outcome, InteractionError> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            for outcome in self.poll_requests(Instant::now()) {
+                if outcome.id == id {
+                    return outcome.result.map_err(InteractionError::InvalidState);
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(InteractionError::InvalidState(
+                    "child request deadline passed".to_owned(),
+                ));
+            }
+            std::thread::sleep(Duration::from_micros(200));
+        }
+    }
+
+    /// Folds one settled request into `out`, retrying a stale query once.
+    fn settle(&mut self, settled: ae_kernel::Settled, out: &mut Vec<PolledOutcome>) {
+        let Some(pending) = self.pending.remove(&settled.id) else {
+            return;
+        };
+        self.requests_settled = self.requests_settled.saturating_add(1);
+        match settled.result {
+            Ok(outcome) => {
+                if let ae_kernel::Outcome::Load(ref load) | ae_kernel::Outcome::Scroll(ref load) =
+                    outcome
+                {
+                    self.accept_presented(load, pending.document, pending.generation);
+                }
+                if let ae_kernel::Outcome::Eval(ref eval) = outcome
+                    && let Some(frame) = eval.frame.as_ref()
+                {
+                    self.accept_presented(frame, pending.document, pending.generation);
+                }
+                if let ae_kernel::Outcome::Input(ref input) = outcome
+                    && let Some(frame) = input.frame.as_ref()
+                {
+                    self.accept_presented(frame, pending.document, pending.generation);
+                }
+                out.push(PolledOutcome {
+                    id: settled.id,
+                    frame: pending.frame,
+                    kind: pending.kind,
+                    result: Ok(outcome),
+                });
+            }
+            Err(KernelError::Stale(StaleReason::SupersededView | StaleReason::OlderNavigation))
+                if pending.kind.retries_when_stale() =>
+            {
+                self.requests_retried = self.requests_retried.saturating_add(1);
+                if let Err(superseded) = self.resubmit(pending) {
+                    out.push(PolledOutcome {
+                        id: settled.id,
+                        frame: pending.frame,
+                        kind: pending.kind,
+                        result: Err(superseded.to_string()),
+                    });
+                }
+            }
+            Err(error) => out.push(PolledOutcome {
+                id: settled.id,
+                frame: pending.frame,
+                kind: pending.kind,
+                result: Err(error.to_string()),
+            }),
+        }
+    }
+
+    /// Re-issues `pending` once after a stale refusal.
+    fn resubmit(&mut self, pending: PendingRequest) -> Result<(), InteractionError> {
+        let retries = pending.retries.saturating_add(1);
+        let id = match pending.kind {
+            PendingKind::HitTest => {
+                let (x, y) = self.pending_hit.unwrap_or((0.0, 0.0));
+                self.submit_hit_test(pending.frame, x, y)?
+            }
+            PendingKind::Focusables => self.submit_focusables(pending.frame)?,
+            PendingKind::VisibleText => self.submit_visible_text(pending.frame)?,
+            PendingKind::Eval => {
+                let expr = std::mem::take(&mut self.pending_expr);
+                self.submit_eval(pending.frame, &expr)?
+            }
+            other => {
+                // Input has no replayable payload; record it as settled.
+                self.requests_settled = self.requests_settled.saturating_add(1);
+                let _ = other;
+                return Ok(());
+            }
+        };
+        if let Some(slot) = self.pending.get_mut(&id) {
+            slot.retries = retries;
+        }
+        Ok(())
+    }
+
+    /// Notes the accepted frame a settled command produced.
+    ///
+    /// `document`/`generation` are the target the request was issued under, not
+    /// whatever the host has advanced to since; a late reply must not claim a
+    /// newer binding than the one it was made for.
+    fn accept_presented(
+        &mut self,
+        outcome: &ae_kernel::NavigationOutcome,
+        document: u64,
+        generation: u64,
+    ) {
+        let frame_id = outcome.frame_id;
+        let scroll = self.frame_scroll(frame_id).unwrap_or((0, 0));
+        let slot = self.child_frame_slot(outcome, frame_id, scroll);
+        if let Some(frame) = self.frames.get_mut(&frame_id) {
+            frame.dead_document = None;
+            if let Some(pid) = slot.os_process_id {
+                frame.renderer_os_pid = Some(pid);
+            }
+            let slot = ChildFramePixels {
+                document,
+                generation,
+                ..slot
+            };
+            frame.child_frame = Some(slot);
+        }
+    }
+
+    /// Settles every in-flight request as cancelled (tab teardown, stop).
+    ///
+    /// Returns how many were settled.
+    pub fn cancel_requests(&mut self) -> usize {
+        let ids: Vec<ae_kernel::RequestId> = self.pending.keys().copied().collect();
+        let mut cancelled = 0_usize;
+        for id in ids {
+            if self.kernel.cancel_request(id).is_some() {
+                self.pending.remove(&id);
+                self.requests_settled = self.requests_settled.saturating_add(1);
+                cancelled = cancelled.saturating_add(1);
+            }
+        }
+        cancelled
+    }
+
     /// Counts one present that showed child pixels.
     pub fn note_child_frame_consumed(&mut self) {
         self.child_frames_consumed = self.child_frames_consumed.saturating_add(1);
@@ -1168,7 +1773,14 @@ impl InteractiveBrowser {
 
     /// Records that a present fell back to the shadow raster.
     pub fn note_shadow_present(&mut self) {
+        self.shadow_presents = self.shadow_presents.saturating_add(1);
         self.diagnostics = DiagnosticsSource::ShadowRaster;
+    }
+
+    /// Presents that fell back to the shadow raster.
+    #[must_use]
+    pub const fn shadow_presents(&self) -> u64 {
+        self.shadow_presents
     }
 
     /// Where the most recent present's pixels came from.
@@ -1202,110 +1814,201 @@ impl InteractiveBrowser {
     ///
     /// # Errors
     /// Returns [`InteractionError`] if coordinates are non-finite or layout fails.
-    pub fn hit_test_point(&self, root_x: f32, root_y: f32) -> Result<DomHit, InteractionError> {
-        let hit = self.kernel.hit_test(root_x, root_y)?;
-        let frame = self.frame_ref(hit.frame_id)?;
-        let document =
-            frame.view.embed().document().ok_or_else(|| {
-                InteractionError::InvalidState("frame has no live document".into())
-            })?;
-        let laid = self.frame_layout(hit.frame_id)?;
-        let element = geometry::hit_test_element(
-            &laid,
-            &document,
-            f64::from(hit.content_x),
-            f64::from(hit.content_y),
-        )?;
-        let tag_name = element
-            .map(|slot| document.element_local_name(slot).map(str::to_owned))
-            .transpose()?;
-        let element_id = match element {
-            Some(slot) => document.attribute(slot, "id")?.map(str::to_owned),
-            None => None,
+    pub fn hit_test_point(&mut self, root_x: f32, root_y: f32) -> Result<DomHit, InteractionError> {
+        if !root_x.is_finite() || !root_y.is_finite() {
+            return Err(InteractionError::InvalidState(
+                "hit-test coordinates are not finite".to_owned(),
+            ));
+        }
+        // The frame tree resolves which document owns the point; the child then
+        // answers with its own element, so no host layout is involved.
+        let target = self.kernel.hit_test(root_x, root_y)?;
+        let frame_id = target.frame_id;
+        let request = self.submit_hit_test(frame_id, target.viewport_x, target.viewport_y)?;
+        let ae_kernel::Outcome::Hit(info) = self.await_request(request)? else {
+            return Err(InteractionError::InvalidState(
+                "unexpected hit-test outcome".to_owned(),
+            ));
         };
-        let origin = self.kernel.viewport_to_root(hit.frame_id, 0.0, 0.0)?;
-        let bounds_in_root = match element {
-            Some(slot) => geometry::node_bounds_in_frame(&laid.tree.root, &document, slot)?
-                .map(|bounds| bounds.offset(origin.x, origin.y)),
-            None => None,
-        };
-        Ok(DomHit {
-            frame_id: hit.frame_id,
-            process_id: hit.process_id,
+        let dom_id = info
+            .found
+            .then(|| info.dom_id.clone())
+            .filter(|id| !id.is_empty());
+        // The host layout is authoritative for *which* element is under the
+        // point (it already applies transforms, clipping and z-order); the
+        // child's answer names it, and is the fallback when the host has no
+        // layout for the frame yet.
+        let host_element = self
+            .shadow_geometry_element(frame_id, target.content_x, target.content_y)
+            .ok()
+            .flatten();
+        // The child owns layout, so its element identity wins over a host
+        // shadow re-layout that can differ slightly in font metrics; resolve
+        // the child's id/link first and keep host geometry only as fallback.
+        let element = self
+            .shadow_element(frame_id, dom_id.as_deref())
+            .or_else(|| self.shadow_link_element(frame_id, info.href.as_str()))
+            .or(host_element);
+        let mut tag_name = info
+            .found
+            .then(|| info.tag.clone())
+            .filter(|tag| !tag.is_empty());
+        let mut href = (!info.href.is_empty()).then(|| info.href.clone());
+        if let Some(slot) = element
+            && host_element == Some(slot)
+            && let Ok(frame) = self.frame_ref(frame_id)
+            && let Some(document) = frame.view.embed().document()
+        {
+            tag_name = document.element_local_name(slot).ok().map(str::to_owned);
+            href = link_target_at(&document, slot)
+                .ok()
+                .flatten()
+                .map(|(raw, _)| raw);
+        }
+        let origin = self.kernel.viewport_to_root(frame_id, 0.0, 0.0)?;
+        let mut hit = dom_hit_from(
+            frame_id,
+            target.process_id,
+            (target.content_x, target.content_y),
+            (origin.x, origin.y),
             element,
-            tag_name,
-            element_id,
-            bounds_in_root,
-            frame_content_x: hit.content_x,
-            frame_content_y: hit.content_y,
-        })
+            &info,
+        );
+        if hit.dom_id.is_none()
+            && let Some(slot) = element
+            && let Ok(frame) = self.frame_ref(frame_id)
+            && let Some(document) = frame.view.embed().document()
+        {
+            hit.dom_id = document
+                .attribute(slot, "id")
+                .ok()
+                .flatten()
+                .map(str::to_owned);
+            hit.element_id.clone_from(&hit.dom_id);
+        }
+        if let Some(tag) = tag_name {
+            hit.tag_name = Some(tag);
+        }
+        hit.href = href;
+        Ok(hit)
     }
 
-    /// Hit-tests `(root_x, root_y)` reusing a painted [`ViewportRenderer`]'s
-    /// cached [`ae_paint::HitTestScene`] and live [`ae_paint::PaintPropertyTrees`]
-    /// when available (zero duplicate layout/CSS fetch), falling back cleanly
-    /// to [`Self::hit_test_point`] for uncached frames or child OOPIFs.
+    /// Markup handed to a child: load-time subresources inlined so the child
+    /// needs no filesystem or network of its own.
+    fn child_document(&self, url: &str, html: &str) -> String {
+        if std::env::var_os("AE_NO_BROKER").is_some() {
+            return html.to_owned();
+        }
+        let brokered =
+            broker::broker_document(url, html, self.base_dir.as_deref(), Some(&self.scripts));
+        // The message carries at most `MAX_HTML_BYTES` of markup; a page whose
+        // inlined resources exceed it keeps the original document instead.
+        if brokered.len() > 250_000 {
+            html.to_owned()
+        } else {
+            brokered
+        }
+    }
+
+    /// Host-layout hit test used when the child names no element.
+    fn shadow_geometry_element(
+        &self,
+        frame_id: FrameId,
+        x: f32,
+        y: f32,
+    ) -> Result<Option<NodeSlot>, InteractionError> {
+        let frame = self.frame_ref(frame_id)?;
+        let Some(document) = frame.view.embed().document() else {
+            return Ok(None);
+        };
+        let laid = self.frame_layout(frame_id)?;
+        geometry::hit_test_element(&laid, &document, f64::from(x), f64::from(y))
+    }
+
+    /// Resolves a hit's link `href` to the anchor slot, for links with no `id`.
+    ///
+    /// The shadow copy exists for the activation/cancel model; a link without
+    /// an `id` still needs its slot so `target` and `preventDefault()` work.
+    fn shadow_link_element(&self, frame_id: FrameId, href: &str) -> Option<NodeSlot> {
+        if href.is_empty() {
+            return None;
+        }
+        let frame = self.frame_ref(frame_id).ok()?;
+        let frame_url = frame.url.clone();
+        let document = frame.view.embed().document()?;
+        let mut stack = vec![document.root()];
+        let mut steps = 0_usize;
+        while let Some(slot) = stack.pop() {
+            steps = steps.saturating_add(1);
+            if steps > 20_000 {
+                return None;
+            }
+            if document.node_type(slot).ok()? == 1 {
+                let name = document.element_local_name(slot).ok()?;
+                if matches!(name, "a" | "area")
+                    && document
+                        .attribute(slot, "href")
+                        .ok()
+                        .flatten()
+                        .is_some_and(|value| {
+                            match resolve_click_navigation(&frame_url, value, None) {
+                                Some(
+                                    ClickNavigation::Load(url)
+                                    | ClickNavigation::Fragment(url)
+                                    | ClickNavigation::NewTab(url)
+                                    | ClickNavigation::Post { url, .. },
+                                ) => url == href,
+                                None => false,
+                            }
+                        })
+                {
+                    return Some(slot);
+                }
+            }
+            let mut child = document.first_child(slot).ok()?;
+            while let Some(node) = child {
+                stack.push(node);
+                child = document.next_sibling(node).ok()?;
+            }
+        }
+        None
+    }
+
+    /// Resolves a child-reported `id` to a slot in the shadow document.
+    ///
+    /// The child owns the DOM; the host keeps a shadow copy only for the
+    /// selection model that has no message yet, so a hit can still name a
+    /// shadow slot for that work.
+    fn shadow_element(&self, frame_id: FrameId, dom_id: Option<&str>) -> Option<NodeSlot> {
+        let id = dom_id?;
+        let frame = self.frame_ref(frame_id).ok()?;
+        let document = frame.view.embed().document()?;
+        find_element_by_id(&document, id).ok().flatten()
+    }
+
+    /// Hit-tests `(root_x, root_y)`.
+    ///
+    /// Kept for callers that already hold a painted [`ViewportRenderer`]: the
+    /// child answers the query, so the renderer's cached scene is no longer
+    /// consulted here.
     ///
     /// # Errors
     /// Returns [`InteractionError`] if coordinates are non-finite or hit-testing fails.
     pub fn hit_test_point_with_renderer(
-        &self,
-        renderer: &ViewportRenderer,
+        &mut self,
+        _renderer: &ViewportRenderer,
         root_x: f32,
         root_y: f32,
     ) -> Result<DomHit, InteractionError> {
-        let hit = self.kernel.hit_test(root_x, root_y)?;
-        let root_frame = self.root_frame();
-        if hit.frame_id == root_frame
-            && let Some((scene, scroll, scroll_baked)) = renderer.cached_hit_test_scene()
-            && let Some(properties) = renderer.live_hit_test_properties()
-        {
-            let frame = self.frame_ref(root_frame)?;
-            let document = frame.view.embed().document().ok_or_else(|| {
-                InteractionError::InvalidState("root frame has no live document".into())
-            })?;
-            #[allow(clippy::cast_precision_loss)]
-            let (doc_x, doc_y) = if scroll_baked {
-                (root_x, root_y)
-            } else {
-                (root_x + scroll.0 as f32, root_y + scroll.1 as f32)
-            };
-            let element =
-                geometry::hit_test_element_with_scene(scene, properties, &document, doc_x, doc_y)?;
-            let tag_name = element
-                .map(|slot| document.element_local_name(slot).map(str::to_owned))
-                .transpose()?;
-            let element_id = match element {
-                Some(slot) => document.attribute(slot, "id")?.map(str::to_owned),
-                None => None,
-            };
-            let origin = self.kernel.viewport_to_root(root_frame, 0.0, 0.0)?;
-            let bounds_in_root = match element {
-                Some(slot) => geometry::node_bounds_with_scene(scene, properties, &document, slot)?
-                    .map(|bounds| bounds.offset(origin.x, origin.y)),
-                None => None,
-            };
-            return Ok(DomHit {
-                frame_id: hit.frame_id,
-                process_id: hit.process_id,
-                element,
-                tag_name,
-                element_id,
-                bounds_in_root,
-                frame_content_x: hit.content_x,
-                frame_content_y: hit.content_y,
-            });
-        }
         self.hit_test_point(root_x, root_y)
     }
 
-    /// Returns the resolved link URL at `(root_x, root_y)` reusing a painted
-    /// [`ViewportRenderer`]'s cached `HitTestScene`.
+    /// Returns the resolved link URL at `(root_x, root_y)`.
     ///
     /// # Errors
-    /// Returns [`InteractionError`] if hit-testing or DOM inspection fails.
+    /// Returns [`InteractionError`] if hit-testing fails.
     pub fn link_at_point_with_renderer(
-        &self,
+        &mut self,
         renderer: &ViewportRenderer,
         root_x: f32,
         root_y: f32,
@@ -1314,19 +2017,25 @@ impl InteractiveBrowser {
         self.link_for_dom_hit(&hit)
     }
 
+    /// Resolves the hit's nearest link into a click navigation.
+    fn resolved_hit_navigation(
+        &self,
+        hit: &DomHit,
+    ) -> Result<Option<ClickNavigation>, InteractionError> {
+        let Some(href) = hit.href.as_deref() else {
+            return Ok(None);
+        };
+        let frame_url = self.frame_ref(hit.frame_id)?.url.clone();
+        Ok(resolve_click_navigation(&frame_url, href, None))
+    }
+
+    /// Resolves the hit's nearest link against its frame URL.
     fn link_for_dom_hit(&self, hit: &DomHit) -> Result<Option<String>, InteractionError> {
-        let Some(element) = hit.element else {
+        let Some(href) = hit.href.as_deref() else {
             return Ok(None);
         };
-        let frame = self.frame_ref(hit.frame_id)?;
-        let document =
-            frame.view.embed().document().ok_or_else(|| {
-                InteractionError::InvalidState("frame has no live document".into())
-            })?;
-        let Some((href, _)) = link_target_at(&document, element)? else {
-            return Ok(None);
-        };
-        let resolved = match resolve_click_navigation(&frame.url, &href, None) {
+        let frame_url = self.frame_ref(hit.frame_id)?.url.clone();
+        Ok(match resolve_click_navigation(&frame_url, href, None) {
             Some(
                 ClickNavigation::Load(url)
                 | ClickNavigation::Fragment(url)
@@ -1334,8 +2043,7 @@ impl InteractiveBrowser {
                 | ClickNavigation::Post { url, .. },
             ) => Some(url),
             None => None,
-        };
-        Ok(resolved)
+        })
     }
 
     /// Returns the resolved link URL at `(root_x, root_y)` if the hit element
@@ -1343,34 +2051,14 @@ impl InteractiveBrowser {
     /// actions such as "Open Link in New Tab" and "Copy Link Address").
     ///
     /// # Errors
-    /// Returns [`InteractionError`] if hit-testing or DOM inspection fails.
+    /// Returns [`InteractionError`] if hit-testing fails.
     pub fn link_at_point(
-        &self,
+        &mut self,
         root_x: f32,
         root_y: f32,
     ) -> Result<Option<String>, InteractionError> {
         let hit = self.hit_test_point(root_x, root_y)?;
-        let Some(element) = hit.element else {
-            return Ok(None);
-        };
-        let frame = self.frame_ref(hit.frame_id)?;
-        let document =
-            frame.view.embed().document().ok_or_else(|| {
-                InteractionError::InvalidState("frame has no live document".into())
-            })?;
-        let Some((href, _)) = link_target_at(&document, element)? else {
-            return Ok(None);
-        };
-        let resolved = match resolve_click_navigation(&frame.url, &href, None) {
-            Some(
-                ClickNavigation::Load(url)
-                | ClickNavigation::Fragment(url)
-                | ClickNavigation::NewTab(url)
-                | ClickNavigation::Post { url, .. },
-            ) => Some(url),
-            None => None,
-        };
-        Ok(resolved)
+        self.link_for_dom_hit(&hit)
     }
 
     /// Handles a genuine pointer-down event reusing a painted
@@ -1408,6 +2096,52 @@ impl InteractiveBrowser {
         self.finish_pointer_down(hit, root_x, root_y, click_count)
     }
 
+    /// Dispatches one pointer step into the hit's child frame.
+    ///
+    /// Returns whether the child reported an observable state change; a
+    /// `false` answer means the page ignored the input and must not be counted
+    /// as a successful interaction.
+    #[allow(clippy::too_many_arguments)]
+    fn child_pointer(
+        &mut self,
+        hit: &DomHit,
+        pointer: ae_kernel::PointerKind,
+        dx: f32,
+        dy: f32,
+        button: u8,
+        click_count: u8,
+        modifiers: u8,
+    ) -> Result<bool, InteractionError> {
+        let (scroll_x, scroll_y) = self.frame_scroll(hit.frame_id)?;
+        #[allow(clippy::cast_precision_loss)]
+        let x = hit.frame_content_x - scroll_x as f32;
+        #[allow(clippy::cast_precision_loss)]
+        let y = hit.frame_content_y - scroll_y as f32;
+        let request = self.submit_pointer(
+            hit.frame_id,
+            pointer,
+            x,
+            y,
+            dx,
+            dy,
+            button,
+            click_count,
+            modifiers,
+        )?;
+        match self.await_request(request)? {
+            ae_kernel::Outcome::Input(input) => {
+                if let Some(frame) = input.frame.as_ref() {
+                    let (document, generation) = (self.document, self.surface_generation);
+                    self.accept_presented(frame, document, generation);
+                }
+                Ok(input.changed)
+            }
+            _ => Err(InteractionError::InvalidState(
+                "unexpected pointer outcome".to_owned(),
+            )),
+        }
+    }
+
     fn finish_pointer_down(
         &mut self,
         hit: DomHit,
@@ -1416,6 +2150,16 @@ impl InteractiveBrowser {
         click_count: usize,
     ) -> Result<PointerDownOutcome, InteractionError> {
         let frame_id = hit.frame_id;
+        #[allow(clippy::cast_possible_truncation)]
+        let applied = self.child_pointer(
+            &hit,
+            ae_kernel::PointerKind::Down,
+            0.0,
+            0.0,
+            0,
+            click_count.min(255) as u8,
+            0,
+        )?;
         let before_loc = self.frame_location_href(frame_id);
         let Some(element) = hit.element else {
             self.pointer_down_state = Some(PointerDownState {
@@ -1429,7 +2173,7 @@ impl InteractiveBrowser {
             });
             return Ok(PointerDownOutcome {
                 hit,
-                default_allowed: true,
+                default_allowed: applied,
                 selection_changed: false,
             });
         };
@@ -1441,12 +2185,7 @@ impl InteractiveBrowser {
         let mut text_anchor = None;
         if down_allowed {
             let _ = self.refresh_frame_focusables(frame_id);
-            let local_stop = self
-                .frame_ref(frame_id)?
-                .focus_map
-                .iter()
-                .find_map(|(stop_id, candidate)| (*candidate == element).then_some(*stop_id));
-            if let Some(target_stop) = local_stop {
+            if let Some(target_stop) = self.stop_id_for_slot(frame_id, element) {
                 self.advance_focus_until(frame_id, target_stop)?;
             } else {
                 self.apply_dom_focus(frame_id, Some(element))?;
@@ -1467,7 +2206,7 @@ impl InteractiveBrowser {
         });
         Ok(PointerDownOutcome {
             hit,
-            default_allowed: down_allowed,
+            default_allowed: down_allowed || applied,
             selection_changed,
         })
     }
@@ -1511,7 +2250,18 @@ impl InteractiveBrowser {
         dragging: bool,
     ) -> Result<HoverOutcome, InteractionError> {
         let frame_id = hit.frame_id;
-        let mut outcome = HoverOutcome::default();
+        let (dx, dy) = self
+            .pointer_down_state
+            .as_ref()
+            .filter(|down| down.frame_id == frame_id)
+            .map_or((0.0, 0.0), |down| {
+                (root_x - down.root_x, root_y - down.root_y)
+            });
+        let applied = self.child_pointer(hit, ae_kernel::PointerKind::Move, dx, dy, 0, 0, 0)?;
+        let mut outcome = HoverOutcome {
+            applied,
+            ..HoverOutcome::default()
+        };
         let hover_changed = {
             let frame = self.frame_mut(frame_id)?;
             let current_hover = frame
@@ -1605,14 +2355,27 @@ impl InteractiveBrowser {
 
     fn finish_pointer_up(&mut self, hit: DomHit) -> Result<ClickOutcome, InteractionError> {
         let down = self.pointer_down_state.take();
+        let dragging = down.as_ref().is_some_and(|d| d.dragged);
+        // The child completes the gesture (mouseup, and click unless a text
+        // drag was in progress) even when the host cannot name a shadow slot.
+        let applied = self.child_pointer(
+            &hit,
+            ae_kernel::PointerKind::Up,
+            0.0,
+            0.0,
+            0,
+            u8::from(!dragging),
+            0,
+        )?;
         let target_element = hit
             .element
             .or_else(|| down.as_ref().and_then(|d| d.element));
         let Some(element) = target_element else {
             return Ok(ClickOutcome {
+                navigation: self.resolved_hit_navigation(&hit)?,
                 hit,
-                navigation: None,
-                activated: false,
+                activated: applied,
+                applied,
             });
         };
         let frame_id = hit.frame_id;
@@ -1632,6 +2395,7 @@ impl InteractiveBrowser {
                 hit,
                 navigation: None,
                 activated: false,
+                applied,
             });
         }
 
@@ -1655,6 +2419,7 @@ impl InteractiveBrowser {
             hit,
             navigation,
             activated,
+            applied,
         })
     }
 
@@ -1774,11 +2539,15 @@ impl InteractiveBrowser {
     /// dispatch fails (including a throwing listener).
     pub fn click_at(&mut self, root_x: f32, root_y: f32) -> Result<ClickOutcome, InteractionError> {
         let hit = self.hit_test_point(root_x, root_y)?;
+        let _ = self.child_pointer(&hit, ae_kernel::PointerKind::Down, 0.0, 0.0, 0, 1, 0)?;
         let Some(element) = hit.element else {
+            let applied =
+                self.child_pointer(&hit, ae_kernel::PointerKind::Up, 0.0, 0.0, 0, 1, 0)?;
             return Ok(ClickOutcome {
-                hit,
-                navigation: None,
-                activated: true,
+                hit: hit.clone(),
+                navigation: self.resolved_hit_navigation(&hit)?,
+                activated: applied,
+                applied,
             });
         };
         let frame_id = hit.frame_id;
@@ -1798,12 +2567,7 @@ impl InteractiveBrowser {
         if down_allowed {
             // The mouse-down default action focuses the nearest focusable
             // ancestor; `apply_dom_focus` walks the frame's focus map.
-            let local_stop = self
-                .frame_ref(frame_id)?
-                .focus_map
-                .iter()
-                .find_map(|(stop_id, candidate)| (*candidate == element).then_some(*stop_id));
-            if let Some(target_stop) = local_stop {
+            if let Some(target_stop) = self.stop_id_for_slot(frame_id, element) {
                 self.advance_focus_until(frame_id, target_stop)?;
             } else {
                 self.apply_dom_focus(frame_id, Some(element))?;
@@ -1811,6 +2575,7 @@ impl InteractiveBrowser {
             // A pointer click focuses without matching `:focus-visible`.
             self.set_focus_visible(false)?;
         }
+        let applied = self.child_pointer(&hit, ae_kernel::PointerKind::Up, 0.0, 0.0, 0, 1, 0)?;
         self.fire_mouse_event(frame_id, element, HostMouseEvent::Up, client_x, client_y)?;
         let activated =
             self.fire_mouse_event(frame_id, element, HostMouseEvent::Click, client_x, client_y)?;
@@ -1829,6 +2594,7 @@ impl InteractiveBrowser {
             hit,
             navigation,
             activated,
+            applied,
         })
     }
 
@@ -2068,6 +2834,21 @@ impl InteractiveBrowser {
         if is_enter && tag == "textarea" {
             let _ = self.type_into_focused("\n")?;
             return Ok(None);
+        }
+        // The child owns the document: press the same key there so its own
+        // activation (checkbox toggle, button click) runs, not just the copy.
+        let (name, code) = if is_enter {
+            ("Enter", "Enter")
+        } else {
+            (" ", "Space")
+        };
+        if let Ok(request) =
+            self.submit_key(frame_id, ae_kernel::KeyKind::Down, name, code, "", 0, false)
+            && let Ok(ae_kernel::Outcome::Input(input)) = self.await_request(request)
+            && let Some(frame) = input.frame.as_ref()
+        {
+            let (document, generation) = (self.document, self.surface_generation);
+            self.accept_presented(frame, document, generation);
         }
         let clickable = if is_enter {
             has_link
@@ -2354,33 +3135,49 @@ impl InteractiveBrowser {
     }
 
     fn refresh_frame_focusables(&mut self, frame_id: FrameId) -> Result<(), InteractionError> {
-        let (new_map, current_focused) = {
-            let frame = self.frame_ref(frame_id)?;
-            let new_map = collect_focusables(&frame.view)?;
-            let current_focused = frame
-                .view
-                .embed()
-                .document()
-                .and_then(|doc| doc.focused_element());
-            (new_map, current_focused)
+        let request = self.submit_focusables(frame_id)?;
+        let ae_kernel::Outcome::Focusables(new_map) = self.await_request(request)? else {
+            return Err(InteractionError::InvalidState(
+                "unexpected focusables outcome".to_owned(),
+            ));
         };
         let changed = self.frame_ref(frame_id)?.focus_map != new_map;
         if !changed {
             return Ok(());
         }
         let stops: Vec<u32> = new_map.iter().map(|(id, _)| *id).collect();
+        let current_focused = self
+            .frame_ref(frame_id)?
+            .view
+            .embed()
+            .document()
+            .and_then(|doc| doc.focused_element());
         self.frame_mut(frame_id)?.focus_map = new_map;
         self.kernel.set_focusables(frame_id, &stops)?;
         if let Some(slot) = current_focused
-            && let Some(local_id) = self
-                .frame_ref(frame_id)?
-                .focus_map
-                .iter()
-                .find_map(|(id, candidate)| (*candidate == slot).then_some(*id))
+            && let Some(local_id) = self.stop_id_for_slot(frame_id, slot)
         {
             let _ = self.advance_focus_until(frame_id, local_id);
         }
         Ok(())
+    }
+
+    /// Resolves a child focus label (`tag#id`) to a shadow slot.
+    fn stop_slot(&self, frame_id: FrameId, label: &str) -> Option<NodeSlot> {
+        let (_, id) = label.rsplit_once('#')?;
+        if id.is_empty() {
+            return None;
+        }
+        self.shadow_element(frame_id, Some(id))
+    }
+
+    /// The local stop id whose element is `slot`.
+    fn stop_id_for_slot(&self, frame_id: FrameId, slot: NodeSlot) -> Option<u32> {
+        let frame = self.frame_ref(frame_id).ok()?;
+        frame
+            .focus_map
+            .iter()
+            .find_map(|(id, label)| (self.stop_slot(frame_id, label) == Some(slot)).then_some(*id))
     }
 
     /// Types `text` into the currently focused form control (`<input>`/`<textarea>`)
@@ -2400,6 +3197,7 @@ impl InteractiveBrowser {
                 edit.insert_text(text).to_owned()
             };
             self.write_control_value(frame_id, slot, &next_value, is_password)?;
+            self.push_control_value(frame_id, &next_value);
             let _ = self.composite_frame(frame_id)?;
             return Ok(next_value);
         }
@@ -2419,6 +3217,13 @@ impl InteractiveBrowser {
         })?;
         frame.cached_layout.borrow_mut().take();
         let _ = self.composite_frame(frame_id)?;
+        let _ = self.evaluate_in_frame(
+            frame_id,
+            &format!(
+                "(function(){{var e=document.activeElement;\
+             if(e){{e.textContent={resulting_value:?};}}}})()"
+            ),
+        );
         Ok(resulting_value)
     }
 
@@ -2441,6 +3246,7 @@ impl InteractiveBrowser {
                 edit.backspace().to_owned()
             };
             self.write_control_value(frame_id, slot, &next_value, is_password)?;
+            self.push_control_value(frame_id, &next_value);
             let _ = self.composite_frame(frame_id)?;
             return Ok(next_value);
         }
@@ -2480,6 +3286,7 @@ impl InteractiveBrowser {
             edit.delete_forward().to_owned()
         };
         self.write_control_value(frame_id, slot, &next_value, is_password)?;
+        self.push_control_value(frame_id, &next_value);
         let _ = self.composite_frame(frame_id)?;
         Ok(next_value)
     }
@@ -2502,6 +3309,11 @@ impl InteractiveBrowser {
         let edit = self.control_edits.entry((frame_id, slot)).or_default();
         edit.sync_with_dom(&dom_value);
         edit.move_caret(dir, extend);
+        let range = edit.selection_range().unwrap_or_else(|| {
+            let end = edit.text().chars().count();
+            (end, end)
+        });
+        self.push_control_selection(frame_id, range.0, range.1);
         Ok(true)
     }
 
@@ -2525,6 +3337,8 @@ impl InteractiveBrowser {
             edit.set_marked_text(marked, selection_utf16).to_owned()
         };
         self.write_control_value(frame_id, slot, &next_value, is_password)?;
+        let _ = self.submit_ime(frame_id, ae_kernel::ImeKind::Preedit, marked);
+        self.push_control_value(frame_id, &next_value);
         let _ = self.composite_frame(frame_id)?;
         Ok(next_value)
     }
@@ -2548,6 +3362,12 @@ impl InteractiveBrowser {
             edit.commit_marked_text(committed).to_owned()
         };
         self.write_control_value(frame_id, slot, &next_value, is_password)?;
+        let _ = self.submit_ime(
+            frame_id,
+            ae_kernel::ImeKind::Commit,
+            committed.unwrap_or(""),
+        );
+        self.push_control_value(frame_id, &next_value);
         let _ = self.composite_frame(frame_id)?;
         Ok(next_value)
     }
@@ -2572,6 +3392,8 @@ impl InteractiveBrowser {
             edit.text().to_owned()
         };
         self.write_control_value(frame_id, slot, &cancelled, is_password)?;
+        let _ = self.submit_ime(frame_id, ae_kernel::ImeKind::Cancel, "");
+        self.push_control_value(frame_id, &cancelled);
         let _ = self.composite_frame(frame_id)?;
         Ok(true)
     }
@@ -2590,6 +3412,8 @@ impl InteractiveBrowser {
                 .or_default();
             edit.sync_with_dom(&dom_value);
             edit.select_all();
+            let end = edit.text().chars().count();
+            self.push_control_selection(focused.frame_id, 0, end);
             return Ok(true);
         }
         let root = self.root_frame();
@@ -2669,6 +3493,29 @@ impl InteractiveBrowser {
         })?;
         frame.cached_layout.borrow_mut().take();
         Ok(())
+    }
+
+    /// Pushes an authoritative control value into the child's focused input.
+    ///
+    /// The child owns the document; the host still keeps the edit session that
+    /// selection, cut, and IME composition use, so edits are mirrored here
+    /// until a selection message exists.
+    fn push_control_value(&mut self, frame_id: FrameId, value: &str) {
+        let script = format!(
+            "(function(){{var e=document.activeElement;if(!e||typeof e.value!=='string')return '';\
+             e.value={value:?};if(e.setSelectionRange){{e.setSelectionRange(e.value.length,e.value.length);}}\
+             e.dispatchEvent(new Event('input',{{bubbles:true}}));return e.value;}})()"
+        );
+        let _ = self.evaluate_in_frame(frame_id, &script);
+    }
+
+    /// Pushes a caret or selection range into the child's focused control.
+    fn push_control_selection(&mut self, frame_id: FrameId, start: usize, end: usize) {
+        let script = format!(
+            "(function(){{var e=document.activeElement;\
+             if(e&&e.setSelectionRange)e.setSelectionRange({start},{end});}})()"
+        );
+        let _ = self.evaluate_in_frame(frame_id, &script);
     }
 
     /// Moves focus to the next stop (`Tab`) and returns the focused id.
@@ -2776,26 +3623,32 @@ impl InteractiveBrowser {
         dy: f32,
     ) -> Result<FrameId, InteractionError> {
         let hit = self.kernel.scroll_frame_at(root_x, root_y, dx, dy)?;
-        let (clamped_x, clamped_y) = {
-            let frame = self.frame_mut(hit.frame_id)?;
-            frame.view.embed_mut().with_document_mut(|document| {
-                let (cur_x, cur_y) = document.scroll_offset();
-                #[allow(clippy::cast_possible_truncation)]
-                let delta_x = dx as i32;
-                #[allow(clippy::cast_possible_truncation)]
-                let delta_y = dy as i32;
-                // A negative offset is outside the scrollable region (CSS Overflow
-                // 3 §3): the paint also clamps the upper bound to the content.
-                let next_x = cur_x.saturating_add(delta_x).max(0);
-                let next_y = cur_y.saturating_add(delta_y).max(0);
+        let frame_id = hit.frame_id;
+        let (cur_x, cur_y) = self.frame_scroll(frame_id)?;
+        #[allow(clippy::cast_possible_truncation)]
+        let (delta_x, delta_y) = (dx as i32, dy as i32);
+        // A negative offset is outside the scrollable region (CSS Overflow 3
+        // §3); the paint clamps the upper bound to the content.
+        let next_x = cur_x.saturating_add(delta_x).max(0);
+        let next_y = cur_y.saturating_add(delta_y).max(0);
+        let request = self.submit_scroll(frame_id, (next_x, next_y))?;
+        if let ae_kernel::Outcome::Scroll(outcome) = self.await_request(request)? {
+            let (document, generation) = (self.document, self.surface_generation);
+            self.accept_presented(&outcome, document, generation);
+        }
+        // The reported offset and the kernel's copy must match what the child
+        // scrolled to, or the next scroll and the receipt drift.
+        if let Ok(frame) = self.frame_mut(frame_id) {
+            let _ = frame.view.embed_mut().with_document_mut(|document| {
                 document.set_scroll_offset(next_x, next_y);
-                Ok((next_x, next_y))
-            })?
-        };
+                Ok(())
+            });
+            frame.cached_layout.borrow_mut().take();
+        }
         #[allow(clippy::cast_precision_loss)]
         self.kernel
-            .set_scroll(hit.frame_id, clamped_x as f32, clamped_y as f32)?;
-        Ok(hit.frame_id)
+            .set_scroll(frame_id, next_x as f32, next_y as f32)?;
+        Ok(frame_id)
     }
 
     /// Sets the root frame's viewport scroll offset directly.
@@ -2810,6 +3663,11 @@ impl InteractiveBrowser {
     pub fn scroll_to(&mut self, x: i32, y: i32) -> Result<(), InteractionError> {
         self.sync_root_scroll(x, y)?;
         let root = self.root_frame();
+        let request = self.submit_scroll(root, (x.max(0), y.max(0)))?;
+        if let ae_kernel::Outcome::Scroll(outcome) = self.await_request(request)? {
+            let (document, generation) = (self.document, self.surface_generation);
+            self.accept_presented(&outcome, document, generation);
+        }
         let _ = self.composite_frame(root)?;
         Ok(())
     }
@@ -2868,95 +3726,35 @@ impl InteractiveBrowser {
     /// # Errors
     /// Returns [`InteractionError`] if layout or DOM inspection fails.
     pub fn visible_link_center_with_renderer(
-        &self,
-        renderer: &ViewportRenderer,
+        &mut self,
+        _renderer: &ViewportRenderer,
         query: &str,
     ) -> Result<Option<(f32, f32, String, String)>, InteractionError> {
-        if let Some((scene, scroll, scroll_baked)) = renderer.cached_hit_test_scene()
-            && let Some(properties) = renderer.live_hit_test_properties()
-        {
-            let root = self.root_frame();
-            let frame = self.frame_ref(root)?;
-            let document = frame.view.embed().document().ok_or_else(|| {
-                InteractionError::InvalidState("root frame has no live document".into())
-            })?;
-            return geometry::find_visible_link_point_with_scene(
-                scene,
-                properties,
-                None,
-                &document,
-                &frame.url,
-                (frame.viewport_width, frame.viewport_height),
-                scroll,
-                scroll_baked,
-                query,
-            );
-        }
         self.visible_link_center(query)
     }
 
     /// Finds an on-screen clickable viewport point `(vx, vy)` for the first
-    /// visible safe same-origin `<a href>`, reusing `renderer`'s cached
-    /// `HitTestScene` (zero duplicate layout).
+    /// visible safe same-origin `<a href>`.
     ///
     /// # Errors
-    /// Returns [`InteractionError`] if layout or DOM inspection fails.
+    /// Returns [`InteractionError`] if the child query fails.
     pub fn visible_same_origin_link_center_with_renderer(
-        &self,
-        renderer: &ViewportRenderer,
+        &mut self,
+        _renderer: &ViewportRenderer,
         allowed_origins: &[String],
     ) -> Result<Option<(f32, f32, String, String)>, InteractionError> {
-        if let Some((scene, scroll, scroll_baked)) = renderer.cached_hit_test_scene()
-            && let Some(properties) = renderer.live_hit_test_properties()
-        {
-            let root = self.root_frame();
-            let frame = self.frame_ref(root)?;
-            let document = frame.view.embed().document().ok_or_else(|| {
-                InteractionError::InvalidState("root frame has no live document".into())
-            })?;
-            return geometry::find_visible_same_origin_link_point_with_scene(
-                scene,
-                properties,
-                None,
-                &document,
-                &frame.url,
-                (frame.viewport_width, frame.viewport_height),
-                scroll,
-                scroll_baked,
-                allowed_origins,
-            );
-        }
         self.visible_same_origin_link_center(allowed_origins)
     }
 
     /// Finds an on-screen clickable viewport point `(vx, vy)` for the first
-    /// visible enabled text/search `<input>` or `<textarea>`, reusing
-    /// `renderer`'s cached `HitTestScene` (zero duplicate layout).
+    /// visible enabled text/search `<input>` or `<textarea>`.
     ///
     /// # Errors
-    /// Returns [`InteractionError`] if layout or DOM inspection fails.
+    /// Returns [`InteractionError`] if the child query fails.
     pub fn visible_text_input_center_with_renderer(
-        &self,
-        renderer: &ViewportRenderer,
+        &mut self,
+        _renderer: &ViewportRenderer,
     ) -> Result<Option<(f32, f32, String)>, InteractionError> {
-        if let Some((scene, scroll, scroll_baked)) = renderer.cached_hit_test_scene()
-            && let Some(properties) = renderer.live_hit_test_properties()
-        {
-            let root = self.root_frame();
-            let frame = self.frame_ref(root)?;
-            let document = frame.view.embed().document().ok_or_else(|| {
-                InteractionError::InvalidState("root frame has no live document".into())
-            })?;
-            return geometry::find_visible_text_input_point_with_scene(
-                scene,
-                properties,
-                None,
-                &document,
-                (frame.viewport_width, frame.viewport_height),
-                scroll,
-                scroll_baked,
-            );
-        }
         self.visible_text_input_center()
     }
 
@@ -2967,23 +3765,35 @@ impl InteractiveBrowser {
     /// # Errors
     /// Returns [`InteractionError`] if layout or DOM inspection fails.
     pub fn visible_link_center(
-        &self,
+        &mut self,
         query: &str,
     ) -> Result<Option<(f32, f32, String, String)>, InteractionError> {
         let root = self.root_frame();
-        let frame = self.frame_ref(root)?;
-        let document = frame.view.embed().document().ok_or_else(|| {
-            InteractionError::InvalidState("root frame has no live document".into())
-        })?;
-        let laid = self.frame_layout(root)?;
-        geometry::find_visible_link_point(
-            &laid,
-            &document,
-            &frame.url,
-            (frame.viewport_width, frame.viewport_height),
-            document.scroll_offset(),
-            query,
-        )
+        let listed = self.evaluate_in_frame(root, VISIBLE_LINKS)?;
+        let frame_url = self.frame_ref(root)?.url.clone();
+        Ok(listed.lines().find_map(|line| {
+            let mut fields = line.split('\t');
+            let x = fields.next()?.parse::<f32>().ok()?;
+            let y = fields.next()?.parse::<f32>().ok()?;
+            let href = fields.next()?.to_owned();
+            let text = fields.next()?.to_owned();
+            let matches = query.is_empty()
+                || href.to_lowercase().contains(&query.to_lowercase())
+                || text.to_lowercase().contains(&query.to_lowercase());
+            if !matches {
+                return None;
+            }
+            let Some(
+                ClickNavigation::Load(resolved)
+                | ClickNavigation::Fragment(resolved)
+                | ClickNavigation::NewTab(resolved)
+                | ClickNavigation::Post { url: resolved, .. },
+            ) = resolve_click_navigation(&frame_url, &href, None)
+            else {
+                return None;
+            };
+            Some((x, y, resolved, text))
+        }))
     }
 
     /// Finds an on-screen clickable viewport point `(vx, vy)` for the first
@@ -2991,47 +3801,104 @@ impl InteractiveBrowser {
     /// `allowed_origins` (or the current document's origin when empty).
     ///
     /// # Errors
-    /// Returns [`InteractionError`] if layout or DOM inspection fails.
+    /// Returns [`InteractionError`] if the child query fails.
     pub fn visible_same_origin_link_center(
-        &self,
+        &mut self,
         allowed_origins: &[String],
     ) -> Result<Option<(f32, f32, String, String)>, InteractionError> {
         let root = self.root_frame();
-        let frame = self.frame_ref(root)?;
-        let document = frame.view.embed().document().ok_or_else(|| {
-            InteractionError::InvalidState("root frame has no live document".into())
-        })?;
-        let laid = self.frame_layout(root)?;
-        geometry::find_visible_same_origin_link_point(
-            &laid,
-            &document,
-            &frame.url,
-            (frame.viewport_width, frame.viewport_height),
-            document.scroll_offset(),
-            allowed_origins,
-        )
+        let listed = self.evaluate_in_frame(root, VISIBLE_LINKS)?;
+        let frame_url = self.frame_ref(root)?.url.clone();
+        let current_origin = geometry::url_origin(&frame_url);
+        let current_no_hash = frame_url.split('#').next().unwrap_or(&frame_url).to_owned();
+        let mut new_tab_fallback = None;
+        let mut same_path_fallback = None;
+        for line in listed.lines() {
+            let mut fields = line.split('\t');
+            let Some(x) = fields.next().and_then(|v| v.parse::<f32>().ok()) else {
+                continue;
+            };
+            let Some(y) = fields.next().and_then(|v| v.parse::<f32>().ok()) else {
+                continue;
+            };
+            let href = fields.next().unwrap_or_default().to_owned();
+            let text = fields.next().unwrap_or_default().to_owned();
+            let target = fields.next().unwrap_or_default();
+            let rel = fields.next().unwrap_or_default();
+            let aria_current = fields.next().unwrap_or_default();
+            let Some(navigation) = resolve_click_navigation(&frame_url, &href, None) else {
+                continue;
+            };
+            let resolved = match navigation {
+                ClickNavigation::Load(url)
+                | ClickNavigation::Fragment(url)
+                | ClickNavigation::NewTab(url)
+                | ClickNavigation::Post { url, .. } => url,
+            };
+            if resolved.split('#').next() == Some(current_no_hash.as_str()) {
+                continue;
+            }
+            if geometry::is_unsafe_journey_href(&resolved.to_lowercase()) {
+                continue;
+            }
+            let non_navigational = rel
+                .split_ascii_whitespace()
+                .any(|token| token.eq_ignore_ascii_case("sponsored"))
+                || aria_current.trim().eq_ignore_ascii_case("page");
+            if non_navigational {
+                continue;
+            }
+            let Some(origin) = geometry::url_origin(&resolved) else {
+                continue;
+            };
+            let origin_ok = if allowed_origins.is_empty() {
+                current_origin.as_deref() == Some(origin.as_str())
+            } else {
+                allowed_origins
+                    .iter()
+                    .any(|allowed| allowed.eq_ignore_ascii_case(&origin))
+            };
+            if !origin_ok {
+                continue;
+            }
+            if target.eq_ignore_ascii_case("_blank") {
+                new_tab_fallback.get_or_insert((x, y, resolved, text));
+                continue;
+            }
+            // Prefer a link that leaves the current path; a query-only change
+            // on the same path is a weaker candidate.
+            let distinct_path = match (
+                geometry::normalized_pathname(&resolved),
+                geometry::normalized_pathname(&frame_url),
+            ) {
+                (Some(target), Some(current)) => target != current,
+                _ => true,
+            };
+            if distinct_path {
+                return Ok(Some((x, y, resolved, text)));
+            }
+            same_path_fallback.get_or_insert((x, y, resolved, text));
+        }
+        Ok(new_tab_fallback.or(same_path_fallback))
     }
 
     /// Finds an on-screen clickable viewport point `(vx, vy)` for the first
     /// visible enabled text/search `<input>` or `<textarea>` control.
     ///
     /// # Errors
-    /// Returns [`InteractionError`] if layout or DOM inspection fails.
+    /// Returns [`InteractionError`] if the child query fails.
     pub fn visible_text_input_center(
-        &self,
+        &mut self,
     ) -> Result<Option<(f32, f32, String)>, InteractionError> {
         let root = self.root_frame();
-        let frame = self.frame_ref(root)?;
-        let document = frame.view.embed().document().ok_or_else(|| {
-            InteractionError::InvalidState("root frame has no live document".into())
-        })?;
-        let laid = self.frame_layout(root)?;
-        geometry::find_visible_text_input_point(
-            &laid,
-            &document,
-            (frame.viewport_width, frame.viewport_height),
-            document.scroll_offset(),
-        )
+        let listed = self.evaluate_in_frame(root, VISIBLE_TEXT_INPUTS)?;
+        Ok(listed.lines().find_map(|line| {
+            let mut fields = line.split('\t');
+            let x = fields.next()?.parse::<f32>().ok()?;
+            let y = fields.next()?.parse::<f32>().ok()?;
+            let id = fields.next()?.to_owned();
+            Some((x, y, id))
+        }))
     }
 
     /// Returns the currently focused control's value or text in the root document,
@@ -3060,13 +3927,15 @@ impl InteractiveBrowser {
     ///
     /// # Errors
     /// Returns [`InteractionError`] if the root document is missing or unreadable.
-    pub fn visible_text(&self) -> Result<String, InteractionError> {
+    pub fn visible_text(&mut self) -> Result<String, InteractionError> {
         let root = self.root_frame();
-        let frame = self.frame_ref(root)?;
-        let document = frame.view.embed().document().ok_or_else(|| {
-            InteractionError::InvalidState("root frame has no live document".into())
-        })?;
-        Ok(geometry::collect_visible_text(&document, None)?)
+        let request = self.submit_visible_text(root)?;
+        match self.await_request(request)? {
+            ae_kernel::Outcome::Text(text) => Ok(text),
+            _ => Err(InteractionError::InvalidState(
+                "unexpected visible-text outcome".to_owned(),
+            )),
+        }
     }
 
     fn layout_context<'a>(&'a self, frame_url: &'a str) -> geometry::LayoutContext<'a> {
@@ -3153,6 +4022,11 @@ impl InteractiveBrowser {
         #[allow(clippy::cast_precision_loss)]
         let now = now_ms as f64;
         for frame_id in frame_ids {
+            // The child owns the document, so its timers and animation frames
+            // are the ones that mutate what is displayed.
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let child_now = now_ms.max(0) as u64;
+            let _ = self.kernel.tick_frame(frame_id, child_now, &mut self.trace);
             let frame = self.frame_mut(frame_id)?;
             let dom_anim = frame.view.embed().document().is_some_and(|document| {
                 document.has_active_transitions()
@@ -3267,6 +4141,14 @@ impl InteractiveBrowser {
         }
         self.kernel
             .set_extent(kernel_extent(self.viewport, self.child_scale()));
+        // The child's live viewport is fixed when its page is created, so a
+        // resize has to reload it at the new extent.
+        let (url, html) = {
+            let frame = self.frame_ref(root)?;
+            (frame.url.clone(), frame.html.clone())
+        };
+        let scroll = self.frame_scroll(root).unwrap_or((0, 0));
+        let _ = self.load_child_pixels(root, &url, &html, scroll);
         self.invalidate_document_view();
         let _ = self.composite_frame(root)?;
         Ok(())
@@ -3865,11 +4747,11 @@ impl InteractiveBrowser {
             )),
         )?;
         let _ = recovered_view.navigate_html(&frame_url, recovery_html)?;
-        let focus_map = collect_focusables(&recovered_view)?;
+
+        let child_frame = self.load_child_pixels(frame_id, &frame_url, recovery_html, (0, 0))?;
+        let focus_map = child_focusables(&mut self.kernel, frame_id)?;
         let stops: Vec<u32> = focus_map.iter().map(|(id, _)| *id).collect();
         self.kernel.set_focusables(frame_id, &stops)?;
-
-        let child_frame = self.load_child_pixels(frame_id, &frame_url, recovery_html)?;
         self.frames.insert(
             frame_id,
             FrameRuntime {
@@ -3882,6 +4764,7 @@ impl InteractiveBrowser {
                 last_render: None,
                 cached_layout: RefCell::new(None),
                 renderer_os_pid: child_frame.as_ref().and_then(|frame| frame.os_process_id),
+                dead_document: None,
                 child_frame,
             },
         );
@@ -3997,9 +4880,6 @@ impl InteractiveBrowser {
                     self.scripts_executed.saturating_add(script_report.executed);
                 self.had_script_interaction = false;
                 self.script_errors.extend(script_report.errors);
-                let focus_map = collect_focusables(&view)?;
-                let stops: Vec<u32> = focus_map.iter().map(|(id, _)| *id).collect();
-                self.kernel.set_focusables(root, &stops)?;
                 self.kernel.set_scroll(root, 0.0, 0.0)?;
 
                 let snapshot = DocumentSnapshot {
@@ -4014,7 +4894,10 @@ impl InteractiveBrowser {
                         no_store: false,
                     },
                 )?;
-                let child_frame = self.load_child_pixels(root, url, html)?;
+                let child_frame = self.load_child_pixels(root, url, html, (0, 0))?;
+                let focus_map = child_focusables(&mut self.kernel, root)?;
+                let stops: Vec<u32> = focus_map.iter().map(|(id, _)| *id).collect();
+                self.kernel.set_focusables(root, &stops)?;
                 self.frames.insert(
                     root,
                     FrameRuntime {
@@ -4027,6 +4910,7 @@ impl InteractiveBrowser {
                         last_render: None,
                         cached_layout: RefCell::new(None),
                         renderer_os_pid: child_frame.as_ref().and_then(|frame| frame.os_process_id),
+                        dead_document: None,
                         child_frame,
                     },
                 );
@@ -4050,10 +4934,8 @@ impl InteractiveBrowser {
     /// Returns [`InteractionError`] if the root frame or snapshot is missing.
     pub fn reset_initial_history_to_current(&mut self) -> Result<(), InteractionError> {
         let root = self.root_frame();
-        let (url, body) = {
-            let frame = self.frame_ref(root)?;
-            (frame.url.clone(), snapshot_html(&frame.view)?)
-        };
+        let url = self.frame_ref(root)?.url.clone();
+        let body = self.child_serialized_html(root)?;
         self.history = start_root_history(&url, body)?;
         self.entry_view_states.clear();
         self.sync_js_history_len();
@@ -4240,7 +5122,11 @@ impl InteractiveBrowser {
                     return (None, None);
                 };
                 let id = doc.attribute(slot, "id").ok().flatten().map(str::to_owned);
-                let stop_idx = f.focus_map.iter().position(|(_, s)| *s == slot);
+                let stop_idx = f.focus_map.iter().position(|(_, label)| {
+                    label.rsplit_once('#').is_some_and(|(_, id)| {
+                        !id.is_empty() && doc.attribute(slot, "id").ok().flatten() == Some(id)
+                    })
+                });
                 (id, stop_idx)
             });
         self.entry_view_states.insert(
@@ -4271,21 +5157,12 @@ impl InteractiveBrowser {
         }
         .or_else(|| {
             let idx = state.focused_stop_index?;
-            self.frame_ref(root)
-                .ok()?
-                .focus_map
-                .get(idx)
-                .map(|(_, slot)| *slot)
+            self.stop_slot(root, &self.frame_ref(root).ok()?.focus_map.get(idx)?.1)
         });
         let Some(slot) = target_slot else {
             return Ok(());
         };
-        if let Some(local_id) = self
-            .frame_ref(root)?
-            .focus_map
-            .iter()
-            .find_map(|(id, candidate)| (*candidate == slot).then_some(*id))
-        {
+        if let Some(local_id) = self.stop_id_for_slot(root, slot) {
             self.advance_focus_until(root, local_id)?;
         } else {
             let _ = self.apply_dom_focus(root, Some(slot))?;
@@ -4320,12 +5197,12 @@ impl InteractiveBrowser {
         self.kernel
             .set_scroll(root, snapshot.scroll_x as f32, snapshot.scroll_y as f32)?;
 
-        let focus_map = collect_focusables(&view)?;
+        let body = snapshot.body.clone();
+        let child_frame =
+            self.load_child_pixels(root, url, &body, (snapshot.scroll_x, snapshot.scroll_y))?;
+        let focus_map = child_focusables(&mut self.kernel, root)?;
         let stops: Vec<u32> = focus_map.iter().map(|(id, _)| *id).collect();
         self.kernel.set_focusables(root, &stops)?;
-
-        let body = snapshot.body.clone();
-        let child_frame = self.load_child_pixels(root, url, &body)?;
         self.frames.insert(
             root,
             FrameRuntime {
@@ -4338,6 +5215,7 @@ impl InteractiveBrowser {
                 last_render: None,
                 cached_layout: RefCell::new(None),
                 renderer_os_pid: child_frame.as_ref().and_then(|frame| frame.os_process_id),
+                dead_document: None,
                 child_frame,
             },
         );
@@ -4347,17 +5225,14 @@ impl InteractiveBrowser {
 
     fn refresh_active_history_snapshot(&mut self) -> Result<(), InteractionError> {
         let root = self.root_frame();
-        let (body, scroll_x, scroll_y) = {
+        let body = self.child_serialized_html(root)?;
+        let (scroll_x, scroll_y) = {
             let frame = self.frame_ref(root)?;
-            let document = frame.view.embed().document().ok_or_else(|| {
-                InteractionError::InvalidState("view has no live document".into())
-            })?;
-            let (scroll_x, scroll_y) = document.scroll_offset();
-            (
-                geometry::serialize_live_html(&document)?,
-                scroll_x,
-                scroll_y,
-            )
+            frame
+                .view
+                .embed()
+                .document()
+                .map_or((0, 0), |document| document.scroll_offset())
         };
         self.history.update_active_snapshot(DocumentSnapshot {
             body,
@@ -4367,14 +5242,20 @@ impl InteractiveBrowser {
         Ok(())
     }
 
+    /// Serializes the live document held by the assigned child, reflecting
+    /// current form-control state (`input.value`/`checked` are properties, not
+    /// attributes, so a bare `outerHTML` would lose typed edits).
+    fn child_serialized_html(&mut self, frame_id: FrameId) -> Result<String, InteractionError> {
+        self.evaluate_in_frame(frame_id, CHILD_SERIALIZE_HTML)
+    }
+
     /// Serializes the current root DOM document HTML for inspection.
     ///
     /// # Errors
     /// Returns [`InteractionError`] if serialization fails.
     pub fn checkpoint_root_document(&mut self) -> Result<String, InteractionError> {
         let root = self.root_frame();
-        let frame = self.frame_ref(root)?;
-        snapshot_html(&frame.view)
+        self.child_serialized_html(root)
     }
 
     fn composite_frame(
@@ -4451,7 +5332,6 @@ impl InteractiveBrowser {
 
         let _ticket = self.schedule.begin_frame(self.clock_ns)?;
         self.clock_ns = self.clock_ns.saturating_add(8_333_333);
-
         let gpu_presented = maybe_present_gpu_frame(&self.surface)?;
         let render_us = elapsed_us(started);
         self.frame_times_us.push(render_us);
@@ -4502,11 +5382,14 @@ impl InteractiveBrowser {
         &mut self,
         target: FocusTarget,
     ) -> Result<Option<String>, InteractionError> {
-        let slot = self
+        let label = self
             .frame_ref(target.frame_id)?
             .focus_map
             .iter()
-            .find_map(|(id, candidate)| (*id == target.local_id).then_some(*candidate));
+            .find_map(|(id, label)| (*id == target.local_id).then_some(label.clone()));
+        let slot = label
+            .as_deref()
+            .and_then(|label| self.stop_slot(target.frame_id, label));
         self.apply_dom_focus(target.frame_id, slot)
     }
 
@@ -4539,6 +5422,32 @@ impl InteractiveBrowser {
                 })?;
             }
             frame.cached_layout.borrow_mut().take();
+        }
+        // The child owns focus too: move it there so keys, caret pushes, and
+        // IME steps address the same element the shadow just focused.
+        let focused_id_for_child = focused_id.clone();
+        let others: Vec<FrameId> = self
+            .frames
+            .keys()
+            .copied()
+            .filter(|id| *id != focused_frame)
+            .collect();
+        for id in others {
+            let _ = self.evaluate_in_frame(
+                id,
+                "if(document.activeElement)document.activeElement.blur()",
+            );
+        }
+        if let Some(dom_id) = focused_id_for_child {
+            let script = format!(
+                "(function(){{var e=document.getElementById({dom_id:?});if(e)e.focus();}})()"
+            );
+            let _ = self.evaluate_in_frame(focused_frame, &script);
+        } else {
+            let _ = self.evaluate_in_frame(
+                focused_frame,
+                "if(document.activeElement)document.activeElement.blur()",
+            );
         }
         Ok(focused_id)
     }
@@ -4635,6 +5544,16 @@ fn maybe_present_gpu_frame(surface: &HostSurface) -> Result<bool, InteractionErr
     Ok(false)
 }
 
+/// Serializes the root document as the child holds it, carrying current form
+/// control values into the markup so a restored document keeps typed edits.
+const CHILD_SERIALIZE_HTML: &str = "(function(){var c=document.documentElement.cloneNode(true);\
+     var a=document.querySelectorAll('input,textarea'),b=c.querySelectorAll('input,textarea');\
+     for(var i=0;i<a.length&&i<b.length;i++){var t=String(a[i].type||'').toLowerCase();\
+     if(t==='password'){continue;}\
+     if(t==='checkbox'||t==='radio'){if(a[i].checked){b[i].setAttribute('checked','');}else{b[i].removeAttribute('checked');}}\
+     else if('value' in a[i]){b[i].setAttribute('value',a[i].value);}}\
+     return c.outerHTML;})()";
+
 fn snapshot_html(view: &WebView) -> Result<String, InteractionError> {
     let document = view
         .embed()
@@ -4643,91 +5562,78 @@ fn snapshot_html(view: &WebView) -> Result<String, InteractionError> {
     Ok(geometry::serialize_live_html(&document)?)
 }
 
-fn collect_focusables(view: &WebView) -> Result<Vec<(u32, NodeSlot)>, InteractionError> {
-    let document = view
-        .embed()
-        .document()
-        .ok_or_else(|| InteractionError::InvalidState("view has no live document".into()))?;
-    let mut positive: Vec<(i32, usize, NodeSlot)> = Vec::new();
-    let mut normal: Vec<NodeSlot> = Vec::new();
-    let mut stack = vec![document.root()];
-    let mut order = 0_usize;
-    while let Some(slot) = stack.pop() {
-        if document.node_type(slot)? == 1 {
-            if document.attribute(slot, "hidden")?.is_some() {
-                continue;
-            }
-            if let Some(tabindex) = element_sequential_tabindex(&document, slot)? {
-                if tabindex > 0 {
-                    positive.push((tabindex, order, slot));
-                } else {
-                    normal.push(slot);
-                }
-                order = order.saturating_add(1);
-            }
-        }
-        let mut children = Vec::new();
-        let mut child = document.first_child(slot)?;
-        while let Some(node) = child {
-            children.push(node);
-            child = document.next_sibling(node)?;
-        }
-        for node in children.into_iter().rev() {
-            stack.push(node);
-        }
-    }
-    positive.sort_by_key(|(tabindex, doc_order, _)| (*tabindex, *doc_order));
-    let mut list = Vec::with_capacity(positive.len() + normal.len());
-    let mut next_id = 1_u32;
-    for (_, _, slot) in positive {
-        list.push((next_id, slot));
-        next_id = next_id.saturating_add(1);
-    }
-    for slot in normal {
-        list.push((next_id, slot));
-        next_id = next_id.saturating_add(1);
-    }
-    Ok(list)
-}
+/// Child query for visible links: `x`, `y`, `href`, and trimmed text per line.
+const VISIBLE_LINKS: &str = "(function(){var out=[];var as=document.querySelectorAll('a[href],area[href]');\
+     for(var i=0;i<as.length;i++){var a=as[i];var r=a.getBoundingClientRect();\
+     if(!(r.width>0&&r.height>0&&r.bottom>0&&r.right>0&&r.top<innerHeight&&r.left<innerWidth))continue;\
+     var cx=r.left+2,cy=(r.top+r.bottom)/2;\
+     out.push([cx,cy,a.href,(a.innerText||a.textContent||'').trim().slice(0,120),\
+     a.target||'',a.rel||'',a.getAttribute('aria-current')||''].join('\\t'));}\
+     return out.join('\\n');})()";
 
-/// Returns the sequential `tabindex` (`>= 0`) for elements participating in
-/// `Tab` order, or `None` when disabled, hidden, or excluded (`tabindex < 0`).
+/// Child query for visible text entry controls: `x`, `y`, and `id` per line.
+const VISIBLE_TEXT_INPUTS: &str = "(function(){var out=[];var in2=['text','search','email','url','tel','password'];\
+     var els=document.querySelectorAll('input,textarea');\
+     for(var i=0;i<els.length;i++){var e=els[i];\
+     if(e.tagName==='INPUT'&&in2.indexOf((e.type||'text').toLowerCase())<0)continue;\
+     if(e.disabled||e.readOnly)continue;var r=e.getBoundingClientRect();\
+     if(!(r.width>0&&r.height>0&&r.bottom>0&&r.right>0&&r.top<innerHeight&&r.left<innerWidth))continue;\
+     var cx=(r.left+r.right)/2,cy=(r.top+r.bottom)/2;out.push([cx,cy,e.id||e.tagName.toLowerCase()].join('\\t'));}\
+     return out.join('\\n');})()";
+
+/// Builds the host-side [`DomHit`] from a child answer.
 ///
-/// Spec: WHATWG HTML §6.6.3 (sequential focus navigation order).
-fn element_sequential_tabindex(
-    document: &Document,
-    element: NodeSlot,
-) -> Result<Option<i32>, DomError> {
-    if document.attribute(element, "disabled")?.is_some() {
-        return Ok(None);
+/// `bounds` arrives in the frame's viewport, so `origin` (the frame's
+/// viewport-to-root offset) converts it to root coordinates.
+fn dom_hit_from(
+    frame_id: FrameId,
+    process_id: ProcessId,
+    content: (f32, f32),
+    origin: (f32, f32),
+    element: Option<NodeSlot>,
+    info: &ae_kernel::HitTargetInfo,
+) -> DomHit {
+    let dom_id = info
+        .found
+        .then(|| info.dom_id.clone())
+        .filter(|id| !id.is_empty());
+    let tag_name = info
+        .found
+        .then(|| info.tag.clone())
+        .filter(|tag| !tag.is_empty());
+    let href = (!info.href.is_empty()).then(|| info.href.clone());
+    let bounds_in_root = info.found.then_some(A11yBounds {
+        x: origin.0 + info.bounds.0,
+        y: origin.1 + info.bounds.1,
+        width: info.bounds.2,
+        height: info.bounds.3,
+    });
+    DomHit {
+        frame_id,
+        process_id,
+        element,
+        dom_id: dom_id.clone(),
+        href,
+        tag_name,
+        element_id: dom_id,
+        bounds_in_root,
+        frame_content_x: content.0,
+        frame_content_y: content.1,
     }
-    let name = document.element_local_name(element)?;
-    if name == "input"
-        && document
-            .attribute(element, "type")?
-            .is_some_and(|kind| kind.eq_ignore_ascii_case("hidden"))
-    {
-        return Ok(None);
-    }
-    if let Some(raw_tabindex) = document.attribute(element, "tabindex")?
-        && let Ok(parsed) = raw_tabindex.trim().parse::<i32>()
-    {
-        return Ok((parsed >= 0).then_some(parsed));
-    }
-    if matches!(name, "button" | "input" | "select" | "textarea" | "summary") {
-        return Ok(Some(0));
-    }
-    if matches!(name, "a" | "area") && document.attribute(element, "href")?.is_some() {
-        return Ok(Some(0));
-    }
-    if document.is_editable(element)? {
-        return Ok(Some(0));
-    }
-    Ok(None)
 }
 
-/// Maximum wall-clock budget spent fetching un-preloaded non-`async` scripts or
-/// minified ES module dependencies during a progressive `CriticalReady` commit.
+/// Asks `frame` for its focus stops (child labels, `tag#id`).
+fn child_focusables(
+    kernel: &mut IsolatedSession,
+    frame: FrameId,
+) -> Result<Vec<(u32, String)>, InteractionError> {
+    let mut trace = ae_kernel::Trace::sink();
+    let (view, nav) = kernel
+        .frame_view(frame)
+        .ok_or_else(|| InteractionError::InvalidState("frame has no view".to_owned()))?;
+    Ok(kernel.focusables_in_frame(frame, view, nav, &mut trace)?)
+}
+
 const PRELOADED_FALLBACK_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// Collects unique external HTTP(S) `<script src="...">` URLs from `document`
@@ -4948,11 +5854,9 @@ fn run_view_scripts_with_mode(
             fallback_deadline,
         )
     };
-    let report = view.run_page_scripts(&mut load)?;
-    // Install persistent network-backed script and module loaders AFTER initial
-    // document scripts finish so post-interaction dynamic SPA chunks (e.g.
-    // Next.js/Vite route scripts appended on click or fetch) execute cleanly
-    // without blocking initial progressive paint on `<script async>` trackers.
+    // Dynamic scripts appended by an inline script during the initial parse
+    // (for example a DOMContentLoaded loader) resolve through the persistent
+    // network-backed loader, so install it before running the page scripts.
     let dyn_doc_url = document_url.to_owned();
     let dyn_dir = base_dir.map(std::path::Path::to_path_buf);
     let dyn_cache = cache.clone();
@@ -4966,6 +5870,10 @@ fn run_view_scripts_with_mode(
             None,
         )
     });
+    let report = view.run_page_scripts(&mut load)?;
+    // Initial `<script async>` trackers stay skipped through `run_page_scripts`;
+    // dynamic post-load chunks resolve through the persistent loader above
+    // without blocking initial progressive paint.
     if !include_async_scripts {
         let post_doc_url = document_url.to_owned();
         let post_dir = base_dir.map(std::path::Path::to_path_buf);
@@ -5537,7 +6445,11 @@ fn elapsed_us(started: Instant) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{ChildFramePixels, printable_key_text};
+    use super::{
+        ChildFramePixels, PendingKind, dom_hit_from, printable_key_text, resolve_click_navigation,
+    };
+    use ae_base::{FrameId, ProcessId};
+    use ae_kernel::HitTargetInfo;
 
     fn slot(document: u64, generation: u64, scroll: (i32, i32)) -> ChildFramePixels {
         ChildFramePixels {
@@ -5562,6 +6474,74 @@ mod tests {
         assert!(!frame.answers(8, 3, (0, 0)));
         assert!(!frame.answers(7, 4, (0, 0)));
         assert!(!frame.answers(7, 3, (0, 16)));
+    }
+
+    #[test]
+    fn a_found_hit_carries_id_tag_link_and_root_relative_bounds() {
+        let info = HitTargetInfo {
+            found: true,
+            tag: "A".to_owned(),
+            dom_id: "go".to_owned(),
+            href: "next.html".to_owned(),
+            bounds: (10.0, 20.0, 30.0, 40.0),
+        };
+        let hit = dom_hit_from(
+            FrameId::new(2),
+            ProcessId::new(3),
+            (15.0, 25.0),
+            (100.0, 200.0),
+            None,
+            &info,
+        );
+        assert_eq!(hit.dom_id.as_deref(), Some("go"));
+        assert_eq!(hit.element_id.as_deref(), Some("go"));
+        assert_eq!(hit.tag_name.as_deref(), Some("A"));
+        assert_eq!(hit.href.as_deref(), Some("next.html"));
+        assert!(hit.bounds_in_root.is_some(), "bounds for a found hit");
+        let Some(bounds) = hit.bounds_in_root else {
+            return;
+        };
+        assert_eq!(
+            (bounds.x, bounds.y, bounds.width, bounds.height),
+            (110.0, 220.0, 30.0, 40.0)
+        );
+        assert_eq!((hit.frame_content_x, hit.frame_content_y), (15.0, 25.0));
+    }
+
+    #[test]
+    fn a_missing_hit_reports_nothing_and_resolves_no_link() {
+        let info = HitTargetInfo {
+            found: false,
+            tag: String::new(),
+            dom_id: String::new(),
+            href: String::new(),
+            bounds: (0.0, 0.0, 0.0, 0.0),
+        };
+        let hit = dom_hit_from(
+            FrameId::new(1),
+            ProcessId::new(1),
+            (0.0, 0.0),
+            (0.0, 0.0),
+            None,
+            &info,
+        );
+        assert!(hit.dom_id.is_none());
+        assert!(hit.tag_name.is_none());
+        assert!(hit.href.is_none());
+        assert!(hit.bounds_in_root.is_none());
+        assert_eq!(resolve_click_navigation("https://a.test/", "", None), None);
+    }
+
+    #[test]
+    fn only_queries_are_retried_after_a_stale_refusal() {
+        // Input is not replayable without its payload, so a refusal stands.
+        assert!(PendingKind::HitTest.retries_when_stale());
+        assert!(PendingKind::Focusables.retries_when_stale());
+        assert!(PendingKind::VisibleText.retries_when_stale());
+        assert!(PendingKind::Eval.retries_when_stale());
+        assert!(!PendingKind::Pointer.retries_when_stale());
+        assert!(!PendingKind::Key.retries_when_stale());
+        assert!(!PendingKind::Load.retries_when_stale());
     }
 
     #[test]

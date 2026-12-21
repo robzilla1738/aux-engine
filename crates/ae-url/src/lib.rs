@@ -251,6 +251,15 @@ mod tests {
         assert_eq!(sp.serialize(), "a=1&a=0&b=9&space=hello+world");
         sp.delete("a", Some("1"));
         assert_eq!(sp.get_all("a"), vec!["0"]);
+
+        // Spec: WHATWG URL §6.2 (`URL.searchParams` getter) and §5.1
+        // (`application/x-www-form-urlencoded` parser). A URL whose query
+        // begins with `?` (from a `??` search delimiter) keeps that code point
+        // as data; only the constructor strips one leading `?`.
+        let doubled = Url::parse("http://example.org/file??a=b&c=d")?;
+        assert_eq!(doubled.search(), "??a=b&c=d");
+        assert_eq!(doubled.search_params().serialize(), "%3Fa=b&c=d");
+        assert_eq!(UrlSearchParams::parse("??a=b").serialize(), "%3Fa=b");
         Ok(())
     }
 }

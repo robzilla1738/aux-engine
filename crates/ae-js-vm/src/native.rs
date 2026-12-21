@@ -1508,6 +1508,18 @@ pub(crate) const N_TRANS_EVENT_ELAPSED_TIME: u32 = 3152;
 /// `TransitionEvent.pseudoElement` getter (CSS Transitions Level 2 §4).
 pub(crate) const N_TRANS_EVENT_PSEUDO_ELEMENT: u32 = 3153;
 pub(crate) const N_DOM_CREATE_PROCESSING_INSTRUCTION: u32 = 3950;
+/// `Document.createCDATASection(data)` (WHATWG DOM §4.11).
+/// The id block after every range-owned table (Temporal owns 4096 up to its
+/// table length), so a new DOM member cannot land inside another module's `owns`.
+pub(crate) const N_DOM_CREATE_CDATA_SECTION: u32 = 5000;
+/// `Text.wholeText` getter (WHATWG DOM §4.11).
+pub(crate) const N_DOM_WHOLE_TEXT: u32 = 5001;
+/// `new MessageEvent(type, init)` (WHATWG HTML §7.3.2).
+pub(crate) const N_DOM_MESSAGE_EVENT: u32 = 5002;
+/// `MessageEvent.data` getter (WHATWG HTML §7.3.2).
+pub(crate) const N_DOM_MESSAGE_DATA: u32 = 5003;
+/// `Selection.extend(node, offset)` (Selection API §5.2).
+pub(crate) const N_DOM_SELECTION_EXTEND: u32 = 5004;
 pub(crate) const N_DOM_PI_TARGET: u32 = 3951;
 pub(crate) const N_DOM_SET_HTML_UNSAFE: u32 = 3952;
 pub(crate) const N_DOM_PARSE_HTML_UNSAFE: u32 = 3953;
@@ -6697,6 +6709,7 @@ pub(crate) fn call<'gc>(
         N_DOM_SELECTION_REMOVE_RANGE => vm.dom_selection_remove_range(this, arg(0), args.len()),
         N_DOM_SELECTION_REMOVE_ALL_RANGES => vm.dom_selection_remove_all_ranges(this),
         N_DOM_SELECTION_COLLAPSE => vm.dom_selection_collapse(this, arg(0), arg(1), args.len()),
+        N_DOM_SELECTION_EXTEND => vm.dom_selection_extend(this, arg(0), arg(1), args.len()),
         N_DOM_SELECTION_COLLAPSE_TO_START => vm.dom_selection_collapse_to(this, true),
         N_DOM_SELECTION_COLLAPSE_TO_END => vm.dom_selection_collapse_to(this, false),
         N_DOM_SELECTION_SELECT_ALL_CHILDREN => {
@@ -6704,12 +6717,34 @@ pub(crate) fn call<'gc>(
         }
         N_DOM_SELECTION_DELETE_FROM_DOCUMENT => vm.dom_selection_delete_from_document(this),
         N_DOM_SELECTION_TO_STRING => vm.dom_selection_to_string(this),
-        N_DOM_EVENT => {
-            vm.dom_event_constructor(arg(0), arg(1), new_target, construct, false, args.len())
-        }
-        N_DOM_CUSTOM_EVENT => {
-            vm.dom_event_constructor(arg(0), arg(1), new_target, construct, true, args.len())
-        }
+        N_DOM_EVENT => vm.dom_event_constructor(
+            arg(0),
+            arg(1),
+            new_target,
+            construct,
+            false,
+            false,
+            args.len(),
+        ),
+        N_DOM_MESSAGE_EVENT => vm.dom_event_constructor(
+            arg(0),
+            arg(1),
+            new_target,
+            construct,
+            false,
+            true,
+            args.len(),
+        ),
+        N_DOM_MESSAGE_DATA => vm.dom_event_detail_value(this),
+        N_DOM_CUSTOM_EVENT => vm.dom_event_constructor(
+            arg(0),
+            arg(1),
+            new_target,
+            construct,
+            true,
+            false,
+            args.len(),
+        ),
         N_DOM_CREATE_EVENT => vm.dom_document_create_event(this, arg(0), args.len()),
         N_EVENT_INIT_EVENT => vm.dom_event_init_event(this, arg(0), arg(1), arg(2), args.len()),
         N_EVENT_INIT_CUSTOM_EVENT => {
@@ -6784,6 +6819,8 @@ pub(crate) fn call<'gc>(
         N_DOM_CREATE_PROCESSING_INSTRUCTION => {
             vm.dom_create_processing_instruction(this, arg(0), arg(1), args.len())
         }
+        N_DOM_CREATE_CDATA_SECTION => vm.dom_create_cdata_section(this, arg(0)),
+        N_DOM_WHOLE_TEXT => vm.dom_whole_text(this),
         N_DOM_PI_TARGET => vm.dom_pi_target(this),
         N_DOM_SET_HTML_UNSAFE => vm.dom_set_html_unsafe(this, arg(0), args.len()),
         N_DOM_PARSE_HTML_UNSAFE => vm.dom_parse_html_unsafe(arg(0), args.len()),
@@ -15041,11 +15078,14 @@ pub(crate) fn install_dom(
         ("ATTRIBUTE_NODE", 2.0),
         ("TEXT_NODE", 3.0),
         ("CDATA_SECTION_NODE", 4.0),
+        ("ENTITY_REFERENCE_NODE", 5.0),
+        ("ENTITY_NODE", 6.0),
         ("PROCESSING_INSTRUCTION_NODE", 7.0),
         ("COMMENT_NODE", 8.0),
         ("DOCUMENT_NODE", 9.0),
         ("DOCUMENT_TYPE_NODE", 10.0),
         ("DOCUMENT_FRAGMENT_NODE", 11.0),
+        ("NOTATION_NODE", 12.0),
         ("DOCUMENT_POSITION_DISCONNECTED", 1.0),
         ("DOCUMENT_POSITION_PRECEDING", 2.0),
         ("DOCUMENT_POSITION_FOLLOWING", 4.0),
@@ -16124,6 +16164,12 @@ pub(crate) fn install_dom(
                 id: N_DOM_CREATE_PROCESSING_INSTRUCTION,
                 length: 2,
             },
+            // WHATWG DOM §4.11: `Document.createCDATASection(data)`.
+            Method {
+                name: "createCDATASection",
+                id: N_DOM_CREATE_CDATA_SECTION,
+                length: 1,
+            },
             Method {
                 name: "createDocumentType",
                 id: N_DOM_CREATE_DOCUMENT_TYPE,
@@ -16501,6 +16547,15 @@ pub(crate) fn install_dom(
             length: 1,
         }],
     )?;
+    // WHATWG DOM §4.11: `wholeText` is a `Text` member, so `CDATASection`
+    // inherits it.
+    def_dom_attribute(
+        scope,
+        text_proto,
+        "wholeText",
+        N_DOM_WHOLE_TEXT,
+        function_proto,
+    )?;
     let text_ctor = def_constructible_interface(
         scope,
         "Text",
@@ -16535,6 +16590,52 @@ pub(crate) fn install_dom(
     let pi_proto = ordinary(scope)?;
     set_proto(scope, pi_proto, character_data_proto)?;
     def_dom_attribute(scope, pi_proto, "target", N_DOM_PI_TARGET, function_proto)?;
+    // WICG declarative-partial-updates extends the attribute family to
+    // `ProcessingInstruction`, whose pseudo-attributes live in its data.
+    install_enumerable(
+        scope,
+        pi_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[
+            Method {
+                name: "setAttribute",
+                id: N_DOM_SET_ATTRIBUTE,
+                length: 2,
+            },
+            Method {
+                name: "getAttribute",
+                id: N_DOM_GET_ATTRIBUTE,
+                length: 1,
+            },
+            Method {
+                name: "hasAttribute",
+                id: N_DOM_HAS_ATTRIBUTE,
+                length: 1,
+            },
+            Method {
+                name: "removeAttribute",
+                id: N_DOM_REMOVE_ATTRIBUTE,
+                length: 1,
+            },
+            Method {
+                name: "getAttributeNames",
+                id: N_DOM_GET_ATTRIBUTE_NAMES,
+                length: 0,
+            },
+            Method {
+                name: "toggleAttribute",
+                id: N_DOM_TOGGLE_ATTRIBUTE,
+                length: 1,
+            },
+            Method {
+                name: "hasAttributes",
+                id: N_DOM_HAS_ATTRIBUTES,
+                length: 0,
+            },
+        ],
+    )?;
     def_brand(scope, pi_proto, string_proto, "ProcessingInstruction")?;
     let pi_ctor = def_interface(
         scope,
@@ -16811,6 +16912,12 @@ pub(crate) fn install_dom(
             Method {
                 name: "setPosition",
                 id: N_DOM_SELECTION_COLLAPSE,
+                length: 1,
+            },
+            // Selection API §5.2: `extend(node, offset)`.
+            Method {
+                name: "extend",
+                id: N_DOM_SELECTION_EXTEND,
                 length: 1,
             },
             Method {
@@ -18592,12 +18699,21 @@ pub(crate) fn install_dom(
     )?;
     let message_event_proto = ordinary(scope)?;
     set_proto(scope, message_event_proto, event_proto)?;
+    // Spec: WHATWG HTML §7.3.2 — `data` is the only member this tier keeps; the
+    // rest of the dictionary is accepted and ignored.
+    def_dom_attribute(
+        scope,
+        message_event_proto,
+        "data",
+        N_DOM_MESSAGE_DATA,
+        function_proto,
+    )?;
     def_brand(scope, message_event_proto, string_proto, "MessageEvent")?;
     let message_event_ctor = def_constructible_interface(
         scope,
         "MessageEvent",
         1,
-        N_DOM_EVENT,
+        N_DOM_MESSAGE_EVENT,
         message_event_proto,
         function_proto,
         Some(event_ctor),
@@ -20005,7 +20121,7 @@ fn install_date<'gc>(
             length: *length,
         })
         .collect();
-    install_enumerable(
+    install(
         scope,
         proto,
         object_proto,
@@ -20080,7 +20196,7 @@ fn install_promise<'gc>(
     let proto = ordinary(scope)?;
     set_proto(scope, proto, object_proto)?;
     let promise_ctor = ctor(scope, "Promise", 1, N_PROMISE, function_proto, proto)?;
-    install_enumerable(
+    install(
         scope,
         proto,
         object_proto,
@@ -20158,7 +20274,7 @@ fn install_weak_set<'gc>(
     function_proto: Gc<'gc, JsCell>,
 ) -> Result<Gc<'gc, JsCell>, GcError> {
     let ctor = ctor(scope, "WeakSet", 0, N_WEAKSET, function_proto, proto)?;
-    install_enumerable(
+    install(
         scope,
         proto,
         proto,
@@ -20210,7 +20326,7 @@ fn install_weak_ref<'gc>(
     function_proto: Gc<'gc, JsCell>,
 ) -> Result<Gc<'gc, JsCell>, GcError> {
     let ctor = ctor(scope, "WeakRef", 1, N_WEAKREF, function_proto, proto)?;
-    install_enumerable(
+    install(
         scope,
         proto,
         proto,
@@ -20258,7 +20374,7 @@ fn install_final_reg<'gc>(
         function_proto,
         proto,
     )?;
-    install_enumerable(
+    install(
         scope,
         proto,
         proto,
@@ -20313,7 +20429,7 @@ fn install_disposable_stack<'gc>(
         function_proto,
         proto,
     )?;
-    install_enumerable(
+    install(
         scope,
         proto,
         proto,
@@ -20391,7 +20507,7 @@ fn install_async_disposable_stack<'gc>(
         function_proto,
         proto,
     )?;
-    install_enumerable(
+    install(
         scope,
         proto,
         proto,
@@ -20465,7 +20581,7 @@ fn install_weak_map<'gc>(
     function_proto: Gc<'gc, JsCell>,
 ) -> Result<Gc<'gc, JsCell>, GcError> {
     let ctor = ctor(scope, "WeakMap", 0, N_WEAKMAP, function_proto, proto)?;
-    install_enumerable(
+    install(
         scope,
         proto,
         proto,
@@ -20531,7 +20647,7 @@ fn install_set<'gc>(
     function_proto: Gc<'gc, JsCell>,
 ) -> Result<Gc<'gc, JsCell>, GcError> {
     let ctor = ctor(scope, "Set", 0, N_SET, function_proto, proto)?;
-    install_enumerable(
+    install(
         scope,
         proto,
         proto,
@@ -20635,7 +20751,7 @@ fn install_map<'gc>(
     function_proto: Gc<'gc, JsCell>,
 ) -> Result<Gc<'gc, JsCell>, GcError> {
     let ctor = ctor(scope, "Map", 0, N_MAP, function_proto, proto)?;
-    install_enumerable(
+    install(
         scope,
         proto,
         proto,
@@ -20746,7 +20862,7 @@ fn install_symbol_prototype<'gc>(
     {
         def_gc(scope, proto, "constructor", ctor, true, false, true)?;
     }
-    install_enumerable(
+    install(
         scope,
         proto,
         object_proto,
@@ -20765,7 +20881,7 @@ fn install_symbol_prototype<'gc>(
             },
         ],
     )?;
-    def_dom_attribute(
+    def_accessor(
         scope,
         proto,
         "description",
@@ -20834,7 +20950,7 @@ fn install_bigint_prototype<'gc>(
         def_gc(scope, ctor, "prototype", proto, false, false, false)?;
     }
     def_gc(scope, proto, "constructor", ctor, true, false, true)?;
-    install_enumerable(
+    install(
         scope,
         proto,
         object_proto,
@@ -21489,15 +21605,8 @@ fn install_iterator_intrinsics<'gc>(
         false,
         false,
     )?;
-    def_gc(
-        scope,
-        iterator_proto,
-        "constructor",
-        ctor,
-        true,
-        false,
-        true,
-    )?;
+    // `%IteratorPrototype%.constructor` is the accessor pair installed above,
+    // so no data property may follow it here.
     let from = make_fn(scope, "from", 1, N_ITERATOR_FROM, function_proto, false)?;
     let concat = make_fn(scope, "concat", 0, N_ITERATOR_CONCAT, function_proto, false)?;
     def_gc(scope, ctor, "concat", concat, true, false, true)?;
@@ -21986,7 +22095,7 @@ fn def_getter<'gc>(
     key: &str,
     getter: Gc<'gc, JsCell>,
 ) -> Result<(), GcError> {
-    def_dom_attribute_pair(scope, obj, key, Some(getter), None)
+    def_accessor_pair(scope, obj, key, Some(getter), None)
 }
 
 fn def_sym<'gc>(

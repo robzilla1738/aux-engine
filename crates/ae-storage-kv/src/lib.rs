@@ -11,13 +11,17 @@
 //! so two snapshots of one revision do not alias mutable bytes. [`Transaction::fork`]
 //! clones the root `Arc` and does not clone untouched leaves.
 //!
-//! [`DurableStore`] writes each committed revision to a directory with an
-//! fsync and an atomic rename. A torn temporary file is not the head.
+//! [`DurableStore`] appends a checksummed write-ahead-log frame and `fsync`s
+//! before a commit returns; recovery discards a torn tail frame, and compaction
+//! rewrites a checksummed snapshot before truncating the log. A failed append
+//! restores the previous in-memory revision so commit stays atomic.
 
 use std::sync::Arc;
 
+mod durable;
 mod tree;
 
+pub use durable::DurableStore;
 pub use tree::{Bound, KeyRange, Scan};
 
 /// Failure of a key-value operation.
@@ -34,6 +38,10 @@ pub enum KvError {
     LengthOverflow,
     /// A tree node broke an internal invariant.
     Corrupt,
+    /// A durable store directory or file does not exist.
+    NotFound,
+    /// A durable store already exists in the directory.
+    AlreadyExists,
     /// A durable file could not be read or written.
     Io(String),
 }
@@ -46,6 +54,8 @@ impl std::fmt::Display for KvError {
             }
             Self::LengthOverflow => formatter.write_str("key-value length overflow"),
             Self::Corrupt => formatter.write_str("key-value tree is corrupt"),
+            Self::NotFound => formatter.write_str("durable store was not found"),
+            Self::AlreadyExists => formatter.write_str("durable store already exists"),
             Self::Io(message) => write!(formatter, "key-value durability: {message}"),
         }
     }

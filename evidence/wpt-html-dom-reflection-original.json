@@ -1,0 +1,122 @@
+{
+  "directories": {
+    ".": {
+      "error": 1,
+      "fail": 0,
+      "files": 1,
+      "pass": 0,
+      "subtests": 1,
+      "unsupported": 0
+    }
+  },
+  "files": [
+    {
+      "counts": {
+        "ERROR": 1,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 11,
+      "executed_scripts": 0,
+      "externals": [
+        {
+          "ordinal": 1,
+          "path": "html/dom/original-harness.js",
+          "status": "LOADED",
+          "url": "original-harness.js"
+        },
+        {
+          "ordinal": 2,
+          "path": "html/dom/elements-metadata.js",
+          "status": "LOADED",
+          "url": "elements-metadata.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "html/dom/elements-sections.js",
+          "status": "LOADED",
+          "url": "elements-sections.js"
+        },
+        {
+          "ordinal": 4,
+          "path": "html/dom/elements-grouping.js",
+          "status": "LOADED",
+          "url": "elements-grouping.js"
+        },
+        {
+          "ordinal": 5,
+          "path": "html/dom/elements-text.js",
+          "status": "LOADED",
+          "url": "elements-text.js"
+        },
+        {
+          "ordinal": 6,
+          "path": "html/dom/elements-embedded.js",
+          "status": "LOADED",
+          "url": "elements-embedded.js"
+        },
+        {
+          "ordinal": 7,
+          "path": "html/dom/elements-tabular.js",
+          "status": "LOADED",
+          "url": "elements-tabular.js"
+        },
+        {
+          "ordinal": 8,
+          "path": "html/dom/elements-forms.js",
+          "status": "LOADED",
+          "url": "elements-forms.js"
+        },
+        {
+          "ordinal": 9,
+          "path": "html/dom/elements-misc.js",
+          "status": "LOADED",
+          "url": "elements-misc.js"
+        },
+        {
+          "ordinal": 10,
+          "path": "html/dom/elements-obsolete.js",
+          "status": "LOADED",
+          "url": "elements-obsolete.js"
+        },
+        {
+          "ordinal": 11,
+          "path": "html/dom/reflection.js",
+          "status": "LOADED",
+          "url": "reflection.js"
+        }
+      ],
+      "notes": [
+        "only-external-scripts"
+      ],
+      "path": "reflection-original.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "UnknownError: GC error: GC heap out of memory requesting 32768 bytes",
+          "name": "<script src=\"reflection.js\">",
+          "status": "ERROR"
+        }
+      ]
+    }
+  ],
+  "filter": null,
+  "harness": "aux-engine/wpt-dom-testharness",
+  "limit": null,
+  "missing_apis": [],
+  "schema": 1,
+  "tests": ".corpora/wpt/html/dom/reflection-original.html",
+  "totals": {
+    "error": 1,
+    "fail": 0,
+    "files_executed": 1,
+    "files_selected": 1,
+    "files_with_subtests": 1,
+    "pass": 0,
+    "skipped_by_extension": 0,
+    "subtests": 1,
+    "unresolved_unsupported": 0,
+    "unsupported": 0
+  }
+}

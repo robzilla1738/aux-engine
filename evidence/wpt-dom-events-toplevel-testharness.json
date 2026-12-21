@@ -1,0 +1,6313 @@
+{
+  "directories": {
+    ".": {
+      "error": 0,
+      "fail": 48,
+      "files": 95,
+      "pass": 653,
+      "subtests": 717,
+      "unsupported": 16
+    }
+  },
+  "files": [
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 4,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [],
+      "path": "AddEventListenerOptions-once.any.js",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Once listener should be invoked only once",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Once listener should be invoked only once even if the event is nested",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Once listener should be added / removed like normal listeners",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Multiple once listeners should be invoked even if the stopImmediatePropagation is set",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 5,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [],
+      "path": "AddEventListenerOptions-passive.any.js",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Supports passive option on addEventListener only",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "preventDefault should be ignored if-and-only-if the passive option is true",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "returnValue should be ignored if-and-only-if the passive option is true",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "passive behavior of one listener should be unaffected by the presence of other listeners",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Equivalence of option values",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 11,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [],
+      "path": "AddEventListenerOptions-signal.any.js",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Passing an AbortSignal to addEventListener options should allow removing a listener",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Passing an AbortSignal to addEventListener does not prevent removeEventListener",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Passing an AbortSignal to addEventListener works with the once flag",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Removing a once listener works with a passed signal",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Passing an AbortSignal to multiple listeners",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Passing an AbortSignal to addEventListener works with the capture flag",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Aborting from a listener does not call future listeners",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Adding then aborting a listener in another listener does not call it",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Aborting from a nested listener should remove it",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Passing null as the signal should throw",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Passing null as the signal should throw (listener is also null)",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 48,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "Body-FrameSet-Event-Handlers.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Set HTMLBodyElement.onblur",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Enumerate HTMLBodyElement.onblur",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Reflect HTMLBodyElement.onblur",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Forward HTMLBodyElement.onblur to Window",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Set HTMLFrameSetElement.onblur",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Enumerate HTMLFrameSetElement.onblur",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Reflect HTMLFrameSetElement.onblur",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Forward HTMLFrameSetElement.onblur to Window",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Set HTMLBodyElement.onerror",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Enumerate HTMLBodyElement.onerror",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Reflect HTMLBodyElement.onerror",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Forward HTMLBodyElement.onerror to Window",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Set HTMLFrameSetElement.onerror",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Enumerate HTMLFrameSetElement.onerror",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Reflect HTMLFrameSetElement.onerror",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Forward HTMLFrameSetElement.onerror to Window",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Set HTMLBodyElement.onfocus",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Enumerate HTMLBodyElement.onfocus",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Reflect HTMLBodyElement.onfocus",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Forward HTMLBodyElement.onfocus to Window",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Set HTMLFrameSetElement.onfocus",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Enumerate HTMLFrameSetElement.onfocus",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Reflect HTMLFrameSetElement.onfocus",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Forward HTMLFrameSetElement.onfocus to Window",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Set HTMLBodyElement.onload",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Enumerate HTMLBodyElement.onload",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Reflect HTMLBodyElement.onload",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Forward HTMLBodyElement.onload to Window",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Set HTMLFrameSetElement.onload",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Enumerate HTMLFrameSetElement.onload",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Reflect HTMLFrameSetElement.onload",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Forward HTMLFrameSetElement.onload to Window",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Set HTMLBodyElement.onscroll",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Enumerate HTMLBodyElement.onscroll",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Reflect HTMLBodyElement.onscroll",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Forward HTMLBodyElement.onscroll to Window",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Set HTMLFrameSetElement.onscroll",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Enumerate HTMLFrameSetElement.onscroll",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Reflect HTMLFrameSetElement.onscroll",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Forward HTMLFrameSetElement.onscroll to Window",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Set HTMLBodyElement.onresize",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Enumerate HTMLBodyElement.onresize",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Reflect HTMLBodyElement.onresize",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Forward HTMLBodyElement.onresize to Window",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Set HTMLFrameSetElement.onresize",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Enumerate HTMLFrameSetElement.onresize",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Reflect HTMLFrameSetElement.onresize",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Forward HTMLFrameSetElement.onresize to Window",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 3,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "CustomEvent.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "CustomEvent dispatching.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "First parameter to initCustomEvent should be mandatory.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "initCustomEvent's default parameter values.",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 8,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "Event-cancelBubble.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "cancelBubble must be false when an event is initially created.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Initializing an event must set cancelBubble to false.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "stopPropagation() must set cancelBubble to true.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "stopImmediatePropagation() must set cancelBubble to true.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Event.cancelBubble=false must have no effect.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Event.cancelBubble=false must have no effect during event propagation.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "cancelBubble must be false after an event has been dispatched.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Event.cancelBubble=true must set the stop propagation flag.",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 4,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "dom/constants.js",
+          "status": "LOADED",
+          "url": "../constants.js"
+        }
+      ],
+      "notes": [],
+      "path": "Event-constants.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Constants for eventPhase on Event interface object.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Constants for eventPhase on Event prototype object.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Constants for eventPhase on Event object.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Constants for eventPhase on CustomEvent object.",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 14,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [],
+      "path": "Event-constructors.any.js",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "<unnamed test>",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "<unnamed test>",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "<unnamed test>",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "<unnamed test>",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "<unnamed test>",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "<unnamed test>",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "<unnamed test>",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "<unnamed test>",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "<unnamed test>",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "<unnamed test>",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "<unnamed test>",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "<unnamed test>",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "<unnamed test>",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "<unnamed test>",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 2,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "Event-defaultPrevented-after-dispatch.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Default prevention via preventDefault",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Default prevention via returnValue",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 8,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "Event-defaultPrevented.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "When an event is created, defaultPrevented should be initialized to false.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "initEvent should work correctly (not cancelable).",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "preventDefault() should not change defaultPrevented if cancelable is false.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "returnValue should not change defaultPrevented if cancelable is false.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "initEvent should work correctly (cancelable).",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "preventDefault() should change defaultPrevented if cancelable is true.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "returnValue should change defaultPrevented if cancelable is true.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "initEvent should unset defaultPrevented.",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "Event-dispatch-bubble-canceled.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "<unnamed test>",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 5,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "Event-dispatch-bubbles-false.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "In window.document with click event",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "In window.document with load event",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "In window.document.cloneNode(true)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "In new Document()",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "In DOMImplementation.createHTMLDocument()",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 5,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "Event-dispatch-bubbles-true.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "In window.document with click event",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "In window.document with load event",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "In window.document.cloneNode(true)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "In new Document()",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "In DOMImplementation.createHTMLDocument()",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 33,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "Event-dispatch-click.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "basic with click()",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "basic with dispatchEvent()",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "basic with wrong event class",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "look at parents only when event bubbles",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "look at parents when event bubbles",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "pick the first with activation behavior <input type=checkbox>",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "pick the first with activation behavior <a href>",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "pick the first with activation behavior <input type=radio>",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "event state during post-click handling",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "redispatch during post-click handling",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "disabled checkbox still has activation behavior",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "disabled checkbox still has activation behavior, part 2",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "disabled radio still has activation behavior",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "disconnected checkbox should be checked",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "disconnected radio should be checked",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "disconnected checkbox should be checked from dispatchEvent(new MouseEvent('click'))",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "disconnected radio should be checked from dispatchEvent(new MouseEvent('click'))",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "disabled checkbox should be checked from dispatchEvent(new MouseEvent(\"click\"))",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "disabled radio should be checked from dispatchEvent(new MouseEvent(\"click\"))",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "disabled checkbox should fire onclick",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "disabled radio should fire onclick",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "disabled checkbox should get legacy-canceled-activation behavior",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "disabled radio should get legacy-canceled-activation behavior",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "disabled checkbox should get legacy-canceled-activation behavior 2",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "disabled radio should get legacy-canceled-activation behavior 2",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "disabling checkbox in onclick listener shouldn't suppress oninput",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "disabling checkbox in onclick listener shouldn't suppress onchange",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "disabling radio in onclick listener shouldn't suppress oninput",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "disabling radio in onclick listener shouldn't suppress onchange",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "disconnected form should not submit",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "disabled submit button should not activate",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "submit button should not activate if the event listener disables it",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "submit button that morphed from checkbox should not activate",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 6,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "Event-dispatch-click.tentative.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "disabled checkbox should not be checked from label click",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "disabled radio should not be checked from label click",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "disabled checkbox should not be checked from label click by dispatchEvent",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "disabled radio should not be checked from label click by dispatchEvent",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "checkbox morphed into another type should not mutate checked state",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "radio morphed into another type should not steal the existing checked state",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 2,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "Event-dispatch-detached-click.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "<unnamed test>",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Click event can be dispatched to an element that is not in the document.",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 12,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "Event-dispatch-detached-input-and-change.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "detached checkbox should not emit input or change events on click().",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "detached radio should not emit input or change events on click().",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "detached checkbox should not emit input or change events on dispatchEvent(new MouseEvent('click')).",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "detached radio should not emit input or change events on dispatchEvent(new MouseEvent('click')).",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "attached checkbox should emit input and change events on click().",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "attached radio should emit input and change events on click().",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "attached checkbox should emit input and change events on dispatchEvent(new MouseEvent('click')).",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "attached radio should emit input and change events on dispatchEvent(new MouseEvent('click')).",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "attached to shadow dom checkbox should emit input and change events on click().",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "attached to shadow dom radio should emit input and change events on click().",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "attached to shadow dom checkbox should emit input and change events on dispatchEvent(new MouseEvent('click')).",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "attached to shadow dom radio should emit input and change events on dispatchEvent(new MouseEvent('click')).",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "Event-dispatch-handlers-changed.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "<unnamed test>",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "Event-dispatch-multiple-cancelBubble.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "<unnamed test>",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "Event-dispatch-multiple-stopPropagation.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "<unnamed test>",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "Event-dispatch-omitted-capture.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "EventTarget.addEventListener with the capture argument omitted",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 3,
+        "PASS": 6,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        }
+      ],
+      "notes": [],
+      "path": "Event-dispatch-on-disabled-elements.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Can dispatch untrusted 'click' Events at disabled HTML elements.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Can dispatch untrusted Events at disabled HTML elements.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Can dispatch CustomEvents at disabled HTML elements.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Calling click() on disabled elements must not dispatch events.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "CSS Transitions transitionrun, transitionstart, transitionend events fire on disabled form elements",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "CSS Transitions transitioncancel event fires on disabled form elements",
+          "status": "PASS"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "test did not settle before the runner finished",
+          "name": "CSS Animation animationstart, animationiteration, animationend fire on disabled form elements",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "test did not settle before the runner finished",
+          "name": "CSS Animation's animationcancel event fires on disabled form elements",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "test did not settle before the runner finished",
+          "name": "Real clicks on disabled elements must not dispatch events.",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "Event-dispatch-order-at-target.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Listeners are invoked in correct order (AT_TARGET phase)",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "Event-dispatch-order.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Event phases order",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "Event-dispatch-other-document.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "<unnamed test>",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "Event-dispatch-propagation-stopped.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "<unnamed test>",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 3,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        },
+        {
+          "ordinal": 5,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        }
+      ],
+      "notes": [],
+      "path": "Event-dispatch-redispatch.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Redispatching DOMContentLoaded event after being dispatched",
+          "status": "PASS"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_true: First click event should be trusted: expected true got false",
+          "name": "Redispatching mouseup event whose default action dispatches a click event",
+          "status": "FAIL"
+        },
+        {
+          "message": "",
+          "name": "Redispatching event which is being dispatched",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Synthesizing click on button...",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "Event-dispatch-reenter.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "<unnamed test>",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 19,
+        "PASS": 113,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "Event-dispatch-single-activation-behavior.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "When clicking child <INPUT type=checkbox></INPUT> of parent <INPUT type=radio></INPUT>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <INPUT type=checkbox></INPUT> of parent <FORM><INPUT type=submit></INPUT></FORM>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <INPUT type=checkbox></INPUT> of parent <FORM><INPUT type=image></INPUT></FORM>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <INPUT type=checkbox></INPUT> of parent <FORM><INPUT type=reset></INPUT></FORM>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <INPUT type=checkbox></INPUT> of parent <FORM><BUTTON type=submit></BUTTON></FORM>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <INPUT type=checkbox></INPUT> of parent <FORM><BUTTON type=reset></BUTTON></FORM>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <INPUT type=checkbox></INPUT> of parent <A></A>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <INPUT type=checkbox></INPUT> of parent <AREA></AREA>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <INPUT type=checkbox></INPUT> of parent <DETAILS><SUMMARY></SUMMARY></DETAILS>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <INPUT type=checkbox></INPUT> of parent <LABEL><INPUT type=checkbox></INPUT><SPAN></SPAN></LABEL>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <INPUT type=checkbox></INPUT> of parent <LABEL><BUTTON type=button></BUTTON></LABEL>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <INPUT type=radio></INPUT> of parent <INPUT type=checkbox></INPUT>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <INPUT type=radio></INPUT> of parent <FORM><INPUT type=submit></INPUT></FORM>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <INPUT type=radio></INPUT> of parent <FORM><INPUT type=image></INPUT></FORM>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <INPUT type=radio></INPUT> of parent <FORM><INPUT type=reset></INPUT></FORM>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <INPUT type=radio></INPUT> of parent <FORM><BUTTON type=submit></BUTTON></FORM>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <INPUT type=radio></INPUT> of parent <FORM><BUTTON type=reset></BUTTON></FORM>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <INPUT type=radio></INPUT> of parent <A></A>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <INPUT type=radio></INPUT> of parent <AREA></AREA>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <INPUT type=radio></INPUT> of parent <DETAILS><SUMMARY></SUMMARY></DETAILS>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <INPUT type=radio></INPUT> of parent <LABEL><INPUT type=checkbox></INPUT><SPAN></SPAN></LABEL>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <INPUT type=radio></INPUT> of parent <LABEL><BUTTON type=button></BUTTON></LABEL>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <FORM><INPUT type=submit></INPUT></FORM> of parent <INPUT type=checkbox></INPUT>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <FORM><INPUT type=submit></INPUT></FORM> of parent <INPUT type=radio></INPUT>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_array_equals: lengths differ: expected 1, got 2",
+          "name": "When clicking child <FORM><INPUT type=submit></INPUT></FORM> of parent <FORM><INPUT type=image></INPUT></FORM>, only child should be activated.",
+          "status": "FAIL"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <FORM><INPUT type=submit></INPUT></FORM> of parent <FORM><INPUT type=reset></INPUT></FORM>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_array_equals: lengths differ: expected 1, got 2",
+          "name": "When clicking child <FORM><INPUT type=submit></INPUT></FORM> of parent <FORM><BUTTON type=submit></BUTTON></FORM>, only child should be activated.",
+          "status": "FAIL"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <FORM><INPUT type=submit></INPUT></FORM> of parent <FORM><BUTTON type=reset></BUTTON></FORM>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <FORM><INPUT type=submit></INPUT></FORM> of parent <A></A>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <FORM><INPUT type=submit></INPUT></FORM> of parent <AREA></AREA>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <FORM><INPUT type=submit></INPUT></FORM> of parent <DETAILS><SUMMARY></SUMMARY></DETAILS>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <FORM><INPUT type=submit></INPUT></FORM> of parent <LABEL><INPUT type=checkbox></INPUT><SPAN></SPAN></LABEL>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <FORM><INPUT type=submit></INPUT></FORM> of parent <LABEL><BUTTON type=button></BUTTON></LABEL>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <FORM><INPUT type=image></INPUT></FORM> of parent <INPUT type=checkbox></INPUT>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <FORM><INPUT type=image></INPUT></FORM> of parent <INPUT type=radio></INPUT>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_array_equals: lengths differ: expected 1, got 2",
+          "name": "When clicking child <FORM><INPUT type=image></INPUT></FORM> of parent <FORM><INPUT type=submit></INPUT></FORM>, only child should be activated.",
+          "status": "FAIL"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <FORM><INPUT type=image></INPUT></FORM> of parent <FORM><INPUT type=reset></INPUT></FORM>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_array_equals: lengths differ: expected 1, got 2",
+          "name": "When clicking child <FORM><INPUT type=image></INPUT></FORM> of parent <FORM><BUTTON type=submit></BUTTON></FORM>, only child should be activated.",
+          "status": "FAIL"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <FORM><INPUT type=image></INPUT></FORM> of parent <FORM><BUTTON type=reset></BUTTON></FORM>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <FORM><INPUT type=image></INPUT></FORM> of parent <A></A>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <FORM><INPUT type=image></INPUT></FORM> of parent <AREA></AREA>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <FORM><INPUT type=image></INPUT></FORM> of parent <DETAILS><SUMMARY></SUMMARY></DETAILS>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <FORM><INPUT type=image></INPUT></FORM> of parent <LABEL><INPUT type=checkbox></INPUT><SPAN></SPAN></LABEL>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <FORM><INPUT type=image></INPUT></FORM> of parent <LABEL><BUTTON type=button></BUTTON></LABEL>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <FORM><INPUT type=reset></INPUT></FORM> of parent <INPUT type=checkbox></INPUT>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <FORM><INPUT type=reset></INPUT></FORM> of parent <INPUT type=radio></INPUT>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <FORM><INPUT type=reset></INPUT></FORM> of parent <FORM><INPUT type=submit></INPUT></FORM>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <FORM><INPUT type=reset></INPUT></FORM> of parent <FORM><INPUT type=image></INPUT></FORM>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <FORM><INPUT type=reset></INPUT></FORM> of parent <FORM><BUTTON type=submit></BUTTON></FORM>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_array_equals: lengths differ: expected 1, got 2",
+          "name": "When clicking child <FORM><INPUT type=reset></INPUT></FORM> of parent <FORM><BUTTON type=reset></BUTTON></FORM>, only child should be activated.",
+          "status": "FAIL"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <FORM><INPUT type=reset></INPUT></FORM> of parent <A></A>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <FORM><INPUT type=reset></INPUT></FORM> of parent <AREA></AREA>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <FORM><INPUT type=reset></INPUT></FORM> of parent <DETAILS><SUMMARY></SUMMARY></DETAILS>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <FORM><INPUT type=reset></INPUT></FORM> of parent <LABEL><INPUT type=checkbox></INPUT><SPAN></SPAN></LABEL>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <FORM><INPUT type=reset></INPUT></FORM> of parent <LABEL><BUTTON type=button></BUTTON></LABEL>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <FORM><BUTTON type=submit></BUTTON></FORM> of parent <INPUT type=checkbox></INPUT>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <FORM><BUTTON type=submit></BUTTON></FORM> of parent <INPUT type=radio></INPUT>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_array_equals: lengths differ: expected 1, got 2",
+          "name": "When clicking child <FORM><BUTTON type=submit></BUTTON></FORM> of parent <FORM><INPUT type=submit></INPUT></FORM>, only child should be activated.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_array_equals: lengths differ: expected 1, got 2",
+          "name": "When clicking child <FORM><BUTTON type=submit></BUTTON></FORM> of parent <FORM><INPUT type=image></INPUT></FORM>, only child should be activated.",
+          "status": "FAIL"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <FORM><BUTTON type=submit></BUTTON></FORM> of parent <FORM><INPUT type=reset></INPUT></FORM>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <FORM><BUTTON type=submit></BUTTON></FORM> of parent <FORM><BUTTON type=reset></BUTTON></FORM>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <FORM><BUTTON type=submit></BUTTON></FORM> of parent <A></A>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <FORM><BUTTON type=submit></BUTTON></FORM> of parent <AREA></AREA>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <FORM><BUTTON type=submit></BUTTON></FORM> of parent <DETAILS><SUMMARY></SUMMARY></DETAILS>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <FORM><BUTTON type=submit></BUTTON></FORM> of parent <LABEL><INPUT type=checkbox></INPUT><SPAN></SPAN></LABEL>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <FORM><BUTTON type=submit></BUTTON></FORM> of parent <LABEL><BUTTON type=button></BUTTON></LABEL>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <FORM><BUTTON type=reset></BUTTON></FORM> of parent <INPUT type=checkbox></INPUT>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <FORM><BUTTON type=reset></BUTTON></FORM> of parent <INPUT type=radio></INPUT>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <FORM><BUTTON type=reset></BUTTON></FORM> of parent <FORM><INPUT type=submit></INPUT></FORM>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <FORM><BUTTON type=reset></BUTTON></FORM> of parent <FORM><INPUT type=image></INPUT></FORM>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_array_equals: lengths differ: expected 1, got 2",
+          "name": "When clicking child <FORM><BUTTON type=reset></BUTTON></FORM> of parent <FORM><INPUT type=reset></INPUT></FORM>, only child should be activated.",
+          "status": "FAIL"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <FORM><BUTTON type=reset></BUTTON></FORM> of parent <FORM><BUTTON type=submit></BUTTON></FORM>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <FORM><BUTTON type=reset></BUTTON></FORM> of parent <A></A>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <FORM><BUTTON type=reset></BUTTON></FORM> of parent <AREA></AREA>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <FORM><BUTTON type=reset></BUTTON></FORM> of parent <DETAILS><SUMMARY></SUMMARY></DETAILS>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <FORM><BUTTON type=reset></BUTTON></FORM> of parent <LABEL><INPUT type=checkbox></INPUT><SPAN></SPAN></LABEL>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <FORM><BUTTON type=reset></BUTTON></FORM> of parent <LABEL><BUTTON type=button></BUTTON></LABEL>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <A></A> of parent <INPUT type=checkbox></INPUT>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <A></A> of parent <INPUT type=radio></INPUT>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <A></A> of parent <FORM><INPUT type=submit></INPUT></FORM>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <A></A> of parent <FORM><INPUT type=image></INPUT></FORM>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <A></A> of parent <FORM><INPUT type=reset></INPUT></FORM>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <A></A> of parent <FORM><BUTTON type=submit></BUTTON></FORM>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <A></A> of parent <FORM><BUTTON type=reset></BUTTON></FORM>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <A></A> of parent <AREA></AREA>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <A></A> of parent <DETAILS><SUMMARY></SUMMARY></DETAILS>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <A></A> of parent <LABEL><INPUT type=checkbox></INPUT><SPAN></SPAN></LABEL>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <A></A> of parent <LABEL><BUTTON type=button></BUTTON></LABEL>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <AREA></AREA> of parent <INPUT type=checkbox></INPUT>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <AREA></AREA> of parent <INPUT type=radio></INPUT>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <AREA></AREA> of parent <FORM><INPUT type=submit></INPUT></FORM>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <AREA></AREA> of parent <FORM><INPUT type=image></INPUT></FORM>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <AREA></AREA> of parent <FORM><INPUT type=reset></INPUT></FORM>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <AREA></AREA> of parent <FORM><BUTTON type=submit></BUTTON></FORM>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <AREA></AREA> of parent <FORM><BUTTON type=reset></BUTTON></FORM>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <AREA></AREA> of parent <A></A>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <AREA></AREA> of parent <DETAILS><SUMMARY></SUMMARY></DETAILS>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <AREA></AREA> of parent <LABEL><INPUT type=checkbox></INPUT><SPAN></SPAN></LABEL>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <AREA></AREA> of parent <LABEL><BUTTON type=button></BUTTON></LABEL>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_array_equals: lengths differ: expected 1, got 0",
+          "name": "When clicking child <DETAILS><SUMMARY></SUMMARY></DETAILS> of parent <INPUT type=checkbox></INPUT>, only child should be activated.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_array_equals: lengths differ: expected 1, got 0",
+          "name": "When clicking child <DETAILS><SUMMARY></SUMMARY></DETAILS> of parent <INPUT type=radio></INPUT>, only child should be activated.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_array_equals: lengths differ: expected 1, got 0",
+          "name": "When clicking child <DETAILS><SUMMARY></SUMMARY></DETAILS> of parent <FORM><INPUT type=submit></INPUT></FORM>, only child should be activated.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_array_equals: lengths differ: expected 1, got 0",
+          "name": "When clicking child <DETAILS><SUMMARY></SUMMARY></DETAILS> of parent <FORM><INPUT type=image></INPUT></FORM>, only child should be activated.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_array_equals: lengths differ: expected 1, got 0",
+          "name": "When clicking child <DETAILS><SUMMARY></SUMMARY></DETAILS> of parent <FORM><INPUT type=reset></INPUT></FORM>, only child should be activated.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_array_equals: lengths differ: expected 1, got 0",
+          "name": "When clicking child <DETAILS><SUMMARY></SUMMARY></DETAILS> of parent <FORM><BUTTON type=submit></BUTTON></FORM>, only child should be activated.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_array_equals: lengths differ: expected 1, got 0",
+          "name": "When clicking child <DETAILS><SUMMARY></SUMMARY></DETAILS> of parent <FORM><BUTTON type=reset></BUTTON></FORM>, only child should be activated.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_array_equals: lengths differ: expected 1, got 0",
+          "name": "When clicking child <DETAILS><SUMMARY></SUMMARY></DETAILS> of parent <A></A>, only child should be activated.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_array_equals: lengths differ: expected 1, got 0",
+          "name": "When clicking child <DETAILS><SUMMARY></SUMMARY></DETAILS> of parent <AREA></AREA>, only child should be activated.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_array_equals: lengths differ: expected 1, got 0",
+          "name": "When clicking child <DETAILS><SUMMARY></SUMMARY></DETAILS> of parent <LABEL><INPUT type=checkbox></INPUT><SPAN></SPAN></LABEL>, only child should be activated.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_array_equals: lengths differ: expected 1, got 0",
+          "name": "When clicking child <DETAILS><SUMMARY></SUMMARY></DETAILS> of parent <LABEL><BUTTON type=button></BUTTON></LABEL>, only child should be activated.",
+          "status": "FAIL"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <LABEL><INPUT type=checkbox></INPUT><SPAN></SPAN></LABEL> of parent <INPUT type=checkbox></INPUT>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <LABEL><INPUT type=checkbox></INPUT><SPAN></SPAN></LABEL> of parent <INPUT type=radio></INPUT>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <LABEL><INPUT type=checkbox></INPUT><SPAN></SPAN></LABEL> of parent <FORM><INPUT type=submit></INPUT></FORM>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <LABEL><INPUT type=checkbox></INPUT><SPAN></SPAN></LABEL> of parent <FORM><INPUT type=image></INPUT></FORM>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <LABEL><INPUT type=checkbox></INPUT><SPAN></SPAN></LABEL> of parent <FORM><INPUT type=reset></INPUT></FORM>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <LABEL><INPUT type=checkbox></INPUT><SPAN></SPAN></LABEL> of parent <FORM><BUTTON type=submit></BUTTON></FORM>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <LABEL><INPUT type=checkbox></INPUT><SPAN></SPAN></LABEL> of parent <FORM><BUTTON type=reset></BUTTON></FORM>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <LABEL><INPUT type=checkbox></INPUT><SPAN></SPAN></LABEL> of parent <A></A>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <LABEL><INPUT type=checkbox></INPUT><SPAN></SPAN></LABEL> of parent <AREA></AREA>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <LABEL><INPUT type=checkbox></INPUT><SPAN></SPAN></LABEL> of parent <DETAILS><SUMMARY></SUMMARY></DETAILS>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <LABEL><INPUT type=checkbox></INPUT><SPAN></SPAN></LABEL> of parent <LABEL><BUTTON type=button></BUTTON></LABEL>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <LABEL><BUTTON type=button></BUTTON></LABEL> of parent <INPUT type=checkbox></INPUT>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <LABEL><BUTTON type=button></BUTTON></LABEL> of parent <INPUT type=radio></INPUT>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <LABEL><BUTTON type=button></BUTTON></LABEL> of parent <FORM><INPUT type=submit></INPUT></FORM>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <LABEL><BUTTON type=button></BUTTON></LABEL> of parent <FORM><INPUT type=image></INPUT></FORM>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <LABEL><BUTTON type=button></BUTTON></LABEL> of parent <FORM><INPUT type=reset></INPUT></FORM>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <LABEL><BUTTON type=button></BUTTON></LABEL> of parent <FORM><BUTTON type=submit></BUTTON></FORM>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <LABEL><BUTTON type=button></BUTTON></LABEL> of parent <FORM><BUTTON type=reset></BUTTON></FORM>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <LABEL><BUTTON type=button></BUTTON></LABEL> of parent <A></A>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <LABEL><BUTTON type=button></BUTTON></LABEL> of parent <AREA></AREA>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <LABEL><BUTTON type=button></BUTTON></LABEL> of parent <DETAILS><SUMMARY></SUMMARY></DETAILS>, only child should be activated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "When clicking child <LABEL><BUTTON type=button></BUTTON></LABEL> of parent <LABEL><INPUT type=checkbox></INPUT><SPAN></SPAN></LABEL>, only child should be activated.",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "Event-dispatch-target-moved.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Event propagation path when an element in it is moved within the DOM",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "Event-dispatch-target-removed.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Event propagation path when an element in it is removed from the DOM",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 2,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "Event-dispatch-throwing-multiple-globals.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "test did not settle before the runner finished",
+          "name": "exception thrown in event listener function should result in error event on listener's global",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "test did not settle before the runner finished",
+          "name": "exception thrown in event listener interface object should result in error event on listener's global",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 2,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "Event-dispatch-throwing.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Throwing in event listener with a single listeners",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Throwing in event listener with multiple listeners",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 5,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "Event-init-while-dispatching.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Calling initKeyboardEvent while dispatching.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Calling initMouseEvent while dispatching.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Calling initCustomEvent while dispatching.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Calling initUIEvent while dispatching.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Calling initEvent while dispatching.",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 12,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "Event-initEvent.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Properties of initEvent(type, true, true)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Properties of initEvent(type, true, false)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Properties of initEvent(type, false, true)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Properties of initEvent(type, false, false)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Calling initEvent multiple times (getting type).",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Calling initEvent multiple times (not getting type).",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Calling initEvent must not have an effect during dispatching.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Calling initEvent must unset the stop propagation flag.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Calling initEvent must unset the stop immediate propagation flag.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Calling initEvent during propagation.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "First parameter to initEvent should be mandatory.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Tests initEvent's default parameter values.",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [],
+      "path": "Event-isTrusted.any.js",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "<unnamed test>",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 7,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "Event-propagation.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Newly-created Event",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "After stopPropagation()",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Reinitialized after stopPropagation()",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "After stopImmediatePropagation()",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Reinitialized after stopImmediatePropagation()",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "After cancelBubble=true",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Reinitialized after cancelBubble=true",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 7,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "Event-returnValue.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "When an event is created, returnValue should be initialized to true.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "preventDefault() should not change returnValue if cancelable is false.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "returnValue=false should have no effect if cancelable is false.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "preventDefault() should change returnValue if cancelable is true.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "returnValue should change returnValue if cancelable is true.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "initEvent should unset returnValue.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "returnValue=true should have no effect once the canceled flag was set.",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "Event-stopImmediatePropagation.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Event-stopImmediatePropagation.html (single test)",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "Event-stopPropagation-cancel-bubbling.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "<unnamed test>",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 49,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "Event-subclasses-constructors.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Event constructor (no argument)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Event constructor (undefined argument)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Event constructor (null argument)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Event constructor (empty argument)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Event constructor (argument with default values)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Event constructor (argument with non-default values)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent constructor (no argument)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent constructor (undefined argument)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent constructor (null argument)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent constructor (empty argument)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent constructor (argument with default values)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent constructor (argument with non-default values)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "FocusEvent constructor (no argument)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "FocusEvent constructor (undefined argument)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "FocusEvent constructor (null argument)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "FocusEvent constructor (empty argument)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "FocusEvent constructor (argument with default values)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "FocusEvent constructor (argument with non-default values)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "MouseEvent constructor (no argument)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "MouseEvent constructor (undefined argument)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "MouseEvent constructor (null argument)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "MouseEvent constructor (empty argument)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "MouseEvent constructor (argument with default values)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "MouseEvent constructor (argument with non-default values)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "WheelEvent constructor (no argument)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "WheelEvent constructor (undefined argument)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "WheelEvent constructor (null argument)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "WheelEvent constructor (empty argument)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "WheelEvent constructor (argument with default values)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "WheelEvent constructor (argument with non-default values)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent constructor (no argument)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent constructor (undefined argument)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent constructor (null argument)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent constructor (empty argument)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent constructor (argument with default values)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent constructor (argument with non-default values)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "CompositionEvent constructor (no argument)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "CompositionEvent constructor (undefined argument)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "CompositionEvent constructor (null argument)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "CompositionEvent constructor (empty argument)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "CompositionEvent constructor (argument with default values)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "CompositionEvent constructor (argument with non-default values)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "SubclassedEvent constructor (no argument)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "SubclassedEvent constructor (undefined argument)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "SubclassedEvent constructor (null argument)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "SubclassedEvent constructor (empty argument)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "SubclassedEvent constructor (argument with default values)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "SubclassedEvent constructor (argument with non-default values)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent constructor (view argument with wrong type)",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "Event-timestamp-cross-realm-getter.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "<unnamed test>",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 4,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "Event-timestamp-high-resolution.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Constructed MouseEvent timestamp should be high resolution and have the same time origin as performance.now()",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Constructed KeyboardEvent timestamp should be high resolution and have the same time origin as performance.now()",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Constructed WheelEvent timestamp should be high resolution and have the same time origin as performance.now()",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Constructed FocusEvent timestamp should be high resolution and have the same time origin as performance.now()",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 1
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "Event-timestamp-high-resolution.https.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function (undefined)",
+          "name": "Constructed GamepadEvent timestamp should be high resolution and have the same time origin as performance.now()",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "Event-timestamp-safe-resolution.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Event timestamp should not have a resolution better than 5 microseconds",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 2,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "Event-type-empty.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "initEvent",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Constructor",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 3,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "Event-type.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Event.type should initially be the empty string",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Event.type should be initialized by initEvent",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Event.type should be initialized by the constructor",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 5,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "EventListener-handleEvent-cross-realm.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Illegal invocation",
+          "name": "EventListener is cross-realm plain object without 'handleEvent' property",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Illegal invocation",
+          "name": "EventListener is cross-realm plain object with non-callable 'handleEvent' property",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Illegal invocation",
+          "name": "EventListener is cross-realm plain object with revoked Proxy as 'handleEvent' property",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Illegal invocation",
+          "name": "EventListener is cross-realm non-callable revoked Proxy",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Illegal invocation",
+          "name": "EventListener is cross-realm callable revoked Proxy",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 2,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "EventListener-handleEvent-not-callable-after-caught-exception.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "reports a TypeError when the handleEvent getter caught an exception before returning a non-callable value",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "reports a TypeError when a previous listener caught an exception",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 6,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "EventListener-handleEvent.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "calls `handleEvent` method of `EventListener`",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "performs `Get` every time event is dispatched",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "doesn't call `handleEvent` method on callable `EventListener`",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "rethrows errors when getting `handleEvent`",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "throws if `handleEvent` is falsy and not callable",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "throws if `handleEvent` is thruthy and not callable",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "EventListener-incumbent-global-1.sub.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "async test did not settle before the runner finished; a pending step needs a host event",
+          "name": "Check the incumbent global EventListeners  are called with",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "EventListener-incumbent-global-2.sub.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "async test did not settle before the runner finished; a pending step needs a host event",
+          "name": "Check the incumbent global EventListeners  are called with",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 6,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "EventListener-invoke-legacy.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Listener of transitionend",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Legacy listener of transitionend",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Listener of animationend",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Legacy listener of animationend",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Listener of animationstart",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Legacy listener of animationstart",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 4,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "EventListenerOptions-capture.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Capture boolean should be honored correctly",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Capture option should be honored correctly",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Supports capture option",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Equivalence of option values",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "EventTarget-add-listener-platform-object.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "EventTarget-add-listener-platform-object.html (single test)",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [],
+      "path": "EventTarget-add-remove-listener.any.js",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Removing an event listener without explicit capture arg should succeed",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [],
+      "path": "EventTarget-addEventListener.any.js",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Adding a null event listener should succeed",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 3,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [],
+      "path": "EventTarget-constructible.any.js",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "A constructed EventTarget can be used as expected",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "A constructed EventTarget implements dispatch correctly",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "EventTarget can be subclassed",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 2,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "EventTarget-dispatchEvent-returnvalue.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Return value of EventTarget.dispatchEvent() affected by preventDefault().",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Return value of EventTarget.dispatchEvent() affected by returnValue.",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 25,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "dom/nodes/Document-createEvent.js",
+          "status": "LOADED",
+          "url": "/dom/nodes/Document-createEvent.js"
+        }
+      ],
+      "notes": [],
+      "path": "EventTarget-dispatchEvent.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Calling dispatchEvent(null).",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "If the event's initialized flag is not set, an InvalidStateError must be thrown (BeforeUnloadEvent).",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "If the event's initialized flag is not set, an InvalidStateError must be thrown (CompositionEvent).",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "If the event's initialized flag is not set, an InvalidStateError must be thrown (CustomEvent).",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "If the event's initialized flag is not set, an InvalidStateError must be thrown (DeviceMotionEvent).",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "If the event's initialized flag is not set, an InvalidStateError must be thrown (DeviceOrientationEvent).",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "If the event's initialized flag is not set, an InvalidStateError must be thrown (DragEvent).",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "If the event's initialized flag is not set, an InvalidStateError must be thrown (Event).",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "If the event's initialized flag is not set, an InvalidStateError must be thrown (Events).",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "If the event's initialized flag is not set, an InvalidStateError must be thrown (FocusEvent).",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "If the event's initialized flag is not set, an InvalidStateError must be thrown (HashChangeEvent).",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "If the event's initialized flag is not set, an InvalidStateError must be thrown (HTMLEvents).",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "If the event's initialized flag is not set, an InvalidStateError must be thrown (KeyboardEvent).",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "If the event's initialized flag is not set, an InvalidStateError must be thrown (MessageEvent).",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "If the event's initialized flag is not set, an InvalidStateError must be thrown (MouseEvent).",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "If the event's initialized flag is not set, an InvalidStateError must be thrown (MouseEvents).",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "If the event's initialized flag is not set, an InvalidStateError must be thrown (StorageEvent).",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "If the event's initialized flag is not set, an InvalidStateError must be thrown (SVGEvents).",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "If the event's initialized flag is not set, an InvalidStateError must be thrown (TextEvent).",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "If the event's initialized flag is not set, an InvalidStateError must be thrown (UIEvent).",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "If the event's initialized flag is not set, an InvalidStateError must be thrown (UIEvents).",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "If the event's dispatch flag is set, an InvalidStateError must be thrown.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Exceptions from event listeners must not be propagated.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Event listeners added during dispatch should be called",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Capturing event listeners should be called before non-capturing ones",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [],
+      "path": "EventTarget-removeEventListener.any.js",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "removing a null event listener should succeed",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 6,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "EventTarget-this-of-listener.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "the this value inside the event listener callback should be the node",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "the this value inside the event listener object handleEvent should be the object",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "dispatchEvent should invoke the current handleEvent method of the object",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "addEventListener should not require handleEvent to be defined on object listeners",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "handleEvent properties added to a function before addEventListener are not reached",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "handleEvent properties added to a function after addEventListener are not reached",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "EventTarget-window-constructor.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Modifying window.constructor does not affect event dispatch",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 3,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "KeyEvent-initKeyEvent.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "KeyboardEvent.initKeyEvent shouldn't be defined (created by createEvent(\"KeyboardEvent\")",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent.initKeyEvent shouldn't be defined (created by constructor)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent.prototype.initKeyEvent shouldn't be defined",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        },
+        {
+          "ordinal": 5,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        }
+      ],
+      "notes": [],
+      "path": "click-on-absolute-pseudo.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: pseudoTarget should be null since the pseudo-element was removed before click dispatch: expected (\"object\") null but got (\"undefined\") undefined",
+          "name": "Click on pseudo-element that disappears on mousedown",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 3,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "element-click.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "static querySelectorAll",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "dynamic querySelectorAll, toggle sync",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "dynamic querySelectorAll, toggle async",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "event-disabled-dynamic.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "disabled is honored properly in presence of dynamic changes",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 5,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "event-global-event-targets.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "window.event is set when dispatching on EventTarget",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "window.event is set when dispatching on AbortSignal",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "window.event is set when dispatching on FileReader",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "window.event is set when dispatching on Performance",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "An event target's _document property does not affect window.event",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "event-global-is-still-set-when-coercing-beforeunload-result.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected \"object\" but got \"undefined\"",
+          "name": "<unnamed test>",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "event-global-is-still-set-when-reporting-exception-onerror.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected {isTrusted: <getter>} but got {isTrusted: <getter>}",
+          "name": "<unnamed test>",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 2,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "event-global-replaceable.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Setting window.event replaces it",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Dispatching does not affect window.event after it's been replaced",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 8,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "event-global.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "event exists on window, which is initially set to undefined",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "window.event is only defined during dispatch",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "window.event is undefined if the target is in a shadow tree (event dispatched outside shadow tree)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "window.event is undefined if the target is in a shadow tree (event dispatched inside shadow tree)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "window.event is undefined inside window.onerror if the target is in a shadow tree (ErrorEvent dispatched inside shadow tree)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "window.event is set to the current event during dispatch",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "window.event is set to the current event, which is the event passed to dispatch",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "window.event is set to the current event, which is the event passed to dispatch (2)",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 2,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "event-handler-attribute-replace-preserves-passive.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Replacing a wheel event handler attribute on body via setAttribute preserves its passive flag",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Replacing a wheel event handler attribute on document element via setAttribute preserves its passive flag",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 5
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "dom/events/resources/not-fully-active-helpers.js",
+          "status": "LOADED",
+          "url": "resources/not-fully-active-helpers.js"
+        }
+      ],
+      "notes": [],
+      "path": "event-listener-not-fully-active-adopted-node.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined (reading 'createElement')",
+          "name": "Node created in an iframe's realm and adopted into this document, iframe removed",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined (reading 'document')",
+          "name": "Node created in this realm and adopted into an iframe's document, iframe removed",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined (reading 'document')",
+          "name": "Adopting the target into a fully active iframe's document during dispatch",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined (reading 'document')",
+          "name": "Adopting the target into a removed iframe's document during dispatch",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined (reading 'createElement')",
+          "name": "Event from a node created in a removed iframe's realm still reaches listeners in this document",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 2,
+        "UNSUPPORTED": 1
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "dom/events/resources/not-fully-active-helpers.js",
+          "status": "LOADED",
+          "url": "resources/not-fully-active-helpers.js"
+        }
+      ],
+      "notes": [],
+      "path": "event-listener-not-fully-active-callback.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: the callback runs while the iframe is attached: expected 1 but got 0",
+          "name": "Function callback from a removed iframe, with a fully active target",
+          "status": "FAIL"
+        },
+        {
+          "message": "",
+          "name": "handleEvent() callback from a removed iframe, with a fully active target",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Event handler attribute set to a function from a removed iframe",
+          "status": "PASS"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function (undefined reading 'addListener')",
+          "name": "Listener added from a removed iframe, with a fully active target and callback",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 3,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "dom/events/resources/not-fully-active-helpers.js",
+          "status": "LOADED",
+          "url": "resources/not-fully-active-helpers.js"
+        }
+      ],
+      "notes": [],
+      "path": "event-listener-not-fully-active-navigated.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot destructure null or undefined value",
+          "name": "Targets in a document that its iframe has navigated away from",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "test did not settle before the runner finished",
+          "name": "Targets in a nested iframe whose parent document is no longer fully active",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "test did not settle before the runner finished",
+          "name": "Targets in a nested iframe whose parent iframe was removed",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 6,
+        "PASS": 1,
+        "UNSUPPORTED": 9
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "dom/events/resources/not-fully-active-helpers.js",
+          "status": "LOADED",
+          "url": "resources/not-fully-active-helpers.js"
+        }
+      ],
+      "notes": [],
+      "path": "event-listener-not-fully-active-target.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined (reading 'addEventListener')",
+          "name": "EventTarget created in a removed iframe",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined (reading 'addEventListener')",
+          "name": "EventTarget created in a removed iframe, with an event from that iframe",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined (reading 'addEventListener')",
+          "name": "EventTarget created in a removed iframe, with a listener added after removal",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined (reading 'dispatchEvent')",
+          "name": "dispatchEvent() on an EventTarget in a removed iframe returns true",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined (reading 'addEventListener')",
+          "name": "Dispatch still happens for an EventTarget in a removed iframe, only the listeners are skipped",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined (reading 'addEventListener')",
+          "name": "handleEvent is not looked up for an EventTarget in a removed iframe",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined (reading 'addEventListener')",
+          "name": "Removing the iframe from within a listener skips the remaining listeners on the same target",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_array_equals: lengths differ: expected 1, got 3",
+          "name": "Removing the iframe during the capture phase skips the remaining objects in the event path",
+          "status": "FAIL"
+        },
+        {
+          "message": "",
+          "name": "Window of a removed iframe",
+          "status": "PASS"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected 0 but got 1",
+          "name": "Document of a removed iframe",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected 0 but got 2",
+          "name": "Element of a removed iframe",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected 0 but got 1",
+          "name": "Event handler IDL attribute on an element in a removed iframe",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected (\"undefined\") undefined but got (\"boolean\") true",
+          "name": "Compiled event handler content attribute on an element in a removed iframe",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined (reading 'abort')",
+          "name": "AbortSignal from a removed iframe is still aborted",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined (reading 'signal')",
+          "name": "Abort listeners on an AbortSignal from a removed iframe do not run",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: parameter is not of type 'Event'",
+          "name": "It is the target's global that matters, not the event's",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "event-src-element-nullable.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Event srcElement should be nullable",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 2,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        },
+        {
+          "ordinal": 5,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        }
+      ],
+      "notes": [],
+      "path": "focus-event-document-move.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Moving a node during mousedown should not crash",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 2,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        },
+        {
+          "ordinal": 5,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        }
+      ],
+      "notes": [],
+      "path": "handler-count.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Test addEventListener/removeEventListener on the window.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Test setting onanimationstart handler on the window.",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "label-default-action.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Label default action should not trigger when clicked button removes itself",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "mouse-event-retarget.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected (\"number\") 42 but got (\"undefined\") undefined",
+          "name": "offsetX is correctly adjusted",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 2,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        },
+        {
+          "ordinal": 5,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        }
+      ],
+      "notes": [],
+      "path": "no-focus-events-at-clicking-editable-content-in-link.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_array_equals: Click event shouldn't cause redundant focus events: lengths differ: expected 2, got 0",
+          "name": "Click editable element in link",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_array_equals: Click event shouldn't cause redundant focus events: lengths differ: expected 2, got 0",
+          "name": "Click editable link",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 2,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "passive-by-default-non-node.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "wheel listeners on EventTarget are not passive by default",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "wheel listeners on Performance are not passive by default",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 100,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "passive-by-default.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "touchstart listener is passive by default for Window",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "touchstart listener is passive with {passive:undefined} for Window",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "touchstart listener is non-passive with {passive:false} for Window",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "touchstart listener is passive with {passive:true} for Window",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "touchstart listener is passive by default for Document",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "touchstart listener is passive with {passive:undefined} for Document",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "touchstart listener is non-passive with {passive:false} for Document",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "touchstart listener is passive with {passive:true} for Document",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "touchstart listener is passive by default for HTMLHtmlElement",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "touchstart listener is passive with {passive:undefined} for HTMLHtmlElement",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "touchstart listener is non-passive with {passive:false} for HTMLHtmlElement",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "touchstart listener is passive with {passive:true} for HTMLHtmlElement",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "touchstart listener is passive by default for HTMLBodyElement",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "touchstart listener is passive with {passive:undefined} for HTMLBodyElement",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "touchstart listener is non-passive with {passive:false} for HTMLBodyElement",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "touchstart listener is passive with {passive:true} for HTMLBodyElement",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "touchstart listener is non-passive by default for HTMLDivElement",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "touchstart listener is non-passive with {passive:undefined} for HTMLDivElement",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "touchstart listener is non-passive with {passive:false} for HTMLDivElement",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "touchstart listener is passive with {passive:true} for HTMLDivElement",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "touchmove listener is passive by default for Window",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "touchmove listener is passive with {passive:undefined} for Window",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "touchmove listener is non-passive with {passive:false} for Window",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "touchmove listener is passive with {passive:true} for Window",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "touchmove listener is passive by default for Document",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "touchmove listener is passive with {passive:undefined} for Document",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "touchmove listener is non-passive with {passive:false} for Document",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "touchmove listener is passive with {passive:true} for Document",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "touchmove listener is passive by default for HTMLHtmlElement",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "touchmove listener is passive with {passive:undefined} for HTMLHtmlElement",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "touchmove listener is non-passive with {passive:false} for HTMLHtmlElement",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "touchmove listener is passive with {passive:true} for HTMLHtmlElement",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "touchmove listener is passive by default for HTMLBodyElement",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "touchmove listener is passive with {passive:undefined} for HTMLBodyElement",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "touchmove listener is non-passive with {passive:false} for HTMLBodyElement",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "touchmove listener is passive with {passive:true} for HTMLBodyElement",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "touchmove listener is non-passive by default for HTMLDivElement",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "touchmove listener is non-passive with {passive:undefined} for HTMLDivElement",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "touchmove listener is non-passive with {passive:false} for HTMLDivElement",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "touchmove listener is passive with {passive:true} for HTMLDivElement",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "wheel listener is passive by default for Window",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "wheel listener is passive with {passive:undefined} for Window",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "wheel listener is non-passive with {passive:false} for Window",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "wheel listener is passive with {passive:true} for Window",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "wheel listener is passive by default for Document",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "wheel listener is passive with {passive:undefined} for Document",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "wheel listener is non-passive with {passive:false} for Document",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "wheel listener is passive with {passive:true} for Document",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "wheel listener is passive by default for HTMLHtmlElement",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "wheel listener is passive with {passive:undefined} for HTMLHtmlElement",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "wheel listener is non-passive with {passive:false} for HTMLHtmlElement",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "wheel listener is passive with {passive:true} for HTMLHtmlElement",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "wheel listener is passive by default for HTMLBodyElement",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "wheel listener is passive with {passive:undefined} for HTMLBodyElement",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "wheel listener is non-passive with {passive:false} for HTMLBodyElement",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "wheel listener is passive with {passive:true} for HTMLBodyElement",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "wheel listener is non-passive by default for HTMLDivElement",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "wheel listener is non-passive with {passive:undefined} for HTMLDivElement",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "wheel listener is non-passive with {passive:false} for HTMLDivElement",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "wheel listener is passive with {passive:true} for HTMLDivElement",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "mousewheel listener is passive by default for Window",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "mousewheel listener is passive with {passive:undefined} for Window",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "mousewheel listener is non-passive with {passive:false} for Window",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "mousewheel listener is passive with {passive:true} for Window",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "mousewheel listener is passive by default for Document",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "mousewheel listener is passive with {passive:undefined} for Document",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "mousewheel listener is non-passive with {passive:false} for Document",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "mousewheel listener is passive with {passive:true} for Document",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "mousewheel listener is passive by default for HTMLHtmlElement",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "mousewheel listener is passive with {passive:undefined} for HTMLHtmlElement",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "mousewheel listener is non-passive with {passive:false} for HTMLHtmlElement",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "mousewheel listener is passive with {passive:true} for HTMLHtmlElement",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "mousewheel listener is passive by default for HTMLBodyElement",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "mousewheel listener is passive with {passive:undefined} for HTMLBodyElement",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "mousewheel listener is non-passive with {passive:false} for HTMLBodyElement",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "mousewheel listener is passive with {passive:true} for HTMLBodyElement",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "mousewheel listener is non-passive by default for HTMLDivElement",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "mousewheel listener is non-passive with {passive:undefined} for HTMLDivElement",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "mousewheel listener is non-passive with {passive:false} for HTMLDivElement",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "mousewheel listener is passive with {passive:true} for HTMLDivElement",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "touchend listener is non-passive by default for Window",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "touchend listener is non-passive with {passive:undefined} for Window",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "touchend listener is non-passive with {passive:false} for Window",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "touchend listener is passive with {passive:true} for Window",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "touchend listener is non-passive by default for Document",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "touchend listener is non-passive with {passive:undefined} for Document",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "touchend listener is non-passive with {passive:false} for Document",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "touchend listener is passive with {passive:true} for Document",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "touchend listener is non-passive by default for HTMLHtmlElement",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "touchend listener is non-passive with {passive:undefined} for HTMLHtmlElement",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "touchend listener is non-passive with {passive:false} for HTMLHtmlElement",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "touchend listener is passive with {passive:true} for HTMLHtmlElement",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "touchend listener is non-passive by default for HTMLBodyElement",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "touchend listener is non-passive with {passive:undefined} for HTMLBodyElement",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "touchend listener is non-passive with {passive:false} for HTMLBodyElement",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "touchend listener is passive with {passive:true} for HTMLBodyElement",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "touchend listener is non-passive by default for HTMLDivElement",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "touchend listener is non-passive with {passive:undefined} for HTMLDivElement",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "touchend listener is non-passive with {passive:false} for HTMLDivElement",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "touchend listener is passive with {passive:true} for HTMLDivElement",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        },
+        {
+          "ordinal": 5,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        }
+      ],
+      "notes": [],
+      "path": "pointer-event-document-move.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Moving a node to new document should move the registered event listeners together",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "preventDefault-during-activation-behavior.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "behavior of preventDefault during activation behavior",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 2,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "remove-all-listeners.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Removing all listeners and then adding a new one should work.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Nested usage of once listeners should work.",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 2,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "shadow-relatedTarget.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "relatedTarget should not leak at capturing phase, at window object.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "relatedTarget should not leak at target.",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 13,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "dom/events/resources/prefixed-animation-event-tests.js",
+          "status": "LOADED",
+          "url": "resources/prefixed-animation-event-tests.js"
+        }
+      ],
+      "notes": [],
+      "path": "webkit-animation-end-event.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "onanimationend and onwebkitanimationend are not aliases",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "dispatchEvent of a webkitAnimationEnd event does trigger a prefixed event handler or listener",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "dispatchEvent of a webkitAnimationEnd event does not trigger an unprefixed event handler or listener",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "dispatchEvent of an animationend event does not trigger a prefixed event handler or listener",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "onwebkitanimationend event handler should trigger for an animation",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "onwebkitanimationend event handler should not trigger if an unprefixed event handler also exists",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "onwebkitanimationend event handler should not trigger if an unprefixed listener also exists",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "event types for prefixed and unprefixed animationend event handlers should be named appropriately",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "webkitAnimationEnd event listener should trigger for an animation",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "webkitAnimationEnd event listener should not trigger if an unprefixed listener also exists",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "webkitAnimationEnd event listener should not trigger if an unprefixed event handler also exists",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "event types for prefixed and unprefixed animationend event listeners should be named appropriately",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "webkitAnimationEnd event listener is case sensitive",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 13,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "dom/events/resources/prefixed-animation-event-tests.js",
+          "status": "LOADED",
+          "url": "resources/prefixed-animation-event-tests.js"
+        }
+      ],
+      "notes": [],
+      "path": "webkit-animation-iteration-event.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "onanimationiteration and onwebkitanimationiteration are not aliases",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "dispatchEvent of a webkitAnimationIteration event does trigger a prefixed event handler or listener",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "dispatchEvent of a webkitAnimationIteration event does not trigger an unprefixed event handler or listener",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "dispatchEvent of an animationiteration event does not trigger a prefixed event handler or listener",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "onwebkitanimationiteration event handler should trigger for an animation",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "onwebkitanimationiteration event handler should not trigger if an unprefixed event handler also exists",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "onwebkitanimationiteration event handler should not trigger if an unprefixed listener also exists",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "event types for prefixed and unprefixed animationiteration event handlers should be named appropriately",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "webkitAnimationIteration event listener should trigger for an animation",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "webkitAnimationIteration event listener should not trigger if an unprefixed listener also exists",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "webkitAnimationIteration event listener should not trigger if an unprefixed event handler also exists",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "event types for prefixed and unprefixed animationiteration event listeners should be named appropriately",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "webkitAnimationIteration event listener is case sensitive",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 13,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "dom/events/resources/prefixed-animation-event-tests.js",
+          "status": "LOADED",
+          "url": "resources/prefixed-animation-event-tests.js"
+        }
+      ],
+      "notes": [],
+      "path": "webkit-animation-start-event.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "onanimationstart and onwebkitanimationstart are not aliases",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "dispatchEvent of a webkitAnimationStart event does trigger a prefixed event handler or listener",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "dispatchEvent of a webkitAnimationStart event does not trigger an unprefixed event handler or listener",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "dispatchEvent of an animationstart event does not trigger a prefixed event handler or listener",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "onwebkitanimationstart event handler should trigger for an animation",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "onwebkitanimationstart event handler should not trigger if an unprefixed event handler also exists",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "onwebkitanimationstart event handler should not trigger if an unprefixed listener also exists",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "event types for prefixed and unprefixed animationstart event handlers should be named appropriately",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "webkitAnimationStart event listener should trigger for an animation",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "webkitAnimationStart event listener should not trigger if an unprefixed listener also exists",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "webkitAnimationStart event listener should not trigger if an unprefixed event handler also exists",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "event types for prefixed and unprefixed animationstart event listeners should be named appropriately",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "webkitAnimationStart event listener is case sensitive",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 13,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "dom/events/resources/prefixed-animation-event-tests.js",
+          "status": "LOADED",
+          "url": "resources/prefixed-animation-event-tests.js"
+        }
+      ],
+      "notes": [],
+      "path": "webkit-transition-end-event.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "ontransitionend and onwebkittransitionend are not aliases",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "dispatchEvent of a webkitTransitionEnd event does trigger a prefixed event handler or listener",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "dispatchEvent of a webkitTransitionEnd event does not trigger an unprefixed event handler or listener",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "dispatchEvent of an transitionend event does not trigger a prefixed event handler or listener",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "onwebkittransitionend event handler should trigger for an animation",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "onwebkittransitionend event handler should not trigger if an unprefixed event handler also exists",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "onwebkittransitionend event handler should not trigger if an unprefixed listener also exists",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "event types for prefixed and unprefixed transitionend event handlers should be named appropriately",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "webkitTransitionEnd event listener should trigger for an animation",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "webkitTransitionEnd event listener should not trigger if an unprefixed listener also exists",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "webkitTransitionEnd event listener should not trigger if an unprefixed event handler also exists",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "event types for prefixed and unprefixed transitionend event listeners should be named appropriately",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "webkitTransitionEnd event listener is case sensitive",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "window-composed-path.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "window target has an empty path after dispatch",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "window-event-restored-after-throwing-onerror.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "window.event is restored after a throwing window.onerror handler",
+          "status": "PASS"
+        }
+      ]
+    }
+  ],
+  "filter": null,
+  "harness": "aux-engine/wpt-dom-testharness",
+  "limit": null,
+  "missing_apis": [],
+  "schema": 1,
+  "tests": ".corpora/wpt/dom/events",
+  "totals": {
+    "error": 0,
+    "fail": 48,
+    "files_executed": 95,
+    "files_selected": 95,
+    "files_with_subtests": 95,
+    "pass": 653,
+    "skipped_by_extension": 8,
+    "subtests": 717,
+    "unresolved_unsupported": 16,
+    "unsupported": 16
+  }
+}

@@ -501,6 +501,58 @@ impl Attachment {
         unsafe { page_view::blit(self.view, bytes, extent, damage) };
     }
 
+    /// Calls the view's `setMarkedText:selectedRange:replacementRange:`.
+    pub fn set_marked_text(&self, text: &str) {
+        // SAFETY: `view` is live for `self` and the string is autoreleased for the call.
+        unsafe {
+            if let Some(string) = objc::ns_string(text) {
+                objc::send_text_ranges(
+                    self.view,
+                    objc::set_marked_text(),
+                    string,
+                    objc::NSRange {
+                        location: text.chars().count(),
+                        length: 0,
+                    },
+                    objc::NSRange {
+                        location: objc::NOT_FOUND,
+                        length: 0,
+                    },
+                );
+            }
+        }
+    }
+
+    /// Calls the view's `insertText:replacementRange:`.
+    pub fn insert_text(&self, text: &str) {
+        // SAFETY: as above.
+        unsafe {
+            if let Some(string) = objc::ns_string(text) {
+                objc::send_text_ranges(
+                    self.view,
+                    objc::insert_text(),
+                    string,
+                    objc::NSRange {
+                        location: objc::NOT_FOUND,
+                        length: 0,
+                    },
+                    objc::NSRange {
+                        location: objc::NOT_FOUND,
+                        length: 0,
+                    },
+                );
+            }
+        }
+    }
+
+    /// Sends `cancelOperation:` the way an input method cancels a composition.
+    pub fn cancel_composition(&self) {
+        // SAFETY: `view` is live and implements `doCommandBySelector:`.
+        unsafe {
+            let _: () = objc::send1(self.view, objc::do_command(), objc::sel("cancelOperation:"));
+        }
+    }
+
     /// Re-publishes the accessibility subtree on the view and its ancestors.
     pub fn publish_a11y(&self) {
         // SAFETY: `view` is live for `self` and we are on the AppKit main thread.

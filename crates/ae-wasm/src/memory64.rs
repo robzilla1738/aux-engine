@@ -916,4 +916,170 @@ mod tests {
         ));
         Ok(())
     }
+
+    #[test]
+    fn shared_memory64_atomics_use_64_bit_addresses_and_wait_semantics() -> Result<(), Error> {
+        // Limits flags 0x07: has maximum, shared, 64-bit index type.
+        let shared = memory_section(0x07, 1, Some(2));
+
+        // i64.atomic.store @8 = 42; i64.atomic.rmw.add @8, 5 -> 42; load @8.
+        let atomics = [
+            i64_const(8),
+            i64_const(42),
+            vec![0xFE, 0x18, 0x03, 0x00],
+            i64_const(8),
+            i64_const(5),
+            vec![0xFE, 0x1F, 0x03, 0x00],
+            vec![0x1A],
+            i64_const(8),
+            vec![0xFE, 0x11, 0x03, 0x00],
+        ]
+        .concat();
+        let values = run_i64(shared.clone(), &atomics, None)?;
+        assert_eq!(only_i64(values)?, 47);
+
+        // A 64-bit atomic access traps when its 64-bit effective address is
+        // not naturally aligned.
+        let unaligned = [i64_const(4), vec![0xFE, 0x11, 0x03, 0x00]].concat();
+        match run_i64(shared.clone(), &unaligned, None) {
+            Err(Error::Trap(Trap::UnalignedAtomic)) => {}
+            Err(err) => return Err(err),
+            Ok(_) => return Err(Error::invalid("expected trap")),
+        }
+
+        // memory.atomic.wait64 with a matching value and zero timeout reports
+        // 2 ("timed-out"); a mismatch reports 1 ("not-equal"). Both take an
+        // i64 address followed by an i64 expected value.
+        let wait = |expected: u64, timeout: u64| {
+            [
+                i64_const(0),
+                i64_const(expected),
+                i64_const(timeout),
+                vec![0xFE, 0x02, 0x03, 0x00],
+                vec![0xAD],
+            ]
+            .concat()
+        };
+        let values = run_i64(shared.clone(), &wait(0, 0), None)?;
+        assert_eq!(only_i64(values)?, 2);
+        let values = run_i64(shared.clone(), &wait(1, 0), None)?;
+        assert_eq!(only_i64(values)?, 1);
+
+        // Wait traps on unshared memory64; notify returns zero there without
+        // trapping.
+        let unshared = memory_section(0x05, 1, Some(2));
+        match run_i64(unshared.clone(), &wait(0, 0), None) {
+            Err(Error::Trap(Trap::UnsharedMemory)) => {}
+            Err(err) => return Err(err),
+            Ok(_) => return Err(Error::invalid("expected trap")),
+        }
+        let notify = [
+            i64_const(0),
+            i32_const(1),
+            vec![0xFE, 0x00, 0x02, 0x00],
+            vec![0xAD],
+        ]
+        .concat();
+        let values = run_i64(shared.clone(), &notify, None)?;
+        assert_eq!(only_i64(values)?, 0);
+        let values = run_i64(unshared, &notify, None)?;
+        assert_eq!(only_i64(values)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn host_shared_memory_constructors_link_with_shared_declarations() -> Result<(), Error> {
+        let store = Store::new();
+
+        // 32-bit shared memory linked into a shared importing module.
+        let mut image32 = vec![0u8; 65_536];
+        image32
+            .get_mut(16..20)
+            .ok_or(Error::invalid("image"))?
+            .copy_from_slice(&[1, 2, 3, 4]);
+        let memory32 = store.new_shared_memory(image32, 2)?;
+        let parts32 = vec![
+            section(0x01, &[0x01, 0x60, 0x00, 0x01, 0x7F]),
+            imported_memory_section(0x03, 1, Some(2)),
+            section(0x03, &[0x01, 0x00]),
+            export_run(),
+            code_one(&[i32_const(16), load_i32(0)].concat()),
+        ];
+        let module32 = Module::parse(&wasm(&parts32))?;
+        let values = Instance::instantiate_in_store(
+            &module32,
+            vec![ImportValue::SharedMemory(memory32.clone())],
+            &store,
+        )?
+        .invoke("run", &[])?;
+        assert_eq!(values, [Value::I32(0x0403_0201)]);
+
+        // An unshared declaration rejects a shared memory object.
+        let parts32_unshared = vec![
+            section(0x01, &[0x01, 0x60, 0x00, 0x01, 0x7F]),
+            imported_memory_section(0x01, 1, Some(2)),
+            section(0x03, &[0x01, 0x00]),
+            export_run(),
+            code_one(&[i32_const(16), load_i32(0)].concat()),
+        ];
+        let unshared_module = Module::parse(&wasm(&parts32_unshared))?;
+        assert!(matches!(
+            Instance::instantiate_in_store(
+                &unshared_module,
+                vec![ImportValue::SharedMemory(memory32)],
+                &store
+            ),
+            Err(Error::Link { .. })
+        ));
+
+        // 64-bit shared memory linked into a shared memory64 importing module.
+        let mut image64 = vec![0u8; 65_536];
+        image64
+            .get_mut(16..24)
+            .ok_or(Error::invalid("image"))?
+            .copy_from_slice(&[9, 10, 11, 12, 13, 14, 15, 16]);
+        let memory64 = store.new_shared_memory64(image64, 2)?;
+        let parts64 = vec![
+            section(0x01, &[0x01, 0x60, 0x00, 0x01, 0x7E]),
+            imported_memory_section(0x07, 1, Some(2)),
+            section(0x03, &[0x01, 0x00]),
+            export_run(),
+            code_one(&[i64_const(16), load_i64(0)].concat()),
+        ];
+        let module64 = Module::parse(&wasm(&parts64))?;
+        let values = Instance::instantiate_in_store(
+            &module64,
+            vec![ImportValue::SharedMemory(memory64)],
+            &store,
+        )?
+        .invoke("run", &[])?;
+        assert_eq!(only_i64(values)?, 0x100F_0E0D_0C0B_0A09);
+
+        // Shared constructors validate alignment, page counts, and bounds.
+        assert!(matches!(
+            store.new_shared_memory(vec![0; 100], 1),
+            Err(Error::Invalid { .. })
+        ));
+        assert!(matches!(
+            store.new_shared_memory(vec![0; 65_536], 65_537),
+            Err(Error::Invalid { .. })
+        ));
+        assert!(matches!(
+            store.new_shared_memory(vec![0; 2 * 65_536], 1),
+            Err(Error::Invalid { .. })
+        ));
+        assert!(matches!(
+            store.new_shared_memory64(vec![0; 100], 1),
+            Err(Error::Invalid { .. })
+        ));
+        assert!(matches!(
+            store.new_shared_memory64(vec![0; 65_536], MAX_MEMORY64_PAGES + 1),
+            Err(Error::Invalid { .. })
+        ));
+        assert!(matches!(
+            store.new_shared_memory64(vec![0; 2 * 65_536], 1),
+            Err(Error::Invalid { .. })
+        ));
+        Ok(())
+    }
 }

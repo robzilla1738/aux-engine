@@ -14,6 +14,20 @@ use ae_shell_headless::render::RenderOptions;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+/// The real renderer next to the test binary: these journeys read and type in
+/// the child, so the in-process stub (which answers `"stub"`) is not enough.
+fn launcher() -> ProcessLauncher {
+    let renderer = std::env::current_exe()
+        .ok()
+        .and_then(|exe| {
+            exe.parent()
+                .and_then(std::path::Path::parent)
+                .map(|debug| debug.join("ae-renderer"))
+        })
+        .unwrap_or_else(|| std::path::PathBuf::from("target/debug/ae-renderer"));
+    ProcessLauncher::SandboxedRenderer(renderer)
+}
+
 fn open_test_browser(
     url: &str,
     html: &str,
@@ -22,12 +36,7 @@ fn open_test_browser(
         width: 960,
         height: 720,
     };
-    Ok(InteractiveBrowser::open(
-        surface,
-        ProcessLauncher::UnixSocketWorker,
-        url,
-        html,
-    )?)
+    Ok(InteractiveBrowser::open(surface, launcher(), url, html)?)
 }
 
 fn find_element_slot_by_id(

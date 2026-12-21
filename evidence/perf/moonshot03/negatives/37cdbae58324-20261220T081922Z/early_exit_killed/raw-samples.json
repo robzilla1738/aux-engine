@@ -1,0 +1,141 @@
+{
+  "label": "early_exit_killed",
+  "url": "http://127.0.0.1:58002/tall",
+  "script": "wait_idle 6000\nwait_ms 250\nwait_ms 250\nscroll_down 300\nwait_ms 250\nwait_ms 250\nwait_ms 250\nwait_ms 250\nscreenshot /Volumes/1TB/aux-engine/evidence/perf/moonshot03/negatives/37cdbae58324-20261220T081922Z/early_exit/shots/end.png\nclose\n",
+  "host_pid": 84806,
+  "killed_child": null,
+  "killed_self": 703865208,
+  "killed_at_ms": null,
+  "frames_presented_after_kill": 0,
+  "samples": [
+    {
+      "t_ns": 3388541,
+      "pid": 84806,
+      "ppid": 84586,
+      "rss_kb": 5648,
+      "cpu_s": 0.01,
+      "comm": "/Volumes/1TB/aux-engine/target/debug/ae-shell"
+    },
+    {
+      "t_ns": 154806541,
+      "pid": 84806,
+      "ppid": 84586,
+      "rss_kb": 74480,
+      "cpu_s": 0.09,
+      "comm": "/Volumes/1TB/aux-engine/target/debug/ae-shell"
+    },
+    {
+      "t_ns": 154806541,
+      "pid": 84809,
+      "ppid": 84806,
+      "rss_kb": 46208,
+      "cpu_s": 0.07,
+      "comm": "/Volumes/1TB/aux-engine/target/debug/ae-renderer"
+    },
+    {
+      "t_ns": 154806541,
+      "pid": 84810,
+      "ppid": 84806,
+      "rss_kb": 10656,
+      "cpu_s": 0.01,
+      "comm": "/Volumes/1TB/aux-engine/target/debug/ae-renderer"
+    },
+    {
+      "t_ns": 301317000,
+      "pid": 84806,
+      "ppid": 84586,
+      "rss_kb": 136976,
+      "cpu_s": 0.23,
+      "comm": "/Volumes/1TB/aux-engine/target/debug/ae-shell"
+    },
+    {
+      "t_ns": 301317000,
+      "pid": 84809,
+      "ppid": 84806,
+      "rss_kb": 46512,
+      "cpu_s": 0.07,
+      "comm": "/Volumes/1TB/aux-engine/target/debug/ae-renderer"
+    },
+    {
+      "t_ns": 301317000,
+      "pid": 84810,
+      "ppid": 84806,
+      "rss_kb": 10656,
+      "cpu_s": 0.01,
+      "comm": "/Volumes/1TB/aux-engine/target/debug/ae-renderer"
+    },
+    {
+      "t_ns": 450925750,
+      "pid": 84806,
+      "ppid": 84586,
+      "rss_kb": 154624,
+      "cpu_s": 0.29,
+      "comm": "/Volumes/1TB/aux-engine/target/debug/ae-shell"
+    },
+    {
+      "t_ns": 450925750,
+      "pid": 84809,
+      "ppid": 84806,
+      "rss_kb": 78048,
+      "cpu_s": 0.15,
+      "comm": "/Volumes/1TB/aux-engine/target/debug/ae-renderer"
+    },
+    {
+      "t_ns": 450925750,
+      "pid": 84810,
+      "ppid": 84806,
+      "rss_kb": 71408,
+      "cpu_s": 0.11,
+      "comm": "/Volumes/1TB/aux-engine/target/debug/ae-renderer"
+    },
+    {
+      "t_ns": 604250458,
+      "pid": 84806,
+      "ppid": 84586,
+      "rss_kb": 154496,
+      "cpu_s": 0.32,
+      "comm": "/Volumes/1TB/aux-engine/target/debug/ae-shell"
+    },
+    {
+      "t_ns": 604250458,
+      "pid": 84809,
+      "ppid": 84806,
+      "rss_kb": 78048,
+      "cpu_s": 0.15,
+      "comm": "/Volumes/1TB/aux-engine/target/debug/ae-renderer"
+    },
+    {
+      "t_ns": 604250458,
+      "pid": 84810,
+      "ppid": 84806,
+      "rss_kb": 78608,
+      "cpu_s": 0.15,
+      "comm": "/Volumes/1TB/aux-engine/target/debug/ae-renderer"
+    }
+  ],
+  "children": [
+    {
+      "t_ns": 604250458,
+      "pid": 84809,
+      "ppid": 84806,
+      "rss_kb": 78048,
+      "cpu_s": 0.15,
+      "comm": "/Volumes/1TB/aux-engine/target/debug/ae-renderer"
+    },
+    {
+      "t_ns": 604250458,
+      "pid": 84810,
+      "ppid": 84806,
+      "rss_kb": 78608,
+      "cpu_s": 0.15,
+      "comm": "/Volumes/1TB/aux-engine/target/debug/ae-renderer"
+    }
+  ],
+  "receipt": {},
+  "steps": [],
+  "stdout": "",
+  "stderr": "2026-12-20 02:19:34.306 ae-shell[84806:35439328] _LSModifyNotification(result->notificationID, keyCount, codesToSet, 0, NULL, NULL, NULL) returned error -50 on line 282 in NotificationTracker *createTrackerForMask(KeyMask, id, CFTypeRef)\nshm ftruncate: Os { code: 60, kind: TimedOut, message: \"Operation timed out\" }\n",
+  "exit_code": -9,
+  "timed_out": false,
+  "wall_ms": 717.441625
+}

@@ -74,6 +74,8 @@ pub(crate) enum JourneyStep {
     OpenTab(String),
     /// Closes the active tab.
     CloseTab,
+    CrashChild,
+    AssertCrashed,
     /// Resizes the window to the given point size through the resize handler.
     Resize(u32, u32),
     /// Suspends and re-attaches the active surface `n` times.
@@ -160,6 +162,8 @@ pub(crate) fn parse_script(input: &str) -> Result<Vec<JourneyStep>, String> {
                 JourneyStep::OpenTab(rest.to_owned())
             }
             "close_tab" => JourneyStep::CloseTab,
+            "crash_child" => JourneyStep::CrashChild,
+            "assert_crashed" => JourneyStep::AssertCrashed,
             "resize" => {
                 let mut parts = rest.split_whitespace();
                 let width = parts

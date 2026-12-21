@@ -1,0 +1,9 @@
+wait_idle 6000
+wait_ms 1500
+scroll_down 300
+wait_ms 400
+scroll_down 300
+wait_ms 400
+scroll_down 300
+wait_ms 400
+close

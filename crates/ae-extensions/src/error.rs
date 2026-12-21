@@ -5,7 +5,7 @@ use std::fmt;
 use ae_js_vm::VmError;
 
 /// A rule, script, or host operation was rejected.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExtensionError {
     /// The extension id was empty, too long, or not `[A-Za-z0-9_-]`.
     InvalidId,
@@ -25,6 +25,12 @@ pub enum ExtensionError {
     UrlTooLarge,
     /// A blocking listener returned something other than cancel, continue, or redirect.
     UnknownDecision,
+    /// A content script declaration is empty, oversized, or has no match.
+    InvalidContentScript,
+    /// Two content script ids collide within one extension.
+    DuplicateContentScript,
+    /// The extension manifest is malformed or unsupported.
+    InvalidManifest,
     /// The isolated realm rejected the script.
     Vm(VmError),
 }
@@ -43,6 +49,9 @@ impl fmt::Display for ExtensionError {
             Self::UnknownDecision => {
                 formatter.write_str("blocking listener returned an unknown decision")
             }
+            Self::InvalidContentScript => formatter.write_str("invalid content script"),
+            Self::DuplicateContentScript => formatter.write_str("duplicate content script id"),
+            Self::InvalidManifest => formatter.write_str("invalid extension manifest"),
             Self::Vm(err) => write!(formatter, "extension script failed: {err}"),
         }
     }
@@ -60,7 +69,10 @@ impl std::error::Error for ExtensionError {
             | Self::DuplicateRule
             | Self::ScriptTooLarge
             | Self::UrlTooLarge
-            | Self::UnknownDecision => None,
+            | Self::UnknownDecision
+            | Self::InvalidContentScript
+            | Self::DuplicateContentScript
+            | Self::InvalidManifest => None,
         }
     }
 }

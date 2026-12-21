@@ -1,0 +1,7 @@
+wait_idle 6000
+wait_ms 400
+screenshot /Volumes/1TB/aux-engine/evidence/perf/moonshot03/negatives/37cdbae58324-20261220T081922Z/ignored_input/shots/a.png
+scroll_down 400
+wait_ms 250
+screenshot /Volumes/1TB/aux-engine/evidence/perf/moonshot03/negatives/37cdbae58324-20261220T081922Z/ignored_input/shots/b.png
+close

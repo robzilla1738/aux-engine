@@ -578,6 +578,15 @@ impl<'gc> Interp<'gc> {
         self.dom_attr_detach(cell, value)
     }
 
+    /// Whether the receiver is a `ProcessingInstruction`.
+    ///
+    /// Spec: WICG declarative-partial-updates — a processing instruction has the
+    /// `Element` attribute family but no namespaced attributes and no `Attr`
+    /// wrappers, so the snapshot helpers do not apply to it.
+    fn dom_is_processing_instruction(&mut self, handle: u64) -> Result<bool, Fail<'gc>> {
+        Ok(self.dom_host_call(|host| host.node_type(handle))? == 7)
+    }
+
     /// Every attribute of `element` with its current value.
     fn dom_attribute_values(
         &mut self,
@@ -606,6 +615,9 @@ impl<'gc> Interp<'gc> {
         element: u64,
         name: &str,
     ) -> Result<(), Fail<'gc>> {
+        if self.dom_is_processing_instruction(element)? {
+            return self.dom_host_call(|host| host.remove_attribute(element, name));
+        }
         let before = self.dom_attribute_values(element)?;
         self.dom_host_call(|host| host.remove_attribute(element, name))?;
         let after = self.dom_host_call(|host| host.attribute_names_ns(element))?;
@@ -628,6 +640,10 @@ impl<'gc> Interp<'gc> {
         namespace: Option<&str>,
         local_name: &str,
     ) -> Result<(), Fail<'gc>> {
+        if self.dom_is_processing_instruction(element)? {
+            return self
+                .dom_host_call(|host| host.remove_attribute_ns(element, namespace, local_name));
+        }
         let before = self.dom_attribute_values(element)?;
         self.dom_host_call(|host| host.remove_attribute_ns(element, namespace, local_name))?;
         for (attribute, value) in before {

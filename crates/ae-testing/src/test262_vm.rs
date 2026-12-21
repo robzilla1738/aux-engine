@@ -943,10 +943,10 @@ impl AeJsVmTest262Executor {
                 outcome: Err(err),
             };
         }
-        if case.metadata.flags.contains("module") || case.metadata.flags.contains("async") {
+        if case.metadata.flags.contains("module") {
             return unavailable(
                 tier,
-                "module and async execution need a separate driver",
+                "module tests need module evaluation, which a compiled script region cannot run",
                 None,
             );
         }
@@ -1077,24 +1077,43 @@ impl AeJsVmTest262Executor {
                 )
             }
             Test262Tier::Tier3PeakOptimizingCompiler => {
-                return Self::guarded_tier3_variant(&mut realm, &source, strict);
+                return Self::guarded_tier3_variant(&mut realm, case, &source, strict);
             }
             Test262Tier::Tier0Interpreter => {
                 return unavailable(tier, "interpreter has no compiled variant", None);
             }
         };
+        let completion = Self::variant_completion(&mut realm, case, completion);
         Self::finish_guarded_run(strict, completion, completed, osr, regions, refusals)
+    }
+
+    /// Maps one compiled evaluation to a completion.
+    ///
+    /// An async case never completes through its `return` value: it calls
+    /// `$DONE`, `doneprintHandle.js` prints, and
+    /// [`async_completion_from_vm`] reads the recorded output once the
+    /// microtask queue drains. A compiled variant evaluates the same source in
+    /// the same realm, so it takes exactly the Tier 0 mapping.
+    fn variant_completion(
+        realm: &mut Realm,
+        case: &Test262Case,
+        completion: Result<ae_js_vm::EvalOutcome, ae_js_vm::VmError>,
+    ) -> Result<JsCompletion, Test262ExecutionError> {
+        if case.metadata.flags.contains("async") {
+            async_completion_from_vm(realm, completion)
+        } else {
+            completion_from_vm(completion)
+        }
     }
 
     fn finish_guarded_run(
         strict: bool,
-        completion: Result<ae_js_vm::EvalOutcome, ae_js_vm::VmError>,
+        outcome: Result<JsCompletion, Test262ExecutionError>,
         completed: u32,
         osr: Option<Test262OsrObservation>,
         regions: Vec<Test262RegionTrace>,
         refusals: Vec<Test262FunctionRefusalTrace>,
     ) -> Test262TierRun {
-        let outcome = completion_from_vm(completion);
         let baseline = if outcome.is_err() {
             Test262BaselineState::Unreported
         } else if completed > 0 {
@@ -1126,7 +1145,12 @@ impl AeJsVmTest262Executor {
         }
     }
 
-    fn guarded_tier3_variant(realm: &mut Realm, source: &str, strict: bool) -> Test262TierRun {
+    fn guarded_tier3_variant(
+        realm: &mut Realm,
+        case: &Test262Case,
+        source: &str,
+        strict: bool,
+    ) -> Test262TierRun {
         let tier = Test262Tier::Tier3PeakOptimizingCompiler;
         realm.set_loop_compiler_for_new_scripts(Box::new(PeakLoopCompiler));
         let _ = realm.take_osr_report();
@@ -1152,9 +1176,10 @@ impl AeJsVmTest262Executor {
                 };
                 return unavailable_with_variants(tier, reason, Some(observation), vec![trace]);
             }
+            let outcome = Self::variant_completion(realm, case, result);
             return Self::finish_guarded_run(
                 strict,
-                result,
+                outcome,
                 0,
                 Some(observation),
                 Vec::new(),
@@ -1168,9 +1193,10 @@ impl AeJsVmTest262Executor {
             Tier1Options::default(),
         );
         let osr = Some(osr_observation(&realm.take_osr_report()));
+        let outcome = Self::variant_completion(realm, case, run.outcome);
         Self::finish_guarded_run(
             strict,
-            run.outcome,
+            outcome,
             run.completed,
             osr,
             region_traces_from(&run.regions),
@@ -1212,11 +1238,6 @@ impl AeJsVmTest262Executor {
         if case.metadata.flags.contains("module") {
             return tier1_unavailable(
                 "module tests need module evaluation, which the baseline leaf cannot run",
-            );
-        }
-        if case.metadata.flags.contains("async") {
-            return tier1_unavailable(
-                "async tests need the event loop, which the baseline leaf cannot run",
             );
         }
         if let Some(reason) = unavailable_capability(case) {
@@ -3068,31 +3089,36 @@ assert.sameValue(eval('1 + 2'), 3);
     }
 
     #[test]
-    fn tier1_reports_module_and_async_cases_as_unavailable()
+    fn tier1_reports_module_cases_as_unavailable_but_runs_async()
     -> Result<(), Box<dyn std::error::Error>> {
         let fixture = Fixture::new("tier1-unavailable")?;
         let executor = fixture.executor()?;
-        for (name, source) in [
-            (
-                "module",
-                "/*---\ndescription: module\nflags: [module]\n---*/\nexport var x = 1;\n",
+        // A module needs module evaluation, which a compiled script region
+        // cannot run: the tier has no cell at all.
+        let module = case_with_id(
+            "language/module.js",
+            "/*---\ndescription: module\nflags: [module]\n---*/\nexport var x = 1;\n",
+        )?;
+        let run = executor.execute_detailed(Test262Tier::Tier1BaselineJit, &module);
+        assert_eq!(run.baseline, Test262BaselineState::Unavailable);
+        assert!(
+            matches!(
+                &run.outcome,
+                Err(error) if error.message.contains("tier1-baseline-jit unavailable")
             ),
-            (
-                "async",
-                "/*---\ndescription: async\nflags: [async]\n---*/\n$DONE();\n",
-            ),
-        ] {
-            let test = case_with_id(&format!("language/{name}.js"), source)?;
-            let run = executor.execute_detailed(Test262Tier::Tier1BaselineJit, &test);
-            assert_eq!(run.baseline, Test262BaselineState::Unavailable, "{name}");
-            assert!(
-                matches!(
-                    &run.outcome,
-                    Err(error) if error.message.contains("tier1-baseline-jit unavailable")
-                ),
-                "{name}"
-            );
-        }
+            "{:?}",
+            run.outcome
+        );
+        // An async case is evaluated like any other script and completes
+        // through `$DONE`, so the tier is consulted; `$DONE()` alone leaves no
+        // compiled entry, which is a deopt rather than an absent tier.
+        let asynchronous = case_with_id(
+            "language/async.js",
+            "/*---\ndescription: async\nflags: [async]\n---*/\n$DONE();\n",
+        )?;
+        let run = executor.execute_detailed(Test262Tier::Tier1BaselineJit, &asynchronous);
+        assert_ne!(run.baseline, Test262BaselineState::Unavailable);
+        assert!(run.outcome.is_ok(), "{:?}", run.outcome);
         Ok(())
     }
 

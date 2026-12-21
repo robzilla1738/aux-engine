@@ -1,0 +1,64 @@
+{
+  "directories": {
+    ".": {
+      "error": 0,
+      "fail": 0,
+      "files": 1,
+      "pass": 1,
+      "subtests": 1,
+      "unsupported": 0
+    }
+  },
+  "files": [
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "reflection-overridden-methods.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "<unnamed test>",
+          "status": "PASS"
+        }
+      ]
+    }
+  ],
+  "filter": null,
+  "harness": "aux-engine/wpt-dom-testharness",
+  "limit": null,
+  "missing_apis": [],
+  "schema": 1,
+  "tests": ".corpora/wpt/html/dom/reflection-overridden-methods.html",
+  "totals": {
+    "error": 0,
+    "fail": 0,
+    "files_executed": 1,
+    "files_selected": 1,
+    "files_with_subtests": 1,
+    "pass": 1,
+    "skipped_by_extension": 0,
+    "subtests": 1,
+    "unresolved_unsupported": 0,
+    "unsupported": 0
+  }
+}

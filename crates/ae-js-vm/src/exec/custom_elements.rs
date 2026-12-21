@@ -64,6 +64,8 @@ use crate::value;
 
 /// Element node type (WHATWG DOM §4.4).
 const NODE_TYPE_ELEMENT: u16 = 1;
+/// `Node.PROCESSING_INSTRUCTION_NODE` (WHATWG DOM §4.4).
+const NODE_TYPE_PROCESSING_INSTRUCTION: u16 = 7;
 /// Document node type (WHATWG DOM §4.4).
 const NODE_TYPE_DOCUMENT: u16 = 9;
 
@@ -541,8 +543,28 @@ impl<'gc> Interp<'gc> {
             let this = vm.root_native(this);
             let value_arg = vm.root_native(value);
             let handle = vm.dom_handle(this.get(vm))?;
+            if vm.dom_host_call(|host| host.node_type(handle))? == NODE_TYPE_PROCESSING_INSTRUCTION
+                && crate::exec::dom::value_has_unpaired_surrogate(vm, name)?
+            {
+                return Err(vm.dom_exception(
+                    "InvalidCharacterError",
+                    "the name contains an unpaired surrogate",
+                ));
+            }
             let name = vm.to_string(name)?;
-            let value = vm.to_string(value_arg.get(vm))?;
+            // A processing instruction's pseudo-attribute value must be XML
+            // `Char`, and the host stores UTF-8, so an unpaired surrogate has to
+            // be rejected before `to_string` would replace it.
+            let value_val = value_arg.get(vm);
+            if vm.dom_host_call(|host| host.node_type(handle))? == NODE_TYPE_PROCESSING_INSTRUCTION
+                && crate::exec::dom::value_has_unpaired_surrogate(vm, value_val)?
+            {
+                return Err(vm.dom_exception(
+                    "InvalidCharacterError",
+                    "the value contains an unpaired surrogate",
+                ));
+            }
+            let value = vm.to_string(value_val)?;
             let old = vm.dom_host_call(|host| host.get_attribute(handle, &name))?;
             let name_raw = vm.new_string(&name)?;
             let name_value = vm.root_native(name_raw);
@@ -708,7 +730,13 @@ impl<'gc> Interp<'gc> {
     /// The element brand check used by the reflection setters.
     fn dom_element_handle_checked(&mut self, this: Val<'gc>) -> Result<u64, Fail<'gc>> {
         let handle = self.dom_handle(this)?;
-        if self.dom_host_call(|host| host.node_type(handle))? != NODE_TYPE_ELEMENT {
+        // WICG declarative-partial-updates gives `ProcessingInstruction` the
+        // attribute family too; a processing instruction is never a custom
+        // element, so the reaction lookups below simply find nothing.
+        if !matches!(
+            self.dom_host_call(|host| host.node_type(handle))?,
+            NODE_TYPE_ELEMENT | NODE_TYPE_PROCESSING_INSTRUCTION
+        ) {
             return Err(self.type_error("Illegal invocation"));
         }
         Ok(handle)

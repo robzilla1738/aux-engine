@@ -1,0 +1,344 @@
+{
+  "directories": {
+    ".": {
+      "error": 0,
+      "fail": 0,
+      "files": 6,
+      "pass": 35,
+      "subtests": 37,
+      "unsupported": 2
+    }
+  },
+  "files": [
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 2,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [],
+      "path": "AbortSignal.any.js",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "the AbortSignal.abort() static returns an already aborted signal",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "signal returned by AbortSignal.abort() should not fire abort event",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 14,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 0,
+          "path": "dom/abort/resources/abort-signal-any-tests.js",
+          "status": "LOADED",
+          "url": "./resources/abort-signal-any-tests.js"
+        }
+      ],
+      "notes": [],
+      "path": "abort-signal-any.any.js",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "AbortSignal.any() works with an empty array of signals",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "AbortSignal.any() follows a single signal (using AbortController)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "AbortSignal.any() follows multiple signals (using AbortController)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "AbortSignal.any() returns an aborted signal if passed an aborted signal (using AbortController)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "AbortSignal.any() can be passed the same signal more than once (using AbortController)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "AbortSignal.any() uses the first instance of a duplicate signal (using AbortController)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "AbortSignal.any() signals are composable (using AbortController)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "AbortSignal.any() works with signals returned by AbortSignal.timeout() (using AbortController)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "AbortSignal.any() works with intermediate signals (using AbortController)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Abort events for AbortSignal.any() signals fire in the right order (using AbortController)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Dependent signals for AbortSignal.any() are marked aborted before abort events fire (using AbortController)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Dependent signals for AbortSignal.any() are aborted correctly for reentrant aborts (using AbortController)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Dependent signals for AbortSignal.any() should use the same DOMException instance from the already aborted source signal (using AbortController)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Dependent signals for AbortSignal.any() should use the same DOMException instance from the source signal being aborted later (using AbortController)",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 1
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "abort-signal-timeout.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined (reading 'AbortSignal')",
+          "name": "Signal returned by AbortSignal.timeout() is not aborted after frame detach",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 16,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [],
+      "path": "event.any.js",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "AbortController abort() should fire event synchronously",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "controller.signal should always return the same object",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "controller.abort() should do nothing the second time it is called",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "event handler should not be called if added after controller.abort()",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "the abort event should have the right properties",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "AbortController abort(reason) should set signal.reason",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "aborting AbortController without reason creates an \"AbortError\" DOMException",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "AbortController abort(undefined) creates an \"AbortError\" DOMException",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "AbortController abort(null) should set signal.reason",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "static aborting signal should have right properties",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "static aborting signal with reason should set signal.reason",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "throwIfAborted() should throw abort.reason if signal aborted",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "throwIfAborted() should throw primitive abort.reason if signal aborted",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "throwIfAborted() should not throw if signal not aborted",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "AbortSignal.reason returns the same DOMException",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "AbortController.signal.reason returns the same DOMException",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 1
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "reason-constructor.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined (reading 'AbortSignal')",
+          "name": "AbortSignal.reason.constructor should be from iframe",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 3,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [],
+      "path": "timeout.any.js",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "AbortSignal.timeout() returns a non-aborted signal",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Signal returned by AbortSignal.timeout() times out",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "AbortSignal timeouts fire in order",
+          "status": "PASS"
+        }
+      ]
+    }
+  ],
+  "filter": null,
+  "harness": "aux-engine/wpt-dom-testharness",
+  "limit": null,
+  "missing_apis": [],
+  "schema": 1,
+  "tests": ".corpora/wpt/dom/abort",
+  "totals": {
+    "error": 0,
+    "fail": 0,
+    "files_executed": 6,
+    "files_selected": 6,
+    "files_with_subtests": 6,
+    "pass": 35,
+    "skipped_by_extension": 1,
+    "subtests": 37,
+    "unresolved_unsupported": 2,
+    "unsupported": 2
+  }
+}

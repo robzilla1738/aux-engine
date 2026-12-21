@@ -99,7 +99,10 @@ class PidSample:
 
 def ps_sample(pid: int, t_ns: int) -> PidSample | None:
     done = subprocess.run(
-        ["ps", "-o", "pid=,ppid=,rss=,cputime=,comm=", "-p", str(pid)],
+        # `comm` is truncated to 16 characters on macOS, which cuts the binary
+        # name off a deep `/Volumes/.../ae-renderer` path; the full argv keeps
+        # the child identifiable.
+        ["ps", "-ww", "-o", "pid=,ppid=,rss=,cputime=,comm=", "-p", str(pid)],
         capture_output=True, text=True, check=False,
     )
     line = done.stdout.strip()
@@ -118,15 +121,24 @@ def ps_sample(pid: int, t_ns: int) -> PidSample | None:
 
 
 def children_of(pid: int, t_ns: int) -> list[PidSample]:
+    # `pgrep -P` needs sysmond, which an incomplete login session can lack, so
+    # the whole table is filtered by parent instead.
     done = subprocess.run(
-        ["pgrep", "-P", str(pid)], capture_output=True, text=True, check=False
+        ["ps", "-axwwo", "pid=,ppid=,rss=,cputime=,args="],
+        capture_output=True, text=True, check=False,
     )
     out = []
-    for raw in done.stdout.split():
-        if raw.isdigit():
-            sample = ps_sample(int(raw), t_ns)
-            if sample is not None:
-                out.append(sample)
+    for line in done.stdout.splitlines():
+        parts = line.split(None, 4)
+        if len(parts) < 5 or parts[1] != str(pid):
+            continue
+        try:
+            out.append(PidSample(
+                t_ns=t_ns, pid=int(parts[0]), ppid=int(parts[1]),
+                rss_kb=int(parts[2]), cpu_s=parse_cputime(parts[3]), comm=parts[4],
+            ))
+        except ValueError:
+            continue
     return out
 
 
@@ -179,6 +191,9 @@ def translate(event: dict[str, Any]) -> list[tuple[int, str, dict[str, Any]]]:
         if outcome == "full":
             fields["damage"] = {"x": 0, "y": 0, "w": VIEWPORT[0], "h": VIEWPORT[1]}
         return [(t_ns, "frame_presented", fields)]
+    if kind == "frame_rejected":
+        return [(t_ns, "frame_rejected", {**base, "frame": event.get("frame"),
+                                          "why_stale": event.get("why_stale")})]
     if kind == "input_pointer":
         action = event.get("action", "")
         if action == "up":
@@ -188,9 +203,11 @@ def translate(event: dict[str, Any]) -> list[tuple[int, str, dict[str, Any]]]:
         return [(t_ns, "input", {"input_kind": mapped,
                                  "region": event.get("region", "page"),
                                  "view": "view-1.1"})]
-    if kind == "input_key":
-        return [(t_ns, "input", {"input_kind": "key",
-                                 "region": event.get("region", "page"),
+    if kind in ("input_key", "input_ime"):
+        # Keys carry the focus target, not a `region`; chrome focus is UI input.
+        focus = event.get("focus", "page")
+        region = "ui" if focus in ("omnibox", "find_bar") else "page"
+        return [(t_ns, "input", {"input_kind": "key", "region": region,
                                  "view": "view-1.1"})]
     if kind == "nav_commit":
         return [(t_ns, "nav_committed", {**base, "status": 200,
@@ -263,19 +280,26 @@ def run_once(
             err_chunks.append(line)
 
     def tail_trace() -> None:
-        """Stamps an arrival clock on every new host trace line."""
-        offset = 0
+        """Stamps an arrival clock on every new host or kernel trace line.
+
+        The kernel writes a sibling file (two append writers on one file
+        interleave partial lines); both streams are read here.
+        """
+        kernel_trace = trace1.with_name(trace1.name.replace(".jsonl", ".kernel.jsonl"))
+        sources = [trace1, kernel_trace]
+        offsets = {path: 0 for path in sources}
         while not done.is_set():
-            try:
-                size = trace1.stat().st_size
-            except OSError:
-                time.sleep(0.002)
-                continue
-            if size > offset:
-                with trace1.open("rb") as handle:
-                    handle.seek(offset)
+            for path in sources:
+                try:
+                    size = path.stat().st_size
+                except OSError:
+                    continue
+                if size <= offsets[path]:
+                    continue
+                with path.open("rb") as handle:
+                    handle.seek(offsets[path])
                     blob = handle.read()
-                offset += len(blob)
+                offsets[path] = offsets[path] + len(blob)
                 arrived = mono_ns() - origin
                 for raw in blob.decode("utf-8", "replace").splitlines():
                     if not raw.strip():
@@ -293,8 +317,7 @@ def run_once(
                     if event.get("kind") == "frame_present" and (event.get("pixels_uploaded") or 0) > 0:
                         if result.spawn_to_first_present_ms is None:
                             result.spawn_to_first_present_ms = arrived / 1e6
-            time.sleep(0.002)
-            time.sleep(0.002)
+            time.sleep(0.004)
 
     def sample() -> None:
         """Samples the parent and every child at a fixed cadence."""
@@ -311,11 +334,32 @@ def run_once(
     def killer() -> None:
         if kill_child_after_ms is not None:
             time.sleep(kill_child_after_ms / 1000.0)
-            kids = [c for c in children_of(proc.pid, mono_ns() - origin) if "ae-renderer" in c.comm]
+            # Cold start can outrun the deadline; give the renderer tree a
+            # couple of seconds to exist before declaring nothing to kill.
+            kids: list[PidSample] = []
+            for _ in range(20):
+                kids = [c for c in children_of(proc.pid, mono_ns() - origin)
+                        if "ae-renderer" in c.comm]
+                if kids:
+                    break
+                time.sleep(0.1)
             if kids:
-                target = kids[0]
+                # A warm spare is idle. Kill the child that is actually doing
+                # page work: compare two samples and take the CPU delta, with
+                # the newest pid as the fallback (the spare is spawned first).
+                before = {c.pid: c.cpu_s for c in kids}
+                time.sleep(0.2)
+                later = [c for c in children_of(proc.pid, mono_ns() - origin)
+                         if "ae-renderer" in c.comm]
+                if later:
+                    target = max(later, key=lambda c: (c.cpu_s - before.get(c.pid, 0.0), c.pid))
+                else:
+                    target = max(kids, key=lambda c: c.pid)
                 result.killed_at_ns = mono_ns() - origin
-                os.kill(target.pid, signal.SIGKILL)
+                # The spare has no page; killing both guarantees the working
+                # renderer is among them, and one death is all a test needs.
+                for child in kids:
+                    os.kill(child.pid, signal.SIGKILL)
                 result.killed_child = target.pid
         if kill_self_after_ms is not None:
             time.sleep(kill_self_after_ms / 1000.0)

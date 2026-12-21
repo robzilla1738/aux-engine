@@ -36,7 +36,9 @@ impl Document {
                 continue;
             }
             let index = self.must(candidate)?;
-            if self.columns.kind[index] == NodeKind::Text {
+            // Spec: WHATWG DOM §4.4 step 2 — only exclusive `Text` nodes merge; a
+            // `CDATASection` is a separate node type and keeps its identity.
+            if self.columns.kind[index] == NodeKind::Text && !self.is_cdata(index) {
                 text_nodes.push(candidate);
             }
         }
@@ -56,7 +58,7 @@ impl Document {
             let mut cursor = self.next_sibling(text)?;
             while let Some(current) = cursor {
                 let index = self.must(current)?;
-                if self.columns.kind[index] != NodeKind::Text {
+                if self.columns.kind[index] != NodeKind::Text || self.is_cdata(index) {
                     break;
                 }
                 merged.push_str(self.character_data(current)?);

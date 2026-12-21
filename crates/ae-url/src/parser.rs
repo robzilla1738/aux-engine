@@ -383,11 +383,13 @@ impl Url {
     }
 
     /// Returns parsed `URLSearchParams` from the current query.
+    ///
+    /// Spec: WHATWG URL §6.2 (`URL.searchParams` getter).
     #[must_use]
     pub fn search_params(&self) -> UrlSearchParams {
         self.query
             .as_deref()
-            .map_or_else(UrlSearchParams::new, UrlSearchParams::parse)
+            .map_or_else(UrlSearchParams::new, UrlSearchParams::parse_query)
     }
 
     /// Returns the raw fragment without `#`, if present.

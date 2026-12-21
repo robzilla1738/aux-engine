@@ -153,6 +153,10 @@ pub(crate) struct Columns {
     pub(crate) prefix: Vec<Option<String>>,
     pub(crate) local_name: Vec<Option<String>>,
     pub(crate) text: Vec<Option<String>>,
+    /// Whether a `Text` row is really a `CDATASection` (WHATWG DOM §4.11). The
+    /// node kind stays `Text` because every character-data rule applies unchanged;
+    /// only `nodeType`, `nodeName`, equality, cloning, and XML serialization differ.
+    pub(crate) cdata: Vec<bool>,
     pub(crate) comment: Vec<Option<String>>,
     pub(crate) doctype: Vec<Option<DocumentTypeData>>,
     pub(crate) attr_start: Vec<u32>,
@@ -180,6 +184,7 @@ impl Columns {
             prefix: Vec::new(),
             local_name: Vec::new(),
             text: Vec::new(),
+            cdata: Vec::new(),
             comment: Vec::new(),
             doctype: Vec::new(),
             attr_start: Vec::new(),
@@ -213,6 +218,7 @@ impl Columns {
         self.prefix.extend(std::iter::repeat_n(None, extra));
         self.local_name.extend(std::iter::repeat_n(None, extra));
         self.text.extend(std::iter::repeat_n(None, extra));
+        self.cdata.extend(std::iter::repeat_n(false, extra));
         self.comment.extend(std::iter::repeat_n(None, extra));
         self.doctype.extend(std::iter::repeat_n(None, extra));
         self.attr_start.extend(std::iter::repeat_n(0, extra));
@@ -253,6 +259,11 @@ pub struct Document {
     slots: Arc<Mutex<SlotAllocator>>,
     heap: GcHeap,
     pub(crate) quirks_mode: ae_html::QuirksMode,
+    /// The document's content type. Only the two HTML types (`text/html` and
+    /// `application/xhtml+xml`) allow `createCDATASection` to succeed.
+    ///
+    /// Spec: WHATWG DOM §4.5 (`contentType`), §4.11 (`createCDATASection`).
+    content_type: String,
     /// The document's URL. Embedder state: this crate has no browsing context.
     url: Option<ae_url::Url>,
     pub(crate) columns: Columns,
@@ -756,6 +767,30 @@ impl Document {
         self.quirks_mode == ae_html::QuirksMode::Quirks
     }
 
+    /// The document's content type.
+    ///
+    /// Spec: WHATWG DOM §4.5 (`Document.contentType`).
+    #[must_use]
+    pub fn content_type(&self) -> &str {
+        &self.content_type
+    }
+
+    /// Records the document's content type. The embedder sets it once, at creation.
+    ///
+    /// Spec: WHATWG DOM §4.5.
+    pub fn set_content_type(&mut self, content_type: &str) {
+        self.content_type.clear();
+        self.content_type.push_str(content_type);
+    }
+
+    /// Whether the document is an HTML document, which `createCDATASection` rejects.
+    ///
+    /// Spec: WHATWG HTML §3.1 defines an HTML document by the `text/html` content
+    /// type alone; an XHTML document is an XML document and allows CDATA sections.
+    fn is_html_document(&self) -> bool {
+        self.content_type == "text/html"
+    }
+
     /// Document backed by the small embedder cage.
     ///
     /// # Errors
@@ -784,6 +819,7 @@ impl Document {
             slots,
             heap,
             quirks_mode: ae_html::QuirksMode::NoQuirks,
+            content_type: "text/html".to_owned(),
             url: None,
             columns: Columns::new(),
             attrs: Vec::new(),
@@ -1086,6 +1122,44 @@ impl Document {
         Ok(slot)
     }
 
+    /// Creates a `CDATASection` node.
+    ///
+    /// Spec: WHATWG DOM §4.11 `Document.createCDATASection(data)`: an HTML
+    /// document throws `NotSupportedError`, and data containing `"]]>"` throws
+    /// `InvalidCharacterError` because the section markers would end early. The
+    /// data itself is otherwise stored verbatim (it is a `Text` subclass).
+    ///
+    /// # Errors
+    /// Returns [`DomError::NotSupported`] for an HTML document,
+    /// [`DomError::InvalidCharacter`] when `data` contains `"]]>"`, or a table
+    /// allocation error.
+    pub fn create_cdata_section(&mut self, data: &str) -> Result<NodeSlot, DomError> {
+        if self.is_html_document() {
+            return Err(DomError::NotSupported);
+        }
+        if data.contains("]]>") {
+            return Err(DomError::InvalidCharacter);
+        }
+        self.create_cdata_section_raw(data)
+    }
+
+    /// Creates a `CDATASection` row regardless of the document's type.
+    ///
+    /// Cloning, importing, and parsing into an HTML document must keep a CDATA
+    /// section, which the HTML-document check in
+    /// [`Self::create_cdata_section`] would otherwise reject.
+    fn create_cdata_section_raw(&mut self, data: &str) -> Result<NodeSlot, DomError> {
+        let slot = self.create_text(data)?;
+        let index = self.must(slot)?;
+        self.columns.cdata[index] = true;
+        Ok(slot)
+    }
+
+    /// Whether the row is a `CDATASection` rather than a plain `Text` node.
+    pub(crate) fn is_cdata(&self, index: usize) -> bool {
+        self.columns.cdata.get(index).copied().unwrap_or(false)
+    }
+
     /// Creates an empty document fragment.
     ///
     /// Spec: WHATWG DOM `createDocumentFragment`.
@@ -1233,6 +1307,57 @@ impl Document {
         self.character_data_at(index)
     }
 
+    /// `Text.wholeText` (WHATWG DOM §4.11): the data of this node and of every
+    /// logically adjacent exclusive `Text` sibling, in tree order.
+    ///
+    /// Spec: WHATWG DOM §4.11 — a `CDATASection` receiver contributes its own data
+    /// but the walk stops at a neighbouring `CDATASection`, which is not a `Text`
+    /// node.
+    ///
+    /// # Errors
+    /// Returns [`DomError::TypeMismatch`] when `node` is not text, or
+    /// [`DomError::InvalidNode`] for a stale slot.
+    pub fn whole_text(&self, node: NodeSlot) -> Result<String, DomError> {
+        let index = self.must(node)?;
+        if self.columns.kind[index] != NodeKind::Text {
+            return Err(DomError::TypeMismatch);
+        }
+        let mut text = String::new();
+        let mut previous = Vec::new();
+        let mut cursor = self.columns.previous[index];
+        while let Some(slot) = cursor {
+            let cursor_index = self.must(slot)?;
+            if !self.is_exclusive_text(cursor_index) {
+                break;
+            }
+            previous.push(slot);
+            cursor = self.columns.previous[cursor_index];
+        }
+        for slot in previous.into_iter().rev() {
+            text.push_str(self.character_data(slot)?);
+        }
+        text.push_str(self.character_data(node)?);
+        let mut cursor = self.columns.next[index];
+        while let Some(slot) = cursor {
+            let cursor_index = self.must(slot)?;
+            if !self.is_exclusive_text(cursor_index) {
+                break;
+            }
+            text.push_str(self.character_data(slot)?);
+            cursor = self.columns.next[cursor_index];
+        }
+        Ok(text)
+    }
+
+    /// Whether the row is an exclusive `Text` node (not a `CDATASection`), the
+    /// unit of `normalize()` and `wholeText`.
+    ///
+    /// Spec: WHATWG DOM §4.4 "exclusive Text node".
+    #[must_use]
+    pub(crate) fn is_exclusive_text(&self, index: usize) -> bool {
+        self.columns.kind.get(index) == Some(&NodeKind::Text) && !self.is_cdata(index)
+    }
+
     /// Document type name.
     ///
     /// Spec: WHATWG DOM §4.6, `DocumentType.name`.
@@ -1306,6 +1431,7 @@ impl Document {
         let index = self.must(node)?;
         match self.columns.kind[index] {
             NodeKind::Element => Ok(1),
+            NodeKind::Text if self.is_cdata(index) => Ok(4),
             NodeKind::Text => Ok(3),
             NodeKind::ProcessingInstruction => Ok(7),
             NodeKind::Comment => Ok(8),
@@ -1325,6 +1451,7 @@ impl Document {
         let index = self.must(node)?;
         match self.columns.kind[index] {
             NodeKind::Document => Ok("#document".to_owned()),
+            NodeKind::Text if self.is_cdata(index) => Ok("#cdata-section".to_owned()),
             NodeKind::Text => Ok("#text".to_owned()),
             NodeKind::ProcessingInstruction => self.columns.local_name[index]
                 .clone()
@@ -1340,7 +1467,11 @@ impl Document {
             }
             NodeKind::Element => {
                 let name = self.element_qualified_name_inner(index)?;
-                if self.columns.namespace[index] == Some(Namespace::Html) {
+                // Spec: WHATWG DOM §4.4 — the ASCII-uppercase form is only for an
+                // HTML-namespace element *in an HTML document*; the same element
+                // adopted into an XML document reports its name verbatim.
+                if self.columns.namespace[index] == Some(Namespace::Html) && self.is_html_document()
+                {
                     Ok(name.to_ascii_uppercase())
                 } else {
                     Ok(name)
@@ -1507,14 +1638,12 @@ impl Document {
                 // Spec: WHATWG DOM §4.4, string replace all. A template element's
                 // text lives in its template contents.
                 let target = self.template_contents(node)?.unwrap_or(node);
-                while let Some(child) = self.first_child(target)? {
-                    self.remove_child(target, child)?;
-                }
-                if !text.is_empty() {
-                    let child = self.create_text(text)?;
-                    self.append_child(target, child)?;
-                }
-                Ok(())
+                let child = if text.is_empty() {
+                    None
+                } else {
+                    Some(self.create_text(text)?)
+                };
+                self.replace_all(target, child)
             }
             NodeKind::Vacant => Err(DomError::InvalidNode),
         }
@@ -1635,6 +1764,12 @@ impl Document {
     ) -> Result<NodeSlot, DomError> {
         let index = self.must(node)?;
         let clone = match self.columns.kind[index] {
+            NodeKind::Text if self.is_cdata(index) => {
+                let data = self.columns.text[index]
+                    .as_deref()
+                    .ok_or(DomError::InvalidNode)?;
+                dest.create_cdata_section_raw(data)?
+            }
             NodeKind::Text => {
                 let data = self.columns.text[index]
                     .as_deref()
@@ -1741,6 +1876,12 @@ impl Document {
     pub fn clone_node(&mut self, node: NodeSlot, subtree: bool) -> Result<NodeSlot, DomError> {
         let index = self.must(node)?;
         let clone = match self.columns.kind[index] {
+            NodeKind::Text if self.is_cdata(index) => {
+                let data = self.columns.text[index]
+                    .clone()
+                    .ok_or(DomError::InvalidNode)?;
+                self.create_cdata_section_raw(&data)?
+            }
             NodeKind::Text => {
                 let data = self.columns.text[index]
                     .clone()
@@ -1906,6 +2047,40 @@ impl Document {
         Ok(child)
     }
 
+    /// Replaces every child of `parent` with `node` (if any).
+    ///
+    /// Spec: WHATWG DOM §4.2.3, replace all. Both halves run with the suppress
+    /// observers flag and the operation queues one tree mutation record.
+    ///
+    /// # Errors
+    /// Returns the insertion errors of `node`, or a table error.
+    pub fn replace_all(
+        &mut self,
+        parent: NodeSlot,
+        node: Option<NodeSlot>,
+    ) -> Result<(), DomError> {
+        let removed = self.children(parent);
+        let added: Vec<NodeSlot> = match node {
+            Some(node) => {
+                let index = self.must(node)?;
+                if self.columns.kind[index] == NodeKind::DocumentFragment {
+                    self.children(node)
+                } else {
+                    vec![node]
+                }
+            }
+            None => Vec::new(),
+        };
+        for child in &removed {
+            self.remove_node(*child, true)?;
+        }
+        if let Some(node) = node {
+            self.insert_node(node, parent, None, true)?;
+        }
+        self.queue_child_list(parent, &added, &removed, None, None);
+        Ok(())
+    }
+
     /// Replaces `child` with `node` inside `parent`.
     ///
     /// Spec: WHATWG DOM §4.2.3, replace. `node` need not already be a child;
@@ -1922,17 +2097,25 @@ impl Document {
         node: NodeSlot,
         child: NodeSlot,
     ) -> Result<NodeSlot, DomError> {
-        let parent_index = self.must(parent)?;
-        if !is_parent_kind(self.columns.kind[parent_index]) {
-            return Err(DomError::HierarchyRequest);
-        }
+        // Spec: WHATWG DOM §4.2.3, replace child step 1 — the full pre-insertion
+        // validity check, in the spec's own order.
+        self.ensure_pre_insert(parent, node, Some(child))?;
+        let node_index = self.must(node)?;
         let child_index = self.must(child)?;
-        if self.columns.parent[child_index] != Some(parent) {
-            return Err(DomError::NotFound);
+        // Steps 9–14 — one tree mutation
+        // record for the whole replacement, with both halves suppressed.
+        let after_node = self.columns.next[node_index];
+        let mut reference = self.columns.next[child_index];
+        // When `node` sat directly after `child`, removing `child` leaves the
+        // reference pointing at the (soon to be detached) node itself, so seat it
+        // at the node's own next sibling instead.
+        if reference == Some(node) {
+            reference = after_node;
         }
-        let reference = self.columns.next[child_index];
-        self.remove_node(child, false)?;
-        self.pre_insert(parent, node, reference)?;
+        let previous = self.columns.previous[child_index];
+        self.remove_node(child, true)?;
+        self.insert_node(node, parent, reference, true)?;
+        self.queue_child_list(parent, &[node], &[child], previous, reference);
         Ok(child)
     }
 
@@ -2117,6 +2300,193 @@ impl Document {
         }
         self.html_attribute_changed(element, &stored, Some(&old), None)?;
         Ok(())
+    }
+
+    /// Whether `node` is a `ProcessingInstruction` row.
+    fn is_processing_instruction(&self, index: usize) -> bool {
+        self.columns.kind[index] == NodeKind::ProcessingInstruction
+    }
+
+    /// Validates a processing instruction's pseudo-attribute name.
+    ///
+    /// Spec: WICG declarative-partial-updates — names must match XML's `Name`
+    /// production and are matched case-sensitively (a processing instruction is
+    /// not an HTML element).
+    #[allow(clippy::unused_self)]
+    fn pi_attribute_name(&self, name: &str) -> Result<String, DomError> {
+        if !crate::name::valid_xml_name(name) {
+            return Err(DomError::InvalidCharacter);
+        }
+        Ok(name.to_owned())
+    }
+
+    fn pi_attribute_pairs(&self, index: usize) -> Result<Vec<(String, String)>, DomError> {
+        let data = self.columns.comment[index]
+            .as_deref()
+            .ok_or(DomError::InvalidNode)?;
+        Ok(crate::name::parse_pseudo_attributes(data))
+    }
+
+    /// Rewrites a processing instruction's data from `pairs` and queues the
+    /// `characterData` record the mutation is observable through.
+    ///
+    /// Spec: WICG declarative-partial-updates ("update data from attributes") with
+    /// WHATWG DOM §4.4 (`CharacterData` mutation records).
+    fn write_pi_attributes(
+        &mut self,
+        node: NodeSlot,
+        pairs: &[(String, String)],
+    ) -> Result<(), DomError> {
+        // Going through `replace_data` keeps live range boundaries and the
+        // `characterData` record consistent with a data edit, which is what the
+        // change is.
+        let length = self.node_length(node)?;
+        let data = crate::name::serialize_pseudo_attributes(pairs);
+        self.replace_data(node, 0, length, &data)
+    }
+
+    /// `getAttribute` on a processing instruction.
+    ///
+    /// # Errors
+    /// Returns [`DomError::InvalidCharacter`] for an invalid name or
+    /// [`DomError::TypeMismatch`] when `node` is not a processing instruction.
+    pub fn pi_attribute(&self, node: NodeSlot, name: &str) -> Result<Option<String>, DomError> {
+        let index = self.must(node)?;
+        if !self.is_processing_instruction(index) {
+            return Err(DomError::TypeMismatch);
+        }
+        let name = self.pi_attribute_name(name)?;
+        Ok(self
+            .pi_attribute_pairs(index)?
+            .into_iter()
+            .find(|(existing, _)| *existing == name)
+            .map(|(_, value)| value))
+    }
+
+    /// `hasAttribute` on a processing instruction.
+    ///
+    /// # Errors
+    /// Same conditions as [`Self::pi_attribute`].
+    pub fn pi_has_attribute(&self, node: NodeSlot, name: &str) -> Result<bool, DomError> {
+        self.pi_attribute(node, name).map(|value| value.is_some())
+    }
+
+    /// `getAttributeNames` on a processing instruction, in data order.
+    ///
+    /// # Errors
+    /// Returns [`DomError::TypeMismatch`] when `node` is not a processing instruction.
+    pub fn pi_attribute_names(&self, node: NodeSlot) -> Result<Vec<String>, DomError> {
+        let index = self.must(node)?;
+        if !self.is_processing_instruction(index) {
+            return Err(DomError::TypeMismatch);
+        }
+        Ok(self
+            .pi_attribute_pairs(index)?
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect())
+    }
+
+    /// `hasAttributes` on a processing instruction.
+    ///
+    /// # Errors
+    /// Returns [`DomError::TypeMismatch`] when `node` is not a processing instruction.
+    pub fn pi_has_attributes(&self, node: NodeSlot) -> Result<bool, DomError> {
+        Ok(!self.pi_attribute_names(node)?.is_empty())
+    }
+
+    /// `setAttribute` on a processing instruction: validates both halves, then
+    /// appends or updates in place.
+    ///
+    /// Spec: WICG declarative-partial-updates — an existing name keeps its
+    /// position, a new name is appended to the end of the data.
+    ///
+    /// # Errors
+    /// Returns [`DomError::InvalidCharacter`] for a name outside XML's `Name` or a
+    /// value outside XML's `Char`, and [`DomError::TypeMismatch`] for a non-instruction.
+    pub fn pi_set_attribute(
+        &mut self,
+        node: NodeSlot,
+        name: &str,
+        value: &str,
+    ) -> Result<(), DomError> {
+        let index = self.must(node)?;
+        if !self.is_processing_instruction(index) {
+            return Err(DomError::TypeMismatch);
+        }
+        let name = self.pi_attribute_name(name)?;
+        if !crate::name::valid_xml_char_value(value) {
+            return Err(DomError::InvalidCharacter);
+        }
+        let mut pairs = self.pi_attribute_pairs(index)?;
+        match pairs.iter_mut().find(|(existing, _)| *existing == name) {
+            Some(pair) => value.clone_into(&mut pair.1),
+            None => pairs.push((name, value.to_owned())),
+        }
+        self.write_pi_attributes(node, &pairs)
+    }
+
+    /// `removeAttribute` on a processing instruction.
+    ///
+    /// # Errors
+    /// Returns [`DomError::InvalidCharacter`] for an invalid name, or
+    /// [`DomError::TypeMismatch`] when `node` is not a processing instruction.
+    pub fn pi_remove_attribute(&mut self, node: NodeSlot, name: &str) -> Result<(), DomError> {
+        let index = self.must(node)?;
+        if !self.is_processing_instruction(index) {
+            return Err(DomError::TypeMismatch);
+        }
+        let name = self.pi_attribute_name(name)?;
+        let mut pairs = self.pi_attribute_pairs(index)?;
+        let before = pairs.len();
+        pairs.retain(|(existing, _)| *existing != name);
+        if pairs.len() == before {
+            return Ok(());
+        }
+        self.write_pi_attributes(node, &pairs)
+    }
+
+    /// `toggleAttribute` on a processing instruction. `force` decides the target
+    /// state; the empty value a toggle writes is always a valid one.
+    ///
+    /// # Errors
+    /// Returns [`DomError::InvalidCharacter`] for an invalid name, or
+    /// [`DomError::TypeMismatch`] when `node` is not a processing instruction.
+    pub fn pi_toggle_attribute(
+        &mut self,
+        node: NodeSlot,
+        name: &str,
+        force: Option<bool>,
+    ) -> Result<bool, DomError> {
+        let index = self.must(node)?;
+        if !self.is_processing_instruction(index) {
+            return Err(DomError::TypeMismatch);
+        }
+        let name = self.pi_attribute_name(name)?;
+        let present = self
+            .pi_attribute_pairs(index)?
+            .iter()
+            .any(|(existing, _)| *existing == name);
+        match force {
+            Some(true) if present => Ok(true),
+            Some(false) if !present => Ok(false),
+            Some(true) => {
+                self.pi_set_attribute(node, &name, "")?;
+                Ok(true)
+            }
+            Some(false) => {
+                self.pi_remove_attribute(node, &name)?;
+                Ok(false)
+            }
+            None => {
+                if present {
+                    self.pi_remove_attribute(node, &name)?;
+                    return Ok(false);
+                }
+                self.pi_set_attribute(node, &name, "")?;
+                Ok(true)
+            }
+        }
     }
 
     /// Removes a namespaced attribute. Missing attributes are a no-op.
@@ -3449,7 +3819,11 @@ impl Document {
         for inserted in nodes.clone() {
             let inserted_index = self.must(inserted)?;
             if self.columns.parent[inserted_index].is_some() {
-                self.remove_node(inserted, true)?;
+                // Spec: WHATWG DOM §4.2.4 (adopt) — moving a node runs `remove`
+                // *without* the suppress flag, so the old parent still queues its
+                // removal record. Only a fragment's own children are suppressed
+                // (step 4 of `insert`).
+                self.remove_node(inserted, false)?;
             }
             self.link(parent, inserted, child)?;
             self.on_inserted(inserted)?;

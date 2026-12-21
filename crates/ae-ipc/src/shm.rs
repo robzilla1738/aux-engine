@@ -16,8 +16,6 @@
 // (a multi-byte read is one operation split across `ptr::read` calls on purpose),
 // so the crate's one-operation-per-block rule is relaxed for this module only.
 #![allow(clippy::multiple_unsafe_ops_per_block)]
-// proven against the macOS registration window; drop this when the lines go.
-#![allow(clippy::print_stderr)]
 // The whole module is the Tier 1 FFI boundary; every `unsafe` block below still
 // carries its own SAFETY proof.
 #![allow(unsafe_code)]
@@ -37,7 +35,7 @@ pub const VERSION: u32 = 1;
 
 /// Bytes before the pixel slot: magic, version, slot bytes, then the frame
 /// header (state, seq, nav, frame, damage count, copied bytes).
-pub const HEADER_BYTES: usize = 64;
+pub const HEADER_BYTES: usize = 44 + MAX_DAMAGE * 16;
 
 /// Maximum damage rectangles one frame may report.
 pub const MAX_DAMAGE: usize = 8;
@@ -254,7 +252,6 @@ impl Ring {
     ///
     /// # Errors
     /// Returns [`IpcError::Io`] when the object cannot be created or mapped.
-    #[allow(clippy::print_stderr)]
     pub fn create(name_seed: &str, slot_bytes: usize) -> Result<Self, IpcError> {
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
         let serial = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -280,11 +277,16 @@ impl Ring {
         Ok(ring)
     }
 
+    /// Writable slot capacity in bytes, excluding the header.
+    #[must_use]
+    pub fn slot_bytes(&self) -> usize {
+        self.len.saturating_sub(HEADER_BYTES)
+    }
+
     /// Opens and maps an existing ring read-only (the kernel side).
     ///
     /// # Errors
     /// Returns [`IpcError::Io`] when the object cannot be opened or mapped.
-    #[allow(clippy::print_stderr)]
     pub fn open(name: &str, slot_bytes: usize) -> Result<Self, IpcError> {
         Self::open_with(name, slot_bytes, false)
     }
@@ -299,7 +301,6 @@ impl Ring {
     }
 
     // being proven.
-    #[allow(clippy::print_stderr)]
     fn open_with(name: &str, slot_bytes: usize, writable: bool) -> Result<Self, IpcError> {
         let name = CString::new(name)
             .map_err(|_| IpcError::Io(io::Error::from(io::ErrorKind::InvalidInput)))?;
@@ -349,7 +350,6 @@ impl Ring {
         Ok(ring)
     }
 
-    #[allow(clippy::print_stderr)]
     /// Adopts an inherited descriptor as a writable ring (the renderer side of
     /// an fd the kernel created and passed over the socket).
     ///
@@ -386,7 +386,6 @@ impl Ring {
         if self.writable {
             // SAFETY: `self.fd` is a live shm descriptor created by `create`.
             let rc = unsafe { ftruncate(self.fd, i64::try_from(self.len).unwrap_or(i64::MAX)) };
-            eprintln!("shm ftruncate: {:?}", io::Error::last_os_error());
             if rc < 0 {
                 return Err(IpcError::from(io::Error::last_os_error()));
             }

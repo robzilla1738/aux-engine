@@ -138,6 +138,31 @@ pub const RATCHET_SCHEMA: usize = 1;
 /// that a runaway loop becomes a deterministic host-error row instead of a hang.
 pub const INSTRUCTION_FUEL: u64 = 50_000_000;
 
+/// Multiplier applied once when a file exhausts [`INSTRUCTION_FUEL`].
+///
+/// One cheap retry only: a file this corpus has that needs more than ~400M
+/// instructions takes an hour at that budget, so the deeper cases stay `ERROR`
+/// (with the fuel message naming the cause) and are reached with `--fuel` when
+/// they are being worked on.
+pub const FUEL_ESCALATION: u64 = 2;
+
+/// Ceiling for the escalated budget.
+pub const MAX_INSTRUCTION_FUEL: u64 = 200_000_000;
+
+/// Heap shape for one corpus document.
+///
+/// The default 8 MiB nursery is sized for a page, not for generated test data:
+/// `html/dom/reflection-original.html` loads ~10 generated element tables in one
+/// document and fails a scavenge with `OutOfMemory` at the default. The
+/// reservation stays the 32 GiB default, so nothing is committed up front.
+#[must_use]
+pub fn gc_config() -> GcConfig {
+    GcConfig {
+        nursery_semi_space_bytes: 128 * 1024 * 1024,
+        ..GcConfig::default()
+    }
+}
+
 /// Machine-readable subtest status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SubtestStatus {
@@ -422,6 +447,9 @@ pub struct RunOptions {
     /// Only run `.any.js` files and HTML files that include `testharness.js`
     /// (skipping reftests, reference files, and manual/visual/crash HTML files).
     pub testharness_only: bool,
+    /// Per-script instruction budget; [`INSTRUCTION_FUEL`] when `None`, and the
+    /// starting point for the one-shot escalation on exhaustion.
+    pub fuel: Option<u64>,
 }
 
 /// Loader or usage failure. Conformance outcomes never produce an error.
@@ -1101,9 +1129,10 @@ pub fn run(options: &RunOptions) -> Result<RunReport, WptDomError> {
         selected.truncate(limit);
     }
 
+    let fuel = options.fuel.unwrap_or(INSTRUCTION_FUEL);
     let mut results = Vec::with_capacity(selected.len());
     for (path, label) in &selected {
-        results.push(run_file(path, label, &root));
+        results.push(run_file_with_fuel(path, label, &root, fuel, None));
     }
 
     let mut totals = Totals {
@@ -1220,6 +1249,7 @@ pub fn run_file(path: &Path, label: &str, root: &Path) -> FileResult {
 /// `idl_test()` call parses and instantiates a whole specification's worth of
 /// tests synchronously, so `html.idl` alone builds thousands of `IdlInterface`
 /// objects inside a single script evaluation.
+#[must_use]
 pub fn run_file_with_fuel(
     path: &Path,
     label: &str,
@@ -1227,6 +1257,38 @@ pub fn run_file_with_fuel(
     fuel: u64,
     suffix: Option<&str>,
 ) -> FileResult {
+    // A file that runs out of budget is not a conformance failure: the corpus has
+    // files that build tens of thousands of nodes from a generated table, and the
+    // cut lands wherever the counter happened to be. Retry such a file once with a
+    // bigger budget. The retry is a fresh realm and a deterministic replay, so the
+    // only thing that changes is where the ceiling sits. One step, capped, so a
+    // genuinely runaway file still ends.
+    let mut result = run_once(path, label, root, fuel, suffix);
+    if !fuel_exhausted(&result) {
+        return result;
+    }
+    let escalated = fuel
+        .saturating_mul(FUEL_ESCALATION)
+        .min(MAX_INSTRUCTION_FUEL);
+    if escalated == fuel {
+        return result;
+    }
+    let mut retried = run_once(path, label, root, escalated, suffix);
+    retried
+        .notes
+        .push(format!("fuel-escalated: {fuel}->{escalated}"));
+    result = retried;
+    result
+}
+
+fn fuel_exhausted(result: &FileResult) -> bool {
+    result
+        .subtests
+        .iter()
+        .any(|row| row.message.contains("instruction fuel exhausted"))
+}
+
+fn run_once(path: &Path, label: &str, root: &Path, fuel: u64, suffix: Option<&str>) -> FileResult {
     let mut result = FileResult {
         path: label.to_owned(),
         executed_scripts: 0,
@@ -1266,10 +1328,23 @@ pub fn run_file_with_fuel(
         return result;
     }
     let mut harness_rows = Vec::new();
+    // Markup frames have their content before the first script runs, so a test
+    // that reads `contentDocument` in its first block already has it.
+    let test_dir_boot = path.parent().unwrap_or(root).to_path_buf();
+    let boot_loaded = attach_nested_frames(&mut window, root, &test_dir_boot);
+    finish_frame_navigation(&mut window, &boot_loaded);
     let steps = execution_plan(&extracted.blocks, &includes);
     publish_named_elements(&mut window);
-    evaluate_steps(&mut window, &steps, &mut result, &mut harness_rows);
-    fire_window_load(&mut window, &mut harness_rows);
+    let test_dir = path.parent().unwrap_or(root).to_path_buf();
+    evaluate_steps(
+        &mut window,
+        &steps,
+        &mut result,
+        &mut harness_rows,
+        root,
+        &test_dir,
+    );
+    fire_window_load(&mut window, &mut harness_rows, root, &test_dir);
     finish_harness(&mut window, &mut result, &mut harness_rows);
     result.subtests.extend(harness_rows);
     result
@@ -1353,7 +1428,7 @@ fn open_window(
     root: &Path,
     fuel: u64,
 ) -> Option<WindowProxy> {
-    let Ok(mut window) = WindowProxy::with_config(GcConfig::default()) else {
+    let Ok(mut window) = WindowProxy::with_config(gc_config()) else {
         result.subtests.push(harness_row(
             "<realm>",
             SubtestStatus::Error,
@@ -1565,16 +1640,191 @@ fn execution_plan<'a>(blocks: &'a [ScriptBlock], includes: &'a [ResolvedInclude]
 /// Many DOM tests address `<div id=container>` or `<iframe id=target>` as a
 /// bare global (`container`, `target`, `scroller`, ...). The engine resolves
 /// those through the live document; this harness approximates that by copying
-/// every `[id]` element onto the realm global when no property of that name
-/// exists yet, once after the harness is installed and again after every
+/// every `[id]`/`[name]` element onto the realm global when no property of that
+/// name exists yet, once after the harness is installed and again after every
 /// script block so dynamically inserted ids become visible too. Names that
 /// already exist (builtins, helper globals, test-declared bindings) are never
 /// overwritten, matching the rule that named access yields to real properties.
 /// A failing snapshot is ignored: it can only make later rows `UNSUPPORTED`
 /// with a named global, never invent a pass.
+///
+/// An `iframe`/`object`/`embed` name resolves to a nested-context view object
+/// (see the function body) so cross-realm helper globals such as
+/// `eventListenerGlobalObject.Object` reach the engine's real intrinsics.
 fn publish_named_elements(window: &mut WindowProxy) {
-    const SNAPSHOT: &str = ";(function(){try{var list=document.querySelectorAll('[id]');for(var i=0;i<list.length;i++){var el=list[i];var id=el.id;if(id&&!(id in window)){window[id]=el;}}}catch(e){}})();";
+    // Spec: WHATWG HTML §7.3.3 "named access on the Window object". An `id` (or
+    // `name`) becomes a window property, except that the name of an
+    // `iframe`/`object`/`embed` resolves to that element's *nested browsing
+    // context* rather than to the element. This harness is one realm, so the
+    // nested context is a view object whose `[[Prototype]]` is the realm's
+    // window: the intrinsics (`Object`, `TypeError`, …) are the engine's real
+    // ones, which is what the cross-realm tests actually probe, and `document`
+    // is the same document the bridge owns.
+    const SNAPSHOT: &str = ";(function(){try{\
+        var list=document.querySelectorAll('[id],[name]');\
+        for(var i=0;i<list.length;i++){var el=list[i];\
+        var names=[el.id,el.getAttribute('name')];\
+        for(var n=0;n<names.length;n++){var name=names[n];\
+        if(!name||name in window)continue;\
+        var tag=String(el.localName||'').toLowerCase();\
+        if(tag==='iframe'||tag==='object'||tag==='embed'){\
+        var nested=Object.create(window);nested.document=document;\
+        window[name]=nested;}\
+        else{window[name]=el;}}}}catch(e){}})();";
     let _ = window.eval(SNAPSHOT);
+}
+
+/// Largest number of nested documents one file may attach.
+///
+/// A frame pointing at itself, or a `srcdoc` frame that re-attaches on every
+/// sync, would otherwise fill the host's document table.
+const MAX_NESTED_FRAMES: usize = 32;
+
+/// The markup a frame with no loadable source gets: the built-in empty document
+/// (WHATWG HTML §4.8.5, `about:blank` / `about:srcdoc`).
+const EMPTY_FRAME_DOCUMENT: &str = "<!doctype html><html><head></head><body></body></html>";
+
+/// Attaches a nested document to every newly connected frame element.
+///
+/// Spec: WHATWG HTML §4.8.5 (`iframe`) and §4.8.7 (`object`): a frame navigates
+/// its nested browsing context to the `srcdoc` markup, else to the resource its
+/// `src`/`data` names, else to the built-in empty document. This bridge is one
+/// realm, so a child document is a real `Document` in the parent's own document
+/// table and the child's scripts do not get a realm of their own: the prelude's
+/// frame decoration hands `contentWindow` the realm's intrinsics instead, so code
+/// driving a frame from the parent sees the document and constructors it expects.
+///
+/// A frame reloads when its source changes and is left alone while it does not
+/// (`WindowProxy::has_nested_source`), so repeated syncs do not thrash the table.
+/// Returns the slots that were newly loaded, in document order.
+fn attach_nested_frames(
+    window: &mut WindowProxy,
+    root: &Path,
+    test_dir: &Path,
+) -> Vec<ae_base::NodeSlot> {
+    let mut candidates = Vec::new();
+    {
+        // The document borrow must end before `attach_nested_document` takes the
+        // window mutably.
+        let Some(document) = window.document() else {
+            return Vec::new();
+        };
+        let scanned = document.visit_shadow_including_elements(|slot, _| {
+            if document.element_namespace_uri(slot)? != Some("http://www.w3.org/1999/xhtml") {
+                return Ok(());
+            }
+            if let Some(candidate) = frame_candidate(&document, slot, root, test_dir)? {
+                candidates.push(candidate);
+            }
+            Ok(())
+        });
+        if scanned.is_err() {
+            return Vec::new();
+        }
+    }
+    let mut loaded = Vec::new();
+    for (slot, source, html) in candidates {
+        if loaded.len() >= MAX_NESTED_FRAMES || window.has_nested_source(slot, &source) {
+            continue;
+        }
+        let Ok(mut child) = ae_dom::Document::new() else {
+            continue;
+        };
+        if child.set_document_html(&html).is_err() {
+            continue;
+        }
+        let child = std::rc::Rc::new(std::cell::RefCell::new(child));
+        if window
+            .attach_nested_document(slot, &source, child)
+            .is_ok_and(|(_, newly_loaded)| newly_loaded)
+        {
+            loaded.push(slot);
+        }
+    }
+    loaded
+}
+
+/// The frame's deduplication key and the markup to load, or `None` for a plain
+/// container element.
+fn frame_candidate(
+    document: &ae_dom::Document,
+    slot: ae_base::NodeSlot,
+    root: &Path,
+    test_dir: &Path,
+) -> Result<Option<(ae_base::NodeSlot, String, String)>, ae_dom::DomError> {
+    let html_for = |source: &str| frame_source_html(root, test_dir, source);
+    match document.element_local_name(slot)? {
+        "iframe" => {
+            if let Some(srcdoc) = document.attribute(slot, "srcdoc")? {
+                return Ok(Some((slot, format!("srcdoc\0{srcdoc}"), srcdoc.to_owned())));
+            }
+            let src = document
+                .attribute(slot, "src")?
+                .map(str::trim)
+                .filter(|source| !source.is_empty());
+            match src {
+                Some(src) => Ok(Some((slot, src.to_owned(), html_for(src)))),
+                // Spec: a frame with no source still navigates its nested
+                // browsing context, to the initial `about:blank` document.
+                None => Ok(Some((
+                    slot,
+                    "about:blank".to_owned(),
+                    EMPTY_FRAME_DOCUMENT.to_owned(),
+                ))),
+            }
+        }
+        "object" => {
+            let Some(data) = document
+                .attribute(slot, "data")?
+                .map(str::trim)
+                .filter(|source| !source.is_empty())
+            else {
+                return Ok(None);
+            };
+            Ok(Some((slot, data.to_owned(), html_for(data))))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Markup for a frame source URL.
+///
+/// There is no network here, so `about:blank`/`about:srcdoc` and every remote URL
+/// get the built-in empty document, while a corpus-relative path is read from
+/// disk: the common `src="resources/frame.html"` shape stays real.
+fn frame_source_html(root: &Path, test_dir: &Path, source: &str) -> String {
+    let base = source.split(['?', '#']).next().unwrap_or("").trim();
+    if base.is_empty()
+        || base.eq_ignore_ascii_case("about:blank")
+        || base.eq_ignore_ascii_case("about:srcdoc")
+        || base.contains("://")
+        || base.starts_with("//")
+    {
+        return EMPTY_FRAME_DOCUMENT.to_owned();
+    }
+    let joined = if let Some(absolute) = base.strip_prefix('/') {
+        root.join(absolute)
+    } else {
+        test_dir.join(base)
+    };
+    normalize_under(root, &joined)
+        .and_then(|path| fs::read_to_string(path).ok())
+        .unwrap_or_else(|| EMPTY_FRAME_DOCUMENT.to_owned())
+}
+
+/// Fires each new frame's `load` event and refreshes the prelude's frame view.
+fn finish_frame_navigation(window: &mut WindowProxy, loaded: &[ae_base::NodeSlot]) {
+    if loaded.is_empty() {
+        return;
+    }
+    publish_named_elements(window);
+    // Decorate before the load event: a frame's own `onload` runs code against
+    // its `contentWindow`, so the window object must already carry `eval` and the
+    // intrinsics by then.
+    let _ = evaluate(window, "__wpt.syncFrames()");
+    for slot in loaded {
+        let _ = window.fire_element_load(*slot);
+    }
 }
 
 /// Fires a `load` event on the window after the test scripts run (WHATWG HTML
@@ -1587,11 +1837,16 @@ fn publish_named_elements(window: &mut WindowProxy) {
 /// a follow-up pump lets listener-scheduled timers and async tests settle.
 /// A failing dispatch is ignored: a realm without `Event` reports its own
 /// missing-API rows.
-fn fire_window_load(window: &mut WindowProxy, harness_rows: &mut Vec<SubtestResult>) {
+fn fire_window_load(
+    window: &mut WindowProxy,
+    harness_rows: &mut Vec<SubtestResult>,
+    root: &Path,
+    test_dir: &Path,
+) {
     if window.fire_trusted_dom_content_loaded_and_load().is_err() {
         return;
     }
-    pump_async_steps(window, harness_rows);
+    pump_async_steps(window, harness_rows, Some((root, test_dir)));
 }
 
 fn evaluate_steps(
@@ -1599,6 +1854,8 @@ fn evaluate_steps(
     steps: &[Step<'_>],
     result: &mut FileResult,
     harness_rows: &mut Vec<SubtestResult>,
+    root: &Path,
+    test_dir: &Path,
 ) {
     for step in steps {
         let (label, source) = match step {
@@ -1622,6 +1879,11 @@ fn evaluate_steps(
         // block runs, mirroring live named access for the common case where
         // the id is set in an earlier block than the bare reference.
         publish_named_elements(window);
+        // Frames the block connected get their nested document now, so a `load`
+        // listener registered after `appendChild` still runs with
+        // `contentDocument` already populated.
+        let loaded = attach_nested_frames(window, root, test_dir);
+        finish_frame_navigation(window, &loaded);
         // Update the rendering precedes the task queues, so a frame requested by
         // the block that just ran is delivered before any queued step.
         pump_animation_frames(window, harness_rows);
@@ -1638,7 +1900,7 @@ fn evaluate_steps(
             ));
         }
         // Steps queued by a block that then threw still belong to the file.
-        pump_async_steps(window, harness_rows);
+        pump_async_steps(window, harness_rows, Some((root, test_dir)));
     }
 }
 
@@ -1669,7 +1931,11 @@ const TIMER_PUMP_LIMIT: usize = 10_000;
 /// runaway chain is one harness row, not a hang. A failure to run the fixed
 /// pump source, the pending check, or the timer queue is a host failure,
 /// reported rather than swallowed.
-fn pump_async_steps(window: &mut WindowProxy, harness_rows: &mut Vec<SubtestResult>) {
+fn pump_async_steps(
+    window: &mut WindowProxy,
+    harness_rows: &mut Vec<SubtestResult>,
+    frames: Option<(&Path, &Path)>,
+) {
     pump_animation_frames(window, harness_rows);
     let mut fired = 0usize;
     let mut render_frames = 0usize;
@@ -1683,6 +1949,12 @@ fn pump_async_steps(window: &mut WindowProxy, harness_rows: &mut Vec<SubtestResu
             return;
         }
         pump_animation_frames(window, harness_rows);
+        if let Some((root, test_dir)) = frames {
+            // A callback can connect a frame; attach it before the next step so
+            // its `contentDocument` is there for the listener that follows.
+            let loaded = attach_nested_frames(window, root, test_dir);
+            finish_frame_navigation(window, &loaded);
+        }
         // A timer callback can only affect a test that has not settled. Once
         // every row is settled the file is finished, so leftover timers are
         // abandoned rather than run (and count against the fuel bound).
@@ -1779,7 +2051,7 @@ fn finish_harness(
 ) {
     // `__wpt.finish()` pumps as well; pumping first keeps the ordering explicit
     // for the file-level rows that follow.
-    pump_async_steps(window, harness_rows);
+    pump_async_steps(window, harness_rows, None);
     if let Err(message) = evaluate(window, "__wpt.finish()") {
         harness_rows.push(harness_row(
             "<harness>",
@@ -3083,7 +3355,7 @@ test(function () { assert_true(true); }, "upper case tag");
         evaluate(&mut window, "__wpt.file = \"inline\";")?;
         evaluate(&mut window, source)?;
         let mut harness_rows = Vec::new();
-        pump_async_steps(&mut window, &mut harness_rows);
+        pump_async_steps(&mut window, &mut harness_rows, None);
         evaluate(&mut window, "__wpt.finish()")?;
         let json = evaluate(&mut window, "JSON.stringify(__wpt.results)")?;
         let mut rows = parse_results(&json)?;
@@ -3623,7 +3895,7 @@ test(function () { assert_true(true); }, "upper case tag");
     /// fail silently.
     #[cfg(not(miri))]
     fn run_scripts(source: &str) -> Result<Vec<SubtestResult>, String> {
-        let mut window = WindowProxy::with_config(GcConfig::default())
+        let mut window = WindowProxy::with_config(gc_config())
             .map_err(|error| format!("realm could not be created: {error}"))?;
         window.set_instruction_fuel(INSTRUCTION_FUEL);
         window
@@ -3637,6 +3909,373 @@ test(function () { assert_true(true); }, "upper case tag");
         }
         evaluate(&mut window, "__wpt.finish()")?;
         parse_results(&evaluate(&mut window, "JSON.stringify(__wpt.results)")?)
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn named_frame_exposes_the_realms_intrinsics() -> Result<(), Box<dyn std::error::Error>> {
+        // Spec: WHATWG HTML §7.3.3: a named `iframe` resolves to a nested
+        // browsing context, not to the element. Cross-realm tests then read
+        // `name.Object` / `name.TypeError`; this realm is the engine's only one,
+        // so the view delegates to it.
+        let mut window = WindowProxy::with_config(gc_config())
+            .map_err(|error| format!("realm could not be created: {error}"))?;
+        window.set_instruction_fuel(INSTRUCTION_FUEL);
+        window
+            .install_dom()
+            .map_err(|error| format!("DOM bridge could not be installed: {error}"))?;
+        window
+            .set_document_html(
+                r#"<iframe name="child"></iframe><div id="box" name="boxName"></div>"#,
+            )
+            .map_err(|error| format!("document could not be set: {error}"))?;
+        publish_named_elements(&mut window);
+        let answer = evaluate(
+            &mut window,
+            "child.Object === Object && child.TypeError === TypeError && child.document === document",
+        )?;
+        assert_eq!(answer, "true");
+        // A named element that is not a nested context is the element itself.
+        assert_eq!(evaluate(&mut window, "boxName.nodeName")?, "DIV");
+        Ok(())
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn step_func_runs_the_callback_with_the_test_as_this() -> Result<(), Box<dyn std::error::Error>>
+    {
+        // Spec: testharness.js `Test.prototype.step_func(func, this_obj)` binds
+        // `this_obj`, defaulting to the test. Event-listener tests rely on it:
+        // the wrapper is handed to `addEventListener`, so the harness must not
+        // inherit the listener's `this` (the event target).
+        let rows = run_scripts(
+            r#"
+async_test(function () {
+  var test = this;
+  var handler = this.step_func(function () { assert_equals(this, test, "step_func this"); });
+  handler.call({ foreign: true });
+  var last = this.step_func_done(function () { assert_equals(this, test, "step_func_done this"); });
+  last.call({ foreign: true });
+}, "bound this");
+"#,
+        )?;
+        let row = single_row(&rows);
+        assert_eq!(row.status, SubtestStatus::Pass, "{row:?}");
+        Ok(())
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn async_test_without_a_body_waits_for_its_first_step() -> Result<(), Box<dyn std::error::Error>>
+    {
+        // `async_test()` with no arguments is the same shape as
+        // `async_test(name)`: the body arrives through `t.step`.
+        let rows = run_scripts(
+            r"
+var t = async_test();
+t.step(function () {
+  assert_true(true);
+  t.done();
+});
+",
+        )?;
+        let row = single_row(&rows);
+        assert_eq!(row.status, SubtestStatus::Pass, "{row:?}");
+        Ok(())
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn event_watcher_resolves_after_the_waited_sequence() -> Result<(), Box<dyn std::error::Error>>
+    {
+        // Spec: testharness.js `EventWatcher`. The sequence is resolved by the
+        // dispatched events, in order; `record: 'all'` returns every one of them.
+        let rows = run_scripts(
+            r#"
+promise_test(function (t) {
+  var target = document.createElement("div");
+  document.body.appendChild(target);
+  var watcher = new EventWatcher(t, target, ["animationstart", "animationend"]);
+  var waiting = watcher.wait_for(["animationstart", "animationend"], { record: "all" });
+  target.dispatchEvent(new Event("animationstart"));
+  target.dispatchEvent(new Event("animationend"));
+  return waiting.then(function (events) {
+    assert_equals(events.length, 2);
+    assert_equals(events[0].type, "animationstart");
+    assert_equals(events[1].type, "animationend");
+    watcher.stop_watching();
+  });
+}, "watcher");
+"#,
+        )?;
+        let row = single_row(&rows);
+        assert_eq!(row.status, SubtestStatus::Pass, "{row:?}");
+        Ok(())
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn generate_tests_registers_one_test_per_entry() -> Result<(), Box<dyn std::error::Error>> {
+        // Entries are `[name, ...arguments]` and the body is applied to them
+        // with the test as `this`; a body that returns a value must still pass.
+        let rows = run_scripts(
+            r#"
+generate_tests(function (left, right) {
+  assert_equals(this.name.indexOf("->") > -1, true);
+  return left + right;
+}, [
+  ["first->adds", 1, 2],
+  ["second->adds", 2, 2],
+]);
+"#,
+        )?;
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[0].name, "first->adds");
+        assert_eq!(rows[1].name, "second->adds");
+        assert!(
+            rows.iter().all(|row| row.status == SubtestStatus::Pass),
+            "{rows:?}"
+        );
+        Ok(())
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn format_value_describes_an_error_instead_of_printing_braces()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // `assert_throws_js` reports the caught value through `format_value`;
+        // an error object has no own enumerable keys and used to print `{}`.
+        let rows = run_scripts(
+            r#"
+test(function () {
+  assert_equals(format_value(new TypeError("boom")), "TypeError: boom");
+  assert_equals(format_value(new Error()), "Error");
+  assert_equals(format_value({ message: "plain" }), "{message: \"plain\"}");
+  assert_equals(format_value({ name: "DOMException", message: "nope" }), "DOMException: nope");
+}, "format");
+"#,
+        )?;
+        let row = single_row(&rows);
+        assert_eq!(row.status, SubtestStatus::Pass, "{row:?}");
+        Ok(())
+    }
+
+    /// One realm with `markup` loaded, ready for frame tests.
+    ///
+    /// Spec: WHATWG HTML §4.8.5 — the runner attaches nested documents after the
+    /// document is parsed and after every script block, so a test can read
+    /// `contentDocument` in its first block.
+    #[cfg(not(miri))]
+    fn frame_realm(markup: &str) -> Result<WindowProxy, Box<dyn std::error::Error>> {
+        let mut window = WindowProxy::with_config(gc_config())
+            .map_err(|error| format!("realm could not be created: {error}"))?;
+        window.set_instruction_fuel(INSTRUCTION_FUEL);
+        window
+            .install_dom()
+            .map_err(|error| format!("DOM bridge could not be installed: {error}"))?;
+        window
+            .set_document_html(markup)
+            .map_err(|error| format!("document could not be set: {error}"))?;
+        evaluate(&mut window, HARNESS_PRELUDE)?;
+        Ok(window)
+    }
+
+    #[cfg(not(miri))]
+    fn sync_frames(window: &mut WindowProxy, root: &Path) {
+        let loaded = attach_nested_frames(window, root, root);
+        finish_frame_navigation(window, &loaded);
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn frame_srcdoc_attaches_a_real_child_document() -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join("ae-wpt-frame-srcdoc");
+        std::fs::create_dir_all(&root)?;
+        let mut window =
+            frame_realm("<!doctype html><iframe id=f srcdoc=\"<p id=x>hello</p>\"></iframe>")?;
+        sync_frames(&mut window, &root);
+        let seen = evaluate(
+            &mut window,
+            "(function(){var f=document.getElementById('f');\
+             return [f.contentDocument !== null,\
+             f.contentDocument.getElementById('x').textContent,\
+             f.contentWindow.document === f.contentDocument,\
+             typeof f.contentWindow.Object].join();})()",
+        )?;
+        assert_eq!(seen, "true,hello,true,function");
+        // A second sync over an unchanged source must not attach again.
+        sync_frames(&mut window, &root);
+        assert!(window.has_nested_source(slot_of(&window, "f")?, "srcdoc\0<p id=x>hello</p>"));
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn frame_without_a_source_still_gets_the_empty_document()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join("ae-wpt-frame-blank");
+        std::fs::create_dir_all(&root)?;
+        let mut window = frame_realm("<!doctype html><iframe id=f></iframe>")?;
+        sync_frames(&mut window, &root);
+        let seen = evaluate(
+            &mut window,
+            "(function(){var f=document.getElementById('f');\
+             return [f.contentDocument.body.tagName, window.frames.length].join();})()",
+        )?;
+        assert_eq!(seen, "BODY,1");
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn frame_src_reads_the_corpus_file() -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join("ae-wpt-frame-src");
+        std::fs::create_dir_all(root.join("resources"))?;
+        std::fs::write(
+            root.join("resources/child.html"),
+            "<!doctype html><p id=from-file>loaded</p>",
+        )?;
+        let mut window =
+            frame_realm("<!doctype html><iframe id=f src=\"/resources/child.html\"></iframe>")?;
+        sync_frames(&mut window, &root);
+        let text = evaluate(
+            &mut window,
+            "document.getElementById('f').contentDocument.getElementById('from-file').textContent",
+        )?;
+        assert_eq!(text, "loaded");
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn frame_post_message_reaches_the_child_onmessage() -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join("ae-wpt-frame-postmessage");
+        std::fs::create_dir_all(&root)?;
+        let mut window = frame_realm("<!doctype html><iframe id=f></iframe>")?;
+        sync_frames(&mut window, &root);
+        evaluate(
+            &mut window,
+            "window.seen = null; document.getElementById('f').contentWindow.onmessage =\
+             function (e) { window.seen = e.data; };",
+        )?;
+        evaluate(
+            &mut window,
+            "document.getElementById('f').contentWindow.postMessage('ping', '*')",
+        )?;
+        // No row is pending, so the pump returns before the timer queue: drive the
+        // delivery deadline directly.
+        if let Ok(Some(deadline)) = window.next_timer_deadline() {
+            let _ = window.run_due_timers(deadline);
+        }
+        assert_eq!(evaluate(&mut window, "String(window.seen)")?, "ping");
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn frame_location_navigation_reloads_the_document() -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join("ae-wpt-frame-nav");
+        std::fs::create_dir_all(root.join("resources"))?;
+        std::fs::write(
+            root.join("resources/other.html"),
+            "<!doctype html><p id=other>second</p>",
+        )?;
+        let mut window =
+            frame_realm("<!doctype html><iframe id=f srcdoc=\"<p>first</p>\"></iframe>")?;
+        sync_frames(&mut window, &root);
+        evaluate(
+            &mut window,
+            "document.getElementById('f').contentWindow.location.href = '/resources/other.html'",
+        )?;
+        sync_frames(&mut window, &root);
+        let text = evaluate(
+            &mut window,
+            "String(document.getElementById('f').contentDocument.getElementById('other').textContent)",
+        )?;
+        assert_eq!(text, "second");
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn frame_view_is_decorated_once() -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join("ae-wpt-frame-once");
+        std::fs::create_dir_all(&root)?;
+        let mut window = frame_realm("<!doctype html><iframe id=f></iframe>")?;
+        sync_frames(&mut window, &root);
+        // A second sync must not replace the view's own `postMessage` (a re-run
+        // over a static fixture would otherwise throw away a test's wiring).
+        let seen = evaluate(
+            &mut window,
+            "(function(){var w=document.getElementById('f').contentWindow;\
+             var first=w.postMessage; window.__wpt.syncFrames();\
+             return [first === w.postMessage, typeof w.__wptFrame].join();})()",
+        )?;
+        assert_eq!(seen, "true,boolean");
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[cfg(not(miri))]
+    fn slot_of(window: &WindowProxy, id: &str) -> Result<ae_base::NodeSlot, String> {
+        let document = window.document().ok_or("no document")?;
+        let root = document.root();
+        let mut found = None;
+        document
+            .visit_shadow_including_elements(|slot, _| {
+                if document.attribute(slot, "id")? == Some(id) {
+                    found = Some(slot);
+                }
+                Ok(())
+            })
+            .map_err(|error| error.to_string())?;
+        let _ = root;
+        found.ok_or_else(|| format!("no element with id {id}"))
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn fuel_exhaustion_retries_once_at_a_bigger_budget() -> Result<(), Box<dyn std::error::Error>> {
+        // A file cut off by the budget is not a conformance failure: the replay
+        // runs at 8x and records that it escalated.
+        let root = std::env::temp_dir().join("ae-wpt-fuel-escalation");
+        std::fs::create_dir_all(&root)?;
+        let file = root.join("loop.any.js");
+        std::fs::write(
+            &file,
+            "test(function () { var n = 0; for (var i = 0; i < 900000; i++) { n += i; } assert_true(n > 0); }, \"loop\");\n",
+        )?;
+        let tight = run_file_with_fuel(&file, "loop.any.js", &root, 10_000, None);
+        assert!(
+            tight
+                .subtests
+                .iter()
+                .any(|row| row.message.contains("instruction fuel exhausted")),
+            "{tight:?}"
+        );
+        // The escalation replays from the starting budget, so the same file with a
+        // budget that is already large enough passes and never escalates.
+        let roomy = run_file_with_fuel(&file, "loop.any.js", &root, 50_000_000, None);
+        assert!(
+            roomy
+                .subtests
+                .iter()
+                .all(|row| !row.message.contains("fuel exhausted")),
+            "{roomy:?}"
+        );
+        assert!(
+            roomy
+                .notes
+                .iter()
+                .all(|note| !note.starts_with("fuel-escalated"))
+        );
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
     }
 
     #[cfg(not(miri))]

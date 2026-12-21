@@ -201,6 +201,13 @@ impl Page {
         let started = Instant::now();
         let mut options = render_options(width, height, scale_milli);
         options.scroll = Some(scroll);
+        // A child reads its own `file:` subresources; there is no network
+        // loader in a renderer, so only file documents get a resolver.
+        let document_dir = file_document_dir(url);
+        options.document_dir.clone_from(&document_dir);
+        if url.starts_with("http://") || url.starts_with("https://") {
+            options.document_url = Some(url.to_owned());
+        }
 
         let mut embed = Embed::empty().map_err(|err| PageError::new(err.to_string()))?;
         embed
@@ -218,13 +225,32 @@ impl Page {
                 .map_err(|err| PageError::new(err.to_string()))?;
             let _ = embed.set_url_base(url);
         }
+        // Classic scripts the host did not inline resolve only from the same
+        // `data:` map; an unknown one fails immediately instead of waiting.
+        embed.set_script_loader(|src: &str| decode_data_module(src));
+        // Module graphs resolve from the host-brokered `data:` map first; a
+        // file document falls back to its own directory when it has one.
+        let file_dir = document_dir.clone();
+        embed.set_module_loader(move |spec| {
+            if let Some(text) = decode_data_module(spec) {
+                return Ok(text);
+            }
+            file_dir
+                .as_deref()
+                .and_then(|dir| read_relative(dir, spec))
+                .ok_or_else(|| format!("cannot read module {spec}"))
+        });
         embed.set_document_view(std::rc::Rc::new(LiveView {
             options: options.clone(),
             cache: RefCell::new(LiveRenderCache::default()),
         }));
 
         let before = fingerprint(&embed)?;
-        let mut resolve_external = |_src: &str| None;
+        let mut resolve_external = |src: &str| {
+            document_dir
+                .as_deref()
+                .and_then(|dir| read_relative(dir, src))
+        };
         let report = embed
             .run_document_scripts(&mut resolve_external)
             .map_err(|err| PageError::new(err.to_string()))?;
@@ -264,9 +290,12 @@ impl Page {
         self.ring.take()
     }
 
-    /// Puts a carried ring back on the new document.
+    /// Puts a carried ring back on the new document when its slot matches the
+    /// new geometry; a resized document drops it so the kernel re-attaches a
+    /// correctly sized ring.
     pub(crate) fn put_ring(&mut self, ring: Option<ae_ipc::shm::Ring>) {
-        self.ring = ring;
+        let needed = stride(self.width) as usize * self.height as usize;
+        self.ring = ring.filter(|candidate| candidate.slot_bytes() == needed);
         self.previous = None;
     }
 
@@ -451,22 +480,49 @@ impl Page {
     pub(crate) fn mutate(&mut self, expr: &str) -> Result<(String, u32), PageError> {
         let before = fingerprint(&self.embed)?;
         let value = self.evaluate(expr)?;
+        // WHATWG HTML §4.12.1: a script element inserted by an event handler is
+        // prepared after the handler returns, so the runtime must drain the
+        // pending-script list here (input paths run in the child, not through
+        // a document load).
+        if let Ok(report) = self.embed.drain_dynamic_scripts() {
+            self.script_errors.extend(report.errors);
+        }
         let after = fingerprint(&self.embed)?;
         Ok((value, before.delta(after)))
     }
 
     /// Hit-tests a viewport point, returning the element under it.
     ///
+    /// Adds the document scroll to a viewport point.
+    ///
+    /// The runtime's hit testing is content-space today (no scroll offset), so
+    /// a caller's client coordinates are translated before it runs.
+    fn content_point(&self, x: f32, y: f32) -> ((f32, f32), (f32, f32)) {
+        let (sx, sy) = self
+            .embed
+            .document()
+            .map_or((0, 0), |document| document.scroll_offset());
+        #[allow(clippy::cast_precision_loss)]
+        ((x + sx as f32, y + sy as f32), (x, y))
+    }
+
     /// Uses the runtime's own `document.elementFromPoint`, so flat-tree order,
     /// clipping and transforms are the engine's, not a reimplementation.
     ///
     /// # Errors
     /// Returns [`PageError`] when the expression fails.
     pub(crate) fn hit_test(&mut self, x: f32, y: f32) -> Result<Option<HitDescriptor>, PageError> {
+        let ((_, _), (vx, vy)) = self.content_point(x, y);
         let json = self.evaluate(&format!(
-            "(function(){{var e=document.elementFromPoint({x},{y});if(!e)return '';\
-             var r=e.getBoundingClientRect();var a=e.closest('a');\
-             return JSON.stringify({{tag:e.tagName,id:e.id||'',href:(a&&a.href)||'',\
+            "(function(){{function p(a,b){{var e=document.elementFromPoint(a,b);\
+             if(!e||e===document.documentElement||e===document.body){{var v=document.elementFromPoint({vx},{vy});if(v)e=v;}}\
+             return e;}}\n             var e=p({vx},{vy});if(!e)return '';\
+             var a=e.closest('a');\
+             if(!a&&document.querySelectorAll){{var ls=document.querySelectorAll('a[href],area[href]');\
+             for(var i=0;i<ls.length;i++){{var q=ls[i].getBoundingClientRect();\
+             if({vx}>=q.left&&{vx}<=q.right&&{vy}>=q.top&&{vy}<=q.bottom){{a=ls[i];break;}}}}}}\
+             var t=a||e;var r=t.getBoundingClientRect();\
+             return JSON.stringify({{tag:t.tagName.toLowerCase(),id:t.id||'',href:(a&&a.href)||'',\
              x:r.left,y:r.top,w:r.width,h:r.height}});}})()"
         ))?;
         if json.is_empty() {
@@ -492,12 +548,16 @@ impl Page {
     /// Returns [`PageError`] when the expression fails.
     pub(crate) fn focusables(&mut self) -> Result<Vec<(u32, String)>, PageError> {
         let listed = self.evaluate(
-            "(function(){var out=[];var nodes=document.querySelectorAll(\
+            "(function(){var out=[];var pos=[];var nodes=document.querySelectorAll(\
              'a[href],button,input,select,textarea,[tabindex]');\
              for(var i=0;i<nodes.length;i++){var n=nodes[i];\
-             if(n.disabled)continue;var r=n.getBoundingClientRect();\
-             if(r.width<=0||r.height<=0)continue;\
-             out.push(n.tagName.toLowerCase()+'#'+(n.id||''));}return out.join('\\n');})()",
+             if(n.disabled||n.hidden)continue;var ti=parseInt(n.getAttribute('tabindex'),10);\
+             if(ti<0)continue;var r=n.getBoundingClientRect();\
+             if(r.width<=0&&r.height<=0)continue;\
+             var d=n.tagName.toLowerCase()+'#'+(n.id||'');\
+             if(ti>0){pos.push([ti,i,d]);}else{out.push(d);}}\
+             pos.sort(function(a,b){return a[0]-b[0]||a[1]-b[1];});\
+             return pos.map(function(x){return x[2];}).concat(out).join('\\n');})()",
         )?;
         let mut stops = Vec::new();
         for description in listed.lines().filter(|line| !line.is_empty()) {
@@ -513,7 +573,15 @@ impl Page {
     /// # Errors
     /// Returns [`PageError`] when the expression fails.
     pub(crate) fn visible_text(&mut self) -> Result<String, PageError> {
-        self.evaluate("(document.body&&(document.body.innerText||document.body.textContent))||''")
+        // `innerText` alone still reports `<script>`/`<style>` bodies and
+        // `hidden` subtrees here, so the rendered text is taken from a clone
+        // with the non-rendered subtrees removed.
+        self.evaluate(
+            "(function(){var b=document.body;if(!b)return '';var c=b.cloneNode(true);\
+             var drop=c.querySelectorAll('script,style,noscript,template,title,[hidden]');\
+             for(var i=0;i<drop.length;i++){drop[i].remove();}\
+             return c.innerText||c.textContent||'';})()",
+        )
     }
 
     /// Dispatches a pointer event and reports whether the DOM changed.
@@ -551,9 +619,12 @@ impl Page {
             PointerKind::Move => "f('pointermove');f('mousemove');".to_owned(),
             PointerKind::Wheel => "f('wheel');".to_owned(),
         };
+        let ((cx, cy), _client) = self.content_point(x, y);
         let script = format!(
             "(function(){{var before=document.activeElement;\
-             var e=document.elementFromPoint({x},{y});if(!e)return 0;\
+             function p(a,b){{var e=document.elementFromPoint(a,b);\
+             if(!e||e===document.documentElement||e===document.body){{var v=document.elementFromPoint({x},{y});if(v)e=v;}}\
+             return e;}}\n             var e=p({cx},{cy});if(!e)return 0;\
              function f(t){{e.dispatchEvent(new MouseEvent(t,{{clientX:{x},clientY:{y},\
              button:{button},bubbles:true,cancelable:true}}));}}\
              {action}return document.activeElement!==before?2:1;}})()"
@@ -610,11 +681,15 @@ impl Page {
         } else {
             String::new()
         };
+        let down = kind == KeyKind::Down;
+        let space = name == " ";
+        let enter = name == "Enter";
         let script = format!(
             "(function(){{var e=document.activeElement;\
              var ev=new KeyboardEvent({event:?},{{key:{name:?},code:{code:?},\
              modifiers:{modifiers},repeat:{repeat},bubbles:true,cancelable:true}});\
-             (e||document).dispatchEvent(ev);{insert}return 1;}})()"
+             (e||document).dispatchEvent(ev);{insert}\
+             if({down}&&e&&e.click&&({space}||{enter})){{e.click();}}return 1;}})()"
         );
         let (_, mutations) = self.mutate(&script)?;
         Ok(mutations)
@@ -672,6 +747,71 @@ impl Page {
             damage: DamageRect::full(live.image.width, live.image.height),
         })
     }
+}
+
+/// Directory of a `file:` document, for its relative subresources.
+fn file_document_dir(url: &str) -> Option<std::path::PathBuf> {
+    let rest = url.strip_prefix("file://")?;
+    let path = std::path::PathBuf::from(rest.split(['?', '#']).next().unwrap_or(rest));
+    path.parent().map(std::path::Path::to_path_buf)
+}
+
+/// Decodes a `data:text/javascript;base64,...` module reference.
+fn decode_data_module(spec: &str) -> Option<String> {
+    let rest = spec.strip_prefix("data:")?;
+    let (meta, body) = rest.split_once(',')?;
+    if !meta.contains("javascript") {
+        return None;
+    }
+    let bytes = if meta.contains(";base64") {
+        decode_base64(body)?
+    } else {
+        body.as_bytes().to_vec()
+    };
+    String::from_utf8(bytes).ok()
+}
+
+/// Base64 decode with padding.
+fn decode_base64(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len() / 4 * 3);
+    let mut acc = 0_u32;
+    let mut bits = 0_u32;
+    for byte in text.bytes() {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'\n' | b'\r' => continue,
+            _ => return None,
+        };
+        acc = (acc << 6) | u32::from(value);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(u8::try_from((acc >> bits) & 0xff).ok()?);
+        }
+    }
+    Some(out)
+}
+
+/// Reads a `file:` subresource resolved against the document directory.
+fn read_relative(dir: &std::path::Path, src: &str) -> Option<String> {
+    if let Some(rest) = src.strip_prefix("file://") {
+        return std::fs::read_to_string(rest.split(['?', '#']).next().unwrap_or(rest)).ok();
+    }
+    let mut path = dir.to_path_buf();
+    for part in src.split(['/', '\\']) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                path.pop();
+            }
+            other => path.push(other),
+        }
+    }
+    std::fs::read_to_string(path).ok()
 }
 
 /// Renderer options pinned for an isolated child.

@@ -31,6 +31,18 @@ fn open_shadow() -> ShadowOptions {
     }
 }
 
+fn character_data_options() -> ObserveOptions {
+    ObserveOptions {
+        subtree: false,
+        child_list: false,
+        attributes: false,
+        attribute_old_value: false,
+        attribute_filter: None,
+        character_data: true,
+        character_data_old_value: false,
+    }
+}
+
 fn child_list() -> ObserveOptions {
     ObserveOptions {
         subtree: false,
@@ -2359,6 +2371,201 @@ fn arbitrary_namespace_elements_serialize_and_clone_with_their_prefix() -> Resul
     // contains a prefix is not reconstructed as an arbitrary-URI element.
     doc.set_inner_html(element, "<b>y</b>")?;
     assert_eq!(doc.inner_html(element)?, "<b>y</b>");
+    Ok(())
+}
+
+/// Spec: WICG declarative-partial-updates — a `ProcessingInstruction` carries
+/// pseudo-attributes parsed out of its data: `Name S* "=" S* quoted-value` pairs
+/// separated by whitespace, values passing through XML's `Reference` production,
+/// and the mutation observable as `characterData`.
+#[test]
+fn processing_instruction_pseudo_attributes_parse_validate_and_record() -> Result<(), DomError> {
+    let mut doc = document()?;
+    doc.set_content_type("application/xml");
+    let observer = doc.create_observer()?;
+    let pi =
+        doc.create_processing_instruction("xml-stylesheet", r#"type="text/css" href="a?b&amp;c""#)?;
+    doc.observe(observer, pi, character_data_options())?;
+
+    // Parsing resolves character references and keeps document order.
+    assert_eq!(doc.pi_attribute(pi, "href")?, Some("a?b&c".to_owned()));
+    assert_eq!(doc.pi_attribute_names(pi)?, vec!["type", "href"]);
+    assert!(doc.pi_has_attributes(pi)?);
+    assert_eq!(doc.pi_attribute(pi, "nope")?, None);
+
+    // Single quotes delimit too, and the pairing does not have to be uniform.
+    let mixed = doc.create_processing_instruction("t", r#"a='b'   c = "d""#)?;
+    assert_eq!(doc.pi_attribute_names(mixed)?, vec!["a", "c"]);
+
+    // Malformed data simply has no attributes, and stays byte-identical.
+    for data in [
+        "a=b",
+        r#"a="1"b="2""#,
+        r#"a="<""#,
+        r#"a="&unknown;""#,
+        r#"a="1" a="2""#,
+        "a=\"1\u{0}2\"",
+    ] {
+        let broken = doc.create_processing_instruction("t", data)?;
+        assert_eq!(
+            doc.pi_attribute_names(broken)?,
+            Vec::<String>::new(),
+            "{data}"
+        );
+        doc.pi_remove_attribute(broken, "a")?;
+        assert_eq!(doc.text_content(broken)?, data, "{data}");
+    }
+
+    // setAttribute upserts in place, and both halves are validated.
+    doc.pi_set_attribute(pi, "href", "b")?;
+    assert_eq!(doc.pi_attribute(pi, "href")?, Some("b".to_owned()));
+    assert_eq!(doc.pi_attribute_names(pi)?, vec!["type", "href"]);
+    assert_eq!(
+        doc.pi_set_attribute(pi, "novalue", "\u{1}"),
+        Err(DomError::InvalidCharacter)
+    );
+    assert_eq!(
+        doc.pi_set_attribute(pi, "no name", "x"),
+        Err(DomError::InvalidCharacter)
+    );
+    assert_eq!(doc.text_content(pi)?, r#"type="text/css" href="b""#);
+
+    // toggleAttribute and removeAttribute report the resulting presence.
+    assert!(!doc.pi_toggle_attribute(pi, "href", None)?);
+    assert_eq!(doc.pi_attribute_names(pi)?, vec!["type"]);
+    assert!(doc.pi_toggle_attribute(pi, "href", None)?);
+    assert_eq!(doc.pi_attribute(pi, "href")?, Some(String::new()));
+    assert!(!doc.pi_toggle_attribute(pi, "type", Some(false))?);
+
+    // Every rewrite is one characterData record on the instruction.
+    let records = doc.take_records(observer)?;
+    assert!(!records.is_empty(), "the rewrites must record");
+    assert!(
+        records
+            .iter()
+            .all(|record| record.kind == crate::MutationKind::CharacterData && record.target == pi)
+    );
+    Ok(())
+}
+
+/// Spec: WHATWG DOM §4.11 with WICG declarative-partial-updates — cloning and
+/// importing keep the data, and a clone's attribute edits are independent.
+#[test]
+fn processing_instruction_clones_keep_and_diverge_from_data() -> Result<(), DomError> {
+    let mut doc = document()?;
+    doc.set_content_type("application/xml");
+    let pi = doc.create_processing_instruction("t", r#"a="1""#)?;
+    let clone = doc.clone_node(pi, false)?;
+    assert_eq!(doc.node_type(clone)?, 7);
+    assert_eq!(doc.text_content(clone)?, r#"a="1""#);
+
+    doc.pi_set_attribute(clone, "a", "2")?;
+    assert_eq!(doc.pi_attribute(clone, "a")?, Some("2".to_owned()));
+    assert_eq!(doc.pi_attribute(pi, "a")?, Some("1".to_owned()));
+
+    let mut other = document()?;
+    other.set_content_type("application/xml");
+    let imported = doc.clone_node_into(&mut other, pi, false)?;
+    assert_eq!(other.node_type(imported)?, 7);
+    assert_eq!(other.pi_attribute(imported, "a")?, Some("1".to_owned()));
+    Ok(())
+}
+
+/// Spec: WHATWG DOM §4.11 — a CDATA section is a `Text` subclass: node type 4,
+/// `#cdata-section` name, verbatim data, byte-identical equality and cloning, and
+/// a `<![CDATA[…]]>` XML serialization. An HTML document rejects creation.
+#[test]
+fn cdata_sections_are_text_subclass_nodes_rejected_only_by_html_documents() -> Result<(), DomError>
+{
+    let mut doc = document()?;
+    doc.set_content_type("application/xml");
+    let cdata = doc.create_cdata_section("a < b & c")?;
+    assert_eq!(doc.node_type(cdata)?, 4);
+    assert_eq!(doc.node_name(cdata)?, "#cdata-section");
+    assert_eq!(doc.text_content(cdata)?, "a < b & c");
+    assert_eq!(doc.node_length(cdata)?, 9);
+
+    // Character-data rules still apply.
+    doc.replace_data(cdata, 0, 1, "A")?;
+    assert_eq!(doc.text_content(cdata)?, "A < b & c");
+
+    // A CDATA section is not equal to a text node with the same data.
+    let text = doc.create_text("A < b & c")?;
+    assert_ne!(doc.node_type(text)?, doc.node_type(cdata)?);
+
+    // Clones keep the node type, and serialization uses the section markers
+    // instead of XML-escaping the data.
+    let clone = doc.clone_node(cdata, false)?;
+    assert_eq!(doc.node_type(clone)?, 4);
+    assert_eq!(doc.serialize_xml(clone)?, "<![CDATA[A < b & c]]>");
+    assert_eq!(doc.serialize_xml(text)?, "A &lt; b &amp; c");
+
+    // Importing into another XML document keeps the type.
+    let mut other = document()?;
+    other.set_content_type("image/svg+xml");
+    let imported = doc.clone_node_into(&mut other, cdata, false)?;
+    assert_eq!(other.node_type(imported)?, 4);
+    assert_eq!(other.node_name(imported)?, "#cdata-section");
+
+    // A clone into an HTML document stays a CDATA section.
+    let mut html_doc = document()?;
+    let into_html = doc.clone_node_into(&mut html_doc, cdata, false)?;
+    assert_eq!(html_doc.node_type(into_html)?, 4);
+
+    // An HTML document throws NotSupportedError; an XHTML document allows sections.
+    let mut html = document()?;
+    assert_eq!(html.content_type(), "text/html");
+    assert_eq!(html.create_cdata_section("x"), Err(DomError::NotSupported));
+    let mut xhtml = document()?;
+    xhtml.set_content_type("application/xhtml+xml");
+    let section = xhtml.create_cdata_section("x")?;
+    assert_eq!(xhtml.node_type(section)?, 4);
+
+    // The section markers may not appear in the data.
+    assert_eq!(
+        doc.create_cdata_section(" ]]>  "),
+        Err(DomError::InvalidCharacter)
+    );
+    Ok(())
+}
+
+/// Spec: WHATWG DOM §4.11 — `wholeText` gathers the logically adjacent *exclusive*
+/// `Text` siblings around the receiver; a sibling `CDATASection` ends the run
+/// because it is not a `Text` node.
+#[test]
+fn whole_text_stops_at_cdata_and_keep_text_runs_contiguous() -> Result<(), DomError> {
+    let mut doc = document()?;
+    doc.set_content_type("application/xml");
+    let parent = doc.create_element("p")?;
+    let first = doc.create_text("a")?;
+    let middle = doc.create_cdata_section("B")?;
+    let last = doc.create_text("c")?;
+    for node in [first, middle, last] {
+        doc.append_child(parent, node)?;
+    }
+    // The plain runs stop at the CDATA section, which is the spec point.
+    assert_eq!(doc.whole_text(first)?, "a");
+    assert_eq!(doc.whole_text(middle)?, "aBc");
+    assert_eq!(doc.whole_text(last)?, "c");
+
+    // Two adjacent plain texts concatenate, and each reports the run.
+    let second = doc.create_text("b")?;
+    doc.insert_before(parent, second, middle)?;
+    assert_eq!(doc.whole_text(first)?, "ab");
+    assert_eq!(doc.whole_text(second)?, "ab");
+    // The CDATA receiver gathers the same adjacent text run around itself.
+    assert_eq!(doc.whole_text(middle)?, "abBc");
+
+    // `normalize()` merges the plain pair but leaves the CDATA section alone.
+    doc.normalize(parent)?;
+    let mut kinds = Vec::new();
+    let mut child = doc.first_child(parent)?;
+    while let Some(current) = child {
+        kinds.push(doc.node_type(current)?);
+        child = doc.next_sibling(current)?;
+    }
+    assert_eq!(kinds, vec![3, 4, 3]);
+    assert_eq!(doc.text_content(parent)?, "abBc");
     Ok(())
 }
 

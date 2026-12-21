@@ -127,17 +127,17 @@
       "actual_non_background_pixels": 39200,
       "actual_script_errors": 0,
       "actual_scripts_executed": 1,
-      "actual_size": "800x5066",
+      "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "6ad68f7bf0c0b5bf5c877b4e252f73084f6bfc28e7cebde701a7796471064a74",
-        "expected": "6ad68f7bf0c0b5bf5c877b4e252f73084f6bfc28e7cebde701a7796471064a74"
+        "actual": "2a4446749ebac889851e4cb576eea0b7f2dbd0cf59ce3cd2b8636c2b27964ada",
+        "expected": "2a4446749ebac889851e4cb576eea0b7f2dbd0cf59ce3cd2b8636c2b27964ada"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39200,
       "expected_script_errors": 0,
       "expected_scripts_executed": 0,
-      "expected_size": "800x5066",
+      "expected_size": "800x600",
       "expected_unsupported_svg_elements": 0,
       "max_channel_delta": 0,
       "name": "animation/opacity-animation-ending-correctly-001.html",
@@ -149,17 +149,17 @@
       "actual_non_background_pixels": 39200,
       "actual_script_errors": 0,
       "actual_scripts_executed": 1,
-      "actual_size": "800x5066",
+      "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "6ad68f7bf0c0b5bf5c877b4e252f73084f6bfc28e7cebde701a7796471064a74",
-        "expected": "6ad68f7bf0c0b5bf5c877b4e252f73084f6bfc28e7cebde701a7796471064a74"
+        "actual": "2a4446749ebac889851e4cb576eea0b7f2dbd0cf59ce3cd2b8636c2b27964ada",
+        "expected": "2a4446749ebac889851e4cb576eea0b7f2dbd0cf59ce3cd2b8636c2b27964ada"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39200,
       "expected_script_errors": 0,
       "expected_scripts_executed": 0,
-      "expected_size": "800x5066",
+      "expected_size": "800x600",
       "expected_unsupported_svg_elements": 0,
       "max_channel_delta": 0,
       "name": "animation/opacity-animation-ending-correctly-002.html",
@@ -5741,20 +5741,20 @@
       "threshold": 0
     },
     {
-      "actual_non_background_pixels": 601313,
+      "actual_non_background_pixels": 137864,
       "actual_script_errors": 0,
       "actual_scripts_executed": 0,
-      "actual_size": "800x2543",
+      "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "33cc018a0e6e553eab808e2d2e019f92347c24c08f50350f83e702b97ee694a6",
-        "expected": "33cc018a0e6e553eab808e2d2e019f92347c24c08f50350f83e702b97ee694a6"
+        "actual": "cb7197924b992879631c9ea94d721e7a2f752f9c733d7f520886ac754a67c861",
+        "expected": "cb7197924b992879631c9ea94d721e7a2f752f9c733d7f520886ac754a67c861"
       },
       "differing_pixels": 0,
-      "expected_non_background_pixels": 601313,
+      "expected_non_background_pixels": 137864,
       "expected_script_errors": 0,
       "expected_scripts_executed": 0,
-      "expected_size": "800x2543",
+      "expected_size": "800x600",
       "expected_unsupported_svg_elements": 0,
       "max_channel_delta": 0,
       "name": "t421-rgb-values-meaning-b.xht",
@@ -5983,20 +5983,20 @@
       "threshold": 0
     },
     {
-      "actual_non_background_pixels": 459164,
+      "actual_non_background_pixels": 175757,
       "actual_script_errors": 0,
       "actual_scripts_executed": 0,
-      "actual_size": "800x1276",
+      "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "5981edc248e816d3537293380f1803a9c7f0cac4ca16530f4a390a7bdedcd3a3",
-        "expected": "5981edc248e816d3537293380f1803a9c7f0cac4ca16530f4a390a7bdedcd3a3"
+        "actual": "df673c5a8172eab4ee4db2759a74a4d2bb86532cc5535c2b7839dde8e65d9bce",
+        "expected": "df673c5a8172eab4ee4db2759a74a4d2bb86532cc5535c2b7839dde8e65d9bce"
       },
       "differing_pixels": 0,
-      "expected_non_background_pixels": 459164,
+      "expected_non_background_pixels": 175757,
       "expected_script_errors": 0,
       "expected_scripts_executed": 0,
-      "expected_size": "800x1276",
+      "expected_size": "800x600",
       "expected_unsupported_svg_elements": 0,
       "max_channel_delta": 0,
       "name": "t422-rgba-values-meaning-b.xht",
@@ -6511,20 +6511,20 @@
       "threshold": 0
     },
     {
-      "actual_non_background_pixels": 525552,
+      "actual_non_background_pixels": 184615,
       "actual_script_errors": 0,
       "actual_scripts_executed": 0,
-      "actual_size": "800x1775",
+      "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "256a2b7681ac8475d22e0ab5ce023a5615040d59a75c5713bee7d09f82d34d2d",
-        "expected": "256a2b7681ac8475d22e0ab5ce023a5615040d59a75c5713bee7d09f82d34d2d"
+        "actual": "dace34ea90c591437eccb09efc987ec9889ed4802b757ae1fcc8b09ba78bea66",
+        "expected": "dace34ea90c591437eccb09efc987ec9889ed4802b757ae1fcc8b09ba78bea66"
       },
       "differing_pixels": 0,
-      "expected_non_background_pixels": 525552,
+      "expected_non_background_pixels": 184615,
       "expected_script_errors": 0,
       "expected_scripts_executed": 0,
-      "expected_size": "800x1775",
+      "expected_size": "800x600",
       "expected_unsupported_svg_elements": 0,
       "max_channel_delta": 0,
       "name": "t425-hsla-values-b.xht",
@@ -6533,20 +6533,20 @@
       "threshold": 0
     },
     {
-      "actual_non_background_pixels": 1976672,
+      "actual_non_background_pixels": 479760,
       "actual_script_errors": 0,
       "actual_scripts_executed": 0,
-      "actual_size": "800x2472",
+      "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "e393667d53f4f36bee99256fa1f5d386574fb2d385b6c4ab8e93d1829710b612",
-        "expected": "e393667d53f4f36bee99256fa1f5d386574fb2d385b6c4ab8e93d1829710b612"
+        "actual": "29468ea0ddfe0d475675a83ef6317d76e4d4c87b7d27a35ed40b44fe18bc54fe",
+        "expected": "29468ea0ddfe0d475675a83ef6317d76e4d4c87b7d27a35ed40b44fe18bc54fe"
       },
       "differing_pixels": 0,
-      "expected_non_background_pixels": 1976672,
+      "expected_non_background_pixels": 479760,
       "expected_script_errors": 0,
       "expected_scripts_executed": 0,
-      "expected_size": "800x2472",
+      "expected_size": "800x600",
       "expected_unsupported_svg_elements": 0,
       "max_channel_delta": 0,
       "name": "t43-svg-keywords-a.xht",

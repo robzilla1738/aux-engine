@@ -2852,17 +2852,17 @@
       "threshold": 0
     },
     {
-      "actual_non_background_pixels": 25879,
+      "actual_non_background_pixels": 25900,
       "actual_script_errors": 0,
       "actual_scripts_executed": 0,
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "c88231b9ce2eeb828223c99e85475306b97d2acb19002efb02f9b7ae152eb36b",
-        "expected": "c88231b9ce2eeb828223c99e85475306b97d2acb19002efb02f9b7ae152eb36b"
+        "actual": "eb68b3c3c76f27a7817465d2b112b089e987b21a545532d73a1bf988d9945c3e",
+        "expected": "eb68b3c3c76f27a7817465d2b112b089e987b21a545532d73a1bf988d9945c3e"
       },
       "differing_pixels": 0,
-      "expected_non_background_pixels": 25879,
+      "expected_non_background_pixels": 25900,
       "expected_script_errors": 0,
       "expected_scripts_executed": 0,
       "expected_size": "800x600",
@@ -2874,17 +2874,17 @@
       "threshold": 0
     },
     {
-      "actual_non_background_pixels": 29228,
+      "actual_non_background_pixels": 29224,
       "actual_script_errors": 0,
       "actual_scripts_executed": 0,
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "7e3f3fc0baeb801f49689d0b0f2abde2bc1b6e0508969d3b1a2f1771ede0477b",
-        "expected": "7e3f3fc0baeb801f49689d0b0f2abde2bc1b6e0508969d3b1a2f1771ede0477b"
+        "actual": "546a2ba2068f6d042b035fd08f5f01a6d3233443fb508479f4afc298e9f18789",
+        "expected": "546a2ba2068f6d042b035fd08f5f01a6d3233443fb508479f4afc298e9f18789"
       },
       "differing_pixels": 0,
-      "expected_non_background_pixels": 29228,
+      "expected_non_background_pixels": 29224,
       "expected_script_errors": 0,
       "expected_scripts_executed": 0,
       "expected_size": "800x600",
@@ -3958,8 +3958,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "68bc3cd91d2dd45bd6755a56201f1c3d91a442f56e4fe49375e869bc40506b2f",
-        "expected": "68bc3cd91d2dd45bd6755a56201f1c3d91a442f56e4fe49375e869bc40506b2f"
+        "actual": "2ecad5f39ef69216ebd6ad14ed875114eda3fc04fddf3e282e104cca86d771ee",
+        "expected": "2ecad5f39ef69216ebd6ad14ed875114eda3fc04fddf3e282e104cca86d771ee"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 17518,

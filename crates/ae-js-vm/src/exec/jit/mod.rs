@@ -72,6 +72,7 @@
 //! enter a compiled body.
 
 use std::fmt;
+use std::time::Instant;
 
 use ae_js_bytecode::Program;
 
@@ -91,6 +92,55 @@ pub use deopt::{
 pub use property_cache::{
     POLYMORPHIC_LIMIT, PropertyCacheReport, PropertyCacheState, PropertySiteKind,
 };
+
+/// Per-epoch script-execution telemetry collected while a page trace session
+/// is active. Only actual execution of published native code is timed; JIT
+/// compilation is measured separately and excluded from interpreted time.
+#[derive(Debug, Default)]
+pub(crate) struct ScriptTelemetry {
+    pub(crate) active: bool,
+    pub(crate) depth: u32,
+    pub(crate) native_ns: u64,
+    pub(crate) native_calls: u64,
+    pub(crate) native_loop_calls: u64,
+    pub(crate) native_region_calls: u64,
+    pub(crate) jit_compile_ns: u64,
+    pub(crate) interpreted_steps: u64,
+}
+
+impl ScriptTelemetry {
+    pub(crate) fn add_native_loop(&mut self, elapsed_ns: u64) {
+        self.native_ns = self.native_ns.saturating_add(elapsed_ns);
+        self.native_calls = self.native_calls.saturating_add(1);
+        self.native_loop_calls = self.native_loop_calls.saturating_add(1);
+    }
+
+    pub(crate) fn add_native_region(&mut self, elapsed_ns: u64) {
+        self.native_ns = self.native_ns.saturating_add(elapsed_ns);
+        self.native_calls = self.native_calls.saturating_add(1);
+        self.native_region_calls = self.native_region_calls.saturating_add(1);
+    }
+
+    pub(crate) fn add_compile(&mut self, elapsed_ns: u64) {
+        self.jit_compile_ns = self.jit_compile_ns.saturating_add(elapsed_ns);
+    }
+
+    pub(crate) fn count_interpreted_step(&mut self) {
+        if self.active {
+            self.interpreted_steps = self.interpreted_steps.saturating_add(1);
+        }
+    }
+
+    pub(crate) fn reset(&mut self, active: bool) {
+        self.active = active;
+        self.native_ns = 0;
+        self.native_calls = 0;
+        self.native_loop_calls = 0;
+        self.native_region_calls = 0;
+        self.jit_compile_ns = 0;
+        self.interpreted_steps = 0;
+    }
+}
 
 /// Backedges a loop takes before a compiler is consulted.
 pub const DEFAULT_LOOP_THRESHOLD: u32 = 8;
@@ -627,7 +677,14 @@ impl JitState {
         }
     }
 
-    fn note_backedge(&mut self, function: u32, header: u32, backedge: u32, program: &Program) {
+    fn note_backedge(
+        &mut self,
+        function: u32,
+        header: u32,
+        backedge: u32,
+        program: &Program,
+        measure_compile: bool,
+    ) -> Option<u64> {
         let key = (function, header, backedge);
         if value::u32_as_usize(function) < self.first_function
             || self.is_decided(key)
@@ -636,12 +693,15 @@ impl JitState {
                 .iter()
                 .any(|active| active.function == function && active.backedge == backedge)
         {
-            return;
+            return None;
         }
         if self.count_hit(function, backedge) < self.threshold() {
-            return;
+            return None;
         }
+        self.compiler.as_ref()?;
+        let started = (measure_compile && self.enabled()).then(Instant::now);
         self.discover(function, header, backedge, program);
+        started.map(|started| u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX))
     }
 
     fn note_exit(&mut self, function: u32, test: u32, target: u32) {
@@ -709,8 +769,15 @@ impl<'gc> Interp<'gc> {
         if target <= op_pc {
             // `header` is the backedge destination. A jump to itself is its
             // own header and is refused by the compiler, not by the counter.
-            self.jit
-                .note_backedge(function, target, op_pc, &self.program);
+            if let Some(compile_ns) = self.jit.note_backedge(
+                function,
+                target,
+                op_pc,
+                &self.program,
+                self.script_telemetry.active,
+            ) {
+                self.script_telemetry.add_compile(compile_ns);
+            }
         } else {
             self.jit.note_exit(function, op_pc, target);
         }
@@ -804,13 +871,22 @@ impl<'gc> Interp<'gc> {
             }
         }
 
-        let values = match self.jit.active[index].compiled.run(&arguments) {
+        let engine = self.jit.active[index].compiled.engine();
+        let timed = engine == Engine::Machine && self.script_telemetry.active;
+        let started = timed.then(Instant::now);
+        let run_result = self.jit.active[index].compiled.run(&arguments);
+        let elapsed_ns =
+            started.map(|started| u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        let values = match run_result {
             Ok(values) => values,
             Err(message) => {
                 self.jit.deopt(index, DeoptReason::LeafFailure { message });
                 return Ok(false);
             }
         };
+        if let Some(elapsed_ns) = elapsed_ns {
+            self.script_telemetry.add_native_loop(elapsed_ns);
+        }
 
         // Materialize every produced value before writing anything: the writes
         // then cannot fail between outputs except for a real script throw.

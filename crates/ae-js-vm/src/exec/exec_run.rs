@@ -655,6 +655,7 @@ impl<'gc> Interp<'gc> {
             timer_nesting: 0,
             prefix_stop: None,
             jit: jit::JitState::default(),
+            script_telemetry: jit::ScriptTelemetry::default(),
             module_this: false,
             module_graph: Vec::new(),
             module_envs: Vec::new(),
@@ -904,7 +905,39 @@ impl<'gc> Interp<'gc> {
     pub(super) fn run_until(&mut self, depth: usize) -> Result<(), Fail<'gc>> {
         let saved = self.throw_floor;
         self.throw_floor = depth;
+        let outermost = self.script_telemetry.depth == 0;
+        let started = if outermost {
+            let active = ae_base::phase_trace::is_active();
+            self.script_telemetry.reset(active);
+            active.then(std::time::Instant::now)
+        } else {
+            None
+        };
+        self.script_telemetry.depth = self.script_telemetry.depth.saturating_add(1);
         let result = self.drive(depth);
+        self.script_telemetry.depth = self.script_telemetry.depth.saturating_sub(1);
+        if let Some(started) = started {
+            let total_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            let native_ns = self.script_telemetry.native_ns.min(total_ns);
+            let compile_ns = self
+                .script_telemetry
+                .jit_compile_ns
+                .min(total_ns.saturating_sub(native_ns));
+            let interp_ns = total_ns
+                .saturating_sub(native_ns)
+                .saturating_sub(compile_ns);
+            ae_base::phase_trace::record_script_execution(
+                ae_base::phase_trace::ScriptExecutionSample {
+                    native_ns,
+                    interp_ns,
+                    native_calls: self.script_telemetry.native_calls,
+                    native_loop_calls: self.script_telemetry.native_loop_calls,
+                    native_region_calls: self.script_telemetry.native_region_calls,
+                    interpreted_steps: self.script_telemetry.interpreted_steps,
+                },
+            );
+            self.script_telemetry.active = false;
+        }
         self.throw_floor = saved;
         result
     }
@@ -1067,6 +1100,7 @@ impl<'gc> Interp<'gc> {
     /// machine-code lowering: a call, whose argument list is already pending on
     /// the frame. Dispatching the real opcode reproduces the call exactly.
     pub(crate) fn step(&mut self) -> Result<(), Fail<'gc>> {
+        self.script_telemetry.count_interpreted_step();
         let Some(op) = self.fetch()? else {
             return self.do_return(Val::undef());
         };

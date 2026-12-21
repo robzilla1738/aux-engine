@@ -2516,6 +2516,8 @@ pub(crate) struct Interp<'gc> {
     pub(crate) prefix_stop: Option<u32>,
     /// Loop-OSR counters, compiled loops, and report for this epoch.
     pub(crate) jit: jit::JitState,
+    /// Measured native/interpreted script execution for the active epoch.
+    pub(crate) script_telemetry: jit::ScriptTelemetry,
     /// Module code's `this` binding is `undefined` (ECMA-262 §10.4.1).
     pub(crate) module_this: bool,
     /// Prepared module graph for the active evaluation. Empty outside it.

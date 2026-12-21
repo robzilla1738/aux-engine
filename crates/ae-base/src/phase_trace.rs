@@ -130,6 +130,42 @@ pub struct PhaseTrace {
     pub lcp_area_px2: Option<u64>,
     /// Page URL attached by the renderer, when known.
     pub page_url: Option<String>,
+    /// Selected page-script execution tier label, when recorded.
+    pub script_tier: Option<String>,
+    /// Wall-clock nanoseconds spent executing published native compiled leaves
+    /// (`ae-jit`/`ae-codegen`) across all scripts on this page.
+    pub script_native_ns: u64,
+    /// Wall-clock nanoseconds spent executing script outside published native
+    /// code (Tier 0 interpreter, guards, emulated leaves, and host calls made
+    /// from interpreted code). Compilation is excluded.
+    pub script_interp_ns: u64,
+    /// Native compiled leaf invocations (OSR loop bodies and guarded regions).
+    pub script_native_calls: u64,
+    /// Native loop-body iterations executed through loop OSR.
+    pub script_native_loop_calls: u64,
+    /// Native guarded-region leaf executions.
+    pub script_native_region_calls: u64,
+    /// Bytecode instructions dispatched by the Tier 0 interpreter.
+    pub script_interpreted_steps: u64,
+}
+
+/// One script-execution sample reported by the interpreter at the end of an
+/// evaluation epoch. Every duration is measured around the actual execution
+/// (compilation never contributes to `native_ns` or `interp_ns`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScriptExecutionSample {
+    /// Time inside published native machine code.
+    pub native_ns: u64,
+    /// Script wall time outside native machine code and JIT compilation.
+    pub interp_ns: u64,
+    /// Total native leaf invocations.
+    pub native_calls: u64,
+    /// Native loop-body iterations (loop OSR).
+    pub native_loop_calls: u64,
+    /// Native guarded-region leaf executions.
+    pub native_region_calls: u64,
+    /// Bytecode instructions dispatched by the interpreter.
+    pub interpreted_steps: u64,
 }
 
 impl PhaseTrace {
@@ -166,6 +202,30 @@ impl PhaseTrace {
             .iter()
             .find(|mark| mark.name == name)
             .map(|mark| mark.time_ns)
+    }
+
+    /// Native script percentage in hundredths of a percent (`0..=10000`),
+    /// computed from measured native and non-native script durations.
+    #[must_use]
+    pub fn script_native_pct_hundredths(&self) -> u64 {
+        let total =
+            u128::from(self.script_native_ns).saturating_add(u128::from(self.script_interp_ns));
+        if total == 0 {
+            return 0;
+        }
+        let scaled = u128::from(self.script_native_ns).saturating_mul(10_000);
+        let rounded = scaled
+            .saturating_add(total / 2)
+            .checked_div(total)
+            .unwrap_or(0);
+        u64::try_from(rounded.min(10_000)).unwrap_or(10_000)
+    }
+
+    /// Native script percentage (`0.0..=100.0`) for programmatic callers.
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn script_native_pct(&self) -> f64 {
+        self.script_native_pct_hundredths() as f64 / 100.0
     }
 
     /// Time of first paint: the `first_paint` mark, else the end of the first
@@ -223,6 +283,23 @@ impl PhaseTrace {
             None => out.push_str("null"),
         }
         let _ = write!(out, ",\"total_ns\":{}", self.total_ns);
+        let pct_hundredths = self.script_native_pct_hundredths();
+        let _ = write!(
+            out,
+            ",\"script_native_pct\":{}.{:02},\"script_native_ns\":{},\"script_interp_ns\":{},\"script_native_calls\":{},\"script_native_loop_calls\":{},\"script_native_region_calls\":{},\"script_interpreted_steps\":{},\"script_tier\":",
+            pct_hundredths / 100,
+            pct_hundredths % 100,
+            self.script_native_ns,
+            self.script_interp_ns,
+            self.script_native_calls,
+            self.script_native_loop_calls,
+            self.script_native_region_calls,
+            self.script_interpreted_steps,
+        );
+        match &self.script_tier {
+            Some(tier) => push_json_string(&mut out, tier),
+            None => out.push_str("null"),
+        }
         out.push_str(",\"phases\":{");
         for (index, phase) in Phase::ALL.iter().enumerate() {
             if index > 0 {
@@ -316,6 +393,8 @@ struct SessionInner {
     marks: Vec<PhaseMark>,
     lcp_area_px2: Option<u64>,
     page_url: Option<String>,
+    script_tier: Option<String>,
+    script_stats: ScriptExecutionSample,
 }
 
 /// Shared handle to one active page trace. Safe to share with fetch workers.
@@ -379,6 +458,28 @@ impl TraceSession {
         inner.page_url = Some(url.to_owned());
     }
 
+    fn record_script_tier(&self, tier: &str) {
+        let mut inner = self.lock();
+        inner.script_tier = Some(tier.to_owned());
+    }
+
+    fn record_script_execution(&self, sample: ScriptExecutionSample) {
+        let mut inner = self.lock();
+        let stats = &mut inner.script_stats;
+        stats.native_ns = stats.native_ns.saturating_add(sample.native_ns);
+        stats.interp_ns = stats.interp_ns.saturating_add(sample.interp_ns);
+        stats.native_calls = stats.native_calls.saturating_add(sample.native_calls);
+        stats.native_loop_calls = stats
+            .native_loop_calls
+            .saturating_add(sample.native_loop_calls);
+        stats.native_region_calls = stats
+            .native_region_calls
+            .saturating_add(sample.native_region_calls);
+        stats.interpreted_steps = stats
+            .interpreted_steps
+            .saturating_add(sample.interpreted_steps);
+    }
+
     fn finish(&self) -> PhaseTrace {
         let mut inner = self.lock();
         let total_ns = u64::try_from(inner.start.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -388,6 +489,13 @@ impl TraceSession {
             marks: std::mem::take(&mut inner.marks),
             lcp_area_px2: inner.lcp_area_px2,
             page_url: inner.page_url.clone(),
+            script_tier: inner.script_tier.clone(),
+            script_native_ns: inner.script_stats.native_ns,
+            script_interp_ns: inner.script_stats.interp_ns,
+            script_native_calls: inner.script_stats.native_calls,
+            script_native_loop_calls: inner.script_stats.native_loop_calls,
+            script_native_region_calls: inner.script_stats.native_region_calls,
+            script_interpreted_steps: inner.script_stats.interpreted_steps,
         }
     }
 }
@@ -406,6 +514,8 @@ pub fn new_session() -> TraceSession {
             marks: Vec::new(),
             lcp_area_px2: None,
             page_url: None,
+            script_tier: None,
+            script_stats: ScriptExecutionSample::default(),
         })),
     }
 }
@@ -519,6 +629,23 @@ pub fn record_page_url(url: &str) {
     }
 }
 
+/// Records the selected page-script execution tier on the active session.
+pub fn record_script_tier(tier: &str) {
+    if let Some(session) = current_session() {
+        session.record_script_tier(tier);
+    }
+}
+
+/// Adds one measured script-execution sample to the active session.
+///
+/// No-op when no trace session is installed; callers already gate timing on
+/// [`is_active`] so the hot path stays untouched outside traced page renders.
+pub fn record_script_execution(sample: ScriptExecutionSample) {
+    if let Some(session) = current_session() {
+        session.record_script_execution(sample);
+    }
+}
+
 /// Runs `body` and records an explicit phase span even when no thread-local
 /// session was active at entry (used by the renderer's manual session setup).
 pub fn record_span_duration(session: &TraceSession, phase: Phase, start: Instant, end: Instant) {
@@ -563,6 +690,54 @@ mod tests {
         assert!(json.contains("\"first_paint_ns\":null"));
         assert!(json.contains("\"lcp_ns\":null"));
         assert!(json.contains("\"load_ns\":null"));
+        assert!(json.contains("\"script_native_pct\":0.00"));
+        assert!(json.contains("\"script_native_ns\":0"));
+        assert!(json.contains("\"script_interp_ns\":0"));
+        assert!(json.contains("\"script_tier\":null"));
+    }
+
+    #[test]
+    fn script_execution_samples_always_serialize_with_native_percentage() {
+        let ((), trace) = collect_page(|| {
+            record_script_tier("tier3-peak-optimizing-compiler");
+            record_script_execution(ScriptExecutionSample {
+                native_ns: 250,
+                interp_ns: 750,
+                native_calls: 9,
+                native_loop_calls: 7,
+                native_region_calls: 2,
+                interpreted_steps: 33,
+            });
+            record_script_execution(ScriptExecutionSample {
+                native_ns: 50,
+                interp_ns: 50,
+                native_calls: 1,
+                native_loop_calls: 1,
+                native_region_calls: 0,
+                interpreted_steps: 4,
+            });
+        });
+        assert_eq!(trace.script_native_ns, 300);
+        assert_eq!(trace.script_interp_ns, 800);
+        assert_eq!(trace.script_native_calls, 10);
+        assert_eq!(trace.script_native_loop_calls, 8);
+        assert_eq!(trace.script_native_region_calls, 2);
+        assert_eq!(trace.script_interpreted_steps, 37);
+        assert_eq!(trace.script_native_pct_hundredths(), 2_727);
+        assert!((trace.script_native_pct() - 27.27).abs() < 0.001);
+        assert_eq!(
+            trace.script_tier.as_deref(),
+            Some("tier3-peak-optimizing-compiler")
+        );
+        let json = trace.to_json();
+        assert!(json.contains("\"script_native_pct\":27.27"));
+        assert!(json.contains("\"script_native_ns\":300"));
+        assert!(json.contains("\"script_interp_ns\":800"));
+        assert!(json.contains("\"script_native_calls\":10"));
+        assert!(json.contains("\"script_native_loop_calls\":8"));
+        assert!(json.contains("\"script_native_region_calls\":2"));
+        assert!(json.contains("\"script_interpreted_steps\":37"));
+        assert!(json.contains("\"script_tier\":\"tier3-peak-optimizing-compiler\""));
     }
 
     #[test]

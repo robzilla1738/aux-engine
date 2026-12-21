@@ -59,6 +59,7 @@
 
 use std::fmt;
 
+use ae_base::phase_trace::{self as trace_phase, Phase as TracePhase};
 use ae_gc::{Gc, GcField};
 use ae_js_bytecode::compile_script;
 use ae_js_syntax::parse_script;
@@ -76,6 +77,7 @@ use crate::frame::Registers;
 use crate::native::{N_BOUND, N_FN_HAS_INSTANCE, SYM_HAS_INSTANCE};
 use crate::value;
 
+use super::Engine;
 use super::JitState;
 use super::property_cache::{
     CacheMiss, OwnReceiver, OwnSlot, PropertyCache, PropertyCacheReport, PropertySiteKind,
@@ -720,6 +722,13 @@ pub struct RegionExecutionReport {
 pub trait Tier1Executor {
     /// Runs the leaf. A failure is a host failure, not a deopt.
     fn execute(&mut self, args: &[u64]) -> Result<u64, String>;
+
+    /// Whether [`Self::execute`] runs published native machine code. The
+    /// default is [`Engine::Emulated`] so hand-written Rust test executors are
+    /// never counted as native script time.
+    fn engine(&self) -> Engine {
+        Engine::Emulated
+    }
 }
 
 /// One guarded evaluation. [`Realm::eval_tier1`] returns the normal
@@ -981,14 +990,19 @@ impl<'gc> GuardedEquality<'gc> {
     /// epoch and no frame value is committed until the last invocation.
     fn execute(
         self,
-        interp: &Interp<'gc>,
+        interp: &mut Interp<'gc>,
         executor: &mut dyn Tier1Executor,
         args: &mut [u64],
     ) -> Result<u64, Fail<'gc>> {
         let first = usize::try_from(self.first_arg).map_err(|_| host("invalid key argument"))?;
-        let left_keys = self.left.keys(interp, value::CANON_NAN)?;
-        let right_keys = self.right.keys(interp, value::CANON_NAN | 1)?;
-        let words = left_keys.zip(right_keys);
+        // Materialize the key pairs before calling back into the interpreter:
+        // the key iterators borrow the string cells, while a native leaf
+        // execution needs mutable access to record its measured timing.
+        let words: Vec<(u64, u64)> = self
+            .left
+            .keys(interp, value::CANON_NAN)?
+            .zip(self.right.keys(interp, value::CANON_NAN | 1)?)
+            .collect();
         let mut result = None;
         for (a, b) in words {
             let Some([left, right, ..]) = args.get_mut(first..) else {
@@ -996,7 +1010,7 @@ impl<'gc> GuardedEquality<'gc> {
             };
             *left = a;
             *right = b;
-            let value = executor.execute(args).map_err(host)?;
+            let value = interp.execute_compiled_leaf(executor, args)?;
             result = Some(value);
             if value == u64::from(self.negated) {
                 break;
@@ -1220,6 +1234,7 @@ impl Realm {
         regions: Vec<(Tier1Region, Box<dyn Tier1Executor>)>,
         options: Tier1Options,
     ) -> Result<EvalOutcome, VmError> {
+        let compile_span = trace_phase::span(TracePhase::ScriptCompile);
         let script = parse_script(source).map_err(|err| VmError::Syntax(err.to_string()))?;
         let compiled = compile_script(&script).map_err(|err| VmError::Compile(err.to_string()))?;
         let mut metadata = Vec::with_capacity(regions.len());
@@ -1250,6 +1265,8 @@ impl Realm {
             plan.rebase(base, constant_base)?;
             installed.push((local_function, function_name, plan, executor));
         }
+        drop(compile_span);
+        let _run_span = trace_phase::span(TracePhase::ScriptRun);
         self.with_interp(move |vm| {
             vm.jit.install_regions(installed, options);
             vm.run(entry)
@@ -1315,6 +1332,25 @@ impl Tier1Region {
 }
 
 impl<'gc> Interp<'gc> {
+    /// Runs one guarded-region leaf and records measured native time only when
+    /// the executor reports published machine code and the leaf completed.
+    fn execute_compiled_leaf(
+        &mut self,
+        executor: &mut dyn Tier1Executor,
+        args: &[u64],
+    ) -> Result<u64, Fail<'gc>> {
+        let timed = self.script_telemetry.active && executor.engine() == Engine::Machine;
+        let started = timed.then(std::time::Instant::now);
+        let result = executor.execute(args).map_err(host);
+        if let Some(started) = started
+            && result.is_ok()
+        {
+            let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            self.script_telemetry.add_native_region(elapsed_ns);
+        }
+        result
+    }
+
     /// The guarded-region half of the one interpreter JIT gate.
     ///
     /// `Ok(None)` means no installed region is applicable here (no region, a
@@ -1451,7 +1487,7 @@ impl<'gc> Interp<'gc> {
         }
         let value = match equality {
             Some(pair) => pair.execute(self, executor, &mut args)?,
-            None => executor.execute(&args).map_err(host)?,
+            None => self.execute_compiled_leaf(executor, &args)?,
         };
         // A deferred call executes here, at the opcode the region stands for.
         // Its own dispatch writes the destination (a native callee) or a return

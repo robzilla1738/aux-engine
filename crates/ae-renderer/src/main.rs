@@ -487,7 +487,7 @@ impl State {
                             wire,
                             &RendererToKernel::Error {
                                 code: err.code,
-                                request: 0,
+                                request,
                                 detail: err.detail,
                             },
                         )?;
@@ -569,7 +569,7 @@ impl State {
                             wire,
                             &RendererToKernel::Error {
                                 code: err.code,
-                                request: 0,
+                                request,
                                 detail: err.detail,
                             },
                         )?;
@@ -634,7 +634,7 @@ impl State {
                             wire,
                             &RendererToKernel::Error {
                                 code: err.code,
-                                request: 0,
+                                request,
                                 detail: err.detail,
                             },
                         )?;
@@ -664,7 +664,7 @@ impl State {
                             wire,
                             &RendererToKernel::Error {
                                 code: err.code,
-                                request: 0,
+                                request,
                                 detail: err.detail,
                             },
                         )?;
@@ -694,7 +694,7 @@ impl State {
                             wire,
                             &RendererToKernel::Error {
                                 code: err.code,
-                                request: 0,
+                                request,
                                 detail: err.detail,
                             },
                         )?;
@@ -741,7 +741,7 @@ impl State {
                             wire,
                             &RendererToKernel::Error {
                                 code: err.code,
-                                request: 0,
+                                request,
                                 detail: err.detail,
                             },
                         )?;
@@ -785,7 +785,7 @@ impl State {
                             wire,
                             &RendererToKernel::Error {
                                 code: err.code,
-                                request: 0,
+                                request,
                                 detail: err.detail,
                             },
                         )?;
@@ -825,7 +825,37 @@ impl State {
                             wire,
                             &RendererToKernel::Error {
                                 code: err.code,
-                                request: 0,
+                                request,
+                                detail: err.detail,
+                            },
+                        )?;
+                    }
+                }
+            }
+            KernelToRenderer::Accessibility { view, nav, request } => {
+                let Some(page) = self.page_at(channel, wire, view, nav, request)? else {
+                    return Ok(None);
+                };
+                match page.accessibility() {
+                    Ok(nodes) => {
+                        send(
+                            channel,
+                            wire,
+                            &RendererToKernel::AccessibilityDone {
+                                view,
+                                nav,
+                                request,
+                                nodes,
+                            },
+                        )?;
+                    }
+                    Err(err) => {
+                        send(
+                            channel,
+                            wire,
+                            &RendererToKernel::Error {
+                                code: err.code,
+                                request,
                                 detail: err.detail,
                             },
                         )?;

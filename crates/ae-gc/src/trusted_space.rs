@@ -230,6 +230,11 @@ pub(crate) struct CellRecord {
 struct LiveEntry {
     ptr: CompressedPtr,
     mark_slot: u32,
+    /// Whether `directory` currently holds this cell's concurrent trace info.
+    /// Keeping published entries across SATB cycles turns Initial Mark's
+    /// directory sync into O(new cells) instead of an O(all live cells)
+    /// rebuild inside the STW pause.
+    in_directory: bool,
 }
 
 /// Lock-free epoch-stamped tri-color mark slab living in Trusted Space.
@@ -840,7 +845,11 @@ impl TrustedSpace {
             live_index: u32::try_from(self.live_list.len()).unwrap_or(u32::MAX),
             in_extents_map,
         };
-        self.live_list.push(LiveEntry { ptr, mark_slot });
+        self.live_list.push(LiveEntry {
+            ptr,
+            mark_slot,
+            in_directory: false,
+        });
         self.cells.insert(ptr, record);
         // Concurrent publication is deliberately a separate second phase. The heap first finishes
         // object initialization, metadata registration, and allocation-edge capture; only then may
@@ -849,14 +858,23 @@ impl TrustedSpace {
         Ok(mark_slot)
     }
 
-    /// Synchronizes the sharded concurrent marker directory with all live cells before starting
-    /// a concurrent SATB major cycle (caller holds the SATB worker paused).
+    /// Synchronizes the sharded concurrent marker directory with the live cells
+    /// that were not published in an earlier cycle. Entries for cells already
+    /// present stay in place; entries for cells removed/relocated while the
+    /// directory was inactive were removed/updated by the mutators, so only
+    /// new live cells are inserted here. Caller holds the SATB worker paused.
     pub(crate) fn activate_directory_for_marking(&mut self) {
         if self.directory_active {
             return;
         }
-        self.directory.clear();
-        for (&ptr, record) in &self.cells {
+        for index in 0..self.live_list.len() {
+            if self.live_list[index].in_directory {
+                continue;
+            }
+            let ptr = self.live_list[index].ptr;
+            let Some(record) = self.cells.get(&ptr) else {
+                continue;
+            };
             if record.pending_death {
                 continue;
             }
@@ -871,18 +889,21 @@ impl TrustedSpace {
                     trace_sync,
                 },
             );
+            self.live_list[index].in_directory = true;
         }
         self.directory_active = true;
     }
 
-    /// Deactivates and clears the concurrent marker directory once SATB marking is inactive so
-    /// nursery allocations and minor scavenges avoid sharded lock churn.
+    /// Deactivates the concurrent marker directory once SATB marking is
+    /// inactive. Published entries stay for the next cycle; cells allocated
+    /// while inactive remain unpublished until activation. Removals and
+    /// relocations clean up published entries immediately, so no stale
+    /// mapping can be observed when the worker is resumed.
     pub(crate) fn deactivate_directory(&mut self) {
         if !self.directory_active {
             return;
         }
         self.directory_active = false;
-        self.directory.clear();
     }
 
     /// Publishes a fully initialized/registered cell to the concurrent marker directory.
@@ -890,16 +911,22 @@ impl TrustedSpace {
         if !self.directory_active {
             return;
         }
-        if let Some(record) = self.cells.get(&ptr)
-            && let Some(descriptor) = self.descriptor(record.descriptor_id)
+        let Some(record) = self.cells.get(&ptr) else {
+            return;
+        };
+        let Some(descriptor) = self.descriptor(record.descriptor_id) else {
+            return;
+        };
+        let live_index = record.live_index as usize;
+        let info = ConcurrentCellInfo {
+            mark_slot: record.mark_slot,
+            trace_sync: descriptor.trace_sync_fn,
+        };
+        self.directory.insert(ptr, info);
+        if let Some(entry) = self.live_list.get_mut(live_index)
+            && entry.ptr == ptr
         {
-            self.directory.insert(
-                ptr,
-                ConcurrentCellInfo {
-                    mark_slot: record.mark_slot,
-                    trace_sync: descriptor.trace_sync_fn,
-                },
-            );
+            entry.in_directory = true;
         }
     }
 
@@ -909,6 +936,10 @@ impl TrustedSpace {
         // entry's back-pointer. The index is always in range by construction; the
         // fallback retains consistency if that invariant ever broke.
         let idx = record.live_index as usize;
+        let in_directory = self
+            .live_list
+            .get(idx)
+            .is_some_and(|entry| entry.ptr == ptr && entry.in_directory);
         if idx < self.live_list.len() && self.live_list[idx].ptr == ptr {
             self.live_list.swap_remove(idx);
             if let Some(moved) = self.live_list.get(idx)
@@ -921,7 +952,10 @@ impl TrustedSpace {
             self.live_list.retain(|entry| entry.ptr != ptr);
         }
         self.release_cell_extent(ptr, record.size, record.in_extents_map);
-        if self.directory_active {
+        if in_directory {
+            // Entries persist across inactive cycles, so remove published cells
+            // even when the directory is currently inactive; otherwise a later
+            // activation could expose a stale mapping to the marker.
             self.directory.remove(ptr);
         }
         self.mark_slab.clear_slot(record.mark_slot);
@@ -953,16 +987,22 @@ impl TrustedSpace {
             record.in_extents_map =
                 self.record_cell_extent(new_start, new_end, new_semi, use_fast_path);
         }
-        if self.directory_active {
-            self.directory.remove(old_ptr);
-        }
         record.ptr = new_ptr;
         record.region = new_region;
-
         // The mark slot travels with the object; only the address changes in the dense list.
         let live_index = record.live_index as usize;
+        let old_in_directory = self
+            .live_list
+            .get(live_index)
+            .is_some_and(|entry| entry.ptr == old_ptr && entry.in_directory);
+        if old_in_directory {
+            // Published entries persist across inactive cycles; move or retire
+            // the mapping immediately so no stale address survives.
+            self.directory.remove(old_ptr);
+        }
         if live_index < self.live_list.len() && self.live_list[live_index].ptr == old_ptr {
             self.live_list[live_index].ptr = new_ptr;
+            self.live_list[live_index].in_directory = false;
         } else {
             debug_assert!(false, "live_list out of lockstep in relocate_cell");
         }
@@ -984,6 +1024,11 @@ impl TrustedSpace {
                     trace_sync,
                 },
             );
+            if let Some(entry) = self.live_list.get_mut(live_index)
+                && entry.ptr == new_ptr
+            {
+                entry.in_directory = true;
+            }
         }
         Ok(record)
     }
@@ -999,10 +1044,8 @@ impl TrustedSpace {
             self.nursery_start,
             self.nursery_start.saturating_add(self.nursery_semi_bytes),
         ];
-        if self.directory_active {
-            self.directory_active = false;
-            self.directory.clear();
-        }
+        self.directory_active = false;
+        self.directory.clear();
     }
 
     #[inline]

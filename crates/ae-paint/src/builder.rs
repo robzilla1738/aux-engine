@@ -359,6 +359,7 @@ impl<'a> DisplayListBuilder<'a> {
             positioned_layers: Vec::new(),
             inline_effects: HashMap::new(),
             active_sc: 0,
+            paint_phase: NormalPaintPhase::Block,
             active_target: PaintTarget::Normal,
             seq: 0,
             index: 0,
@@ -455,8 +456,12 @@ struct StackingContext {
     own_hits: Vec<Range<usize>>,
     /// Step 3: child stacking contexts with negative `z-index`.
     neg_z: Vec<ChildStackingEntry>,
-    /// Steps 4–7: in-flow non-positioned descendants (blocks, floats, inlines).
-    normal_items: Vec<Range<usize>>,
+    /// Step 4: in-flow non-positioned block-level descendants.
+    normal_block_items: Vec<Range<usize>>,
+    /// Step 5: non-positioned floats.
+    normal_float_items: Vec<Range<usize>>,
+    /// Step 6: in-flow inline-level descendants, line boxes, and text runs.
+    normal_inline_items: Vec<Range<usize>>,
     /// Step 4 hit-test regions: in-flow non-positioned block boxes.
     normal_block_hits: Vec<Range<usize>>,
     /// Step 5 hit-test regions: in-flow non-positioned floats.
@@ -511,6 +516,14 @@ enum NormalHitBucket {
     Inline,
 }
 
+/// CSS 2.2 Appendix E normal-flow paint phasing within a stacking context.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NormalPaintPhase {
+    Block,
+    Float,
+    Inline,
+}
+
 /// Where newly emitted display items in the current fragment are recorded.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PaintTarget {
@@ -550,6 +563,8 @@ struct Recorder<'a> {
     inline_effects: HashMap<(usize, EffectNodeId, NodeSlot), InlineEffectEntry>,
     /// Active stacking context for the fragment currently being walked.
     active_sc: usize,
+    /// CSS 2.2 Appendix E phase of the fragment currently being walked.
+    paint_phase: NormalPaintPhase,
     /// Active paint target within `active_sc`.
     active_target: PaintTarget,
     /// Monotonic tie-breaker for entries with equal `(z_index, tree_order)`.
@@ -619,9 +634,23 @@ impl Recorder<'_> {
 
         let saved_sc = self.active_sc;
         let saved_target = self.active_target;
+        let saved_phase = self.paint_phase;
         let saved_text_clip = self.text_clip_layers.clone();
         let saved_box_origin = self.current_box_origin;
         let saved_line = self.current_line;
+        self.paint_phase = match self.paint_phase {
+            // A float and an inline-block paint their subtrees atomically in
+            // their own phase.
+            phase @ (NormalPaintPhase::Float | NormalPaintPhase::Inline) => phase,
+            NormalPaintPhase::Block => match fragment.kind {
+                FragmentKind::Float { .. } => NormalPaintPhase::Float,
+                FragmentKind::Line
+                | FragmentKind::Text
+                | FragmentKind::InlineBlock
+                | FragmentKind::Effect => NormalPaintPhase::Inline,
+                _ => NormalPaintPhase::Block,
+            },
+        };
         if matches!(fragment.kind, FragmentKind::Line) {
             let line_id = self.next_line;
             self.next_line = self.next_line.saturating_add(1);
@@ -929,6 +958,7 @@ impl Recorder<'_> {
         }
         self.active_sc = saved_sc;
         self.active_target = saved_target;
+        self.paint_phase = saved_phase;
         self.text_clip_layers = saved_text_clip;
         self.current_box_origin = saved_box_origin;
         self.current_line = saved_line;
@@ -1359,7 +1389,19 @@ impl Recorder<'_> {
                         .normal_outline_items
                         .push(range);
                 } else {
-                    self.contexts[self.active_sc].normal_items.push(range);
+                    match self.paint_phase {
+                        NormalPaintPhase::Block => {
+                            self.contexts[self.active_sc].normal_block_items.push(range);
+                        }
+                        NormalPaintPhase::Float => {
+                            self.contexts[self.active_sc].normal_float_items.push(range);
+                        }
+                        NormalPaintPhase::Inline => {
+                            self.contexts[self.active_sc]
+                                .normal_inline_items
+                                .push(range);
+                        }
+                    }
                 }
             }
             PaintTarget::PositionedLayer(layer_id) => {
@@ -1403,7 +1445,13 @@ impl Recorder<'_> {
         for entry in sc.neg_z {
             self.emit_stacking_context(entry.sc_id, pool, out, hit_pool, hit_out);
         }
-        for range in sc.normal_items {
+        for range in sc.normal_block_items {
+            drain_range(range, pool, out);
+        }
+        for range in sc.normal_float_items {
+            drain_range(range, pool, out);
+        }
+        for range in sc.normal_inline_items {
             drain_range(range, pool, out);
         }
         for range in sc.normal_block_hits {

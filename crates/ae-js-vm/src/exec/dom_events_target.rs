@@ -201,7 +201,7 @@ impl<'gc> Interp<'gc> {
         arg_count: usize,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let global = self.window_object()?;
-        if self.is_nullish(this) || self.same_value(this, global)? {
+        if self.same_value(this, global)? {
             return self.window_add_listener(this, type_arg, callback, options, arg_count);
         }
         if let Some(cell) = this.cell
@@ -248,7 +248,7 @@ impl<'gc> Interp<'gc> {
         arg_count: usize,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let global = self.window_object()?;
-        if self.is_nullish(this) || self.same_value(this, global)? {
+        if self.same_value(this, global)? {
             return self.window_remove_listener(this, type_arg, callback, options, arg_count);
         }
         if let Some(cell) = this.cell
@@ -293,7 +293,7 @@ impl<'gc> Interp<'gc> {
         arg_count: usize,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let global = self.window_object()?;
-        if self.is_nullish(this) || self.same_value(this, global)? {
+        if self.same_value(this, global)? {
             return self.window_dispatch_event(this, event, arg_count);
         }
         if let Some(cell) = this.cell

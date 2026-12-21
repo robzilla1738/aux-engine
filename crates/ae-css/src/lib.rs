@@ -20,6 +20,7 @@ pub mod parser;
 pub mod property;
 pub mod selector;
 mod sha256;
+pub mod shape;
 pub mod starting_style;
 pub mod stylesheet;
 pub mod timeline;
@@ -54,6 +55,11 @@ pub use color_mix::{
     ColorMix, ColorMixError, MixPercentages, MixedColor, parse_color_mix, parse_color_mix_args,
     parse_color_mix_from_values,
 };
+pub use shape::{
+    BasicShape, BorderRadius, FillRule, PathCommand, PositionAxis, RadialExtent, RectEdge,
+    ShapeBox, ShapeOutside, ShapePosition, ShapeRadius, parse_shape_margin, parse_shape_outside,
+};
+
 pub use selector::{
     AttributeCaseSensitivity, AttributeOperator, AttributeSelector, Combinator, ComplexSelector,
     CompoundSelector, Directionality, NamespaceConstraint, NthSelector, PseudoClass, PseudoElement,

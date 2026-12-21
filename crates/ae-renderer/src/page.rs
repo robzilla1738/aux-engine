@@ -13,11 +13,12 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use ae_base::NodeSlot;
-use ae_dom::Document;
+use ae_dom::{Document, DomError};
 use ae_embed::DocumentView;
 use ae_embed::Embed;
 use ae_ipc_schema::{
-    DamageRect, ErrorCode, FrameSeq, ImeKind, KeyKind, NavId, PixelFormat, PointerKind, ViewId,
+    A11yNode, DamageRect, ErrorCode, FrameSeq, ImeKind, KeyKind, MAX_A11Y_NODES,
+    MAX_A11Y_TEXT_BYTES, NavId, PixelFormat, PointerKind, ViewId,
 };
 use ae_js_vm::DomHostError;
 use ae_raster::LinearColor;
@@ -202,12 +203,13 @@ impl Page {
         let mut options = render_options(width, height, scale_milli);
         options.scroll = Some(scroll);
         // A child reads its own `file:` subresources; there is no network
-        // loader in a renderer, so only file documents get a resolver.
+        // loader in a renderer, so only file documents get a resolver. The
+        // document URL still drives DOM URL resolution through the realm's
+        // base URL; renderer layout must never open a `NetLoader` because
+        // synchronous layout would block on network I/O (and the sandboxed
+        // child has no network permission to begin with).
         let document_dir = file_document_dir(url);
         options.document_dir.clone_from(&document_dir);
-        if url.starts_with("http://") || url.starts_with("https://") {
-            options.document_url = Some(url.to_owned());
-        }
 
         let mut embed = Embed::empty().map_err(|err| PageError::new(err.to_string()))?;
         embed
@@ -722,6 +724,64 @@ impl Page {
         Ok(mutations)
     }
 
+    /// Flattens the live document's accessibility tree with frame-local bounds.
+    ///
+    /// Spec: WAI-ARIA 1.2 §5.4 / HTML-AAM §3 roles through `ae-a11y`, with
+    /// boxes from the child's own live layout. The host never reads its shadow
+    /// document for accessibility; this answer is authoritative.
+    ///
+    /// # Errors
+    /// Returns [`PageError`] when the snapshot, layout, or document query fails.
+    pub(crate) fn accessibility(&self) -> Result<Vec<A11yNode>, PageError> {
+        let (roots, slots) = self
+            .embed
+            .accessibility_tree_with_slots()
+            .map_err(|err| PageError::new(err.to_string()))?;
+        let options = render_options(self.width, self.height, self.scale_milli);
+        let Some(document) = self.embed.document() else {
+            return Err(PageError::new("page has no live document"));
+        };
+        let mut cache = LiveRenderCache::new();
+        let (_styles, fragment) = layout_live_document(&document, &options, &mut cache)
+            .map_err(|err| PageError::new(err.to_string()))?;
+        let focused_slot = document.focused_element();
+        let mut out = Vec::new();
+        let mut stack: Vec<_> = roots.iter().rev().collect();
+        while let Some(node) = stack.pop() {
+            if out.len() >= MAX_A11Y_NODES {
+                break;
+            }
+            let slot = slots.get(&node.id).copied();
+            let bounds = match slot {
+                Some(target) => slot_bounds(&fragment, &document, target)
+                    .map_err(|err| PageError::new(err.to_string()))?
+                    .unwrap_or((0.0, 0.0, 0.0, 0.0)),
+                None => (0.0, 0.0, 0.0, 0.0),
+            };
+            let dom_id = slot
+                .and_then(|target| document.attribute(target, "id").ok().flatten())
+                .map(|id| truncate_wire(id, MAX_A11Y_TEXT_BYTES))
+                .unwrap_or_default();
+            out.push(A11yNode {
+                id: node.id,
+                role: node.role.name().to_owned(),
+                level: node.role.level().unwrap_or(0),
+                name: truncate_wire(&node.name, MAX_A11Y_TEXT_BYTES),
+                description: truncate_wire(&node.description, MAX_A11Y_TEXT_BYTES),
+                dom_id,
+                focused: slot.is_some() && slot == focused_slot,
+                x: bounds.0,
+                y: bounds.1,
+                width: bounds.2,
+                height: bounds.3,
+            });
+            for child in node.children.iter().rev() {
+                stack.push(child);
+            }
+        }
+        Ok(out)
+    }
+
     /// Re-renders and returns the frame (used by input and eval paths).
     ///
     /// # Errors
@@ -747,6 +807,159 @@ impl Page {
             damage: DamageRect::full(live.image.width, live.image.height),
         })
     }
+}
+
+/// Truncates a wire string to `max` bytes on a UTF-8 boundary.
+fn truncate_wire(value: &str, max: usize) -> String {
+    if value.len() <= max {
+        return value.to_owned();
+    }
+    let mut end = max;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value[..end].to_owned()
+}
+
+/// Border-box fragment owner for an element box.
+fn element_border_box(fragment: &ae_layout::Fragment) -> Option<NodeSlot> {
+    if fragment.box_pseudo.is_none()
+        && matches!(
+            fragment.kind,
+            ae_layout::FragmentKind::Block
+                | ae_layout::FragmentKind::Float { .. }
+                | ae_layout::FragmentKind::InlineBlock
+                | ae_layout::FragmentKind::Flex
+                | ae_layout::FragmentKind::Grid
+                | ae_layout::FragmentKind::Table
+                | ae_layout::FragmentKind::TableRow
+                | ae_layout::FragmentKind::TableCell
+                | ae_layout::FragmentKind::Math
+        )
+    {
+        fragment.node
+    } else {
+        None
+    }
+}
+
+fn collect_border_boxes(
+    fragment: &ae_layout::Fragment,
+    target: NodeSlot,
+    out: &mut Vec<ae_layout::PhysicalRect>,
+) {
+    if element_border_box(fragment) == Some(target) {
+        out.push(fragment.rect);
+    }
+    for child in &fragment.children {
+        collect_border_boxes(child, target, out);
+    }
+}
+
+fn collect_text_boxes(
+    fragment: &ae_layout::Fragment,
+    owner: NodeSlot,
+    out: &mut Vec<ae_layout::PhysicalRect>,
+) {
+    if matches!(fragment.kind, ae_layout::FragmentKind::Text) && fragment.node == Some(owner) {
+        out.push(fragment.rect);
+    }
+    for child in &fragment.children {
+        collect_text_boxes(child, owner, out);
+    }
+}
+
+fn hit_target_node(fragment: &ae_layout::Fragment) -> Option<NodeSlot> {
+    if fragment.box_pseudo.is_some() {
+        return None;
+    }
+    if matches!(fragment.kind, ae_layout::FragmentKind::Text) {
+        return fragment.node;
+    }
+    element_border_box(fragment)
+}
+
+fn collect_inline_descendant_boxes(
+    fragment: &ae_layout::Fragment,
+    document: &Document,
+    target: NodeSlot,
+    out: &mut Vec<ae_layout::PhysicalRect>,
+) -> Result<(), DomError> {
+    if let Some(node) = hit_target_node(fragment)
+        && fragment.rect.width > 0.0
+        && fragment.rect.height > 0.0
+        && is_ancestor_or_self(document, target, node)?
+    {
+        out.push(fragment.rect);
+    }
+    for child in &fragment.children {
+        collect_inline_descendant_boxes(child, document, target, out)?;
+    }
+    Ok(())
+}
+
+fn is_ancestor_or_self(
+    document: &Document,
+    ancestor: NodeSlot,
+    mut candidate: NodeSlot,
+) -> Result<bool, DomError> {
+    for _ in 0..256 {
+        if candidate == ancestor {
+            return Ok(true);
+        }
+        if let Some(parent) = document.parent(candidate)? {
+            candidate = parent;
+        } else if let Some(host) = document.shadow_host(candidate)? {
+            candidate = host;
+        } else {
+            return Ok(false);
+        }
+    }
+    Ok(false)
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn slot_bounds(
+    root: &ae_layout::Fragment,
+    document: &Document,
+    slot: NodeSlot,
+) -> Result<Option<(f32, f32, f32, f32)>, DomError> {
+    if !document.is_connected(slot)? {
+        return Ok(None);
+    }
+    let mut rects = Vec::new();
+    if document.node_type(slot)? == 3 {
+        if let Some(parent) = document.parent(slot)? {
+            collect_text_boxes(root, parent, &mut rects);
+            if rects.is_empty() {
+                collect_border_boxes(root, parent, &mut rects);
+            }
+        }
+    } else {
+        collect_border_boxes(root, slot, &mut rects);
+        if rects.is_empty() {
+            collect_inline_descendant_boxes(root, document, slot, &mut rects)?;
+        }
+    }
+    let Some(first) = rects.first() else {
+        return Ok(None);
+    };
+    let mut x0 = first.x;
+    let mut y0 = first.y;
+    let mut x1 = first.x + first.width;
+    let mut y1 = first.y + first.height;
+    for rect in rects.iter().skip(1) {
+        x0 = x0.min(rect.x);
+        y0 = y0.min(rect.y);
+        x1 = x1.max(rect.x + rect.width);
+        y1 = y1.max(rect.y + rect.height);
+    }
+    Ok(Some((
+        x0 as f32,
+        y0 as f32,
+        (x1 - x0) as f32,
+        (y1 - y0).max(0.0) as f32,
+    )))
 }
 
 /// Directory of a `file:` document, for its relative subresources.
@@ -935,6 +1148,78 @@ mod tests {
         assert_eq!(before.delta(print(3, 10, 0xBB)), 1);
         // Shrinking the tree counts the same as growing it.
         assert_eq!(before.delta(print(1, 10, 0xAA)), 3);
+    }
+
+    /// Spec: SPEC §6 partition — a sandboxed child has no network loader, so
+    /// an HTTP document's layout queries must never open a network connection
+    /// for a subresource. This guards the cross-platform contract that the
+    /// macOS Seatbelt profile used to hide.
+    #[test]
+    fn http_document_layout_never_opens_network_connections()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        use super::{NavId, Page, ViewId};
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        listener.set_nonblocking(true)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let worker = {
+            let stop = Arc::clone(&stop);
+            let accepts = Arc::clone(&accepts);
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            accepts.fetch_add(1, Ordering::Relaxed);
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                            let mut buf = [0_u8; 512];
+                            let _ = stream.read(&mut buf);
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                            let _ = stream.flush();
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+        };
+
+        let url = format!("http://{addr}/app.html");
+        let html =
+            r#"<!doctype html><html><body><img src="/slow.png"><input id="search"></body></html>"#;
+        let view = ViewId::new(1).ok_or("view id")?;
+        let loaded = Page::load(view, NavId::new(1), &url, html, 640, 480, 1000, (0, 0), 1);
+        let stops = match loaded {
+            Ok((mut page, _report)) => page.focusables().map_err(|error| error.to_string()),
+            Err(error) => Err(error.to_string()),
+        };
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = worker.join();
+        assert_eq!(
+            accepts.load(Ordering::Relaxed),
+            0,
+            "child layout opened a network connection"
+        );
+        let stops = stops?;
+        assert_eq!(stops.len(), 1);
+        assert_eq!(
+            stops.first().map(|(_, name)| name.as_str()),
+            Some("input#search")
+        );
+        Ok(())
     }
 }
 

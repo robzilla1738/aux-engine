@@ -10,9 +10,11 @@
 
 use std::time::Duration;
 
+#[cfg(any(all(target_os = "macos", target_arch = "aarch64"), test))]
+use crate::SurfaceView;
 use crate::{
     AppKitError, Appearance, CloseReason, EventCounts, EventDisposition, PumpWake, RichEvent,
-    SurfaceView, Visibility, WindowEvent,
+    Visibility, WindowEvent,
 };
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -2037,6 +2039,11 @@ mod platform_impl {
     /// with [`AppKitError::UnsupportedPlatform`] on this platform.
     #[derive(Debug)]
     pub(crate) struct PlatformWindow;
+
+    /// `(view, generation)` table key, re-exported for the collision test on
+    /// every target so the test compiles off macOS too.
+    #[cfg(test)]
+    pub(crate) type SurfaceKey = (super::SurfaceView, ae_embed::host::SurfaceGeneration);
 
     // The stub always succeeds, but the signature must stay uniform with
     // the macOS implementation, which can fail with NotMainThread or a

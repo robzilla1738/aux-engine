@@ -1,11 +1,11 @@
 //! Live layout, DOM hit-testing, accessibility bounding boxes, and frame paint.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ae_a11y::{AccessibleNode, Role};
+use ae_a11y::Role;
 use ae_base::{FrameId, NodeSlot, ProcessId, StoragePartitionId};
 use ae_css::media::MediaEnvironment;
 use ae_dom::{Document, DomError};
@@ -14,7 +14,7 @@ use ae_net::client::{FetchRequest, HttpClient, Timeouts};
 use ae_net::partition::NetworkPartitionKey;
 use ae_net::ua::{Platform, UserAgent};
 use ae_paint::{DisplayListBuilder, HitTestScene, PaintPropertyTrees, fragment_slot};
-use ae_raster::{Point, Rect};
+use ae_raster::Point;
 use ae_render_tree::{RenderTree, ScopedBuildOptions, StyleMap};
 use ae_runtime::dom::layout_tree::{LayoutArena, viewport_overflow_source};
 use ae_runtime::dom::stylesheets::{
@@ -526,65 +526,6 @@ pub(super) fn hit_test_element_with_scene(
         .map(|region| region.dom_node))
 }
 
-/// Computes transformed, clip-intersected document-space bounds for `slot`
-/// directly from a shared [`HitTestScene`] (falling back to descendant visual
-/// rects for inline containers such as `<a>` wrapping spans or images).
-pub(super) fn node_bounds_with_scene(
-    scene: &HitTestScene,
-    properties: &PaintPropertyTrees,
-    document: &Document,
-    slot: NodeSlot,
-) -> Result<Option<A11yBounds>, InteractionError> {
-    if !document.is_connected(slot)? {
-        return Ok(None);
-    }
-    let query_slot = if document.node_type(slot)? == TEXT_NODE {
-        let Some(parent) = document.parent(slot)? else {
-            return Ok(None);
-        };
-        parent
-    } else {
-        slot
-    };
-    let mut rects = scene
-        .visual_rects_of_with(query_slot, properties)
-        .map_err(|err| InteractionError::Render(err.to_string()))?;
-    if rects.is_empty() {
-        for region in &scene.regions {
-            if region.visibility_hidden {
-                continue;
-            }
-            if is_ancestor_or_self(document, query_slot, region.dom_node)?
-                && let Some(r) = ae_paint::region_visual_rect(region, properties)
-                    .map_err(|err| InteractionError::Render(err.to_string()))?
-            {
-                rects.push(r);
-            }
-        }
-    }
-    Ok(union_paint_rects(&rects))
-}
-
-fn union_paint_rects(rects: &[Rect]) -> Option<A11yBounds> {
-    let first = rects.first()?;
-    let mut x0 = first.x0;
-    let mut y0 = first.y0;
-    let mut x1 = first.x1;
-    let mut y1 = first.y1;
-    for rect in rects.iter().skip(1) {
-        x0 = x0.min(rect.x0);
-        y0 = y0.min(rect.y0);
-        x1 = x1.max(rect.x1);
-        y1 = y1.max(rect.y1);
-    }
-    Some(A11yBounds {
-        x: x0,
-        y: y0,
-        width: (x1 - x0).max(0.0),
-        height: (y1 - y0).max(0.0),
-    })
-}
-
 pub(super) fn node_bounds_in_frame(
     root: &Fragment,
     document: &Document,
@@ -652,44 +593,6 @@ fn collect_inline_descendant_boxes(
         collect_inline_descendant_boxes(child, document, target, out)?;
     }
     Ok(())
-}
-
-pub(super) fn flatten_frame_a11y(
-    frame_id: FrameId,
-    process_id: ProcessId,
-    roots: &[AccessibleNode],
-    slots: &BTreeMap<u32, NodeSlot>,
-    laid: &LaidDocument,
-    document: &Document,
-    origin_in_root: (f32, f32),
-) -> Result<Vec<StitchedA11yNode>, InteractionError> {
-    let focused_slot = document.focused_element();
-    let mut out = Vec::new();
-    let mut stack: Vec<&AccessibleNode> = roots.iter().rev().collect();
-    while let Some(node) = stack.pop() {
-        let slot = slots.get(&node.id).copied();
-        let local_bounds = match slot {
-            Some(target) => {
-                node_bounds_with_scene(&laid.hit_test, &laid.hit_test.properties, document, target)?
-                    .unwrap_or(A11yBounds::ZERO)
-            }
-            None => A11yBounds::ZERO,
-        };
-        out.push(StitchedA11yNode {
-            frame_id,
-            process_id,
-            node_id: node.id,
-            role: node.role,
-            name: node.name.clone(),
-            description: node.description.clone(),
-            focused: slot.is_some() && slot == focused_slot,
-            bounds_in_root: local_bounds.offset(origin_in_root.0, origin_in_root.1),
-        });
-        for child in node.children.iter().rev() {
-            stack.push(child);
-        }
-    }
-    Ok(out)
 }
 
 pub(super) struct LivePaintMetrics {

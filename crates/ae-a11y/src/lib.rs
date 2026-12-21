@@ -19,19 +19,27 @@
 //! Each exposed node carries the WAI-ARIA 1.2 §6 states that
 //! [`panel_json`] serializes for the devtools panel.
 //!
-//! Absent: CSS-generated content (`::before`/`::after`/`::marker`) and
-//! style-dependent exclusion, including `display`/`visibility` and the
-//! stylesheet-driven layouts of `datalist` and closed `details`, because the
-//! snapshot carries no styles. The never-rendered metadata subtrees (`head`,
-//! `script`, `style`, `template`, `title`) are still excluded without styles,
-//! so their source and metadata text never joins a name or the page text.
-//! Also absent: shadow DOM slots; the localized default strings of valueless
-//! `input type="submit"`/`reset`/`image`; the full HTML table header-cell
-//! inference (a `th` without `scope` is a column header); `grid`/`treegrid`
-//! and the presentational-conflict resolution. The owned macOS
-//! `NSAccessibility` adapter model is [`macos_tree`]; live `AppKit`
-//! linkage, the `AT-SPI` bridge, OOPIF stitching, text ranges, and live
-//! regions are absent.
+//! [`SnapshotProjection`] optionally adds computed-style and tree-projection
+//! facts without changing [`Snapshot::new`] callers: CSS `display: none` /
+//! `visibility: hidden`/`collapse` / `display: contents` / block-level text
+//! separation (CSS Display 3 §2, CSS 2.2 §11.2, `AccName` §4.3.2 steps 2.1
+//! and 2.6), `text-transform` case mapping (CSS Text 3 §2.1), resolved
+//! `::before`/`::after`/`::marker` text alternatives (CSS Generated Content 3
+//! §2, CSS Lists 3 §3.1), and shadow-root/slot flat-tree projection (CSS
+//! Scoping 1 §4, WHATWG DOM §4.2.2.3–5). The snapshot still carries facts
+//! rather than CSSOM: the caller resolves the cascade and presents computed
+//! values. [`computed_role_of`] projects the `WebDriver` computed role without
+//! accessibility-tree visibility exclusion.
+//!
+//! Absent: the stylesheet-driven layouts of `datalist` and closed `details`;
+//! evaluating raw CSS `content`/counter syntax inside this crate (the
+//! projection supplies already-resolved text alternatives); the localized
+//! default strings of valueless `input type="submit"`/`reset`/`image`; the
+//! full HTML table header-cell inference (a `th` without `scope` is a column
+//! header); `grid`/`treegrid` and the presentational-conflict resolution. The
+//! owned macOS `NSAccessibility` adapter model is [`macos_tree`]; live
+//! `AppKit` linkage, the `AT-SPI` bridge, OOPIF stitching, text ranges, and
+//! live regions are absent.
 
 mod name;
 mod platform_macos;
@@ -43,8 +51,13 @@ pub use platform_macos::{
     MacAction, MacAttribute, MacNode, MacRole, MacValue, mac_actions, mac_role, macos_tree,
 };
 pub use role::{Role, mapped_role};
-pub use snapshot::{Attribute, Snapshot, SnapshotError, SnapshotNode};
-pub use tree::{AccessibleNode, Invalid, States, Toggle, accessibility_tree, panel_json};
+pub use snapshot::{
+    Attribute, Display, NodeFacts, Snapshot, SnapshotError, SnapshotNode, SnapshotProjection,
+    TextTransform, Visibility,
+};
+pub use tree::{
+    AccessibleNode, Invalid, States, Toggle, accessibility_tree, computed_role_of, panel_json,
+};
 
 /// `AccName` 1.2 §4.1 accessible name computation for any snapshot node.
 ///

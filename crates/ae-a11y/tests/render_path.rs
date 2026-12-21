@@ -335,15 +335,13 @@ fn a12_fixtures_expose_one_document_object_with_their_page_text() -> TestResult 
         for word in ["underline", "overline", "strike"] {
             assert!(
                 occurrences(&flattened, word) <= 1,
-                "{name}: {word:?} appears more than once in {:?}",
-                flattened
+                "{name}: {word:?} appears more than once in {flattened:?}"
             );
         }
         // Every fixture <title> ends in "fixture": metadata is not page text.
         assert!(
             !flattened.contains("fixture"),
-            "{name}: the <title> text leaked into {:?}",
-            flattened
+            "{name}: the <title> text leaked into {flattened:?}"
         );
     }
     Ok(())

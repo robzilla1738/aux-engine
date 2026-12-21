@@ -1,0 +1,419 @@
+{
+  "files": [
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 77,
+        "UNSUPPORTED": 0
+      },
+      "interfaces": [
+        "url"
+      ],
+      "path": "url.idlharness.any.js",
+      "subtests": [
+        {
+          "message": "",
+          "name": "idl_test setup",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "idl_test validation",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URL interface: existence and properties of interface object",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URL interface object length",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URL interface object name",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URL interface: legacy window alias",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URL interface: existence and properties of interface prototype object",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URL interface: existence and properties of interface prototype object's \"constructor\" property",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URL interface: existence and properties of interface prototype object's @@unscopables property",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URL interface: operation parse(USVString, optional USVString)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URL interface: operation canParse(USVString, optional USVString)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URL interface: attribute href",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URL interface: stringifier",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URL interface: attribute origin",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URL interface: attribute protocol",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URL interface: attribute username",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URL interface: attribute password",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URL interface: attribute host",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URL interface: attribute hostname",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URL interface: attribute port",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URL interface: attribute pathname",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URL interface: attribute search",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URL interface: attribute searchParams",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URL interface: attribute hash",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URL interface: operation toJSON()",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URL must be primary interface of new URL(\"https://example.com/a?b=c\")",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Stringification of new URL(\"https://example.com/a?b=c\")",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URL interface: new URL(\"https://example.com/a?b=c\") must inherit property \"parse(USVString, optional USVString)\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URL interface: calling parse(USVString, optional USVString) on new URL(\"https://example.com/a?b=c\") with too few arguments must throw TypeError",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URL interface: new URL(\"https://example.com/a?b=c\") must inherit property \"canParse(USVString, optional USVString)\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URL interface: calling canParse(USVString, optional USVString) on new URL(\"https://example.com/a?b=c\") with too few arguments must throw TypeError",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URL interface: new URL(\"https://example.com/a?b=c\") must inherit property \"href\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URL interface: new URL(\"https://example.com/a?b=c\") must inherit property \"origin\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URL interface: new URL(\"https://example.com/a?b=c\") must inherit property \"protocol\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URL interface: new URL(\"https://example.com/a?b=c\") must inherit property \"username\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URL interface: new URL(\"https://example.com/a?b=c\") must inherit property \"password\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URL interface: new URL(\"https://example.com/a?b=c\") must inherit property \"host\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URL interface: new URL(\"https://example.com/a?b=c\") must inherit property \"hostname\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URL interface: new URL(\"https://example.com/a?b=c\") must inherit property \"port\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URL interface: new URL(\"https://example.com/a?b=c\") must inherit property \"pathname\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URL interface: new URL(\"https://example.com/a?b=c\") must inherit property \"search\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URL interface: new URL(\"https://example.com/a?b=c\") must inherit property \"searchParams\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URL interface: new URL(\"https://example.com/a?b=c\") must inherit property \"hash\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URL interface: new URL(\"https://example.com/a?b=c\") must inherit property \"toJSON()\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URL interface: toJSON operation on new URL(\"https://example.com/a?b=c\")",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URLSearchParams interface: existence and properties of interface object",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URLSearchParams interface object length",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URLSearchParams interface object name",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URLSearchParams interface: existence and properties of interface prototype object",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URLSearchParams interface: existence and properties of interface prototype object's \"constructor\" property",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URLSearchParams interface: existence and properties of interface prototype object's @@unscopables property",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URLSearchParams interface: attribute size",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URLSearchParams interface: operation append(USVString, USVString)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URLSearchParams interface: operation delete(USVString, optional USVString)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URLSearchParams interface: operation get(USVString)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URLSearchParams interface: operation getAll(USVString)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URLSearchParams interface: operation has(USVString, optional USVString)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URLSearchParams interface: operation set(USVString, USVString)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URLSearchParams interface: operation sort()",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URLSearchParams interface: iterable<USVString, USVString>",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URLSearchParams interface: stringifier",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URLSearchParams must be primary interface of new URLSearchParams(\"a=b\")",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Stringification of new URLSearchParams(\"a=b\")",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URLSearchParams interface: new URLSearchParams(\"a=b\") must inherit property \"size\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URLSearchParams interface: new URLSearchParams(\"a=b\") must inherit property \"append(USVString, USVString)\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URLSearchParams interface: calling append(USVString, USVString) on new URLSearchParams(\"a=b\") with too few arguments must throw TypeError",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URLSearchParams interface: new URLSearchParams(\"a=b\") must inherit property \"delete(USVString, optional USVString)\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URLSearchParams interface: calling delete(USVString, optional USVString) on new URLSearchParams(\"a=b\") with too few arguments must throw TypeError",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URLSearchParams interface: new URLSearchParams(\"a=b\") must inherit property \"get(USVString)\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URLSearchParams interface: calling get(USVString) on new URLSearchParams(\"a=b\") with too few arguments must throw TypeError",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URLSearchParams interface: new URLSearchParams(\"a=b\") must inherit property \"getAll(USVString)\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URLSearchParams interface: calling getAll(USVString) on new URLSearchParams(\"a=b\") with too few arguments must throw TypeError",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URLSearchParams interface: new URLSearchParams(\"a=b\") must inherit property \"has(USVString, optional USVString)\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URLSearchParams interface: calling has(USVString, optional USVString) on new URLSearchParams(\"a=b\") with too few arguments must throw TypeError",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URLSearchParams interface: new URLSearchParams(\"a=b\") must inherit property \"set(USVString, USVString)\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URLSearchParams interface: calling set(USVString, USVString) on new URLSearchParams(\"a=b\") with too few arguments must throw TypeError",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "URLSearchParams interface: new URLSearchParams(\"a=b\") must inherit property \"sort()\" with the proper type",
+          "status": "PASS"
+        }
+      ],
+      "unavailable": []
+    }
+  ],
+  "filter": null,
+  "fuel": 4000000000,
+  "limit": null,
+  "missing_interfaces": [],
+  "schema": "aux-engine/wpt-idlharness/2",
+  "tests": "crates/ae-testing/idlharness/url.idlharness.any.js",
+  "totals": {
+    "error": 0,
+    "fail": 0,
+    "files_executed": 1,
+    "files_selected": 1,
+    "pass": 77,
+    "subtests": 77,
+    "unsupported": 0
+  }
+}

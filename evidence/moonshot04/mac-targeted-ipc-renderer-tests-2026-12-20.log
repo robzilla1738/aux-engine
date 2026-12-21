@@ -1,0 +1,34 @@
+   Compiling ae-js-vm v0.1.0 (/Volumes/1TB/aux-engine/crates/ae-js-vm)
+   Compiling ae-devtools v0.1.0 (/Volumes/1TB/aux-engine/crates/ae-devtools)
+   Compiling ae-runtime v0.1.0 (/Volumes/1TB/aux-engine/crates/ae-runtime)
+   Compiling ae-embed v0.1.0 (/Volumes/1TB/aux-engine/crates/ae-embed)
+   Compiling ae-shell-headless v0.1.0 (/Volumes/1TB/aux-engine/crates/ae-shell-headless)
+   Compiling ae-renderer v0.1.0 (/Volumes/1TB/aux-engine/crates/ae-renderer)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 8m 18s
+     Running unittests src/lib.rs (target/debug/deps/ae_ipc-5a9f09c93440bf39)
+
+running 7 tests
+test shm::tests::publishes_only_the_damaged_rows ... ok
+test shm::tests::rejects_a_damage_rect_outside_the_frame ... ok
+test tests::exchanges_typed_messages_over_socket_pair ... ok
+test tests::passes_a_descriptor_with_a_frame ... ok
+test tests::try_recv_reports_none_without_consuming ... ok
+test tests::a_partial_frame_survives_a_deadline ... ok
+test tests::deadline_separates_silence_from_closure ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running unittests src/main.rs (target/debug/deps/ae_renderer-92addcb615ae465f)
+
+running 3 tests
+test page::tests::fingerprint_counts_structure_text_and_any_change ... ok
+test page::tests::fingerprint_is_zero_only_when_nothing_changed ... ok
+test page::tests::http_document_layout_never_opens_network_connections ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+
+   Doc-tests ae_ipc
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s

@@ -270,7 +270,7 @@ pub const SCRIPT_ELEMENT_REFLECTION: &str = "\
       mp.load = function () { this.__aeMediaPaused = true; };\
     }\
     if (typeof mp.canPlayType !== 'function') {\
-      mp.canPlayType = function () { return ''; };\
+      mp.canPlayType = function (type) { return ''; };\
     }\
     if (typeof HTMLVideoElement === 'function' && HTMLVideoElement.prototype) {\
       reflectBoolOn(HTMLVideoElement.prototype, 'playsInline', 'playsinline');\
@@ -452,23 +452,25 @@ pub(crate) const SCRIPT_BRIDGE: &str = "\
       mp.load = function () { this.__aeMediaPaused = true; };\
     }\
     if (typeof mp.canPlayType !== 'function') {\
-      mp.canPlayType = function () { return ''; };\
+      mp.canPlayType = function (type) { return ''; };\
     }\
     if (typeof HTMLVideoElement === 'function' && HTMLVideoElement.prototype) {\
       reflectBoolOn(HTMLVideoElement.prototype, 'playsInline', 'playsinline');\
       reflectOn(HTMLVideoElement, 'poster', 'poster');\
     }\
   }\
-  if (Object.getOwnPropertyDescriptor(document, 'currentScript')) { return; }\
-  Object.defineProperty(document, 'currentScript', {\
-    configurable: true,\
-    enumerable: false,\
-    get: function () {\
+  if (typeof Document === 'function' && Document.prototype && !Object.getOwnPropertyDescriptor(Document.prototype, 'currentScript')) {\
+    var cs = { get currentScript() {\
       var stack = window.__aeClassicScriptStack;\
       if (!stack || stack.length === 0) { return null; }\
       return stack[stack.length - 1];\
-    }\
-  });\
+    } };\
+    Object.defineProperty(Document.prototype, 'currentScript', {\
+      configurable: true,\
+      enumerable: true,\
+      get: Object.getOwnPropertyDescriptor(cs, 'currentScript').get\
+    });\
+  }\
 })()";
 
 /// Classic scripts evaluated for one document.

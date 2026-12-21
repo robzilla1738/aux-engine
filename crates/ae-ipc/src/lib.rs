@@ -489,6 +489,19 @@ mod tests {
     use ae_ipc_schema::{PROTOCOL_VERSION, ViewId};
 
     #[test]
+    fn passes_a_descriptor_with_a_frame() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::fd::AsRawFd as _;
+
+        let (mut kernel, mut renderer) = channel_pair()?;
+        let file = std::fs::File::open("/dev/null")?;
+        kernel.send_with_fd(&KernelToRenderer::Ping { nonce: 7 }, file.as_raw_fd())?;
+        assert_eq!(renderer.recv()?, KernelToRenderer::Ping { nonce: 7 });
+        let received = renderer.take_fd().ok_or("missing SCM_RIGHTS descriptor")?;
+        assert!(received.as_raw_fd() >= 0);
+        Ok(())
+    }
+
+    #[test]
     fn exchanges_typed_messages_over_socket_pair() -> Result<(), Box<dyn std::error::Error>> {
         let (mut kernel, mut renderer) = channel_pair()?;
         let pid = ae_base::ProcessId::new(1);

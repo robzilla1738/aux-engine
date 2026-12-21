@@ -279,7 +279,9 @@ impl<'gc> Interp<'gc> {
             })?;
             let event = vm.root_native(Val::from_cell(event_cell));
             vm.dom_event_attach_own_is_trusted(event.get(vm))?;
-            vm.set_str(event.get(vm), "data", data_root.get(vm), true)?;
+            // `MessageEvent.data` is a prototype getter over the event's
+            // hidden detail slot (WHATWG HTML §7.3.2).
+            vm.dom_event_set_detail(event_cell, data_root.get(vm))?;
             let empty_str = vm.new_string("")?;
             let empty_root = vm.root_native(empty_str);
             vm.set_str(event.get(vm), "origin", empty_root.get(vm), true)?;

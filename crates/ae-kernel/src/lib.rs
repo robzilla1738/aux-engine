@@ -34,7 +34,7 @@ mod session;
 mod trace;
 mod view;
 
-pub use ae_ipc_schema::{ImeKind, KeyKind, PointerKind};
+pub use ae_ipc_schema::{A11yNode, ImeKind, KeyKind, PointerKind};
 pub use assign::{AgentClusterKey, IsolationError, IsolationMode};
 pub use frame::{FocusTarget, FrameBox, FrameError, FramePoint, FrameTree, HitTarget};
 pub use history::{
@@ -1390,6 +1390,34 @@ fn run_socket_renderer_worker(mut channel: RendererChannel) -> bool {
                         nav,
                         request,
                         text: "stub text".to_owned(),
+                    })
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+            Ok(KernelToRenderer::Accessibility { view, nav, request }) => {
+                if !stub_matches(current.as_ref(), view, nav, &mut channel) {
+                    return false;
+                }
+                if channel
+                    .send(&RendererToKernel::AccessibilityDone {
+                        view,
+                        nav,
+                        request,
+                        nodes: vec![A11yNode {
+                            id: 1,
+                            role: "button".to_owned(),
+                            level: 0,
+                            name: "stub button".to_owned(),
+                            description: String::new(),
+                            dom_id: "stub".to_owned(),
+                            focused: true,
+                            x: 0.0,
+                            y: 0.0,
+                            width: 10.0,
+                            height: 10.0,
+                        }],
                     })
                     .is_err()
                 {

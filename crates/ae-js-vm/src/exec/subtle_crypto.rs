@@ -287,7 +287,9 @@ pub(crate) fn install<'gc>(
     let derive_bits = make_fn(
         scope,
         "deriveBits",
-        3,
+        // Spec: WHATWG Web IDL §3.7.4 + Web Crypto §5.2: `length` is optional,
+        // so the required argument count is 2.
+        2,
         N_SUBTLE_DERIVE_BITS,
         function_proto,
         false,
@@ -327,9 +329,12 @@ pub(crate) fn install<'gc>(
         function_proto,
         false,
     )?;
+    // Spec: Web Crypto §5.1: `getRandomValues` is an operation of the
+    // `Crypto` interface prototype object, not an own property of the
+    // `crypto` instance.
     def_gc(
         scope,
-        crypto,
+        crypto_proto,
         "getRandomValues",
         random_values,
         true,
@@ -3361,7 +3366,7 @@ mod tests {
         eval(&mut realm, &source)?;
         assert_eq!(eval(&mut realm, "out")?, super::encode_hex(&expected));
         assert_eq!(eval(&mut realm, "badLength")?, "OperationError");
-        assert_eq!(eval(&mut realm, "crypto.subtle.deriveBits.length")?, "3");
+        assert_eq!(eval(&mut realm, "crypto.subtle.deriveBits.length")?, "2");
         Ok(())
     }
 

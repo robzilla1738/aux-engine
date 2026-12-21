@@ -3105,8 +3105,12 @@ impl Session {
             }
             let _ = &self.active;
         }
+        let focus_id = if self.probe.is_some() {
+            self.active_mut().browser.focused_dom_id().ok().flatten()
+        } else {
+            None
+        };
         if let Some(probe) = &self.probe {
-            let focus_id = self.active().browser.focused_dom_id().ok().flatten();
             *probe.last_click.borrow_mut() = Some(ClickProbe {
                 page_point: (f64::from(lx), f64::from(ly)),
                 hit_tag: outcome.hit.tag_name.clone(),
@@ -3120,14 +3124,15 @@ impl Session {
     }
 
     /// Records the focus stop an interaction just produced, when probed.
-    fn record_focus_probe(&self) {
-        let Some(probe) = &self.probe else {
+    fn record_focus_probe(&mut self) {
+        if self.probe.is_none() {
             return;
-        };
-        let browser = &self.active().browser;
-        let element = browser.focused_dom_id().ok().flatten();
-        let frame_id = browser.focused_target().frame_id;
-        *probe.last_focus.borrow_mut() = Some(FocusProbe { element, frame_id });
+        }
+        let element = self.active_mut().browser.focused_dom_id().ok().flatten();
+        let frame_id = self.active().browser.focused_target().frame_id;
+        if let Some(probe) = &self.probe {
+            *probe.last_focus.borrow_mut() = Some(FocusProbe { element, frame_id });
+        }
     }
 
     fn handle_page_pointer_move(
@@ -4053,7 +4058,7 @@ impl Session {
                 {
                     return self.finish_activation_navigation(nav, modifiers, window);
                 }
-                if self.active().browser.focused_element_id().is_some() {
+                if self.active_mut().browser.focused_element_id().is_some() {
                     self.active_mut().invalidate_cache();
                     return self.present(window);
                 }
@@ -6367,9 +6372,9 @@ fn check_focused_value(session: &mut Session, needle: &str) -> Result<String, St
     Ok(format!("assert_focused_value:{}", truncate(&val, 40)))
 }
 
-fn check_focused_id(session: &Session, expected: &str) -> Result<String, String> {
+fn check_focused_id(session: &mut Session, expected: &str) -> Result<String, String> {
     let actual = session
-        .active()
+        .active_mut()
         .browser
         .focused_element_id()
         .unwrap_or_default();
@@ -8190,7 +8195,7 @@ impl LiveDriver {
         let Ok(mut session) = self.session.try_borrow_mut() else {
             return 0;
         };
-        let Ok(Some((frame, bounds))) = session.active().browser.focused_local_bounds() else {
+        let Ok(Some((frame, bounds))) = session.active_mut().browser.focused_local_bounds() else {
             return 0;
         };
         // The shadow raster is CSS-pixel sized, so frame-local CSS bounds index

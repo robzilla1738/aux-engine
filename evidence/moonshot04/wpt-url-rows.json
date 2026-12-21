@@ -1,0 +1,15 @@
+{
+  "suite": "wpt/url",
+  "crate": "ae-url",
+  "totals": {"pass": 4338, "fail": 0, "unclaimed": 39, "measured": 4338},
+  "rows": {
+    "IdnaTestV2.json": {"pass": 2675, "fail": 0, "unclaimed": 0, "measured": 2675},
+    "percent-encoding.json": {"pass": 7, "fail": 0, "unclaimed": 9, "measured": 7},
+    "setters_tests.json": {"pass": 284, "fail": 0, "unclaimed": 0, "measured": 284},
+    "toascii.json": {"pass": 87, "fail": 0, "unclaimed": 0, "measured": 87},
+    "url-setters-stripping.any.js": {"pass": 290, "fail": 0, "unclaimed": 30, "measured": 290},
+    "url-statics-parse.any.js": {"pass": 16, "fail": 0, "unclaimed": 0, "measured": 16},
+    "urltestdata-javascript-only.json": {"pass": 3, "fail": 0, "unclaimed": 0, "measured": 3},
+    "urltestdata.json": {"pass": 976, "fail": 0, "unclaimed": 0, "measured": 976}
+  }
+}

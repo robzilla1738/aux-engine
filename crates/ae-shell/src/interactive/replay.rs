@@ -396,7 +396,7 @@ pub fn replay_canonical_journey(
     let (copied_selection, selection_highlighted) =
         exercise_selection_and_scroll(&mut browser, root_frame, &mut steps)?;
     let a11y_landmarks =
-        verify_stitched_a11y(&browser, child_frame.frame_id, child_rect, &mut steps)?;
+        verify_stitched_a11y(&mut browser, child_frame.frame_id, child_rect, &mut steps)?;
 
     let realm_isolated = verify_js_realm_isolation(&mut browser, root_frame, child_frame.frame_id)?;
     let partition_isolation = browser.verify_partition_isolation(CHILD_OOPIF_URL)?;
@@ -553,7 +553,7 @@ fn exercise_selection_and_scroll(
 }
 
 fn verify_stitched_a11y(
-    browser: &InteractiveBrowser,
+    browser: &mut InteractiveBrowser,
     child_frame: ae_base::FrameId,
     child_rect: FrameBox,
     steps: &mut Vec<InteractionStep>,

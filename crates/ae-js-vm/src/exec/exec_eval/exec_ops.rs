@@ -461,6 +461,20 @@ impl<'gc> Interp<'gc> {
         setter: Option<Val<'gc>>,
         enumerable: bool,
     ) -> Result<(), Fail<'gc>> {
+        self.def_accessor_with_configurable(obj, key, getter, setter, enumerable, true)
+    }
+
+    /// Defines an accessor with explicit `[[Configurable]]`, used by Web IDL
+    /// `[LegacyUnforgeable]` attributes (`configurable: false`).
+    pub(in super::super) fn def_accessor_with_configurable(
+        &mut self,
+        obj: Val<'gc>,
+        key: &PKey,
+        getter: Option<Val<'gc>>,
+        setter: Option<Val<'gc>>,
+        enumerable: bool,
+        configurable: bool,
+    ) -> Result<(), Fail<'gc>> {
         let Some(cell) = obj.cell else {
             return Err(self.type_error("Cannot define a property on a primitive"));
         };
@@ -472,6 +486,7 @@ impl<'gc> Interp<'gc> {
                             return;
                         };
                         prop.enumerable = enumerable;
+                        prop.configurable = configurable;
                         if let Some(getter) = getter {
                             prop.getter = token.field_option(getter.cell);
                         }
@@ -491,7 +506,7 @@ impl<'gc> Interp<'gc> {
                 prop.accessor = true;
                 prop.writable = false;
                 prop.enumerable = enumerable;
-                prop.configurable = true;
+                prop.configurable = configurable;
                 prop.value = crate::cell::Slot::undef();
                 if let Some(getter) = getter {
                     prop.getter = token.field_option(getter.cell);

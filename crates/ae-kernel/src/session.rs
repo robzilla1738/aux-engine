@@ -91,6 +91,7 @@ enum Kind {
     HitTest,
     Focusables,
     Text,
+    Accessibility,
     Pointer,
     Key,
     Ime,
@@ -144,6 +145,8 @@ pub enum Outcome {
     Focusables(Vec<(u32, String)>),
     /// Rendered text.
     Text(String),
+    /// Flattened accessible nodes with bounds.
+    A11y(Vec<ae_ipc_schema::A11yNode>),
     /// An input was handled.
     Input(InputOutcome),
     /// The host cancelled it.
@@ -933,6 +936,30 @@ impl IsolatedSession {
         Ok(id)
     }
 
+    /// Submits an accessibility tree scan.
+    ///
+    /// # Errors
+    /// See [`Self::submit_eval`].
+    pub fn submit_accessibility(
+        &mut self,
+        frame: FrameId,
+        trace: &mut Trace,
+        now: Instant,
+    ) -> Result<RequestId, KernelError> {
+        let (view, nav) = self.frame_view(frame).ok_or(KernelError::MissingView)?;
+        self.live(frame, view, nav, trace)?;
+        let process_id = self.frame_process(frame)?;
+        let id = self.alloc_request()?;
+        let handle = self.processes.handle(process_id)?;
+        handle.send(&KernelToRenderer::Accessibility {
+            view,
+            nav,
+            request: id.raw(),
+        })?;
+        self.record(id, frame, view, nav, Kind::Accessibility, now);
+        Ok(id)
+    }
+
     /// Submits a scroll.
     ///
     /// # Errors
@@ -1144,6 +1171,27 @@ impl IsolatedSession {
             Outcome::Focusables(stops) => Ok(stops),
             _ => Err(KernelError::ProtocolViolation(
                 "unexpected focusables outcome",
+            )),
+        }
+    }
+
+    /// Accessibility tree of `frame`. Synchronous wrapper.
+    ///
+    /// # Errors
+    /// See [`Self::submit_accessibility`].
+    pub fn accessibility_in_frame(
+        &mut self,
+        frame: FrameId,
+        view: ViewId,
+        nav: NavId,
+        trace: &mut Trace,
+    ) -> Result<Vec<ae_ipc_schema::A11yNode>, KernelError> {
+        self.live(frame, view, nav, trace)?;
+        let id = self.submit_accessibility(frame, trace, Instant::now())?;
+        match self.wait_for(id, trace)? {
+            Outcome::A11y(nodes) => Ok(nodes),
+            _ => Err(KernelError::ProtocolViolation(
+                "unexpected accessibility outcome",
             )),
         }
     }
@@ -1489,6 +1537,7 @@ impl IsolatedSession {
             | M::FocusablesDone { request, .. }
             | M::VisibleTextDone { request, .. }
             | M::InputDone { request, .. }
+            | M::AccessibilityDone { request, .. }
             | M::Cancelled { request, .. }
             | M::Error { request, .. } => *request,
             _ => 0,
@@ -1668,6 +1717,7 @@ impl IsolatedSession {
             })),
             M::FocusablesDone { stops, .. } => Ok(Outcome::Focusables(stops)),
             M::VisibleTextDone { text, .. } => Ok(Outcome::Text(text)),
+            M::AccessibilityDone { nodes, .. } => Ok(Outcome::A11y(nodes)),
             M::InputDone {
                 nav,
                 changed,
@@ -1964,6 +2014,27 @@ impl IsolatedSession {
             for frame_id in frames {
                 self.views.orphan(frame_id, process_id);
                 self.killed.push(frame_id);
+                // A request in flight for the now-dead child can never answer;
+                // settle it immediately as `Exited` instead of leaving it to
+                // expire at its deadline or be misreported as a timeout.
+                let ids: Vec<RequestId> = self
+                    .pending
+                    .values()
+                    .filter(|entry| entry.frame == frame_id)
+                    .map(|entry| entry.id)
+                    .collect();
+                for id in ids {
+                    if let Some(entry) = self.pending.remove(&id) {
+                        self.settled.insert(
+                            id,
+                            Settled {
+                                id,
+                                frame: entry.frame,
+                                result: Err(KernelError::Exited),
+                            },
+                        );
+                    }
+                }
                 trace.counted(
                     CounterKind::Error,
                     self.views.current(frame_id).map(|(view, _, _)| view.raw()),
@@ -2291,6 +2362,10 @@ mod tests {
             session.visible_text_in_frame(frame, view, nav, &mut trace)?,
             "stub text"
         );
+        let a11y = session.accessibility_in_frame(frame, view, nav, &mut trace)?;
+        assert_eq!(a11y.len(), 1);
+        assert_eq!(a11y[0].name, "stub button");
+        assert!(a11y[0].focused);
         let input = session.pointer_in_frame(
             frame,
             view,
@@ -2327,6 +2402,10 @@ mod tests {
         ));
         assert!(matches!(
             session.hit_test_in_frame(frame, old_view, old_nav, 0.0, 0.0, &mut trace),
+            Err(KernelError::Stale(_))
+        ));
+        assert!(matches!(
+            session.accessibility_in_frame(frame, old_view, old_nav, &mut trace),
             Err(KernelError::Stale(_))
         ));
         assert!(matches!(

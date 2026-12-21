@@ -571,7 +571,13 @@ fn property_grammar(name: &str) -> Option<(Grammar, GrammarCoverage)> {
             full,
         ),
         "writing-mode" => (
-            Keywords(&["horizontal-tb", "vertical-rl", "vertical-lr"]),
+            Keywords(&[
+                "horizontal-tb",
+                "vertical-rl",
+                "vertical-lr",
+                "sideways-rl",
+                "sideways-lr",
+            ]),
             full,
         ),
         "direction" => (Keywords(&["ltr", "rtl"]), full),
@@ -806,6 +812,8 @@ fn property_grammar(name: &str) -> Option<(Grammar, GrammarCoverage)> {
         | "fill-rule"
         | "clip"
         | "clip-path"
+        | "shape-outside"
+        | "shape-margin"
         | "filter"
         | "backdrop-filter"
         | "-webkit-backdrop-filter"
@@ -913,6 +921,8 @@ fn dedicated_grammar(name: &str, trimmed: &[ComponentValue]) -> Option<bool> {
                 "grid-lanes-order",
             ],
         ),
+        "shape-outside" => ae_css::shape::parse_shape_outside(trimmed).is_some(),
+        "shape-margin" => ae_css::shape::parse_shape_margin(trimmed).is_some(),
         "contain" => validate_contain(trimmed),
         "container" => validate_container(trimmed),
         "container-name" => validate_container_name(trimmed),
@@ -1689,6 +1699,8 @@ const PROPERTY_REGISTRY: &[&str] = &[
     "fill-rule",
     "clip",
     "clip-path",
+    "shape-outside",
+    "shape-margin",
     "filter",
     "backdrop-filter",
     "-webkit-backdrop-filter",

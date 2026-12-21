@@ -309,7 +309,7 @@ fn script_inserts_doctype_and_rebuilds_a_subtree() -> TestResult {
           && doctype.nextSibling === document.documentElement;
         var duplicate = errorName(function () {
           document.insertBefore(
-            document.createDocumentType('html'), document.documentElement
+            document.createDocumentType('html', '', ''), document.documentElement
           );
         });
         var host = document.createElement('div');

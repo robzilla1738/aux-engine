@@ -35,7 +35,7 @@ use crate::block::{BlockContext, collect_inline_items, layout_block};
 use crate::cache::LayoutCache;
 use crate::constraint::ConstraintSpace;
 use crate::error::LayoutError;
-use crate::exclusion::ExclusionSpace;
+use crate::exclusion::{Clear, ExclusionSpace};
 use crate::flow::{EPS, near, shift_fragment};
 use crate::fragment::{Fragment, FragmentKind, PhysicalRect, PositionedGlyph, translate};
 use crate::token::BreakToken;
@@ -189,6 +189,8 @@ struct AtomicBox {
     below: f64,
     baseline: f64,
     align: VerticalAlign,
+    /// Used `clear` value; clearance applies to the line box holding the box.
+    clear: Clear,
     /// Font size of the box, the basis for `sub` and `super`.
     font_size: f64,
     /// UAX #9 level of the neutral object the box contributes to the line.
@@ -407,6 +409,14 @@ pub(crate) fn layout_lines(
             cursor.cluster = 0;
             continue;
         }
+        if let Some(atomic) = runs[cursor.item].atomic.as_ref()
+            && atomic.clear != Clear::None
+        {
+            let limit = exclusions.clear_limit(atomic.clear) - ctx.constraint.bfc_block_offset;
+            if limit > local_y + EPS {
+                local_y = limit;
+            }
+        }
         let probe = strut_height.max(EPS);
         let band = line_band(ctx, exclusions, local_y, probe);
         let indent = if first_line {
@@ -444,6 +454,35 @@ pub(crate) fn layout_lines(
             band = line_band(ctx, exclusions, local_y, probe);
             let available = (band.width - indent).max(0.0);
             fitted = fit_line(&runs, cursor, available, &strut, use_first_line);
+        }
+        // The strut probe approximates line height before content is fitted;
+        // an inline-block or tall atomic box makes the actual line box taller,
+        // so re-evaluate the shaped band against the fitted line height.
+        let mut band_height = probe;
+        for _ in 0..3 {
+            let next_height = fitted.height.max(strut_height).max(EPS);
+            if (next_height - band_height).abs() <= 1e-9 {
+                break;
+            }
+            band_height = next_height;
+            band = line_band(ctx, exclusions, local_y, band_height);
+            let available = (band.width - indent).max(0.0);
+            fitted = fit_line(&runs, cursor, available, &strut, use_first_line);
+        }
+        // Spec: CSS 2.2 §9.5 — if a shortened line box is too small to
+        // contain any content, shift it downward until it fits beside the
+        // floats or no floats remain. Shape-outside contours vary with y, so
+        // the first fitting position can be anywhere along the float.
+        let available = (band.width - indent).max(0.0);
+        if exclusions.has_shaped_float()
+            && !fitted.stuck
+            && fitted.ink > available + EPS
+            && line_starts_with_atomic(&runs, cursor)
+            && let Some(shifted_y) =
+                find_line_shift(ctx, exclusions, local_y, band_height, indent, fitted.ink)
+        {
+            local_y = shifted_y;
+            continue;
         }
         if let Some(limit) = ctx.constraint.fragmentainer_block_size
             && !lines.is_empty()
@@ -1099,6 +1138,70 @@ fn push_break_run(
     run.box_descent = descent;
     runs.push(run);
     Ok(())
+}
+
+/// Whether the line's first item is an atomic inline box. CSS 2.2 §9.5
+/// shifts a too-small line box down beside floats; text wraps or overflows
+/// normally, while an unbreakable atomic box is retried along the shape.
+fn line_starts_with_atomic(runs: &[Run], cursor: Cursor) -> bool {
+    let mut index = cursor.item;
+    while index < runs.len() {
+        if runs[index].is_float || runs[index].static_mark.is_some() {
+            index += 1;
+            continue;
+        }
+        return runs[index].atomic.is_some();
+    }
+    false
+}
+
+/// Finds the next block position at which a line with `ink` inline content
+/// fits in the band left by floats (CSS 2.2 §9.5). The band can widen below a
+/// shaped float's top edge, so crossing positions are found by scanning and
+/// then refined by bisection.
+fn find_line_shift(
+    ctx: &LineContext<'_>,
+    exclusions: &ExclusionSpace,
+    local_y: f64,
+    probe: f64,
+    indent: f64,
+    ink: f64,
+) -> Option<f64> {
+    let fits = |y: f64| -> bool {
+        let band = line_band(ctx, exclusions, y, probe);
+        let available = (band.width - indent).max(0.0);
+        available >= ink - EPS
+    };
+    if fits(local_y) {
+        return None;
+    }
+    let max_bottom = exclusions.lowest_bottom() - ctx.constraint.bfc_block_offset;
+    if max_bottom <= local_y + EPS {
+        return None;
+    }
+    let step = 1.0_f64;
+    let mut prev = local_y;
+    let mut y = local_y + step;
+    let mut found = None;
+    while y <= max_bottom + step {
+        if fits(y.min(max_bottom)) {
+            found = Some(y.min(max_bottom));
+            break;
+        }
+        prev = y;
+        y += step;
+    }
+    let mut high = found?;
+    let mut low = prev;
+    for _ in 0..60 {
+        let mid = f64::midpoint(low, high);
+        if fits(mid) {
+            high = mid;
+        } else {
+            low = mid;
+        }
+    }
+    (high > local_y + 1e-4).then_some(high)
 }
 
 fn line_band(
@@ -2513,6 +2616,7 @@ fn layout_atomic(
             below,
             baseline,
             align,
+            clear: used.clear,
             font_size,
             level,
             path: Vec::new(),
@@ -2574,6 +2678,7 @@ fn layout_atomic(
         baseline,
         fragment: laid.fragment,
         align,
+        clear: used.clear,
         font_size,
         level,
         path: path.to_vec(),
@@ -2709,6 +2814,7 @@ fn layout_ruby(
         baseline: ascent,
         fragment,
         align: vertical_align(element.style, &used)?,
+        clear: used.clear,
         font_size: used.font_size,
         level: inline_level(&used, ctx.block.direction),
         path: Vec::new(),

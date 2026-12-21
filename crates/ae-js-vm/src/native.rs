@@ -1373,6 +1373,58 @@ pub(crate) const N_EVENT_CANCEL_BUBBLE_SET: u32 = 920;
 pub(crate) const N_EVENT_RETURN_VALUE: u32 = 921;
 /// Legacy `Event.returnValue` setter.
 pub(crate) const N_EVENT_RETURN_VALUE_SET: u32 = 922;
+/// `TextEvent.initTextEvent` (legacy UI Events).
+pub(crate) const N_INIT_TEXT_EVENT: u32 = 5011;
+/// `new ProcessingInstruction(target, data = "")` (WHATWG DOM §4.15).
+pub(crate) const N_DOM_PI_CTOR: u32 = 5012;
+/// `Node.lookupPrefix(namespace)` (WHATWG DOM §4.4).
+pub(crate) const N_DOM_LOOKUP_PREFIX: u32 = 5013;
+/// `ParentNode.moveBefore(node, child)` (WHATWG DOM §4.2.5).
+pub(crate) const N_DOM_MOVE_BEFORE: u32 = 5014;
+/// `DocumentOrShadowRoot.customElementRegistry` / `Element.customElementRegistry`.
+pub(crate) const N_DOM_CUSTOM_ELEMENT_REGISTRY: u32 = 5015;
+/// `ShadowRoot.delegatesFocus`.
+pub(crate) const N_DOM_SHADOW_DELEGATES_FOCUS: u32 = 5016;
+/// `ShadowRoot.serializable`.
+pub(crate) const N_DOM_SHADOW_SERIALIZABLE: u32 = 5017;
+/// `ShadowRoot.clonable`.
+pub(crate) const N_DOM_SHADOW_CLONABLE: u32 = 5018;
+/// Hidden `MutationRecord` brand in `JsCell::primitive_id`.
+pub(crate) const MUTATION_RECORD_BRAND: u32 = 0x00de_0001;
+/// `MutationRecord` attribute getters (WHATWG DOM §4.3.3).
+pub(crate) const N_DOM_RECORD_TYPE: u32 = 5020;
+pub(crate) const N_DOM_RECORD_TARGET: u32 = 5021;
+pub(crate) const N_DOM_RECORD_ADDED: u32 = 5022;
+pub(crate) const N_DOM_RECORD_REMOVED: u32 = 5023;
+pub(crate) const N_DOM_RECORD_PREV: u32 = 5024;
+pub(crate) const N_DOM_RECORD_NEXT: u32 = 5025;
+pub(crate) const N_DOM_RECORD_ATTR_NAME: u32 = 5026;
+pub(crate) const N_DOM_RECORD_ATTR_NS: u32 = 5027;
+pub(crate) const N_DOM_RECORD_OLD_VALUE: u32 = 5028;
+/// `AbstractRange` / `NodeRange` shared attribute getters.
+pub(crate) const N_DOM_ABSTRACT_START_OFFSET: u32 = 5029;
+pub(crate) const N_DOM_ABSTRACT_END_OFFSET: u32 = 5030;
+pub(crate) const N_DOM_ABSTRACT_COLLAPSED: u32 = 5031;
+pub(crate) const N_DOM_NODE_RANGE_START_CONTAINER: u32 = 5032;
+pub(crate) const N_DOM_NODE_RANGE_END_CONTAINER: u32 = 5033;
+/// `Element.assignedSlot` / `Text.assignedSlot` (WHATWG DOM §4.2.2).
+pub(crate) const N_DOM_ASSIGNED_SLOT: u32 = 5034;
+/// Generic reflected-attribute accessor entry points (WHATWG HTML §2.6.5).
+pub(crate) const N_DOM_REFLECT_GET: u32 = 5035;
+pub(crate) const N_DOM_REFLECT_SET: u32 = 5036;
+/// Reflected-attribute kinds stored in the accessor function's `primitive_id`.
+pub(crate) const REFLECT_STRING: u32 = 0;
+pub(crate) const REFLECT_NULLABLE_STRING: u32 = 1;
+pub(crate) const REFLECT_BOOL: u32 = 2;
+pub(crate) const REFLECT_NUMBER: u32 = 3;
+pub(crate) const REFLECT_TEXT: u32 = 4;
+pub(crate) const REFLECT_STATE_BOOL: u32 = 5;
+pub(crate) const REFLECT_STATE_ATTR_BOOL: u32 = 6;
+pub(crate) const REFLECT_STATE_NUMBER: u32 = 7;
+pub(crate) const REFLECT_STATE_OBJECT: u32 = 8;
+pub(crate) const REFLECT_READONLY_ATTR_STRING: u32 = 9;
+pub(crate) const REFLECT_CONST_BOOL: u32 = 10;
+pub(crate) const REFLECT_CONST_NUMBER: u32 = 11;
 /// `Event.composed` getter (WHATWG DOM §2.9).
 pub(crate) const N_EVENT_COMPOSED: u32 = 3236;
 /// `Window.addEventListener`.
@@ -2565,7 +2617,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         function_proto,
         false,
     )?;
-    def_accessor_pair(
+    def_builtin_accessor_pair(
         scope,
         error_proto,
         "stack",
@@ -2593,7 +2645,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         }
     })?;
     for key in ["caller", "arguments"] {
-        def_accessor_pair(
+        def_builtin_accessor_pair(
             scope,
             function_proto,
             key,
@@ -2723,7 +2775,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
             } else {
                 None
             };
-            def_accessor_pair(scope, regexp_ctor, key, Some(getter), setter)?;
+            def_builtin_accessor_pair(scope, regexp_ctor, key, Some(getter), setter)?;
         }
     }
     for index in 0..9u32 {
@@ -2736,7 +2788,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
             function_proto,
             false,
         )?;
-        def_accessor_pair(scope, regexp_ctor, &key, Some(getter), None)?;
+        def_builtin_accessor_pair(scope, regexp_ctor, &key, Some(getter), None)?;
     }
     let regexp_escape = make_fn(scope, "escape", 1, N_REGEXP_ESCAPE, function_proto, false)?;
     def_gc(
@@ -2894,7 +2946,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         function_proto,
         false,
     )?;
-    def_accessor_pair(
+    def_builtin_accessor_pair(
         scope,
         object_proto,
         "__proto__",
@@ -5267,6 +5319,124 @@ fn proxy_revocable<'gc>(
     vm.proxy_revocable_impl(target, handler)
 }
 
+/// Number of required arguments for a Web IDL operation.
+///
+/// Spec: WHATWG Web IDL §3.7.4: the value of an operation's `length` property
+/// is the length of the shortest argument list in its effective overload set
+/// (its count of required arguments). Calling an operation with fewer than
+/// that many arguments throws a `TypeError` before any argument conversion
+/// starts (Web IDL §3.7.4 "invoke").
+///
+/// The DOM, Range, Selection, Storage and URL entry points whose native
+/// handlers previously let missing arguments arrive as `undefined` are listed
+/// here so the check happens once, before receiver branding or conversions.
+fn webidl_required_args(id: u32) -> Option<usize> {
+    match id {
+        // WHATWG DOM §4.4 Node, §4.5 Document, §4.6 Element, §4.2.5 ParentNode,
+        // §4.2.6 ChildNode, §4.10 CharacterData, §4.11 Text.
+        N_DOM_APPEND_CHILD
+        | N_DOM_REMOVE_CHILD
+        | N_DOM_CONTAINS
+        | N_DOM_COMPARE_DOCUMENT_POSITION
+        | N_DOM_IS_SAME_NODE
+        | N_DOM_IS_EQUAL_NODE
+        | N_DOM_LOOKUP_NAMESPACE_URI
+        | N_DOM_LOOKUP_PREFIX
+        | N_DOM_IS_DEFAULT_NAMESPACE
+        | N_DOM_ADOPT_NODE
+        | N_DOM_IMPORT_NODE
+        | N_DOM_GET_ATTRIBUTE
+        | N_DOM_HAS_ATTRIBUTE
+        | N_DOM_REMOVE_ATTRIBUTE
+        | N_DOM_GET_ATTRIBUTE_NODE
+        | N_DOM_SET_ATTRIBUTE_NODE
+        | N_DOM_SET_ATTRIBUTE_NODE_NS
+        | N_DOM_REMOVE_ATTRIBUTE_NODE
+        | N_DOM_TOGGLE_ATTRIBUTE
+        | N_DOM_GET_BY_ID
+        | N_DOM_GET_BY_ID_IN
+        | N_DOM_QUERY_SELECTOR
+        | N_DOM_QUERY_SELECTOR_ALL
+        | N_DOM_MATCHES
+        | N_DOM_CLOSEST
+        | N_DOM_GET_BY_TAG_NAME
+        | N_DOM_GET_BY_CLASS_NAME
+        | N_DOM_GET_BY_NAME
+        | N_DOM_CREATE_ELEMENT
+        | N_DOM_CREATE_TEXT
+        | N_DOM_CREATE_COMMENT
+        | N_DOM_CREATE_CDATA_SECTION
+        | N_DOM_CREATE_ATTRIBUTE
+        | N_DOM_CREATE_TREE_WALKER
+        | N_DOM_CREATE_NODE_ITERATOR
+        | N_DOM_SPLIT_TEXT
+        | N_DOM_APPEND_DATA
+        // WHATWG DOM §5.6 Range and Selection API §5.2.
+        | N_DOM_RANGE_SET_START_BEFORE
+        | N_DOM_RANGE_SET_START_AFTER
+        | N_DOM_RANGE_SET_END_BEFORE
+        | N_DOM_RANGE_SET_END_AFTER
+        | N_DOM_RANGE_SELECT_NODE
+        | N_DOM_RANGE_SELECT_NODE_CONTENTS
+        | N_DOM_RANGE_CREATE_CONTEXTUAL_FRAGMENT
+        | N_DOM_RANGE_INSERT_NODE
+        | N_DOM_RANGE_SURROUND_CONTENTS
+        | N_DOM_RANGE_INTERSECTS_NODE
+        | N_DOM_SELECTION_GET_RANGE_AT
+        | N_DOM_SELECTION_ADD_RANGE
+        | N_DOM_SELECTION_REMOVE_RANGE
+        | N_DOM_SELECTION_COLLAPSE
+        | N_DOM_SELECTION_SELECT_ALL_CHILDREN
+        // WHATWG URL §6.1–§6.2 and WHATWG HTML §12.2 Storage.
+        | N_URL_CAN_PARSE
+        | N_URL_PARSE
+        | N_URL_PARAMS_DELETE
+        | N_URL_PARAMS_GET
+        | N_URL_PARAMS_GET_ALL
+        | N_URL_PARAMS_HAS
+        | N_STORAGE_KEY
+        | N_STORAGE_GET
+        | N_STORAGE_REMOVE => Some(1),
+        // Two required arguments.
+        N_DOM_INSERT_BEFORE
+        | N_DOM_MOVE_BEFORE
+        | N_DOM_REPLACE_CHILD
+        | N_DOM_CREATE_ELEMENT_NS
+        | N_DOM_CREATE_ATTRIBUTE_NS
+        | N_DOM_CREATE_PROCESSING_INSTRUCTION
+        | N_DOM_PI_CTOR
+        | N_DOM_SET_ATTRIBUTE
+        | N_DOM_GET_ATTRIBUTE_NS
+        | N_DOM_REMOVE_ATTRIBUTE_NS
+        | N_DOM_HAS_ATTRIBUTE_NS
+        | N_DOM_GET_ATTRIBUTE_NODE_NS
+        | N_DOM_INSERT_ADJACENT_ELEMENT
+        | N_DOM_INSERT_ADJACENT_TEXT
+        | N_DOM_INSERT_ADJACENT_HTML
+        | N_DOM_GET_BY_TAG_NAME_NS
+        | N_DOM_INSERT_DATA
+        | N_DOM_DELETE_DATA
+        | N_DOM_SUBSTRING_DATA
+        | N_DOM_OBSERVE
+        | N_DOM_SELECTION_EXTEND
+        | N_DOM_RANGE_SET_START
+        | N_DOM_RANGE_SET_END
+        | N_DOM_RANGE_COMPARE_POINT
+        | N_DOM_RANGE_COMPARE_BOUNDARY_POINTS
+        | N_DOM_RANGE_IS_POINT_IN_RANGE
+        | N_DOM_IMPL_CREATE_DOCUMENT
+        | N_URL_PARAMS_APPEND
+        | N_URL_PARAMS_SET
+        | N_STORAGE_SET => Some(2),
+        // Three required arguments.
+        N_DOM_SET_ATTRIBUTE_NS
+        | N_DOM_REPLACE_DATA
+        | N_DOM_CREATE_DOCUMENT_TYPE
+        | N_DOM_IMPL_CREATE_DOCTYPE => Some(3),
+        _ => None,
+    }
+}
+
 pub(crate) fn call<'gc>(
     vm: &mut Interp<'gc>,
     id: u32,
@@ -5277,6 +5447,15 @@ pub(crate) fn call<'gc>(
     construct: bool,
     direct_eval_syntax: bool,
 ) -> Result<Val<'gc>, Fail<'gc>> {
+    if let Some(required) = webidl_required_args(id)
+        && args.len() < required
+    {
+        let plural = if required == 1 { "" } else { "s" };
+        return Err(vm.type_error(&format!(
+            "{required} argument{plural} required, but only {} present",
+            args.len()
+        )));
+    }
     let arg = |index: usize| args.get(index).copied().unwrap_or_else(Val::undef);
     match id {
         id if crate::exec::perf_api::owns(id) => {
@@ -6357,7 +6536,19 @@ pub(crate) fn call<'gc>(
         N_DOM_IS_SAME_NODE => vm.dom_is_same_node(this, arg(0)),
         N_DOM_IS_EQUAL_NODE => vm.dom_is_equal_node(this, arg(0)),
         N_DOM_LOOKUP_NAMESPACE_URI => vm.dom_lookup_namespace_uri(this, arg(0)),
+        N_DOM_LOOKUP_PREFIX => vm.dom_lookup_prefix(this, arg(0)),
         N_DOM_IS_DEFAULT_NAMESPACE => vm.dom_is_default_namespace(this, arg(0)),
+        N_DOM_MOVE_BEFORE => vm.dom_move_before(this, arg(0), arg(1), args.len()),
+        N_DOM_CUSTOM_ELEMENT_REGISTRY => vm.dom_custom_element_registry(this),
+        N_DOM_RECORD_TYPE => vm.dom_mutation_record_get(this, "type"),
+        N_DOM_RECORD_TARGET => vm.dom_mutation_record_get(this, "target"),
+        N_DOM_RECORD_ADDED => vm.dom_mutation_record_get(this, "addedNodes"),
+        N_DOM_RECORD_REMOVED => vm.dom_mutation_record_get(this, "removedNodes"),
+        N_DOM_RECORD_PREV => vm.dom_mutation_record_get(this, "previousSibling"),
+        N_DOM_RECORD_NEXT => vm.dom_mutation_record_get(this, "nextSibling"),
+        N_DOM_RECORD_ATTR_NAME => vm.dom_mutation_record_get(this, "attributeName"),
+        N_DOM_RECORD_ATTR_NS => vm.dom_mutation_record_get(this, "attributeNamespace"),
+        N_DOM_RECORD_OLD_VALUE => vm.dom_mutation_record_get(this, "oldValue"),
         N_DOM_ATTR_MAP_LENGTH => vm.dom_attribute_map_length(this),
         N_DOM_ATTR_MAP_ITEM => vm.dom_attribute_map_item(this, arg(0)),
         N_DOM_ATTR_MAP_GET_NAMED_ITEM => vm.dom_attribute_map_get_named_item(this, arg(0)),
@@ -6478,10 +6669,16 @@ pub(crate) fn call<'gc>(
         N_DOM_GET_ATTRIBUTE_NAMES => vm.dom_get_attribute_names(this),
         N_DOM_ATTACH_SHADOW => vm.dom_attach_shadow(this, arg(0), args.len()),
         N_DOM_SHADOW_ROOT => vm.dom_shadow_root(this),
+        N_DOM_ASSIGNED_SLOT => vm.dom_assigned_slot(this),
+        N_DOM_REFLECT_GET => vm.dom_reflect_get(callee, this),
+        N_DOM_REFLECT_SET => vm.dom_reflect_set(callee, this, arg(0)),
         N_DOM_GET_ROOT_NODE => vm.dom_get_root_node(this, arg(0)),
         N_DOM_SHADOW_HOST => vm.dom_shadow_host(this),
         N_DOM_SHADOW_MODE => vm.dom_shadow_mode(this),
         N_DOM_SHADOW_SLOT_ASSIGNMENT => vm.dom_shadow_slot_assignment(this),
+        N_DOM_SHADOW_DELEGATES_FOCUS => vm.dom_shadow_delegates_focus(this),
+        N_DOM_SHADOW_SERIALIZABLE => vm.dom_shadow_serializable(this),
+        N_DOM_SHADOW_CLONABLE => vm.dom_shadow_clonable(this),
         N_DOM_SHADOW_INNER_HTML => vm.dom_shadow_inner_html(this),
         N_DOM_SHADOW_INNER_HTML_SET => {
             let value = vm.dom_set_shadow_inner_html(this, arg(0))?;
@@ -6534,6 +6731,7 @@ pub(crate) fn call<'gc>(
             construct,
             args.len(),
         ),
+        N_DOM_PI_CTOR => vm.dom_pi_constructor(arg(0), arg(1), new_target, construct, args.len()),
         N_DOM_DATA_SET => vm.dom_set_data(this, arg(0)),
         N_DOM_DATA_LENGTH => vm.dom_data_length(this),
         N_DOM_APPEND_DATA => vm.dom_append_data(this, arg(0), args.len()),
@@ -6620,6 +6818,11 @@ pub(crate) fn call<'gc>(
         N_DOM_CREATE_RANGE => vm.dom_create_range(this),
         N_DOM_RANGE_CTOR => vm.dom_range_constructor(new_target, construct, "Range"),
         N_DOM_STATIC_RANGE_CTOR => vm.dom_static_range_constructor(args, new_target, construct),
+        N_DOM_ABSTRACT_START_OFFSET => vm.dom_abstract_range_start_offset(this),
+        N_DOM_ABSTRACT_END_OFFSET => vm.dom_abstract_range_end_offset(this),
+        N_DOM_ABSTRACT_COLLAPSED => vm.dom_abstract_range_collapsed(this),
+        N_DOM_NODE_RANGE_START_CONTAINER => vm.dom_node_range_start_container(this),
+        N_DOM_NODE_RANGE_END_CONTAINER => vm.dom_node_range_end_container(this),
         N_DOM_RANGE_START_CONTAINER => vm.dom_range_start_container(this),
         N_DOM_RANGE_START_OFFSET => vm.dom_range_start_offset(this),
         N_DOM_RANGE_END_CONTAINER => vm.dom_range_end_container(this),
@@ -6890,7 +7093,7 @@ pub(crate) fn call<'gc>(
         N_MOD_SHIFT => vm.dom_mod_shift(this),
         N_MOD_ALT => vm.dom_mod_alt(this),
         N_MOD_META => vm.dom_mod_meta(this),
-        N_MOD_GET_STATE => vm.dom_mod_get_state(this, arg(0)),
+        N_MOD_GET_STATE => vm.dom_mod_get_state(this, arg(0), args.len()),
         N_KEY_KEY => vm.dom_key_key(this),
         N_KEY_CODE => vm.dom_key_code_name(this),
         N_KEY_LOCATION => vm.dom_key_location(this),
@@ -6960,6 +7163,9 @@ pub(crate) fn call<'gc>(
         ),
         N_INIT_COMPOSITION => {
             vm.dom_composition_init_event(this, arg(0), arg(1), arg(2), arg(3), arg(4), args.len())
+        }
+        N_INIT_TEXT_EVENT => {
+            vm.dom_text_init_event(this, arg(0), arg(1), arg(2), arg(3), arg(4), args.len())
         }
         N_ABORT_CONTROLLER_CTOR => vm.abort_controller_constructor(callee, new_target, construct),
         N_ABORT_CONTROLLER_SIGNAL => vm.abort_controller_signal(this),
@@ -13596,6 +13802,204 @@ fn def_dom_accessor<'gc>(
     def_dom_attribute_pair(scope, obj, key, Some(getter), setter)
 }
 
+/// Installs the Web IDL `@@unscopables` record for `[Unscopable]` members.
+///
+/// Spec: WHATWG Web IDL §3.7.1: when an interface has `[Unscopable]` members,
+/// the interface prototype object gets a `@@unscopables` data property
+/// `{ [[Writable]]: false, [[Enumerable]]: false, [[Configurable]]: true }`
+/// whose value is a null-prototype object with each member name mapped to
+/// `true` (writable, enumerable, configurable).
+fn def_dom_unscopables<'gc>(
+    scope: &mut GcScope<'gc>,
+    proto: Gc<'gc, JsCell>,
+    names: &[&str],
+) -> Result<(), GcError> {
+    let unscopables = blank(scope, KIND_ORDINARY)?;
+    for name in names {
+        def_num(
+            scope,
+            unscopables,
+            name,
+            value::bool_bits(true),
+            true,
+            true,
+            true,
+        )?;
+    }
+    def_gc_key(
+        scope,
+        proto,
+        Key::Sym(SYM_UNSCOPABLES),
+        unscopables,
+        false,
+        false,
+        true,
+    )
+}
+
+/// Installs the `ParentNode` mixin surface (WHATWG DOM §4.2.5).
+fn install_parent_node_mixin<'gc>(
+    scope: &mut GcScope<'gc>,
+    proto: Gc<'gc, JsCell>,
+    object_proto: Gc<'gc, JsCell>,
+    string_proto: Gc<'gc, JsCell>,
+    function_proto: Gc<'gc, JsCell>,
+) -> Result<(), GcError> {
+    for (key, id) in [
+        ("children", N_DOM_CHILDREN),
+        ("firstElementChild", N_DOM_FIRST_ELEMENT_CHILD),
+        ("lastElementChild", N_DOM_LAST_ELEMENT_CHILD),
+        ("childElementCount", N_DOM_CHILD_ELEMENT_COUNT),
+    ] {
+        def_dom_attribute(scope, proto, key, id, function_proto)?;
+    }
+    install_enumerable(
+        scope,
+        proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[
+            Method {
+                name: "prepend",
+                id: N_DOM_PREPEND,
+                length: 0,
+            },
+            Method {
+                name: "append",
+                id: N_DOM_APPEND,
+                length: 0,
+            },
+            Method {
+                name: "replaceChildren",
+                id: N_DOM_REPLACE_CHILDREN,
+                length: 0,
+            },
+            Method {
+                name: "moveBefore",
+                id: N_DOM_MOVE_BEFORE,
+                length: 2,
+            },
+        ],
+    )
+}
+
+/// Installs the `NonDocumentTypeChildNode` mixin surface (WHATWG DOM §4.2.5).
+fn install_non_document_type_child_node_mixin<'gc>(
+    scope: &mut GcScope<'gc>,
+    proto: Gc<'gc, JsCell>,
+    function_proto: Gc<'gc, JsCell>,
+) -> Result<(), GcError> {
+    for (key, id) in [
+        ("previousElementSibling", N_DOM_PREVIOUS_ELEMENT_SIBLING),
+        ("nextElementSibling", N_DOM_NEXT_ELEMENT_SIBLING),
+    ] {
+        def_dom_attribute(scope, proto, key, id, function_proto)?;
+    }
+    Ok(())
+}
+
+/// Installs the `ChildNode` mixin surface (WHATWG DOM §4.2.4).
+fn install_child_node_mixin<'gc>(
+    scope: &mut GcScope<'gc>,
+    proto: Gc<'gc, JsCell>,
+    object_proto: Gc<'gc, JsCell>,
+    string_proto: Gc<'gc, JsCell>,
+    function_proto: Gc<'gc, JsCell>,
+) -> Result<(), GcError> {
+    install_enumerable(
+        scope,
+        proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[
+            Method {
+                name: "before",
+                id: N_DOM_BEFORE,
+                length: 0,
+            },
+            Method {
+                name: "after",
+                id: N_DOM_AFTER,
+                length: 0,
+            },
+            Method {
+                name: "replaceWith",
+                id: N_DOM_REPLACE_WITH,
+                length: 0,
+            },
+            Method {
+                name: "remove",
+                id: N_DOM_REMOVE,
+                length: 0,
+            },
+        ],
+    )
+}
+
+/// Installs a batch of reflected HTML attribute accessors on `proto`.
+///
+/// The native entry points read the attribute or state slot from the
+/// accessor function's hidden metadata (`text`, `primitive_id`, `number`), so
+/// one native implementation serves every reflected property while each
+/// getter/setter function retains its Web IDL `get`/`set` name and length.
+fn install_reflect_specs<'gc>(
+    scope: &mut GcScope<'gc>,
+    proto: Gc<'gc, JsCell>,
+    function_proto: Gc<'gc, JsCell>,
+    specs: &[(&'static str, u32, &'static str, f64, bool)],
+) -> Result<(), GcError> {
+    for &(name, kind, attr, default, writable) in specs {
+        // Existing hand-written reflection (URL-valued `src`, unsigned-long
+        // image dimensions, form controls, ...) is richer than generic
+        // attribute reflection; never overwrite it.
+        if scope.get(proto)?.prop_pos_str(name).is_some() {
+            continue;
+        }
+        let getter = make_fn(
+            scope,
+            &format!("get {name}"),
+            0,
+            N_DOM_REFLECT_GET,
+            function_proto,
+            false,
+        )?;
+        mutate(scope, getter, |cell, _| {
+            cell.primitive_id = kind;
+            cell.number = default;
+            attr.clone_into(&mut cell.text);
+        })?;
+        let setter = if writable {
+            let setter = make_fn(
+                scope,
+                &format!("set {name}"),
+                1,
+                N_DOM_REFLECT_SET,
+                function_proto,
+                false,
+            )?;
+            mutate(scope, setter, |cell, _| {
+                cell.primitive_id = kind;
+                cell.number = default;
+                attr.clone_into(&mut cell.text);
+            })?;
+            Some(setter)
+        } else {
+            None
+        };
+        def_accessor_pair_key_enumerable(
+            scope,
+            proto,
+            Key::Str(name.to_owned()),
+            Some(getter),
+            setter,
+            true,
+        )?;
+    }
+    Ok(())
+}
+
 fn def_brand<'gc>(
     scope: &mut GcScope<'gc>,
     proto: Gc<'gc, JsCell>,
@@ -13656,9 +14060,11 @@ pub(crate) fn install_web_url<'gc>(
         ),
     ] {
         let func = make_fn(scope, name, 1, id, function_proto, false)?;
-        def_gc(scope, url_ctor, name, func, true, false, true)?;
+        // Spec: WHATWG Web IDL §3.7.5: static operations are enumerable data
+        // properties of the interface object.
+        def_gc(scope, url_ctor, name, func, true, true, true)?;
     }
-    install(
+    install_enumerable(
         scope,
         url_proto,
         object_proto,
@@ -13715,6 +14121,8 @@ pub(crate) fn install_web_url<'gc>(
     }
     def_brand(scope, url_proto, string_proto, "URL")?;
     def_gc(scope, global, "URL", url_ctor, true, false, true)?;
+    // Spec: WHATWG URL §6.1, `[LegacyWindowAlias=webkitURL]`.
+    def_gc(scope, global, "webkitURL", url_ctor, true, false, true)?;
 
     let search_params_proto = ordinary(scope)?;
     set_proto(scope, search_params_proto, object_proto)?;
@@ -13726,7 +14134,7 @@ pub(crate) fn install_web_url<'gc>(
         function_proto,
         search_params_proto,
     )?;
-    install(
+    install_enumerable(
         scope,
         search_params_proto,
         object_proto,
@@ -13804,11 +14212,11 @@ pub(crate) fn install_web_url<'gc>(
         "entries",
         entries,
         true,
-        false,
+        true,
         true,
     )?;
     def_sym(scope, search_params_proto, SYM_ITERATOR, entries)?;
-    def_accessor(
+    def_dom_attribute(
         scope,
         search_params_proto,
         "size",
@@ -14057,7 +14465,7 @@ fn install_performance<'gc>(
         proto,
     )?;
     def_gc(scope, global, "Performance", ctor, true, false, true)?;
-    install(
+    install_enumerable(
         scope,
         proto,
         object_proto,
@@ -14106,14 +14514,14 @@ fn install_performance<'gc>(
             },
         ],
     )?;
-    def_accessor(
+    def_dom_attribute(
         scope,
         proto,
         "timeOrigin",
         N_PERF_TIME_ORIGIN,
         function_proto,
     )?;
-    def_accessor(scope, proto, "timing", N_PERF_TIMING, function_proto)?;
+    def_dom_attribute(scope, proto, "timing", N_PERF_TIMING, function_proto)?;
     def_brand(scope, proto, string_proto, "Performance")?;
 
     let timing =
@@ -14304,7 +14712,7 @@ pub(crate) fn install_web_storage(scope: &mut GcScope<'_>) -> Result<InstalledWe
         function_proto,
         storage_proto,
     )?;
-    install(
+    install_enumerable(
         scope,
         storage_proto,
         object_proto,
@@ -14338,7 +14746,7 @@ pub(crate) fn install_web_storage(scope: &mut GcScope<'_>) -> Result<InstalledWe
             },
         ],
     )?;
-    def_accessor(
+    def_dom_attribute(
         scope,
         storage_proto,
         "length",
@@ -14383,14 +14791,14 @@ fn install_text_codec<'gc>(
         function_proto,
         None,
     )?;
-    def_accessor(
+    def_dom_attribute(
         scope,
         encoder_proto,
         "encoding",
         N_TEXT_ENCODER_ENCODING,
         function_proto,
     )?;
-    install(
+    install_enumerable(
         scope,
         encoder_proto,
         object_proto,
@@ -14429,9 +14837,9 @@ fn install_text_codec<'gc>(
         ("fatal", N_TEXT_DECODER_FATAL),
         ("ignoreBOM", N_TEXT_DECODER_IGNORE_BOM),
     ] {
-        def_accessor(scope, decoder_proto, name, id, function_proto)?;
+        def_dom_attribute(scope, decoder_proto, name, id, function_proto)?;
     }
-    install(
+    install_enumerable(
         scope,
         decoder_proto,
         object_proto,
@@ -14648,7 +15056,7 @@ fn install_canvas_context<'gc>(
     ] {
         def_dom_accessor(scope, proto, name, getter, Some(setter), function_proto)?;
     }
-    install(
+    install_enumerable(
         scope,
         proto,
         object_proto,
@@ -14883,7 +15291,7 @@ fn install_canvas_context<'gc>(
     let path2d_proto = ordinary(scope)?;
     set_proto(scope, path2d_proto, object_proto)?;
     def_brand(scope, path2d_proto, string_proto, "Path2D")?;
-    install(
+    install_enumerable(
         scope,
         path2d_proto,
         object_proto,
@@ -14982,8 +15390,8 @@ fn install_css_style_declaration<'gc>(
         Some(N_STYLE_CSS_TEXT_SET),
         function_proto,
     )?;
-    def_accessor(scope, style_proto, "length", N_STYLE_LENGTH, function_proto)?;
-    def_accessor(
+    def_dom_attribute(scope, style_proto, "length", N_STYLE_LENGTH, function_proto)?;
+    def_dom_attribute(
         scope,
         style_proto,
         "parentRule",
@@ -14998,7 +15406,7 @@ fn install_css_style_declaration<'gc>(
         Some(N_STYLE_CSS_FLOAT_SET),
         function_proto,
     )?;
-    install(
+    install_enumerable(
         scope,
         style_proto,
         object_proto,
@@ -15055,8 +15463,8 @@ fn install_css_style_declaration<'gc>(
 /// `documentElement` and `body` accessors call the host on every read, so
 /// they stay live as parsing or script mutation adds and removes elements; a
 /// host without either answers `null`.
-pub(crate) fn install_dom(
-    scope: &mut GcScope<'_>,
+pub(crate) fn install_dom<'gc>(
+    scope: &mut GcScope<'gc>,
     document_handle: u64,
 ) -> Result<InstalledDom, GcError> {
     let global = scope.handle_from_named_root::<JsCell>("global")?;
@@ -15070,6 +15478,7 @@ pub(crate) fn install_dom(
     // Web IDL §3.7.1: `Node` is an interface object. Its prototype is the
     // existing wrapper prototype; only the host creates instances, so both
     // `Node()` and `new Node()` throw "Illegal constructor".
+    def_brand(scope, node_proto, string_proto, "Node")?;
     let node_ctor = def_interface(scope, "Node", node_proto, function_proto, None)?;
     // The WebIDL constants live on both the interface object and its prototype
     // (WHATWG DOM §4.4).
@@ -15162,6 +15571,11 @@ pub(crate) fn install_dom(
                 length: 1,
             },
             Method {
+                name: "lookupPrefix",
+                id: N_DOM_LOOKUP_PREFIX,
+                length: 1,
+            },
+            Method {
                 name: "lookupNamespaceURI",
                 id: N_DOM_LOOKUP_NAMESPACE_URI,
                 length: 1,
@@ -15170,26 +15584,6 @@ pub(crate) fn install_dom(
                 name: "isDefaultNamespace",
                 id: N_DOM_IS_DEFAULT_NAMESPACE,
                 length: 1,
-            },
-            Method {
-                name: "remove",
-                id: N_DOM_REMOVE,
-                length: 0,
-            },
-            Method {
-                name: "append",
-                id: N_DOM_APPEND,
-                length: 0,
-            },
-            Method {
-                name: "prepend",
-                id: N_DOM_PREPEND,
-                length: 0,
-            },
-            Method {
-                name: "replaceChildren",
-                id: N_DOM_REPLACE_CHILDREN,
-                length: 0,
             },
             Method {
                 name: "addEventListener",
@@ -15221,25 +15615,12 @@ pub(crate) fn install_dom(
         ("parentNode", N_DOM_PARENT),
         ("parentElement", N_DOM_PARENT_ELEMENT),
         ("childNodes", N_DOM_CHILD_NODES),
-        ("children", N_DOM_CHILDREN),
-        ("childElementCount", N_DOM_CHILD_ELEMENT_COUNT),
         ("firstChild", N_DOM_FIRST_CHILD),
         ("lastChild", N_DOM_LAST_CHILD),
         ("nextSibling", N_DOM_NEXT_SIBLING),
         ("previousSibling", N_DOM_PREVIOUS_SIBLING),
-        ("firstElementChild", N_DOM_FIRST_ELEMENT_CHILD),
-        ("lastElementChild", N_DOM_LAST_ELEMENT_CHILD),
-        ("nextElementSibling", N_DOM_NEXT_ELEMENT_SIBLING),
-        ("previousElementSibling", N_DOM_PREVIOUS_ELEMENT_SIBLING),
         ("isConnected", N_DOM_IS_CONNECTED),
         ("baseURI", N_DOM_BASE_URI),
-        // WHATWG DOM §4.4: `prefix`, `namespaceURI`, `localName`, and
-        // `ownerDocument` are `Node` members, so a text, comment, or document
-        // wrapper finds them too; `localName`/`namespaceURI` answer `null` when
-        // the node is not an element.
-        ("prefix", N_DOM_PREFIX),
-        ("namespaceURI", N_DOM_NAMESPACE_URI),
-        ("localName", N_DOM_LOCAL_NAME),
         ("ownerDocument", N_DOM_OWNER_DOCUMENT),
     ] {
         def_dom_attribute(scope, node_proto, key, id, function_proto)?;
@@ -15293,6 +15674,7 @@ pub(crate) fn install_dom(
 
     let element_proto = ordinary(scope)?;
     set_proto(scope, element_proto, node_proto)?;
+    def_brand(scope, element_proto, string_proto, "Element")?;
     let element_ctor = def_interface(
         scope,
         "Element",
@@ -15305,6 +15687,7 @@ pub(crate) fn install_dom(
     // `dom_wrap` picks the most specific installed prototype by tag name.
     let html_element_proto = ordinary(scope)?;
     set_proto(scope, html_element_proto, element_proto)?;
+    def_brand(scope, html_element_proto, string_proto, "HTMLElement")?;
     let html_element_ctor = def_interface(
         scope,
         "HTMLElement",
@@ -15414,6 +15797,7 @@ pub(crate) fn install_dom(
     }
     let html_div_proto = ordinary(scope)?;
     set_proto(scope, html_div_proto, html_element_proto)?;
+    def_brand(scope, html_div_proto, string_proto, "HTMLDivElement")?;
     let html_div_ctor = def_interface(
         scope,
         "HTMLDivElement",
@@ -15423,6 +15807,7 @@ pub(crate) fn install_dom(
     )?;
     let html_span_proto = ordinary(scope)?;
     set_proto(scope, html_span_proto, html_element_proto)?;
+    def_brand(scope, html_span_proto, string_proto, "HTMLSpanElement")?;
     let html_span_ctor = def_interface(
         scope,
         "HTMLSpanElement",
@@ -15432,6 +15817,12 @@ pub(crate) fn install_dom(
     )?;
     let html_unknown_proto = ordinary(scope)?;
     set_proto(scope, html_unknown_proto, html_element_proto)?;
+    def_brand(
+        scope,
+        html_unknown_proto,
+        string_proto,
+        "HTMLUnknownElement",
+    )?;
     let html_unknown_ctor = def_interface(
         scope,
         "HTMLUnknownElement",
@@ -15460,6 +15851,14 @@ pub(crate) fn install_dom(
         Vec::with_capacity(HTML_INTERFACES.len());
     let mut html_interface_ctors = vec![None; HTML_INTERFACES.len()];
     for (index, interface) in HTML_INTERFACES.iter().enumerate() {
+        // Spec: WHATWG Web IDL §3.7.1: the interface prototype object's
+        // @@toStringTag is the interface identifier for every interface.
+        def_brand(
+            scope,
+            html_interface_protos[index],
+            string_proto,
+            interface.name,
+        )?;
         let parent = interface
             .parent
             .and_then(|name| HTML_INTERFACES.iter().position(|entry| entry.name == name))
@@ -15474,6 +15873,53 @@ pub(crate) fn install_dom(
         )?;
         def_gc(scope, global, interface.name, ctor, true, false, true)?;
         html_interface_ctors[index] = Some(ctor);
+        if interface.name == "HTMLMediaElement" {
+            // Spec: WHATWG HTML §4.8.8, `HTMLMediaElement` network and ready
+            // state constants on both the interface object and its prototype.
+            for (name, value) in [
+                ("NETWORK_EMPTY", 0.0),
+                ("NETWORK_IDLE", 1.0),
+                ("NETWORK_LOADING", 2.0),
+                ("NETWORK_NO_SOURCE", 3.0),
+                ("HAVE_NOTHING", 0.0),
+                ("HAVE_METADATA", 1.0),
+                ("HAVE_CURRENT_DATA", 2.0),
+                ("HAVE_FUTURE_DATA", 3.0),
+                ("HAVE_ENOUGH_DATA", 4.0),
+            ] {
+                let bits = value::float_bits(value);
+                def_num(scope, ctor, name, bits, false, true, false)?;
+                def_num(
+                    scope,
+                    html_interface_protos[index],
+                    name,
+                    bits,
+                    false,
+                    true,
+                    false,
+                )?;
+            }
+        }
+        if interface.name == "HTMLTrackElement" {
+            for (name, value) in [
+                ("NONE", 0.0),
+                ("LOADING", 1.0),
+                ("LOADED", 2.0),
+                ("ERROR", 3.0),
+            ] {
+                let bits = value::float_bits(value);
+                def_num(scope, ctor, name, bits, false, true, false)?;
+                def_num(
+                    scope,
+                    html_interface_protos[index],
+                    name,
+                    bits,
+                    false,
+                    true,
+                    false,
+                )?;
+            }
+        }
         if interface.name == "HTMLSlotElement" {
             def_dom_accessor(
                 scope,
@@ -15584,6 +16030,11 @@ pub(crate) fn install_dom(
             },
             Method {
                 name: "matches",
+                id: N_DOM_MATCHES,
+                length: 1,
+            },
+            Method {
+                name: "webkitMatchesSelector",
                 id: N_DOM_MATCHES,
                 length: 1,
             },
@@ -15716,6 +16167,36 @@ pub(crate) fn install_dom(
             },
         ],
     )?;
+    // WHATWG DOM §4.2.4–§4.2.5: mixins included by `Element`.
+    install_parent_node_mixin(
+        scope,
+        element_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+    )?;
+    install_non_document_type_child_node_mixin(scope, element_proto, function_proto)?;
+    install_child_node_mixin(
+        scope,
+        element_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+    )?;
+    def_dom_unscopables(
+        scope,
+        element_proto,
+        &[
+            "before",
+            "after",
+            "replaceWith",
+            "remove",
+            "prepend",
+            "append",
+            "replaceChildren",
+            "slot",
+        ],
+    )?;
     let id_getter = make_fn(scope, "get id", 0, N_DOM_ID, function_proto, false)?;
     let id_setter = make_fn(scope, "set id", 1, N_DOM_ID_SET, function_proto, false)?;
     def_dom_attribute_pair(scope, element_proto, "id", Some(id_getter), Some(id_setter))?;
@@ -15733,10 +16214,15 @@ pub(crate) fn install_dom(
     // WHATWG DOM §4.6 element reflection. `outerHTML` is getter-only here: the
     // setter needs a parse-into-parent host service this lane does not have.
     for (key, id) in [
+        ("namespaceURI", N_DOM_NAMESPACE_URI),
+        ("prefix", N_DOM_PREFIX),
+        ("localName", N_DOM_LOCAL_NAME),
         ("tagName", N_DOM_TAG_NAME),
         ("outerHTML", N_DOM_OUTER_HTML),
         ("attributes", N_DOM_ATTRIBUTES),
         ("shadowRoot", N_DOM_SHADOW_ROOT),
+        ("assignedSlot", N_DOM_ASSIGNED_SLOT),
+        ("customElementRegistry", N_DOM_CUSTOM_ELEMENT_REGISTRY),
         ("clientTop", N_DOM_CLIENT_TOP),
         ("clientLeft", N_DOM_CLIENT_LEFT),
         ("clientWidth", N_DOM_CLIENT_WIDTH),
@@ -16101,6 +16587,7 @@ pub(crate) fn install_dom(
     // `contentType`, ...) answer from the receiver's own document.
     let document_proto = ordinary(scope)?;
     set_proto(scope, document_proto, node_proto)?;
+    def_brand(scope, document_proto, string_proto, "Document")?;
     let document_ctor = def_constructible_interface(
         scope,
         "Document",
@@ -16274,6 +16761,26 @@ pub(crate) fn install_dom(
             },
         ],
     )?;
+    // WHATWG DOM §4.2.5: `ParentNode` included by `Document`.
+    install_parent_node_mixin(
+        scope,
+        document_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+    )?;
+    def_dom_unscopables(
+        scope,
+        document_proto,
+        &["prepend", "append", "replaceChildren"],
+    )?;
+    def_dom_attribute(
+        scope,
+        document_proto,
+        "customElementRegistry",
+        N_DOM_CUSTOM_ELEMENT_REGISTRY,
+        function_proto,
+    )?;
     def_dom_attribute(
         scope,
         document_proto,
@@ -16342,6 +16849,7 @@ pub(crate) fn install_dom(
     // queries, `NonElementParentNode.getElementById`, and a Web IDL constructor.
     let fragment_proto = ordinary(scope)?;
     set_proto(scope, fragment_proto, node_proto)?;
+    def_brand(scope, fragment_proto, string_proto, "DocumentFragment")?;
     let fragment_ctor = def_constructible_interface(
         scope,
         "DocumentFragment",
@@ -16377,6 +16885,20 @@ pub(crate) fn install_dom(
         ],
     )?;
 
+    // WHATWG DOM §4.2.5: `ParentNode` included by `DocumentFragment`.
+    install_parent_node_mixin(
+        scope,
+        fragment_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+    )?;
+    def_dom_unscopables(
+        scope,
+        fragment_proto,
+        &["prepend", "append", "replaceChildren"],
+    )?;
+
     // `ShadowRoot` (WHATWG DOM §4.8) is a `DocumentFragment` whose `parentNode`
     // is null and whose host is the element it was attached to. Every wrapper
     // for a shadow root carries the `DocumentFragment` node members plus the
@@ -16385,6 +16907,7 @@ pub(crate) fn install_dom(
     // creates an instance, so the interface object throws "Illegal constructor".
     let shadow_root_proto = ordinary(scope)?;
     set_proto(scope, shadow_root_proto, fragment_proto)?;
+    def_brand(scope, shadow_root_proto, string_proto, "ShadowRoot")?;
     let shadow_root_ctor = def_interface(
         scope,
         "ShadowRoot",
@@ -16424,8 +16947,12 @@ pub(crate) fn install_dom(
     for (key, id) in [
         ("host", N_DOM_SHADOW_HOST),
         ("mode", N_DOM_SHADOW_MODE),
+        ("delegatesFocus", N_DOM_SHADOW_DELEGATES_FOCUS),
+        ("serializable", N_DOM_SHADOW_SERIALIZABLE),
         ("slotAssignment", N_DOM_SHADOW_SLOT_ASSIGNMENT),
+        ("clonable", N_DOM_SHADOW_CLONABLE),
         ("styleSheets", N_DOM_STYLE_SHEETS),
+        ("customElementRegistry", N_DOM_CUSTOM_ELEMENT_REGISTRY),
     ] {
         def_dom_attribute(scope, shadow_root_proto, key, id, function_proto)?;
     }
@@ -16458,6 +16985,7 @@ pub(crate) fn install_dom(
     // concrete interfaces and the `ChildNode` mixin (§4.2.4) applies to both.
     let character_data_proto = ordinary(scope)?;
     set_proto(scope, character_data_proto, node_proto)?;
+    def_brand(scope, character_data_proto, string_proto, "CharacterData")?;
     install_enumerable(
         scope,
         character_data_proto,
@@ -16508,6 +17036,21 @@ pub(crate) fn install_dom(
             },
         ],
     )?;
+    // WHATWG DOM §4.2.5: `NonDocumentTypeChildNode` and `ChildNode` included
+    // by `CharacterData`.
+    install_non_document_type_child_node_mixin(scope, character_data_proto, function_proto)?;
+    install_child_node_mixin(
+        scope,
+        character_data_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+    )?;
+    def_dom_unscopables(
+        scope,
+        character_data_proto,
+        &["before", "after", "replaceWith", "remove"],
+    )?;
     let data_get = make_fn(scope, "get data", 0, N_DOM_DATA, function_proto, false)?;
     let data_set = make_fn(scope, "set data", 1, N_DOM_DATA_SET, function_proto, false)?;
     def_dom_attribute_pair(
@@ -16533,6 +17076,7 @@ pub(crate) fn install_dom(
     )?;
     let text_proto = ordinary(scope)?;
     set_proto(scope, text_proto, character_data_proto)?;
+    def_brand(scope, text_proto, string_proto, "Text")?;
     install_enumerable(
         scope,
         text_proto,
@@ -16554,6 +17098,14 @@ pub(crate) fn install_dom(
         text_proto,
         "wholeText",
         N_DOM_WHOLE_TEXT,
+        function_proto,
+    )?;
+    // WHATWG DOM §4.2.2: `Slottable` included by `Text`.
+    def_dom_attribute(
+        scope,
+        text_proto,
+        "assignedSlot",
+        N_DOM_ASSIGNED_SLOT,
         function_proto,
     )?;
     let text_ctor = def_constructible_interface(
@@ -16578,6 +17130,7 @@ pub(crate) fn install_dom(
     )?;
     let comment_proto = ordinary(scope)?;
     set_proto(scope, comment_proto, character_data_proto)?;
+    def_brand(scope, comment_proto, string_proto, "Comment")?;
     let comment_ctor = def_constructible_interface(
         scope,
         "Comment",
@@ -16637,9 +17190,14 @@ pub(crate) fn install_dom(
         ],
     )?;
     def_brand(scope, pi_proto, string_proto, "ProcessingInstruction")?;
-    let pi_ctor = def_interface(
+    // Spec: WHATWG DOM §4.15: `[Exposed=Window] interface ProcessingInstruction`
+    // has `constructor(DOMString target, DOMString data)`, so `.length` is 1
+    // (Web IDL §3.7.4: `data` has a default value and is optional).
+    let pi_ctor = def_constructible_interface(
         scope,
         "ProcessingInstruction",
+        1,
+        N_DOM_PI_CTOR,
         pi_proto,
         function_proto,
         Some(character_data_ctor),
@@ -16649,6 +17207,20 @@ pub(crate) fn install_dom(
     // `before`/`after`/`replaceWith`, and a doctype's only parent is a document.
     let doctype_proto = ordinary(scope)?;
     set_proto(scope, doctype_proto, node_proto)?;
+    def_brand(scope, doctype_proto, string_proto, "DocumentType")?;
+    // WHATWG DOM §4.2.4: `ChildNode` included by `DocumentType`.
+    install_child_node_mixin(
+        scope,
+        doctype_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+    )?;
+    def_dom_unscopables(
+        scope,
+        doctype_proto,
+        &["before", "after", "replaceWith", "remove"],
+    )?;
     let doctype_ctor = def_interface(
         scope,
         "DocumentType",
@@ -16768,7 +17340,9 @@ pub(crate) fn install_dom(
                 if name == "values" {
                     array_values = Some(shared);
                 }
-                def_gc(scope, token_list_proto, name, shared, true, false, true)?;
+                // Spec: WHATWG Web IDL §3.7.4: iterable generated operations are
+                // enumerable methods of the interface prototype object.
+                def_gc(scope, token_list_proto, name, shared, true, true, true)?;
             }
         }
     }
@@ -16828,7 +17402,8 @@ pub(crate) fn install_dom(
             Method {
                 name: "hasFeature",
                 id: N_DOM_HAS_FEATURE,
-                length: 2,
+                // Spec: WHATWG DOM §4.7: `hasFeature()` takes no arguments.
+                length: 0,
             },
             Method {
                 name: "createDocumentType",
@@ -16838,7 +17413,9 @@ pub(crate) fn install_dom(
             Method {
                 name: "createDocument",
                 id: N_DOM_IMPL_CREATE_DOCUMENT,
-                length: 3,
+                // Spec: WHATWG Web IDL §3.7.4: only namespace and qualifiedName
+                // are required; doctype is optional.
+                length: 2,
             },
             Method {
                 name: "createHTMLDocument",
@@ -16967,8 +17544,44 @@ pub(crate) fn install_dom(
     // members, the stringifier, and the four `compareBoundaryPoints` constants
     // (Web IDL §3.7.1: constants live on both the interface object and its
     // prototype). The wrapper cache keeps one JavaScript identity per handle.
+    // `AbstractRange` and `NodeRange` (WHATWG DOM §5.3–§5.4) are the abstract
+    // bases that `Range` and `StaticRange` inherit. Their shared accessors
+    // dispatch on the receiver's concrete cell kind.
+    let abstract_range_proto = ordinary(scope)?;
+    set_proto(scope, abstract_range_proto, object_proto)?;
+    for (key, id) in [
+        ("startOffset", N_DOM_ABSTRACT_START_OFFSET),
+        ("endOffset", N_DOM_ABSTRACT_END_OFFSET),
+        ("collapsed", N_DOM_ABSTRACT_COLLAPSED),
+    ] {
+        def_dom_attribute(scope, abstract_range_proto, key, id, function_proto)?;
+    }
+    def_brand(scope, abstract_range_proto, string_proto, "AbstractRange")?;
+    let abstract_range_ctor = def_interface(
+        scope,
+        "AbstractRange",
+        abstract_range_proto,
+        function_proto,
+        None,
+    )?;
+    let node_range_proto = ordinary(scope)?;
+    set_proto(scope, node_range_proto, abstract_range_proto)?;
+    for (key, id) in [
+        ("startContainer", N_DOM_NODE_RANGE_START_CONTAINER),
+        ("endContainer", N_DOM_NODE_RANGE_END_CONTAINER),
+    ] {
+        def_dom_attribute(scope, node_range_proto, key, id, function_proto)?;
+    }
+    def_brand(scope, node_range_proto, string_proto, "NodeRange")?;
+    let node_range_ctor = def_interface(
+        scope,
+        "NodeRange",
+        node_range_proto,
+        function_proto,
+        Some(abstract_range_ctor),
+    )?;
     let range_proto = ordinary(scope)?;
-    set_proto(scope, range_proto, object_proto)?;
+    set_proto(scope, range_proto, node_range_proto)?;
     let range_ctor = def_constructible_interface(
         scope,
         "Range",
@@ -16976,7 +17589,7 @@ pub(crate) fn install_dom(
         N_DOM_RANGE_CTOR,
         range_proto,
         function_proto,
-        None,
+        Some(node_range_ctor),
     )?;
     for (name, value) in [
         ("START_TO_START", 0.0),
@@ -16985,8 +17598,11 @@ pub(crate) fn install_dom(
         ("END_TO_START", 3.0),
     ] {
         let bits = value::float_bits(value);
-        def_num(scope, range_ctor, name, bits, false, false, false)?;
-        def_num(scope, range_proto, name, bits, false, false, false)?;
+        // Spec: WHATWG Web IDL §3.7.1: interface constants are
+        // `{ [[Writable]]: false, [[Enumerable]]: true, [[Configurable]]: false }`
+        // on both the interface object and its prototype object.
+        def_num(scope, range_ctor, name, bits, false, true, false)?;
+        def_num(scope, range_proto, name, bits, false, true, false)?;
     }
     install_enumerable(
         scope,
@@ -17108,32 +17724,20 @@ pub(crate) fn install_dom(
             },
         ],
     )?;
-    for (key, id) in [
-        ("startContainer", N_DOM_RANGE_START_CONTAINER),
-        ("startOffset", N_DOM_RANGE_START_OFFSET),
-        ("endContainer", N_DOM_RANGE_END_CONTAINER),
-        ("endOffset", N_DOM_RANGE_END_OFFSET),
-        ("collapsed", N_DOM_RANGE_COLLAPSED),
-        ("commonAncestorContainer", N_DOM_RANGE_COMMON_ANCESTOR),
-    ] {
-        def_dom_attribute(scope, range_proto, key, id, function_proto)?;
-    }
+    def_dom_attribute(
+        scope,
+        range_proto,
+        "commonAncestorContainer",
+        N_DOM_RANGE_COMMON_ANCESTOR,
+        function_proto,
+    )?;
     def_brand(scope, range_proto, string_proto, "Range")?;
     let range_cache = ordinary(scope)?;
 
     // `StaticRange` (WHATWG DOM §5.5 and §5.7): a fixed boundary-point pair that
     // never joins the live registry. Only its five getters are installed.
     let static_range_proto = ordinary(scope)?;
-    set_proto(scope, static_range_proto, object_proto)?;
-    for (key, id) in [
-        ("startContainer", N_DOM_STATIC_RANGE_START_CONTAINER),
-        ("startOffset", N_DOM_STATIC_RANGE_START_OFFSET),
-        ("endContainer", N_DOM_STATIC_RANGE_END_CONTAINER),
-        ("endOffset", N_DOM_STATIC_RANGE_END_OFFSET),
-        ("collapsed", N_DOM_STATIC_RANGE_COLLAPSED),
-    ] {
-        def_dom_attribute(scope, static_range_proto, key, id, function_proto)?;
-    }
+    set_proto(scope, static_range_proto, node_range_proto)?;
     def_brand(scope, static_range_proto, string_proto, "StaticRange")?;
     let static_range_ctor = def_constructible_interface(
         scope,
@@ -17142,7 +17746,7 @@ pub(crate) fn install_dom(
         N_DOM_STATIC_RANGE_CTOR,
         static_range_proto,
         function_proto,
-        None,
+        Some(node_range_ctor),
     )?;
     // `NodeIterator` (WHATWG DOM §6.1). The interface has no constructor: only
     // `document.createNodeIterator` mints an instance. `root`, `referenceNode`,
@@ -17247,6 +17851,19 @@ pub(crate) fn install_dom(
     // is the notification order. Records themselves stay in the host queue.
     let mutation_record_proto = ordinary(scope)?;
     set_proto(scope, mutation_record_proto, object_proto)?;
+    for (key, id) in [
+        ("type", N_DOM_RECORD_TYPE),
+        ("target", N_DOM_RECORD_TARGET),
+        ("addedNodes", N_DOM_RECORD_ADDED),
+        ("removedNodes", N_DOM_RECORD_REMOVED),
+        ("previousSibling", N_DOM_RECORD_PREV),
+        ("nextSibling", N_DOM_RECORD_NEXT),
+        ("attributeName", N_DOM_RECORD_ATTR_NAME),
+        ("attributeNamespace", N_DOM_RECORD_ATTR_NS),
+        ("oldValue", N_DOM_RECORD_OLD_VALUE),
+    ] {
+        def_dom_attribute(scope, mutation_record_proto, key, id, function_proto)?;
+    }
     def_brand(scope, mutation_record_proto, string_proto, "MutationRecord")?;
     let mutation_record_ctor = def_interface(
         scope,
@@ -17326,28 +17943,11 @@ pub(crate) fn install_dom(
         object_proto,
         string_proto,
         function_proto,
-        &[
-            Method {
-                name: "item",
-                id: N_DOM_COLLECTION_ITEM,
-                length: 1,
-            },
-            Method {
-                name: "forEach",
-                id: N_DOM_NODE_LIST_FOR_EACH,
-                length: 1,
-            },
-            Method {
-                name: "keys",
-                id: N_DOM_NODE_LIST_KEYS,
-                length: 0,
-            },
-            Method {
-                name: "entries",
-                id: N_DOM_NODE_LIST_ENTRIES,
-                length: 0,
-            },
-        ],
+        &[Method {
+            name: "item",
+            id: N_DOM_COLLECTION_ITEM,
+            length: 1,
+        }],
     )?;
     def_dom_attribute(
         scope,
@@ -17356,26 +17956,32 @@ pub(crate) fn install_dom(
         N_DOM_COLLECTION_LENGTH,
         function_proto,
     )?;
-    // Web IDL §3.7.5: an iterable's `@@iterator` is its `values` method, one
-    // function object under both keys.
-    let node_list_values = make_fn(
-        scope,
-        "values",
-        0,
-        N_DOM_NODE_LIST_VALUES,
-        function_proto,
-        false,
-    )?;
-    def_gc(
-        scope,
-        node_list_proto,
-        "values",
-        node_list_values,
-        true,
-        false,
-        true,
-    )?;
-    def_sym(scope, node_list_proto, SYM_ITERATOR, node_list_values)?;
+    // Spec: WHATWG Web IDL §3.7.4.10 (indexed collection iterable): a
+    // single-type iterable's `keys`, `values`, `entries`, and `forEach` are the
+    // very same function objects as `Array.prototype`'s, and `@@iterator` is
+    // `Array.prototype[@@iterator]`. Each generic reads `length` and indexed
+    // Get, which NodeList already serves live.
+    let array_proto = scope.handle_from_named_root::<JsCell>("array.proto")?;
+    let mut node_list_values = None;
+    for name in ["keys", "values", "entries", "forEach"] {
+        let slot = scope
+            .get(array_proto)?
+            .props
+            .iter()
+            .position(|prop| matches!(&prop.key, Key::Str(key) if key.as_str() == name));
+        if let Some(slot) = slot
+            && let Some(shared) =
+                scope.read_field(array_proto, |cell| &cell.props[slot].value.edge)?
+        {
+            if name == "values" {
+                node_list_values = Some(shared);
+            }
+            def_gc(scope, node_list_proto, name, shared, true, true, true)?;
+        }
+    }
+    if let Some(values) = node_list_values {
+        def_sym(scope, node_list_proto, SYM_ITERATOR, values)?;
+    }
     let node_list_ctor = def_interface(scope, "NodeList", node_list_proto, function_proto, None)?;
 
     // CSSOM §6.2. A live list includes only owning sheets in this tree.
@@ -17407,12 +18013,9 @@ pub(crate) fn install_dom(
         N_DOM_COLLECTION_LENGTH,
         function_proto,
     )?;
-    def_sym(
-        scope,
-        style_sheet_list_proto,
-        SYM_ITERATOR,
-        node_list_values,
-    )?;
+    if let Some(values) = node_list_values {
+        def_sym(scope, style_sheet_list_proto, SYM_ITERATOR, values)?;
+    }
     let style_sheet_list_ctor = def_interface(
         scope,
         "StyleSheetList",
@@ -17508,15 +18111,19 @@ pub(crate) fn install_dom(
         None,
     )?;
 
-    // `NodeFilter` (WHATWG DOM §6.3) is a callback interface: the VM accepts a
-    // function or an object with `acceptNode`, so the interface carries only the
-    // constants, which Web IDL §3.7.6 places on both the interface object and
-    // its prototype object.
-    let node_filter_proto = ordinary(scope)?;
-    set_proto(scope, node_filter_proto, object_proto)?;
-    def_brand(scope, node_filter_proto, string_proto, "NodeFilter")?;
-    let node_filter_ctor =
-        def_interface(scope, "NodeFilter", node_filter_proto, function_proto, None)?;
+    // `NodeFilter` (WHATWG DOM §6.3) is a callback interface. Spec: WHATWG
+    // Web IDL §3.7.1: an interface object for a callback interface with
+    // constants has no `prototype` property, inherits %Function.prototype%, and
+    // carries the constants directly. The VM accepts a function or an object
+    // with `acceptNode` as the callback interface value.
+    let node_filter_ctor = make_fn(
+        scope,
+        "NodeFilter",
+        0,
+        N_DOM_ILLEGAL_CTOR,
+        function_proto,
+        true,
+    )?;
     for (name, value) in [
         ("FILTER_ACCEPT", 1.0),
         ("FILTER_REJECT", 2.0),
@@ -17536,8 +18143,8 @@ pub(crate) fn install_dom(
         ("SHOW_NOTATION", 2048.0),
     ] {
         let bits = value::float_bits(value);
-        def_num(scope, node_filter_ctor, name, bits, false, false, false)?;
-        def_num(scope, node_filter_proto, name, bits, false, false, false)?;
+        // Spec: WHATWG Web IDL §3.7.1: interface constants are enumerable.
+        def_num(scope, node_filter_ctor, name, bits, false, true, false)?;
     }
 
     // `TreeWalker` (WHATWG DOM §6.2). Only `Document.createTreeWalker` creates
@@ -17629,6 +18236,7 @@ pub(crate) fn install_dom(
     // host snapshots like every other collection in this tier.
     let html_form_proto = ordinary(scope)?;
     set_proto(scope, html_form_proto, html_element_proto)?;
+    def_brand(scope, html_form_proto, string_proto, "HTMLFormElement")?;
     let html_form_ctor = def_interface(
         scope,
         "HTMLFormElement",
@@ -17680,6 +18288,12 @@ pub(crate) fn install_dom(
 
     let html_form_controls_proto = ordinary(scope)?;
     set_proto(scope, html_form_controls_proto, html_collection_proto)?;
+    def_brand(
+        scope,
+        html_form_controls_proto,
+        string_proto,
+        "HTMLFormControlsCollection",
+    )?;
     install_enumerable(
         scope,
         html_form_controls_proto,
@@ -17702,6 +18316,7 @@ pub(crate) fn install_dom(
 
     let html_input_proto = ordinary(scope)?;
     set_proto(scope, html_input_proto, html_element_proto)?;
+    def_brand(scope, html_input_proto, string_proto, "HTMLInputElement")?;
     let html_input_ctor = def_interface(
         scope,
         "HTMLInputElement",
@@ -17730,6 +18345,12 @@ pub(crate) fn install_dom(
 
     let html_textarea_proto = ordinary(scope)?;
     set_proto(scope, html_textarea_proto, html_element_proto)?;
+    def_brand(
+        scope,
+        html_textarea_proto,
+        string_proto,
+        "HTMLTextAreaElement",
+    )?;
     let html_textarea_ctor = def_interface(
         scope,
         "HTMLTextAreaElement",
@@ -17760,6 +18381,7 @@ pub(crate) fn install_dom(
 
     let html_button_proto = ordinary(scope)?;
     set_proto(scope, html_button_proto, html_element_proto)?;
+    def_brand(scope, html_button_proto, string_proto, "HTMLButtonElement")?;
     let html_button_ctor = def_interface(
         scope,
         "HTMLButtonElement",
@@ -17790,6 +18412,7 @@ pub(crate) fn install_dom(
 
     let html_select_proto = ordinary(scope)?;
     set_proto(scope, html_select_proto, html_element_proto)?;
+    def_brand(scope, html_select_proto, string_proto, "HTMLSelectElement")?;
     let html_select_ctor = def_interface(
         scope,
         "HTMLSelectElement",
@@ -17836,6 +18459,7 @@ pub(crate) fn install_dom(
 
     let html_option_proto = ordinary(scope)?;
     set_proto(scope, html_option_proto, html_element_proto)?;
+    def_brand(scope, html_option_proto, string_proto, "HTMLOptionElement")?;
     let html_option_ctor = def_interface(
         scope,
         "HTMLOptionElement",
@@ -17865,6 +18489,12 @@ pub(crate) fn install_dom(
 
     let html_fieldset_proto = ordinary(scope)?;
     set_proto(scope, html_fieldset_proto, html_element_proto)?;
+    def_brand(
+        scope,
+        html_fieldset_proto,
+        string_proto,
+        "HTMLFieldSetElement",
+    )?;
     let html_fieldset_ctor = def_interface(
         scope,
         "HTMLFieldSetElement",
@@ -18075,7 +18705,7 @@ pub(crate) fn install_dom(
         }],
     )?;
     def_brand(scope, attr_proto, string_proto, "Attr")?;
-    let attr_ctor = def_interface(scope, "Attr", attr_proto, function_proto, None)?;
+    let attr_ctor = def_interface(scope, "Attr", attr_proto, function_proto, Some(node_ctor))?;
 
     // `NamedNodeMap` (WHATWG DOM §4.9). `length`, `item`, and the named getters
     // read the host on every call; `setNamedItem`/`removeNamedItem` mutate it.
@@ -18338,7 +18968,12 @@ pub(crate) fn install_dom(
     // properties carry the members so prototype accessors stay authoritative.
     let ui_event_proto = ordinary(scope)?;
     set_proto(scope, ui_event_proto, event_proto)?;
-    for (key, id) in [("view", N_UI_VIEW), ("detail", N_UI_DETAIL)] {
+    for (key, id) in [
+        ("view", N_UI_VIEW),
+        ("detail", N_UI_DETAIL),
+        // Spec: UI Events §5.2.5: deprecated `UIEvent.which` alias.
+        ("which", N_KEY_WHICH),
+    ] {
         def_dom_attribute(scope, ui_event_proto, key, id, function_proto)?;
     }
     install_enumerable(
@@ -18350,7 +18985,9 @@ pub(crate) fn install_dom(
         &[Method {
             name: "initUIEvent",
             id: N_INIT_UI,
-            length: 5,
+            // Spec: WHATWG Web IDL §3.7.4: `.length` counts required arguments;
+            // only `typeArg` is required.
+            length: 1,
         }],
     )?;
     def_brand(scope, ui_event_proto, string_proto, "UIEvent")?;
@@ -18478,7 +19115,6 @@ pub(crate) fn install_dom(
         ("metaKey", N_MOD_META),
         ("keyCode", N_KEY_KEYCODE),
         ("charCode", N_KEY_CHARCODE),
-        ("which", N_KEY_WHICH),
     ] {
         def_dom_attribute(scope, keyboard_event_proto, key, id, function_proto)?;
     }
@@ -18492,7 +19128,8 @@ pub(crate) fn install_dom(
             Method {
                 name: "initKeyboardEvent",
                 id: N_INIT_KEYBOARD,
-                length: 9,
+                // Spec: WHATWG Web IDL §3.7.4: only `typeArg` is required.
+                length: 1,
             },
             Method {
                 name: "getModifierState",
@@ -18511,6 +19148,18 @@ pub(crate) fn install_dom(
         function_proto,
         Some(ui_event_ctor),
     )?;
+    // Spec: UI Events §5.4: `KeyLocationCode` constants on both the interface
+    // object and its prototype object (Web IDL §3.7.1, enumerable).
+    for (name, value) in [
+        ("DOM_KEY_LOCATION_STANDARD", 0.0),
+        ("DOM_KEY_LOCATION_LEFT", 1.0),
+        ("DOM_KEY_LOCATION_RIGHT", 2.0),
+        ("DOM_KEY_LOCATION_NUMPAD", 3.0),
+    ] {
+        let bits = value::float_bits(value);
+        def_num(scope, keyboard_event_ctor, name, bits, false, true, false)?;
+        def_num(scope, keyboard_event_proto, name, bits, false, true, false)?;
+    }
 
     let composition_event_proto = ordinary(scope)?;
     set_proto(scope, composition_event_proto, ui_event_proto)?;
@@ -18530,7 +19179,8 @@ pub(crate) fn install_dom(
         &[Method {
             name: "initCompositionEvent",
             id: N_INIT_COMPOSITION,
-            length: 5,
+            // Spec: WHATWG Web IDL §3.7.4: only `typeArg` is required.
+            length: 1,
         }],
     )?;
     def_brand(
@@ -18658,17 +19308,43 @@ pub(crate) fn install_dom(
     // intentionally absent: WHATWG DOM §4.5 keeps it a `NotSupportedError`.
     let before_unload_proto = ordinary(scope)?;
     set_proto(scope, before_unload_proto, event_proto)?;
+    // Spec: WHATWG HTML §7.4.6: BeforeUnloadEvent.returnValue attribute. The
+    // legacy Event accessor pair already implements its first step; expose the
+    // same pair as an own member of BeforeUnloadEvent.prototype.
+    let before_unload_get = make_fn(
+        scope,
+        "get returnValue",
+        0,
+        N_EVENT_RETURN_VALUE,
+        function_proto,
+        false,
+    )?;
+    let before_unload_set = make_fn(
+        scope,
+        "set returnValue",
+        1,
+        N_EVENT_RETURN_VALUE_SET,
+        function_proto,
+        false,
+    )?;
+    def_dom_attribute_pair(
+        scope,
+        before_unload_proto,
+        "returnValue",
+        Some(before_unload_get),
+        Some(before_unload_set),
+    )?;
     def_brand(
         scope,
         before_unload_proto,
         string_proto,
         "BeforeUnloadEvent",
     )?;
-    let before_unload_ctor = def_constructible_interface(
+    // Spec: WHATWG HTML §7.4.6: BeforeUnloadEvent has no constructor, so the
+    // interface object is not constructible and its `.length` is 0.
+    let before_unload_ctor = def_interface(
         scope,
         "BeforeUnloadEvent",
-        1,
-        N_DOM_EVENT,
         before_unload_proto,
         function_proto,
         Some(event_ctor),
@@ -18732,12 +19408,26 @@ pub(crate) fn install_dom(
     )?;
     let text_event_proto = ordinary(scope)?;
     set_proto(scope, text_event_proto, ui_event_proto)?;
+    // Spec: UI Events §5.8: TextEvent.data and initTextEvent(type, ...).
+    def_dom_attribute(scope, text_event_proto, "data", N_COMP_DATA, function_proto)?;
+    install_enumerable(
+        scope,
+        text_event_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[Method {
+            name: "initTextEvent",
+            id: N_INIT_TEXT_EVENT,
+            length: 1,
+        }],
+    )?;
     def_brand(scope, text_event_proto, string_proto, "TextEvent")?;
-    let text_event_ctor = def_constructible_interface(
+    // Spec: UI Events §5.8: TextEvent has no constructor in the IDL, so its
+    // interface object length is 0 and construction throws Illegal constructor.
+    let text_event_ctor = def_interface(
         scope,
         "TextEvent",
-        1,
-        N_UI_EVENT,
         text_event_proto,
         function_proto,
         Some(ui_event_ctor),
@@ -19507,6 +20197,8 @@ pub(crate) fn install_dom(
         ("DOMImplementation", implementation_ctor),
         ("MutationObserver", mutation_observer_ctor),
         ("MutationRecord", mutation_record_ctor),
+        ("AbstractRange", abstract_range_ctor),
+        ("NodeRange", node_range_ctor),
         ("Range", range_ctor),
         ("StaticRange", static_range_ctor),
         ("Selection", selection_ctor),
@@ -19712,6 +20404,885 @@ pub(crate) fn install_dom(
         document_ctor,
         font_set_proto,
     )?;
+    // WHATWG HTML §2.6.5: reflected content attributes and state properties
+    // of the existing HTML element interfaces.
+    let proto_for = |name: &str| -> Option<Gc<'gc, JsCell>> {
+        match name {
+            "HTMLElement" => Some(html_element_proto),
+            "HTMLDivElement" => Some(html_div_proto),
+            "HTMLSpanElement" => Some(html_span_proto),
+            "HTMLUnknownElement" => Some(html_unknown_proto),
+            "HTMLFormElement" => Some(html_form_proto),
+            "HTMLInputElement" => Some(html_input_proto),
+            "HTMLTextAreaElement" => Some(html_textarea_proto),
+            "HTMLButtonElement" => Some(html_button_proto),
+            "HTMLSelectElement" => Some(html_select_proto),
+            "HTMLOptionElement" => Some(html_option_proto),
+            "HTMLFieldSetElement" => Some(html_fieldset_proto),
+            _ => HTML_INTERFACES
+                .iter()
+                .position(|entry| entry.name == name)
+                .map(|index| html_interface_protos[index]),
+        }
+    };
+    if let Some(proto) = proto_for("HTMLElement") {
+        install_reflect_specs(
+            scope,
+            proto,
+            function_proto,
+            &[
+                ("inert", REFLECT_BOOL, "inert", 0.0, true),
+                (
+                    "autocapitalize",
+                    REFLECT_STRING,
+                    "autocapitalize",
+                    0.0,
+                    true,
+                ),
+                ("autocorrect", REFLECT_STRING, "autocorrect", 0.0, true),
+                ("enterKeyHint", REFLECT_STRING, "enterkeyhint", 0.0, true),
+                ("inputMode", REFLECT_STRING, "inputmode", 0.0, true),
+                (
+                    "contentEditable",
+                    REFLECT_STRING,
+                    "contenteditable",
+                    0.0,
+                    true,
+                ),
+                ("popover", REFLECT_STRING, "popover", 0.0, true),
+            ],
+        )?;
+    }
+    if let Some(proto) = proto_for("HTMLScriptElement") {
+        install_reflect_specs(
+            scope,
+            proto,
+            function_proto,
+            &[
+                ("type", REFLECT_STRING, "type", 0.0, true),
+                ("src", REFLECT_STRING, "src", 0.0, true),
+                ("noModule", REFLECT_BOOL, "nomodule", 0.0, true),
+                ("async", REFLECT_BOOL, "async", 0.0, true),
+                ("defer", REFLECT_BOOL, "defer", 0.0, true),
+                (
+                    "crossOrigin",
+                    REFLECT_NULLABLE_STRING,
+                    "crossorigin",
+                    0.0,
+                    true,
+                ),
+                (
+                    "referrerPolicy",
+                    REFLECT_STRING,
+                    "referrerpolicy",
+                    0.0,
+                    true,
+                ),
+                ("integrity", REFLECT_STRING, "integrity", 0.0, true),
+                ("fetchPriority", REFLECT_STRING, "fetchpriority", 0.0, true),
+                ("charset", REFLECT_STRING, "charset", 0.0, true),
+                ("event", REFLECT_STRING, "event", 0.0, true),
+                ("htmlFor", REFLECT_STRING, "for", 0.0, true),
+            ],
+        )?;
+    }
+    if let Some(proto) = proto_for("HTMLMetaElement") {
+        install_reflect_specs(
+            scope,
+            proto,
+            function_proto,
+            &[
+                ("name", REFLECT_STRING, "name", 0.0, true),
+                ("httpEquiv", REFLECT_STRING, "http-equiv", 0.0, true),
+                ("content", REFLECT_STRING, "content", 0.0, true),
+                ("media", REFLECT_STRING, "media", 0.0, true),
+                ("scheme", REFLECT_STRING, "scheme", 0.0, true),
+            ],
+        )?;
+    }
+    if let Some(proto) = proto_for("HTMLLinkElement") {
+        install_reflect_specs(
+            scope,
+            proto,
+            function_proto,
+            &[
+                ("as", REFLECT_STRING, "as", 0.0, true),
+                ("charset", REFLECT_STRING, "charset", 0.0, true),
+                (
+                    "crossOrigin",
+                    REFLECT_NULLABLE_STRING,
+                    "crossorigin",
+                    0.0,
+                    true,
+                ),
+                ("disabled", REFLECT_BOOL, "disabled", 0.0, true),
+                ("fetchPriority", REFLECT_STRING, "fetchpriority", 0.0, true),
+                ("hreflang", REFLECT_STRING, "hreflang", 0.0, true),
+                ("imageSizes", REFLECT_STRING, "imagesizes", 0.0, true),
+                ("imageSrcset", REFLECT_STRING, "imagesrcset", 0.0, true),
+                ("integrity", REFLECT_STRING, "integrity", 0.0, true),
+                ("media", REFLECT_STRING, "media", 0.0, true),
+                (
+                    "referrerPolicy",
+                    REFLECT_STRING,
+                    "referrerpolicy",
+                    0.0,
+                    true,
+                ),
+                ("rel", REFLECT_STRING, "rel", 0.0, true),
+                ("rev", REFLECT_STRING, "rev", 0.0, true),
+                ("sizes", REFLECT_STRING, "sizes", 0.0, true),
+                ("target", REFLECT_STRING, "target", 0.0, true),
+                ("type", REFLECT_STRING, "type", 0.0, true),
+            ],
+        )?;
+    }
+    if let Some(proto) = proto_for("HTMLVideoElement") {
+        install_reflect_specs(
+            scope,
+            proto,
+            function_proto,
+            &[
+                ("playsInline", REFLECT_BOOL, "playsinline", 0.0, true),
+                ("poster", REFLECT_STRING, "poster", 0.0, true),
+                ("width", REFLECT_NUMBER, "width", 0.0, true),
+                ("height", REFLECT_NUMBER, "height", 0.0, true),
+            ],
+        )?;
+    }
+    if let Some(proto) = proto_for("HTMLImageElement") {
+        install_reflect_specs(
+            scope,
+            proto,
+            function_proto,
+            &[
+                ("alt", REFLECT_STRING, "alt", 0.0, true),
+                ("src", REFLECT_STRING, "src", 0.0, true),
+                ("srcset", REFLECT_STRING, "srcset", 0.0, true),
+                ("sizes", REFLECT_STRING, "sizes", 0.0, true),
+                (
+                    "crossOrigin",
+                    REFLECT_NULLABLE_STRING,
+                    "crossorigin",
+                    0.0,
+                    true,
+                ),
+                ("useMap", REFLECT_STRING, "usemap", 0.0, true),
+                ("isMap", REFLECT_BOOL, "ismap", 0.0, true),
+                ("controls", REFLECT_BOOL, "controls", 0.0, true),
+                (
+                    "referrerPolicy",
+                    REFLECT_STRING,
+                    "referrerpolicy",
+                    0.0,
+                    true,
+                ),
+                ("decoding", REFLECT_STRING, "decoding", 0.0, true),
+                ("loading", REFLECT_STRING, "loading", 0.0, true),
+                ("fetchPriority", REFLECT_STRING, "fetchpriority", 0.0, true),
+                ("name", REFLECT_STRING, "name", 0.0, true),
+                ("lowsrc", REFLECT_STRING, "lowsrc", 0.0, true),
+                ("align", REFLECT_STRING, "align", 0.0, true),
+                ("longDesc", REFLECT_STRING, "longdesc", 0.0, true),
+                ("border", REFLECT_STRING, "border", 0.0, true),
+                ("width", REFLECT_NUMBER, "width", 0.0, true),
+                ("height", REFLECT_NUMBER, "height", 0.0, true),
+                ("hspace", REFLECT_NUMBER, "hspace", 0.0, true),
+                ("vspace", REFLECT_NUMBER, "vspace", 0.0, true),
+                (
+                    "currentSrc",
+                    REFLECT_READONLY_ATTR_STRING,
+                    "src",
+                    0.0,
+                    false,
+                ),
+            ],
+        )?;
+    }
+    if let Some(proto) = proto_for("HTMLInputElement") {
+        install_reflect_specs(
+            scope,
+            proto,
+            function_proto,
+            &[
+                ("accept", REFLECT_STRING, "accept", 0.0, true),
+                ("alpha", REFLECT_BOOL, "alpha", 0.0, true),
+                ("alt", REFLECT_STRING, "alt", 0.0, true),
+                ("align", REFLECT_STRING, "align", 0.0, true),
+                ("autocomplete", REFLECT_STRING, "autocomplete", 0.0, true),
+                ("defaultChecked", REFLECT_BOOL, "checked", 0.0, true),
+                ("defaultValue", REFLECT_STRING, "value", 0.0, true),
+                ("dirName", REFLECT_STRING, "dirname", 0.0, true),
+                ("formAction", REFLECT_STRING, "formaction", 0.0, true),
+                ("formEnctype", REFLECT_STRING, "formenctype", 0.0, true),
+                ("formMethod", REFLECT_STRING, "formmethod", 0.0, true),
+                ("formNoValidate", REFLECT_BOOL, "formnovalidate", 0.0, true),
+                ("formTarget", REFLECT_STRING, "formtarget", 0.0, true),
+                ("height", REFLECT_NUMBER, "height", 0.0, true),
+                ("hspace", REFLECT_NUMBER, "hspace", 0.0, true),
+                ("max", REFLECT_STRING, "max", 0.0, true),
+                ("maxLength", REFLECT_NUMBER, "maxlength", -1.0, true),
+                ("min", REFLECT_STRING, "min", 0.0, true),
+                ("minLength", REFLECT_NUMBER, "minlength", -1.0, true),
+                ("multiple", REFLECT_BOOL, "multiple", 0.0, true),
+                ("pattern", REFLECT_STRING, "pattern", 0.0, true),
+                ("placeholder", REFLECT_STRING, "placeholder", 0.0, true),
+                ("readOnly", REFLECT_BOOL, "readonly", 0.0, true),
+                ("required", REFLECT_BOOL, "required", 0.0, true),
+                ("size", REFLECT_NUMBER, "size", 20.0, true),
+                ("src", REFLECT_STRING, "src", 0.0, true),
+                ("step", REFLECT_STRING, "step", 0.0, true),
+                ("switch", REFLECT_BOOL, "switch", 0.0, true),
+                ("useMap", REFLECT_STRING, "usemap", 0.0, true),
+                ("vspace", REFLECT_NUMBER, "vspace", 0.0, true),
+                ("width", REFLECT_NUMBER, "width", 0.0, true),
+            ],
+        )?;
+    }
+    if let Some(proto) = proto_for("HTMLTextAreaElement") {
+        install_reflect_specs(
+            scope,
+            proto,
+            function_proto,
+            &[
+                ("autocomplete", REFLECT_STRING, "autocomplete", 0.0, true),
+                ("cols", REFLECT_NUMBER, "cols", 20.0, true),
+                ("defaultValue", REFLECT_TEXT, "defaultvalue", 0.0, true),
+                ("dirName", REFLECT_STRING, "dirname", 0.0, true),
+                ("maxLength", REFLECT_NUMBER, "maxlength", -1.0, true),
+                ("minLength", REFLECT_NUMBER, "minlength", -1.0, true),
+                ("placeholder", REFLECT_STRING, "placeholder", 0.0, true),
+                ("readOnly", REFLECT_BOOL, "readonly", 0.0, true),
+                ("required", REFLECT_BOOL, "required", 0.0, true),
+                ("rows", REFLECT_NUMBER, "rows", 2.0, true),
+                ("wrap", REFLECT_STRING, "wrap", 0.0, true),
+            ],
+        )?;
+    }
+    if let Some(proto) = proto_for("HTMLSelectElement") {
+        install_reflect_specs(
+            scope,
+            proto,
+            function_proto,
+            &[
+                ("autocomplete", REFLECT_STRING, "autocomplete", 0.0, true),
+                ("multiple", REFLECT_BOOL, "multiple", 0.0, true),
+                ("required", REFLECT_BOOL, "required", 0.0, true),
+                ("size", REFLECT_NUMBER, "size", 0.0, true),
+            ],
+        )?;
+    }
+    if let Some(proto) = proto_for("HTMLButtonElement") {
+        install_reflect_specs(
+            scope,
+            proto,
+            function_proto,
+            &[
+                ("command", REFLECT_STRING, "command", 0.0, true),
+                ("formAction", REFLECT_STRING, "formaction", 0.0, true),
+                ("formEnctype", REFLECT_STRING, "formenctype", 0.0, true),
+                ("formMethod", REFLECT_STRING, "formmethod", 0.0, true),
+                ("formNoValidate", REFLECT_BOOL, "formnovalidate", 0.0, true),
+                ("formTarget", REFLECT_STRING, "formtarget", 0.0, true),
+            ],
+        )?;
+    }
+    if let Some(proto) = proto_for("HTMLObjectElement") {
+        install_reflect_specs(
+            scope,
+            proto,
+            function_proto,
+            &[
+                ("align", REFLECT_STRING, "align", 0.0, true),
+                ("archive", REFLECT_STRING, "archive", 0.0, true),
+                ("border", REFLECT_STRING, "border", 0.0, true),
+                ("code", REFLECT_STRING, "code", 0.0, true),
+                ("codeBase", REFLECT_STRING, "codebase", 0.0, true),
+                ("codeType", REFLECT_STRING, "codetype", 0.0, true),
+                ("declare", REFLECT_BOOL, "declare", 0.0, true),
+                ("height", REFLECT_STRING, "height", 0.0, true),
+                ("hspace", REFLECT_NUMBER, "hspace", 0.0, true),
+                ("name", REFLECT_STRING, "name", 0.0, true),
+                ("standby", REFLECT_STRING, "standby", 0.0, true),
+                ("type", REFLECT_STRING, "type", 0.0, true),
+                ("useMap", REFLECT_STRING, "usemap", 0.0, true),
+                ("vspace", REFLECT_NUMBER, "vspace", 0.0, true),
+                ("width", REFLECT_STRING, "width", 0.0, true),
+            ],
+        )?;
+    }
+    if let Some(proto) = proto_for("HTMLIFrameElement") {
+        install_reflect_specs(
+            scope,
+            proto,
+            function_proto,
+            &[
+                ("align", REFLECT_STRING, "align", 0.0, true),
+                ("allow", REFLECT_STRING, "allow", 0.0, true),
+                (
+                    "allowFullscreen",
+                    REFLECT_BOOL,
+                    "allowfullscreen",
+                    0.0,
+                    true,
+                ),
+                ("frameBorder", REFLECT_STRING, "frameborder", 0.0, true),
+                ("height", REFLECT_STRING, "height", 0.0, true),
+                ("loading", REFLECT_STRING, "loading", 0.0, true),
+                ("longDesc", REFLECT_STRING, "longdesc", 0.0, true),
+                ("marginHeight", REFLECT_STRING, "marginheight", 0.0, true),
+                ("marginWidth", REFLECT_STRING, "marginwidth", 0.0, true),
+                ("name", REFLECT_STRING, "name", 0.0, true),
+                (
+                    "referrerPolicy",
+                    REFLECT_STRING,
+                    "referrerpolicy",
+                    0.0,
+                    true,
+                ),
+                ("scrolling", REFLECT_STRING, "scrolling", 0.0, true),
+                ("srcdoc", REFLECT_STRING, "srcdoc", 0.0, true),
+                ("width", REFLECT_STRING, "width", 0.0, true),
+            ],
+        )?;
+    }
+    if let Some(proto) = proto_for("HTMLTableElement") {
+        install_reflect_specs(
+            scope,
+            proto,
+            function_proto,
+            &[
+                ("align", REFLECT_STRING, "align", 0.0, true),
+                ("bgColor", REFLECT_STRING, "bgcolor", 0.0, true),
+                ("border", REFLECT_STRING, "border", 0.0, true),
+                ("cellPadding", REFLECT_STRING, "cellpadding", 0.0, true),
+                ("cellSpacing", REFLECT_STRING, "cellspacing", 0.0, true),
+                ("frame", REFLECT_STRING, "frame", 0.0, true),
+                ("rules", REFLECT_STRING, "rules", 0.0, true),
+                ("summary", REFLECT_STRING, "summary", 0.0, true),
+                ("width", REFLECT_STRING, "width", 0.0, true),
+            ],
+        )?;
+    }
+    if let Some(proto) = proto_for("HTMLTableCellElement") {
+        install_reflect_specs(
+            scope,
+            proto,
+            function_proto,
+            &[
+                ("abbr", REFLECT_STRING, "abbr", 0.0, true),
+                ("align", REFLECT_STRING, "align", 0.0, true),
+                ("axis", REFLECT_STRING, "axis", 0.0, true),
+                ("bgColor", REFLECT_STRING, "bgcolor", 0.0, true),
+                ("ch", REFLECT_STRING, "ch", 0.0, true),
+                ("chOff", REFLECT_STRING, "charoff", 0.0, true),
+                ("colSpan", REFLECT_NUMBER, "colspan", 1.0, true),
+                ("headers", REFLECT_STRING, "headers", 0.0, true),
+                ("height", REFLECT_STRING, "height", 0.0, true),
+                ("noWrap", REFLECT_BOOL, "nowrap", 0.0, true),
+                ("rowSpan", REFLECT_NUMBER, "rowspan", 1.0, true),
+                ("scope", REFLECT_STRING, "scope", 0.0, true),
+                ("vAlign", REFLECT_STRING, "valign", 0.0, true),
+                ("width", REFLECT_STRING, "width", 0.0, true),
+            ],
+        )?;
+    }
+    if let Some(proto) = proto_for("HTMLTableSectionElement") {
+        install_reflect_specs(
+            scope,
+            proto,
+            function_proto,
+            &[
+                ("align", REFLECT_STRING, "align", 0.0, true),
+                ("ch", REFLECT_STRING, "char", 0.0, true),
+                ("chOff", REFLECT_STRING, "charoff", 0.0, true),
+                ("vAlign", REFLECT_STRING, "valign", 0.0, true),
+            ],
+        )?;
+    }
+    if let Some(proto) = proto_for("HTMLTableRowElement") {
+        install_reflect_specs(
+            scope,
+            proto,
+            function_proto,
+            &[
+                ("align", REFLECT_STRING, "align", 0.0, true),
+                ("bgColor", REFLECT_STRING, "bgcolor", 0.0, true),
+                ("ch", REFLECT_STRING, "char", 0.0, true),
+                ("chOff", REFLECT_STRING, "charoff", 0.0, true),
+                ("vAlign", REFLECT_STRING, "valign", 0.0, true),
+            ],
+        )?;
+    }
+    if let Some(proto) = proto_for("HTMLTableColElement") {
+        install_reflect_specs(
+            scope,
+            proto,
+            function_proto,
+            &[
+                ("align", REFLECT_STRING, "align", 0.0, true),
+                ("ch", REFLECT_STRING, "char", 0.0, true),
+                ("chOff", REFLECT_STRING, "charoff", 0.0, true),
+                ("span", REFLECT_NUMBER, "span", 1.0, true),
+                ("vAlign", REFLECT_STRING, "valign", 0.0, true),
+                ("width", REFLECT_STRING, "width", 0.0, true),
+            ],
+        )?;
+    }
+    if let Some(proto) = proto_for("HTMLAnchorElement") {
+        install_reflect_specs(
+            scope,
+            proto,
+            function_proto,
+            &[
+                ("charset", REFLECT_STRING, "charset", 0.0, true),
+                ("coords", REFLECT_STRING, "coords", 0.0, true),
+                ("download", REFLECT_STRING, "download", 0.0, true),
+                ("hreflang", REFLECT_STRING, "hreflang", 0.0, true),
+                ("name", REFLECT_STRING, "name", 0.0, true),
+                ("ping", REFLECT_STRING, "ping", 0.0, true),
+                (
+                    "referrerPolicy",
+                    REFLECT_STRING,
+                    "referrerpolicy",
+                    0.0,
+                    true,
+                ),
+                ("rel", REFLECT_STRING, "rel", 0.0, true),
+                ("rev", REFLECT_STRING, "rev", 0.0, true),
+                ("shape", REFLECT_STRING, "shape", 0.0, true),
+                ("target", REFLECT_STRING, "target", 0.0, true),
+                ("text", REFLECT_TEXT, "text", 0.0, true),
+                ("type", REFLECT_STRING, "type", 0.0, true),
+            ],
+        )?;
+    }
+    if let Some(proto) = proto_for("HTMLAreaElement") {
+        install_reflect_specs(
+            scope,
+            proto,
+            function_proto,
+            &[
+                ("alt", REFLECT_STRING, "alt", 0.0, true),
+                ("coords", REFLECT_STRING, "coords", 0.0, true),
+                ("download", REFLECT_STRING, "download", 0.0, true),
+                ("hreflang", REFLECT_STRING, "hreflang", 0.0, true),
+                ("noHref", REFLECT_BOOL, "nohref", 0.0, true),
+                ("ping", REFLECT_STRING, "ping", 0.0, true),
+                (
+                    "referrerPolicy",
+                    REFLECT_STRING,
+                    "referrerpolicy",
+                    0.0,
+                    true,
+                ),
+                ("rel", REFLECT_STRING, "rel", 0.0, true),
+                ("shape", REFLECT_STRING, "shape", 0.0, true),
+                ("target", REFLECT_STRING, "target", 0.0, true),
+                ("type", REFLECT_STRING, "type", 0.0, true),
+            ],
+        )?;
+    }
+    if let Some(proto) = proto_for("HTMLFormElement") {
+        install_reflect_specs(
+            scope,
+            proto,
+            function_proto,
+            &[
+                ("acceptCharset", REFLECT_STRING, "accept-charset", 0.0, true),
+                ("action", REFLECT_STRING, "action", 0.0, true),
+                ("autocomplete", REFLECT_STRING, "autocomplete", 0.0, true),
+                ("encoding", REFLECT_STRING, "enctype", 0.0, true),
+                ("enctype", REFLECT_STRING, "enctype", 0.0, true),
+                ("method", REFLECT_STRING, "method", 0.0, true),
+                ("noValidate", REFLECT_BOOL, "novalidate", 0.0, true),
+                ("rel", REFLECT_STRING, "rel", 0.0, true),
+                ("target", REFLECT_STRING, "target", 0.0, true),
+            ],
+        )?;
+    }
+    if let Some(proto) = proto_for("HTMLBodyElement") {
+        install_reflect_specs(
+            scope,
+            proto,
+            function_proto,
+            &[
+                ("aLink", REFLECT_STRING, "alink", 0.0, true),
+                ("background", REFLECT_STRING, "background", 0.0, true),
+                ("bgColor", REFLECT_STRING, "bgcolor", 0.0, true),
+                ("link", REFLECT_STRING, "link", 0.0, true),
+                ("text", REFLECT_STRING, "text", 0.0, true),
+                ("vLink", REFLECT_STRING, "vlink", 0.0, true),
+            ],
+        )?;
+    }
+    if let Some(proto) = proto_for("HTMLEmbedElement") {
+        install_reflect_specs(
+            scope,
+            proto,
+            function_proto,
+            &[
+                ("align", REFLECT_STRING, "align", 0.0, true),
+                ("height", REFLECT_STRING, "height", 0.0, true),
+                ("hspace", REFLECT_NUMBER, "hspace", 0.0, true),
+                ("name", REFLECT_STRING, "name", 0.0, true),
+                ("src", REFLECT_STRING, "src", 0.0, true),
+                ("type", REFLECT_STRING, "type", 0.0, true),
+                ("vspace", REFLECT_NUMBER, "vspace", 0.0, true),
+                ("width", REFLECT_STRING, "width", 0.0, true),
+            ],
+        )?;
+    }
+    if let Some(proto) = proto_for("HTMLSourceElement") {
+        install_reflect_specs(
+            scope,
+            proto,
+            function_proto,
+            &[
+                ("height", REFLECT_NUMBER, "height", 0.0, true),
+                ("media", REFLECT_STRING, "media", 0.0, true),
+                ("sizes", REFLECT_STRING, "sizes", 0.0, true),
+                ("src", REFLECT_STRING, "src", 0.0, true),
+                ("srcset", REFLECT_STRING, "srcset", 0.0, true),
+                ("type", REFLECT_STRING, "type", 0.0, true),
+                ("width", REFLECT_NUMBER, "width", 0.0, true),
+            ],
+        )?;
+    }
+    if let Some(proto) = proto_for("HTMLTrackElement") {
+        install_reflect_specs(
+            scope,
+            proto,
+            function_proto,
+            &[
+                ("default", REFLECT_BOOL, "default", 0.0, true),
+                ("kind", REFLECT_STRING, "kind", 0.0, true),
+                ("label", REFLECT_STRING, "label", 0.0, true),
+                ("src", REFLECT_STRING, "src", 0.0, true),
+                ("srclang", REFLECT_STRING, "srclang", 0.0, true),
+            ],
+        )?;
+    }
+    if let Some(proto) = proto_for("HTMLTemplateElement") {
+        install_reflect_specs(
+            scope,
+            proto,
+            function_proto,
+            &[
+                ("htmlFor", REFLECT_STRING, "for", 0.0, true),
+                (
+                    "shadowRootMode",
+                    REFLECT_STRING,
+                    "shadowrootmode",
+                    0.0,
+                    true,
+                ),
+                (
+                    "shadowRootDelegatesFocus",
+                    REFLECT_BOOL,
+                    "shadowrootdelegatesfocus",
+                    0.0,
+                    true,
+                ),
+                (
+                    "shadowRootSerializable",
+                    REFLECT_BOOL,
+                    "shadowrootserializable",
+                    0.0,
+                    true,
+                ),
+                (
+                    "shadowRootSlotAssignment",
+                    REFLECT_STRING,
+                    "shadowrootslotassignment",
+                    0.0,
+                    true,
+                ),
+                (
+                    "shadowRootClonable",
+                    REFLECT_BOOL,
+                    "shadowrootclonable",
+                    0.0,
+                    true,
+                ),
+                (
+                    "shadowRootCustomElementRegistry",
+                    REFLECT_STRING,
+                    "shadowrootcustomelementregistry",
+                    0.0,
+                    true,
+                ),
+            ],
+        )?;
+    }
+    if let Some(proto) = proto_for("HTMLLabelElement") {
+        install_reflect_specs(
+            scope,
+            proto,
+            function_proto,
+            &[("htmlFor", REFLECT_STRING, "for", 0.0, true)],
+        )?;
+    }
+    if let Some(proto) = proto_for("HTMLOptionElement") {
+        install_reflect_specs(
+            scope,
+            proto,
+            function_proto,
+            &[
+                ("defaultSelected", REFLECT_BOOL, "selected", 0.0, true),
+                ("disabled", REFLECT_BOOL, "disabled", 0.0, true),
+                ("label", REFLECT_STRING, "label", 0.0, true),
+            ],
+        )?;
+    }
+    if let Some(proto) = proto_for("HTMLProgressElement") {
+        install_reflect_specs(
+            scope,
+            proto,
+            function_proto,
+            &[
+                ("max", REFLECT_NUMBER, "max", 1.0, true),
+                ("value", REFLECT_NUMBER, "value", 0.0, true),
+            ],
+        )?;
+    }
+    if let Some(proto) = proto_for("HTMLOListElement") {
+        install_reflect_specs(
+            scope,
+            proto,
+            function_proto,
+            &[
+                ("compact", REFLECT_BOOL, "compact", 0.0, true),
+                ("reversed", REFLECT_BOOL, "reversed", 0.0, true),
+                ("start", REFLECT_NUMBER, "start", 1.0, true),
+                ("type", REFLECT_STRING, "type", 0.0, true),
+            ],
+        )?;
+    }
+    if let Some(proto) = proto_for("HTMLUListElement") {
+        install_reflect_specs(
+            scope,
+            proto,
+            function_proto,
+            &[
+                ("compact", REFLECT_BOOL, "compact", 0.0, true),
+                ("type", REFLECT_STRING, "type", 0.0, true),
+            ],
+        )?;
+    }
+    if let Some(proto) = proto_for("HTMLLIElement") {
+        install_reflect_specs(
+            scope,
+            proto,
+            function_proto,
+            &[
+                ("type", REFLECT_STRING, "type", 0.0, true),
+                ("value", REFLECT_NUMBER, "value", 0.0, true),
+            ],
+        )?;
+    }
+    if let Some(proto) = proto_for("HTMLModElement") {
+        install_reflect_specs(
+            scope,
+            proto,
+            function_proto,
+            &[
+                ("cite", REFLECT_STRING, "cite", 0.0, true),
+                ("dateTime", REFLECT_STRING, "datetime", 0.0, true),
+            ],
+        )?;
+    }
+    if let Some(proto) = proto_for("HTMLHtmlElement") {
+        install_reflect_specs(
+            scope,
+            proto,
+            function_proto,
+            &[("version", REFLECT_STRING, "version", 0.0, true)],
+        )?;
+    }
+    if let Some(proto) = proto_for("HTMLTitleElement") {
+        install_reflect_specs(
+            scope,
+            proto,
+            function_proto,
+            &[("text", REFLECT_TEXT, "text", 0.0, true)],
+        )?;
+    }
+    if let Some(proto) = proto_for("HTMLBaseElement") {
+        install_reflect_specs(
+            scope,
+            proto,
+            function_proto,
+            &[("target", REFLECT_STRING, "target", 0.0, true)],
+        )?;
+    }
+    if let Some(proto) = proto_for("HTMLHeadingElement") {
+        install_reflect_specs(
+            scope,
+            proto,
+            function_proto,
+            &[("align", REFLECT_STRING, "align", 0.0, true)],
+        )?;
+    }
+    if let Some(proto) = proto_for("HTMLParagraphElement") {
+        install_reflect_specs(
+            scope,
+            proto,
+            function_proto,
+            &[("align", REFLECT_STRING, "align", 0.0, true)],
+        )?;
+    }
+    if let Some(proto) = proto_for("HTMLDivElement") {
+        install_reflect_specs(
+            scope,
+            proto,
+            function_proto,
+            &[("align", REFLECT_STRING, "align", 0.0, true)],
+        )?;
+    }
+    if let Some(proto) = proto_for("HTMLTableCaptionElement") {
+        install_reflect_specs(
+            scope,
+            proto,
+            function_proto,
+            &[("align", REFLECT_STRING, "align", 0.0, true)],
+        )?;
+    }
+    if let Some(proto) = proto_for("HTMLPreElement") {
+        install_reflect_specs(
+            scope,
+            proto,
+            function_proto,
+            &[("width", REFLECT_NUMBER, "width", 0.0, true)],
+        )?;
+    }
+    if let Some(proto) = proto_for("HTMLQuoteElement") {
+        install_reflect_specs(
+            scope,
+            proto,
+            function_proto,
+            &[("cite", REFLECT_STRING, "cite", 0.0, true)],
+        )?;
+    }
+    if let Some(proto) = proto_for("HTMLDataElement") {
+        install_reflect_specs(
+            scope,
+            proto,
+            function_proto,
+            &[("value", REFLECT_STRING, "value", 0.0, true)],
+        )?;
+    }
+    if let Some(proto) = proto_for("HTMLTimeElement") {
+        install_reflect_specs(
+            scope,
+            proto,
+            function_proto,
+            &[("dateTime", REFLECT_STRING, "datetime", 0.0, true)],
+        )?;
+    }
+    if let Some(proto) = proto_for("HTMLBRElement") {
+        install_reflect_specs(
+            scope,
+            proto,
+            function_proto,
+            &[("clear", REFLECT_STRING, "clear", 0.0, true)],
+        )?;
+    }
+    if let Some(proto) = proto_for("HTMLHRElement") {
+        install_reflect_specs(
+            scope,
+            proto,
+            function_proto,
+            &[
+                ("align", REFLECT_STRING, "align", 0.0, true),
+                ("color", REFLECT_STRING, "color", 0.0, true),
+                ("noShade", REFLECT_BOOL, "noshade", 0.0, true),
+                ("size", REFLECT_STRING, "size", 0.0, true),
+                ("width", REFLECT_STRING, "width", 0.0, true),
+            ],
+        )?;
+    }
+    if let Some(proto) = proto_for("HTMLMediaElement") {
+        install_reflect_specs(
+            scope,
+            proto,
+            function_proto,
+            &[
+                ("error", REFLECT_STATE_OBJECT, "__aeMediaError", 0.0, false),
+                ("src", REFLECT_STRING, "src", 0.0, true),
+                (
+                    "srcObject",
+                    REFLECT_STATE_OBJECT,
+                    "__aeMediaSrcObject",
+                    0.0,
+                    true,
+                ),
+                (
+                    "currentSrc",
+                    REFLECT_READONLY_ATTR_STRING,
+                    "src",
+                    0.0,
+                    false,
+                ),
+                (
+                    "crossOrigin",
+                    REFLECT_NULLABLE_STRING,
+                    "crossorigin",
+                    0.0,
+                    true,
+                ),
+                ("preload", REFLECT_STRING, "preload", 0.0, true),
+                ("loading", REFLECT_STRING, "loading", 0.0, true),
+                ("autoplay", REFLECT_BOOL, "autoplay", 0.0, true),
+                ("loop", REFLECT_BOOL, "loop", 0.0, true),
+                ("controls", REFLECT_BOOL, "controls", 0.0, true),
+                ("defaultMuted", REFLECT_BOOL, "muted", 0.0, true),
+                (
+                    "defaultPlaybackRate",
+                    REFLECT_STATE_NUMBER,
+                    "__aeMediaDefaultRate",
+                    1.0,
+                    true,
+                ),
+                (
+                    "preservesPitch",
+                    REFLECT_STATE_BOOL,
+                    "__aeMediaPreservesPitch",
+                    1.0,
+                    true,
+                ),
+                ("paused", REFLECT_STATE_BOOL, "__aeMediaPaused", 1.0, false),
+                (
+                    "muted",
+                    REFLECT_STATE_ATTR_BOOL,
+                    "__aeMediaMuted|muted",
+                    0.0,
+                    true,
+                ),
+                (
+                    "currentTime",
+                    REFLECT_STATE_NUMBER,
+                    "__aeMediaTime",
+                    0.0,
+                    true,
+                ),
+                ("volume", REFLECT_STATE_NUMBER, "__aeMediaVol", 1.0, true),
+                (
+                    "playbackRate",
+                    REFLECT_STATE_NUMBER,
+                    "__aeMediaRate",
+                    1.0,
+                    true,
+                ),
+                ("readyState", REFLECT_CONST_NUMBER, "", 0.0, false),
+                ("networkState", REFLECT_CONST_NUMBER, "", 0.0, false),
+                ("ended", REFLECT_CONST_BOOL, "", 0.0, false),
+                ("duration", REFLECT_CONST_NUMBER, "", f64::NAN, false),
+                ("seeking", REFLECT_CONST_BOOL, "", 0.0, false),
+            ],
+        )?;
+    }
+
     Ok(InstalledDom {
         document: scope.root(document)?,
         cache: scope.root(cache)?,
@@ -19828,8 +21399,9 @@ fn install_dom_exception<'gc>(
     )?;
     for (name, code) in DOM_EXCEPTION_CONSTANTS {
         let bits = value::float_bits(f64::from(code));
-        def_num(scope, ctor, name, bits, false, false, false)?;
-        def_num(scope, proto, name, bits, false, false, false)?;
+        // Spec: WHATWG Web IDL §3.7.1: interface constants are enumerable.
+        def_num(scope, ctor, name, bits, false, true, false)?;
+        def_num(scope, proto, name, bits, false, true, false)?;
     }
     def_gc(scope, global, "DOMException", ctor, true, false, true)?;
     Ok(proto)
@@ -19961,7 +21533,8 @@ fn install_abort<'gc>(
         mutate(scope, function, |cell, token| {
             cell.target = token.field(signal_proto);
         })?;
-        def_gc(scope, signal_ctor, name, function, true, false, true)?;
+        // Spec: WHATWG Web IDL §3.7.5: static operations are enumerable.
+        def_gc(scope, signal_ctor, name, function, true, true, true)?;
     }
 
     let controller_proto = ordinary(scope)?;
@@ -22025,6 +23598,10 @@ pub(crate) fn def_gc_key<'gc>(
     Ok(())
 }
 
+/// Defines one Web IDL attribute accessor pair.
+///
+/// Spec: WHATWG Web IDL §3.7.3: an attribute property is
+/// `{ [[Get]]: G, [[Set]]: S, [[Enumerable]]: true, [[Configurable]]: true }`.
 pub(crate) fn def_accessor_pair<'gc>(
     scope: &mut GcScope<'gc>,
     obj: Gc<'gc, JsCell>,
@@ -22032,7 +23609,51 @@ pub(crate) fn def_accessor_pair<'gc>(
     getter: Option<Gc<'gc, JsCell>>,
     setter: Option<Gc<'gc, JsCell>>,
 ) -> Result<(), GcError> {
-    def_accessor_pair_key(scope, obj, Key::Str(key.to_owned()), getter, setter)
+    def_accessor_pair_key_enumerable(scope, obj, Key::Str(key.to_owned()), getter, setter, true)
+}
+
+/// Defines one `[LegacyUnforgeable]` Web IDL attribute accessor pair.
+///
+/// Spec: WHATWG Web IDL §3.7.3: an attribute declared `[LegacyUnforgeable]`
+/// is `{ [[Get]]: G, [[Set]]: S or undefined, [[Enumerable]]: true,
+/// [[Configurable]]: false }` and lives as an own property of each platform
+/// object instance instead of the interface prototype object.
+pub(crate) fn def_unforgeable_accessor_pair<'gc>(
+    scope: &mut GcScope<'gc>,
+    obj: Gc<'gc, JsCell>,
+    key: &str,
+    getter: Option<Gc<'gc, JsCell>>,
+    setter: Option<Gc<'gc, JsCell>>,
+) -> Result<(), GcError> {
+    scope.mutate_cell(obj, |cell, token| {
+        let mut prop = Prop::data(Key::Str(key.to_owned()), value::undef());
+        prop.accessor = true;
+        prop.writable = false;
+        prop.enumerable = true;
+        prop.configurable = false;
+        if let Some(getter) = getter {
+            prop.getter = token.field(getter);
+        }
+        if let Some(setter) = setter {
+            prop.setter = token.field(setter);
+        }
+        upsert_prop(cell, prop);
+    })?;
+    Ok(())
+}
+
+/// Defines one ECMAScript built-in accessor pair, non-enumerable.
+///
+/// Spec: ECMA-262 §6.1.7.1 and §17: built-in accessor properties are
+/// non-enumerable. Only Web IDL interface members are enumerable (§3.7.3).
+fn def_builtin_accessor_pair<'gc>(
+    scope: &mut GcScope<'gc>,
+    obj: Gc<'gc, JsCell>,
+    key: &str,
+    getter: Option<Gc<'gc, JsCell>>,
+    setter: Option<Gc<'gc, JsCell>>,
+) -> Result<(), GcError> {
+    def_accessor_pair_key_enumerable(scope, obj, Key::Str(key.to_owned()), getter, setter, false)
 }
 
 /// [`def_accessor_pair`] spelled out with enumerable accessors, for the
@@ -22095,7 +23716,7 @@ fn def_getter<'gc>(
     key: &str,
     getter: Gc<'gc, JsCell>,
 ) -> Result<(), GcError> {
-    def_accessor_pair(scope, obj, key, Some(getter), None)
+    def_builtin_accessor_pair(scope, obj, key, Some(getter), None)
 }
 
 fn def_sym<'gc>(

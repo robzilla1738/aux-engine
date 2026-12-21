@@ -61,6 +61,19 @@ impl Document {
             .map_or(&[], Vec::as_slice)
     }
 
+    /// Returns the slot that `node` is assigned to (`Element.assignedSlot` /
+    /// `Text.assignedSlot`, WHATWG DOM §4.2.2).
+    ///
+    /// Spec: the slot assignment is computed from the shadow-including tree
+    /// containing `node`; a node outside any shadow tree answers `None`.
+    ///
+    /// # Errors
+    /// Returns a DOM error for stale or inconsistent tree links.
+    pub fn assigned_slot_node(&self, node: NodeSlot) -> Result<Option<NodeSlot>, DomError> {
+        let assignments = SlotAssignments::collect(self, node)?;
+        Ok(assignments.assigned_slot(node))
+    }
+
     /// Returns `HTMLSlotElement.assignedNodes({ flatten })` for `slot`.
     ///
     /// # Errors

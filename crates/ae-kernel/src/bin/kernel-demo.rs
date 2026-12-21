@@ -1122,21 +1122,24 @@ fn legacy_handshake(binary: &Path, trace: &mut Trace) -> Result<(), String> {
 /// Proof 5: a version the child does not speak must fail before any document
 /// work, with both ranges reported.
 fn version_mismatch(binary: &Path, trace: &mut Trace) -> Result<(), String> {
+    let refused = ae_ipc_schema::PROTOCOL_MAX_VERSION.saturating_add(1);
     let err = match IsolatedSession::with_offer(
         binary.to_path_buf(),
         StoragePartitionId::new(7),
         "https://site-a.test/",
-        4,
-        4,
+        refused,
+        refused,
     ) {
         Ok(session) => {
             session.shutdown().map_err(|e| e.to_string())?;
-            return Err("session at v4..=4 unexpectedly succeeded".to_owned());
+            return Err(format!(
+                "session at v{refused}..={refused} unexpectedly succeeded"
+            ));
         }
         Err(err) => err,
     };
     let text = err.to_string();
-    println!("v4..=4 against the real child: {text}");
+    println!("v{refused}..={refused} against the real child: {text}");
     trace
         .counted(
             CounterKind::Error,
@@ -1151,7 +1154,7 @@ fn version_mismatch(binary: &Path, trace: &mut Trace) -> Result<(), String> {
     match err {
         KernelError::Negotiation { offered, spoke } => {
             println!("offered {offered:?} spoke {spoke:?}");
-            if offered != (4, 4) {
+            if offered != (refused, refused) {
                 return Err("offered range not reported".to_owned());
             }
         }

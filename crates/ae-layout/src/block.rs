@@ -343,6 +343,34 @@ pub(crate) fn place_floated(
         content_right: place.content_right,
     };
     let (x, y) = float_origin(exclusions, &request);
+    let margin_width = request.margin.left + request.border_width + request.margin.right;
+    let margin_height = request.margin.top + request.border_height + request.margin.bottom;
+    let margin_x = x - request.margin.left;
+    let margin_y = y - request.margin.top;
+    let area = crate::shape::resolve_float_area(&crate::shape::FloatBox {
+        style: element.style,
+        used: &used,
+        cb_width: place.cb_width,
+        border_x: x,
+        border_y: y,
+        border_w: request.border_width,
+        border_h: request.border_height,
+        margins: request.margin.clone(),
+        border_edges: Edges {
+            top: used.border.top,
+            right: used.border.right,
+            bottom: used.border.bottom,
+            left: used.border.left,
+        },
+    })?;
+    exclusions.insert(
+        request.side,
+        margin_x,
+        margin_y,
+        margin_width,
+        margin_height,
+        area,
+    );
     shift_fragment(&mut laid.fragment, x, y);
     if !matches!(laid.fragment.kind, FragmentKind::Float { .. }) {
         laid.fragment.kind = FragmentKind::Float { side: request.side };
@@ -426,7 +454,8 @@ fn layout_vertical(
             &format!("{} with fragmentation", mode_keyword(mode)),
         ));
     }
-    let direction = inherited_direction(element.style, Direction::Ltr)?;
+    let raw_direction = inherited_direction(element.style, Direction::Ltr)?;
+    let direction = effective_direction(mode, raw_direction);
     let owned = logicalize(element, mode, direction)?;
     let root = materialize(&owned);
     // Spec: CSS Writing Modes 4 §7.1 and CSS Sizing 3 §5.1. The inline size of
@@ -491,6 +520,8 @@ fn mode_keyword(mode: WritingMode) -> &'static str {
         WritingMode::HorizontalTb => "horizontal-tb",
         WritingMode::VerticalRl => "vertical-rl",
         WritingMode::VerticalLr => "vertical-lr",
+        WritingMode::SidewaysRl => "sideways-rl",
+        WritingMode::SidewaysLr => "sideways-lr",
     }
 }
 
@@ -508,6 +539,17 @@ fn inherited_direction(
         Some(PropertyValue::Keyword(keyword)) => Direction::parse_keyword(keyword)
             .ok_or_else(|| LayoutError::unsupported("direction", keyword)),
         Some(other) => Err(LayoutError::unsupported("direction", &other.serialize())),
+    }
+}
+
+/// Sideways writing modes fix their inline progression direction: clockwise
+/// for `sideways-rl` (top-to-bottom) and counter-clockwise for `sideways-lr`
+/// (bottom-to-top), independent of `direction` (CSS Writing Modes 4 §7.1).
+const fn effective_direction(mode: WritingMode, direction: Direction) -> Direction {
+    match mode {
+        WritingMode::SidewaysRl => Direction::Ltr,
+        WritingMode::SidewaysLr => Direction::Rtl,
+        _ => direction,
     }
 }
 
@@ -531,7 +573,8 @@ fn logicalize(
         ));
     }
     reject_vertical_box(element.style)?;
-    let direction = inherited_direction(element.style, parent_direction)?;
+    let raw_direction = inherited_direction(element.style, parent_direction)?;
+    let direction = effective_direction(mode, raw_direction);
     let style = transposed_style(element.style, mode, direction);
     let children = element
         .children
@@ -600,15 +643,11 @@ struct SideMap {
 /// sides for `horizontal-tb` and to vertical sides for the vertical modes;
 /// block sides follow the writing mode's block flow direction.
 fn side_map(mode: WritingMode, direction: Direction) -> SideMap {
-    let inline_start = if direction == Direction::Ltr {
-        "top"
-    } else {
-        "bottom"
-    };
-    let inline_end = if direction == Direction::Ltr {
-        "bottom"
-    } else {
-        "top"
+    let (inline_start, inline_end) = match mode {
+        WritingMode::SidewaysRl => ("top", "bottom"),
+        WritingMode::SidewaysLr => ("bottom", "top"),
+        _ if direction == Direction::Ltr => ("top", "bottom"),
+        _ => ("bottom", "top"),
     };
     match mode {
         WritingMode::HorizontalTb => SideMap {
@@ -617,13 +656,13 @@ fn side_map(mode: WritingMode, direction: Direction) -> SideMap {
             bottom: "bottom",
             left: "left",
         },
-        WritingMode::VerticalRl => SideMap {
+        WritingMode::VerticalRl | WritingMode::SidewaysRl => SideMap {
             top: "right",
             right: inline_end,
             bottom: "left",
             left: inline_start,
         },
-        WritingMode::VerticalLr => SideMap {
+        WritingMode::VerticalLr | WritingMode::SidewaysLr => SideMap {
             top: "left",
             right: inline_end,
             bottom: "right",
@@ -677,6 +716,48 @@ fn transposed_style(
     ] {
         copy_property(&mut out, style, transposed, physical);
     }
+    let reflect_x = matches!(mode, WritingMode::VerticalRl | WritingMode::SidewaysRl);
+    let reflect_y = direction == Direction::Rtl;
+    if let Some(PropertyValue::Tokens(tokens)) = style.get("shape-outside")
+        && let Some(transformed) =
+            ae_css::shape::transpose_shape_outside(tokens, reflect_x, reflect_y)
+    {
+        out.properties.insert(
+            "shape-outside".to_owned(),
+            PropertyValue::Tokens(transformed),
+        );
+    }
+    let corner_names = [
+        "border-top-left-radius",
+        "border-top-right-radius",
+        "border-bottom-right-radius",
+        "border-bottom-left-radius",
+    ];
+    for name in corner_names {
+        out.properties.remove(name);
+    }
+    for (internal, name) in corner_names.iter().enumerate() {
+        let internal_top = internal < 2;
+        let internal_right = matches!(internal, 1 | 2);
+        let physical_top = reflect_y ^ internal_right;
+        let physical_right = reflect_x ^ internal_top;
+        let physical_index = match (physical_top, physical_right) {
+            (true, false) => 0,
+            (true, true) => 1,
+            (false, true) => 2,
+            (false, false) => 3,
+        };
+        if let Some(value) = style.get(corner_names[physical_index]) {
+            let transformed = match value {
+                PropertyValue::Tokens(tokens) => {
+                    ae_css::shape::transpose_corner_radius_tokens(tokens)
+                        .map_or_else(|| value.clone(), PropertyValue::Tokens)
+                }
+                other => other.clone(),
+            };
+            out.properties.insert((*name).to_owned(), transformed);
+        }
+    }
     out.properties.insert(
         "writing-mode".to_owned(),
         PropertyValue::Keyword("horizontal-tb".to_owned()),
@@ -720,7 +801,7 @@ fn physical_margins(laid: &mut LaidBox, used: &UsedStyle, mode: WritingMode, bas
     } else {
         (inline_end, inline_start)
     };
-    let (left, right) = if mode == WritingMode::VerticalRl {
+    let (left, right) = if matches!(mode, WritingMode::VerticalRl | WritingMode::SidewaysRl) {
         (block_end, block_start)
     } else {
         (block_start, block_end)
@@ -744,8 +825,8 @@ struct AxisMap {
 impl AxisMap {
     fn x_of(&self, block: f64) -> f64 {
         match self.mode {
-            WritingMode::VerticalRl => self.block_extent - block,
-            WritingMode::VerticalLr | WritingMode::HorizontalTb => block,
+            WritingMode::VerticalRl | WritingMode::SidewaysRl => self.block_extent - block,
+            WritingMode::VerticalLr | WritingMode::SidewaysLr | WritingMode::HorizontalTb => block,
         }
     }
 
@@ -758,8 +839,10 @@ impl AxisMap {
 
     fn rect(&self, rect: PhysicalRect) -> PhysicalRect {
         let x = match self.mode {
-            WritingMode::VerticalRl => self.block_extent - (rect.y + rect.height),
-            WritingMode::VerticalLr | WritingMode::HorizontalTb => rect.y,
+            WritingMode::VerticalRl | WritingMode::SidewaysRl => {
+                self.block_extent - (rect.y + rect.height)
+            }
+            WritingMode::VerticalLr | WritingMode::SidewaysLr | WritingMode::HorizontalTb => rect.y,
         };
         let y = match self.direction {
             Direction::Ltr => rect.x,

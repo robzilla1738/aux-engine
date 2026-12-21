@@ -133,7 +133,18 @@ pub fn parse_set_cookie(
     let pair = parts.next().unwrap_or_default().trim();
     let (name, value) = pair.split_once('=').ok_or(CookieError::InvalidCharacters)?;
     let name = name.trim().to_owned();
-    let value = value.trim().trim_matches('"').to_owned();
+    // RFC 6265bis §5.5 cookie-value: *cookie-octet or DQUOTE *cookie-octet
+    // DQUOTE. Only a matching pair of quotes is stripped; a stray quote is not
+    // a cookie-octet and invalidates the cookie.
+    let value = value.trim();
+    let value = match value
+        .strip_prefix('"')
+        .and_then(|inner| inner.strip_suffix('"'))
+    {
+        Some(inner) if !inner.contains('"') => inner.to_owned(),
+        Some(_) => return Err(CookieError::InvalidCharacters),
+        None => value.to_owned(),
+    };
     if name.is_empty()
         || !name.bytes().all(valid_name_octet)
         || !value.bytes().all(valid_cookie_octet)
@@ -195,7 +206,7 @@ pub fn parse_set_cookie(
                 };
             }
             "max-age" => {
-                if let Ok(delta) = attr_value.parse::<i64>() {
+                if let Some(delta) = parse_max_age_delta(attr_value) {
                     session = false;
                     if delta <= 0 {
                         // Non-positive Max-Age expires the cookie immediately;
@@ -225,7 +236,14 @@ pub fn parse_set_cookie(
     // attribute) are never affected. Evaluation uses the real Mozilla PSL,
     // not a suffix approximation.
     if !host_only && ae_url::is_public_suffix(&domain) {
-        return Err(CookieError::PublicSuffixDomain);
+        // RFC 6265bis §5.6: a Domain attribute naming a public suffix is
+        // rejected unless it is identical to the request host, in which case
+        // the cookie is stored host-only.
+        if domain == request_host.to_ascii_lowercase() {
+            host_only = true;
+        } else {
+            return Err(CookieError::PublicSuffixDomain);
+        }
     }
     if secure && !secure_scheme {
         // Spec: RFC 6265bis §5.6 step — Secure cookies only from secure schemes
@@ -269,10 +287,28 @@ pub fn parse_set_cookie(
     })
 }
 
+/// Parses RFC 6265bis §5.5 Max-Age attribute-value: `[ "-" ] 1*DIGIT`.
+/// A leading plus sign, empty value, or trailing non-digit is invalid and the
+/// attribute is ignored. Positive overflow clamps to `i64::MAX`; any
+/// non-positive delta (including `-0`) maps to an expired marker.
+fn parse_max_age_delta(value: &str) -> Option<i64> {
+    let (negative, digits) = match value.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, value),
+    };
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    if negative {
+        return Some(-1);
+    }
+    Some(digits.parse::<i64>().unwrap_or(i64::MAX))
+}
+
 /// Default path algorithm. Spec: RFC 6265bis §5.1.4.
 #[must_use]
 pub fn default_path(request_path: &str) -> String {
-    if !request_path.starts_with('/') || request_path.matches('/').count() == 1 {
+    if !request_path.starts_with('/') || request_path.matches('/').count() <= 1 {
         return "/".to_owned();
     }
     match request_path.rfind('/') {
@@ -284,7 +320,9 @@ pub fn default_path(request_path: &str) -> String {
 /// Domain-match algorithm. Spec: RFC 6265bis §5.1.3.
 #[must_use]
 pub fn domain_matches(host: &str, domain: &str) -> bool {
-    host == domain || (host.ends_with(&format!(".{domain}")) && !is_ip_literal(host))
+    let host = host.to_ascii_lowercase();
+    let domain = domain.to_ascii_lowercase();
+    host == domain || (host.ends_with(&format!(".{domain}")) && !is_ip_literal(&host))
 }
 
 /// Path-match algorithm. Spec: RFC 6265bis §5.1.4.
@@ -364,7 +402,13 @@ impl CookieStore {
         // key: an expired partitioned cookie is removed from the partition it
         // would be stored in, not from the empty/previous key it was parsed with.
         if cookie.partition_key.is_some() {
-            cookie.partition_key = partition;
+            // A partitioned (CHIPS) cookie cannot be stored without a
+            // top-level-site partition key; never collapse it into the
+            // unpartitioned slot.
+            let Some(partition) = partition else {
+                return;
+            };
+            cookie.partition_key = Some(partition);
         }
         // RFC 6265bis §5.7 (storage model): enforce secure-cookie protection
         // BEFORE checking expiry/deletion! An insecure channel MUST NEVER delete,
@@ -468,7 +512,7 @@ impl CookieStore {
     /// longer paths first, then earlier creation first.
     #[must_use]
     pub fn cookies_for(&self, request: &CookieRequest<'_>) -> Vec<&Cookie> {
-        let host = request.host;
+        let host = request.host.to_ascii_lowercase();
         let path = request.path;
         let secure_scheme = request.secure_scheme;
         let same_site_for_cookies = request.same_site_for_cookies;
@@ -485,18 +529,17 @@ impl CookieStore {
                 if expired || c.secure && !secure_scheme {
                     return false;
                 }
-                if c.host_only && c.domain != host {
+                if c.host_only && !c.domain.eq_ignore_ascii_case(&host) {
                     return false;
                 }
-                if !c.host_only && !domain_matches(host, &c.domain) {
+                if !c.host_only && !domain_matches(&host, &c.domain) {
                     return false;
                 }
                 if !path_matches(path, &c.path) {
                     return false;
                 }
-                if c.partition_key.is_some() {
-                    let key_matches = c.partition_key.as_deref().unwrap_or_default()
-                        == partition.unwrap_or_default();
+                if let Some(cookie_partition) = c.partition_key.as_deref() {
+                    let key_matches = partition.is_some_and(|top| cookie_partition == top);
                     if !(key_matches || (has_storage_access && same_site_for_cookies)) {
                         return false;
                     }
@@ -1061,5 +1104,124 @@ mod tests {
             .unwrap_or_else(|_| unreachable!("4096 octets is the required minimum"));
         assert_eq!(cookie.value.len(), 4095);
         assert!(cookie.value.chars().all(|ch| ch == 'v'));
+    }
+
+    #[test]
+    fn cookie_value_quotes_and_max_age_grammar_are_strict() -> Result<(), CookieError> {
+        // RFC 6265bis §5.5: a matching DQUOTE pair is permitted; a stray quote
+        // is not a cookie-octet.
+        let quoted = parse_set_cookie("q=\"abc\"", "example.com", "/", true, 1000)?;
+        assert_eq!(quoted.value, "abc");
+        assert_eq!(
+            parse_set_cookie("q=\"abc", "example.com", "/", true, 1000),
+            Err(CookieError::InvalidCharacters)
+        );
+        assert_eq!(
+            parse_set_cookie("q=abc\"", "example.com", "/", true, 1000),
+            Err(CookieError::InvalidCharacters)
+        );
+        // Max-Age grammar is [ "-" ] 1*DIGIT: '+' and trailing junk are invalid
+        // and ignored (the cookie remains a session cookie).
+        let plus = parse_set_cookie("a=1; Max-Age=+10", "example.com", "/", true, 1000)?;
+        assert!(plus.session);
+        let junk = parse_set_cookie("a=1; Max-Age=10x", "example.com", "/", true, 1000)?;
+        assert!(junk.session);
+        let negative_zero = parse_set_cookie("a=1; Max-Age=-0", "example.com", "/", true, 1000)?;
+        assert!(!negative_zero.session);
+        assert!(negative_zero.expires_unix < 0);
+        Ok(())
+    }
+
+    #[test]
+    fn default_path_requires_absolute_path() {
+        // RFC 6265bis §5.1.4: a non-slash-prefixed request path yields "/".
+        assert_eq!(default_path("relative/a/b"), "/");
+        assert_eq!(default_path("/a/b/c"), "/a/b");
+    }
+
+    #[test]
+    fn public_suffix_domain_equal_to_host_becomes_host_only() -> Result<(), CookieError> {
+        // RFC 6265bis §5.6: Domain naming the request host itself (even when
+        // that host is a public suffix) stores a host-only cookie instead of
+        // being rejected; a different public suffix is still rejected.
+        let cookie = parse_set_cookie("a=1; Domain=appspot.com", "appspot.com", "/", true, 1000)?;
+        assert!(cookie.host_only);
+        let mut store = CookieStore::default();
+        store.store(cookie, None, 1000, true);
+        fn req(host: &str) -> CookieRequest<'_> {
+            CookieRequest {
+                host,
+                path: "/",
+                secure_scheme: true,
+                same_site_for_cookies: true,
+                is_top_level_navigation: true,
+                safe_method: true,
+                partition: None,
+                has_storage_access: false,
+                now_unix: 1001,
+            }
+        }
+        assert_eq!(store.cookies_for(&req("appspot.com")).len(), 1);
+        assert_eq!(store.cookies_for(&req("foo.appspot.com")).len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn partitioned_cookie_without_partition_is_not_stored_in_unpartitioned_slot()
+    -> Result<(), CookieError> {
+        let mut store = CookieStore::default();
+        let plain = parse_set_cookie("p=plain; Path=/", "example.com", "/", true, 1000)?;
+        store.store(plain, None, 1000, true);
+        let partitioned = parse_set_cookie(
+            "p=chips; Partitioned; SameSite=None; Secure; Path=/",
+            "example.com",
+            "/",
+            true,
+            1001,
+        )?;
+        store.store(partitioned, None, 1001, true);
+        let req = CookieRequest {
+            host: "example.com",
+            path: "/",
+            secure_scheme: true,
+            same_site_for_cookies: true,
+            is_top_level_navigation: true,
+            safe_method: true,
+            partition: None,
+            has_storage_access: false,
+            now_unix: 1002,
+        };
+        let found = store.cookies_for(&req);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found.first().map(|c| c.value.as_str()), Some("plain"));
+        Ok(())
+    }
+
+    #[test]
+    fn cookie_retrieval_host_and_domain_are_case_insensitive() -> Result<(), CookieError> {
+        let cookie = parse_set_cookie(
+            "id=abc; Domain=Example.COM",
+            "www.example.com",
+            "/",
+            true,
+            1000,
+        )?;
+        assert_eq!(cookie.domain, "example.com");
+        let mut store = CookieStore::default();
+        store.store(cookie, None, 1000, true);
+        let req = CookieRequest {
+            host: "WWW.EXAMPLE.COM",
+            path: "/",
+            secure_scheme: true,
+            same_site_for_cookies: true,
+            is_top_level_navigation: true,
+            safe_method: true,
+            partition: None,
+            has_storage_access: false,
+            now_unix: 1001,
+        };
+        assert_eq!(store.cookies_for(&req).len(), 1);
+        assert!(domain_matches("WWW.Example.Com", "example.com"));
+        Ok(())
     }
 }

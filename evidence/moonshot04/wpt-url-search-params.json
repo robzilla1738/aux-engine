@@ -1,0 +1,17 @@
+{
+  "suite": "wpt/url URLSearchParams",
+  "crate": "ae-url",
+  "totals": {"pass": 78, "fail": 0, "measured": 78},
+  "rows": {
+    "url-searchparams.any.js": {"pass": 5, "fail": 0, "measured": 5},
+    "urlsearchparams-append.any.js": {"pass": 5, "fail": 0, "measured": 5},
+    "urlsearchparams-constructor.any.js": {"pass": 31, "fail": 0, "measured": 31},
+    "urlsearchparams-delete.any.js": {"pass": 2, "fail": 0, "measured": 2},
+    "urlsearchparams-get.any.js": {"pass": 2, "fail": 0, "measured": 2},
+    "urlsearchparams-getall.any.js": {"pass": 2, "fail": 0, "measured": 2},
+    "urlsearchparams-has.any.js": {"pass": 4, "fail": 0, "measured": 4},
+    "urlsearchparams-set.any.js": {"pass": 2, "fail": 0, "measured": 2},
+    "urlsearchparams-sort.any.js": {"pass": 16, "fail": 0, "measured": 16},
+    "urlsearchparams-stringifier.any.js": {"pass": 9, "fail": 0, "measured": 9}
+  }
+}

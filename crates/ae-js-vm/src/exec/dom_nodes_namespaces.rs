@@ -72,6 +72,91 @@ impl<'gc> Interp<'gc> {
         }
     }
 
+    /// `Node.lookupPrefix(namespace)`, WHATWG DOM §4.4.
+    ///
+    /// Spec: the "locate a namespace prefix" algorithm. For an element, return
+    /// its own prefix when its namespace matches, else inspect `xmlns:`-prefixed
+    /// attributes for a matching declaration and return the suffix; otherwise
+    /// recurse through the parent element (a document starts at its document
+    /// element, other nodes at their parent element). A null namespace has no
+    /// prefix.
+    pub(crate) fn dom_lookup_prefix(
+        &mut self,
+        this: Val<'gc>,
+        namespace: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let start = self.dom_namespace_start(this)?;
+        let namespace = self.dom_namespace_value(namespace)?;
+        let Some(start) = start else {
+            return Ok(Val::null());
+        };
+        match self.dom_locate_prefix(start, namespace.as_deref())? {
+            Some(prefix) => self.new_string(&prefix),
+            None => Ok(Val::null()),
+        }
+    }
+
+    /// "Locate a namespace prefix" for `node` and `namespace` (WHATWG DOM §4.4).
+    fn dom_locate_prefix(
+        &mut self,
+        node: u64,
+        namespace: Option<&str>,
+    ) -> Result<Option<String>, Fail<'gc>> {
+        if namespace.is_none() {
+            return Ok(None);
+        }
+        let node_type = self.dom_host_call(|host| host.node_type(node))?;
+        match node_type {
+            ELEMENT_NODE => {
+                let node_namespace = self.dom_host_call(|host| host.namespace_uri(node))?;
+                if node_namespace.as_deref() == namespace
+                    && let Some(prefix) = self.dom_host_call(|host| host.prefix(node))?
+                {
+                    return Ok(Some(prefix));
+                }
+                let attributes = self.dom_host_call(|host| host.attribute_names_ns(node))?;
+                for attribute in attributes {
+                    if attribute.namespace.as_deref() != Some(XMLNS_NAMESPACE_URI)
+                        || attribute.prefix.as_deref() != Some("xmlns")
+                    {
+                        continue;
+                    }
+                    let value = self.dom_host_call(|host| {
+                        host.get_attribute_ns(
+                            node,
+                            Some(XMLNS_NAMESPACE_URI),
+                            &attribute.local_name,
+                        )
+                    })?;
+                    if value.as_deref() == namespace {
+                        return Ok(Some(attribute.local_name));
+                    }
+                }
+                match self.dom_host_call(|host| host.parent(node))? {
+                    Some(parent)
+                        if self.dom_host_call(|host| host.node_type(parent))? == ELEMENT_NODE =>
+                    {
+                        self.dom_locate_prefix(parent, namespace)
+                    }
+                    _ => Ok(None),
+                }
+            }
+            DOCUMENT_NODE => match self.dom_host_call(|host| host.document_element_of(node))? {
+                Some(root) => self.dom_locate_prefix(root, namespace),
+                None => Ok(None),
+            },
+            DOCUMENT_TYPE_NODE | DOCUMENT_FRAGMENT_NODE => Ok(None),
+            _ => match self.dom_host_call(|host| host.parent(node))? {
+                Some(parent)
+                    if self.dom_host_call(|host| host.node_type(parent))? == ELEMENT_NODE =>
+                {
+                    self.dom_locate_prefix(parent, namespace)
+                }
+                _ => Ok(None),
+            },
+        }
+    }
+
     /// `Node.isDefaultNamespace(namespace)`, WHATWG DOM §4.4.
     pub(crate) fn dom_is_default_namespace(
         &mut self,

@@ -6,7 +6,7 @@
 //!
 //! Spec: RFC 9111 (Caching), RFC 9110 §9 (methods), SPEC.md §6 (partitioning).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::headers::Headers;
@@ -69,6 +69,116 @@ impl CacheEntry {
         }
         Vec::new()
     }
+
+    /// Response `stale-while-revalidate` window in seconds.
+    /// Spec: RFC 5861 §3.
+    #[must_use]
+    pub fn stale_while_revalidate_seconds(headers: &Headers) -> Option<u64> {
+        directive_delta_seconds(headers, "stale-while-revalidate")
+    }
+
+    /// Whether this stale entry may satisfy a request after an error (network
+    /// failure or 500/502/503/504) under the RFC 5861 §4 `stale-if-error`
+    /// extension. The response may be used while allowed by either the response
+    /// or request directive (the larger window), unless an explicit directive
+    /// prohibits serving stale responses (RFC 9111 §4.2.4).
+    #[must_use]
+    pub fn allows_stale_if_error(&self, request_headers: &Headers, now_unix: u64) -> bool {
+        let response_forbids = has_cache_directive(&self.headers, "no-cache")
+            || has_cache_directive(&self.headers, "must-revalidate")
+            || has_cache_directive(&self.headers, "proxy-revalidate")
+            || has_cache_directive(&self.headers, "s-maxage");
+        let request_forbids = has_cache_directive(request_headers, "no-cache")
+            || directive_delta_seconds(request_headers, "max-age") == Some(0);
+        if response_forbids || request_forbids {
+            return false;
+        }
+        let response_window = directive_delta_seconds(&self.headers, "stale-if-error");
+        let request_window = directive_delta_seconds(request_headers, "stale-if-error");
+        let window = match (response_window, request_window) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+        let Some(window) = window else {
+            return false;
+        };
+        let age = self.current_age(now_unix);
+        if age < self.freshness_lifetime_secs {
+            return false;
+        }
+        age.saturating_sub(self.freshness_lifetime_secs) <= window
+    }
+
+    /// Applies a 304 Not Modified validation response to this stored entry.
+    ///
+    /// Updates stored header fields per RFC 9111 §3.2/§4.3.4 while preserving
+    /// status and body, then freshens the entry at `now_unix` (§4.3.4). Header
+    /// fields excepted from storage, fields listed in `Connection`, and
+    /// `Content-Length`/`Content-Range` are not replaced; the old `Age` field is
+    /// discarded because the response has just been validated.
+    pub fn apply_validation_response(&mut self, response_headers: &Headers, now_unix: u64) {
+        merge_stored_header_fields(&mut self.headers, response_headers);
+        if let Ok(age_name) = crate::headers::HeaderName::new("age") {
+            self.headers.remove(&age_name);
+        }
+        // Re-add a fresh Age field provided by the 304, if any.
+        for (name, value) in response_headers.iter() {
+            if name.as_str() == "age" {
+                self.headers.append(name.clone(), value.clone());
+            }
+        }
+        self.stored_at_unix = now_unix;
+        self.age_secs = age_value(&self.headers);
+        self.date_unix = header_text(&self.headers, "date").and_then(parse_http_date);
+        self.freshness_lifetime_secs = freshness_lifetime(&self.headers, self.status, now_unix);
+    }
+}
+
+/// Merges `fresh` headers into `stored` per RFC 9111 §3.2: each provided field
+/// replaces existing values of the same name, except hop-by-hop fields,
+/// proxy-specific fields, `Content-Length`, and `Content-Range`.
+fn merge_stored_header_fields(stored: &mut Headers, fresh: &Headers) {
+    const ALWAYS_EXCLUDED: &[&str] = &[
+        "connection",
+        "keep-alive",
+        "proxy-connection",
+        "proxy-authenticate",
+        "proxy-authentication-info",
+        "proxy-authorization",
+        "te",
+        "transfer-encoding",
+        "upgrade",
+        "content-length",
+        "content-range",
+    ];
+    let mut excluded: HashSet<String> = ALWAYS_EXCLUDED.iter().map(|n| (*n).to_owned()).collect();
+    for headers in [stored as &Headers, fresh] {
+        for value in headers.get_all("connection") {
+            if let Some(text) = value.as_str() {
+                for token in text.split(',') {
+                    let token = token.trim();
+                    if !token.is_empty() {
+                        excluded.insert(token.to_ascii_lowercase());
+                    }
+                }
+            }
+        }
+    }
+    let snapshot: Vec<_> = fresh
+        .iter()
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    let mut replaced: HashSet<String> = HashSet::new();
+    for (name, value) in snapshot {
+        if excluded.contains(name.as_str()) {
+            continue;
+        }
+        if replaced.insert(name.as_str().to_owned()) {
+            stored.remove(&name);
+        }
+        stored.append(name, value);
+    }
 }
 
 /// Cache policy decision for a request.
@@ -76,6 +186,10 @@ impl CacheEntry {
 pub enum CacheDecision {
     /// Serve the stored response without contacting the network.
     Fresh,
+    /// Serve the still-stale response immediately, then revalidate it in the
+    /// background within the response's `stale-while-revalidate` window.
+    /// Spec: RFC 5861 §3.
+    StaleWhileRevalidate,
     /// Must revalidate with validators (ETag/Last-Modified).
     Revalidate,
     /// No usable entry; fetch from network.
@@ -228,37 +342,127 @@ fn header_combined(headers: &Headers, name: &str) -> Option<String> {
     Some(parts.join(sep))
 }
 
+/// Parses RFC 9111 §1.2.2 `delta-seconds`: 1*DIGIT. Overflow clamps to the
+/// greatest representable value (RFC 9111 §1.2.2). Anything else is invalid;
+/// callers treat invalid freshness values as already stale (RFC 9111 §4.2.1).
+fn parse_delta_seconds(value: &str) -> Option<u64> {
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    Some(value.parse::<u64>().unwrap_or(u64::MAX))
+}
+
+/// Parses a Cache-Control field value into `(name, value)` pairs. Field names
+/// are ASCII case-insensitive (RFC 9111 §5.2).
+fn cache_directives(value: &str) -> impl Iterator<Item = (&str, Option<&str>)> {
+    value.split(',').filter_map(move |directive| {
+        let directive = directive.trim();
+        if directive.is_empty() {
+            return None;
+        }
+        match directive.split_once('=') {
+            Some((name, argument)) => Some((name.trim(), Some(argument.trim()))),
+            None => Some((directive, None)),
+        }
+    })
+}
+
+/// Returns the smallest valid delta-seconds value for `name` among repeated
+/// response or request cache directives. Malformed values are ignored.
+fn directive_delta_seconds(headers: &Headers, name: &str) -> Option<u64> {
+    let cc = header_combined(headers, "cache-control")?;
+    let mut result: Option<u64> = None;
+    for (directive, argument) in cache_directives(&cc) {
+        if !directive.eq_ignore_ascii_case(name) {
+            continue;
+        }
+        if let Some(secs) = argument.and_then(parse_delta_seconds) {
+            result = Some(result.map_or(secs, |previous| previous.min(secs)));
+        }
+    }
+    result
+}
+
+/// Whether `headers` contains the named Cache-Control directive, with or
+/// without an argument.
+fn has_cache_directive(headers: &Headers, name: &str) -> bool {
+    header_combined(headers, "cache-control").is_some_and(|cc| {
+        cache_directives(&cc).any(|(directive, _)| directive.eq_ignore_ascii_case(name))
+    })
+}
+
+/// Extracts the `Age` field value per RFC 9111 §5.1: the first list member is
+/// used, non-negative digits only, and an invalid value is ignored (zero).
+#[must_use]
+pub fn age_value(headers: &Headers) -> u64 {
+    let Some(value) = headers.get("age").and_then(|value| value.as_str()) else {
+        return 0;
+    };
+    let first = value.split(',').next().unwrap_or_default().trim();
+    parse_delta_seconds(first).unwrap_or(0)
+}
+
 /// Computes freshness lifetime per RFC 9111 §4.2.1: s-maxage/max-age directives
 /// take precedence over Expires/Date delta, falling back to heuristic freshness
 /// (10% of time since Last-Modified, §4.2.2).
+///
+/// Repeated directives combine restrictively (the smallest valid value wins),
+/// while an invalid freshness value makes the response stale immediately
+/// (RFC 9111 §4.2.1, §5.3). An `Expires` field without a `Date` is measured
+/// from `now_unix`, the time the message was received (RFC 9111 §4.2.1).
 #[must_use]
 pub fn freshness_lifetime(headers: &Headers, status: u16, now_unix: u64) -> u64 {
-    let cc = header_combined(headers, "cache-control").map(|s| s.to_ascii_lowercase());
-    if let Some(cc) = cc.as_deref() {
-        // RFC 9111 §5.2.2.10: s-maxage overrides max-age and Expires.
-        // §5.2: repeated directives combine restrictively — the smallest valid
-        // lifetime wins, so a later larger value cannot widen freshness.
+    if let Some(cc) = header_combined(headers, "cache-control") {
+        let mut max_age_present = false;
         let mut max_age: Option<u64> = None;
+        let mut max_age_invalid = false;
+        let mut s_maxage_present = false;
         let mut s_maxage: Option<u64> = None;
-        for directive in cc.split(',').map(str::trim) {
-            if let Some(value) = directive.strip_prefix("s-maxage=")
-                && let Ok(secs) = value.trim_matches('"').parse::<u64>()
-            {
-                s_maxage = Some(s_maxage.map_or(secs, |prev| prev.min(secs)));
-            } else if let Some(value) = directive.strip_prefix("max-age=")
-                && let Ok(secs) = value.trim_matches('"').parse::<u64>()
-            {
-                max_age = Some(max_age.map_or(secs, |prev| prev.min(secs)));
+        let mut s_maxage_invalid = false;
+        for (directive, argument) in cache_directives(&cc) {
+            if directive.eq_ignore_ascii_case("s-maxage") {
+                s_maxage_present = true;
+                match argument.and_then(parse_delta_seconds) {
+                    Some(secs) => {
+                        s_maxage = Some(s_maxage.map_or(secs, |previous| previous.min(secs)));
+                    }
+                    None => s_maxage_invalid = true,
+                }
+            } else if directive.eq_ignore_ascii_case("max-age") {
+                max_age_present = true;
+                match argument.and_then(parse_delta_seconds) {
+                    Some(secs) => {
+                        max_age = Some(max_age.map_or(secs, |previous| previous.min(secs)));
+                    }
+                    None => max_age_invalid = true,
+                }
             }
         }
-        if let Some(secs) = s_maxage.or(max_age) {
-            return secs;
+        // RFC 9111 §4.2.1, §5.2.2.10: s-maxage overrides max-age and Expires.
+        if s_maxage_present {
+            return if s_maxage_invalid {
+                0
+            } else {
+                s_maxage.unwrap_or(0)
+            };
+        }
+        if max_age_present {
+            return if max_age_invalid {
+                0
+            } else {
+                max_age.unwrap_or(0)
+            };
         }
     }
-    if let (Some(expires), Some(date)) = (
-        header_text(headers, "expires").and_then(parse_http_date),
-        header_text(headers, "date").and_then(parse_http_date),
-    ) {
+    if headers.contains("expires") {
+        // RFC 9111 §4.2.1/§5.3: invalid Expires means already expired; Date is
+        // the receipt time when absent.
+        let Some(expires) = header_text(headers, "expires").and_then(parse_http_date) else {
+            return 0;
+        };
+        let date = header_text(headers, "date")
+            .and_then(parse_http_date)
+            .unwrap_or(now_unix);
         return expires.saturating_sub(date);
     }
     let heuristically_cacheable = matches!(
@@ -274,8 +478,14 @@ pub fn freshness_lifetime(headers: &Headers, status: u16, now_unix: u64) -> u64 
     0
 }
 
-/// Whether caching is prohibited by request or response directives.
-/// Spec: RFC 9111 §3 (storing) and §5.2 (cache-control).
+/// Whether a response may be stored in this client's (private) cache.
+///
+/// Spec: RFC 9111 §3 (storing). A private cache may store `private`
+/// responses (`private` also makes the response explicitly storable, §5.2.2.7),
+/// but `no-store` from either request or response forbids storage. Partial
+/// (206) responses are only storable when the cache implements Range and
+/// Content-Range assembly (§3.3), which [`CacheEntry`] does not carry, so
+/// they are refused rather than replayed as a complete representation.
 #[must_use]
 pub fn is_storable(
     method: &str,
@@ -286,29 +496,27 @@ pub fn is_storable(
     if !matches!(method, "GET" | "HEAD") {
         return false;
     }
-    let response_cc =
-        header_combined(response_headers, "cache-control").map(|s| s.to_ascii_lowercase());
-    for cc in [request_cc.map(str::to_ascii_lowercase), response_cc.clone()]
-        .into_iter()
-        .flatten()
-    {
-        for directive in cc.split(',').map(str::trim) {
-            if matches!(directive, "no-store")
-                || directive == "private"
-                || directive.starts_with("private=")
-            {
-                return false;
-            }
-        }
+    // RFC 9111 §3: final responses only; 304 is a validation update, and 206
+    // needs range support this cache does not implement.
+    if status == 206 || status == 304 || (100..200).contains(&status) {
+        return false;
     }
-    matches!(
+    let no_store = request_cc.is_some_and(|cc| {
+        cache_directives(cc).any(|(directive, _)| directive.eq_ignore_ascii_case("no-store"))
+    }) || has_cache_directive(response_headers, "no-store");
+    if no_store {
+        return false;
+    }
+    let heuristically_cacheable = matches!(
         status,
-        200 | 203 | 204 | 206 | 300 | 301 | 308 | 404 | 405 | 410 | 414 | 501
-    ) || response_cc.as_deref().is_some_and(|v| {
-        v.split(',')
-            .map(str::trim)
-            .any(|d| d.starts_with("max-age=") || d.starts_with("s-maxage=") || d == "public")
-    }) || header_text(response_headers, "expires").is_some()
+        200 | 203 | 204 | 300 | 301 | 308 | 404 | 405 | 410 | 414 | 501
+    );
+    heuristically_cacheable
+        || has_cache_directive(response_headers, "max-age")
+        || has_cache_directive(response_headers, "s-maxage")
+        || has_cache_directive(response_headers, "public")
+        || has_cache_directive(response_headers, "private")
+        || response_headers.contains("expires")
 }
 
 /// Partitioned HTTP cache. Entries never cross partition boundaries.
@@ -354,7 +562,10 @@ impl HttpCache {
     ///
     /// Spec: RFC 9111 §4 — constructing responses from caches: freshness check
     /// uses `current_age` vs `freshness_lifetime`; `no-cache`/`max-age=0` force
-    /// revalidation; `only-if-cached` never forwards.
+    /// revalidation; `only-if-cached` never forwards. When multiple stored
+    /// responses match, the most recent one (by `Date`, §4/§4.1) is selected.
+    /// Stale responses within `stale-while-revalidate` return
+    /// [`CacheDecision::StaleWhileRevalidate`] (RFC 5861 §3).
     #[must_use]
     pub fn lookup(
         &self,
@@ -371,7 +582,7 @@ impl HttpCache {
         // RFC 9111 §4.1 secondary key matching: combine ALL Vary header fields
         // (RFC 9110 §5.3), normalize field names case-insensitively, and reject
         // any response containing `*` in any Vary field.
-        let entry = variants.iter().find(|entry| {
+        let matches_request = |entry: &&CacheEntry| {
             let Some(vary) = header_combined(&entry.headers, "vary") else {
                 return true;
             };
@@ -393,8 +604,20 @@ impl HttpCache {
                         header_combined(request_headers, name).unwrap_or_default() == *v
                     })
             })
-        });
-        let Some(entry) = entry else {
+        };
+        // RFC 9111 §4/§4.1: when multiple stored responses match, use the most
+        // recent one as determined by the Date header field.
+        let recency = |entry: &CacheEntry| {
+            header_text(&entry.headers, "date")
+                .and_then(parse_http_date)
+                .or(entry.date_unix)
+                .unwrap_or(entry.stored_at_unix)
+        };
+        let Some(entry) = variants
+            .iter()
+            .filter(matches_request)
+            .max_by_key(|entry| recency(entry))
+        else {
             return (CacheDecision::Miss, None);
         };
         let response_cc =
@@ -441,25 +664,35 @@ impl HttpCache {
         if directives.contains(&"no-cache") {
             return (CacheDecision::Revalidate, Some(entry));
         }
-        let age = entry.current_age(now_unix);
-        let mut lifetime = entry.freshness_lifetime_secs;
+        let mut request_max_age: Option<u64> = None;
+        let mut min_fresh: Option<u64> = None;
         for directive in &directives {
             if let Some(value) = directive.strip_prefix("max-age=")
-                && let Ok(secs) = value.trim_matches('"').parse::<u64>()
+                && let Some(secs) = parse_delta_seconds(value)
             {
-                lifetime = lifetime.min(secs);
+                request_max_age = Some(request_max_age.map_or(secs, |previous| previous.min(secs)));
+            } else if let Some(value) = directive.strip_prefix("min-fresh=")
+                && let Some(secs) = parse_delta_seconds(value)
+            {
+                min_fresh = Some(min_fresh.map_or(secs, |previous| previous.min(secs)));
             }
         }
+        // `max-age=0` is a request for end-to-end revalidation (RFC 9111
+        // §5.2.1.1); it must not be satisfied by a stale allowance later.
+        if request_max_age == Some(0) {
+            return (CacheDecision::Revalidate, Some(entry));
+        }
+        let age = entry.current_age(now_unix);
+        let mut lifetime = entry.freshness_lifetime_secs;
+        if let Some(secs) = request_max_age {
+            lifetime = lifetime.min(secs);
+        }
         // RFC 9111 §5.2.1.7 only-if-cached: the client accepts ONLY a cached
-        // response — no network forward, no revalidation. Serve the matching
-        // entry as-is regardless of freshness state.
+        // response — no network forward, no revalidation.
         if directives.contains(&"only-if-cached") {
             return (CacheDecision::Fresh, Some(entry));
         }
-        if let Some(min_fresh) = directives
-            .iter()
-            .find_map(|d| d.strip_prefix("min-fresh="))
-            .and_then(|v| v.trim_matches('"').parse::<u64>().ok())
+        if let Some(min_fresh) = min_fresh
             && lifetime.saturating_sub(age) < min_fresh
         {
             return (CacheDecision::Revalidate, Some(entry));
@@ -469,7 +702,8 @@ impl HttpCache {
         }
         // Entry is stale. RFC 9111 §5.2.2.2 / §5.2.2.8: `must-revalidate` and
         // `proxy-revalidate` prohibit serving a stale entry even when the
-        // request includes `max-stale`.
+        // request includes `max-stale`. RFC 9111 §4.2.4 and RFC 5861 §3 also
+        // prohibit stale-while-revalidate under those directives.
         if !response_must_revalidate {
             // RFC 9111 §5.2.1.2: bare `max-stale` accepts any staleness;
             // `max-stale=N` bounds it. Repeated values combine restrictively —
@@ -493,6 +727,20 @@ impl HttpCache {
             };
             if allowed {
                 return (CacheDecision::Fresh, Some(entry));
+            }
+            // RFC 5861 §3: stale-while-revalidate allows serving the stale
+            // response during its window while the cache revalidates. A
+            // request `max-age`/`min-fresh` restriction is not widened by the
+            // response extension, so only serve it when the request did not
+            // tighten freshness and did not ask for max-stale.
+            if request_max_age.is_none()
+                && min_fresh.is_none()
+                && !bare
+                && bound.is_none()
+                && let Some(window) = CacheEntry::stale_while_revalidate_seconds(&entry.headers)
+                && staleness <= window
+            {
+                return (CacheDecision::StaleWhileRevalidate, Some(entry));
             }
         }
         (CacheDecision::Revalidate, Some(entry))
@@ -1061,7 +1309,9 @@ mod tests {
             .map_err(|e| format!("{e:?}"))?;
         assert!(!is_storable("GET", 200, None, &resp_ns));
 
-        // max-age=500 + private -> not storable
+        // RFC 9111 §3/§5.2.2.7: this is a private (browser) cache, so a
+        // `private` response is storable; `private` itself also makes the
+        // response explicitly cacheable.
         let mut resp_priv = Headers::new();
         resp_priv
             .append_str("cache-control", "max-age=500")
@@ -1069,7 +1319,12 @@ mod tests {
         resp_priv
             .append_str("cache-control", "private")
             .map_err(|e| format!("{e:?}"))?;
-        assert!(!is_storable("GET", 200, None, &resp_priv));
+        assert!(is_storable("GET", 200, None, &resp_priv));
+        let mut resp_private_only = Headers::new();
+        resp_private_only
+            .append_str("cache-control", "private")
+            .map_err(|e| format!("{e:?}"))?;
+        assert!(is_storable("GET", 201, None, &resp_private_only));
 
         // max-age=500 + no-cache -> lookup returns Revalidate
         let mut resp_nc = Headers::new();
@@ -1226,6 +1481,227 @@ mod tests {
                 .0,
             CacheDecision::Fresh
         );
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_freshness_metadata_is_stale_and_expires_uses_receipt_time() {
+        // RFC 9111 §4.2.1/§5.3: invalid freshness information means stale, and
+        // an Expires field without Date is measured from receipt time.
+        for cc in [
+            "max-age=notanumber",
+            "max-age=-5",
+            "max-age=\"10\"",
+            "s-maxage=abc",
+        ] {
+            let mut headers = Headers::new();
+            drop(headers.append_str("cache-control", cc));
+            drop(headers.append_str("last-modified", "Sun, 06 Nov 1994 08:49:37 GMT"));
+            assert_eq!(
+                freshness_lifetime(&headers, 200, 784_111_777 + 1000),
+                0,
+                "{cc} must be stale"
+            );
+        }
+        let mut invalid_expires = Headers::new();
+        drop(invalid_expires.append_str("expires", "0"));
+        drop(invalid_expires.append_str("last-modified", "Sun, 06 Nov 1994 08:49:37 GMT"));
+        assert_eq!(
+            freshness_lifetime(&invalid_expires, 200, 784_111_777 + 1000),
+            0
+        );
+
+        // Expires = 08:50:37, receipt/reference time = 08:49:37 -> 60 seconds.
+        let mut expires_no_date = Headers::new();
+        drop(expires_no_date.append_str("expires", "Sun, 06 Nov 1994 08:50:37 GMT"));
+        assert_eq!(freshness_lifetime(&expires_no_date, 200, 784_111_777), 60);
+        // With Date present, the delta comes from Date, not receipt time.
+        let mut expires_with_date = Headers::new();
+        drop(expires_with_date.append_str("expires", "Sun, 06 Nov 1994 08:50:37 GMT"));
+        drop(expires_with_date.append_str("date", "Sun, 06 Nov 1994 08:49:37 GMT"));
+        assert_eq!(freshness_lifetime(&expires_with_date, 200, 999_999_999), 60);
+    }
+
+    #[test]
+    fn partial_and_validation_responses_are_not_stored_as_complete_responses() {
+        let mut headers = Headers::new();
+        drop(headers.append_str("cache-control", "max-age=500"));
+        // RFC 9111 §3.3: 206 needs Range/Content-Range cache support; storing it
+        // under the full URI would replay a partial body as complete.
+        assert!(!is_storable("GET", 206, None, &headers));
+        assert!(!is_storable("GET", 304, None, &headers));
+        assert!(!is_storable("GET", 101, None, &headers));
+        // Request no-store forbids storing even a nominally cacheable response.
+        assert!(!is_storable("GET", 200, Some("no-store"), &headers));
+        // A private response is storable, but no-store still wins.
+        let mut private_no_store = Headers::new();
+        drop(private_no_store.append_str("cache-control", "private, no-store"));
+        assert!(!is_storable("GET", 200, None, &private_no_store));
+    }
+
+    #[test]
+    fn newest_matching_variant_is_selected() -> TestResult<()> {
+        // RFC 9111 §4/§4.1: multiple matching stored responses use the most
+        // recent one as determined by Date.
+        let pa = partition()?;
+        let uri = "https://example.com/select";
+        // Both variants match a request without Accept-Encoding; the newer
+        // response has no Vary, the older one varies on Accept-Encoding.
+        let mut old_headers = headers_with(&[
+            ("cache-control", "max-age=500"),
+            ("date", "Sun, 06 Nov 1994 08:49:37 GMT"),
+            ("vary", "Accept-Encoding"),
+        ])?;
+        let mut older = custom_entry(
+            std::mem::take(&mut old_headers),
+            uri,
+            1000,
+            500,
+            vec![("accept-encoding".to_owned(), String::new())],
+        );
+        older.body = b"older".to_vec();
+        let new_headers = headers_with(&[
+            ("cache-control", "max-age=500"),
+            ("date", "Sun, 06 Nov 1994 08:50:37 GMT"),
+        ])?;
+        // Store newer first to prove selection is by Date, not insertion order.
+        let mut newer = custom_entry(new_headers, uri, 1000, 500, Vec::new());
+        newer.body = b"newer".to_vec();
+        let mut cache = HttpCache::default();
+        cache.store(&pa, newer);
+        cache.store(&pa, older);
+        let (decision, found) = cache.lookup(&pa, "GET", uri, &Headers::new(), 1001);
+        assert_eq!(decision, CacheDecision::Fresh);
+        assert_eq!(found.map(|e| e.body.as_slice()), Some(b"newer".as_slice()));
+        Ok(())
+    }
+
+    fn headers_with(pairs: &[(&str, &str)]) -> TestResult<Headers> {
+        let mut headers = Headers::new();
+        for (name, value) in pairs {
+            headers
+                .append_str(name, value)
+                .map_err(|e| format!("{e:?}"))?;
+        }
+        Ok(headers)
+    }
+
+    #[test]
+    fn stale_while_revalidate_and_stale_if_error_windows() -> TestResult<()> {
+        let pa = partition()?;
+        let uri = "https://example.com/stale";
+        let headers = headers_with(&[(
+            "cache-control",
+            "max-age=10, stale-while-revalidate=30, stale-if-error=100",
+        )])?;
+        let mut cache = HttpCache::default();
+        cache.store(&pa, custom_entry(headers, uri, 1000, 10, Vec::new()));
+        let empty = Headers::new();
+        // Stale by 10s: inside stale-while-revalidate window.
+        let (decision, entry) = cache.lookup(&pa, "GET", uri, &empty, 1020);
+        assert_eq!(decision, CacheDecision::StaleWhileRevalidate);
+        // Past the window: revalidate.
+        let (decision, _) = cache.lookup(&pa, "GET", uri, &empty, 1041);
+        assert_eq!(decision, CacheDecision::Revalidate);
+
+        let entry = entry.ok_or("entry")?;
+        // stale-if-error allows serving stale within 100s of staleness.
+        assert!(entry.allows_stale_if_error(&empty, 1020));
+        assert!(entry.allows_stale_if_error(&empty, 1110));
+        assert!(!entry.allows_stale_if_error(&empty, 1111));
+        // Request no-cache forbids stale-if-error recovery.
+        let mut no_cache = Headers::new();
+        no_cache.append_str("cache-control", "no-cache")?;
+        assert!(!entry.allows_stale_if_error(&no_cache, 1020));
+        // A request stale-if-error extends the response window.
+        let mut request_extends = Headers::new();
+        request_extends.append_str("cache-control", "stale-if-error=200")?;
+        assert!(entry.allows_stale_if_error(&request_extends, 1205));
+
+        // Request no-cache/max-age=0 must not be satisfied by SWR.
+        let mut force = Headers::new();
+        force.append_str("cache-control", "max-age=0")?;
+        let (decision, _) = cache.lookup(&pa, "GET", uri, &force, 1020);
+        assert_eq!(decision, CacheDecision::Revalidate);
+
+        // must-revalidate blocks both stale extensions (RFC 9111 §4.2.4).
+        let mut must = Headers::new();
+        drop(must.append_str(
+            "cache-control",
+            "max-age=10, stale-while-revalidate=30, stale-if-error=100, must-revalidate",
+        ));
+        cache.store(&pa, custom_entry(must, uri, 1000, 10, Vec::new()));
+        assert_eq!(
+            cache.lookup(&pa, "GET", uri, &empty, 1020).0,
+            CacheDecision::Revalidate
+        );
+        let (_, must_entry) = cache.lookup(&pa, "GET", uri, &empty, 1020);
+        assert!(
+            !must_entry
+                .ok_or("entry")?
+                .allows_stale_if_error(&empty, 1020)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn apply_validation_response_merges_304_headers_per_rfc9111() -> TestResult<()> {
+        let headers = headers_with(&[
+            ("cache-control", "max-age=60"),
+            ("etag", "\"v1\""),
+            ("content-type", "text/plain"),
+            ("content-length", "5"),
+            ("age", "120"),
+            ("x-old", "keep"),
+            ("connection", "close, x-hop"),
+            ("x-hop", "drop-me"),
+        ])?;
+        let mut entry = custom_entry(headers, "https://example.com/u", 1000, 60, Vec::new());
+        entry.body = b"hello".to_vec();
+        let not_modified = headers_with(&[
+            ("cache-control", "max-age=300"),
+            ("etag", "\"v1\""),
+            ("content-length", "999"),
+            ("content-range", "bytes 0-4/5"),
+            ("connection", "x-hop2"),
+            ("x-hop", "must-not-replace"),
+            ("x-hop2", "also-excluded"),
+            ("x-new", "fresh"),
+            ("age", "7"),
+        ])?;
+        entry.apply_validation_response(&not_modified, 2000);
+        assert_eq!(entry.status, 200);
+        assert_eq!(entry.body, b"hello");
+        assert_eq!(
+            entry.headers.get("etag").and_then(|v| v.as_str()),
+            Some("\"v1\"")
+        );
+        assert_eq!(
+            entry.headers.get("cache-control").and_then(|v| v.as_str()),
+            Some("max-age=300")
+        );
+        assert_eq!(
+            entry.headers.get("content-length").and_then(|v| v.as_str()),
+            Some("5")
+        );
+        assert_eq!(
+            entry.headers.get("x-old").and_then(|v| v.as_str()),
+            Some("keep")
+        );
+        assert_eq!(
+            entry.headers.get("x-hop").and_then(|v| v.as_str()),
+            Some("drop-me")
+        );
+        assert_eq!(
+            entry.headers.get("x-new").and_then(|v| v.as_str()),
+            Some("fresh")
+        );
+        assert!(entry.headers.get("x-hop2").is_none());
+        assert!(entry.headers.get("content-range").is_none());
+        assert_eq!(entry.headers.get("age").and_then(|v| v.as_str()), Some("7"));
+        assert_eq!(entry.freshness_lifetime_secs, 300);
+        assert_eq!(entry.stored_at_unix, 2000);
+        assert_eq!(entry.age_secs, 7);
         Ok(())
     }
 }

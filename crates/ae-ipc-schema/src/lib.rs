@@ -42,10 +42,10 @@ use ae_base::{CapabilityToken, ProcessId, SiteKey, StoragePartitionId};
 pub const PROTOCOL_LEGACY_VERSION: u16 = 1;
 
 /// Lowest protocol version this revision can speak.
-pub const PROTOCOL_MIN_VERSION: u16 = 3;
+pub const PROTOCOL_MIN_VERSION: u16 = 4;
 
 /// Highest protocol version this revision can speak.
-pub const PROTOCOL_MAX_VERSION: u16 = 3;
+pub const PROTOCOL_MAX_VERSION: u16 = 4;
 
 /// Version written into every outbound frame header.
 pub const PROTOCOL_VERSION: u16 = PROTOCOL_MAX_VERSION;
@@ -70,6 +70,12 @@ pub const MAX_EXPR_BYTES: usize = 64 * 1024;
 
 /// Maximum focus stops one scan may report.
 pub const MAX_FOCUS_STOPS: usize = 512;
+
+/// Maximum accessibility nodes one scan may report.
+pub const MAX_A11Y_NODES: usize = 1024;
+
+/// Maximum UTF-8 bytes carried per accessibility name or description.
+pub const MAX_A11Y_TEXT_BYTES: usize = 256;
 
 /// Maximum damage rectangles one ringed frame may report.
 pub const MAX_RING_DAMAGE: usize = 8;
@@ -361,6 +367,38 @@ impl DamageRect {
     }
 }
 
+/// One flattened accessible node reported by a child renderer.
+///
+/// The tree shape is carried in preorder (parents precede descendants), with
+/// bounds in the owning frame's own CSS viewport pixels. `dom_id` is the
+/// element's `id` attribute when it has one, for host selection models that
+/// still address shadow nodes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct A11yNode {
+    /// Snapshot node id, unique within the child's tree.
+    pub id: u32,
+    /// ARIA/HTML-AAM role name (`Role::name()`), e.g. `"button"`.
+    pub role: String,
+    /// Heading level for `"heading"` roles, otherwise zero.
+    pub level: u8,
+    /// Computed `AccName` accessible name.
+    pub name: String,
+    /// Computed accessible description.
+    pub description: String,
+    /// Element `id` attribute, empty when absent.
+    pub dom_id: String,
+    /// Whether this node is the active keyboard focus target.
+    pub focused: bool,
+    /// Border box left edge in frame CSS pixels.
+    pub x: f32,
+    /// Border box top edge in frame CSS pixels.
+    pub y: f32,
+    /// Border box width in frame CSS pixels.
+    pub width: f32,
+    /// Border box height in frame CSS pixels.
+    pub height: f32,
+}
+
 /// Messages sent from the trusted browser kernel to a sandboxed renderer.
 ///
 /// `PartialEq` only: several fields are `f32` positions.
@@ -596,6 +634,15 @@ pub enum KernelToRenderer {
         /// Composition text, empty for `Cancel`.
         text: String,
     },
+    /// Reads the document's accessibility tree with element bounds.
+    Accessibility {
+        /// Target view.
+        view: ViewId,
+        /// Generation of the document the caller believes is current.
+        nav: NavId,
+        /// Request this answer will name.
+        request: u64,
+    },
 }
 
 /// Messages sent from a sandboxed renderer to the browser kernel.
@@ -731,6 +778,17 @@ pub enum RendererToKernel {
         painted: bool,
         /// The expression's string value.
         value: String,
+    },
+    /// An `Accessibility` scan finished.
+    AccessibilityDone {
+        /// View generation.
+        view: ViewId,
+        /// Navigation.
+        nav: NavId,
+        /// Request being answered.
+        request: u64,
+        /// Flattened accessible nodes in preorder.
+        nodes: Vec<A11yNode>,
     },
     /// A `HitTest` finished.
     HitTestDone {
@@ -1130,6 +1188,12 @@ pub fn encode_kernel_message(msg: &KernelToRenderer) -> Result<Vec<u8>, WireErro
             out.push(ime.as_byte());
             write_str(&mut out, text)?;
         }
+        KernelToRenderer::Accessibility { view, nav, request } => {
+            out.push(22);
+            out.extend_from_slice(&view.raw().to_le_bytes());
+            out.extend_from_slice(&nav.raw().to_le_bytes());
+            out.extend_from_slice(&request.to_le_bytes());
+        }
     }
 
     if out.len() > MAX_MESSAGE_BYTES {
@@ -1276,6 +1340,11 @@ pub fn decode_kernel_message(bytes: &[u8]) -> Result<KernelToRenderer, WireError
             request: decode_request(reader.read_u64()?)?,
             ime: decode_ime_kind(reader.read_u8()?)?,
             text: reader.read_str()?.to_owned(),
+        },
+        22 => KernelToRenderer::Accessibility {
+            view: decode_view(reader.read_u64()?)?,
+            nav: NavId::new(reader.read_u64()?),
+            request: decode_request(reader.read_u64()?)?,
         },
         other => return Err(WireError::UnknownTag(other)),
     };
@@ -1538,6 +1607,35 @@ pub fn encode_renderer_message(msg: &RendererToKernel) -> Result<Vec<u8>, WireEr
             out.push(u8::from(*changed));
             out.push(u8::from(*painted));
         }
+        RendererToKernel::AccessibilityDone {
+            view,
+            nav,
+            request,
+            nodes,
+        } => {
+            out.push(21);
+            out.extend_from_slice(&view.raw().to_le_bytes());
+            out.extend_from_slice(&nav.raw().to_le_bytes());
+            out.extend_from_slice(&request.to_le_bytes());
+            let count = u16::try_from(nodes.len()).map_err(|_| WireError::BlobTooLong)?;
+            if usize::from(count) > MAX_A11Y_NODES {
+                return Err(WireError::BlobTooLong);
+            }
+            out.extend_from_slice(&count.to_le_bytes());
+            for node in nodes {
+                out.extend_from_slice(&node.id.to_le_bytes());
+                write_str(&mut out, &node.role)?;
+                out.push(node.level);
+                write_blob(&mut out, node.name.as_bytes(), MAX_A11Y_TEXT_BYTES)?;
+                write_blob(&mut out, node.description.as_bytes(), MAX_A11Y_TEXT_BYTES)?;
+                write_str(&mut out, &node.dom_id)?;
+                out.push(u8::from(node.focused));
+                write_f32(&mut out, node.x);
+                write_f32(&mut out, node.y);
+                write_f32(&mut out, node.width);
+                write_f32(&mut out, node.height);
+            }
+        }
     }
 
     if out.len() > MAX_MESSAGE_BYTES {
@@ -1711,6 +1809,37 @@ pub fn decode_renderer_message(bytes: &[u8]) -> Result<RendererToKernel, WireErr
             changed: reader.read_bool()?,
             painted: reader.read_bool()?,
         },
+        21 => {
+            let view = decode_view(reader.read_u64()?)?;
+            let nav = NavId::new(reader.read_u64()?);
+            let request = decode_request(reader.read_u64()?)?;
+            let count = usize::from(reader.read_u16()?);
+            if count > MAX_A11Y_NODES {
+                return Err(WireError::BlobTooLong);
+            }
+            let mut nodes = Vec::with_capacity(count);
+            for _ in 0..count {
+                nodes.push(A11yNode {
+                    id: reader.read_u32()?,
+                    role: reader.read_str()?.to_owned(),
+                    level: reader.read_u8()?,
+                    name: reader.read_blob_str(MAX_A11Y_TEXT_BYTES)?.to_owned(),
+                    description: reader.read_blob_str(MAX_A11Y_TEXT_BYTES)?.to_owned(),
+                    dom_id: reader.read_str()?.to_owned(),
+                    focused: reader.read_bool()?,
+                    x: reader.read_f32()?,
+                    y: reader.read_f32()?,
+                    width: reader.read_f32()?,
+                    height: reader.read_f32()?,
+                });
+            }
+            RendererToKernel::AccessibilityDone {
+                view,
+                nav,
+                request,
+                nodes,
+            }
+        }
         other => return Err(WireError::UnknownTag(other)),
     };
     reader.finish()?;
@@ -2300,6 +2429,11 @@ mod tests {
                 frame: frame()?,
             },
             KernelToRenderer::DestroyView { view: view()? },
+            KernelToRenderer::Accessibility {
+                view: view()?,
+                nav: NavId::new(3),
+                request: 7,
+            },
         ];
 
         for msg in samples {
@@ -2431,6 +2565,24 @@ mod tests {
                 copied: 64,
                 damage: vec![(0, 0, 4, 4)],
             },
+            RendererToKernel::AccessibilityDone {
+                view: view()?,
+                nav: NavId::new(1),
+                request: 7,
+                nodes: vec![A11yNode {
+                    id: 3,
+                    role: "heading".to_owned(),
+                    level: 1,
+                    name: "Title".to_owned(),
+                    description: "desc".to_owned(),
+                    dom_id: "title".to_owned(),
+                    focused: true,
+                    x: 1.0,
+                    y: 2.0,
+                    width: 30.0,
+                    height: 12.0,
+                }],
+            },
         ];
 
         for msg in samples {
@@ -2451,11 +2603,11 @@ mod tests {
         // Current header with an unknown tag. A v1 header decodes only through
         // `decode_kernel_message_any`, which is the entry point peers use.
         assert_eq!(
-            decode_kernel_message(&[3, 0, 250]),
+            decode_kernel_message(&[4, 0, 250]),
             Err(WireError::UnknownTag(250))
         );
         assert_eq!(
-            decode_kernel_message_any(&[3, 0, 250]),
+            decode_kernel_message_any(&[4, 0, 250]),
             Err(WireError::UnknownTag(250))
         );
         assert_eq!(
@@ -2463,20 +2615,35 @@ mod tests {
             Err(WireError::UnsupportedVersion(7))
         );
         assert_eq!(
-            decode_kernel_message(&[3, 0, 11, 0, 0xFF]),
+            decode_kernel_message(&[4, 0, 11, 0, 0xFF]),
             Err(WireError::TrailingBytes)
         );
         // Non-boolean byte for sandbox_enforced.
         assert_eq!(
-            decode_renderer_message(&[3, 0, 3, 1, 0, 0, 0, 0, 0, 0, 0, 2]),
+            decode_renderer_message(&[4, 0, 3, 1, 0, 0, 0, 0, 0, 0, 0, 2]),
             Err(WireError::UnknownVariant(2))
         );
         // Zero view id.
         assert_eq!(
             decode_kernel_message(&[
-                3, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0
+                4, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0
             ]),
             Err(WireError::InvalidDomainValue)
+        );
+        // An accessibility scan larger than the wire bound is refused before
+        // any node is read.
+        let mut oversized = vec![4, 0, 21];
+        oversized.extend_from_slice(&9_u64.to_le_bytes());
+        oversized.extend_from_slice(&1_u64.to_le_bytes());
+        oversized.extend_from_slice(&7_u64.to_le_bytes());
+        oversized.extend_from_slice(
+            &u16::try_from(MAX_A11Y_NODES + 1)
+                .unwrap_or(u16::MAX)
+                .to_le_bytes(),
+        );
+        assert_eq!(
+            decode_renderer_message(&oversized),
+            Err(WireError::BlobTooLong)
         );
     }
 

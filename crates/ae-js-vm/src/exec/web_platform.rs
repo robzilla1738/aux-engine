@@ -343,7 +343,9 @@ pub(crate) fn install<'gc>(
     let pm_fn = make_fn(
         scope,
         "postMessage",
-        2,
+        // Spec: WHATWG HTML §7.3.3 + Web IDL §3.7.4: `targetOrigin`/`options`
+        // is optional, so the interface method `.length` is 1.
+        1,
         N_WINDOW_POST_MESSAGE,
         function_proto,
         false,
@@ -451,6 +453,17 @@ fn alloc_ctor<'gc>(
         cell.proto = token.field(ctor_proto);
         cell
     })?;
+    // Spec: WHATWG Web IDL §3.7.1: a function object has an own `length`
+    // data property. Manually allocated constructors must define it too.
+    crate::native::def_num(
+        scope,
+        ctor,
+        "length",
+        crate::value::float_bits(length),
+        false,
+        false,
+        true,
+    )?;
     def_gc(scope, ctor, "prototype", proto, false, false, false)?;
     def_gc(scope, proto, "constructor", ctor, true, false, true)?;
     Ok(ctor)
@@ -840,6 +853,8 @@ fn install_dom_matrix<'gc>(
     )?;
     def_gc(scope, global, "DOMMatrix", rw_ctor, true, false, true)?;
     def_gc(scope, global, "WebKitCSSMatrix", rw_ctor, true, false, true)?;
+    // Spec: Geometry Interfaces §3, `[LegacyWindowAlias=SVGMatrix]`.
+    def_gc(scope, global, "SVGMatrix", rw_ctor, true, false, true)?;
     def_gc(scope, cache, KEY_DM_RO_PROTO, ro_proto, false, false, false)?;
     def_gc(scope, cache, KEY_DM_PROTO, rw_proto, false, false, false)?;
     Ok(())
@@ -1036,7 +1051,10 @@ fn window_post_message_deliver<'gc>(
         })?;
         let event = vm.root_native(Val::from_cell(event_cell));
         vm.dom_event_attach_own_is_trusted(event.get(vm))?;
-        vm.set_str(event.get(vm), "data", data_root.get(vm), true)?;
+        // `MessageEvent.data` is a prototype getter over the event's hidden
+        // detail slot (WHATWG HTML §7.3.2); assigning through [[Set]] would
+        // hit the getter-only accessor on the prototype.
+        vm.dom_event_set_detail(event_cell, data_root.get(vm))?;
         vm.set_str(event.get(vm), "origin", origin_root.get(vm), true)?;
         let empty = vm.new_string("")?;
         vm.set_str(event.get(vm), "lastEventId", empty, true)?;

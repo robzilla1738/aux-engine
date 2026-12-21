@@ -379,6 +379,223 @@ fn left_float_shortens_lines_and_clearance() -> Result<(), String> {
 }
 
 #[test]
+fn shape_outside_inset_and_shape_margin_size_the_float_band() -> Result<(), String> {
+    let root_style = styles(&[
+        ("font-size", "20px"),
+        ("font-family", "Aux Mono"),
+        ("word-break", "break-all"),
+    ]);
+    let float_style = styles(&[
+        ("float", "left"),
+        ("width", "40px"),
+        ("height", "40px"),
+        ("shape-outside", "inset(10px)"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&float_style, Vec::new())),
+            Node::Text("ABCDEFGHIJKL"),
+        ],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let mut all = Vec::new();
+    collect(&tree.fragment_tree.root, &mut all);
+    let mut lines: Vec<_> = all
+        .iter()
+        .filter(|fragment| matches!(fragment.kind, FragmentKind::Line))
+        .collect();
+    lines.sort_by(|left, right| left.rect.y.total_cmp(&right.rect.y));
+    if lines.len() != 2 {
+        return Err(format!("{} lines", lines.len()));
+    }
+    near("inset line 1 x", lines[0].rect.x, 30.0)?;
+    near("inset line 2 x", lines[1].rect.x, 30.0)?;
+    let mut texts: Vec<_> = all
+        .iter()
+        .filter(|fragment| matches!(fragment.kind, FragmentKind::Text))
+        .collect();
+    texts.sort_by(|left, right| left.rect.y.total_cmp(&right.rect.y));
+    near("inset text 1 width", texts[0].rect.width, 160.0)?;
+    near("inset text 2 width", texts[1].rect.width, 80.0)?;
+
+    let margin_style = styles(&[
+        ("float", "left"),
+        ("width", "40px"),
+        ("height", "40px"),
+        ("shape-outside", "inset(10px)"),
+        ("shape-margin", "10px"),
+    ]);
+    let margin_root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&margin_style, Vec::new())),
+            Node::Text("ABCDEFGHIJKL"),
+        ],
+    );
+    let margin_tree = layout(&margin_root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let mut margin_all = Vec::new();
+    collect(&margin_tree.fragment_tree.root, &mut margin_all);
+    let margin_line = margin_all
+        .iter()
+        .find(|fragment| matches!(fragment.kind, FragmentKind::Line))
+        .ok_or("missing margin line")?;
+    near("shape-margin line x", margin_line.rect.x, 40.0)?;
+    Ok(())
+}
+
+#[test]
+fn shape_outside_circle_shortens_bands_by_its_contour() -> Result<(), String> {
+    let root_style = styles(&[
+        ("font-size", "20px"),
+        ("font-family", "Aux Mono"),
+        ("word-break", "break-all"),
+    ]);
+    let float_style = styles(&[
+        ("float", "left"),
+        ("width", "80px"),
+        ("height", "80px"),
+        ("shape-outside", "circle(40px at 40px 40px)"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&float_style, Vec::new())),
+            Node::Text("ABCDEFGH"),
+        ],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let mut all = Vec::new();
+    collect(&tree.fragment_tree.root, &mut all);
+    let mut lines: Vec<_> = all
+        .iter()
+        .filter(|fragment| matches!(fragment.kind, FragmentKind::Line))
+        .collect();
+    lines.sort_by(|left, right| left.rect.y.total_cmp(&right.rect.y));
+    if lines.len() != 2 {
+        return Err(format!("{} lines", lines.len()));
+    }
+    // Line 1 band [0, 20) meets the circle at y = 20:
+    // 40 + sqrt(40^2 - 20^2) = 74.641..., floored to the 1/64 px grid.
+    near("circle line 1 x", lines[0].rect.x, 74.640_625)?;
+    near("circle line 1 width", lines[0].rect.width, 125.359_375)?;
+    // Line 2 band [20, 40) reaches the circle's rightmost point x = 80.
+    near("circle line 2 x", lines[1].rect.x, 80.0)?;
+    let texts: Vec<_> = all
+        .iter()
+        .filter(|fragment| matches!(fragment.kind, FragmentKind::Text))
+        .collect();
+    if texts.len() != 2 {
+        return Err(format!("{} text runs", texts.len()));
+    }
+    near("circle text 1 width", texts[0].rect.width, 120.0)?;
+    near("circle text 2 width", texts[1].rect.width, 40.0)?;
+    Ok(())
+}
+
+#[test]
+fn path_and_shape_flatten_to_polygon_bands() -> Result<(), String> {
+    let root_style = styles(&[
+        ("font-size", "20px"),
+        ("font-family", "Aux Mono"),
+        ("word-break", "break-all"),
+    ]);
+    let path_style = styles(&[
+        ("float", "left"),
+        ("width", "200px"),
+        ("height", "200px"),
+        ("shape-outside", "path('M 0 0 L 100 0 L 100 200 L 0 200 Z')"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&path_style, Vec::new())),
+            Node::Text("ABCDEFGH"),
+        ],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let mut all = Vec::new();
+    collect(&tree.fragment_tree.root, &mut all);
+    let line = all
+        .iter()
+        .find(|fragment| matches!(fragment.kind, FragmentKind::Line))
+        .ok_or("missing path line")?;
+    near("path line x", line.rect.x, 100.0)?;
+    near("path line width", line.rect.width, 100.0)?;
+
+    let shape_style = styles(&[
+        ("float", "left"),
+        ("width", "200px"),
+        ("height", "200px"),
+        (
+            "shape-outside",
+            "shape(from 0% 0%, line to 50% 0%, line to 50% 100%, line to 0% 100%, close)",
+        ),
+    ]);
+    let shape_root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&shape_style, Vec::new())),
+            Node::Text("ABCDEFGH"),
+        ],
+    );
+    let shape_tree = layout(&shape_root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let mut shape_all = Vec::new();
+    collect(&shape_tree.fragment_tree.root, &mut shape_all);
+    let shape_line = shape_all
+        .iter()
+        .find(|fragment| matches!(fragment.kind, FragmentKind::Line))
+        .ok_or("missing shape line")?;
+    near("shape line x", shape_line.rect.x, 100.0)?;
+    Ok(())
+}
+
+#[test]
+fn half_border_box_insets_reference_box_by_half_border() -> Result<(), String> {
+    let root_style = styles(&[
+        ("font-size", "20px"),
+        ("font-family", "Aux Mono"),
+        ("word-break", "break-all"),
+    ]);
+    let float_style = styles(&[
+        ("float", "left"),
+        ("width", "40px"),
+        ("height", "40px"),
+        ("border-top-style", "solid"),
+        ("border-right-style", "solid"),
+        ("border-bottom-style", "solid"),
+        ("border-left-style", "solid"),
+        ("border-top-width", "20px"),
+        ("border-right-width", "20px"),
+        ("border-bottom-width", "20px"),
+        ("border-left-width", "20px"),
+        ("shape-outside", "half-border-box"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&float_style, Vec::new())),
+            Node::Text("ABCDEFGH"),
+        ],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let mut all = Vec::new();
+    collect(&tree.fragment_tree.root, &mut all);
+    let line = all
+        .iter()
+        .find(|fragment| matches!(fragment.kind, FragmentKind::Line))
+        .ok_or("missing half-border-box line")?;
+    near("half-border-box line x", line.rect.x, 70.0)?;
+    Ok(())
+}
+
+#[test]
 fn right_float_sits_on_the_line() -> Result<(), String> {
     let root_style = styles(&[("font-size", "20px"), ("font-family", "Aux Mono")]);
     let float_style = styles(&[("float", "right"), ("width", "40px"), ("height", "20px")]);

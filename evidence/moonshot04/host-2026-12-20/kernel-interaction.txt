@@ -1,0 +1,12 @@
+loaded view 1 nav 1
+eval document.querySelectorAll('p').length = 1
+hit at (60,30): found=true tag="input" id="q" bounds=(20.0, 20.0, 206.0, 25.2)
+focus stops: [(1, "input#q"), (2, "a#go")]
+visible text: " typed pages  next  "
+pointer down changed=true up changed=false
+typed value after keys and IME commit: "ok日"
+link click handler ran EvalOutcome { value: "1", dom_mutations: 0, frame: None } time(s)
+reloaded on nav 2
+stale generation refused: older-navigation
+counters errors=0 cancellations=0 deadline_exits=0 dropped=0 frame_misses=0 copies=4
+trace /tmp/m04-kernel-demo/interaction.jsonl

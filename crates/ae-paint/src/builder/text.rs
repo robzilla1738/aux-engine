@@ -311,8 +311,15 @@ pub(super) fn emit_text(
         diagnostics.invalid_geometry += 1;
         return;
     };
-    diagnostics.missing_glyphs += glyphs.iter().filter(|glyph| glyph.missing).count();
     let baseline = first.y;
+    // Snap each glyph's horizontal origin to the device pixel grid.
+    // Fractional line offsets from shaped floats otherwise leave antialias
+    // seams between adjacent solid glyphs; snapping each glyph position (not
+    // the run origin) keeps split text runs aligned with unsplit ones.
+    for glyph in &mut glyphs {
+        glyph.x = glyph.x.round();
+    }
+    diagnostics.missing_glyphs += glyphs.iter().filter(|glyph| glyph.missing).count();
     let decorations = if let Ok(resolved) = decorations(style, fill_color, face.size_px) {
         resolved
     } else {
@@ -1415,9 +1422,10 @@ mod tests {
 
         let list = build_display_list(&tree, &map);
 
-        // Root background, block A background, text A glyphs, block B
-        // background, text B glyphs: backgrounds always precede the text they
-        // contain, and sibling order is fragment pre-order.
+        // Spec: CSS 2.2 Appendix E — step 4 paints all in-flow block-level
+        // backgrounds/borders before step 6 paints inline-level glyphs. Root
+        // and both sibling blocks paint first in tree order, then the two
+        // glyph runs in tree order.
         let kinds: Vec<&str> = list
             .items
             .iter()
@@ -1427,7 +1435,7 @@ mod tests {
                 _ => "other",
             })
             .collect();
-        assert_eq!(kinds, vec!["rect", "rect", "run", "rect", "run"]);
+        assert_eq!(kinds, vec!["rect", "rect", "rect", "run", "run"]);
         let block_indices: Vec<usize> = all
             .iter()
             .enumerate()
@@ -1441,8 +1449,8 @@ mod tests {
             vec![
                 block_indices[0],
                 block_indices[1],
-                indices[0],
                 block_indices[2],
+                indices[0],
                 indices[1]
             ]
         );

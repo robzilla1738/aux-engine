@@ -1,0 +1,12 @@
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+   Compiling ae-kernel v0.1.0 (/Volumes/1TB/aux-engine/worktrees/m04-host/crates/ae-kernel)
+   Compiling ae-shell v0.1.0 (/Volumes/1TB/aux-engine/worktrees/m04-host/crates/ae-shell)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 5.20s
+     Running tests/reliability_stress.rs (target/debug/deps/reliability_stress-d504a1ab5d5044e0)
+
+running 1 test
+test mixed_500_op_tab_nav_resize_scroll_and_crash_recovery_stays_stable ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 18.36s

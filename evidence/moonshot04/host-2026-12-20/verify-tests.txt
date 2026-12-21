@@ -1,0 +1,242 @@
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on build directory
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 5.25s
+   Compiling ae-kernel v0.1.0 (/Volumes/1TB/aux-engine/worktrees/m04-host/crates/ae-kernel)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.80s
+     Running unittests src/lib.rs (target/debug/deps/ae_ipc-5a9f09c93440bf39)
+
+running 6 tests
+test shm::tests::rejects_a_damage_rect_outside_the_frame ... ok
+test shm::tests::publishes_only_the_damaged_rows ... ok
+test tests::try_recv_reports_none_without_consuming ... ok
+test tests::exchanges_typed_messages_over_socket_pair ... ok
+test tests::a_partial_frame_survives_a_deadline ... ok
+test tests::deadline_separates_silence_from_closure ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running unittests src/lib.rs (target/debug/deps/ae_ipc_schema-a9f1cdd147d0d196)
+
+running 8 tests
+test tests::negotiates_only_inside_the_overlap ... ok
+test tests::handshake_tolerates_foreign_header_version ... ok
+test tests::rejects_noncanonical_site_wire_text ... ok
+test tests::legacy_v1_messages_round_trip ... ok
+test tests::rejects_malformed_frames ... ok
+test tests::rejects_inverted_ranges_and_oversized_blobs ... ok
+test tests::kernel_messages_round_trip ... ok
+test tests::renderer_messages_round_trip ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/deps/ae_kernel-b1dc9415a3789ea7)
+
+running 17 tests
+test inbound::tests::assembles_a_single_chunk_frame ... ok
+test inbound::tests::rejects_broken_headers_and_ordering ... ok
+test frame::tests::replace_process_and_rebind_frame_preserve_survivors ... ok
+test frame::tests::hit_focus_and_scroll_cross_process_boundaries ... ok
+test history::tests::push_caches_the_document_and_back_restores_it ... ok
+test assign::tests::opaque_urls_do_not_share_a_site_process ... ok
+test history::tests::replace_and_reload_discard_instead_of_caching ... ok
+test view::tests::rejects_superseded_older_and_replayed_frames ... ok
+test trace::tests::redaction_keeps_origin_and_counts_query_parts ... ok
+test history::tests::unload_listener_and_cancel_do_not_restore ... ok
+test partition::tests::two_sites_do_not_share_cookies_or_caches ... ok
+test assign::tests::same_site_reuses_and_origin_isolation_does_not ... ok
+test trace::tests::counters_and_sequence_are_separate_lines ... ok
+test session::tests::socket_ipc_session_isolates_sites_and_restarts_crashed_child ... ok
+test session::tests::a_superseded_generation_is_rejected_before_send ... ok
+test session::tests::a_second_commit_for_one_navigation_is_a_duplicate ... ok
+test session::tests::queries_and_input_answer_from_the_child ... ok
+
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.00s
+
+     Running unittests src/bin/kernel-demo.rs (target/debug/deps/kernel_demo-af99531704317a31)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/debug/deps/ae_renderer-92addcb615ae465f)
+
+running 2 tests
+test page::tests::fingerprint_counts_structure_text_and_any_change ... ok
+test page::tests::fingerprint_is_zero_only_when_nothing_changed ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests ae_ipc
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests ae_ipc_schema
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests ae_kernel
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Compiling ae-shell v0.1.0 (/Volumes/1TB/aux-engine/worktrees/m04-host/crates/ae-shell)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.78s
+     Running unittests src/lib.rs (target/debug/deps/ae_shell-3f6cd0ee0f65be83)
+
+running 72 tests
+test cpu_trace::tests::refresh_prefers_the_override_and_reports_its_source ... ok
+test cpu_trace::tests::chrome_band_matches_a_900pt_wide_retina_strip ... ok
+test clipboard::tests::isolated_memory_clipboard_round_trips_without_touching_os_pasteboard ... ok
+test cpu_trace::tests::input_latency_is_split_by_the_answering_frame ... ok
+test cpu_trace::tests::an_idle_page_is_not_scored_on_animation_cadence ... ok
+test cpu_trace::tests::an_upload_free_present_does_not_close_an_input ... ok
+test cpu_trace::tests::on_time_counts_frames_inside_one_and_a_half_periods ... ok
+test clipboard::tests::rejects_oversized_payload_without_spawning ... ok
+test cpu_trace::tests::schema_is_bumped_and_old_keys_survive ... ok
+test interactive::a11y::tests::every_role_name_decodes_and_round_trips ... ok
+test interactive::input_edit::tests::caret_selection_cut_and_ime_composition_round_trip ... ok
+test chrome_icons::tests::all_icons_rasterize_nonzero_ink_at_retina_scale ... ok
+test interactive::tests::a_child_frame_only_answers_its_own_document_generation_and_scroll ... ok
+test interactive::tests::a_found_hit_carries_id_tag_link_and_root_relative_bounds ... ok
+test interactive::broker::tests::inlines_stylesheet_script_module_and_image ... ok
+test interactive::tests::a_missing_hit_reports_nothing_and_resolves_no_link ... ok
+test interactive::tests::only_queries_are_retried_after_a_stale_refusal ... ok
+test interactive::tests::non_background_count_skips_white_pixels ... ok
+test interactive::tests::printable_key_text_passes_printable_text_through ... ok
+test interactive::tests::printable_key_text_refuses_control_characters ... ok
+test live_replay::tests::bounds_delta_reports_the_worst_edge_and_infinity_when_missing ... ok
+test live_replay::tests::focus_cause_expects_a_ring_only_for_keyboard_focus ... ok
+test live_replay::tests::frame_stats_count_dropped_frames_against_the_display_deadline ... ok
+test live_replay::tests::json_escapes_strings_and_renders_missing_measurements_as_null ... ok
+test live_replay::tests::json_document_carries_every_measurement ... ok
+test live_replay::tests::percentile_uses_nearest_rank_and_handles_edges ... ok
+test live_replay::tests::verdicts_serialise_and_name_every_failing_step ... ok
+test trace::tests::redact_url_strips_userinfo_query_fragment_paths_and_data_payloads ... ok
+test trace::tests::redacted_headers_never_retain_cookie_or_auth_values ... ok
+test trace::tests::open_file_writes_streaming_jsonl_and_default_env_is_disabled ... ok
+test trace::tests::trace_emits_correlated_jsonl_with_zero_sensitive_leaks ... ok
+test interactive::geometry::tests::same_origin_link_skips_account_login_and_edit_utility_urls ... ok
+test interactive::geometry::tests::same_origin_link_skips_sponsored_ad_clicks_and_aria_current_page ... ok
+test interactive::geometry::tests::find_visible_link_tracks_transform_and_skips_overflow_clipped_link ... ok
+test interactive::geometry::tests::same_origin_link_skips_binary_and_pdf_downloads ... ok
+test viewport_renderer::tests::exposed_scroll_strips_and_dirty_coalescing_cover_all_directions ... ok
+test interactive::geometry::tests::shadow_dom_text_input_link_and_visible_text_are_discoverable_and_clickable ... ok
+test viewport_renderer::tests::delayed_image_arrival_incrementally_repaints_and_matches_cold_pixels ... ok
+test viewport_renderer::tests::canvas_only_draws_reuse_scene_and_match_cold_pixels ... ok
+test cpu_trace::tests::hidden_presents_do_not_count_as_missed_frames ... ok
+test cpu_trace::tests::stale_inputs_are_dropped_instead_of_attributed_to_a_later_frame ... ok
+test viewport_renderer::tests::hollow_rounded_border_decomposition_is_pixel_identical ... ok
+test viewport_renderer::tests::compositor_keyframes_retarget_without_cascade_and_cull_offscreen_paint_animations ... ok
+test viewport_renderer::tests::hit_test_tracks_live_compositor_animation_and_dpr_zoom ... ok
+test viewport_renderer::tests::non_rounded_paths_remain_untouched_by_optimizer ... ok
+test viewport_renderer::tests::hit_test_matches_painted_pixels_across_transform_fixed_sticky_and_nested_scroll ... ok
+test viewport_renderer::tests::external_image_and_stylesheet_retain_caches_and_match_cold_pixels ... ok
+test viewport_renderer::tests::solid_rounded_rect_decomposition_is_pixel_identical ... ok
+test viewport_renderer::tests::fixed_and_sticky_scroll_blits_incrementally_and_matches_cold_pixels ... ok
+test viewport_renderer::tests::scoped_backdrop_filter_stays_incremental_and_cache_evicts_across_navigation ... ok
+test window_chrome::tests::address_action_and_omnibox_resolve_correctly ... ok
+test window_chrome::tests::chrome_and_ntp_render_both_themes_and_retina ... ok
+test window_chrome::tests::chrome_height_matches_its_pixel_count ... ok
+test window_chrome::tests::context_menu_clamps_hit_tests_and_renders_both_themes ... ok
+test window_chrome::tests::disabled_states_and_narrow_responsive_chrome_render_cleanly ... ok
+test window_chrome::tests::escape_and_truncate_are_text_safe ... ok
+test window_chrome::tests::hit_test_names_traffic_lights_tabs_toolbar_and_find ... ok
+test window_chrome::tests::omnibox_editing_supports_selection_caret_and_cut ... ok
+test window_chrome::tests::omnibox_url_vs_search_detection_is_accurate ... ok
+test window_chrome::tests::omnibox_word_jump_and_line_delete_handle_urls_and_unicode ... ok
+test window_chrome::tests::scrollbar_click_maps_to_an_offset ... ok
+test window_chrome::tests::scrollbar_thumb_is_proportional_and_clamped ... ok
+test window_chrome::tests::tab_overflow_handles_many_tabs_cleanly ... ok
+test viewport_renderer::tests::sprite_cache_composites_under_static_foreground_and_flushes_on_scroll ... ok
+test viewport_renderer::tests::fixed_positioned_overlay_matches_reference_across_scrolls ... ok
+test viewport_renderer::tests::sprite_cache_falls_back_cleanly_when_entering_later_backdrop_filter ... ok
+test viewport_renderer::tests::removing_multiple_elements_before_backdrop_filter_invalidates_backdrop ... ok
+test viewport_renderer::tests::selection_move_and_system_font_toggle_invalidate_cached_frame ... ok
+test viewport_renderer::tests::incremental_scroll_animation_and_input_match_reference_pixels ... ok
+test viewport_renderer::tests::backdrop_filter_child_animation_does_not_expand_header_dirty_rect ... ok
+test viewport_renderer::tests::aux_trigger_reduced_reuses_scene_from_frame_one_and_skips_unrelated_backdrop ... ok
+test interactive::replay::tests::canonical_interaction_replays_identically_across_macos_wayland_and_headless ... ok
+
+test result: ok. 72 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.27s
+
+   Compiling ae-shell v0.1.0 (/Volumes/1TB/aux-engine/worktrees/m04-host/crates/ae-shell)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.92s
+     Running tests/a11y_child_authority.rs (target/debug/deps/a11y_child_authority-1815b828469a7527)
+
+running 1 test
+test accessibility_tree_and_bounds_come_from_the_child_not_the_shadow ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
+
+     Running tests/interactive_input.rs (target/debug/deps/interactive_input-10664143644ed443)
+
+running 23 tests
+test external_stylesheet_layout_controls_hit_testing ... ok
+test hit_testing_respects_z_index_and_ignores_visibility_hidden_overlays ... ok
+test a_click_on_empty_space_is_not_a_successful_interaction ... ok
+test enter_in_a_text_field_runs_implicit_submission ... ok
+test click_dispatches_trusted_events_and_follows_a_link ... ok
+test hit_testing_evaluates_container_queries_and_clips_overflow_hidden ... ok
+test click_prevent_default_suppresses_activation ... ok
+test click_toggles_a_checkbox_in_the_live_document ... ok
+test file_link_navigates_the_root_frame_and_commits_history ... ok
+test inline_anchor_link_is_clickable_and_reports_bounds ... ok
+test interactive_browser_wires_url_base_and_import_maps_for_modules ... ok
+test click_honors_programmatic_location_navigation_without_reloading_stateful_push_state ... ok
+test scroll_moves_the_reported_offset_and_clamps_at_zero ... ok
+test target_blank_link_requests_new_tab_and_non_text_input_refuses_typing ... ok
+test internal_about_links_resolve_only_from_internal_pages ... ok
+test submit_button_navigates_with_a_get_query ... ok
+test same_document_fragment_navigation_scrolls_and_traverses_history ... ok
+test post_submission_sends_the_encoded_entry_list ... ok
+test tick_runs_timers_and_animation_frames_once_each ... ok
+test visible_text_skips_script_style_and_hidden_subtrees ... ok
+test typing_and_backspace_edit_the_focused_field ... ok
+test visible_same_origin_link_and_text_input_targeting ... ok
+test scroll_to_and_back_navigation_restore_scroll_and_sync_hit_testing ... ok
+
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.83s
+
+     Running tests/mac_input_journeys.rs (target/debug/deps/mac_input_journeys-a981687dca67593c)
+
+running 6 tests
+test renderer_scroll_routes_nested_overflow_container_before_root_chaining ... ok
+test dynamic_tab_order_respects_tabindex_hidden_disabled_and_keyboard_activation ... ok
+test renderer_hit_test_scene_tracks_transformed_links_and_activation ... ok
+test select_all_copy_cut_paste_ime_and_password_field_protection ... ok
+test pointer_hover_drag_selection_and_link_prevent_default ... ok
+test spa_push_state_fragment_and_back_forward_restore_scroll_and_focus ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.88s
+
+     Running tests/renderer_loss_pending.rs (target/debug/deps/renderer_loss_pending-a577fdf2a7158599)
+
+running 1 test
+test renderer_death_settles_inflight_request_as_exited_and_marks_the_frame_stale ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.16s
+
+   Compiling ae-shell v0.1.0 (/Volumes/1TB/aux-engine/worktrees/m04-host/crates/ae-shell)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 7.59s
+  Executable unittests src/lib.rs (target/debug/deps/ae_shell-3f6cd0ee0f65be83)
+  Executable unittests src/main.rs (target/debug/deps/ae_shell-f1395fcba5c06d8c)
+  Executable tests/a11y_child_authority.rs (target/debug/deps/a11y_child_authority-1815b828469a7527)
+  Executable tests/chrome_render.rs (target/debug/deps/chrome_render-8e08698421299db7)
+  Executable tests/cli.rs (target/debug/deps/cli-16409d87abca0fdb)
+  Executable tests/cpu_waste_regression.rs (target/debug/deps/cpu_waste_regression-d1ad54ba26427198)
+  Executable tests/host_page.rs (target/debug/deps/host_page-7e11e2904c13c513)
+  Executable tests/interactive_input.rs (target/debug/deps/interactive_input-10664143644ed443)
+  Executable tests/mac_input_journeys.rs (target/debug/deps/mac_input_journeys-a981687dca67593c)
+  Executable tests/network_session.rs (target/debug/deps/network_session-5605c3445d31b7c4)
+  Executable tests/perf_and_recovery.rs (target/debug/deps/perf_and_recovery-733f3072a7c18df0)
+  Executable tests/preview_cpu_journeys.rs (target/debug/deps/preview_cpu_journeys-486bce2219ac9b58)
+  Executable tests/progressive_shell.rs (target/debug/deps/progressive_shell-767b847eb26ac45b)
+  Executable tests/reliability_stress.rs (target/debug/deps/reliability_stress-d504a1ab5d5044e0)
+  Executable tests/renderer_loss_pending.rs (target/debug/deps/renderer_loss_pending-a577fdf2a7158599)

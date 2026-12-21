@@ -1,0 +1,5 @@
+ae-renderer: v5..=5 against the real child: no shared protocol version: kernel offers 5..=5, renderer speaks 4..=4
+offered (5, 5) spoke (4, 4)
+after the mismatch, v4 session loaded and framed 1
+counters errors=1 cancellations=0 deadline_exits=0 dropped=0 frame_misses=0 copies=1
+trace /tmp/m04-kernel-demo/vm.jsonl

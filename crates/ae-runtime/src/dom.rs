@@ -1787,6 +1787,49 @@ fn import_xml(
     Ok(())
 }
 
+impl RuntimeDomHost {
+    /// Copies the live selection range into the primary document's legacy
+    /// selection value (or clears it when the selection moved elsewhere).
+    fn mirror_primary_selection_from_live(&mut self) -> Result<(), DomHostError> {
+        let Some((index, id, _)) = self.selection_live else {
+            self.with_at_no_layout(0, |tree| {
+                tree.clear_selection();
+                Ok(())
+            })?;
+            return Ok(());
+        };
+        if index != 0 {
+            self.with_at_no_layout(0, |tree| {
+                tree.clear_selection();
+                Ok(())
+            })?;
+            return Ok(());
+        }
+        let valid = self.read_at(0, |tree| {
+            let range = tree.range(id)?;
+            let start = range.start();
+            let end = range.end();
+            Ok(tree
+                .validate_boundary_point(start.node, start.offset)
+                .is_ok()
+                && tree.validate_boundary_point(end.node, end.offset).is_ok())
+        })?;
+        if valid {
+            let range = self.read_at(0, |tree| tree.range(id))?;
+            self.with_at_no_layout(0, |tree| {
+                tree.set_selection_range(range);
+                Ok(())
+            })?;
+        } else {
+            self.with_at_no_layout(0, |tree| {
+                tree.clear_selection();
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+}
+
 impl DomHost for RuntimeDomHost {
     fn create_element(&mut self, name: &str) -> Result<u64, DomHostError> {
         self.with_no_layout(|document| document.create_element(name))
@@ -3463,6 +3506,8 @@ impl DomHost for RuntimeDomHost {
         mode: &str,
         delegates_focus: bool,
         slot_assignment: &str,
+        serializable: bool,
+        clonable: bool,
     ) -> Result<u64, DomHostError> {
         let index = unpack(host).0;
         // Spec: WHATWG DOM §4.8. The VM has already rejected an unknown enum
@@ -3490,8 +3535,8 @@ impl DomHost for RuntimeDomHost {
             mode,
             delegates_focus,
             slot_assignment,
-            clonable: false,
-            serializable: false,
+            clonable,
+            serializable,
         };
         let root = self.with_at(index, |document| {
             document.attach_shadow(slot_of(host), options)
@@ -3518,6 +3563,9 @@ impl DomHost for RuntimeDomHost {
                 host: pack_in(index, host),
                 mode: shadow_mode_name(options.mode).to_owned(),
                 slot_assignment: slot_assignment_name(options.slot_assignment).to_owned(),
+                delegates_focus: options.delegates_focus,
+                serializable: options.serializable,
+                clonable: options.clonable,
             }))
         })
     }
@@ -3708,6 +3756,21 @@ impl DomHost for RuntimeDomHost {
         }
         self.selection_live = Some((owner, id, handle));
         self.selection_backwards = focus_precedes;
+        // Keep the legacy `Document::selection()` value (read by the shell and
+        // host tests) synchronized with the live range when both points are in
+        // the primary document.
+        if anchor_doc == focus_doc && owner == 0 {
+            let range = self.read_at(0, |tree| tree.range(id))?;
+            self.with_at_no_layout(0, |tree| {
+                tree.set_selection_range(range);
+                Ok(())
+            })?;
+        } else {
+            self.with_at_no_layout(0, |tree| {
+                tree.clear_selection();
+                Ok(())
+            })?;
+        }
         Ok(())
     }
 
@@ -3716,11 +3779,24 @@ impl DomHost for RuntimeDomHost {
         Ok(self.selection_live.map(|(_, _, handle)| handle))
     }
 
-    /// Releases the selection's live range, if any.
+    /// Releases the selection's association with its live range, if any.
+    ///
+    /// The range itself stays registered: Selection API §5 only
+    /// disassociates the selection, so a `Range` object returned by
+    /// `getRangeAt()` (or passed to `addRange()`) remains valid after
+    /// `removeAllRanges()` and a selection change.
     fn release_selection(&mut self) -> Result<(), DomHostError> {
-        if let Some((index, id, handle)) = self.selection_live.take() {
-            self.with_at_no_layout(index, |document| document.release_range(id))?;
-            self.ranges.remove(&handle);
+        if let Some((index, _, _)) = self.selection_live.take() {
+            self.with_at_no_layout(index, |document| {
+                document.clear_selection();
+                Ok(())
+            })?;
+            if index != 0 {
+                self.with_at_no_layout(0, |document| {
+                    document.clear_selection();
+                    Ok(())
+                })?;
+            }
         }
         Ok(())
     }
@@ -3737,44 +3813,59 @@ impl DomHost for RuntimeDomHost {
         } else {
             CollapseTo::End
         };
-        self.with_no_layout(|document| document.collapse_selection(to))?;
+        let Some((index, id, _)) = self.selection_live else {
+            return Err(dom_host_error(DomError::NotFound));
+        };
+        self.with_at_no_layout(index, |document| document.range_collapse(id, to))?;
         self.selection_backwards = false;
+        self.mirror_primary_selection_from_live()?;
         Ok(())
     }
 
     fn select_all_children(&mut self, node: u64) -> Result<(), DomHostError> {
-        let index = unpack(node).0;
+        let (index, _) = unpack(node);
         let slot = slot_of(node);
+        let id = match self.selection_live {
+            Some((owner, id, _)) if owner == index => id,
+            _ => {
+                self.release_selection()?;
+                let id = self.with_at_no_layout(index, |document| {
+                    let root = document.root();
+                    document.create_range(root, 0, root, 0)
+                })?;
+                let handle = self.register_range(index, id);
+                self.selection_live = Some((index, id, handle));
+                id
+            }
+        };
         self.with_at_no_layout(index, |document| {
-            // Selection API §Selection interface: a `CharacterData` node selects
-            // its data, every other node selects its child count.
-            let length = match document.node_type(slot)? {
-                3 | 8 => u32::try_from(document.text_content(slot)?.encode_utf16().count())
-                    .map_err(|_| DomError::Capacity)?,
-                _ => {
-                    let mut length = 0u32;
-                    let mut child = document.first_child(slot)?;
-                    while let Some(node) = child {
-                        length = length.checked_add(1).ok_or(DomError::Capacity)?;
-                        child = document.next_sibling(node)?;
-                    }
-                    length
-                }
-            };
-            document.set_selection(slot, 0, slot, length)
+            document.range_select_node_contents(id, slot)
         })?;
         self.selection_backwards = false;
+        self.mirror_primary_selection_from_live()?;
         Ok(())
     }
 
     fn delete_selection_contents(&mut self) -> Result<(), DomHostError> {
-        self.with(Document::delete_selection_contents)?;
-        self.style.mark_dirty();
+        let Some((index, id, _)) = self.selection_live else {
+            return Ok(());
+        };
+        self.with_at_no_layout(index, |document| document.range_delete_contents(id))?;
+        self.mirror_primary_selection_from_live()?;
+        if index == 0 {
+            self.style.mark_dirty();
+        }
         Ok(())
     }
 
     fn selection_string(&mut self) -> Result<String, DomHostError> {
-        self.read(Document::extract_selection)
+        let Some((index, id, _)) = self.selection_live else {
+            return Ok(String::new());
+        };
+        self.read_at(index, |document| {
+            let range = document.range(id)?;
+            range.extract(document)
+        })
     }
 
     fn canvas_fill_rect(
@@ -4387,6 +4478,12 @@ impl DomHost for RuntimeDomHost {
                 .map_or(16.0, |rs| rs.computed_font_size_px(16.0, viewport));
             Ok(style.typed_om_property_value(property, root_font_px, viewport))
         })
+    }
+
+    fn assigned_slot_node(&mut self, node_handle: u64) -> Result<Option<u64>, DomHostError> {
+        let (index, node) = unpack(node_handle);
+        let assigned = self.read_at(index, |doc| doc.assigned_slot_node(node))?;
+        Ok(assigned.map(|slot| pack_in(index, slot)))
     }
 
     fn assign_slot(&mut self, slot_handle: u64, nodes: &[u64]) -> Result<(), DomHostError> {
@@ -5066,6 +5163,90 @@ mod tests {
                 "Object.getPrototypeOf(ShadowRoot) === DocumentFragment",
                 "true",
             ),
+        ] {
+            assert_eq!(window.eval(source)?.value, expected, "{source}");
+        }
+        Ok(())
+    }
+
+    /// Spec: WHATWG DOM §4.2.5 (`ParentNode.moveBefore`), §4.4
+    /// (`lookupPrefix`) — real tree moves and namespace-prefix lookup.
+    #[test]
+    fn parent_node_mixins_and_lookup_prefix_behave() -> TestResult {
+        let mut window = window()?;
+        window.eval(
+            "var parent = document.createElement('div');
+             for (var name of ['a', 'b', 'c']) {
+               var child = document.createElement('span');
+               child.id = name;
+               parent.appendChild(child);
+             }
+             var moved = parent.moveBefore(parent.lastChild, parent.firstChild);
+             var firstOrder = Array.from(parent.children).map(function (e) { return e.id; }).join(',');
+             parent.moveBefore(parent.firstChild, null);
+             var secondOrder = Array.from(parent.children).map(function (e) { return e.id; }).join(',');
+             var prefixed = document.createElementNS('urn:test', 't:root');
+             prefixed.setAttributeNS('http://www.w3.org/2000/xmlns/', 'xmlns:q', 'urn:q');
+             var descendant = document.createElementNS('urn:child', 'c:child');
+             prefixed.appendChild(descendant);
+             var xmlns = prefixed.lookupPrefix('urn:q');
+             var own = descendant.lookupPrefix('urn:test');
+             var none = prefixed.lookupPrefix(null);",
+        )?;
+        for (source, expected) in [
+            ("moved", "undefined"),
+            ("firstOrder", "c,a,b"),
+            ("secondOrder", "a,b,c"),
+            ("xmlns", "q"),
+            ("own", "t"),
+            ("none", "null"),
+            ("typeof parent.append", "function"),
+            ("typeof parent.remove", "function"),
+            ("typeof parent.previousElementSibling", "object"),
+        ] {
+            assert_eq!(window.eval(source)?.value, expected, "{source}");
+        }
+        Ok(())
+    }
+
+    /// Spec: WHATWG DOM §4.2.2 (`assignedSlot`), §4.6 (`customElementRegistry`),
+    /// §4.8 (`ShadowRoot` init flags) — slot assignment and shadow options are
+    /// live and real.
+    #[test]
+    fn assigned_slot_and_shadow_root_options_are_live() -> TestResult {
+        let mut window = window()?;
+        window.eval(
+            "var host = document.createElement('div');
+             document.body.appendChild(host);
+             var root = host.attachShadow({
+               mode: 'open',
+               delegatesFocus: true,
+               serializable: true,
+               clonable: true,
+             });
+             var slot = document.createElement('slot');
+             slot.setAttribute('name', 'x');
+             root.appendChild(slot);
+             var light = document.createElement('span');
+             light.setAttribute('slot', 'x');
+             host.appendChild(light);
+             var plain = document.createElement('span');
+             var assigned = light.assignedSlot;
+             var plainAssigned = plain.assignedSlot;
+             slot.setAttribute('name', 'other');
+             var afterRename = light.assignedSlot;",
+        )?;
+        for (source, expected) in [
+            ("root.delegatesFocus", "true"),
+            ("root.serializable", "true"),
+            ("root.clonable", "true"),
+            ("root.slotAssignment", "named"),
+            ("assigned === slot", "true"),
+            ("plainAssigned", "null"),
+            ("afterRename", "null"),
+            ("document.customElementRegistry === customElements", "true"),
+            ("root.customElementRegistry === customElements", "true"),
+            ("host.customElementRegistry", "null"),
         ] {
             assert_eq!(window.eval(source)?.value, expected, "{source}");
         }

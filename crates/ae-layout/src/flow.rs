@@ -224,8 +224,10 @@ pub(crate) struct FloatEnv {
     pub content_right: f64,
 }
 
-/// Places a float margin box and returns the border-box origin in BFC coordinates.
-pub(crate) fn float_origin(exclusions: &mut ExclusionSpace, request: &FloatEnv) -> (f64, f64) {
+/// Places a float margin box against existing float margin boxes and returns
+/// the border-box origin in BFC coordinates. The caller records the exclusion
+/// once the float's resolved shape area is known.
+pub(crate) fn float_origin(exclusions: &ExclusionSpace, request: &FloatEnv) -> (f64, f64) {
     let margin_width = request.margin.left + request.border_width + request.margin.right;
     let margin_height = request.margin.top + request.border_height + request.margin.bottom;
     let mut y = request.y0.max(exclusions.clear_limit(request.clear));
@@ -235,7 +237,7 @@ pub(crate) fn float_origin(exclusions: &mut ExclusionSpace, request: &FloatEnv) 
         y = y.max(exclusions.lowest_bottom());
     } else {
         while guard > 0 {
-            let (left, right) = exclusions.band(
+            let (left, right) = exclusions.band_margin_boxes(
                 y,
                 margin_height.max(EPS),
                 request.content_left,
@@ -251,7 +253,7 @@ pub(crate) fn float_origin(exclusions: &mut ExclusionSpace, request: &FloatEnv) 
             }
         }
     }
-    let (left, right) = exclusions.band(
+    let (left, right) = exclusions.band_margin_boxes(
         y,
         margin_height.max(EPS),
         request.content_left,
@@ -263,7 +265,6 @@ pub(crate) fn float_origin(exclusions: &mut ExclusionSpace, request: &FloatEnv) 
     };
     let border_x = margin_x + request.margin.left;
     let border_y = y + request.margin.top;
-    exclusions.insert(request.side, margin_x, y, margin_width, margin_height);
     (border_x, border_y)
 }
 

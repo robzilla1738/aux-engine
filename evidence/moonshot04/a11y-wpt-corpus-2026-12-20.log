@@ -1,0 +1,41 @@
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.14s
+     Running tests/wpt_a11y_corpus.rs (target/debug/deps/wpt_a11y_corpus-394400593a5ccf43)
+
+running 2 tests
+test every_corpus_directory_is_present ... ok
+a11y WPT accname: 510/510 static rows passed; 0 failed; 0 skipped; 3 unsupported expectations; 1 files with no static rows; 0 parse errors
+UNSUPPORTED .corpora/wpt/accname/name/comp_content_visibility.tentative.html [HTML heading element under content-visibility auto condition] ambiguous label expectation
+UNSUPPORTED .corpora/wpt/accname/name/comp_content_visibility.tentative.html [HTML button element under content-visibility auto condition] ambiguous label expectation
+UNSUPPORTED .corpora/wpt/accname/name/comp_content_visibility.tentative.html [HTML link element under content-visibility auto condition] ambiguous label expectation
+a11y WPT wai-aria: 264/264 static rows passed; 0 failed; 0 skipped; 11 unsupported expectations; 6 files with no static rows; 0 parse errors
+UNSUPPORTED .corpora/wpt/wai-aria/heading/invalid-nesting.tentative.html [div[role=heading][aria-level=1] with invalid div[role=heading][aria-level=2] descendant] ambiguous label expectation
+UNSUPPORTED .corpora/wpt/wai-aria/heading/invalid-nesting.tentative.html [div[role=heading][aria-level=4] with invalid div[role=heading][aria-level=3] descendant] ambiguous label expectation
+UNSUPPORTED .corpora/wpt/wai-aria/heading/invalid-nesting.tentative.html [div[role=heading][aria-level=5] with invalid div[role=heading][aria-level=6] descendant] ambiguous label expectation
+UNSUPPORTED .corpora/wpt/wai-aria/heading/invalid-nesting.tentative.html [div[role=heading][aria-level=1] with text contents and invalid div[role=heading][aria-level=2] descendant] ambiguous label expectation
+UNSUPPORTED .corpora/wpt/wai-aria/heading/invalid-nesting.tentative.html [button[role=heading][aria-level=1] with text contents and invalid span[role=heading][aria-level=2] descendant] ambiguous label expectation
+UNSUPPORTED .corpora/wpt/wai-aria/heading/invalid-nesting.tentative.html [p[role=heading][aria-level=1] with text contents and invalid span[role=heading][aria-level=2] descendant] ambiguous label expectation
+UNSUPPORTED .corpora/wpt/wai-aria/role/role_none_conflict_resolution.tentative.html [non-focusable ARIA[role=button] nesting non-focusable ARIA[role=button]] role expectation "SPEC_AMBIGUOUS_LOG_VALUE"
+UNSUPPORTED .corpora/wpt/wai-aria/role/role_none_conflict_resolution.tentative.html [focusable ARIA[role=button] nesting non-focusable ARIA[role=button]] role expectation "SPEC_AMBIGUOUS_LOG_VALUE"
+UNSUPPORTED .corpora/wpt/wai-aria/role/role_none_conflict_resolution.tentative.html [non-focusable ARIA[role=button] nesting focusable ARIA[role=button]] role expectation "SPEC_AMBIGUOUS_LOG_VALUE"
+UNSUPPORTED .corpora/wpt/wai-aria/role/role_none_conflict_resolution.tentative.html [focusable ARIA[role=button] nesting focusable ARIA[role=button]] role expectation "SPEC_AMBIGUOUS_LOG_VALUE"
+UNSUPPORTED .corpora/wpt/wai-aria/role/role_none_conflict_resolution.tentative.html [JS injected HTML button within another HTML button] role expectation "SPEC_AMBIGUOUS_LOG_VALUE"
+a11y WPT html-aam: 362/362 static rows passed; 0 failed; 0 skipped; 1 unsupported expectations; 18 files with no static rows; 0 parse errors
+UNSUPPORTED .corpora/wpt/html-aam/optgroup-role.tentative.html [el-optgroup-no-label] role expectation "not defined in spec?"
+a11y WPT core-aam: 8/8 static rows passed; 0 failed; 0 skipped; 0 unsupported expectations; 10 files with no static rows; 0 parse errors
+a11y WPT svg-aam: 44/44 static rows passed; 0 failed; 7 skipped; 3 unsupported expectations; 0 files with no static rows; 0 parse errors
+SKIPPED .corpora/wpt/svg-aam/role/role-img.tentative.html [el-image (empty label due to missing image>title element)] role: tentative HTML <image>/<img> role conflict (SVG-AAM #32)
+SKIPPED .corpora/wpt/svg-aam/role/role-img.tentative.html [el-image (label from w/ aria-label)] role: tentative HTML <image>/<img> role conflict (SVG-AAM #32)
+SKIPPED .corpora/wpt/svg-aam/role/role-img.tentative.html [el-image (label from image>title element)] role: tentative HTML <image>/<img> role conflict (SVG-AAM #32)
+SKIPPED .corpora/wpt/svg-aam/role/role-img.tentative.html [el-image (generic, explicitly empty image>title element)] generic: tentative HTML <image>/<img> role conflict (SVG-AAM #32)
+SKIPPED .corpora/wpt/svg-aam/role/role-img.tentative.html [el-image (empty label due to missing image>title element)] label: tentative HTML <image>/<img> role conflict (SVG-AAM #32)
+SKIPPED .corpora/wpt/svg-aam/role/role-img.tentative.html [el-image (label from w/ aria-label)] label: tentative HTML <image>/<img> role conflict (SVG-AAM #32)
+SKIPPED .corpora/wpt/svg-aam/role/role-img.tentative.html [el-image (label from image>title element)] label: tentative HTML <image>/<img> role conflict (SVG-AAM #32)
+UNSUPPORTED .corpora/wpt/svg-aam/role/roles.tentative.html [svg] role expectation "UNDEFINED in SVG-AAM, but possibly graphics-document"
+UNSUPPORTED .corpora/wpt/svg-aam/role/roles.tentative.html [svg-text] role expectation "UNDEFINED in SVG-AAM, but possibly graphics-document"
+UNSUPPORTED .corpora/wpt/svg-aam/role/roles.tentative.html [svg-symbol] role expectation "UNDEFINED in SVG-AAM, but possibly graphics-document"
+test wpt_a11y_corpus_has_no_regressions ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.56s

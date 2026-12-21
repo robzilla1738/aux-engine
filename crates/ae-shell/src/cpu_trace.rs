@@ -998,7 +998,11 @@ mod tests {
         // scheduler oversleep under parallel test load cannot turn an 8 ms gap
         // into a 12.5 ms+ miss.
         if trace.last_present_at.is_some() {
-            trace.last_present_at = Some(Instant::now() - Duration::from_millis(delay_ms));
+            let now = Instant::now();
+            trace.last_present_at = Some(
+                now.checked_sub(Duration::from_millis(delay_ms))
+                    .unwrap_or(now),
+            );
         }
         trace.record_present(WindowVisibility::Visible, pixels, 100, 0);
     }

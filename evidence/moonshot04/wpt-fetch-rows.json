@@ -1,0 +1,22 @@
+{
+  "suite": "wpt/fetch",
+  "crate": "ae-net",
+  "totals": {"pass": 64, "fail": 0, "measured": 64},
+  "rows": {
+    "SPEC.md §6 (per-stage fetch deadlines)": {"pass": 4, "fail": 0, "measured": 4},
+    "fetch/api/headers/header-values-normalize.any.js": {"pass": 7, "fail": 0, "measured": 7},
+    "fetch/api/headers/header-values.any.js": {"pass": 8, "fail": 0, "measured": 8},
+    "fetch/api/redirect/redirect-back-to-original-origin.any.js": {"pass": 1, "fail": 0, "measured": 1},
+    "fetch/api/redirect/redirect-count.any.js": {"pass": 10, "fail": 0, "measured": 10},
+    "fetch/api/redirect/redirect-empty-location.any.js": {"pass": 5, "fail": 0, "measured": 5},
+    "fetch/api/redirect/redirect-location-escape.tentative.any.js": {"pass": 4, "fail": 0, "measured": 4},
+    "fetch/api/redirect/redirect-method.any.js": {"pass": 15, "fail": 0, "measured": 15},
+    "fetch/api/redirect/redirect-schemes.any.js": {"pass": 6, "fail": 0, "measured": 6},
+    "fetch/api/request/request-init-002.any.js": {"pass": 4, "fail": 0, "measured": 4}
+  },
+  "unclaimed": [
+    {"source": "fetch/api/redirect/redirect-empty-location.any.js", "rows": 6, "reason": "`manual` and `error` redirect modes have no `ae-net` API"},
+    {"source": "fetch/api/redirect/redirect-location-escape.tentative.any.js", "rows": 1, "reason": "raw 0xFF byte in `Location`; no Rust `str` can hold it and Fetch leaves it underspecified (whatwg/fetch#883)"},
+    {"source": "fetch/api/redirect/redirect-method.any.js", "rows": 0, "reason": "all 15 subtests measured; the implicit `Content-Type: text/plain;charset=UTF-8` a string body adds is the Fetch body layer's job"}
+  ]
+}

@@ -1254,7 +1254,8 @@ fn def_method<'gc>(
     function_proto: Gc<'gc, JsCell>,
 ) -> Result<(), GcError> {
     let func = make_fn(scope, name, length, id, function_proto, false)?;
-    def_gc(scope, target, name, func, true, false, true)
+    // Spec: WHATWG Web IDL §3.7.4: operation properties are enumerable.
+    def_gc(scope, target, name, func, true, true, true)
 }
 
 fn def_rw_accessor<'gc>(

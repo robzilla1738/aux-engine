@@ -1,0 +1,765 @@
+{
+  "files": [
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 146,
+        "UNSUPPORTED": 0
+      },
+      "interfaces": [
+        "uievents",
+        "dom"
+      ],
+      "path": "uievents.idlharness.any.js",
+      "subtests": [
+        {
+          "message": "",
+          "name": "idl_test setup",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "idl_test validation",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Partial interface UIEvent: original interface defined",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Partial interface UIEvent: member names are unique",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Partial interface KeyboardEvent: original interface defined",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Partial interface KeyboardEvent: member names are unique",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Partial interface CompositionEvent: original interface defined",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Partial interface CompositionEvent: member names are unique",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Partial interface UIEvent[2]: original interface defined",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Partial interface UIEvent[2]: member names are unique",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Partial dictionary UIEventInit: original dictionary defined",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Partial dictionary UIEventInit: member names are unique",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Partial interface KeyboardEvent[2]: original interface defined",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Partial interface KeyboardEvent[2]: member names are unique",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Partial dictionary KeyboardEventInit: original dictionary defined",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Partial dictionary KeyboardEventInit: member names are unique",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: existence and properties of interface object",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface object length",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface object name",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: existence and properties of interface prototype object",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: existence and properties of interface prototype object's \"constructor\" property",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: existence and properties of interface prototype object's @@unscopables property",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: attribute view",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: attribute detail",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: operation initUIEvent(DOMString, optional boolean, optional boolean, optional Window?, optional long)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: attribute which",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent must be primary interface of new UIEvent(\"x\")",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Stringification of new UIEvent(\"x\")",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: new UIEvent(\"x\") must inherit property \"view\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: new UIEvent(\"x\") must inherit property \"detail\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: new UIEvent(\"x\") must inherit property \"initUIEvent(DOMString, optional boolean, optional boolean, optional Window?, optional long)\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: calling initUIEvent(DOMString, optional boolean, optional boolean, optional Window?, optional long) on new UIEvent(\"x\") with too few arguments must throw TypeError",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: new UIEvent(\"x\") must inherit property \"which\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "FocusEvent interface: existence and properties of interface object",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "FocusEvent interface object length",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "FocusEvent interface object name",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "FocusEvent interface: existence and properties of interface prototype object",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "FocusEvent interface: existence and properties of interface prototype object's \"constructor\" property",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "FocusEvent interface: existence and properties of interface prototype object's @@unscopables property",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "FocusEvent interface: attribute relatedTarget",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "FocusEvent must be primary interface of new FocusEvent(\"x\")",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Stringification of new FocusEvent(\"x\")",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "FocusEvent interface: new FocusEvent(\"x\") must inherit property \"relatedTarget\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: new FocusEvent(\"x\") must inherit property \"view\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: new FocusEvent(\"x\") must inherit property \"detail\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: new FocusEvent(\"x\") must inherit property \"initUIEvent(DOMString, optional boolean, optional boolean, optional Window?, optional long)\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: calling initUIEvent(DOMString, optional boolean, optional boolean, optional Window?, optional long) on new FocusEvent(\"x\") with too few arguments must throw TypeError",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: new FocusEvent(\"x\") must inherit property \"which\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "InputEvent interface: existence and properties of interface object",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "InputEvent interface object length",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "InputEvent interface object name",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "InputEvent interface: existence and properties of interface prototype object",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "InputEvent interface: existence and properties of interface prototype object's \"constructor\" property",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "InputEvent interface: existence and properties of interface prototype object's @@unscopables property",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "InputEvent interface: attribute data",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "InputEvent interface: attribute isComposing",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "InputEvent interface: attribute inputType",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "InputEvent must be primary interface of new InputEvent(\"x\")",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Stringification of new InputEvent(\"x\")",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "InputEvent interface: new InputEvent(\"x\") must inherit property \"data\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "InputEvent interface: new InputEvent(\"x\") must inherit property \"isComposing\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "InputEvent interface: new InputEvent(\"x\") must inherit property \"inputType\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: new InputEvent(\"x\") must inherit property \"view\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: new InputEvent(\"x\") must inherit property \"detail\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: new InputEvent(\"x\") must inherit property \"initUIEvent(DOMString, optional boolean, optional boolean, optional Window?, optional long)\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: calling initUIEvent(DOMString, optional boolean, optional boolean, optional Window?, optional long) on new InputEvent(\"x\") with too few arguments must throw TypeError",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: new InputEvent(\"x\") must inherit property \"which\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: existence and properties of interface object",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface object length",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface object name",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: existence and properties of interface prototype object",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: existence and properties of interface prototype object's \"constructor\" property",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: existence and properties of interface prototype object's @@unscopables property",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: constant DOM_KEY_LOCATION_STANDARD on interface object",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: constant DOM_KEY_LOCATION_STANDARD on interface prototype object",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: constant DOM_KEY_LOCATION_LEFT on interface object",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: constant DOM_KEY_LOCATION_LEFT on interface prototype object",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: constant DOM_KEY_LOCATION_RIGHT on interface object",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: constant DOM_KEY_LOCATION_RIGHT on interface prototype object",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: constant DOM_KEY_LOCATION_NUMPAD on interface object",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: constant DOM_KEY_LOCATION_NUMPAD on interface prototype object",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: attribute key",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: attribute code",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: attribute location",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: attribute ctrlKey",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: attribute shiftKey",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: attribute altKey",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: attribute metaKey",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: attribute repeat",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: attribute isComposing",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: operation getModifierState(DOMString)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: operation initKeyboardEvent(DOMString, optional boolean, optional boolean, optional Window?, optional DOMString, optional unsigned long, optional boolean, optional boolean, optional boolean, optional boolean)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: attribute charCode",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: attribute keyCode",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent must be primary interface of new KeyboardEvent(\"x\")",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Stringification of new KeyboardEvent(\"x\")",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: new KeyboardEvent(\"x\") must inherit property \"DOM_KEY_LOCATION_STANDARD\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: new KeyboardEvent(\"x\") must inherit property \"DOM_KEY_LOCATION_LEFT\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: new KeyboardEvent(\"x\") must inherit property \"DOM_KEY_LOCATION_RIGHT\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: new KeyboardEvent(\"x\") must inherit property \"DOM_KEY_LOCATION_NUMPAD\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: new KeyboardEvent(\"x\") must inherit property \"key\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: new KeyboardEvent(\"x\") must inherit property \"code\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: new KeyboardEvent(\"x\") must inherit property \"location\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: new KeyboardEvent(\"x\") must inherit property \"ctrlKey\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: new KeyboardEvent(\"x\") must inherit property \"shiftKey\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: new KeyboardEvent(\"x\") must inherit property \"altKey\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: new KeyboardEvent(\"x\") must inherit property \"metaKey\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: new KeyboardEvent(\"x\") must inherit property \"repeat\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: new KeyboardEvent(\"x\") must inherit property \"isComposing\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: new KeyboardEvent(\"x\") must inherit property \"getModifierState(DOMString)\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: calling getModifierState(DOMString) on new KeyboardEvent(\"x\") with too few arguments must throw TypeError",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: new KeyboardEvent(\"x\") must inherit property \"initKeyboardEvent(DOMString, optional boolean, optional boolean, optional Window?, optional DOMString, optional unsigned long, optional boolean, optional boolean, optional boolean, optional boolean)\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: calling initKeyboardEvent(DOMString, optional boolean, optional boolean, optional Window?, optional DOMString, optional unsigned long, optional boolean, optional boolean, optional boolean, optional boolean) on new KeyboardEvent(\"x\") with too few arguments must throw TypeError",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: new KeyboardEvent(\"x\") must inherit property \"charCode\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: new KeyboardEvent(\"x\") must inherit property \"keyCode\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: new KeyboardEvent(\"x\") must inherit property \"view\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: new KeyboardEvent(\"x\") must inherit property \"detail\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: new KeyboardEvent(\"x\") must inherit property \"initUIEvent(DOMString, optional boolean, optional boolean, optional Window?, optional long)\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: calling initUIEvent(DOMString, optional boolean, optional boolean, optional Window?, optional long) on new KeyboardEvent(\"x\") with too few arguments must throw TypeError",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: new KeyboardEvent(\"x\") must inherit property \"which\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "CompositionEvent interface: existence and properties of interface object",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "CompositionEvent interface object length",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "CompositionEvent interface object name",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "CompositionEvent interface: existence and properties of interface prototype object",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "CompositionEvent interface: existence and properties of interface prototype object's \"constructor\" property",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "CompositionEvent interface: existence and properties of interface prototype object's @@unscopables property",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "CompositionEvent interface: attribute data",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "CompositionEvent interface: operation initCompositionEvent(DOMString, optional boolean, optional boolean, optional WindowProxy?, optional DOMString)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "CompositionEvent must be primary interface of new CompositionEvent(\"x\")",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Stringification of new CompositionEvent(\"x\")",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "CompositionEvent interface: new CompositionEvent(\"x\") must inherit property \"data\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "CompositionEvent interface: new CompositionEvent(\"x\") must inherit property \"initCompositionEvent(DOMString, optional boolean, optional boolean, optional WindowProxy?, optional DOMString)\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "CompositionEvent interface: calling initCompositionEvent(DOMString, optional boolean, optional boolean, optional WindowProxy?, optional DOMString) on new CompositionEvent(\"x\") with too few arguments must throw TypeError",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: new CompositionEvent(\"x\") must inherit property \"view\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: new CompositionEvent(\"x\") must inherit property \"detail\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: new CompositionEvent(\"x\") must inherit property \"initUIEvent(DOMString, optional boolean, optional boolean, optional Window?, optional long)\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: calling initUIEvent(DOMString, optional boolean, optional boolean, optional Window?, optional long) on new CompositionEvent(\"x\") with too few arguments must throw TypeError",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: new CompositionEvent(\"x\") must inherit property \"which\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "TextEvent interface: existence and properties of interface object",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "TextEvent interface object length",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "TextEvent interface object name",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "TextEvent interface: existence and properties of interface prototype object",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "TextEvent interface: existence and properties of interface prototype object's \"constructor\" property",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "TextEvent interface: existence and properties of interface prototype object's @@unscopables property",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "TextEvent interface: attribute data",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "TextEvent interface: operation initTextEvent(DOMString, optional boolean, optional boolean, optional Window?, optional DOMString)",
+          "status": "PASS"
+        }
+      ],
+      "unavailable": []
+    }
+  ],
+  "filter": null,
+  "fuel": 4000000000,
+  "limit": null,
+  "missing_interfaces": [],
+  "schema": "aux-engine/wpt-idlharness/2",
+  "tests": "crates/ae-testing/idlharness/uievents.idlharness.any.js",
+  "totals": {
+    "error": 0,
+    "fail": 0,
+    "files_executed": 1,
+    "files_selected": 1,
+    "pass": 146,
+    "subtests": 146,
+    "unsupported": 0
+  }
+}

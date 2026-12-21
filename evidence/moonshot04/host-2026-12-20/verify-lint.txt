@@ -1,0 +1,4 @@
+FMT_OK
+    Checking ae-kernel v0.1.0 (/Volumes/1TB/aux-engine/worktrees/m04-host/crates/ae-kernel)
+    Checking ae-shell v0.1.0 (/Volumes/1TB/aux-engine/worktrees/m04-host/crates/ae-shell)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 3.49s

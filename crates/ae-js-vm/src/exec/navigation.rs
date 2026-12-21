@@ -1014,8 +1014,14 @@ impl<'gc> Interp<'gc> {
         let cache = self.nav_cache()?;
         let getter = self.get_str(cache, "event.isTrusted.getter")?;
         if let Some(getter_cell) = getter.cell {
-            def_accessor_pair(&mut self.scope, cell, "isTrusted", Some(getter_cell), None)
-                .map_err(fail_gc)?;
+            crate::native::def_unforgeable_accessor_pair(
+                &mut self.scope,
+                cell,
+                "isTrusted",
+                Some(getter_cell),
+                None,
+            )
+            .map_err(fail_gc)?;
         }
         Ok((cell, val))
     }

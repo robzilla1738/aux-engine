@@ -298,7 +298,20 @@ pub(crate) fn install<'gc>(
         false,
     )?;
     def_gc(scope, rect_ctor, "fromRect", mut_from, true, true, true)?;
+    // Spec: WHATWG Web IDL §3.7.1: a function object has an own `length`
+    // data property. Manually allocated constructors must define it too.
+    crate::native::def_num(
+        scope,
+        rect_ctor,
+        "length",
+        crate::value::float_bits(0.0),
+        false,
+        false,
+        true,
+    )?;
     def_gc(scope, global, "DOMRect", rect_ctor, true, false, true)?;
+    // Spec: Geometry Interfaces §3, `[LegacyWindowAlias=SVGRect]`.
+    def_gc(scope, global, "SVGRect", rect_ctor, true, false, true)?;
 
     def_gc(
         scope,

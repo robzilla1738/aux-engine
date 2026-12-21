@@ -1,0 +1,504 @@
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.05s
+     Running `target/debug/xtask verify`
+==> node tools/ci/provision-corpora.ts --workspace-tests --verify-only --corpora-root /Volumes/1TB/aux-engine/.corpora --out target/workspace-pins.json
+provision-corpora: 2 corpora, 0 oracles, 0 failures
+==> /Users/robert/.rustup/toolchains/1.99.0-aarch64-apple-darwin/bin/cargo fmt --all -- --check
+==> /Users/robert/.rustup/toolchains/1.99.0-aarch64-apple-darwin/bin/cargo build --workspace --all-targets
+   Compiling ae-runtime v0.1.0 (/Volumes/1TB/aux-engine/crates/ae-runtime)
+   Compiling ae-paint v0.1.0 (/Volumes/1TB/aux-engine/crates/ae-paint)
+   Compiling ae-net v0.1.0 (/Volumes/1TB/aux-engine/crates/ae-net)
+   Compiling ae-layout v0.1.0 (/Volumes/1TB/aux-engine/crates/ae-layout)
+   Compiling ae-embed v0.1.0 (/Volumes/1TB/aux-engine/crates/ae-embed)
+   Compiling ae-a11y v0.1.0 (/Volumes/1TB/aux-engine/crates/ae-a11y)
+   Compiling ae-appkit v0.1.0 (/Volumes/1TB/aux-engine/crates/ae-appkit)
+   Compiling ae-embed-ffi v0.1.0 (/Volumes/1TB/aux-engine/crates/ae-embed-ffi)
+   Compiling ae-shell-headless v0.1.0 (/Volumes/1TB/aux-engine/crates/ae-shell-headless)
+   Compiling ae-kernel v0.1.0 (/Volumes/1TB/aux-engine/crates/ae-kernel)
+   Compiling ae-testing v0.1.0 (/Volumes/1TB/aux-engine/crates/ae-testing)
+   Compiling ae-shell v0.1.0 (/Volumes/1TB/aux-engine/crates/ae-shell)
+   Compiling ae-renderer v0.1.0 (/Volumes/1TB/aux-engine/crates/ae-renderer)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 13m 48s
+==> /Users/robert/.rustup/toolchains/1.99.0-aarch64-apple-darwin/bin/cargo clippy --workspace --all-targets -- -D warnings
+    Checking ae-css v0.1.0 (/Volumes/1TB/aux-engine/crates/ae-css)
+    Checking ae-gc v0.1.0 (/Volumes/1TB/aux-engine/crates/ae-gc)
+    Checking ae-ipc-schema v0.1.0 (/Volumes/1TB/aux-engine/crates/ae-ipc-schema)
+    Checking ae-a11y v0.1.0 (/Volumes/1TB/aux-engine/crates/ae-a11y)
+    Checking ae-net v0.1.0 (/Volumes/1TB/aux-engine/crates/ae-net)
+    Checking ae-html v0.1.0 (/Volumes/1TB/aux-engine/crates/ae-html)
+    Checking ae-ipc v0.1.0 (/Volumes/1TB/aux-engine/crates/ae-ipc)
+    Checking ae-agent v0.1.0 (/Volumes/1TB/aux-engine/crates/ae-agent)
+    Checking ae-wasm v0.1.0 (/Volumes/1TB/aux-engine/crates/ae-wasm)
+    Checking ae-style v0.1.0 (/Volumes/1TB/aux-engine/crates/ae-style)
+    Checking ae-dom v0.1.0 (/Volumes/1TB/aux-engine/crates/ae-dom)
+    Checking ae-sandbox v0.1.0 (/Volumes/1TB/aux-engine/crates/ae-sandbox)
+    Checking ae-js-vm v0.1.0 (/Volumes/1TB/aux-engine/crates/ae-js-vm)
+    Checking ae-layout v0.1.0 (/Volumes/1TB/aux-engine/crates/ae-layout)
+    Checking ae-devtools v0.1.0 (/Volumes/1TB/aux-engine/crates/ae-devtools)
+    Checking ae-render-tree v0.1.0 (/Volumes/1TB/aux-engine/crates/ae-render-tree)
+    Checking ae-jit v0.1.0 (/Volumes/1TB/aux-engine/crates/ae-jit)
+    Checking ae-extensions v0.1.0 (/Volumes/1TB/aux-engine/crates/ae-extensions)
+    Checking ae-kernel v0.1.0 (/Volumes/1TB/aux-engine/crates/ae-kernel)
+    Checking ae-codec v0.1.0 (/Volumes/1TB/aux-engine/crates/ae-codec)
+    Checking ae-pdf v0.1.0 (/Volumes/1TB/aux-engine/crates/ae-pdf)
+    Checking ae-runtime v0.1.0 (/Volumes/1TB/aux-engine/crates/ae-runtime)
+    Checking ae-paint v0.1.0 (/Volumes/1TB/aux-engine/crates/ae-paint)
+    Checking ae-gpu v0.1.0 (/Volumes/1TB/aux-engine/crates/ae-gpu)
+    Checking ae-url v0.1.0 (/Volumes/1TB/aux-engine/crates/ae-url)
+    Checking ae-webidl v0.1.0 (/Volumes/1TB/aux-engine/crates/ae-webidl)
+    Checking ae-embed v0.1.0 (/Volumes/1TB/aux-engine/crates/ae-embed)
+    Checking ae-shell-headless v0.1.0 (/Volumes/1TB/aux-engine/crates/ae-shell-headless)
+    Checking ae-appkit v0.1.0 (/Volumes/1TB/aux-engine/crates/ae-appkit)
+    Checking ae-embed-ffi v0.1.0 (/Volumes/1TB/aux-engine/crates/ae-embed-ffi)
+    Checking ae-testing v0.1.0 (/Volumes/1TB/aux-engine/crates/ae-testing)
+    Checking ae-shell v0.1.0 (/Volumes/1TB/aux-engine/crates/ae-shell)
+    Checking ae-renderer v0.1.0 (/Volumes/1TB/aux-engine/crates/ae-renderer)
+    Checking ae-specgen v0.1.0 (/Volumes/1TB/aux-engine/crates/ae-specgen)
+    Checking ae-encoding v0.1.0 (/Volumes/1TB/aux-engine/crates/ae-encoding)
+    Checking ae-storage v0.1.0 (/Volumes/1TB/aux-engine/crates/ae-storage)
+    Checking ae-xml v0.1.0 (/Volumes/1TB/aux-engine/crates/ae-xml)
+    Checking ae-audio v0.1.0 (/Volumes/1TB/aux-engine/crates/ae-audio)
+    Checking ae-webrtc v0.1.0 (/Volumes/1TB/aux-engine/crates/ae-webrtc)
+    Checking ae-webnn v0.1.0 (/Volumes/1TB/aux-engine/crates/ae-webnn)
+    Checking ae-storage-kv v0.1.0 (/Volumes/1TB/aux-engine/crates/ae-storage-kv)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 45m 44s
+==> /Users/robert/.rustup/toolchains/1.99.0-aarch64-apple-darwin/bin/cargo test --workspace
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.05s
+     Running unittests src/lib.rs (target/debug/deps/ae_a11y-89d78503aa58a09e)
+
+running 130 tests
+test name::tests::consulted_descendant_reference_is_not_followed_twice ... ok
+test name::tests::describedby_traversal_contributes_embedded_control_values ... ok
+test name::tests::chosen_option_contributes_its_text_alternative ... ok
+test name::tests::embedded_aria_combobox_hosts_contribute_their_value ... ok
+test name::tests::embedded_checkbox_contributes_no_value ... ok
+test name::tests::embedded_empty_select_contributes_nothing ... ok
+test name::tests::embedded_contenteditable_textbox_contributes_its_text ... ok
+test name::tests::embedded_listbox_joins_multiple_selected_options ... ok
+test name::tests::embedded_listbox_uses_aria_selected_options ... ok
+test name::tests::aria_combobox_has_no_default_option ... ok
+test name::tests::embedded_range_prefers_valuetext_then_valuenow_then_host_value ... ok
+test name::tests::embedded_searchbox_and_textarea_contribute_their_values ... ok
+test name::tests::embedded_range_without_value_uses_the_html_default ... ok
+test name::tests::embedded_select_contributes_the_chosen_option ... ok
+test name::tests::embedded_size_select_contributes_the_chosen_listbox_option ... ok
+test name::tests::embedded_textbox_contributes_value_not_its_aria_label ... ok
+test name::tests::hidden_embedded_control_contributes_nothing ... ok
+test name::tests::mutual_labelledby_references_terminate ... ok
+test name::tests::native_select_still_defaults_to_the_first_option ... ok
+test name::tests::option_reference_back_to_the_label_terminates ... ok
+test name::tests::reference_to_the_enclosing_label_terminates ... ok
+test name::tests::referenced_checkbox_contributes_its_accessible_name ... ok
+test name::tests::referenced_checkbox_prefers_aria_label_over_its_label_element ... ok
+test name::tests::referenced_element_embedded_control_contributes_value ... ok
+test name::tests::referenced_radio_contributes_its_accessible_name ... ok
+test platform_macos::tests::actions_follow_the_role ... ok
+test name::tests::root_control_is_named_by_its_sources_not_its_value ... ok
+test platform_macos::tests::attribute_and_action_names_are_ax_constants ... ok
+test platform_macos::tests::attributes_iterate_in_canonical_order ... ok
+test platform_macos::tests::boolean_states_follow_the_mapping_table ... ok
+test platform_macos::tests::checkable_state_maps_to_ax_value ... ok
+test platform_macos::tests::disabled_controls_report_ax_enabled ... ok
+test platform_macos::tests::every_role_maps_to_an_ax_role ... ok
+test platform_macos::tests::focus_marks_exactly_one_object ... ok
+test platform_macos::tests::heading_level_is_ax_value ... ok
+test platform_macos::tests::hidden_subtrees_never_reach_the_adapter ... ok
+test platform_macos::tests::invalid_values_report_true_when_unrecognized ... ok
+test platform_macos::tests::range_state_maps_to_value_attributes ... ok
+test platform_macos::tests::role_pairs_match_core_aam ... ok
+test platform_macos::tests::title_and_help_carry_the_name_and_description ... ok
+test role::tests::aside_scoped_to_main_or_body_never_needs_a_name ... ok
+test role::tests::document_element_maps_to_the_document_role ... ok
+test role::tests::explicit_name_prohibited_roles_reject_the_name ... ok
+test role::tests::gridcell_name_characteristics_and_names ... ok
+test role::tests::explicit_role_wins_over_context_rules ... ok
+test role::tests::invalid_input_type_keeps_the_text_state_suggestions_mapping ... ok
+test role::tests::input_type_keywords_are_matched_case_insensitively ... ok
+test role::tests::landmark_roles_and_their_scopes ... ok
+test role::tests::name_prohibited_set_matches_aria_1_2 ... ok
+test role::tests::link_and_summary_follow_the_html_aam_element_rows ... ok
+test role::tests::grid_and_treegrid_data_cells_are_gridcells ... ok
+test role::tests::input_combobox_only_when_the_datalist_exists ... ok
+test role::tests::th_scope_keywords_select_the_header_axis ... ok
+test tests::aria_hidden_false_does_not_unhide_descendants ... ok
+test tests::button_with_empty_contents_falls_to_title ... ok
+test tests::aside_scoping_rules ... ok
+test tests::checkbox_and_radio_use_label_then_title ... ok
+test role::tests::native_name_prohibited_elements_reject_the_name ... ok
+test tests::datalist_turns_text_input_into_combobox_only_when_present ... ok
+test tests::caption_name_is_prohibited ... ok
+test role::tests::table_header_inference_uses_row_and_column_position ... ok
+test role::tests::header_and_footer_scope_to_main_and_sectioning_content ... ok
+test tests::describedby_description_and_title_precedence ... ok
+test tests::describedby_references_hidden_nodes ... ok
+test tests::describedby_joins_references_in_order ... ok
+test tests::embedded_control_values_join_label_text ... ok
+test tests::explicit_role_tokens_expand ... ok
+test tests::encapsulated_select_excludes_its_option_text ... ok
+test tests::encapsulation_excludes_own_value_but_includes_other_controls ... ok
+test tests::heading_levels_map_from_tags ... ok
+test tests::empty_alt_inside_content_contributes_nothing ... ok
+test tests::embedded_select_contributes_chosen_option ... ok
+test tests::embedded_range_uses_valuetext_valuenow_then_value ... ok
+test tests::hidden_subtrees_leave_the_tree ... ok
+test tests::fieldset_name_comes_from_first_legend ... ok
+test tests::header_footer_scope_to_body_and_sections ... ok
+test tests::img_rules_terminal_alt_and_title ... ok
+test tests::input_button_family_uses_value ... ok
+test tests::input_type_roles ... ok
+test tests::input_image_uses_nonempty_alt_then_title ... ok
+test tests::img_figure_figcaption_fallback ... ok
+test tests::list_structure_nests_items ... ok
+test tests::multiple_labels_concatenate_in_dom_order ... ok
+test tests::name_from_content_needs_no_spaces_added ... ok
+test tests::nested_link_aria_label_wins_in_content_recursion ... ok
+test tests::panel_json_includes_description_and_escapes ... ok
+test tests::nested_reference_is_followed_in_content_recursion ... ok
+test tests::multiple_select_embedded_value_concatenates_chosen_options ... ok
+test tests::role_map_covers_native_controls ... ok
+test tests::select_roles_depend_on_rendering ... ok
+test tests::snapshot_rejects_bad_structure ... ok
+test tests::self_reference_uses_aria_label_then_other_refs ... ok
+test tests::reference_cycles_terminate ... ok
+test tests::table_list_and_landmark_roles ... ok
+test tests::section_and_form_need_names_for_landmarks ... ok
+test tests::textarea_is_textbox ... ok
+test tests::text_input_falls_through_title_then_placeholder ... ok
+test tests::textarea_name_never_includes_its_contents ... ok
+test tests::table_name_comes_from_caption_and_cells_have_no_content_names ... ok
+test tests::title_is_description_only_when_not_the_name ... ok
+test tree::tests::aria_owns_skips_unknown_self_and_cycles ... ok
+test tree::tests::aria_state_tokens_normalize_and_unknown_tokens_default ... ok
+test tree::tests::checked_state_prefers_native_and_defaults_for_aria_roles ... ok
+test tree::tests::aria_owns_appends_owned_children_in_idref_order ... ok
+test tests::whitespace_is_collapsed_and_trimmed ... ok
+test tree::tests::children_presentational_exempts_focusable_and_explicit_roles ... ok
+test tree::tests::aria_owns_reparents_out_of_the_dom_parent ... ok
+test tree::tests::children_presentational_hides_descendants_but_keeps_their_text ... ok
+test tree::tests::document_object_carries_generic_text_without_duplicating_child_text ... ok
+test tree::tests::focusable_state_tracks_focus_rules ... ok
+test tree::tests::disabled_state_inherits_from_fieldset_and_optgroup ... ok
+test tree::tests::hidden_subtrees_contribute_no_text_and_cannot_be_owned ... ok
+test tree::tests::expanded_selected_and_pressed_states_prefer_host_semantics ... ok
+test tree::tests::explicit_child_role_escapes_presentational_inheritance ... ok
+test tree::tests::ignored_children_contribute_text_in_tree_order ... ok
+test tree::tests::panel_json_always_includes_a_states_object ... ok
+test tree::tests::panel_json_serializes_states_between_level_and_children ... ok
+test tree::tests::panel_json_includes_propagated_text ... ok
+test tree::tests::nested_list_inside_presentational_list_stays_intact ... ok
+test tree::tests::ignored_owner_attaches_to_nearest_exposed_ancestor ... ok
+test tree::tests::presentational_role_loses_to_focus_and_global_aria ... ok
+test tree::tests::presentational_inheritance_removes_list_and_table_structure ... ok
+test tree::tests::propagated_text_is_flattened_per_accname ... ok
+test tree::tests::presentational_role_without_conflict_is_ignored ... ok
+test tree::tests::required_readonly_and_multiple_follow_host_attributes ... ok
+test tree::tests::unrendered_metadata_contributes_no_text_or_name ... ok
+test tests::snapshot_names_follow_accname_order ... ok
+test tests::deep_acyclic_snapshot_is_named ... ok
+test tree::tests::deep_ignored_chain_flattens_without_recursion ... ok
+test platform_macos::tests::deep_tree_assembles_without_recursion ... ok
+
+test result: ok. 130 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 17.90s
+
+     Running tests/aam_rules.rs (target/debug/deps/aam_rules-00b525c61c5df4bf)
+
+running 16 tests
+test form_token_requires_an_author_name_and_falls_back ... ok
+test generic_role_with_a_name_uses_the_region_mapping ... ok
+test aria_owns_contributes_visible_targets_to_name_from_content ... ok
+test img_source_and_empty_alt_rescue_rules ... ok
+test hidden_host_language_labels_captions_and_legends_do_not_name ... ok
+test invalid_heading_nesting_excludes_descendant_heading_names ... ok
+test listitem_requires_a_list_context_or_aria_owns_owner ... ok
+test empty_alt_img_with_broken_labelledby_stays_presentational ... ok
+test minimum_role_attributes_upgrade_generic_elements ... ok
+test aria_actions_targets_are_excluded_from_host_name_from_content ... ok
+test name_from_heading_for_article_alertdialog_and_dialog ... ok
+test optgroup_name_uses_first_legend_or_label_attribute ... ok
+test region_token_falls_back_without_an_author_name ... ok
+test summary_is_only_the_disclosure_of_the_first_details_child ... ok
+test svg_container_and_shapes_need_a_name_to_be_exposed ... ok
+test svg_roles_title_names_and_empty_image_title ... ok
+
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/accname_wpt.rs (target/debug/deps/accname_wpt-97fdd5fc7e205416)
+
+running 15 tests
+test wpt_hidden_not_referenced_host_language_targets ... ok
+test wpt_hidden_not_referenced_ignores_unreferenced_hidden_children ... ok
+test wpt_embedded_control_referenced_controls_use_their_name ... ok
+test wpt_hidden_not_referenced_includes_referenced_hidden_subtrees ... ok
+test wpt_labeledby_non_standard_corpus_rows ... ok
+test wpt_labelledby_hidden_nodes_include_the_referenced_subtree ... ok
+test wpt_labelledby_joins_idrefs_with_single_spaces ... ok
+test wpt_labelledby_self_reference_uses_aria_label ... ok
+test wpt_name_prohibited_roles_ignore_every_source ... ok
+test wpt_name_from_content_consults_each_node_once ... ok
+test wpt_embedded_control_corpus_rows ... ok
+test wpt_tooltip_supplies_the_name_only_when_no_higher_source_does ... ok
+test wpt_text_node_boundaries_are_preserved_or_collapsed ... ok
+test wpt_label_corpus_rows ... ok
+test wpt_tooltip_corpus_rows ... ok
+
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/render_path.rs (target/debug/deps/render_path-2f42085ec1fce582)
+
+running 5 tests
+test metadata_and_script_text_never_reach_text_or_names ... ok
+test image_alt_text_is_the_name_and_empty_alt_is_presentational ... ok
+test semantic_document_keeps_roles_names_and_text ... ok
+test a12_fixtures_expose_one_document_object_with_their_page_text ... ok
+test style_layout_and_paint_recording_leave_the_tree_unchanged ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+     Running tests/style_projection.rs (target/debug/deps/style_projection-5c6ac45b0080edc2)
+
+running 11 tests
+test block_level_and_atomic_inline_boxes_separate_text_but_inline_boxes_do_not ... ok
+test display_contents_keeps_children_and_excludes_siblings ... ok
+test display_none_hides_subtree_but_a_reference_includes_it ... ok
+test generated_before_after_and_marker_order_and_empty_alternatives ... ok
+test projection_validation_rejects_missing_nodes_and_default_matches_new ... ok
+test generated_content_uses_the_element_text_transform ... ok
+test shadow_tree_and_slot_projection_replaces_light_children ... ok
+test text_transform_applies_to_accessible_names_and_tree_text ... ok
+test visibility_collapse_also_hides_the_element ... ok
+test computed_role_ignores_style_hiding_while_the_tree_excludes_it ... ok
+test visibility_hidden_hides_the_element_but_not_a_visible_descendant ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/wpt_a11y_corpus.rs (target/debug/deps/wpt_a11y_corpus-bb1a70636d77bd5f)
+
+running 2 tests
+test every_corpus_directory_is_present ... ok
+test wpt_a11y_corpus_has_no_regressions ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.70s
+
+     Running unittests src/lib.rs (target/debug/deps/ae_agent-85627f94daebcd83)
+
+running 15 tests
+test quiescence::tests::quiet_means_zero_open_tasks_and_extra_ends_do_not_wrap ... ok
+test replay::tests::deterministic_session_records_serializes_and_replays_bit_identically ... ok
+test action::tests::click_scrolls_target_into_view_dispatches_quiescently_and_returns_viewport_diff ... ok
+test action::tests::stale_ref_occlusion_and_not_hittable_are_rejected ... ok
+test fork::tests::fork_inserts_stay_off_the_prior_snapshot_until_commit ... ok
+test read::tests::read_page_extracts_title_headings_tables_links_controls_and_excludes_camouflaged_injection ... ok
+test replay::tests::resource_budget_enforces_steps_time_storage_and_network_caps ... ok
+test provenance::tests::provenance_flags_camouflage_microfont_offscreen_clipped_and_aria_mismatch ... ok
+test som::tests::atomic_snapshot_renders_som_badges_detects_occlusion_and_splits_viewport_diffs ... ok
+test tree::tests::diff_orders_ids_and_treats_identity_change_as_a_rename ... ok
+test tree::tests::outline_budget_keeps_a_preorder_prefix ... ok
+test tree::tests::diff_reports_a_renamed_button_and_an_added_node ... ok
+test webmcp::tests::webmcp_discovers_json_manifest_and_declarative_form_tools_and_enforces_schemas ... ok
+test tree::tests::semantic_tree_preserves_expanded_roles_levels_and_descriptions ... ok
+test tree::tests::deep_finite_tree_is_not_rejected ... ok
+
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.11s
+
+     Running unittests src/lib.rs (target/debug/deps/ae_appkit-763eb778f5c0f2c0)
+
+running 15 tests
+test tests::appearance_and_modifiers_classify_cleanly ... ok
+test tests::classify_key_code_and_rich_events_map_all_inputs ... ok
+test tests::classify_raw_event_forwards_everything_else ... ok
+test tests::classify_raw_event_maps_handled_types ... ok
+test tests::content_point_inside_accepts_edges_and_rejects_outside ... ok
+test tests::content_point_to_css_flips_y_at_the_edges ... ok
+test tests::dead_key_composer_emits_marked_preedit_commit_and_cancel ... ok
+test tests::error_display_is_typed_and_honest ... ok
+test tests::event_counts_record_tallies_handled_events ... ok
+test tests::surface_keys_are_scoped_per_view_so_two_views_can_bind_generation_one ... ok
+test tests::validate_dimensions_rejects_zero_and_overflow ... ok
+test tests::validate_patch_rect_rejects_out_of_bounds_and_bad_lengths ... ok
+test tests::validate_rgba_refuses_wrong_lengths_without_panicking ... ok
+test tests::visibility_and_wait_duration_schedule_cleanly ... ok
+test tests::open_off_main_thread_is_a_typed_error ... ok
+
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/deps/ae_audio-9ef978e728758ec1)
+
+running 20 tests
+test offline::tests::buffer_source_without_start_is_silent ... ok
+test offline::tests::buffer_source_resamples_offsets_loops_and_stops ... ok
+test offline::tests::constant_source_times_gain_reaches_destination ... ok
+test offline::tests::channel_upmix_and_downmix_follow_web_audio_rules ... ok
+test offline::tests::delay_holds_previous_frames_for_fractional_time ... ok
+test offline::tests::gain_ramp_is_sampled_per_frame ... ok
+test offline::tests::rejects_cycles_bad_ids_and_bad_states ... ok
+test offline::tests::rejects_oversized_buffers_and_bad_parameters ... ok
+test offline::tests::mono_constant_pans_with_equal_power ... ok
+test offline::tests::sine_oscillator_and_stop_time ... ok
+test offline::tests::sine_oscillator_matches_quarter_period_samples ... ok
+test offline::tests::stereo_panner_is_transparent_at_center ... ok
+test param::tests::cancel_removes_later_events_and_clamping_applies ... ok
+test param::tests::k_rate_holds_one_value_per_render_block ... ok
+test param::tests::linear_and_exponential_ramps_interpolate ... ok
+test param::tests::rejects_overlapping_and_invalid_schedules ... ok
+test param::tests::set_target_approaches_target_exponentially ... ok
+test param::tests::value_curve_interpolates_and_holds_last_value ... ok
+test tests::mixes_two_buffers_with_gain ... ok
+test tests::rejects_mismatched_and_non_finite_input ... ok
+
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/deps/ae_base-ab94cac12adf6385)
+
+running 4 tests
+test atom::tests::deduplicates_interned_strings ... ok
+test id::tests::normalizes_valid_site_keys_and_rejects_malformed ... ok
+test slot::tests::exhausted_generation_retires_index_instead_of_wrapping ... ok
+test slot::tests::recycles_slots_with_incremented_generation ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/deps/ae_codec-04953b214dede7bc)
+
+running 34 tests
+test bmp::tests::decodes_8_bit_palette_and_32_bit_bitfields ... ok
+test gif_image::tests::places_only_the_first_frame_on_a_transparent_canvas ... ok
+test gif_image::tests::decodes_paletteless_transparent_gif89a_placeholder ... ok
+test gif_image::tests::rejects_oversized_canvas_before_allocating ... ok
+test icc::tests::rejects_non_display_profile ... ok
+test ico::tests::decodes_24_bit_dib_icon_with_and_mask ... ok
+test bmp::tests::decodes_bottom_up_and_top_down_24_bit_bmp ... ok
+test icc::tests::gamma_table_endpoints_are_exact ... ok
+test brotli::tests::decompresses_valid_brotli_and_enforces_bounds ... ok
+test gif_image::tests::decodes_frame_with_local_color_table_and_no_global_palette ... ok
+test ico::tests::decodes_32_bit_dib_icon_with_alpha_and_mask ... ok
+test ico::tests::decodes_png_payload_and_prefers_largest_entry ... ok
+test inflate::tests::rejects_truncated_checksum_and_oversized_output ... ok
+test inflate::tests::inflates_raw_http_deflate_and_gzip_streams ... ok
+test jpeg::tests::converts_cmyk_samples_to_rgb ... ok
+test jpeg::tests::icc_app2_chunks_are_reassembled_by_sequence ... ok
+test jpeg::tests::icc_rejects_duplicate_and_missing_chunks ... ok
+test jpeg::tests::orientation_tag_is_read_in_both_byte_orders ... ok
+test jpeg::tests::orientation_transforms_rotate_and_mirror_the_source ... ok
+test jpeg::tests::rejects_oversized_frames_before_decoding ... ok
+test inflate::tests::inflates_fixed_dynamic_and_stored_streams ... ok
+test png::tests::decodes_adam7_interlaced_indexed_passes ... ok
+test png::tests::decodes_adam7_interlaced_rgba8_passes ... ok
+test png::tests::decodes_16_bit_color_types_and_transparency ... ok
+test png::tests::decodes_tiny_rgba_png ... ok
+test png::tests::four_bit_samples_use_high_then_low_nibbles ... ok
+test png::tests::decodes_filters_palette_and_transparency ... ok
+test png::tests::packed_indices_preserve_image_and_inflation_limits ... ok
+test png::tests::rejects_invalid_palette_sizes_indices_and_transparency ... ok
+test png::tests::rejects_truncated_and_oversized_chunks ... ok
+test png::tests::single_palette_entry_ignores_nonzero_row_padding ... ok
+test png::tests::two_bit_indices_restart_each_row_after_byte_filtering ... ok
+test webp::tests::parses_iccp_chunk_and_bounds ... ok
+test webp::tests::rejects_oversized_canvas_before_allocating ... ok
+
+test result: ok. 34 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/decode_image.rs (target/debug/deps/decode_image-6b01f99ba6df6dab)
+
+running 13 tests
+test decodes_grayscale_jpeg ... ok
+test decodes_progressive_jpeg ... ok
+test dispatches_png_through_the_same_entry_point ... ok
+test decodes_lossless_and_lossy_webp ... ok
+test applies_exif_orientation_six ... ok
+test applies_exif_orientation_from_webp_and_reads_icc ... ok
+test decodes_bmp_and_ico_fixtures ... ok
+test decodes_cmyk_jpeg_to_rgb ... ok
+test decodes_first_gif_frame_with_transparent_index ... ok
+test decodes_baseline_jpeg ... ok
+test rejects_unknown_containers ... ok
+test untagged_fixtures_report_no_color_profile ... ok
+test every_truncated_prefix_is_a_typed_error_or_a_short_frame ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+
+     Running unittests src/lib.rs (target/debug/deps/ae_codegen-d128d4e853d2a151)
+
+running 47 tests
+test arm64::tests::float_encodings_match_the_assembler ... ok
+test ir::tests::remainder_matches_ieee_fmod_on_the_reported_repros ... ok
+test ir::tests::remainder_special_values_follow_the_specification ... ok
+test arm64::tests::immediate_and_memory_encodings_match_the_assembler ... ok
+test arm64::tests::data_processing_encodings_match_the_assembler ... ok
+test emu::tests::decodes_and_executes_add ... ok
+test emu::tests::masked_compare_is_branchless ... ok
+test egraph::tests::bare_bounds_check_does_not_schedule ... ok
+test egraph::tests::congruent_adds_merge_after_union ... ok
+test ir::tests::sequence_model_is_exact_only_where_the_lowering_is ... ok
+test lower::tests::immediate_add_rules_precede_the_register_rule ... ok
+test peak::tests::folds_inexact_remainders_exactly ... ok
+test peak::tests::keeps_unproven_checks_for_the_spectre_mask ... ok
+test peak::tests::folds_constant_add_and_reports_it ... ok
+test peak::tests::deduplicates_common_subexpressions ... ok
+test peak::tests::verifies_and_eliminates_constant_bounds_checks ... ok
+test peak::tests::strength_reduces_multiply_by_power_of_two ... ok
+test tests::frem_on_arguments_is_a_typed_deopt ... ok
+test tests::fadd_runs_the_emitted_bits ... ok
+test tests::constant_bounds_checks_still_emit_csdb ... ok
+test tests::frem_repros_deopt_instead_of_publishing_a_wrong_result ... ok
+test tests::add_encodes_the_assembler_bytes_and_runs ... ok
+test tests::fdiv_emits_fdiv_and_matches_ieee ... ok
+test tests::integer_add_encoding_is_unchanged_by_float_ops ... ok
+test tests::frem_special_pairs_are_exact_or_deopt ... ok
+test tests::rejects_bad_shapes ... ok
+test tests::fsub_and_fmul_match_ieee ... ok
+test tests::one_lane_constant_stays_a_movz ... ok
+test tests::nested_adds_fold_to_one_immediate ... ok
+test tests::returning_an_argument_is_a_move_or_ret ... ok
+test tests::integer_ops_match_the_interpreter ... ok
+test tests::shift_count_keeps_six_bits ... ok
+test wx::tests::cpu_executes_emitted_add_arm64 ... ok
+test tests::sub_encodes_a_register_subtract ... ok
+test tests::float_chain_converts_an_exact_integer_with_fcvtzs ... ok
+test tests::wide_constants_are_blinded ... ok
+test x86_64::tests::float_to_int_matches_arm64_fcvtzs_on_non_finite_and_boundary_inputs ... ok
+test tests::spectre_mask_is_branchless_and_matches ... ok
+test wx::tests::rejects_empty_mixed_arity_and_foreign_isa_batches ... ok
+test x86_64::tests::sysv_eight_arguments_read_registers_and_caller_stack ... ok
+test wx::tests::published_batch_owns_leaf_bytes_and_preserves_output_order ... ok
+test tests::frem_emits_fdiv_and_matches_ieee_remainder ... ok
+test x86_64::tests::high_pressure_values_spill_to_16_byte_aligned_rsp_frame ... ok
+test wx::tests::multi_page_offsets_survive_an_independent_mapping_drop ... ok
+test regalloc::tests::spilled_float_adds_reload_and_match ... ok
+test regalloc::tests::spilled_xor_chain_reloads_and_matches ... ok
+test arm64::imm_model_tests::fits_arith_imm_matches_smt_model ... ok
+
+test result: ok. 47 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.83s
+
+     Running unittests src/lib.rs (target/debug/deps/ae_compositor-94d23e2e47113116)
+
+running 15 tests
+test clock::tests::samples_linearly_between_endpoints ... ok
+test layer::tests::ineligible_effects_report_honest_cpu_fallback_and_budget_evicts_old_layers ... ok
+test layer::tests::clip_and_opacity_preserve_hit_testing_and_blending ... ok
+test pacer::tests::hidden_and_minimized_surfaces_skip_paints_and_restore_immediately ... ok
+test pacer::tests::idle_pacer_skips_frames_and_returns_no_wake_deadline ... ok
+test layer::tests::retained_layers_composite_scroll_fixed_clip_and_skip_unchanged_upload ... ok
+test pacer::tests::in_flight_bound_defers_extra_frames_until_completion ... ok
+test pacer::tests::rejects_invalid_in_flight_bounds_and_supports_hz_switch ... ok
+test layer::tests::animations_advance_transform_opacity_respect_reduced_motion_and_report_completion ... ok
+test present::tests::rejects_an_empty_frame ... ok
+test schedule::tests::one_second_at_120_hz_is_exact_and_late_wakes_count_drops ... ok
+test tile::tests::priority_paints_the_viewport_then_the_scroll_direction ... ok
+test transform::tests::pinch_keeps_the_focal_content_point_fixed ... ok
+test transform::tests::scroll_clamps_to_the_content ... ok
+test present::tests::metal_offscreen_frame_matches_the_gpu_hal_triangle has been running for over 60 seconds
+test present::tests::metal_offscreen_frame_matches_the_gpu_hal_triangle ... FAILED
+
+failures:
+
+---- present::tests::metal_offscreen_frame_matches_the_gpu_hal_triangle stdout ----
+Error: Metal("GPU pipeline creation failed: Metal shader library compilation failed: Unable to reach MTLCompilerService. The process is unavailable because the compiler is no longer active. Latest invalidation reason: Connection init failed at lookup with error 141 - Reentrancy avoided")
+
+
+failures:
+    present::tests::metal_offscreen_frame_matches_the_gpu_hal_triangle
+
+test result: FAILED. 14 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 118.34s
+
+error: test failed, to rerun pass `-p ae-compositor --lib`
+xtask failed: command `/Users/robert/.rustup/toolchains/1.99.0-aarch64-apple-darwin/bin/cargo test --workspace` failed with exit status: 101
+VERIFY_EXIT:1

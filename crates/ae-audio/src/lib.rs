@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! In-process Web Audio API offline rendering and PCM mixing.
 //!
 //! Spec: W3C Web Audio API §1.4 (channel up/down-mixing), §1.6 (`AudioParam`

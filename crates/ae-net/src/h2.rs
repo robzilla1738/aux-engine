@@ -64,6 +64,8 @@ pub enum H2Error {
     InvalidStatusValue,
     /// New stream identifier had the wrong parity for its initiator (RFC 9113 §5.1.1).
     InvalidStreamParity,
+    /// Server push is not enabled on this connection (RFC 9113 §6.6/§8.4).
+    PushPromiseForbidden,
 }
 
 impl fmt::Display for H2Error {
@@ -138,6 +140,7 @@ impl H2Frame {
             }
             FRAME_GOAWAY if self.payload.len() < 8 => Err(H2Error::Truncated),
             FRAME_PRIORITY_UPDATE if self.payload.len() < 4 => Err(H2Error::InvalidPriorityUpdate),
+            FRAME_PUSH_PROMISE if self.payload.len() < 4 => Err(H2Error::Truncated),
             _ => Ok(()),
         }
     }
@@ -224,11 +227,11 @@ struct StreamInfo {
 }
 
 impl StreamInfo {
-    fn new(initial: i32) -> Self {
+    fn new_with_remote(local_initial: i32, remote_initial: i32) -> Self {
         Self {
             state: StreamState::Idle,
-            local_window: initial,
-            remote_window: initial,
+            local_window: local_initial,
+            remote_window: remote_initial,
             received_final_headers: false,
         }
     }
@@ -383,6 +386,8 @@ pub struct H2Connection {
     pending_table_update: Vec<u8>,
     connection_local_window: i32,
     connection_remote_window: i32,
+    /// Peer's SETTINGS_INITIAL_WINDOW_SIZE for our sending direction.
+    peer_initial_window: i32,
     max_remote_frame_size: usize,
 }
 
@@ -407,6 +412,7 @@ impl H2Connection {
             pending_table_update: Vec::new(),
             connection_local_window: DEFAULT_INITIAL_WINDOW_SIZE,
             connection_remote_window: DEFAULT_INITIAL_WINDOW_SIZE,
+            peer_initial_window: DEFAULT_INITIAL_WINDOW_SIZE,
             max_remote_frame_size: MAX_FRAME_SIZE_DEFAULT as usize,
         };
         // Spec: RFC 9113 §6.5.2 — clients that do not process PUSH_PROMISE
@@ -494,10 +500,10 @@ impl H2Connection {
                 self.queue_frame(FRAME_CONTINUATION, end_headers, stream_id, chunk.to_vec());
             }
         }
-        let stream = self
-            .streams
-            .entry(stream_id)
-            .or_insert_with(|| StreamInfo::new(DEFAULT_INITIAL_WINDOW_SIZE));
+        let remote_initial = self.peer_initial_window;
+        let stream = self.streams.entry(stream_id).or_insert_with(|| {
+            StreamInfo::new_with_remote(DEFAULT_INITIAL_WINDOW_SIZE, remote_initial)
+        });
         stream.state = match (stream.state, end_stream) {
             (StreamState::Idle | StreamState::Open, true) => StreamState::HalfClosedLocal,
             (StreamState::Idle | StreamState::Open, false) => StreamState::Open,
@@ -544,7 +550,10 @@ impl H2Connection {
             return Err(H2Error::StreamClosed);
         }
         let len = i32::try_from(data.len()).map_err(|_| H2Error::FlowControlViolation)?;
-        if len > stream.remote_window || len > self.connection_remote_window {
+        // RFC 9113 §6.9.1: a zero-length DATA frame with END_STREAM may be sent
+        // even when no flow-control window space is available (including a
+        // negative stream window after a SETTINGS_INITIAL_WINDOW_SIZE change).
+        if len > 0 && (len > stream.remote_window || len > self.connection_remote_window) {
             return Err(H2Error::FlowControlViolation);
         }
         stream.remote_window -= len;
@@ -572,13 +581,26 @@ impl H2Connection {
         Ok(())
     }
 
-    pub fn send_priority_update(&mut self, stream_id: u32, priority: ExtensiblePriority) {
+    /// Sends a PRIORITY_UPDATE frame. RFC 9218 §7.2: the Prioritized Element ID
+    /// must be a valid client- or server-initiated stream (never zero).
+    ///
+    /// # Errors
+    /// Returns [`H2Error::InvalidPriorityUpdate`] for a zero or out-of-range id.
+    pub fn send_priority_update(
+        &mut self,
+        stream_id: u32,
+        priority: ExtensiblePriority,
+    ) -> Result<(), H2Error> {
+        if stream_id == 0 || stream_id & 0x8000_0000 != 0 {
+            return Err(H2Error::InvalidPriorityUpdate);
+        }
         let mut payload = Vec::new();
         payload.extend_from_slice(&stream_id.to_be_bytes());
         payload.extend_from_slice(priority.serialize().as_bytes());
         // RFC 9218 §5: PRIORITY_UPDATE is a connection-level frame sent on stream
         // zero; the prioritized stream ID lives in the payload, not the header.
         self.queue_frame(FRAME_PRIORITY_UPDATE, 0, 0, payload);
+        Ok(())
     }
 
     fn queue_frame(&mut self, frame_type: u8, flags: u8, stream_id: u32, payload: Vec<u8>) {
@@ -636,12 +658,11 @@ impl H2Connection {
             FRAME_CONTINUATION => self.process_continuation(&frame, events),
             FRAME_DATA => self.process_data(&frame, events),
             FRAME_RST_STREAM => {
-                // RFC 9113 §5.1 / §6.4: RST_STREAM transitions the stream to Closed so
-                // any subsequent DATA or HEADERS on the reset stream is rejected.
-                let stream = self
-                    .streams
-                    .entry(frame.stream_id)
-                    .or_insert_with(|| StreamInfo::new(DEFAULT_INITIAL_WINDOW_SIZE));
+                // RFC 9113 §6.4: RST_STREAM for an idle stream is a connection
+                // error of type PROTOCOL_ERROR.
+                let Some(stream) = self.streams.get_mut(&frame.stream_id) else {
+                    return Err(H2Error::UnknownStream);
+                };
                 stream.state = StreamState::Closed;
                 events.push(H2Event::StreamReset {
                     stream_id: frame.stream_id,
@@ -657,9 +678,30 @@ impl H2Connection {
                 });
                 Ok(())
             }
-            FRAME_WINDOW_UPDATE => self.process_window_update(&frame, events),
+            FRAME_WINDOW_UPDATE => {
+                if frame.stream_id != 0 && !self.streams.contains_key(&frame.stream_id) {
+                    // RFC 9113 §5.1/§6.9: WINDOW_UPDATE on an idle stream is a
+                    // connection error of type PROTOCOL_ERROR.
+                    return Err(H2Error::UnknownStream);
+                }
+                self.process_window_update(&frame, events)
+            }
             FRAME_PRIORITY_UPDATE => self.process_priority_update(&frame, events),
-            FRAME_PRIORITY | FRAME_PUSH_PROMISE => Ok(()),
+            FRAME_PRIORITY => {
+                // RFC 9113 §6.3 (retained from RFC 7540 §5.3.1): a stream cannot
+                // depend on itself.
+                let dependency = read_u32(&frame.payload, 0)? & 0x7FFF_FFFF;
+                if dependency == frame.stream_id {
+                    return Err(H2Error::InvalidPriority);
+                }
+                Ok(())
+            }
+            FRAME_PUSH_PROMISE => {
+                // This implementation never enables server push (clients send
+                // SETTINGS_ENABLE_PUSH=0), and clients cannot send PUSH_PROMISE
+                // (RFC 9113 §6.6/§8.4).
+                Err(H2Error::PushPromiseForbidden)
+            }
             _ => Ok(()),
         }
     }
@@ -688,23 +730,58 @@ impl H2Connection {
                 chunk.get(5).copied().unwrap_or_default(),
             ]);
             match id {
+                // SETTINGS_HEADER_TABLE_SIZE
                 0x1 => {
                     if value as usize != 4096 {
                         self.pending_table_update =
                             self.hpack_encoder.set_table_size(value as usize);
                     }
                 }
-                0x4 => {
-                    if value > i32::MAX as u32 {
+                // SETTINGS_ENABLE_PUSH: only 0 or 1; a server MUST NOT set 1
+                // and a client treats receipt of 1 as PROTOCOL_ERROR.
+                0x2 => {
+                    if value > 1 || (self.role == H2Role::Client && value == 1) {
                         return Err(H2Error::InvalidSettings);
                     }
                 }
-                0x6 => {
+                // SETTINGS_INITIAL_WINDOW_SIZE: > 2^31-1 is FLOW_CONTROL_ERROR;
+                // adjust existing streams by the difference (RFC 9113 §6.9.2).
+                0x4 => {
+                    if value > i32::MAX as u32 {
+                        return Err(H2Error::FlowControlViolation);
+                    }
+                    let new_initial =
+                        i32::try_from(value).map_err(|_| H2Error::FlowControlViolation)?;
+                    let delta = new_initial
+                        .checked_sub(self.peer_initial_window)
+                        .ok_or(H2Error::FlowControlViolation)?;
+                    if delta != 0 {
+                        for stream in self.streams.values_mut() {
+                            if matches!(
+                                stream.state,
+                                StreamState::Open | StreamState::HalfClosedRemote
+                            ) {
+                                stream.remote_window = stream
+                                    .remote_window
+                                    .checked_add(delta)
+                                    .ok_or(H2Error::FlowControlViolation)?;
+                            }
+                        }
+                        self.peer_initial_window = new_initial;
+                    }
+                }
+                // SETTINGS_MAX_FRAME_SIZE
+                0x5 => {
                     if !(16_384..=16_777_215).contains(&value) {
                         return Err(H2Error::InvalidSettings);
                     }
                     self.max_remote_frame_size = value as usize;
                 }
+                // SETTINGS_MAX_HEADER_LIST_SIZE is advisory; no frame-size effect.
+                0x6 => {}
+                // SETTINGS_ENABLE_CONNECT_PROTOCOL is boolean (RFC 8441 §3).
+                0x8 if value > 1 => return Err(H2Error::InvalidSettings),
+                0x8 => {}
                 _ => {}
             }
         }
@@ -745,6 +822,10 @@ impl H2Connection {
         }
         if priority {
             if payload.len() < 5 {
+                return Err(H2Error::InvalidPriority);
+            }
+            let dependency = read_u32(payload, 0)? & 0x7FFF_FFFF;
+            if dependency == frame.stream_id {
                 return Err(H2Error::InvalidPriority);
             }
             payload = payload.get(5..).ok_or(H2Error::InvalidPriority)?;
@@ -843,10 +924,10 @@ impl H2Connection {
         let is_informational = !trailers
             && self.receive_header_kind() == HeaderKind::Response
             && field_value(&fields, b":status").is_some_and(|s| s.first() == Some(&b'1'));
-        let stream = self
-            .streams
-            .entry(stream_id)
-            .or_insert_with(|| StreamInfo::new(DEFAULT_INITIAL_WINDOW_SIZE));
+        let remote_initial = self.peer_initial_window;
+        let stream = self.streams.entry(stream_id).or_insert_with(|| {
+            StreamInfo::new_with_remote(DEFAULT_INITIAL_WINDOW_SIZE, remote_initial)
+        });
         if !trailers && !is_informational {
             stream.received_final_headers = true;
         }
@@ -993,6 +1074,10 @@ impl H2Connection {
         events: &mut Vec<H2Event>,
     ) -> Result<(), H2Error> {
         let prioritized = read_u32(&frame.payload, 0)? & 0x7FFF_FFFF;
+        if prioritized == 0 {
+            // RFC 9218 §7.2: Prioritized Element ID 0 is PROTOCOL_ERROR.
+            return Err(H2Error::InvalidPriorityUpdate);
+        }
         let text = std::str::from_utf8(frame.payload.get(4..).unwrap_or_default())
             .map_err(|_| H2Error::InvalidPriorityUpdate)?;
         let priority = ExtensiblePriority::parse(text).ok_or(H2Error::InvalidPriorityUpdate)?;
@@ -1364,7 +1449,7 @@ mod tests {
         conn.send_priority_update(
             3,
             ExtensiblePriority::new(1, true).ok_or(H2Error::InvalidPriorityUpdate)?,
-        );
+        )?;
         let wire = conn.take_output();
         // Skip the client preface bytes.
         let frame_bytes = wire.get(CLIENT_PREFACE.len()..).ok_or(H2Error::Truncated)?;
@@ -1659,9 +1744,13 @@ mod tests {
                 bad.to_vec(),
             )];
             // Client stream 1 exists because it is locally initiated.
-            client
-                .streams
-                .insert(1, StreamInfo::new(DEFAULT_INITIAL_WINDOW_SIZE));
+            client.streams.insert(
+                1,
+                StreamInfo::new_with_remote(
+                    DEFAULT_INITIAL_WINDOW_SIZE,
+                    DEFAULT_INITIAL_WINDOW_SIZE,
+                ),
+            );
             let result = client.receive(&headers_frame(1, &fields).serialize());
             assert!(
                 matches!(result, Err(H2Error::InvalidStatusValue)),
@@ -1700,7 +1789,7 @@ mod tests {
         drop(client.take_output());
         // Peer advertises a small max frame size.
         let mut payload = Vec::new();
-        payload.extend(0x6u16.to_be_bytes()); // SETTINGS_MAX_FRAME_SIZE
+        payload.extend(0x5u16.to_be_bytes()); // SETTINGS_MAX_FRAME_SIZE
         payload.extend(16_384u32.to_be_bytes()); // the RFC 9113 §6.5.2 minimum legal value
         let settings = H2Frame {
             frame_type: FRAME_SETTINGS,
@@ -1709,9 +1798,10 @@ mod tests {
             payload,
         };
         drop(client.receive(&settings.serialize())?);
-        client
-            .streams
-            .insert(1, StreamInfo::new(DEFAULT_INITIAL_WINDOW_SIZE));
+        client.streams.insert(
+            1,
+            StreamInfo::new_with_remote(DEFAULT_INITIAL_WINDOW_SIZE, DEFAULT_INITIAL_WINDOW_SIZE),
+        );
         client.send_data(1, &vec![b'x'; 40_000], true)?;
         let bytes: Vec<u8> = client.take_output().into_iter().collect();
         // Decode frames: expect 3 — 16384, 16384, 7232 — END_STREAM only on last.
@@ -1898,6 +1988,218 @@ mod tests {
                 .any(|f| f.frame_type == FRAME_WINDOW_UPDATE && f.stream_id == sid),
             "must not emit stream-level WINDOW_UPDATE on closed/half-closed stream {sid}"
         );
+        Ok(())
+    }
+    #[test]
+    fn rst_stream_and_window_update_on_idle_streams_are_connection_errors() -> Result<(), H2Error> {
+        // RFC 9113 §6.4/§5.1: RST_STREAM on an idle stream is PROTOCOL_ERROR.
+        let mut client = H2Connection::new(H2Role::Client);
+        drop(client.take_output());
+        let settings = H2Frame::new(FRAME_SETTINGS, 0, 0, Vec::new())?;
+        drop(client.receive(&settings.serialize())?);
+        let rst = H2Frame::new(FRAME_RST_STREAM, 0, 1, 0u32.to_be_bytes().to_vec())?;
+        assert_eq!(
+            client.receive(&rst.serialize()),
+            Err(H2Error::UnknownStream)
+        );
+        // RFC 9113 §6.9/§5.1: stream WINDOW_UPDATE on an idle stream is a
+        // connection error; connection-level (stream 0) is always valid.
+        let window = H2Frame::new(FRAME_WINDOW_UPDATE, 0, 1, 1u32.to_be_bytes().to_vec())?;
+        assert_eq!(
+            client.receive(&window.serialize()),
+            Err(H2Error::UnknownStream)
+        );
+        let connection_window =
+            H2Frame::new(FRAME_WINDOW_UPDATE, 0, 0, 1u32.to_be_bytes().to_vec())?;
+        assert!(
+            client
+                .receive(&connection_window.serialize())?
+                .iter()
+                .any(|event| matches!(event, H2Event::WindowUpdate { stream_id: 0, .. }))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn push_promise_and_self_dependent_priorities_are_rejected() -> Result<(), H2Error> {
+        let mut server = server_after_preface()?;
+        // RFC 9113 §6.6: server must reject PUSH_PROMISE (peers cannot push).
+        let push = H2Frame::new(FRAME_PUSH_PROMISE, 0x4, 1, vec![0, 0, 0, 2])?;
+        assert_eq!(
+            server.receive(&push.serialize()),
+            Err(H2Error::PushPromiseForbidden)
+        );
+        // RFC 9113 §6.3: a PRIORITY frame cannot make a stream depend on itself.
+        let priority = H2Frame::new(FRAME_PRIORITY, 0, 1, 2u32.to_be_bytes().to_vec())?;
+        assert_eq!(
+            server.receive(&priority.serialize()),
+            Err(H2Error::InvalidPriority)
+        );
+        // Self-dependent HEADERS priority field (5-byte priority block).
+        let fields = request_headers("GET", "https", "example.com", "/", None);
+        let encoded = HpackEncoder::new(4096).encode(&fields);
+        let mut payload = 1u32.to_be_bytes().to_vec();
+        payload.push(0); // weight
+        payload.extend(encoded);
+        let headers = H2Frame::new(FRAME_HEADERS, 0x20 | 0x4, 1, payload)?;
+        assert_eq!(
+            server.receive(&headers.serialize()),
+            Err(H2Error::InvalidPriority)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn priority_update_rejects_stream_zero() -> Result<(), H2Error> {
+        let mut client = H2Connection::new(H2Role::Client);
+        drop(client.take_output());
+        let settings = H2Frame::new(FRAME_SETTINGS, 0, 0, Vec::new())?;
+        drop(client.receive(&settings.serialize())?);
+        let frame = H2Frame::new(FRAME_PRIORITY_UPDATE, 0, 0, 0u32.to_be_bytes().to_vec())?;
+        assert_eq!(
+            client.receive(&frame.serialize()),
+            Err(H2Error::InvalidPriorityUpdate)
+        );
+        let mut sender = H2Connection::new(H2Role::Client);
+        assert_eq!(
+            sender.send_priority_update(0, ExtensiblePriority::default()),
+            Err(H2Error::InvalidPriorityUpdate)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn settings_enable_push_validation_and_initial_window_adjustment() -> Result<(), H2Error> {
+        // Server ENABLE_PUSH=1 is PROTOCOL_ERROR for clients; >1 is invalid for both.
+        let mut client = H2Connection::new(H2Role::Client);
+        drop(client.take_output());
+        let mut payload = Vec::new();
+        payload.extend(0x2u16.to_be_bytes());
+        payload.extend(1u32.to_be_bytes());
+        let settings = H2Frame::new(FRAME_SETTINGS, 0, 0, payload)?;
+        assert_eq!(
+            client.receive(&settings.serialize()),
+            Err(H2Error::InvalidSettings)
+        );
+
+        let mut server = server_after_preface()?;
+        let mut payload = Vec::new();
+        payload.extend(0x2u16.to_be_bytes());
+        payload.extend(2u32.to_be_bytes());
+        let settings = H2Frame::new(FRAME_SETTINGS, 0, 0, payload)?;
+        assert_eq!(
+            server.receive(&settings.serialize()),
+            Err(H2Error::InvalidSettings)
+        );
+
+        // SETTINGS_INITIAL_WINDOW_SIZE adjusts existing stream windows by delta
+        // and new streams inherit the peer's initial value (RFC 9113 §6.9.2).
+        let mut client = H2Connection::new(H2Role::Client);
+        drop(client.take_output());
+        let sid = client.start_stream(
+            request_headers("POST", "https", "example.com", "/upload", None),
+            false,
+        )?;
+        drop(client.take_output());
+        // Peer lowers initial window to 1000 -> the untouched stream window
+        // becomes the new initial size (65535 + (1000 - 65535) = 1000).
+        let mut payload = Vec::new();
+        payload.extend(0x4u16.to_be_bytes());
+        payload.extend(1000u32.to_be_bytes());
+        let settings = H2Frame::new(FRAME_SETTINGS, 0, 0, payload)?;
+        drop(client.receive(&settings.serialize())?);
+        drop(client.take_output());
+        assert_eq!(
+            client.streams.get(&sid).map(|s| s.remote_window),
+            Some(1000)
+        );
+        let sid2 = client.start_stream(
+            request_headers("POST", "https", "example.com", "/upload2", None),
+            false,
+        )?;
+        assert_eq!(
+            client.streams.get(&sid2).map(|s| s.remote_window),
+            Some(1000)
+        );
+        // Setting above 2^31-1 is a FLOW_CONTROL_ERROR.
+        let mut payload = Vec::new();
+        payload.extend(0x4u16.to_be_bytes());
+        payload.extend(0x8000_0000u32.to_be_bytes());
+        let settings = H2Frame::new(FRAME_SETTINGS, 0, 0, payload)?;
+        assert_eq!(
+            client.receive(&settings.serialize()),
+            Err(H2Error::FlowControlViolation)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn max_header_list_size_is_advisory_and_max_frame_size_uses_id_five() -> Result<(), H2Error> {
+        let mut client = H2Connection::new(H2Role::Client);
+        drop(client.take_output());
+        // SETTINGS_MAX_HEADER_LIST_SIZE (0x6) does not change frame size and
+        // accepts any value, including values outside the frame-size range.
+        let mut payload = Vec::new();
+        payload.extend(0x6u16.to_be_bytes());
+        payload.extend(8192u32.to_be_bytes());
+        let settings = H2Frame::new(FRAME_SETTINGS, 0, 0, payload)?;
+        drop(client.receive(&settings.serialize())?);
+        assert_eq!(
+            client.max_remote_frame_size,
+            MAX_FRAME_SIZE_DEFAULT as usize
+        );
+        // SETTINGS_MAX_FRAME_SIZE (0x5) validates its legal range.
+        let mut invalid = Vec::new();
+        invalid.extend(0x5u16.to_be_bytes());
+        invalid.extend(16_383u32.to_be_bytes());
+        let bad = H2Frame::new(FRAME_SETTINGS, 0, 0, invalid)?;
+        assert_eq!(
+            client.receive(&bad.serialize()),
+            Err(H2Error::InvalidSettings)
+        );
+        let mut valid = Vec::new();
+        valid.extend(0x5u16.to_be_bytes());
+        valid.extend(20_000u32.to_be_bytes());
+        let good = H2Frame::new(FRAME_SETTINGS, 0, 0, valid)?;
+        drop(client.receive(&good.serialize())?);
+        assert_eq!(client.max_remote_frame_size, 20_000);
+        // ACK with a non-empty payload is a FRAME_SIZE_ERROR.
+        let bad_ack = H2Frame::new(FRAME_SETTINGS, 1, 0, vec![0; 6])?;
+        assert_eq!(
+            client.receive(&bad_ack.serialize()),
+            Err(H2Error::InvalidSettings)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn zero_length_data_with_end_stream_allowed_with_negative_window() -> Result<(), H2Error> {
+        let mut client = H2Connection::new(H2Role::Client);
+        drop(client.take_output());
+        let sid = client.start_stream(
+            request_headers("POST", "https", "example.com", "/x", None),
+            false,
+        )?;
+        drop(client.take_output());
+        // Send 100 bytes, then lower initial window to 0: the stream window
+        // becomes 65535 - 100 + (0 - 65535) = -100.
+        client.send_data(sid, &[b'x'; 100], false)?;
+        drop(client.take_output());
+        let mut payload = Vec::new();
+        payload.extend(0x4u16.to_be_bytes());
+        payload.extend(0u32.to_be_bytes());
+        let settings = H2Frame::new(FRAME_SETTINGS, 0, 0, payload)?;
+        drop(client.receive(&settings.serialize())?);
+        drop(client.take_output());
+        assert!(
+            client
+                .streams
+                .get(&sid)
+                .is_some_and(|s| s.remote_window < 0)
+        );
+        // Non-empty DATA must fail; empty END_STREAM is permitted (RFC 9113 §6.9.1).
+        assert!(client.send_data(sid, b"x", false).is_err());
+        client.send_data(sid, b"", true)?;
         Ok(())
     }
 }

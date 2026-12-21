@@ -483,13 +483,13 @@
   // Spec: `testharness.js` `EventWatcher`, `expose`d as a global. Tests wait for
   // an event sequence and assert on what arrived; the watcher turns a stray or
   // mistyped event into a step failure instead of a timeout.
-  function EventWatcher(test, watchedNode, eventTypes, timeoutPromise) {
+  function EventWatcher(testObject, watchedNode, eventTypes, timeoutPromise) {
     if (typeof eventTypes === "string") {
       eventTypes = [eventTypes];
     }
     var waitingFor = null;
     var recordedEvents = null;
-    var eventHandler = test.step_func(function (evt) {
+    var eventHandler = testObject.step_func(function (evt) {
       assert_true(!!waitingFor, "Not expecting event, but got " + evt.type + " event");
       assert_equals(
         evt.type,
@@ -524,7 +524,7 @@
         recordedEvents = [];
       }
       return new Promise(function (resolve, reject) {
-        var timeout = test.step_func(function () {
+        var timeout = testObject.step_func(function () {
           // A timeout that lands after the events arrived, or during a later
           // `wait_for`, is stale and ignored.
           if (!waitingFor || waitingFor.resolve !== resolve) {
@@ -547,12 +547,12 @@
       });
     };
     this.stop_watching = function () {
-      for (var index = 0; index < eventTypes.length; index++) {
-        watchedNode.removeEventListener(eventTypes[index], eventHandler, false);
+      for (var stop_index = 0; stop_index < eventTypes.length; stop_index++) {
+        watchedNode.removeEventListener(eventTypes[stop_index], eventHandler, false);
       }
     };
-    if (typeof test.add_cleanup === "function") {
-      test.add_cleanup(this.stop_watching);
+    if (typeof testObject.add_cleanup === "function") {
+      testObject.add_cleanup(this.stop_watching);
     }
     return this;
   }
@@ -2100,7 +2100,7 @@
     var list;
     try {
       list = document.querySelectorAll("iframe, object, embed");
-    } catch (error) {
+    } catch {
       return [];
     }
     return list;
@@ -2114,7 +2114,7 @@
       var view = null;
       try {
         view = element.contentWindow;
-      } catch (error) {
+      } catch {
         view = null;
       }
       if (!view) {
@@ -2133,7 +2133,7 @@
     }
     try {
       Object.defineProperty(view, "__wptFrame", { value: true });
-    } catch (error) {
+    } catch {
       return;
     }
     for (var index = 0; index < FRAME_INTRINSICS.length; index++) {
@@ -2141,7 +2141,7 @@
       if (typeof window[name] !== "undefined" && typeof view[name] === "undefined") {
         try {
           view[name] = window[name];
-        } catch (error) {
+        } catch {
           // A non-writable property keeps the engine's own value.
         }
       }
@@ -2163,7 +2163,7 @@
     };
     try {
       Object.defineProperty(view, "location", { value: location, configurable: true });
-    } catch (error) {
+    } catch {
       view.location = location;
     }
     // The child object is not an EventTarget in the engine, so its listeners are
@@ -2185,8 +2185,8 @@
         if (typeof view.onmessage === "function") {
           view.onmessage(event);
         }
-        for (var index = 0; index < listeners.length; index++) {
-          listeners[index].call(view, event);
+        for (var listener_index = 0; listener_index < listeners.length; listener_index++) {
+          listeners[listener_index].call(view, event);
         }
       }
       return true;
@@ -2205,7 +2205,7 @@
           value: typeof origin === "string" ? origin : "*"
         });
         Object.defineProperty(message, "source", { value: window });
-      } catch (error) {
+      } catch {
         // Keep the constructed event as-is.
       }
       window.setTimeout(function () {

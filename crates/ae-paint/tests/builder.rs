@@ -525,8 +525,9 @@ fn float_and_inline_block_paint_in_tree_preorder() -> TestResult {
     })?;
     let list = build_display_list(&tree, &map);
 
-    // Fragment order here is root block, line box, inline-block, float.
-    let expected: Vec<(usize, &Fragment)> = all
+    // Spec: CSS 2.2 Appendix E — block backgrounds (step 4), floats
+    // (step 5), then inline-level boxes (step 6).
+    let mut expected: Vec<(usize, &Fragment)> = all
         .iter()
         .enumerate()
         .filter(|(_, fragment)| {
@@ -537,6 +538,12 @@ fn float_and_inline_block_paint_in_tree_preorder() -> TestResult {
         })
         .map(|(index, fragment)| (index, *fragment))
         .collect();
+    expected.sort_by_key(|(_, fragment)| match fragment.kind {
+        FragmentKind::Block => 0u8,
+        FragmentKind::Float { .. } => 1,
+        FragmentKind::InlineBlock => 2,
+        _ => 3,
+    });
     assert_eq!(list.items.len(), expected.len());
     for (item, (index, fragment)) in list.items.iter().zip(&expected) {
         let index = u32::try_from(*index).map_err(|err| err.to_string())?;

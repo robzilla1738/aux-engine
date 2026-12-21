@@ -30,6 +30,7 @@ mod marker;
 mod math;
 mod multicol;
 pub mod ruby;
+mod shape;
 mod svg;
 mod svg_path;
 mod table;

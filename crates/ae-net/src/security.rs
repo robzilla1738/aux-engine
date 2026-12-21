@@ -72,14 +72,29 @@ impl SecurityOrigin {
     }
 
     /// Potentially trustworthy origin per Secure Contexts §3.2.
+    ///
+    /// Spec: Secure Contexts §3.2 (is origin potentially trustworthy?):
+    /// `https`/`wss`, `file`, localhost names, and loopback IP addresses in
+    /// `127.0.0.0/8` or `::1/128`.
     #[must_use]
     pub fn potentially_trustworthy(&self) -> bool {
-        self.scheme == "https"
-            || self.scheme == "wss"
-            || self.host == "localhost"
-            || self.host.ends_with(".localhost")
-            || self.host == "127.0.0.1"
-            || self.host == "::1"
+        if matches!(self.scheme.as_str(), "https" | "wss" | "file") {
+            return true;
+        }
+        let host = self.host.as_str();
+        if host == "localhost" || host.ends_with(".localhost") {
+            return true;
+        }
+        let unbracketed = host
+            .strip_prefix('[')
+            .and_then(|value| value.strip_suffix(']'))
+            .unwrap_or(host);
+        unbracketed
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|address| address.is_loopback())
+            || unbracketed
+                .parse::<std::net::Ipv6Addr>()
+                .is_ok_and(|address| address.is_loopback())
     }
 }
 
@@ -157,6 +172,34 @@ impl fmt::Display for HstsError {
 }
 impl std::error::Error for HstsError {}
 
+/// Parses an HSTS directive value: either a token or an RFC quoted-string
+/// (with quoted-pair unescaping). Spec: RFC 6797 §6.1.
+fn unquote_hsts_value(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Some(inner) = raw.strip_prefix('"') {
+        let inner = inner.strip_suffix('"')?;
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                out.push(chars.next()?);
+            } else if ch == '"' {
+                return None;
+            } else {
+                out.push(ch);
+            }
+        }
+        Some(out)
+    } else if raw.bytes().all(crate::headers::is_tchar) {
+        Some(raw.to_owned())
+    } else {
+        None
+    }
+}
+
 impl HstsStore {
     /// Parses `Strict-Transport-Security` per RFC 6797 §6.1 and records it.
     ///
@@ -168,15 +211,50 @@ impl HstsStore {
         value: &str,
         now_unix: u64,
     ) -> Result<(), HstsError> {
+        // Spec: RFC 6797 §6.1 — every directive may appear only once, directive
+        // names are case-insensitive tokens, values are tokens or quoted
+        // strings, and any non-conforming syntax invalidates the whole field.
         let mut max_age: Option<u64> = None;
         let mut include_subdomains = false;
-        for directive in value.split(';') {
-            let directive = directive.trim();
-            if let Some(v) = directive.to_ascii_lowercase().strip_prefix("max-age") {
-                let v = v.trim_start_matches(['=', ' ', '\t']);
-                max_age = Some(v.parse().map_err(|_| HstsError)?);
-            } else if directive.eq_ignore_ascii_case("includesubdomains") {
-                include_subdomains = true;
+        let mut seen = HashSet::new();
+        for raw in value.split(';') {
+            let directive = raw.trim();
+            if directive.is_empty() {
+                continue;
+            }
+            let (name, raw_value) = match directive.split_once('=') {
+                Some((name, value)) => (name.trim(), Some(value.trim())),
+                None => (directive, None),
+            };
+            if name.is_empty() || !name.bytes().all(crate::headers::is_tchar) {
+                return Err(HstsError);
+            }
+            let lower = name.to_ascii_lowercase();
+            if !seen.insert(lower.clone()) {
+                return Err(HstsError);
+            }
+            match lower.as_str() {
+                "max-age" => {
+                    let raw_value = raw_value.ok_or(HstsError)?;
+                    let unquoted = unquote_hsts_value(raw_value).ok_or(HstsError)?;
+                    if unquoted.is_empty() || !unquoted.bytes().all(|byte| byte.is_ascii_digit()) {
+                        return Err(HstsError);
+                    }
+                    max_age = Some(unquoted.parse().map_err(|_| HstsError)?);
+                }
+                "includesubdomains" => {
+                    if raw_value.is_some() {
+                        return Err(HstsError);
+                    }
+                    include_subdomains = true;
+                }
+                _ => {
+                    // Unrecognized directives are ignored, but their syntax must
+                    // still conform (RFC 6797 §6.1 requirement 4).
+                    if let Some(raw_value) = raw_value {
+                        let _ = unquote_hsts_value(raw_value).ok_or(HstsError)?;
+                    }
+                }
             }
         }
         let max_age = max_age.ok_or(HstsError)?;
@@ -334,28 +412,87 @@ pub fn method_requires_preflight(method: &str) -> bool {
     )
 }
 
+/// A Fetch §2.2.2 CORS-unsafe request-header byte: controls other than HTAB,
+/// DEL, and `"():<>?@[\]{}`.
+fn is_cors_unsafe_header_byte(byte: u8) -> bool {
+    (byte < 0x20 && byte != 0x09)
+        || matches!(
+            byte,
+            0x22 | 0x28
+                | 0x29
+                | 0x3A
+                | 0x3C
+                | 0x3F
+                | 0x40
+                | 0x5B
+                | 0x5C
+                | 0x5D
+                | 0x7B
+                | 0x7D
+                | 0x7F
+        )
+}
+
+/// Whether a single byte-range header value is a CORS-safelisted `range`
+/// value: `bytes=<first>-<last?>` with no suffix range (`bytes=-500`) and no
+/// multiple ranges. Spec: Fetch §2.2.2 `range` branch / HTTP §14.1.
+fn is_safelisted_byte_range(value: &str) -> bool {
+    let Some(spec) = value.strip_prefix("bytes=") else {
+        return false;
+    };
+    if spec.contains(',') {
+        return false;
+    }
+    let Some((first, last)) = spec.split_once('-') else {
+        return false;
+    };
+    if first.is_empty() || !first.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let Ok(first) = first.parse::<u64>() else {
+        return false;
+    };
+    if last.is_empty() {
+        return true;
+    }
+    if !last.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    last.parse::<u64>().is_ok_and(|last| last >= first)
+}
+
 /// Whether a header name/value is CORS-safelisted for requests.
-/// Spec: Fetch §5.1 — safelisted request-headers with value constraints.
+///
+/// Spec: Fetch §2.2.2 — safelisted request-headers: value at most 128 bytes,
+/// no CORS-unsafe request-header byte for `accept`/`content-type`,
+/// restricted byte set for `accept-language`/`content-language`, parsed MIME
+/// essence for `content-type`, and a single non-suffix byte range for `range`.
 #[must_use]
 pub fn is_cors_safelisted_header(name: &str, value: &str) -> bool {
+    if value.len() > 128 {
+        return false;
+    }
     let lower = name.to_ascii_lowercase();
     match lower.as_str() {
-        "accept" | "accept-language" | "content-language" => {
-            value.bytes().all(|b| matches!(b, 0x20..=0x7E) && b != 0x7F)
-        }
+        "accept" => !value.bytes().any(is_cors_unsafe_header_byte),
+        "accept-language" | "content-language" => value.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(byte, 0x20 | 0x2A | 0x2C | 0x2D | 0x2E | 0x3B | 0x3D)
+        }),
         "content-type" => {
-            let mime = value
-                .split(';')
-                .next()
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase();
+            if value.bytes().any(is_cors_unsafe_header_byte) {
+                return false;
+            }
+            let Some(mime) = crate::mime::MimeType::parse(value) else {
+                return false;
+            };
+            let essence = format!("{}/{}", mime.type_name, mime.subtype);
             matches!(
-                mime.as_str(),
+                essence.as_str(),
                 "application/x-www-form-urlencoded" | "multipart/form-data" | "text/plain"
             )
         }
-        "range" => value.starts_with("bytes=") && !value[6..].contains(','),
+        "range" => is_safelisted_byte_range(value),
         _ => false,
     }
 }
@@ -785,6 +922,23 @@ pub fn csp_path_matches(source_path: &str, url_path: &str) -> bool {
         .all(|(a, b)| percent_decode(a) == percent_decode(b))
 }
 
+/// Validates a CSP3 §2.3.1 `host-part`: ASCII host-char labels separated by
+/// dots with an optional single trailing dot. Bracketed IP literals are
+/// retained for the pre-existing IPv6 host-source support.
+fn is_valid_csp_host(host: &str) -> bool {
+    if host.starts_with('[') && host.ends_with(']') && host.len() > 2 {
+        return true;
+    }
+    let host = host.strip_suffix('.').unwrap_or(host);
+    !host.is_empty()
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+}
+
 /// Parses one directive value into a source list.
 /// Spec: CSP3 §4.2 — source list grammar.
 #[must_use]
@@ -798,13 +952,22 @@ pub fn parse_csp_source_list(value: &str) -> CspSourceList {
             "'unsafe-inline'" => list.unsafe_inline = true,
             "'unsafe-eval'" => list.unsafe_eval = true,
             _ => {
-                if let Some(nonce) = token
-                    .strip_prefix("'nonce-")
-                    .and_then(|n| n.strip_suffix('\''))
+                if lower.starts_with("'nonce-") && token.ends_with('\'') && token.len() > 8 {
+                    list.nonces
+                        .insert(token.get(7..token.len() - 1).unwrap_or_default().to_owned());
+                } else if (lower.starts_with("'sha256-")
+                    || lower.starts_with("'sha384-")
+                    || lower.starts_with("'sha512-"))
+                    && token.ends_with('\'')
+                    && token.len() > 9
                 {
-                    list.nonces.insert(nonce.to_owned());
-                } else if token.starts_with("'sha") && token.ends_with('\'') {
-                    list.hashes.insert(token.trim_matches('\'').to_owned());
+                    let inner = token.get(1..token.len() - 1).unwrap_or_default();
+                    if let Some((algorithm, digest)) = inner.split_once('-') {
+                        list.hashes
+                            .insert(format!("{}-{digest}", algorithm.to_ascii_lowercase()));
+                    }
+                } else if token.starts_with('\'') {
+                    // Unknown keyword-source or malformed quoted expression.
                 } else if let Some(scheme) = lower.strip_suffix(':')
                     && !scheme.is_empty()
                     && scheme.as_bytes()[0].is_ascii_alphabetic()
@@ -871,6 +1034,9 @@ pub fn parse_csp_source_list(value: &str) -> CspSourceList {
                         }
                         (false, hostpart.clone())
                     };
+                    if !any_host && !is_valid_csp_host(&host) {
+                        continue;
+                    }
                     // CSP3: a port that does not fit the numeric port range can
                     // never match any real URL — but it must NOT degrade into an
                     // absent port (which would match default-port URLs). Such a
@@ -940,6 +1106,35 @@ pub fn parse_csp(header: &str) -> ContentSecurityPolicy {
     policy
 }
 
+fn csp_effective_port(origin: &SecurityOrigin) -> Option<u16> {
+    origin.port.or(match origin.scheme.as_str() {
+        "http" | "ws" => Some(80),
+        "https" | "wss" => Some(443),
+        _ => None,
+    })
+}
+
+/// CSP3 §6.7.2.8 `'self'` matching: same origin, or same host with matching
+/// (or both default) ports and an allowed secure upgrade from http to
+/// https/wss (and http to ws).
+fn csp_self_matches(origin: &SecurityOrigin, target: &SecurityOrigin) -> bool {
+    if origin.same_origin(target) {
+        return true;
+    }
+    if target.scheme == "blob" || origin.host != target.host {
+        return false;
+    }
+    let ports_match = origin.port == target.port
+        || (origin.port.is_none() && target.port.is_none())
+        || csp_effective_port(origin) == csp_effective_port(target);
+    if !ports_match {
+        return false;
+    }
+    target.scheme == "https"
+        || target.scheme == "wss"
+        || (origin.scheme == "http" && matches!(target.scheme.as_str(), "http" | "ws"))
+}
+
 /// Whether a URL is allowed by a source list for a protected resource.
 ///
 /// Spec: CSP3 §6.7.2.8 — does url match source list. Scheme matching follows
@@ -952,10 +1147,9 @@ pub fn csp_source_allows(
     target: &SecurityOrigin,
     target_path: &str,
 ) -> bool {
-    if list.none {
-        return false;
-    }
-    if list.self_ && origin.same_origin(target) {
+    // Spec: CSP3 §6.7.2.7 — `'none'` has no effect when other source
+    // expressions are present (and the empty list matches nothing anyway).
+    if list.self_ && csp_self_matches(origin, target) {
         return true;
     }
     if list
@@ -982,17 +1176,38 @@ pub fn csp_source_allows(
     })
 }
 
-/// Effective directive resolution with `default-src` fallback.
-/// Spec: CSP3 §6.6.1 — fallback chain for fetch directives.
+/// The CSP3 §6.8.3 fetch directive fallback list. Non-fetch directives
+/// (`base-uri`, `form-action`, `frame-ancestors`, `sandbox`, reporting) have
+/// no fallback.
+fn csp_fetch_fallback_chain(directive: &str) -> &'static [&'static str] {
+    match directive {
+        "child-src" | "connect-src" | "font-src" | "img-src" | "manifest-src" | "media-src"
+        | "object-src" | "script-src" | "style-src" => &["default-src"],
+        "frame-src" => &["child-src", "default-src"],
+        "script-src-elem" | "script-src-attr" => &["script-src", "default-src"],
+        "style-src-elem" | "style-src-attr" => &["style-src", "default-src"],
+        "worker-src" => &["child-src", "script-src", "default-src"],
+        _ => &[],
+    }
+}
+
+/// Effective directive resolution with CSP3 §6.8.3 fetch fallback chains
+/// (for example `worker-src` -> `child-src` -> `script-src` -> `default-src`).
 #[must_use]
 pub fn csp_directive_for<'a>(
     policy: &'a ContentSecurityPolicy,
     directive: &str,
 ) -> Option<&'a CspSourceList> {
-    policy
-        .directives
-        .get(directive)
-        .or_else(|| policy.directives.get("default-src"))
+    let directive = directive.to_ascii_lowercase();
+    if let Some(list) = policy.directives.get(&directive) {
+        return Some(list);
+    }
+    for fallback in csp_fetch_fallback_chain(&directive) {
+        if let Some(list) = policy.directives.get(*fallback) {
+            return Some(list);
+        }
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -1427,5 +1642,181 @@ mod tests {
             Some("https://user@example.com/a")
         );
         Ok(())
+    }
+
+    #[test]
+    fn csp_none_with_other_sources_is_ignored() {
+        // CSP3 §6.7.2.7: 'none' has no effect when other source expressions exist.
+        let protected = origin("https", "app.example.com");
+        let cdn = origin("https", "cdn.example.com");
+        let list = parse_csp_source_list("'none' https://cdn.example.com");
+        assert!(csp_source_allows(&list, &protected, &cdn, "/x.js"));
+        let evil = origin("https", "evil.example");
+        assert!(!csp_source_allows(&list, &protected, &evil, "/x.js"));
+        let none_only = parse_csp_source_list("'none'");
+        assert!(!csp_source_allows(&none_only, &protected, &protected, "/"));
+        let empty = parse_csp_source_list("");
+        assert!(!csp_source_allows(&empty, &protected, &protected, "/"));
+    }
+
+    #[test]
+    fn csp_self_matches_secure_scheme_upgrades() {
+        // CSP3 §6.7.2.8 'self': http origin matches https/wss on the same host
+        // and default/matching port; https does not downgrade to http.
+        let http_page = origin("http", "app.example.com");
+        let https_same = origin("https", "app.example.com");
+        let http_same = origin("http", "app.example.com");
+        let wss_same = origin("wss", "app.example.com");
+        let list = parse_csp_source_list("'self'");
+        assert!(csp_source_allows(&list, &http_page, &https_same, "/a.js"));
+        assert!(csp_source_allows(&list, &http_page, &wss_same, "/ws"));
+        assert!(csp_source_allows(&list, &http_page, &http_same, "/a.js"));
+        let https_page = origin("https", "app.example.com");
+        assert!(!csp_source_allows(&list, &https_page, &http_same, "/a.js"));
+        // Non-default port mismatch does not match.
+        let other_port = SecurityOrigin::new("https", "app.example.com", Some(8443));
+        assert!(!csp_source_allows(&list, &http_page, &other_port, "/a.js"));
+        // blob:// does not match 'self'.
+        let blob = SecurityOrigin::new("blob", "app.example.com", None);
+        assert!(!csp_source_allows(&list, &https_page, &blob, "/"));
+    }
+
+    #[test]
+    fn csp_fetch_directive_fallback_chains() {
+        // CSP3 §6.8.3: worker-src -> child-src -> script-src -> default-src;
+        // base-uri/form-action/frame-ancestors do not fall back to default-src.
+        let policy = parse_csp(
+            "default-src 'none'; script-src 'self'; child-src https://workers.example; base-uri 'self'",
+        );
+        assert!(
+            csp_directive_for(&policy, "worker-src").is_some(),
+            "worker-src falls back through child-src"
+        );
+        let chain_policy = parse_csp("default-src 'none'; script-src 'self'");
+        assert!(csp_directive_for(&chain_policy, "worker-src").is_some());
+        let style_policy = parse_csp("style-src https://css.example; default-src 'none'");
+        let elem = csp_directive_for(&style_policy, "style-src-elem").cloned();
+        assert_eq!(elem, style_policy.directives.get("style-src").cloned());
+        let default_only = parse_csp("default-src 'self'");
+        assert!(csp_directive_for(&default_only, "base-uri").is_none());
+        assert!(csp_directive_for(&default_only, "form-action").is_none());
+        assert!(csp_directive_for(&default_only, "frame-ancestors").is_none());
+        assert!(csp_directive_for(&default_only, "img-src").is_some());
+        // Explicit base-uri resolves without default fallback.
+        let with_base = parse_csp("default-src 'none'; base-uri 'self'");
+        assert!(csp_directive_for(&with_base, "base-uri").is_some());
+    }
+
+    #[test]
+    fn csp_source_list_keywords_nonce_hash_and_host_validation() {
+        let protected = origin("https", "app.example.com");
+        let list = parse_csp_source_list(
+            "'NONE' 'Nonce-AbC123' 'SHA256-XYZ=' 'strict-dynamic' *.example.com https://cdn.example.com:8443/ok/",
+        );
+        // 'none' ignored because other expressions exist; nonce prefix is
+        // keyword-case-insensitive while value case is preserved.
+        assert!(list.nonces.contains("AbC123"));
+        assert!(list.hashes.contains("sha256-XYZ="));
+        assert_eq!(
+            list.hosts.len(),
+            2,
+            "unknown quoted keyword and invalid host skipped"
+        );
+        let sub = origin("https", "a.example.com");
+        let cdn = SecurityOrigin::new("https", "cdn.example.com", Some(8443));
+        let bad_host = origin("https", "bad example");
+        assert!(csp_source_allows(&list, &protected, &sub, "/"));
+        assert!(csp_source_allows(&list, &protected, &cdn, "/ok/x"));
+        assert!(!csp_source_allows(&list, &protected, &bad_host, "/"));
+    }
+
+    #[test]
+    fn cors_safelisted_header_constraints() {
+        // Fetch §2.2.2
+        assert!(is_cors_safelisted_header(
+            "Accept",
+            "text/html,application/xhtml+xml"
+        ));
+        assert!(!is_cors_safelisted_header("Accept", "text/html\u{7f}"));
+        assert!(!is_cors_safelisted_header("Accept", "a:b"));
+        assert!(!is_cors_safelisted_header("Accept", &"a".repeat(129)));
+        assert!(is_cors_safelisted_header(
+            "Accept-Language",
+            "en-US,en;q=0.9"
+        ));
+        assert!(!is_cors_safelisted_header("Accept-Language", "en/US"));
+        assert!(!is_cors_safelisted_header("Accept-Language", "en\u{27e9}"));
+        assert!(is_cors_safelisted_header(
+            "Content-Type",
+            "text/plain; charset=utf-8"
+        ));
+        assert!(is_cors_safelisted_header(
+            "Content-Type",
+            "multipart/form-data; boundary=x"
+        ));
+        assert!(!is_cors_safelisted_header(
+            "Content-Type",
+            "application/json"
+        ));
+        assert!(!is_cors_safelisted_header(
+            "Content-Type",
+            "text/plain; evil()"
+        ));
+        assert!(is_cors_safelisted_header("Range", "bytes=0-"));
+        assert!(is_cors_safelisted_header("Range", "bytes=0-9"));
+        assert!(!is_cors_safelisted_header("Range", "bytes=-500"));
+        assert!(!is_cors_safelisted_header("Range", "bytes=0-1,3-4"));
+        assert!(!is_cors_safelisted_header("Range", "bytes=5-1"));
+        assert!(!is_cors_safelisted_header("X-Other", "1"));
+    }
+
+    #[test]
+    fn hsts_header_parsing_rejects_duplicates_and_bad_syntax() -> Result<(), HstsError> {
+        let mut hsts = HstsStore::default();
+        // RFC 6797 §6.1.2: quoted max-age values are legal.
+        hsts.process_header("example.com", "max-age=\"3600\"; includeSubDomains", 1000)?;
+        assert!(hsts.is_hsts_host("sub.example.com", 1001));
+        // Duplicate directive invalidates the field and leaves the old policy.
+        assert!(
+            hsts.process_header("example.com", "max-age=0; max-age=0", 1001)
+                .is_err()
+        );
+        assert!(hsts.is_hsts_host("example.com", 1002));
+        // Malformed value and valued valueless directive are rejected.
+        assert!(
+            hsts.process_header("example.com", "max-age=12x", 1001)
+                .is_err()
+        );
+        assert!(
+            hsts.process_header("example.com", "max-age===3600", 1001)
+                .is_err()
+        );
+        assert!(
+            hsts.process_header("example.com", "max-age=3600; includeSubDomains=1", 1001)
+                .is_err()
+        );
+        // Unknown directives are ignored when syntactically valid.
+        hsts.process_header("example.com", "max-age=7200; preload", 2000)?;
+        assert!(hsts.is_hsts_host("example.com", 2001));
+        // max-age=0 removes the host even with includeSubDomains.
+        hsts.process_header("example.com", "max-age=0; includeSubDomains", 3000)?;
+        assert!(!hsts.is_hsts_host("example.com", 3001));
+        Ok(())
+    }
+
+    #[test]
+    fn potentially_trustworthy_covers_loopback_and_file_origins() {
+        assert!(origin("https", "example.com").potentially_trustworthy());
+        assert!(origin("wss", "example.com").potentially_trustworthy());
+        assert!(origin("file", "").potentially_trustworthy());
+        assert!(origin("http", "localhost").potentially_trustworthy());
+        assert!(origin("http", "app.localhost").potentially_trustworthy());
+        assert!(origin("http", "127.0.0.1").potentially_trustworthy());
+        assert!(origin("http", "127.12.34.56").potentially_trustworthy());
+        assert!(origin("http", "[::1]").potentially_trustworthy());
+        assert!(origin("http", "::1").potentially_trustworthy());
+        assert!(!origin("http", "example.com").potentially_trustworthy());
+        assert!(!origin("http", "128.0.0.1").potentially_trustworthy());
+        assert!(!origin("http", "localhost.evil").potentially_trustworthy());
     }
 }

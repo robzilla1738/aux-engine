@@ -515,6 +515,40 @@ impl<'gc> Interp<'gc> {
         self.dom_wrap(handle)
     }
 
+    /// `new ProcessingInstruction(target, data = "")` (WHATWG DOM §4.15).
+    ///
+    /// Spec: WHATWG DOM §4.15 constructor: create a `ProcessingInstruction`
+    /// node whose target and data are the arguments and whose node document is
+    /// the current global object's associated document. A missing or
+    /// `undefined` data argument takes the IDL default of the empty string.
+    pub(crate) fn dom_pi_constructor(
+        &mut self,
+        target: Val<'gc>,
+        data: Val<'gc>,
+        new_target: Val<'gc>,
+        construct: bool,
+        arg_count: usize,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if !construct {
+            return Err(self.type_error("Constructor ProcessingInstruction requires 'new'"));
+        }
+        if arg_count == 0 {
+            return Err(self.type_error("1 argument required, but only 0 present"));
+        }
+        let target = self.to_string(target)?;
+        let data = if arg_count < 2 || self.is_undefined(data) {
+            String::new()
+        } else {
+            self.to_string(data)?
+        };
+        let document = self.dom_primary_document_handle()?;
+        let handle = self.dom_host_call(|host| {
+            host.create_processing_instruction_in(document, &target, &data)
+        })?;
+        let node = self.dom_wrap(handle)?;
+        crate::native::apply_new_target(self, node, new_target)
+    }
+
     /// `ProcessingInstruction.target` (WHATWG DOM §4.15).
     pub(crate) fn dom_pi_target(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let handle = self.dom_handle(this)?;
@@ -1552,6 +1586,70 @@ impl<'gc> Interp<'gc> {
             .dom_host_call(|host| host.first_child(handle))?
             .is_some();
         Ok(Val::bool(has_children))
+    }
+
+    /// `ParentNode.moveBefore(node, child)` (WHATWG DOM §4.2.5).
+    ///
+    /// The receiver must be a `ParentNode` (document, element, or fragment),
+    /// both arguments are required, and `child` is nullable. The node is
+    /// detached from its current parent, adopted into the receiver's document,
+    /// and inserted before `child` (or appended when `child` is null).
+    pub(crate) fn dom_move_before(
+        &mut self,
+        this: Val<'gc>,
+        node: Val<'gc>,
+        child: Val<'gc>,
+        arg_count: usize,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if arg_count < 2 {
+            return Err(self.type_error("2 arguments required, but only 1 present"));
+        }
+        let parent = self.dom_parent_node_handle(this)?;
+        self.dom_reject_attribute_child(node)?;
+        let mut node = self.dom_node_argument(node)?;
+        let child = self.dom_nullable_node_argument(child)?;
+        if child == Some(node) {
+            return Ok(Val::undef());
+        }
+        if self.dom_host_call(|host| host.parent(node))?.is_some() {
+            self.dom_pre_remove_node(node)?;
+        }
+        node = self.dom_adopt_into_parent(parent, node)?;
+        self.dom_host_call(|host| host.insert_before(parent, node, child))?;
+        Ok(Val::undef())
+    }
+
+    /// `DocumentOrShadowRoot.customElementRegistry` and
+    /// `Element.customElementRegistry` (WHATWG DOM §4.6/§4.8).
+    ///
+    /// A document or shadow root resolves to the realm's single
+    /// `CustomElementRegistry`; an element with no scoped registry answers
+    /// `null` (scoped registries are not implemented in this tier).
+    pub(crate) fn dom_custom_element_registry(
+        &mut self,
+        this: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let handle = self.dom_handle(this)?;
+        let node_type = self.dom_host_call(|host| host.node_type(handle))?;
+        match node_type {
+            NODE_TYPE_DOCUMENT => {
+                let window = self.window_object()?;
+                self.get_str(window, "customElements")
+            }
+            NODE_TYPE_FRAGMENT => {
+                if self
+                    .dom_host_call(|host| host.shadow_root_info(handle))?
+                    .is_some()
+                {
+                    let window = self.window_object()?;
+                    self.get_str(window, "customElements")
+                } else {
+                    Err(self.type_error("Illegal invocation"))
+                }
+            }
+            NODE_TYPE_ELEMENT => Ok(Val::null()),
+            _ => Err(self.type_error("Illegal invocation")),
+        }
     }
 
     pub(crate) fn dom_append(
@@ -4220,7 +4318,7 @@ impl<'gc> Interp<'gc> {
         Ok(Val::bool(true))
     }
 
-    /// `DOMImplementation.createDocumentType(name, publicId = "", systemId = "")`.
+    /// `DOMImplementation.createDocumentType(name, publicId, systemId)`.
     pub(crate) fn dom_implementation_create_document_type(
         &mut self,
         this: Val<'gc>,
@@ -4724,6 +4822,201 @@ impl<'gc> Interp<'gc> {
         match self.dom_exception_value(name, message) {
             Ok(value) => Fail::Throw(value),
             Err(fail) => fail,
+        }
+    }
+}
+
+impl<'gc> Interp<'gc> {
+    /// The Web IDL metadata carried by a reflected attribute accessor function.
+    fn dom_reflect_metadata(&mut self, callee: Val<'gc>) -> Result<(String, u32, f64), Fail<'gc>> {
+        let Some(cell) = callee.cell else {
+            return Err(host("reflected attribute accessor lost its metadata"));
+        };
+        let cell = self.scope.get(cell).map_err(fail_gc)?;
+        Ok((cell.text.clone(), cell.primitive_id, cell.number))
+    }
+
+    /// Reads the receiver element for a reflected property, applying the Web
+    /// IDL brand check: a prototype or wrong object is `TypeError`.
+    fn dom_reflect_element(&mut self, this: Val<'gc>) -> Result<u64, Fail<'gc>> {
+        self.dom_element_handle(this)
+    }
+
+    /// `Element` content-attribute reflection getter (WHATWG HTML §2.6.5).
+    ///
+    /// The accessor function's hidden metadata selects the attribute or state
+    /// slot; every kind brand-checks the element receiver first.
+    pub(crate) fn dom_reflect_get(
+        &mut self,
+        callee: Val<'gc>,
+        this: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let (name, kind, default) = self.dom_reflect_metadata(callee)?;
+        let element = self.dom_reflect_element(this)?;
+        use crate::native::{
+            REFLECT_BOOL, REFLECT_CONST_BOOL, REFLECT_CONST_NUMBER, REFLECT_NULLABLE_STRING,
+            REFLECT_NUMBER, REFLECT_READONLY_ATTR_STRING, REFLECT_STATE_ATTR_BOOL,
+            REFLECT_STATE_BOOL, REFLECT_STATE_NUMBER, REFLECT_STATE_OBJECT, REFLECT_STRING,
+            REFLECT_TEXT,
+        };
+        match kind {
+            REFLECT_STRING => {
+                match self.dom_host_call(|host| host.get_attribute(element, &name))? {
+                    Some(value) => self.new_string(&value),
+                    None => self.new_string(""),
+                }
+            }
+            REFLECT_READONLY_ATTR_STRING => {
+                match self.dom_host_call(|host| host.get_attribute(element, &name))? {
+                    Some(value) => self.new_string(&value),
+                    None => self.new_string(""),
+                }
+            }
+            REFLECT_NULLABLE_STRING => {
+                match self.dom_host_call(|host| host.get_attribute(element, &name))? {
+                    Some(value) => self.new_string(&value),
+                    None => Ok(Val::null()),
+                }
+            }
+            REFLECT_BOOL => {
+                let present = self
+                    .dom_host_call(|host| host.get_attribute(element, &name))?
+                    .is_some();
+                Ok(Val::bool(present))
+            }
+            REFLECT_NUMBER => {
+                let value = self.dom_host_call(|host| host.get_attribute(element, &name))?;
+                let parsed = value
+                    .as_deref()
+                    .and_then(|text| text.trim().parse::<f64>().ok())
+                    .filter(|n| n.is_finite())
+                    .map_or(default, f64::trunc);
+                Ok(Val::number(parsed))
+            }
+            REFLECT_TEXT => self.dom_text_content(this),
+            REFLECT_STATE_BOOL => {
+                let stored = self.get_str(this, &name)?;
+                if self.is_undefined(stored) {
+                    Ok(Val::bool(default != 0.0))
+                } else {
+                    Ok(Val::bool(self.to_boolean(stored)?))
+                }
+            }
+            REFLECT_STATE_ATTR_BOOL => {
+                let (key, attr) = name.split_once('|').unwrap_or((name.as_str(), ""));
+                let stored = self.get_str(this, key)?;
+                if self.is_undefined(stored) {
+                    let present = self
+                        .dom_host_call(|host| host.get_attribute(element, attr))?
+                        .is_some();
+                    Ok(Val::bool(present))
+                } else {
+                    Ok(Val::bool(self.to_boolean(stored)?))
+                }
+            }
+            REFLECT_STATE_NUMBER => {
+                let stored = self.get_str(this, &name)?;
+                if self.is_undefined(stored) {
+                    Ok(Val::number(default))
+                } else {
+                    Ok(Val::number(self.to_number(stored)?))
+                }
+            }
+            REFLECT_STATE_OBJECT => {
+                let stored = self.get_str(this, &name)?;
+                if self.is_undefined(stored) {
+                    Ok(Val::null())
+                } else {
+                    Ok(stored)
+                }
+            }
+            REFLECT_CONST_BOOL => Ok(Val::bool(default != 0.0)),
+            REFLECT_CONST_NUMBER => Ok(Val::number(default)),
+            _ => Err(host("unknown reflected attribute kind")),
+        }
+    }
+
+    /// `Element` content-attribute reflection setter (WHATWG HTML §2.6.5).
+    pub(crate) fn dom_reflect_set(
+        &mut self,
+        callee: Val<'gc>,
+        this: Val<'gc>,
+        value: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let (name, kind, _default) = self.dom_reflect_metadata(callee)?;
+        let _element = self.dom_reflect_element(this)?;
+        use crate::native::{
+            REFLECT_BOOL, REFLECT_NULLABLE_STRING, REFLECT_NUMBER, REFLECT_STATE_ATTR_BOOL,
+            REFLECT_STATE_BOOL, REFLECT_STATE_NUMBER, REFLECT_STATE_OBJECT, REFLECT_STRING,
+            REFLECT_TEXT,
+        };
+        match kind {
+            REFLECT_STRING | REFLECT_NULLABLE_STRING => {
+                if kind == REFLECT_NULLABLE_STRING
+                    && (self.is_null(value) || self.is_undefined(value))
+                {
+                    let attr = self.new_string(&name)?;
+                    self.dom_remove_attribute_observed(this, attr)?;
+                } else {
+                    let text = self.to_string(value)?;
+                    let attr = self.new_string(&name)?;
+                    let text_value = self.new_string(&text)?;
+                    self.dom_set_attribute_observed(this, attr, text_value)?;
+                }
+                Ok(Val::undef())
+            }
+            REFLECT_BOOL => {
+                let attr = self.new_string(&name)?;
+                if self.to_boolean(value)? {
+                    let empty = self.new_string("")?;
+                    self.dom_set_attribute_observed(this, attr, empty)?;
+                } else {
+                    self.dom_remove_attribute_observed(this, attr)?;
+                }
+                Ok(Val::undef())
+            }
+            REFLECT_NUMBER => {
+                let number = self.to_number(value)?;
+                let integer = if number.is_finite() {
+                    number.trunc()
+                } else {
+                    0.0
+                };
+                let attr = self.new_string(&name)?;
+                let text = self.new_string(&format!("{integer}"))?;
+                self.dom_set_attribute_observed(this, attr, text)?;
+                Ok(Val::undef())
+            }
+            REFLECT_TEXT => self.dom_set_text_content(this, value),
+            REFLECT_STATE_BOOL => {
+                let flag = self.to_boolean(value)?;
+                self.set_str(this, &name, Val::bool(flag), true)?;
+                Ok(Val::undef())
+            }
+            REFLECT_STATE_ATTR_BOOL => {
+                let key = name.split_once('|').map_or(name.as_str(), |(key, _)| key);
+                let flag = self.to_boolean(value)?;
+                self.set_str(this, key, Val::bool(flag), true)?;
+                Ok(Val::undef())
+            }
+            REFLECT_STATE_NUMBER => {
+                let number = self.to_number(value)?;
+                let accepted = match name.as_str() {
+                    "__aeMediaTime" => number.is_finite() && number >= 0.0,
+                    "__aeMediaVol" => number.is_finite() && (0.0..=1.0).contains(&number),
+                    "__aeMediaRate" | "__aeMediaDefaultRate" => number.is_finite(),
+                    _ => number.is_finite(),
+                };
+                if accepted {
+                    self.set_str(this, &name, Val::number(number), true)?;
+                }
+                Ok(Val::undef())
+            }
+            REFLECT_STATE_OBJECT => {
+                self.set_str(this, &name, value, true)?;
+                Ok(Val::undef())
+            }
+            _ => Err(host("reflected attribute is read-only")),
         }
     }
 }

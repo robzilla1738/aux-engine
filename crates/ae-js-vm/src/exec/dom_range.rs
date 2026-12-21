@@ -133,6 +133,79 @@ impl<'gc> Interp<'gc> {
         self.dom_wrap(node)
     }
 
+    /// `AbstractRange.startOffset` dispatch over live and static ranges.
+    pub(crate) fn dom_abstract_range_start_offset(
+        &mut self,
+        this: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if self.dom_abstract_range_kind(this)? {
+            self.dom_range_start_offset(this)
+        } else {
+            self.dom_static_range_start_offset(this)
+        }
+    }
+
+    /// `AbstractRange.endOffset` dispatch over live and static ranges.
+    pub(crate) fn dom_abstract_range_end_offset(
+        &mut self,
+        this: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if self.dom_abstract_range_kind(this)? {
+            self.dom_range_end_offset(this)
+        } else {
+            self.dom_static_range_end_offset(this)
+        }
+    }
+
+    /// `AbstractRange.collapsed` dispatch over live and static ranges.
+    pub(crate) fn dom_abstract_range_collapsed(
+        &mut self,
+        this: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if self.dom_abstract_range_kind(this)? {
+            self.dom_range_collapsed(this)
+        } else {
+            self.dom_static_range_collapsed(this)
+        }
+    }
+
+    /// `NodeRange.startContainer` dispatch.
+    pub(crate) fn dom_node_range_start_container(
+        &mut self,
+        this: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if self.dom_abstract_range_kind(this)? {
+            self.dom_range_start_container(this)
+        } else {
+            self.dom_static_range_start_container(this)
+        }
+    }
+
+    /// `NodeRange.endContainer` dispatch.
+    pub(crate) fn dom_node_range_end_container(
+        &mut self,
+        this: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if self.dom_abstract_range_kind(this)? {
+            self.dom_range_end_container(this)
+        } else {
+            self.dom_static_range_end_container(this)
+        }
+    }
+
+    /// Classifies an `AbstractRange` receiver: `true` for a live `Range`,
+    /// `false` for a `StaticRange`; any other value is an illegal invocation.
+    fn dom_abstract_range_kind(&mut self, this: Val<'gc>) -> Result<bool, Fail<'gc>> {
+        let Some(cell) = this.cell else {
+            return Err(self.type_error("Illegal invocation"));
+        };
+        match self.kind(cell)? {
+            KIND_DOM_RANGE => Ok(true),
+            KIND_DOM_STATIC_RANGE => Ok(false),
+            _ => Err(self.type_error("Illegal invocation")),
+        }
+    }
+
     /// `Range.startOffset` (WHATWG DOM §5.3).
     pub(crate) fn dom_range_start_offset(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         if self.dom_range_is_attr_rooted(this)? {

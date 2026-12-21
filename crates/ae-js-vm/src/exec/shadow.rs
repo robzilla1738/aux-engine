@@ -174,8 +174,23 @@ impl<'gc> Interp<'gc> {
                 &["named", "manual"],
             )?
             .unwrap_or_else(|| "named".to_owned());
+        let serializable = match self.dom_shadow_member(dictionary, "serializable")? {
+            Some(value) => self.to_boolean(value)?,
+            None => false,
+        };
+        let clonable = match self.dom_shadow_member(dictionary, "clonable")? {
+            Some(value) => self.to_boolean(value)?,
+            None => false,
+        };
         let root = self.dom_host_call(|host| {
-            host.attach_shadow(element, &mode, delegates_focus, &slot_assignment)
+            host.attach_shadow(
+                element,
+                &mode,
+                delegates_focus,
+                &slot_assignment,
+                serializable,
+                clonable,
+            )
         })?;
         self.dom_shadow_wrap(root)
     }
@@ -251,6 +266,49 @@ impl<'gc> Interp<'gc> {
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let (_, info) = self.dom_shadow_receiver(this)?;
         self.new_string(&info.slot_assignment)
+    }
+
+    /// `Element.assignedSlot` / `Text.assignedSlot` (WHATWG DOM §4.2.2).
+    pub(crate) fn dom_assigned_slot(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let Some(cell) = this.cell else {
+            return Err(self.type_error("Illegal invocation"));
+        };
+        if self.kind(cell)? != KIND_DOM_NODE {
+            return Err(self.type_error("Illegal invocation"));
+        }
+        let handle = self.dom_shadow_cell_handle(cell)?;
+        let kind = self.dom_host_call(|host| host.node_type(handle))?;
+        if !matches!(kind, 1 | 3 | 4) {
+            return Err(self.type_error("Illegal invocation"));
+        }
+        match self.dom_host_call(|host| host.assigned_slot_node(handle))? {
+            Some(slot) => self.dom_wrap(slot),
+            None => Ok(Val::null()),
+        }
+    }
+
+    /// `ShadowRoot.delegatesFocus` (WHATWG DOM §4.8).
+    pub(crate) fn dom_shadow_delegates_focus(
+        &mut self,
+        this: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let (_, info) = self.dom_shadow_receiver(this)?;
+        Ok(Val::bool(info.delegates_focus))
+    }
+
+    /// `ShadowRoot.serializable` (WHATWG DOM §4.8).
+    pub(crate) fn dom_shadow_serializable(
+        &mut self,
+        this: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let (_, info) = self.dom_shadow_receiver(this)?;
+        Ok(Val::bool(info.serializable))
+    }
+
+    /// `ShadowRoot.clonable` (WHATWG DOM §4.8).
+    pub(crate) fn dom_shadow_clonable(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let (_, info) = self.dom_shadow_receiver(this)?;
+        Ok(Val::bool(info.clonable))
     }
 
     /// `ShadowRoot.innerHTML` getter.

@@ -525,6 +525,10 @@ pub enum WritingMode {
     VerticalRl,
     /// `vertical-lr`.
     VerticalLr,
+    /// `sideways-rl`.
+    SidewaysRl,
+    /// `sideways-lr`.
+    SidewaysLr,
 }
 
 impl WritingMode {
@@ -535,6 +539,8 @@ impl WritingMode {
             "horizontal-tb" => Self::HorizontalTb,
             "vertical-rl" => Self::VerticalRl,
             "vertical-lr" => Self::VerticalLr,
+            "sideways-rl" => Self::SidewaysRl,
+            "sideways-lr" => Self::SidewaysLr,
             _ => return None,
         })
     }
@@ -542,7 +548,10 @@ impl WritingMode {
     /// Whether this is a vertical writing mode.
     #[must_use]
     pub const fn is_vertical(self) -> bool {
-        matches!(self, Self::VerticalRl | Self::VerticalLr)
+        matches!(
+            self,
+            Self::VerticalRl | Self::VerticalLr | Self::SidewaysRl | Self::SidewaysLr
+        )
     }
 
     /// The block axis.
@@ -550,7 +559,9 @@ impl WritingMode {
     pub const fn block_axis(self) -> Axis {
         match self {
             Self::HorizontalTb => Axis::Vertical,
-            Self::VerticalRl | Self::VerticalLr => Axis::Horizontal,
+            Self::VerticalRl | Self::VerticalLr | Self::SidewaysRl | Self::SidewaysLr => {
+                Axis::Horizontal
+            }
         }
     }
 
@@ -559,7 +570,9 @@ impl WritingMode {
     pub const fn inline_axis(self) -> Axis {
         match self {
             Self::HorizontalTb => Axis::Horizontal,
-            Self::VerticalRl | Self::VerticalLr => Axis::Vertical,
+            Self::VerticalRl | Self::VerticalLr | Self::SidewaysRl | Self::SidewaysLr => {
+                Axis::Vertical
+            }
         }
     }
 
@@ -568,19 +581,25 @@ impl WritingMode {
     pub const fn block_start_side(self) -> PhysicalSide {
         match self {
             Self::HorizontalTb => PhysicalSide::Top,
-            Self::VerticalRl => PhysicalSide::Right,
-            Self::VerticalLr => PhysicalSide::Left,
+            Self::VerticalRl | Self::SidewaysRl => PhysicalSide::Right,
+            Self::VerticalLr | Self::SidewaysLr => PhysicalSide::Left,
         }
     }
 
     /// The inline-start side for this writing mode and base direction.
     #[must_use]
     pub const fn inline_start_side(self, direction: Direction) -> PhysicalSide {
-        match (self.is_vertical(), direction) {
-            (false, Direction::Ltr) => PhysicalSide::Left,
-            (false, Direction::Rtl) => PhysicalSide::Right,
-            (true, Direction::Ltr) => PhysicalSide::Top,
-            (true, Direction::Rtl) => PhysicalSide::Bottom,
+        match self {
+            Self::HorizontalTb => match direction {
+                Direction::Ltr => PhysicalSide::Left,
+                Direction::Rtl => PhysicalSide::Right,
+            },
+            Self::VerticalRl | Self::VerticalLr => match direction {
+                Direction::Ltr => PhysicalSide::Top,
+                Direction::Rtl => PhysicalSide::Bottom,
+            },
+            Self::SidewaysRl => PhysicalSide::Top,
+            Self::SidewaysLr => PhysicalSide::Bottom,
         }
     }
 }
@@ -1675,7 +1694,14 @@ mod tests {
         );
         assert_eq!(InsetProperty::InlineEnd.name(), "inset-inline-end");
         assert_eq!(InsetProperty::parse("width"), None);
-        assert_eq!(WritingMode::parse_keyword("sideways-rl"), None);
+        assert_eq!(
+            WritingMode::parse_keyword("sideways-rl"),
+            Some(WritingMode::SidewaysRl)
+        );
+        assert_eq!(
+            WritingMode::parse_keyword("sideways-lr"),
+            Some(WritingMode::SidewaysLr)
+        );
         assert_eq!(Direction::parse_keyword("auto"), None);
 
         // Defaults are the initial `horizontal-tb` / `ltr` values.

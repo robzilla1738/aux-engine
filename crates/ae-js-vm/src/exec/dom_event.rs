@@ -391,12 +391,13 @@ impl<'gc> Interp<'gc> {
         if getter.cell.is_none() {
             return Err(host("Event prototype lost the isTrusted getter"));
         }
-        self.def_accessor(
+        self.def_accessor_with_configurable(
             event,
             &PKey::Str("isTrusted".to_owned()),
             Some(getter),
             None,
             true,
+            false,
         )
     }
 
@@ -2882,6 +2883,7 @@ impl<'gc> Interp<'gc> {
             Val::null()
         };
         let detail = self.dom_ui_number(dictionary, "detail", 0.0)?;
+        let which = self.dom_ui_number(dictionary, "which", 0.0)?;
         let (cell, event) = self.dom_ui_alloc(
             &type_name,
             bubbles,
@@ -2891,6 +2893,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.dom_ui_store(cell, H_VIEW, view)?;
         self.dom_ui_store(cell, H_DETAIL, Val::number(detail))?;
+        self.dom_ui_store(cell, H_WHICH, Val::number(which))?;
         crate::native::apply_new_target(self, event, new_target)
     }
 
@@ -3504,7 +3507,11 @@ impl<'gc> Interp<'gc> {
         &mut self,
         this: Val<'gc>,
         key: Val<'gc>,
+        arg_count: usize,
     ) -> Result<Val<'gc>, Fail<'gc>> {
+        if arg_count == 0 {
+            return Err(self.type_error("1 argument required, but only 0 present"));
+        }
         self.dom_event_cell(this)?;
         let name = self.to_string(key)?;
         let stored = match name.as_str() {
@@ -4194,6 +4201,44 @@ impl<'gc> Interp<'gc> {
         };
         let data = if arg_count < 5 || self.is_undefined(data) {
             String::new()
+        } else {
+            self.to_string(data)?
+        };
+        self.dom_ui_init_guard(this, |vm, cell| {
+            vm.dom_event_initialize(cell, &type_name, bubbles, cancelable)?;
+            vm.dom_ui_store(cell, H_VIEW, view)?;
+            let value = vm.new_string(&data)?;
+            vm.dom_ui_store(cell, H_DATA, value)?;
+            Ok(())
+        })
+    }
+
+    /// `TextEvent.initTextEvent(type, bubbles, cancelable, view, data)`
+    /// (legacy UI Events §5.8). Spec: the default `data` value in the IDL is the
+    /// string "undefined"; otherwise the initializer matches `initUIEvent`.
+    pub(crate) fn dom_text_init_event(
+        &mut self,
+        this: Val<'gc>,
+        type_arg: Val<'gc>,
+        bubbles: Val<'gc>,
+        cancelable: Val<'gc>,
+        view: Val<'gc>,
+        data: Val<'gc>,
+        arg_count: usize,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if arg_count == 0 {
+            return Err(self.type_error("1 argument required, but only 0 present"));
+        }
+        let type_name = self.to_string(type_arg)?;
+        let bubbles = self.to_boolean(bubbles)?;
+        let cancelable = self.to_boolean(cancelable)?;
+        let view = if arg_count < 4 || self.is_undefined(view) {
+            Val::null()
+        } else {
+            self.dom_ui_view(view)?
+        };
+        let data = if arg_count < 5 || self.is_undefined(data) {
+            "undefined".to_owned()
         } else {
             self.to_string(data)?
         };

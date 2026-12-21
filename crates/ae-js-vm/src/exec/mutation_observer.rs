@@ -19,7 +19,7 @@ use super::{CallMode, Fail, Interp, PKey, Val, host};
 use crate::cell::{JsCell, KIND_DOM_OBSERVER, KIND_ORDINARY};
 use crate::native::{
     DOM_LAST_ERROR_ROOT, DOM_MUTATION_OBSERVER_PROTO_ROOT, DOM_MUTATION_RECORD_PROTO_ROOT,
-    DOM_NODE_LIST_PROTO_ROOT, DOM_OBSERVERS_ROOT, apply_new_target,
+    DOM_NODE_LIST_PROTO_ROOT, DOM_OBSERVERS_ROOT, MUTATION_RECORD_BRAND, apply_new_target,
 };
 use crate::{MutationObserverInit, MutationRecord, MutationRecordKind};
 
@@ -265,6 +265,7 @@ impl<'gc> Interp<'gc> {
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_ORDINARY);
             cell.proto = token.field(proto);
+            cell.primitive_id = MUTATION_RECORD_BRAND;
             cell
         })?;
         let kind = match record.kind {
@@ -304,6 +305,26 @@ impl<'gc> Interp<'gc> {
             self.def_val(cell, &PKey::Str(name.to_owned()), value, false, true, true)?;
         }
         Ok(Val::from_cell(cell))
+    }
+
+    /// One `MutationRecord.prototype` attribute getter (WHATWG DOM §4.3.3).
+    ///
+    /// The receiver must be a `MutationRecord` branded object; reading the
+    /// getter from the prototype or on an unrelated object is a `TypeError`.
+    pub(crate) fn dom_mutation_record_get(
+        &mut self,
+        this: Val<'gc>,
+        name: &str,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let Some(cell) = this.cell else {
+            return Err(self.type_error("Illegal invocation"));
+        };
+        if self.kind(cell)? != KIND_ORDINARY
+            || self.scope.get(cell).map_err(fail_gc)?.primitive_id != MUTATION_RECORD_BRAND
+        {
+            return Err(self.type_error("Illegal invocation"));
+        }
+        self.get_str(this, name)
     }
 
     /// Builds the `MutationRecord[]` a callback receives.

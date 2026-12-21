@@ -1,6 +1,7 @@
 //! Interactive headed browser session over [`ae_embed::sdk`], [`ae_kernel`],
 //! [`ae_compositor`], [`ae_a11y`], and [`ae_dom`].
 
+mod a11y;
 mod broker;
 mod geometry;
 mod input_edit;
@@ -450,6 +451,8 @@ pub enum PendingKind {
     Focusables,
     /// Rendered text.
     VisibleText,
+    /// Accessibility tree with bounds.
+    A11y,
     /// Pointer input.
     Pointer,
     /// Key input.
@@ -470,6 +473,7 @@ impl PendingKind {
             Self::HitTest => "hit_test",
             Self::Focusables => "focusables",
             Self::VisibleText => "visible_text",
+            Self::A11y => "accessibility",
             Self::Pointer => "pointer",
             Self::Key => "key",
             Self::Ime => "ime",
@@ -481,7 +485,7 @@ impl PendingKind {
     const fn retries_when_stale(self) -> bool {
         matches!(
             self,
-            Self::HitTest | Self::Focusables | Self::VisibleText | Self::Eval
+            Self::HitTest | Self::Focusables | Self::VisibleText | Self::A11y | Self::Eval
         )
     }
 }
@@ -1504,6 +1508,22 @@ impl InteractiveBrowser {
         Ok(id)
     }
 
+    /// Submits an accessibility tree query without waiting.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] when the kernel refuses the submission.
+    pub fn submit_accessibility(
+        &mut self,
+        frame_id: FrameId,
+    ) -> Result<ae_kernel::RequestId, InteractionError> {
+        let now = Instant::now();
+        let id = self
+            .kernel
+            .submit_accessibility(frame_id, &mut self.trace, now)?;
+        self.note_submitted(frame_id, PendingKind::A11y, id);
+        Ok(id)
+    }
+
     /// Submits one pointer step without waiting.
     ///
     /// # Errors
@@ -1704,6 +1724,7 @@ impl InteractiveBrowser {
             }
             PendingKind::Focusables => self.submit_focusables(pending.frame)?,
             PendingKind::VisibleText => self.submit_visible_text(pending.frame)?,
+            PendingKind::A11y => self.submit_accessibility(pending.frame)?,
             PendingKind::Eval => {
                 let expr = std::mem::take(&mut self.pending_expr);
                 self.submit_eval(pending.frame, &expr)?
@@ -2933,13 +2954,12 @@ impl InteractiveBrowser {
     }
 
     /// Returns the `id` attribute of the currently focused DOM element, if any.
+    ///
+    /// Queried from the child that owns the document, so it reflects focus
+    /// changes made in the page itself.
     #[must_use]
-    pub fn focused_element_id(&self) -> Option<String> {
-        let focused = self.kernel.focused();
-        let frame = self.frame_ref(focused.frame_id).ok()?;
-        let doc = frame.view.embed().document()?;
-        let slot = doc.focused_element()?;
-        doc.attribute(slot, "id").ok().flatten().map(str::to_owned)
+    pub fn focused_element_id(&mut self) -> Option<String> {
+        self.focused_dom_id().ok().flatten()
     }
 
     /// Runs the implicit submission algorithm for the focused field
@@ -3904,21 +3924,23 @@ impl InteractiveBrowser {
     /// Returns the currently focused control's value or text in the root document,
     /// or `None` when no element has DOM focus.
     ///
+    /// Answered by the child that owns the document, so it reflects edits the
+    /// page itself made to the focused control.
+    ///
     /// # Errors
-    /// Returns [`InteractionError`] if the root document is missing.
+    /// Returns [`InteractionError`] if the root frame is unknown or the child
+    /// query fails.
     pub fn focused_control_value(&mut self) -> Result<Option<String>, InteractionError> {
         let root = self.root_frame();
-        let frame = self.frame_mut(root)?;
-        let value = frame.view.embed_mut().with_document_mut(|document| {
-            let Some(slot) = document.focused_element() else {
-                return Ok(None);
-            };
-            if let Ok(val) = document.control_value(slot) {
-                return Ok(Some(val));
-            }
-            Ok(Some(collect_element_text(document, slot)?))
-        })?;
-        Ok(value)
+        let raw = self.evaluate_in_frame(
+            root,
+            "(function(){var e=document.activeElement;if(!e)return 'N';\
+             var t=e.tagName;\
+             var v=(t==='INPUT'||t==='TEXTAREA'||t==='SELECT')&&typeof e.value==='string'\
+               ?e.value:(e.innerText||e.textContent||'');\
+             return 'F'+v;})()",
+        )?;
+        Ok(raw.strip_prefix('F').map(str::to_owned))
     }
 
     /// Collects visible text from the root document, skipping non-rendered
@@ -4298,6 +4320,7 @@ impl InteractiveBrowser {
         };
         if !cut_text.is_empty() {
             self.write_control_value(frame_id, slot, &remaining, false)?;
+            self.push_control_value(frame_id, &remaining);
             let _ = self.composite_frame(frame_id)?;
         }
         Ok(ClipboardCopyOutcome {
@@ -4310,52 +4333,95 @@ impl InteractiveBrowser {
     /// and all live child frames, with every node's bounds mapped to root-viewport
     /// CSS pixels.
     ///
+    /// Each frame's accessible nodes and layout bounds come from its child
+    /// renderer over typed IPC (`Accessibility`), never from the host's shadow
+    /// document, so the host reports what the sandboxed document actually
+    /// exposes.
+    ///
     /// # Errors
-    /// Returns [`InteractionError`] if layout or snapshot construction fails.
-    pub fn stitched_accessibility_tree(&self) -> Result<Vec<StitchedA11yNode>, InteractionError> {
+    /// Returns [`InteractionError`] if a child query, role decode, or frame
+    /// geometry lookup fails.
+    pub fn stitched_accessibility_tree(
+        &mut self,
+    ) -> Result<Vec<StitchedA11yNode>, InteractionError> {
+        let frame_ids: Vec<FrameId> = self.frames.keys().copied().collect();
         let mut stitched = Vec::new();
-        for (&frame_id, frame) in &self.frames {
+        for frame_id in frame_ids {
             let process_id = self.kernel.frame_process(frame_id)?;
             let origin = self.kernel.viewport_to_root(frame_id, 0.0, 0.0)?;
-            let (roots, slots) = frame.view.embed().accessibility_tree_with_slots()?;
-            let document = frame.view.embed().document().ok_or_else(|| {
-                InteractionError::InvalidState("frame has no live document".into())
-            })?;
-            let laid = self.frame_layout(frame_id)?;
-            let mut frame_nodes = geometry::flatten_frame_a11y(
-                frame_id,
-                process_id,
-                &roots,
-                &slots,
-                &laid,
-                &document,
-                (origin.x, origin.y),
-            )?;
-            stitched.append(&mut frame_nodes);
+            let nodes = self.frame_accessibility(frame_id)?;
+            for node in nodes {
+                let role = a11y::role_from_wire(&node.role, node.level).ok_or_else(|| {
+                    InteractionError::InvalidState(format!(
+                        "child reported unknown accessibility role {:?}",
+                        node.role
+                    ))
+                })?;
+                stitched.push(StitchedA11yNode {
+                    frame_id,
+                    process_id,
+                    node_id: node.id,
+                    role,
+                    name: node.name,
+                    description: node.description,
+                    focused: node.focused,
+                    bounds_in_root: A11yBounds {
+                        x: origin.x + node.x,
+                        y: origin.y + node.y,
+                        width: node.width,
+                        height: node.height,
+                    },
+                });
+            }
         }
         Ok(stitched)
+    }
+
+    /// Issues one child accessibility query and waits for its typed answer.
+    fn frame_accessibility(
+        &mut self,
+        frame_id: FrameId,
+    ) -> Result<Vec<ae_kernel::A11yNode>, InteractionError> {
+        let request = self.submit_accessibility(frame_id)?;
+        match self.await_request(request)? {
+            ae_kernel::Outcome::A11y(nodes) => Ok(nodes),
+            other => Err(InteractionError::InvalidState(format!(
+                "unexpected accessibility outcome {other:?}"
+            ))),
+        }
+    }
+
+    /// The focused node's frame-local border box, from the child's own
+    /// accessibility answer.
+    fn focused_child_bounds(
+        &mut self,
+        frame_id: FrameId,
+    ) -> Result<Option<A11yBounds>, InteractionError> {
+        let nodes = self.frame_accessibility(frame_id)?;
+        Ok(nodes
+            .into_iter()
+            .find(|node| node.focused)
+            .map(|node| A11yBounds {
+                x: node.x,
+                y: node.y,
+                width: node.width,
+                height: node.height,
+            }))
     }
 
     /// The focused frame and the focused element's border box in that frame's
     /// own viewport CSS pixels, if an element holds focus.
     ///
     /// # Errors
-    /// Returns [`InteractionError`] when the focused frame is unknown, has no
-    /// live document, or layout fails.
-    pub fn focused_local_bounds(&self) -> Result<Option<(FrameId, A11yBounds)>, InteractionError> {
+    /// Returns [`InteractionError`] when the focused frame is unknown or the
+    /// child accessibility query fails.
+    pub fn focused_local_bounds(
+        &mut self,
+    ) -> Result<Option<(FrameId, A11yBounds)>, InteractionError> {
         let focused = self.kernel.focused();
-        let frame = self.frame_ref(focused.frame_id)?;
-        let Some(document) = frame.view.embed().document() else {
-            return Ok(None);
-        };
-        let Some(slot) = document.focused_element() else {
-            return Ok(None);
-        };
-        let laid = self.frame_layout(focused.frame_id)?;
-        Ok(
-            geometry::node_bounds_in_frame(&laid.tree.root, &document, slot)?
-                .map(|bounds| (focused.frame_id, bounds)),
-        )
+        Ok(self
+            .focused_child_bounds(focused.frame_id)?
+            .map(|bounds| (focused.frame_id, bounds)))
     }
 
     /// Rasterizes one frame's document as the window shows it: the child's own
@@ -4421,93 +4487,73 @@ impl InteractiveBrowser {
     /// The DOM `id` of the element that currently holds keyboard focus, if
     /// focus is attached to an element with an `id`.
     ///
-    /// Read from the focused frame's own document, so it reports what focus
-    /// actually landed on rather than what a caller asked for.
+    /// Read from the focused frame's own child document, so it reports what
+    /// focus actually landed on rather than what a stale host copy held.
     ///
     /// # Errors
     /// Returns [`InteractionError`] when the focused frame is unknown or the
-    /// document read fails.
-    pub fn focused_dom_id(&self) -> Result<Option<String>, InteractionError> {
+    /// child query fails.
+    pub fn focused_dom_id(&mut self) -> Result<Option<String>, InteractionError> {
         let focused = self.kernel.focused();
-        let frame = self.frame_ref(focused.frame_id)?;
-        let Some(document) = frame.view.embed().document() else {
-            return Ok(None);
-        };
-        let Some(slot) = document.focused_element() else {
-            return Ok(None);
-        };
-        Ok(document.attribute(slot, "id")?.map(str::to_owned))
+        let _ = self.frame_ref(focused.frame_id)?;
+        let value = self.evaluate_in_frame(
+            focused.frame_id,
+            "(function(){var e=document.activeElement;return (e&&e.id)?e.id:'';})()",
+        )?;
+        Ok((!value.is_empty()).then_some(value))
     }
 
     /// The focused frame and the focused element's border box in root-viewport
     /// CSS pixels, if an element holds focus.
     ///
     /// # Errors
-    /// Returns [`InteractionError`] when the focused frame is unknown, has no
-    /// live document, or layout fails.
+    /// Returns [`InteractionError`] when the focused frame is unknown or the
+    /// child accessibility query fails.
     pub fn focused_element_bounds(
-        &self,
+        &mut self,
     ) -> Result<Option<(FrameId, A11yBounds)>, InteractionError> {
         let focused = self.kernel.focused();
-        let frame = self.frame_ref(focused.frame_id)?;
-        let Some(document) = frame.view.embed().document() else {
+        let Some(bounds) = self.focused_child_bounds(focused.frame_id)? else {
             return Ok(None);
         };
-        let Some(slot) = document.focused_element() else {
-            return Ok(None);
-        };
-        let laid = self.frame_layout(focused.frame_id)?;
         let origin = self.kernel.viewport_to_root(focused.frame_id, 0.0, 0.0)?;
-        Ok(
-            geometry::node_bounds_in_frame(&laid.tree.root, &document, slot)?
-                .map(|bounds| (focused.frame_id, bounds.offset(origin.x, origin.y))),
-        )
+        Ok(Some((focused.frame_id, bounds.offset(origin.x, origin.y))))
     }
 
     /// The DOM slot and root-viewport bounds of the accessible node named
-    /// `name` inside `frame_id`, computed from
-    /// [`Embed::accessibility_tree_with_slots`](ae_embed::Embed::accessibility_tree_with_slots)
-    /// and the frame's live layout.
+    /// `name` inside `frame_id`.
     ///
-    /// This is an independent second path to the same geometry the stitched
-    /// tree produces, so a caller can cross-check the stitched accessibility
-    /// bounds against another source instead of trusting one.
+    /// The child owns the accessible tree and layout bounds; the host only
+    /// resolves the child-reported element `id` to its shadow slot for callers
+    /// that still address a local node. This is an independent second path to
+    /// the same geometry the stitched tree produces.
     ///
     /// # Errors
-    /// Returns [`InteractionError`] when `frame_id` is unknown, has no live
-    /// document, or layout/snapshot construction fails.
+    /// Returns [`InteractionError`] when `frame_id` is unknown or the child
+    /// accessibility query fails.
     pub fn slot_a11y_target(
-        &self,
+        &mut self,
         frame_id: FrameId,
         name: &str,
     ) -> Result<Option<(NodeSlot, A11yBounds)>, InteractionError> {
-        let frame = self.frame_ref(frame_id)?;
-        let (roots, slots) = frame.view.embed().accessibility_tree_with_slots()?;
-        let mut stack: Vec<&ae_a11y::AccessibleNode> = roots.iter().rev().collect();
-        let mut matched = None;
-        while let Some(node) = stack.pop() {
-            if node.name == name
-                && let Some(slot) = slots.get(&node.id).copied()
-            {
-                matched = Some(slot);
-                break;
-            }
-            stack.extend(node.children.iter().rev());
-        }
-        let Some(slot) = matched else {
+        let nodes = self.frame_accessibility(frame_id)?;
+        let Some(node) = nodes.into_iter().find(|node| node.name == name) else {
             return Ok(None);
         };
-        let Some(document) = frame.view.embed().document() else {
-            return Err(InteractionError::InvalidState(
-                "frame has no live document".to_owned(),
-            ));
+        let slot = self.shadow_element(frame_id, Some(&node.dom_id));
+        let Some(slot) = slot else {
+            return Ok(None);
         };
-        let laid = self.frame_layout(frame_id)?;
         let origin = self.kernel.viewport_to_root(frame_id, 0.0, 0.0)?;
-        Ok(
-            geometry::node_bounds_in_frame(&laid.tree.root, &document, slot)?
-                .map(|bounds| (slot, bounds.offset(origin.x, origin.y))),
-        )
+        Ok(Some((
+            slot,
+            A11yBounds {
+                x: origin.x + node.x,
+                y: origin.y + node.y,
+                width: node.width,
+                height: node.height,
+            },
+        )))
     }
 
     /// Proves that two frames' JavaScript realms do not share `window` globals:

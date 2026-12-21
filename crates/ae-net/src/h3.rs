@@ -20,6 +20,8 @@ pub enum H3Error {
     DynamicTableForbidden,
     /// HUFFMAN errors inside QPACK strings (shares HPACK Huffman table).
     Huffman,
+    /// SETTINGS identifier/value violation (RFC 9114 §7.2.4 H3_SETTINGS_ERROR).
+    SettingsError,
 }
 
 impl fmt::Display for H3Error {
@@ -139,6 +141,43 @@ fn next_frame(input: &[u8], pos: usize) -> Result<Option<(H3Frame, usize)>, H3Er
         },
         end,
     )))
+}
+
+/// Parses and validates an HTTP/3 SETTINGS frame payload.
+///
+/// Spec: RFC 9114 §7.2.4 — each setting is a varint identifier and varint
+/// value; duplicate identifiers, reserved HTTP/2 setting identifiers
+/// (0x2, 0x3, 0x4, 0x5), and boolean settings with a value other than 0 or 1
+/// are connection errors of type H3_SETTINGS_ERROR. Unknown identifiers are
+/// returned for extensibility (the caller ignores them).
+///
+/// # Errors
+/// Returns [`H3Error::SettingsError`] for settings protocol violations and
+/// [`H3Error::Truncated`] for an incomplete varint.
+pub fn parse_h3_settings(payload: &[u8]) -> Result<Vec<(u64, u64)>, H3Error> {
+    let mut position = 0usize;
+    let mut settings: Vec<(u64, u64)> = Vec::new();
+    while position < payload.len() {
+        let (identifier, id_len) = read_varint(payload.get(position..).ok_or(H3Error::Truncated)?)?;
+        position = position.checked_add(id_len).ok_or(H3Error::Malformed)?;
+        let (value, value_len) = read_varint(payload.get(position..).ok_or(H3Error::Truncated)?)?;
+        position = position.checked_add(value_len).ok_or(H3Error::Malformed)?;
+        // RFC 9114 §7.2.4: setting identifiers 0x2, 0x3, 0x4, 0x5 are reserved
+        // (HTTP/2 settings) and MUST be treated as H3_SETTINGS_ERROR.
+        if matches!(identifier, 0x2..=0x5) {
+            return Err(H3Error::SettingsError);
+        }
+        if settings.iter().any(|(existing, _)| *existing == identifier) {
+            return Err(H3Error::SettingsError);
+        }
+        // Boolean-valued settings: SETTINGS_ENABLE_CONNECT_PROTOCOL (0x8),
+        // H3_DATAGRAM (0x33), SETTINGS_ENABLE_WEBTRANSPORT (0x2b603742).
+        if matches!(identifier, 0x8 | 0x33 | 0x2b60_3742) && value > 1 {
+            return Err(H3Error::SettingsError);
+        }
+        settings.push((identifier, value));
+    }
+    Ok(settings)
 }
 
 /// Encodes the H3 SETTINGS frame advertising QPACK capacity zero and WebTransport
@@ -570,5 +609,63 @@ mod tests {
             Err(H3Error::DynamicTableForbidden)
         );
         Ok(())
+    }
+    #[test]
+    fn settings_validation_enforces_rfc9114_rules() -> Result<(), H3Error> {
+        let settings = h3_settings(true);
+        let parsed = parse_h3_settings(&settings.payload)?;
+        assert!(parsed.iter().any(|(id, value)| *id == 0x1 && *value == 0));
+        assert!(parsed.iter().any(|(id, value)| *id == 0x7 && *value == 0));
+        assert!(parsed.iter().any(|(id, value)| *id == 0x33 && *value == 1));
+        // Unknown identifiers are accepted for extensibility.
+        let mut unknown = Vec::new();
+        unknown.extend(write_varint(0x21));
+        unknown.extend(write_varint(42));
+        assert_eq!(parse_h3_settings(&unknown)?, vec![(0x21, 42)]);
+        // Duplicate identifier is H3_SETTINGS_ERROR.
+        let mut duplicate = Vec::new();
+        duplicate.extend(write_varint(0x1));
+        duplicate.extend(write_varint(0));
+        duplicate.extend(write_varint(0x1));
+        duplicate.extend(write_varint(0));
+        assert_eq!(parse_h3_settings(&duplicate), Err(H3Error::SettingsError));
+        // Reserved HTTP/2 setting identifiers are rejected.
+        for reserved in [0x2u64, 0x3, 0x4, 0x5] {
+            let mut payload = Vec::new();
+            payload.extend(write_varint(reserved));
+            payload.extend(write_varint(0));
+            assert_eq!(
+                parse_h3_settings(&payload),
+                Err(H3Error::SettingsError),
+                "{reserved:#x}"
+            );
+        }
+        // Boolean setting with value > 1 is rejected.
+        let mut boolean = Vec::new();
+        boolean.extend(write_varint(0x33));
+        boolean.extend(write_varint(2));
+        assert_eq!(parse_h3_settings(&boolean), Err(H3Error::SettingsError));
+        // Truncated id/value varint is Truncated.
+        assert_eq!(parse_h3_settings(&[0x01]), Err(H3Error::Truncated));
+        assert_eq!(parse_h3_settings(&[0x01, 0x00]), Ok(vec![(1, 0)]));
+        Ok(())
+    }
+
+    #[test]
+    fn qpack_static_table_has_the_rfc9204_entries_at_both_ends() {
+        assert_eq!(QPACK_STATIC.len(), 99);
+        assert_eq!(QPACK_STATIC.first(), Some(&(&b":authority"[..], &b""[..])));
+        assert_eq!(
+            QPACK_STATIC.get(31),
+            Some(&(&b"accept-encoding"[..], &b"gzip, deflate, br"[..]))
+        );
+        assert_eq!(
+            QPACK_STATIC.get(32),
+            Some(&(&b"accept-ranges"[..], &b"bytes"[..]))
+        );
+        assert_eq!(
+            QPACK_STATIC.get(98),
+            Some(&(&b"x-frame-options"[..], &b"sameorigin"[..]))
+        );
     }
 }

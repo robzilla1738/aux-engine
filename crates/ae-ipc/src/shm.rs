@@ -119,18 +119,45 @@ unsafe extern "C" {
 
 }
 
+#[cfg(not(target_os = "linux"))]
 const O_RDWR: c_int = 0x0002;
+#[cfg(not(target_os = "linux"))]
 const O_RDONLY: c_int = 0x0000;
+#[cfg(not(target_os = "linux"))]
 const O_CREAT: c_int = 0x0200;
+#[cfg(not(target_os = "linux"))]
 const O_EXCL: c_int = 0x0800;
+#[cfg(target_os = "linux")]
+const O_RDWR: c_int = 0o2;
+#[cfg(target_os = "linux")]
+const O_RDONLY: c_int = 0;
+#[cfg(target_os = "linux")]
+const O_CREAT: c_int = 0o100;
+#[cfg(target_os = "linux")]
+const O_EXCL: c_int = 0o200;
 const PROT_READ: c_int = 0x01;
 const PROT_WRITE: c_int = 0x02;
 const MAP_SHARED: c_int = 0x0001;
 const MAP_FAILED: *mut c_void = usize::MAX as *mut c_void;
+#[cfg(not(target_os = "linux"))]
 const SOL_SOCKET: c_int = 0xffff;
-const SCM_RIGHTS: c_int = 0x01;
+#[cfg(target_os = "linux")]
+const SOL_SOCKET: c_int = 1;
+const SCM_RIGHTS: c_int = 1;
 
-/// Darwin `iovec`.
+/// `iovec` element count type: Darwin `int`, Linux `size_t`.
+#[cfg(target_os = "linux")]
+type IovLen = usize;
+#[cfg(not(target_os = "linux"))]
+type IovLen = c_int;
+
+/// `msghdr` control buffer length type: Darwin `socklen_t`, Linux `size_t`.
+#[cfg(target_os = "linux")]
+type ControlLen = usize;
+#[cfg(not(target_os = "linux"))]
+type ControlLen = u32;
+
+/// C `iovec` (same two-field layout on Darwin and Linux).
 #[repr(C)]
 #[derive(Debug)]
 pub struct IoVec {
@@ -140,7 +167,12 @@ pub struct IoVec {
     pub len: usize,
 }
 
-/// Darwin `msghdr`.
+/// C `msghdr` with the platform's exact `msg_iovlen`/`msg_controllen` widths.
+///
+/// Darwin uses 32-bit `msg_iovlen`/`msg_controllen`; Linux uses 64-bit
+/// `size_t` for both, which shifts every later field. A single Darwin-shaped
+/// struct interprets Linux's `msg_iovlen` as a huge vector count and fails
+/// reads with `EMSGSIZE`.
 #[repr(C)]
 #[derive(Debug)]
 pub struct MsgHdr {
@@ -151,19 +183,44 @@ pub struct MsgHdr {
     /// Scatter/gather array.
     pub iov: *mut IoVec,
     /// Element count.
-    pub iovlen: c_int,
+    pub iovlen: IovLen,
     /// Ancillary data.
     pub control: *mut c_void,
     /// Ancillary byte length.
-    pub controllen: u32,
+    pub controllen: ControlLen,
     /// Received flags.
     pub flags: c_int,
 }
 
-const CMSG_ALIGN: usize = 4;
-const CMSG_SPACE_RIGHTS: usize = 16; // len(4) + level(4) + type(4) + one fd(4)
-const CMSG_SPACE_RIGHTS_U32: u32 = 16;
-const _: () = assert!(CMSG_SPACE_RIGHTS.is_multiple_of(CMSG_ALIGN));
+/// Size of `cmsghdr.cmsg_len`: `socklen_t` on Darwin, `size_t` on Linux.
+#[cfg(not(target_os = "linux"))]
+const CMSG_LEN_BYTES: usize = 4;
+/// Size of `cmsghdr.cmsg_len`: `size_t` on Linux.
+#[cfg(target_os = "linux")]
+const CMSG_LEN_BYTES: usize = 8;
+/// `CMSG_LEN(sizeof(int))`: header plus one descriptor.
+#[cfg(not(target_os = "linux"))]
+const CMSG_LEN_RIGHTS: usize = 16;
+/// `CMSG_LEN(sizeof(int))`: header plus one descriptor.
+#[cfg(target_os = "linux")]
+const CMSG_LEN_RIGHTS: usize = 20;
+/// Same value as `u64` for writing the platform-sized length prefix.
+#[cfg(not(target_os = "linux"))]
+const CMSG_LEN_RIGHTS_U64: u64 = 16;
+/// Same value as `u64` for writing the platform-sized length prefix.
+#[cfg(target_os = "linux")]
+const CMSG_LEN_RIGHTS_U64: u64 = 20;
+/// `CMSG_SPACE(sizeof(int))`: aligned control buffer size.
+#[cfg(not(target_os = "linux"))]
+const CMSG_SPACE_RIGHTS: ControlLen = 16;
+/// `CMSG_SPACE(sizeof(int))`: aligned control buffer size.
+#[cfg(target_os = "linux")]
+const CMSG_SPACE_RIGHTS: ControlLen = 24;
+const CMSG_LEVEL_OFFSET: usize = CMSG_LEN_BYTES;
+const CMSG_TYPE_OFFSET: usize = CMSG_LEN_BYTES + 4;
+const CMSG_DATA_OFFSET: usize = CMSG_TYPE_OFFSET + 4;
+const CMSG_SPACE_BYTES: usize = 24;
+const _: () = assert!(CMSG_LEN_RIGHTS <= CMSG_SPACE_BYTES);
 
 /// Sends `payload` with `fd` attached as `SCM_RIGHTS`.
 ///
@@ -178,18 +235,18 @@ pub fn send_fd(
         base: payload.as_ptr().cast_mut().cast::<c_void>(),
         len: payload.len(),
     };
-    let mut control = [0_u8; CMSG_SPACE_RIGHTS];
-    control[0..4].copy_from_slice(&CMSG_SPACE_RIGHTS_U32.to_le_bytes());
-    control[4..8].copy_from_slice(&SOL_SOCKET.to_le_bytes());
-    control[8..12].copy_from_slice(&SCM_RIGHTS.to_le_bytes());
-    control[12..16].copy_from_slice(&fd.to_le_bytes());
+    let mut control = [0_u8; CMSG_SPACE_BYTES];
+    control[..CMSG_LEN_BYTES].copy_from_slice(&CMSG_LEN_RIGHTS_U64.to_le_bytes()[..CMSG_LEN_BYTES]);
+    control[CMSG_LEVEL_OFFSET..CMSG_LEVEL_OFFSET + 4].copy_from_slice(&SOL_SOCKET.to_le_bytes());
+    control[CMSG_TYPE_OFFSET..CMSG_TYPE_OFFSET + 4].copy_from_slice(&SCM_RIGHTS.to_le_bytes());
+    control[CMSG_DATA_OFFSET..CMSG_DATA_OFFSET + 4].copy_from_slice(&fd.to_le_bytes());
     let msg = MsgHdr {
         name: ptr::null_mut(),
         namelen: 0,
         iov: &raw mut iov,
         iovlen: 1,
         control: control.as_mut_ptr().cast::<c_void>(),
-        controllen: CMSG_SPACE_RIGHTS_U32,
+        controllen: CMSG_SPACE_RIGHTS,
         flags: 0,
     };
     // SAFETY: `msg` describes one live iovec and a control buffer of the declared
@@ -215,14 +272,14 @@ pub fn recv_fd(
         base: payload.as_mut_ptr().cast::<c_void>(),
         len: payload.len(),
     };
-    let mut control = [0_u8; CMSG_SPACE_RIGHTS];
+    let mut control = [0_u8; CMSG_SPACE_BYTES];
     let mut msg = MsgHdr {
         name: ptr::null_mut(),
         namelen: 0,
         iov: &raw mut iov,
         iovlen: 1,
         control: control.as_mut_ptr().cast::<c_void>(),
-        controllen: CMSG_SPACE_RIGHTS_U32,
+        controllen: CMSG_SPACE_RIGHTS,
         flags: 0,
     };
     // SAFETY: `msg` points at a live iovec and a control buffer of the declared
@@ -232,14 +289,60 @@ pub fn recv_fd(
         return Err(IpcError::from(io::Error::last_os_error()));
     }
     let mut received = None;
-    if msg.controllen >= 16 {
-        // The kernel reported at least one complete 16-byte cmsg, which is
-        // exactly `cmsghdr` plus one descriptor.
-        let mut fd_bytes = [0_u8; 4];
-        fd_bytes.copy_from_slice(&control[12..16]);
-        received = Some(c_int::from_le_bytes(fd_bytes));
+    let filled = control_len_usize(msg.controllen);
+    if filled >= CMSG_LEN_RIGHTS {
+        // The kernel reported at least one complete cmsg; validate the header
+        // and adopt its descriptor from the platform's data offset.
+        let cmsg_len = read_cmsg_len(&control);
+        let level = i32::from_le_bytes(
+            control[CMSG_LEVEL_OFFSET..CMSG_LEVEL_OFFSET + 4]
+                .try_into()
+                .unwrap_or([0; 4]),
+        );
+        let kind = i32::from_le_bytes(
+            control[CMSG_TYPE_OFFSET..CMSG_TYPE_OFFSET + 4]
+                .try_into()
+                .unwrap_or([0; 4]),
+        );
+        if cmsg_len >= CMSG_LEN_RIGHTS_U64
+            && usize::try_from(cmsg_len).unwrap_or(usize::MAX) <= filled
+            && level == SOL_SOCKET
+            && kind == SCM_RIGHTS
+        {
+            let fd_bytes: [u8; 4] = control[CMSG_DATA_OFFSET..CMSG_DATA_OFFSET + 4]
+                .try_into()
+                .unwrap_or([0; 4]);
+            received = Some(c_int::from_le_bytes(fd_bytes));
+        }
     }
     Ok((usize::try_from(read).unwrap_or(0), received))
+}
+
+/// Converts a `msg_controllen` value to `usize` without a redundant cast on
+/// platforms where it is already `size_t`.
+#[cfg(target_os = "linux")]
+fn control_len_usize(value: ControlLen) -> usize {
+    value
+}
+
+/// Converts a `msg_controllen` value to `usize`.
+#[cfg(not(target_os = "linux"))]
+fn control_len_usize(value: ControlLen) -> usize {
+    usize::try_from(value).unwrap_or(usize::MAX)
+}
+
+/// Reads the platform-sized `cmsghdr.cmsg_len` from a control buffer.
+#[cfg(not(target_os = "linux"))]
+fn read_cmsg_len(control: &[u8]) -> u64 {
+    u64::from(u32::from_le_bytes(
+        control[..4].try_into().unwrap_or([0; 4]),
+    ))
+}
+
+/// Reads the platform-sized `cmsghdr.cmsg_len` from a control buffer.
+#[cfg(target_os = "linux")]
+fn read_cmsg_len(control: &[u8]) -> u64 {
+    u64::from_le_bytes(control[..8].try_into().unwrap_or([0; 8]))
 }
 
 fn fd_of(stream: &std::os::unix::net::UnixStream) -> c_int {

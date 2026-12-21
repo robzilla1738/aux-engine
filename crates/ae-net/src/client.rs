@@ -142,6 +142,25 @@ fn decode_content_encoding(method: &str, response: &mut FetchResponse) -> Result
     Ok(())
 }
 
+/// Builds a response served from a stored cache entry, generating the `Age`
+/// header required by RFC 9111 §4 (replacing any stored value).
+fn cached_response(url: &str, entry: &CacheEntry, now_unix: u64) -> FetchResponse {
+    let mut headers = entry.headers.clone();
+    let age = entry.current_age(now_unix).to_string();
+    drop(headers.set_str("age", &age));
+    FetchResponse {
+        url: url.to_owned(),
+        status: entry.status,
+        status_text: String::new(),
+        headers,
+        body: entry.body.clone(),
+        protocol: NegotiatedProtocol::Http11,
+        from_cache: true,
+        redirected: false,
+        redirect_chain: Vec::new(),
+    }
+}
+
 /// Fields HTTP/2 forbids on the wire because they are connection-specific.
 ///
 /// A caller-supplied field that is legal in HTTP/1.1 must not be forwarded
@@ -682,40 +701,49 @@ impl HttpClient {
 
         // 3. Cache lookup (GET/HEAD only).
         let now = now_unix();
+        let mut cached_for_revalidation: Option<CacheEntry> = None;
         if matches!(request.method.as_str(), "GET" | "HEAD") {
-            let (decision, entry_body) = match self.cache.lookup(
+            let (decision, entry) = self.cache.lookup(
                 &request.partition,
                 &request.method,
                 &url.serialize(true),
                 &request.headers,
                 now,
-            ) {
-                (CacheDecision::Fresh, Some(entry)) => (
-                    CacheDecision::Fresh,
-                    Some((entry.status, entry.headers.clone(), entry.body.clone())),
-                ),
-                other => (other.0, None),
-            };
-            if decision == CacheDecision::Fresh
-                && let Some((status, headers, body)) = entry_body
-            {
-                return Ok(FetchResponse {
-                    url: url.serialize(true),
-                    status,
-                    status_text: String::new(),
-                    headers,
-                    body,
-                    protocol: NegotiatedProtocol::Http11,
-                    from_cache: true,
-                    redirected: false,
-                    redirect_chain: Vec::new(),
-                });
+            );
+            match decision {
+                CacheDecision::Fresh => {
+                    if let Some(entry) = entry {
+                        return Ok(cached_response(&url.serialize(true), entry, now));
+                    }
+                }
+                // This synchronous client cannot overlap a background refresh
+                // with serving the stale response; it performs the conditional
+                // request immediately using the stored validators.
+                CacheDecision::Revalidate | CacheDecision::StaleWhileRevalidate => {
+                    cached_for_revalidation = entry.cloned();
+                }
+                CacheDecision::Miss | CacheDecision::Uncacheable => {}
             }
         }
 
-        // 4. Attach cookies + UA.
+        // 4. Attach cookies + UA. RFC 9111 §4.3.1: add stored validators to
+        // the conditional request (preserving caller-supplied conditionals).
         let secure = scheme == "https";
         let cookie_headers = self.attach_cookies(request, &host, &target, secure);
+        let mut network_request = request.clone();
+        if let Some(entry) = &cached_for_revalidation {
+            for (name, value) in entry.revalidation_headers() {
+                if network_request.headers.contains(&name) {
+                    continue;
+                }
+                if let (Ok(field), Ok(header_value)) = (
+                    crate::headers::HeaderName::new(&name),
+                    crate::headers::HeaderValue::from_str_value(&value),
+                ) {
+                    network_request.headers.append(field, header_value);
+                }
+            }
+        }
 
         // 5. Acquire connection and dispatch.
         let key = ConnectionKey::new(request.partition.clone(), &scheme, &host, port, None);
@@ -725,7 +753,7 @@ impl HttpClient {
             &authority,
             port,
             secure,
-            request,
+            &network_request,
             &target,
             cookie_headers,
             deadline,
@@ -741,6 +769,32 @@ impl HttpClient {
                 .and_then(|v| v.as_str())
         {
             let _ = self.hsts.process_header(&host, hsts_value, now);
+        }
+        // RFC 9111 §4.3.3/§4.3.4: a 304 validates the stored response; merge
+        // its header fields into the stored entry and serve the stored body.
+        if response.status == 304
+            && let Some(stored) = cached_for_revalidation.take()
+        {
+            let mut updated = stored;
+            updated.apply_validation_response(&response.headers, now);
+            updated.vary_key =
+                crate::cache::HttpCache::vary_key_for(&updated.headers, &request.headers);
+            self.cache.store(&request.partition, updated.clone());
+            if let Some(conn) = pooled {
+                self.pool.put(key, conn);
+            }
+            return Ok(cached_response(&url.serialize(true), &updated, now));
+        }
+        // RFC 5861 §4: an error (500/502/503/504) may be answered with a stale
+        // stored response while within the stale-if-error window.
+        if matches!(response.status, 500 | 502 | 503 | 504)
+            && let Some(stored) = cached_for_revalidation.as_ref()
+            && stored.allows_stale_if_error(&request.headers, now)
+        {
+            if let Some(conn) = pooled {
+                self.pool.put(key, conn);
+            }
+            return Ok(cached_response(&url.serialize(true), stored, now));
         }
         let request_cc_combined: Option<String> = {
             let vals: Vec<&str> = request
@@ -785,12 +839,7 @@ impl HttpClient {
                             .get("date")
                             .and_then(|v| v.as_str())
                             .and_then(crate::cache::parse_http_date),
-                        age_secs: response
-                            .headers
-                            .get("age")
-                            .and_then(|v| v.as_str())
-                            .and_then(|v| v.parse::<u64>().ok())
-                            .unwrap_or(0),
+                        age_secs: crate::cache::age_value(&response.headers),
                     },
                 );
             }
@@ -2656,6 +2705,83 @@ mod fetch_client_tests {
             matches!(tls_res, Err(ClientError::Tls(_))),
             "expected typed ClientError::Tls, got {tls_res:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn revalidates_stale_entry_with_304_and_merges_headers() -> TestResult<()> {
+        let server = ScriptedServer::start(vec![
+            ScriptedResponse::ok(b"cached-body".to_vec())
+                .header("cache-control", "max-age=60")
+                .header("etag", "\"v1\"")
+                .header("age", "120")
+                .header("x-version", "one"),
+            ScriptedResponse::with_status(304, Vec::new())
+                .header("cache-control", "max-age=300")
+                .header("etag", "\"v1\"")
+                .header("x-version", "two"),
+        ])?;
+        let mut http = client()?;
+        let url = server.url("/reval");
+        let first = http.fetch(&FetchRequest::get(&url, partition()?))?;
+        assert_eq!(first.status, 200);
+        assert_eq!(first.body, b"cached-body");
+        assert!(!first.from_cache);
+
+        let second = http.fetch(&FetchRequest::get(&url, partition()?))?;
+        assert!(
+            second.from_cache,
+            "304 must be served from the stored entry"
+        );
+        assert_eq!(second.status, 200);
+        assert_eq!(second.body, b"cached-body");
+        assert_eq!(
+            second.headers.get("x-version").and_then(|v| v.as_str()),
+            Some("two")
+        );
+        assert_eq!(
+            second.headers.get("cache-control").and_then(|v| v.as_str()),
+            Some("max-age=300")
+        );
+        assert_eq!(
+            second.headers.get("etag").and_then(|v| v.as_str()),
+            Some("\"v1\"")
+        );
+        assert!(second.headers.contains("age"));
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests.get(1).and_then(|r| r.header("if-none-match")),
+            Some("\"v1\""),
+            "stored ETag must become a conditional validator"
+        );
+
+        // The merged max-age=300 makes the updated entry fresh: no third request.
+        let third = http.fetch(&FetchRequest::get(&url, partition()?))?;
+        assert!(third.from_cache);
+        assert_eq!(third.body, b"cached-body");
+        assert_eq!(server.request_count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn serves_stale_entry_on_500_within_stale_if_error() -> TestResult<()> {
+        let server = ScriptedServer::start(vec![
+            ScriptedResponse::ok(b"good-body".to_vec())
+                .header("cache-control", "max-age=60, stale-if-error=600")
+                .header("age", "120"),
+            ScriptedResponse::with_status(500, b"boom".to_vec()),
+        ])?;
+        let mut http = client()?;
+        let url = server.url("/stale-error");
+        let first = http.fetch(&FetchRequest::get(&url, partition()?))?;
+        assert_eq!(first.body, b"good-body");
+        let second = http.fetch(&FetchRequest::get(&url, partition()?))?;
+        assert_eq!(second.status, 200);
+        assert_eq!(second.body, b"good-body");
+        assert!(second.from_cache);
+        assert!(second.headers.contains("age"));
+        assert_eq!(server.request_count(), 2);
         Ok(())
     }
 }

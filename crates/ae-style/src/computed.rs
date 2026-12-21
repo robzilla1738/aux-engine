@@ -280,6 +280,7 @@ pub fn initial_value(name: &str) -> Option<PropertyValue> {
         "white-space" => "normal",
         "word-spacing" | "letter-spacing" => "normal",
         "list-style-image" => "none",
+        "shape-outside" => "none",
         "list-style-position" => "outside",
         "list-style-type" => "disc",
         "box-sizing" => "content-box",
@@ -311,6 +312,12 @@ pub fn initial_value(name: &str) -> Option<PropertyValue> {
         "unicode-bidi" => "normal",
         "table-layout" => "auto",
         "border-collapse" => "separate",
+        "shape-margin" => {
+            return Some(PropertyValue::LengthPercentage(LengthPercentage::Length(
+                0.0,
+                ae_css::values::LengthUnit::Px,
+            )));
+        }
         "border-spacing" => {
             return Some(PropertyValue::LengthPercentage(LengthPercentage::Length(
                 0.0,
@@ -1625,6 +1632,7 @@ fn is_length_property(name: &str) -> bool {
             | "border-spacing"
             | "flex-basis"
             | "stroke-width"
+            | "shape-margin"
     )
 }
 

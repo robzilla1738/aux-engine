@@ -1,0 +1,24 @@
+{
+  "surface": "headless:1024x768",
+  "launcher": "sandboxed-renderer",
+  "steps_completed": 8,
+  "strict_process_isolation": true,
+  "strict_state_isolation": true,
+  "clean_crash_recovery": true,
+  "bfcache_round_trip": true,
+  "copied_selection": "Interactive",
+  "selection_highlighted": true,
+  "focus_ring_ids": ["widget-btn", "search", "editor", "save-btn", "widget-input"],
+  "telemetry": {
+    "startup_us": 213458,
+    "spare_assign_us": 110,
+    "frames_composited": 10,
+    "max_frame_time_us": 53353,
+    "scheduled_refresh_hz": 120,
+    "missed_deadlines": 0,
+    "root_reserved_bytes": 34359738368,
+    "root_committed_bytes": 589824,
+    "total_committed_bytes": 589824,
+    "active_processes": 1
+  }
+}

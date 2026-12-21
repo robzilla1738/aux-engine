@@ -26,9 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::name::{accessible_description, accessible_name};
 use crate::role::{Role, aside_needs_name, mapped_role, role_in_context};
-use crate::snapshot::{
-    Forest, Snapshot, SnapshotNode, attribute, flat, is_hidden, is_text, local_eq,
-};
+use crate::snapshot::{Forest, Snapshot, SnapshotNode, attribute, flat, is_text, local_eq};
 
 /// One node in the accessibility tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -172,10 +170,30 @@ pub fn accessibility_tree(snapshot: &Snapshot) -> Vec<AccessibleNode> {
     Tree::new(snapshot).roots()
 }
 
+/// Computed WAI-ARIA role of `id` without applying accessibility-tree
+/// exclusion for hidden or non-rendered elements.
+///
+/// This is the role projection behind `WebDriver`'s `getComputedRole`: CSS
+/// `display: none`, `visibility: hidden`, `hidden`, and `aria-hidden` remove
+/// an element from [`accessibility_tree`], but its computed role mapping
+/// (HTML-AAM, WAI-ARIA 1.2 §5.4/§9.3, including minimum roles) still exists.
+/// Returns `None` when the element has no mapped role (generic/ignored).
+#[must_use]
+pub fn computed_role_of(snapshot: &Snapshot, id: u32) -> Option<Role> {
+    let tree = Tree::with_visibility(snapshot, false);
+    match tree.kind.get(&id) {
+        Some(Kind::Object(role)) => Some(*role),
+        _ => None,
+    }
+}
+
 /// One accessibility-tree build.
 struct Tree<'a> {
     forest: Forest<'a>,
     hidden: BTreeSet<u32>,
+    /// Nodes with computed `visibility: hidden`/`collapse`: no object of
+    /// their own, but visible descendants remain exposed.
+    self_hidden: BTreeSet<u32>,
     kind: BTreeMap<u32, Kind>,
     /// Implicit role inherited by children from a presentational element.
     inherited: BTreeMap<u32, Role>,
@@ -212,11 +230,33 @@ struct Pending {
 
 impl<'a> Tree<'a> {
     fn new(snapshot: &'a Snapshot) -> Self {
+        Self::with_visibility(snapshot, true)
+    }
+
+    /// Build the classification graph without excluding hidden nodes. Used by
+    /// [`crate::computed_role_of`] for the computed-role algorithm, which
+    /// reports an element's role even when it is not rendered or exposed.
+    fn with_visibility(snapshot: &'a Snapshot, honor_hidden: bool) -> Self {
         let forest = Forest::index(snapshot);
-        let hidden = hidden_subtrees(&forest);
+        let hidden = if honor_hidden {
+            hidden_subtrees(&forest)
+        } else {
+            BTreeSet::new()
+        };
+        let self_hidden = if honor_hidden {
+            forest
+                .order
+                .iter()
+                .copied()
+                .filter(|id| !hidden.contains(id) && forest.is_self_hidden(*id))
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
         let mut tree = Self {
             forest,
             hidden,
+            self_hidden,
             kind: BTreeMap::new(),
             inherited: BTreeMap::new(),
             owned: BTreeMap::new(),
@@ -241,6 +281,13 @@ impl<'a> Tree<'a> {
             if self.hidden.contains(&id) || self.forest.node(id).is_none() {
                 continue;
             }
+            if self.self_hidden.contains(&id) {
+                // CSS 2.2 §11.2 / WAI-ARIA §7.1: the hidden element exposes no
+                // object, while descendants that override `visibility` still
+                // flatten to the nearest exposed ancestor.
+                self.kind.insert(id, Kind::Ignored);
+                continue;
+            }
             let (kind, inherit) = self.classify_node(id);
             self.kind.insert(id, kind);
             if let Some(role) = inherit {
@@ -250,10 +297,10 @@ impl<'a> Tree<'a> {
     }
 
     fn classify_node(&self, id: u32) -> (Kind, Option<Role>) {
-        let Some(node) = self.forest.node(id) else {
+        if self.forest.node(id).is_none() {
             return (Kind::Excluded, None);
-        };
-        let parent = node.parent;
+        }
+        let parent = self.forest.parent_of(id);
         match parent.and_then(|id| self.kind.get(&id).copied()) {
             // §7.1: every descendant of an excluded subtree or of a
             // children-presentational role is excluded unless one of the
@@ -394,7 +441,7 @@ impl<'a> Tree<'a> {
         let node = self.forest.node(id)?;
         let stripped = attribute(node, "role").is_some().then(|| SnapshotNode {
             id: node.id,
-            parent: node.parent,
+            parent: self.forest.parent_of(node.id),
             local_name: node.local_name.clone(),
             attributes: node
                 .attributes
@@ -577,10 +624,24 @@ impl<'a> Tree<'a> {
         }
     }
 
-    /// Text that reaches this node: its own character data plus whatever its
-    /// ignored and excluded descendants pass up, in tree order.
+    /// Text that reaches this node: generated content, its own character data,
+    /// and whatever its ignored and excluded descendants pass up, in tree order.
+    ///
+    /// Spec: `AccName` 1.2 §4.3.2 steps 2.1 and 2.6; CSS Generated Content 3
+    /// §2; CSS Lists 3 §3.1.
     fn raw_text(&self, id: u32) -> String {
         let mut raw = String::new();
+        if let Some(marker) = self.forest.generated_marker(id)
+            && !marker.is_empty()
+        {
+            raw.push_str(&self.forest.transformed_text(id, marker));
+            raw.push(' ');
+        }
+        if let Some(before) = self.forest.generated_before(id)
+            && !before.is_empty()
+        {
+            raw.push_str(&self.forest.transformed_text(id, before));
+        }
         for child in self.forest.child_ids(id) {
             if self.hidden.contains(child) || self.reparented.contains_key(child) {
                 continue;
@@ -589,7 +650,10 @@ impl<'a> Tree<'a> {
                 continue;
             };
             if is_text(node) {
-                raw.push_str(&node.text);
+                if self.self_hidden.contains(child) {
+                    continue;
+                }
+                raw.push_str(&self.forest.transformed_text(*child, &node.text));
                 continue;
             }
             if let Some(text) = self.propagate.get(child) {
@@ -605,6 +669,11 @@ impl<'a> Tree<'a> {
                     raw.push_str(text);
                 }
             }
+        }
+        if let Some(after) = self.forest.generated_after(id)
+            && !after.is_empty()
+        {
+            raw.push_str(&self.forest.transformed_text(id, after));
         }
         raw
     }
@@ -1095,17 +1164,20 @@ fn keeps_landmark_role(forest: &Forest<'_>, id: u32, role: Role) -> bool {
     !accessible_name(forest, id).text.is_empty()
 }
 
-/// Ids hidden by the `hidden` attribute or `aria-hidden="true"` on
-/// themselves or any ancestor. `forest.order` is preorder, so a parent is
+/// Ids whose whole subtree is removed by the `hidden` attribute,
+/// `aria-hidden="true"`, a never-rendered metadata element, or computed
+/// `display: none`. `forest.order` is flat-tree preorder, so a parent is
 /// always visited before its children.
 fn hidden_subtrees(forest: &Forest<'_>) -> BTreeSet<u32> {
     let mut hidden = BTreeSet::new();
     for id in &forest.order {
-        let Some(node) = forest.node(*id) else {
+        if forest.node(*id).is_none() {
             continue;
-        };
-        let parent_hidden = node.parent.is_some_and(|parent| hidden.contains(&parent));
-        if parent_hidden || is_hidden(node) {
+        }
+        let parent_hidden = forest
+            .parent_of(*id)
+            .is_some_and(|parent| hidden.contains(&parent));
+        if parent_hidden || forest.is_subtree_hidden(*id) {
             hidden.insert(*id);
         }
     }

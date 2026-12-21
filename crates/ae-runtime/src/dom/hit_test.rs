@@ -356,16 +356,14 @@ pub(super) fn unretargeted_elements_from_point_in(
     let doc_x = x + f64::from(scroll_x);
     let doc_y = y + f64::from(scroll_y);
     let mut hits = Vec::new();
-    visit(
-        root,
+    let walk = HitWalk {
         styles,
         viewport,
         root_font_px,
-        Affine2D::IDENTITY,
-        doc_x,
-        doc_y,
-        &mut hits,
-    );
+        x: doc_x,
+        y: doc_y,
+    };
+    visit(root, Affine2D::IDENTITY, &mut hits, &walk);
     hits.reverse();
     hits.dedup();
     hits
@@ -1070,25 +1068,30 @@ impl DocumentView for FileDocumentView {
     }
 }
 
+/// Immutable point-in-fragment inputs shared by the recursive hit walk.
+struct HitWalk<'a> {
+    styles: &'a StyleMap,
+    viewport: (f64, f64),
+    root_font_px: f64,
+    x: f64,
+    y: f64,
+}
+
 /// Later fragments paint above earlier ones, so the last containing box wins.
 /// `::before` and `::after` boxes hit-test targeting their originating element.
 fn visit(
     fragment: &Fragment,
-    styles: &StyleMap,
-    viewport: (f64, f64),
-    root_font_px: f64,
     parent_affine: Affine2D,
-    x: f64,
-    y: f64,
     hits: &mut Vec<NodeSlot>,
+    walk: &HitWalk<'_>,
 ) {
     let own_affine = if let Some(node) = border_box(fragment) {
         parent_affine.multiply(fragment_local_affine(
-            styles,
+            walk.styles,
             node,
             fragment.rect,
-            viewport,
-            root_font_px,
+            walk.viewport,
+            walk.root_font_px,
             None,
         ))
     } else {
@@ -1097,24 +1100,15 @@ fn visit(
     if let Some(node) = hit_box(fragment)
         && let Some(inverse) = own_affine.invert()
     {
-        let (lx, ly) = inverse.map_point(x, y);
+        let (lx, ly) = inverse.map_point(walk.x, walk.y);
         if contains(fragment.rect, lx, ly)
-            && !pointer_events_none_for_fragment(styles, node, fragment.box_pseudo)
+            && !pointer_events_none_for_fragment(walk.styles, node, fragment.box_pseudo)
         {
             hits.push(node);
         }
     }
     for child in &fragment.children {
-        visit(
-            child,
-            styles,
-            viewport,
-            root_font_px,
-            own_affine,
-            x,
-            y,
-            hits,
-        );
+        visit(child, own_affine, hits, walk);
     }
 }
 

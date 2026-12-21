@@ -12,6 +12,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use ae_css::shape::{ShapeBox, ShapeOutside, parse_shape_outside};
 use ae_css::{ComponentValue, LengthPercentage, LengthUnit, Token, ValueContext};
 use ae_style::computed::{ComputedStyle, PropertyValue, initial_value};
 use ae_style::is_inherited_property;
@@ -321,6 +322,11 @@ pub(crate) struct UsedStyle {
     pub container: Option<ContainerKind>,
     pub container_names: Vec<String>,
     pub columns: ColumnSpec,
+    /// Parsed `shape-outside` value (CSS Shapes Level 1 §6.1).
+    pub shape_outside: ShapeOutside,
+    /// Unresolved `shape-margin`; percentages refer to the containing block's
+    /// inline size (CSS Shapes Level 1 §6.3).
+    pub shape_margin: LengthPercentage,
 }
 
 pub(crate) fn resolve_cached(
@@ -422,6 +428,8 @@ pub(crate) fn resolve_with_fonts(
         container: container_kind_of(style)?,
         container_names: container_names_of(style)?,
         columns: columns_of(style, font_size, root_font_size)?,
+        shape_outside: shape_outside_of(style)?,
+        shape_margin: shape_margin_of(style)?,
         font,
         features: font_features(style)?,
         font_size,
@@ -1185,6 +1193,36 @@ fn position_of(style: &ComputedStyle) -> Result<Position, LayoutError> {
     }
 }
 
+fn shape_outside_of(style: &ComputedStyle) -> Result<ShapeOutside, LayoutError> {
+    match style.get("shape-outside") {
+        None => Ok(ShapeOutside::None),
+        Some(PropertyValue::Keyword(keyword)) if keyword == "none" => Ok(ShapeOutside::None),
+        Some(PropertyValue::Keyword(keyword)) => ShapeBox::from_ident(keyword)
+            .map(ShapeOutside::Box)
+            .ok_or_else(|| LayoutError::unsupported("shape-outside", keyword)),
+        Some(PropertyValue::Tokens(tokens)) => parse_shape_outside(tokens)
+            .ok_or_else(|| LayoutError::unsupported("shape-outside", "invalid tokens")),
+        Some(other) => Err(LayoutError::unsupported(
+            "shape-outside",
+            &other.serialize(),
+        )),
+    }
+}
+
+fn shape_margin_of(style: &ComputedStyle) -> Result<LengthPercentage, LayoutError> {
+    match style.get("shape-margin") {
+        None => Ok(LengthPercentage::Length(0.0, LengthUnit::Px)),
+        Some(PropertyValue::LengthPercentage(length)) => Ok(length.clone()),
+        Some(PropertyValue::Percentage(percent)) => Ok(LengthPercentage::Percentage(*percent)),
+        Some(PropertyValue::Number(number)) if number.abs() <= f64::EPSILON => {
+            Ok(LengthPercentage::Length(0.0, LengthUnit::Px))
+        }
+        Some(PropertyValue::Tokens(tokens)) => ae_css::shape::parse_shape_margin(tokens)
+            .ok_or_else(|| LayoutError::unsupported("shape-margin", "invalid tokens")),
+        Some(other) => Err(LayoutError::unsupported("shape-margin", &other.serialize())),
+    }
+}
+
 fn float_of(style: &ComputedStyle) -> Result<Option<FloatSide>, LayoutError> {
     let value = one_keyword(
         style,
@@ -1710,7 +1748,13 @@ fn reject_unimplemented(style: &ComputedStyle) -> Result<(), LayoutError> {
     let keywords: &[(&str, &[&str])] = &[
         (
             "writing-mode",
-            &["horizontal-tb", "vertical-rl", "vertical-lr"],
+            &[
+                "horizontal-tb",
+                "vertical-rl",
+                "vertical-lr",
+                "sideways-rl",
+                "sideways-lr",
+            ],
         ),
         ("text-orientation", &["mixed", "upright", "sideways"]),
         ("text-combine-upright", &["none"]),

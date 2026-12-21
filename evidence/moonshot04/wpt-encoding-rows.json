@@ -1,0 +1,18 @@
+{
+  "suite": "wpt/encoding",
+  "crate": "ae-encoding",
+  "totals": {"pass": 3889, "fail": 0, "measured": 3889},
+  "rows": {
+    "api-basics.any.js": {"pass": 4, "fail": 0, "measured": 4},
+    "api-invalid-label.any.js": {"pass": 3420, "fail": 0, "measured": 3420},
+    "api-replacement-encodings.any.js": {"pass": 6, "fail": 0, "measured": 6},
+    "single-byte-decoder.any.js": {"pass": 168, "fail": 0, "measured": 168},
+    "textdecoder-byte-order-marks.any.js": {"pass": 3, "fail": 0, "measured": 3},
+    "textdecoder-eof.any.js": {"pass": 1, "fail": 0, "measured": 1},
+    "textdecoder-fatal.any.js": {"pass": 37, "fail": 0, "measured": 37},
+    "textdecoder-ignorebom.any.js": {"pass": 3, "fail": 0, "measured": 3},
+    "textdecoder-labels.any.js": {"pass": 222, "fail": 0, "measured": 222},
+    "textdecoder-streaming.any.js": {"pass": 15, "fail": 0, "measured": 15},
+    "textdecoder-utf16-surrogates.any.js": {"pass": 10, "fail": 0, "measured": 10}
+  }
+}

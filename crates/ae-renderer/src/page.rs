@@ -563,6 +563,9 @@ impl Page {
         }
         let idx = json_number(&json, "idx");
         let handle = if idx >= 0.0 && idx.fract() == 0.0 {
+            // The script's `idx` is a DOM index; non-negative integral f32
+            // values fit the JS array-index range this hit test uses.
+            #[allow(clippy::cast_possible_truncation)]
             let index = usize::try_from(idx as i64).unwrap_or(usize::MAX);
             let doc = self
                 .embed
@@ -948,7 +951,7 @@ impl Page {
                             } else {
                                 String::new()
                             };
-                            state.focused_tag = tag.clone();
+                            state.focused_tag.clone_from(&tag);
                             state.focused_input_type = truncate_wire(&input_type, MAX_STRING_BYTES);
                             state.focused_has_link = link_target_at(document, slot)?.is_some();
                             state.focused_is_password =
@@ -963,19 +966,18 @@ impl Page {
                             } else {
                                 document.text_content(slot).unwrap_or_default()
                             };
-                            state.focused_value = truncate_wire(&value, MAX_EXPR_BYTES).to_owned();
+                            state.focused_value = truncate_wire(&value, MAX_EXPR_BYTES);
                         }
                         state.selected_text = truncate_wire(
                             &document.extract_selection().unwrap_or_default(),
                             MAX_EXPR_BYTES,
-                        )
-                        .to_owned();
+                        );
                         state.hovered_handle = document.hovered_element().map(node_handle);
                         state.active_transitions = document.has_active_transitions();
                         state.pending_animation_events =
                             document.has_pending_transition_or_animation_events();
                         state.title = document_title(document).map_or_else(String::new, |title| {
-                            truncate_wire(&title, MAX_STRING_BYTES).to_owned()
+                            truncate_wire(&title, MAX_STRING_BYTES)
                         });
                         Ok(())
                     })
@@ -1032,9 +1034,7 @@ impl Page {
                         let focused = document.focused_element();
                         let focused_id = focused
                             .and_then(|slot| document.attribute(slot, "id").ok().flatten())
-                            .map_or_else(String::new, |id| {
-                                truncate_wire(id, MAX_STRING_BYTES).to_owned()
-                            });
+                            .map_or_else(String::new, |id| truncate_wire(id, MAX_STRING_BYTES));
                         (focused.map(node_handle), focused_id)
                     }
                     None => (None, String::new()),
@@ -1177,8 +1177,8 @@ impl Page {
                 let highlighted_fragments = self.selection_highlight_count()?;
                 Ok(DomResult::Selection(SelectionReport {
                     changed,
-                    selected_text: truncate_wire(&selected_text, MAX_EXPR_BYTES).to_owned(),
-                    copied_text: truncate_wire(&copied_text, MAX_EXPR_BYTES).to_owned(),
+                    selected_text: truncate_wire(&selected_text, MAX_EXPR_BYTES),
+                    copied_text: truncate_wire(&copied_text, MAX_EXPR_BYTES),
                     highlighted_fragments,
                 }))
             }
@@ -1345,7 +1345,7 @@ impl Page {
                     })
                     .map_err(|err| PageError::new(err.to_string()))?;
                 Ok(DomResult::Text {
-                    text: truncate_wire(&text, MAX_EXPR_BYTES).to_owned(),
+                    text: truncate_wire(&text, MAX_EXPR_BYTES),
                 })
             }
             DomOp::TakeNavigation => {
@@ -1353,7 +1353,7 @@ impl Page {
                     self.embed
                         .take_pending_navigation()
                         .map(|pending| PendingNavigation {
-                            url: truncate_wire(&pending.url, MAX_STRING_BYTES).to_owned(),
+                            url: truncate_wire(&pending.url, MAX_STRING_BYTES),
                             replace: pending.replace,
                             reload: pending.reload,
                         });

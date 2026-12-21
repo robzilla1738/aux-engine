@@ -504,7 +504,6 @@ fn resolve_container_slot(root: &ae_layout::ElementNode<'_>, path: &[usize]) -> 
 }
 
 #[allow(dead_code)]
-#[allow(dead_code)]
 pub(super) fn hit_test_element(
     laid: &LaidDocument,
     document: &Document,

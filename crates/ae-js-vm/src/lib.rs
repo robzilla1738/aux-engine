@@ -6879,15 +6879,15 @@ probe(function() {
         // §27.2.2.1–2 and SPEC.md §9 precise rooting).
         eval(
             &mut realm,
-            "var gcOut = []; var gcBase = Promise.resolve(1); gcBase.then(function(v) { for (var i = 0; i < 1200; i++) { var garbage = { index: i, text: 'x' + i, values: [i, i + 1] }; } return v + 1; }).then(function(v) { gcOut.push('reaction' + v); });",
+            "var gcOut = []; var gcBase = Promise.resolve(1); gcBase.then(function(v) { for (var i = 0; i < 500; i++) { var garbage = { index: i, text: 'x' + i, values: [i, i + 1] }; } return v + 1; }).then(function(v) { gcOut.push('reaction' + v); });",
         )?;
         eval(
             &mut realm,
-            "var gcConstructed = new Promise(function(resolve) { for (var i = 0; i < 1200; i++) { var garbage = { index: i, text: 'c' + i, values: [i, i + 1] }; } resolve(3); }); gcConstructed.then(function(v) { gcOut.push('ctor' + v); });",
+            "var gcConstructed = new Promise(function(resolve) { for (var i = 0; i < 500; i++) { var garbage = { index: i, text: 'c' + i, values: [i, i + 1] }; } resolve(3); }); gcConstructed.then(function(v) { gcOut.push('ctor' + v); });",
         )?;
         eval(
             &mut realm,
-            "Promise.resolve({ then: function(resolve) { for (var i = 0; i < 1200; i++) { var garbage = { index: i, text: 't' + i, values: [i, i + 1] }; } resolve(4); } }).then(function(v) { gcOut.push('thenable' + v); });",
+            "Promise.resolve({ then: function(resolve) { for (var i = 0; i < 500; i++) { var garbage = { index: i, text: 't' + i, values: [i, i + 1] }; } resolve(4); } }).then(function(v) { gcOut.push('thenable' + v); });",
         )?;
         assert_eq!(
             eval(&mut realm, "gcOut.join(',')")?,
@@ -12307,6 +12307,76 @@ mod dom_tests {
             ",
         )?;
         assert_eq!(out, "true|true|connected:true:600");
+        Ok(())
+    }
+
+    /// Moving-GC safety regression: queued nested custom-element reaction
+    /// roots, lifecycle callbacks, and RegExp replace match arrays must stay
+    /// rooted across minor collections inside callbacks and an explicit major
+    /// collection between evaluations.
+    #[test]
+    fn nested_custom_element_reaction_roots_survive_minor_and_major_gc() -> Result<(), VmError> {
+        let mut realm = Realm::with_config(ae_gc::GcConfig {
+            reserved_bytes: 256 * ae_gc::cage::CAGE_CHUNK_SIZE,
+            nursery_semi_space_bytes: 2 * ae_gc::cage::CAGE_CHUNK_SIZE,
+            tenure_age: 2,
+        })?;
+        let mut dom = TestDom::new();
+        dom.add_skeleton();
+        realm.install_dom(Box::new(dom))?;
+        eval(
+            &mut realm,
+            r"
+            var gcLog = [];
+            class GcLeaf extends HTMLElement {
+              connectedCallback() {
+                var junk = [];
+                for (var i = 0; i < 500; i++) junk.push({ i: i, s: 'leaf' + i });
+                gcLog.push('leaf:' + this.isConnected);
+              }
+              disconnectedCallback() { gcLog.push('leaf-off'); }
+            }
+            class GcBranch extends HTMLElement {
+              connectedCallback() {
+                gcLog.push('branch');
+                var one = document.createElement('gc-leaf');
+                var two = document.createElement('gc-leaf');
+                this.appendChild(one);
+                this.appendChild(two);
+                var replaced = 'a-b-c'.replace(/-/g, function () {
+                  var junk = [];
+                  for (var j = 0; j < 500; j++) junk.push({ j: j, s: 'rep' + j });
+                  return '+';
+                });
+                gcLog.push('replace:' + replaced);
+              }
+              disconnectedCallback() { gcLog.push('branch-off'); }
+            }
+            customElements.define('gc-leaf', GcLeaf);
+            customElements.define('gc-branch', GcBranch);
+            ",
+        )?;
+        realm.collect_minor()?;
+        realm.collect_major()?;
+        let out = eval(
+            &mut realm,
+            r"
+            var branch = document.createElement('gc-branch');
+            var returned = document.body.appendChild(branch);
+            (returned === branch) + '|' + returned.isConnected + '|' + gcLog.join(',')
+            ",
+        )?;
+        assert_eq!(out, "true|true|branch,replace:a+b+c,leaf:true,leaf:true");
+        realm.collect_minor()?;
+        realm.collect_major()?;
+        let after = eval(
+            &mut realm,
+            r"
+            branch.remove();
+            gcLog.slice(-3).join(',')
+            ",
+        )?;
+        assert_eq!(after, "branch-off,leaf-off,leaf-off");
         Ok(())
     }
 

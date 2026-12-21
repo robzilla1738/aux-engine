@@ -871,43 +871,48 @@ impl<'gc> Interp<'gc> {
         &mut self,
         elements: &[(u64, String)],
     ) -> Result<(), Fail<'gc>> {
-        let store = self.ce_store()?;
-        if !self.ce_has_definitions(&store)? {
+        let has_definitions = {
+            let store = self.ce_store()?;
+            self.ce_has_definitions(&store)?
+        };
+        if !has_definitions {
             return Ok(());
         }
         for &(handle, _) in elements {
-            let (was, upgraded) = {
+            let upgraded = {
                 let store = self.ce_store()?;
                 let Some(record) = self.ce_record(&store, handle)? else {
                     continue;
                 };
-                (
-                    self.ce_record_flag(record, ELEMENT_CONNECTED)?,
-                    self.ce_record_flag(record, ELEMENT_UPGRADED)?,
-                )
+                if !self.ce_record_flag(record, ELEMENT_UPGRADED)? {
+                    continue;
+                }
+                self.ce_record_flag(record, ELEMENT_CONNECTED)?
             };
-            if !upgraded {
-                continue;
-            }
             let now = self.ce_is_connected(handle)?;
-            if now == was {
+            if now == upgraded {
                 continue;
             }
-            // `ce_is_connected` can allocate, so the record is fetched again
-            // rather than kept unrooted across that call.
-            let store = self.ce_store()?;
-            let Some(record) = self.ce_record(&store, handle)? else {
-                continue;
-            };
-            self.ce_set_record(record, ELEMENT_CONNECTED, Val::bool(now))?;
-            let Some(wrapper) = self.ce_cached_wrapper(handle)? else {
-                continue;
-            };
-            if now {
-                self.ce_invoke(wrapper, "connectedCallback", &[])?;
-            } else {
-                self.ce_invoke(wrapper, "disconnectedCallback", &[])?;
-            }
+            // No bare Val may survive the connectivity query, and the record
+            // and wrapper must stay rooted across the callback's allocations.
+            self.with_native_roots(|vm| {
+                let store = vm.ce_store()?;
+                let Some(record) = vm.ce_record(&store, handle)? else {
+                    return Ok(());
+                };
+                let record = vm.root_native(record);
+                vm.ce_set_record(record.get(vm), ELEMENT_CONNECTED, Val::bool(now))?;
+                let Some(wrapper) = vm.ce_cached_wrapper(handle)? else {
+                    return Ok(());
+                };
+                let wrapper = vm.root_native(wrapper);
+                if now {
+                    vm.ce_invoke(wrapper.get(vm), "connectedCallback", &[])?;
+                } else {
+                    vm.ce_invoke(wrapper.get(vm), "disconnectedCallback", &[])?;
+                }
+                Ok(())
+            })?;
         }
         Ok(())
     }
@@ -916,26 +921,24 @@ impl<'gc> Interp<'gc> {
     /// definition exists and whose state is still undefined (§4.13.5).
     fn ce_upgrade_connected_scoped(&mut self, elements: &[(u64, String)]) -> Result<(), Fail<'gc>> {
         for &(handle, ref local_name) in elements {
-            {
+            let already_recorded = {
                 let store = self.ce_store()?;
-                if self.ce_record(&store, handle)?.is_some() {
-                    continue;
-                }
-                if self.ce_definition_by_name(&store, local_name)?.is_none() {
-                    continue;
-                }
+                self.ce_record(&store, handle)?.is_some()
+            };
+            if already_recorded {
+                continue;
             }
             if !self.ce_is_connected(handle)? {
                 continue;
             }
-            // Re-read the definition after `ce_is_connected`: keeping a GC
-            // value unrooted across a host call that can allocate would risk
-            // a stale pointer after a nursery collection.
-            let store = self.ce_store()?;
-            let Some(definition) = self.ce_definition_by_name(&store, local_name)? else {
-                continue;
-            };
-            self.ce_upgrade_element(handle, definition, local_name)?;
+            self.with_native_roots(|vm| {
+                let store = vm.ce_store()?;
+                let Some(definition) = vm.ce_definition_by_name(&store, local_name)? else {
+                    return Ok(());
+                };
+                let definition = vm.root_native(definition);
+                vm.ce_upgrade_element(handle, definition.get(vm), local_name)
+            })?;
         }
         Ok(())
     }
@@ -950,10 +953,14 @@ impl<'gc> Interp<'gc> {
         if self.ce_record(&store, handle)?.is_some() {
             return Ok(());
         }
-        let Some(definition) = self.ce_definition_by_name(&store, &local_name)? else {
-            return Ok(());
-        };
-        self.ce_upgrade_element(handle, definition, &local_name)
+        self.with_native_roots(|vm| {
+            let store = vm.ce_store()?;
+            let Some(definition) = vm.ce_definition_by_name(&store, &local_name)? else {
+                return Ok(());
+            };
+            let definition = vm.root_native(definition);
+            vm.ce_upgrade_element(handle, definition.get(vm), &local_name)
+        })
     }
 
     /// *Upgrade an element* (WHATWG HTML §4.13.5).

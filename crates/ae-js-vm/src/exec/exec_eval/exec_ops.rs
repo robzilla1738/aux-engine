@@ -9829,112 +9829,132 @@ impl<'gc> Interp<'gc> {
         if !self.is_object(this)? {
             return Err(self.type_error("Symbol.replace requires an object receiver"));
         }
-        let units = self.string_units(string)?;
-        let length_s = units.len();
-        let functional = self.is_callable(replace)?;
-        let replace_string = if functional {
-            Vec::new()
-        } else {
-            self.string_units(replace)?
-        };
-        let flags_val = self.get_str(this, "flags")?;
-        let flags = self.to_string(flags_val)?;
-        let global = flags.contains('g');
-        let unicode_val = self.get_str(this, "unicode")?;
-        let unicode = global && (self.to_boolean(unicode_val)? || flags.contains('v'));
-        if global {
-            self.set_str(this, "lastIndex", Val::number(0.0), true)?;
-        }
-        let mut results = Vec::new();
-        let mut iterations = 0u64;
-        loop {
-            iterations += 1;
-            if iterations > 1_000_000 {
-                return Err(self.type_error("replace iteration limit"));
-            }
-            let item = self.regexp_exec_abstract(this, &units)?;
-            if item.cell.is_none() {
-                break;
-            }
-            results.push(item);
-            if !global {
-                break;
-            }
-            let matched = self.get_str(item, "0")?;
-            if self.string_units(matched)?.is_empty() {
-                let last = self.get_str(this, "lastIndex")?;
-                let this_index = self.to_length(last)? as usize;
-                let next = advance_string_index(&units, this_index, unicode);
-                self.set_str(this, "lastIndex", Val::number(next as f64), true)?;
-            }
-        }
-        let mut accumulated: Vec<u16> = Vec::new();
-        let mut next_position = 0usize;
-        for item in results {
-            let len_val = self.get_str(item, "length")?;
-            let result_len = self.to_number(len_val)?.max(1.0);
-            let captures = result_len as usize - 1;
-            let matched_val = self.get_str(item, "0")?;
-            let matched = self.string_units(matched_val)?;
-            let position_val = self.get_str(item, "index")?;
-            let position_raw = self.to_number(position_val)?;
-            let position = position_raw.max(0.0).min(length_s as f64) as usize;
-            let mut capture_vals = Vec::new();
-            let mut capture_texts: Vec<Option<Vec<u16>>> = Vec::new();
-            for index in 1..=captures {
-                let cap = self.get_str(item, &index.to_string())?;
-                if self.is_undefined(cap) {
-                    capture_vals.push(cap);
-                    capture_texts.push(None);
-                } else {
-                    let text = self.string_units(cap)?;
-                    capture_texts.push(Some(text));
-                    capture_vals.push(cap);
-                }
-            }
-            let named_val = self.get_str(item, "groups")?;
-            let has_named = !self.is_undefined(named_val);
-            let replacement = if functional {
-                let mut args = vec![self.new_string_units(&matched)?];
-                args.extend(capture_vals.iter().copied());
-                args.push(Val::number(position as f64));
-                args.push(self.new_string_units(&units)?);
-                // ECMA-262 §22.2.6.10 step 16: when the match carries named
-                // captures the groups object is the replacer's final argument.
-                if has_named {
-                    args.push(named_val);
-                }
-                let called = self.call_value(replace, Val::undef(), &args, CallMode::Call)?;
-                self.string_units(called)?
+        self.with_native_roots(|vm| {
+            let this = vm.root_native(this);
+            let string = vm.root_native(string);
+            let replace = vm.root_native(replace);
+            let units = vm.string_units(string.get(vm))?;
+            let length_s = units.len();
+            let functional = vm.is_callable(replace.get(vm))?;
+            let replace_string = if functional {
+                Vec::new()
             } else {
-                // Step 14.l.i: a substitution string coerces the named captures
-                // through `ToObject` before any `$<name>` expansion, so a
-                // `groups` value that cannot be boxed throws here.
-                let named = if has_named {
-                    Some(self.to_object(named_val)?)
-                } else {
-                    None
-                };
-                self.get_substitution(
-                    &matched,
-                    &units,
-                    position,
-                    &capture_texts,
-                    &replace_string,
-                    named,
-                )?
+                vm.string_units(replace.get(vm))?
             };
-            if position >= next_position {
-                let head = next_position.min(length_s);
-                accumulated.extend_from_slice(&units[head..position]);
-                accumulated.extend_from_slice(&replacement);
-                next_position = position.saturating_add(matched.len());
+            let flags_val = vm.get_str(this.get(vm), "flags")?;
+            let flags = vm.to_string(flags_val)?;
+            let global = flags.contains('g');
+            let unicode_val = vm.get_str(this.get(vm), "unicode")?;
+            let unicode = global && (vm.to_boolean(unicode_val)? || flags.contains('v'));
+            if global {
+                vm.set_str(this.get(vm), "lastIndex", Val::number(0.0), true)?;
             }
-        }
-        if next_position < length_s {
-            accumulated.extend_from_slice(&units[next_position..]);
-        }
-        self.new_string_units(&accumulated)
+            // Match result objects and capture values live in native vectors
+            // across allocation and user callbacks; publish each as a native
+            // root rather than a bare Val that a moving collection can stale.
+            let mut results: Vec<crate::exec::NativeRoot<'gc>> = Vec::new();
+            let mut iterations = 0u64;
+            loop {
+                iterations += 1;
+                if iterations > 1_000_000 {
+                    return Err(vm.type_error("replace iteration limit"));
+                }
+                let item = vm.regexp_exec_abstract(this.get(vm), &units)?;
+                if item.cell.is_none() {
+                    break;
+                }
+                let item = vm.root_native(item);
+                results.push(item);
+                if !global {
+                    break;
+                }
+                let matched = vm.get_str(item.get(vm), "0")?;
+                if vm.string_units(matched)?.is_empty() {
+                    let last = vm.get_str(this.get(vm), "lastIndex")?;
+                    let this_index = vm.to_length(last)? as usize;
+                    let next = advance_string_index(&units, this_index, unicode);
+                    vm.set_str(this.get(vm), "lastIndex", Val::number(next as f64), true)?;
+                }
+            }
+            let mut accumulated: Vec<u16> = Vec::new();
+            let mut next_position = 0usize;
+            for item in results {
+                let item = item.get(vm);
+                let len_val = vm.get_str(item, "length")?;
+                let result_len = vm.to_number(len_val)?.max(1.0);
+                let captures = result_len as usize - 1;
+                let matched_val = vm.get_str(item, "0")?;
+                let matched = vm.string_units(matched_val)?;
+                let position_val = vm.get_str(item, "index")?;
+                let position_raw = vm.to_number(position_val)?;
+                let position = position_raw.max(0.0).min(length_s as f64) as usize;
+                let mut capture_vals: Vec<crate::exec::NativeRoot<'gc>> = Vec::new();
+                let mut capture_texts: Vec<Option<Vec<u16>>> = Vec::new();
+                for index in 1..=captures {
+                    let cap = vm.get_str(item, &index.to_string())?;
+                    let cap = vm.root_native(cap);
+                    let cap_value = cap.get(vm);
+                    if vm.is_undefined(cap_value) {
+                        capture_vals.push(cap);
+                        capture_texts.push(None);
+                    } else {
+                        let text = vm.string_units(cap_value)?;
+                        capture_texts.push(Some(text));
+                        capture_vals.push(cap);
+                    }
+                }
+                let groups = vm.get_str(item, "groups")?;
+                let named_val = vm.root_native(groups);
+                let named_value = named_val.get(vm);
+                let has_named = !vm.is_undefined(named_value);
+                let replacement = if functional {
+                    let matched_arg_value = vm.new_string_units(&matched)?;
+                    let matched_arg = vm.root_native(matched_arg_value);
+                    let units_arg_value = vm.new_string_units(&units)?;
+                    let units_arg = vm.root_native(units_arg_value);
+                    let mut args = vec![matched_arg.get(vm)];
+                    args.extend(capture_vals.iter().map(|root| root.get(vm)));
+                    args.push(Val::number(position as f64));
+                    args.push(units_arg.get(vm));
+                    // ECMA-262 §22.2.6.10 step 16: when the match carries named
+                    // captures the groups object is the replacer's final argument.
+                    if has_named {
+                        args.push(named_val.get(vm));
+                    }
+                    let called =
+                        vm.call_value(replace.get(vm), Val::undef(), &args, CallMode::Call)?;
+                    vm.string_units(called)?
+                } else {
+                    // Step 14.l.i: a substitution string coerces the named captures
+                    // through `ToObject` before any `$<name>` expansion, so a
+                    // `groups` value that cannot be boxed throws here.
+                    let named = if has_named {
+                        let object = vm.to_object(named_value)?;
+                        Some(vm.root_native(object))
+                    } else {
+                        None
+                    };
+                    vm.get_substitution(
+                        &matched,
+                        &units,
+                        position,
+                        &capture_texts,
+                        &replace_string,
+                        named.map(|root| root.get(vm)),
+                    )?
+                };
+                if position >= next_position {
+                    let head = next_position.min(length_s);
+                    accumulated.extend_from_slice(&units[head..position]);
+                    accumulated.extend_from_slice(&replacement);
+                    next_position = position.saturating_add(matched.len());
+                }
+            }
+            if next_position < length_s {
+                accumulated.extend_from_slice(&units[next_position..]);
+            }
+            vm.new_string_units(&accumulated)
+        })
     }
 
     /// `RegExp.prototype [Symbol.split]` (ECMA-262 §22.2.6.11): splits through

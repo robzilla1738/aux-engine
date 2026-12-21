@@ -82,6 +82,35 @@ Post-fix local mirror render: budgeted run removes all 77 skeletons
 (`SKELCHANGE:0`), no deadline error; unbudgeted render drops from 73.6 s to
 14.5 s with `skel:0`.
 
+## Follow-up: GC rooting under completed hydration
+
+Running the scoped hydration path on the real GitHub page exposed invalid
+freed/pending-sweep GC pointers once GC pressure reached the newly exercised
+hydration code (`String.prototype.replace`/`RegExp[Symbol.replace]` and nested
+custom-element reactions):
+
+- `RegExp.prototype [Symbol.replace]` cached match result objects, capture
+  values, and replacement arguments in bare `Val` vectors across allocations
+  and user replacer callbacks; a moving collection left stale pointers.
+- The scoped custom-element passes also retained store/record/definition
+  `Val`s across connectivity queries and lifecycle callbacks and did not root
+  the record/wrapper before invoking a callback.
+
+Both paths now publish native roots (`with_native_roots`/`root_native`) for
+match arrays, captures, named groups, replacement arguments, definitions,
+records, and wrappers, and re-fetch the custom-element store after any host
+call. A local GitHub mirror render with forced GC stress in every custom-element
+`connectedCallback` previously failed inside `regexp_sym_replace` with
+`invalid, freed, or pending-sweep GC pointer`; after the fix the same render
+reports `errs []`.
+
+Guarding test:
+`crates/ae-js-vm/src/lib.rs::dom_tests::nested_custom_element_reaction_roots_survive_minor_and_major_gc`
+nests custom-element creation/appends from `connectedCallback`, allocates
+enough garbage in those callbacks to force minor collections, runs
+`Realm::collect_minor`/`collect_major` between evaluations, and exercises a
+global regexp replace with an allocating replacer callback.
+
 ## Focused verification run on this branch
 
 - `cargo fmt --all` / `cargo fmt --all -- --check`.

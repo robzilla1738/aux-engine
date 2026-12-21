@@ -28,7 +28,7 @@ use ae_raster::LinearColor;
 use ae_render_tree::StyleMap;
 use ae_runtime::dom::{AdoptedSheetMap, node_handle, node_slot};
 use ae_shell_headless::render::{
-    LiveRenderCache, RenderOptions, layout_live_document, render_live_document_view,
+    LiveRenderCache, RenderOptions, layout_live_document, render_live_document_view_cached,
     resolve_live_document_styles,
 };
 
@@ -104,34 +104,6 @@ impl std::fmt::Display for PageError {
     }
 }
 
-/// Structural fingerprint used to count DOM mutations without trusting the
-/// page.
-///
-/// The count is `|Δ elements| + |Δ text bytes| + (1 if the serialization changed
-/// at all)`, so it is non-zero exactly when the document changed and grows with
-/// the size of the change.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) struct Fingerprint {
-    elements: u32,
-    text_bytes: u32,
-    serialized: u64,
-}
-
-impl Fingerprint {
-    /// Mutations between `self` (before) and `after`.
-    #[must_use]
-    pub(crate) const fn delta(self, after: Self) -> u32 {
-        let elements = self.elements.abs_diff(after.elements);
-        let text = self.text_bytes.abs_diff(after.text_bytes);
-        let changed = if self.serialized == after.serialized && elements == 0 && text == 0 {
-            0
-        } else {
-            1
-        };
-        elements.saturating_add(text).saturating_add(changed)
-    }
-}
-
 /// One live document bound to one view generation.
 #[derive(Debug)]
 pub(crate) struct Page {
@@ -143,6 +115,9 @@ pub(crate) struct Page {
     embed: Embed,
     frame_seq: FrameSeq,
     script_errors: Vec<String>,
+    /// Persistent render cache retaining parsed sheets, fonts, `@container`
+    /// boxes, and the glyph atlas across ticks, scrolls, and input repaints.
+    render_cache: LiveRenderCache,
     /// Frame ring, carried across documents of the same view.
     ring: Option<ae_ipc::shm::Ring>,
     /// Previous raster, for damage diffing.
@@ -173,6 +148,7 @@ impl Page {
             embed: Embed::empty().map_err(|err| PageError::new(err.to_string()))?,
             frame_seq: FrameSeq::new(first_frame).unwrap_or(FrameSeq::FIRST),
             script_errors: Vec::new(),
+            render_cache: LiveRenderCache::new(),
             ring: None,
             previous: None,
         })
@@ -250,7 +226,7 @@ impl Page {
             cache: RefCell::new(LiveRenderCache::default()),
         }));
 
-        let before = fingerprint(&embed)?;
+        let before_epoch = embed.dom_mutation_epoch();
         let mut resolve_external = |src: &str| {
             document_dir
                 .as_deref()
@@ -259,7 +235,7 @@ impl Page {
         let report = embed
             .run_document_scripts(&mut resolve_external)
             .map_err(|err| PageError::new(err.to_string()))?;
-        let after = fingerprint(&embed)?;
+        let mutated = embed.dom_mutation_epoch() != before_epoch;
 
         let mut page = Self {
             view,
@@ -270,6 +246,7 @@ impl Page {
             embed,
             frame_seq: FrameSeq::new(first_frame).unwrap_or(FrameSeq::FIRST),
             script_errors: report.errors,
+            render_cache: LiveRenderCache::new(),
             ring: None,
             previous: None,
         };
@@ -278,7 +255,7 @@ impl Page {
         Ok((
             page,
             LoadReport {
-                dom_mutations: before.delta(after),
+                dom_mutations: u32::from(mutated),
                 elapsed_us,
                 image,
             },
@@ -452,15 +429,18 @@ impl Page {
     /// # Errors
     /// Returns [`PageError`] when the tick or the subsequent paint fails.
     pub(crate) fn tick(&mut self, now_ms: u64) -> Result<TickReport, PageError> {
-        let before = fingerprint(&self.embed)?;
         let now = i64::try_from(now_ms).unwrap_or(i64::MAX);
-        let callbacks_ran = self
+        let report = self
             .embed
-            .tick(now)
+            .tick_detailed(now)
             .map_err(|err| PageError::new(err.to_string()))?;
-        let after = fingerprint(&self.embed)?;
-        let dom_mutations = before.delta(after);
-        let image = if dom_mutations > 0 || callbacks_ran {
+        let callbacks_ran = report.ran_callbacks;
+        let dom_mutations = u32::from(report.dom_or_style_mutated);
+        let active_dom_animations = self.active_dom_animations();
+        // A callback that touched no observable document/style/scroll/canvas
+        // state and left no running transition or animation cannot change the
+        // frame, so skip the raster and full present for it.
+        let image = if dom_mutations > 0 || (callbacks_ran && active_dom_animations) {
             Some(self.render()?)
         } else {
             None
@@ -469,7 +449,7 @@ impl Page {
             dom_mutations,
             image,
             callbacks_ran,
-            active_dom_animations: self.active_dom_animations(),
+            active_dom_animations,
         })
     }
 
@@ -509,7 +489,7 @@ impl Page {
     /// # Errors
     /// Returns [`PageError`] when the expression fails.
     pub(crate) fn mutate(&mut self, expr: &str) -> Result<(String, u32), PageError> {
-        let before = fingerprint(&self.embed)?;
+        let before_epoch = self.embed.dom_mutation_epoch();
         let value = self.evaluate(expr)?;
         // WHATWG HTML §4.12.1: a script element inserted by an event handler is
         // prepared after the handler returns, so the runtime must drain the
@@ -518,8 +498,8 @@ impl Page {
         if let Ok(report) = self.embed.drain_dynamic_scripts() {
             self.script_errors.extend(report.errors);
         }
-        let after = fingerprint(&self.embed)?;
-        Ok((value, before.delta(after)))
+        let mutations = u32::from(self.embed.dom_mutation_epoch() != before_epoch);
+        Ok((value, mutations))
     }
 
     /// Hit-tests a viewport point, returning the element under it.
@@ -1390,7 +1370,9 @@ impl Page {
         self.render()
     }
 
-    /// Lays out and rasterizes the viewport.
+    /// Lays out and rasterizes the viewport using the page's persistent render
+    /// cache so parsed sheets, fonts, container measurements, and glyph masks
+    /// survive across ticks, scrolls, and input repaints.
     fn render(&mut self) -> Result<Image, PageError> {
         let mut options = render_options(self.width, self.height, self.scale_milli);
         let document = self
@@ -1398,7 +1380,7 @@ impl Page {
             .document()
             .ok_or_else(|| PageError::new("page has no live document"))?;
         options.scroll = Some(document.scroll_offset());
-        let live = render_live_document_view(&document, &options)
+        let live = render_live_document_view_cached(&document, &options, &mut self.render_cache)
             .map_err(|err| PageError::new(err.to_string()))?;
         Ok(Image {
             width: live.image.width,
@@ -2088,93 +2070,44 @@ pub(crate) const fn stride(width: u32) -> u32 {
     width.saturating_mul(4)
 }
 
-fn fingerprint(embed: &Embed) -> Result<Fingerprint, PageError> {
-    let Some(document) = embed.document() else {
-        return Ok(Fingerprint::default());
-    };
-    let mut print = Fingerprint::default();
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    let mut stack = vec![document.root()];
-    let mut budget = 200_000_usize;
-    while let Some(slot) = stack.pop() {
-        if budget == 0 {
-            break;
-        }
-        budget = budget.saturating_sub(1);
-        let node_type = document
-            .node_type(slot)
-            .map_err(|err| PageError::new(err.to_string()))?;
-        if node_type == 1 {
-            print.elements = print.elements.saturating_add(1);
-            if let Ok(name) = document.element_local_name(slot) {
-                for byte in name.as_bytes() {
-                    hash ^= u64::from(*byte);
-                    hash = hash.wrapping_mul(0x0100_0000_01b3);
-                }
-            }
-            if let Ok(names) = document.get_attribute_names(slot) {
-                for name in names {
-                    for byte in name.as_bytes() {
-                        hash ^= u64::from(*byte);
-                        hash = hash.wrapping_mul(0x0100_0000_01b3);
-                    }
-                    if let Ok(Some(value)) = document.attribute(slot, &name) {
-                        for byte in value.as_bytes() {
-                            hash ^= u64::from(*byte);
-                            hash = hash.wrapping_mul(0x0100_0000_01b3);
-                        }
-                    }
-                }
-            }
-        } else if node_type == 3
-            && let Ok(text) = document.text_content(slot)
-        {
-            let len = u32::try_from(text.len()).unwrap_or(u32::MAX);
-            print.text_bytes = print.text_bytes.saturating_add(len);
-            for byte in text.as_bytes() {
-                hash ^= u64::from(*byte);
-                hash = hash.wrapping_mul(0x0100_0000_01b3);
-            }
-        }
-        if let Ok(Some(child)) = document.first_child(slot) {
-            let mut cursor = Some(child);
-            while let Some(node) = cursor {
-                stack.push(node);
-                cursor = document.next_sibling(node).ok().flatten();
-            }
-        }
-    }
-    print.serialized = hash;
-    Ok(print)
-}
-
 #[cfg(test)]
 mod tests {
-    use super::Fingerprint;
-
-    fn print(elements: u32, text_bytes: u32, serialized: u64) -> Fingerprint {
-        Fingerprint {
-            elements,
-            text_bytes,
-            serialized,
-        }
-    }
-
     #[test]
-    fn fingerprint_is_zero_only_when_nothing_changed() {
-        let before = print(3, 10, 0xAA);
-        assert_eq!(before.delta(before), 0);
-    }
+    fn tick_paints_only_when_callbacks_or_dom_state_change()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{NavId, Page, ViewId};
 
-    #[test]
-    fn fingerprint_counts_structure_text_and_any_change() {
-        let before = print(3, 10, 0xAA);
-        assert_eq!(before.delta(print(4, 10, 0xAA)), 2);
-        assert_eq!(before.delta(print(3, 12, 0xAA)), 3);
-        // Same counters, different bytes: still reported as one change.
-        assert_eq!(before.delta(print(3, 10, 0xBB)), 1);
-        // Shrinking the tree counts the same as growing it.
-        assert_eq!(before.delta(print(1, 10, 0xAA)), 3);
+        let html = "<!doctype html><html><body><span id=\"out\">0</span>\
+            <script>\
+              var n = 0;\
+              setInterval(function () { n += 1; }, 25);\
+              setTimeout(function () { document.getElementById('out').textContent = '1'; }, 40);\
+            </script></body></html>";
+        let view = ViewId::new(1).ok_or("view id")?;
+        let (mut page, _) = Page::load(
+            view,
+            NavId::new(1),
+            "https://example.test/",
+            html,
+            320,
+            200,
+            1000,
+            (0, 0),
+            1,
+        )
+        .map_err(|error| error.to_string())?;
+        // First timer fires with no DOM mutation: the callback ran but no frame
+        // is needed and the mutation epoch reports no document change.
+        let quiet = page.tick(25).map_err(|error| error.to_string())?;
+        assert!(quiet.callbacks_ran);
+        assert_eq!(quiet.dom_mutations, 0);
+        assert!(quiet.image.is_none());
+        // The second timer mutates text: report the change and paint a frame.
+        let mutating = page.tick(40).map_err(|error| error.to_string())?;
+        assert!(mutating.callbacks_ran);
+        assert_eq!(mutating.dom_mutations, 1);
+        assert!(mutating.image.is_some());
+        Ok(())
     }
 
     /// Spec: SPEC §6 partition — a sandboxed child has no network loader, so

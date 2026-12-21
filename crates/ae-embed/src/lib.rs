@@ -228,6 +228,17 @@ impl Embed {
         self.document.as_ref().map(|document| document.borrow())
     }
 
+    /// Monotonic DOM/CSSOM/scroll/canvas mutation epoch reported by the active
+    /// DOM host (`0` when no document is installed).
+    ///
+    /// Embedders compare snapshots of this epoch around an operation to detect
+    /// whether it mutated observable document state in O(1), without walking
+    /// the tree.
+    #[must_use]
+    pub fn dom_mutation_epoch(&self) -> u64 {
+        self.session.dom_mutation_epoch()
+    }
+
     /// Replaces the [`DocumentView`] used for `window.innerWidth`/`innerHeight`,
     /// `matchMedia`, `getComputedStyle`, and `getBoundingClientRect` inside the
     /// live session realm, invalidating cached style and layout snapshots

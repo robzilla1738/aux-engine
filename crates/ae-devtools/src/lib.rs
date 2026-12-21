@@ -1968,6 +1968,21 @@ impl Session {
         }
     }
 
+    /// Evaluates `expression` in the live realm and returns the same value
+    /// string `Runtime.evaluate` reports, without constructing or parsing CDP
+    /// JSON for the round trip.
+    ///
+    /// Spec: CDP `Runtime.evaluate` (`result.value`/`description`).
+    ///
+    /// # Errors
+    /// Returns the interpreter error text when evaluation throws or is rejected.
+    pub fn evaluate_value(&mut self, expression: &str) -> Result<String, String> {
+        self.realm
+            .eval(expression)
+            .map(|outcome| outcome.value)
+            .map_err(|error| error.to_string())
+    }
+
     fn document_root(&mut self) -> Result<Json, DomHostError> {
         match &mut self.document {
             Some(bridge) => {
@@ -3778,6 +3793,13 @@ mod tests {
         assert_eq!(string_at(&cdp, &["result", "result", "type"])?, "number");
         assert_eq!(number_at(&bidi, &["result", "value"])?, "7");
         assert_eq!(string_at(&bidi, &["result", "type"])?, "number");
+        assert_eq!(session.evaluate_value("1+2*3")?, "7");
+        assert_eq!(session.evaluate_value("'hi'")?, "hi");
+        assert!(
+            session
+                .evaluate_value("missingGlobal")
+                .is_err_and(|message| message.contains("ReferenceError"))
+        );
 
         let assigned = session.cdp(
             r#"{"id":3,"method":"Runtime.evaluate","params":{"expression":"let answer = 40"}}"#,

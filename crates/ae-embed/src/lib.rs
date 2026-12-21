@@ -14,6 +14,7 @@
 //! Absent: a headed OS window (see `ae-shell` and `HostSurface`).
 
 pub mod host;
+#[cfg(test)]
 mod json;
 pub mod navigation;
 pub mod sdk;
@@ -36,6 +37,7 @@ use ae_js_vm::{DomHost, DomHostError, HostMouseEvent};
 pub use ae_runtime::dom::DocumentView;
 use ae_runtime::dom::{DocumentRef, RuntimeDomHost, dom_host_error, node_handle, node_slot};
 
+#[cfg(test)]
 use json::Json;
 
 /// C ABI version implemented by this crate and `libaux_engine`.
@@ -209,9 +211,9 @@ impl Embed {
     /// The request was rejected, the expression threw, or the response was not
     /// a successful evaluation.
     pub fn eval_js(&mut self, expression: &str) -> Result<String, EmbedError> {
-        let message = runtime_evaluate_request(expression);
-        let response = self.session.cdp(&message);
-        evaluated_value(&response)
+        self.session
+            .evaluate_value(expression)
+            .map_err(EmbedError::Exception)
     }
 
     /// Answer one CDP JSON-RPC message from this session, including
@@ -1123,19 +1125,13 @@ fn runtime_node(document: &Document, handle: u64) -> Result<RuntimeNode, DomHost
     })
 }
 
-fn runtime_evaluate_request(expression: &str) -> String {
-    let mut message =
-        String::from("{\"id\":1,\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":");
-    json::push_json_string(&mut message, expression);
-    message.push_str("}}");
-    message
-}
-
+#[cfg(test)]
 fn evaluated_value(response: &str) -> Result<String, EmbedError> {
     let value = json::parse(response).map_err(|error| EmbedError::Response(error.to_string()))?;
     interpret(&value)
 }
 
+#[cfg(test)]
 fn interpret(value: &Json) -> Result<String, EmbedError> {
     if let Some(error) = value.field("error") {
         let message = error
@@ -1177,6 +1173,7 @@ fn interpret(value: &Json) -> Result<String, EmbedError> {
     }
 }
 
+#[cfg(test)]
 fn exception_text(details: &Json) -> String {
     details
         .field("text")
@@ -1250,6 +1247,7 @@ fn snapshot_nodes_with_slots(
     Ok((nodes, slots))
 }
 
+#[cfg(test)]
 fn description_text(remote: &Json) -> String {
     remote
         .field("description")

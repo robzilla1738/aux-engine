@@ -48,19 +48,43 @@ pub(crate) fn call<'gc>(
     construct: bool,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     match id {
-        N_ATOB => html_atob(vm, args),
-        N_BTOA => html_btoa(vm, args),
+        N_ATOB => {
+            crate::exec::window_extra::window_this(vm, this, true)?;
+            html_atob(vm, args)
+        }
+        N_BTOA => {
+            crate::exec::window_extra::window_this(vm, this, true)?;
+            html_btoa(vm, args)
+        }
         N_PROMISE_REJECTION_EVENT_CTOR => {
             promise_rejection_event_ctor(vm, args, new_target, construct)
         }
         N_PROMISE_REJECTION_EVENT_PROMISE => promise_rejection_event_slot(vm, this, SLOT_PROMISE),
         N_PROMISE_REJECTION_EVENT_REASON => promise_rejection_event_slot(vm, this, SLOT_REASON),
-        N_WINDOW_NAME_GET => window_string_slot_get(vm, KEY_WINDOW_NAME),
-        N_WINDOW_NAME_SET => window_string_slot_set(vm, KEY_WINDOW_NAME, args),
-        N_WINDOW_STATUS_GET => window_string_slot_get(vm, KEY_WINDOW_STATUS),
-        N_WINDOW_STATUS_SET => window_string_slot_set(vm, KEY_WINDOW_STATUS, args),
-        N_WINDOW_CLOSED_GET => Ok(Val::bool(false)),
-        N_WINDOW_FRAME_ELEMENT_GET => Ok(Val::null()),
+        N_WINDOW_NAME_GET => {
+            crate::exec::window_extra::window_this(vm, this, false)?;
+            window_string_slot_get(vm, KEY_WINDOW_NAME)
+        }
+        N_WINDOW_NAME_SET => {
+            crate::exec::window_extra::window_this(vm, this, false)?;
+            window_string_slot_set(vm, KEY_WINDOW_NAME, args)
+        }
+        N_WINDOW_STATUS_GET => {
+            crate::exec::window_extra::window_this(vm, this, false)?;
+            window_string_slot_get(vm, KEY_WINDOW_STATUS)
+        }
+        N_WINDOW_STATUS_SET => {
+            crate::exec::window_extra::window_this(vm, this, false)?;
+            window_string_slot_set(vm, KEY_WINDOW_STATUS, args)
+        }
+        N_WINDOW_CLOSED_GET => {
+            crate::exec::window_extra::window_this(vm, this, false)?;
+            Ok(Val::bool(crate::exec::window_extra::window_closed(vm)?))
+        }
+        N_WINDOW_FRAME_ELEMENT_GET => {
+            crate::exec::window_extra::window_this(vm, this, false)?;
+            Ok(Val::null())
+        }
         _ => Err(host("unknown HTML global native")),
     }
 }

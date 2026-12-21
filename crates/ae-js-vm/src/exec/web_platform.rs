@@ -188,14 +188,23 @@ pub(crate) fn call<'gc>(
             })
         }
         N_DEVICE_PIXEL_RATIO => Ok(Val::number(1.0)),
-        N_WINDOW_SELF_ALIAS => vm.window_object(),
-        N_WINDOW_LENGTH => Ok(Val::number(0.0)),
+        N_WINDOW_SELF_ALIAS => {
+            crate::exec::window_extra::window_this(vm, this, false)?;
+            vm.window_object()
+        }
+        N_WINDOW_LENGTH => {
+            crate::exec::window_extra::window_this(vm, this, false)?;
+            Ok(Val::number(vm.window_frame_count()?))
+        }
         N_REPLACE_SCREEN => replaceable_set(vm, this, "screen", arg(0)),
         N_REPLACE_DPR => replaceable_set(vm, this, "devicePixelRatio", arg(0)),
         N_REPLACE_FRAMES => replaceable_set(vm, this, "frames", arg(0)),
         N_REPLACE_PARENT => replaceable_set(vm, this, "parent", arg(0)),
         N_REPLACE_LENGTH => replaceable_set(vm, this, "length", arg(0)),
-        N_WINDOW_POST_MESSAGE => window_post_message(vm, args),
+        N_WINDOW_POST_MESSAGE => {
+            crate::exec::window_extra::window_this(vm, this, true)?;
+            window_post_message(vm, args)
+        }
         N_WINDOW_POST_MESSAGE_DELIVER => window_post_message_deliver(vm, arg(0), arg(1)),
 
         N_FONT_FACE_CTOR => font_face_ctor(vm, args, new_target, construct),
@@ -945,11 +954,7 @@ fn replaceable_set<'gc>(
     name: &str,
     value: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
-    let target = if vm.is_nullish(this) {
-        vm.window_object()?
-    } else {
-        this
-    };
+    let target = crate::exec::window_extra::window_this(vm, this, false)?;
     let Some(cell) = target.cell else {
         return Err(vm.type_error("Illegal invocation"));
     };

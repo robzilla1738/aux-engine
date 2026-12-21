@@ -4842,7 +4842,11 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
             function_proto,
             false,
         )?;
-        def_gc(scope, global, method.name, func, true, false, true)?;
+        let enumerable = matches!(
+            method.name,
+            "structuredClone" | "requestAnimationFrame" | "cancelAnimationFrame"
+        );
+        def_gc(scope, global, method.name, func, true, enumerable, true)?;
         // ECMA-262 §20.1.2.12-13: Number.parseInt/parseFloat ARE the global
         // functions — the same object installed in both places.
         if method.name == "parseInt" || method.name == "parseFloat" {
@@ -5046,7 +5050,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
             function_proto,
             false,
         )?;
-        def_gc(scope, global, method.name, func, true, false, true)?;
+        def_gc(scope, global, method.name, func, true, true, true)?;
     }
 
     let lexical = blank(scope, KIND_ENV)?;
@@ -5585,6 +5589,9 @@ pub(crate) fn call<'gc>(
         id if crate::exec::element_extra::owns(id) => {
             crate::exec::element_extra::call(vm, id, this, args)
         }
+        id if crate::exec::window_extra::owns(id) => {
+            crate::exec::window_extra::call(vm, id, this, args)
+        }
         id if crate::exec::dialog::owns(id) => crate::exec::dialog::call(vm, id, this, args),
         id if crate::exec::origin::owns(id) => {
             crate::exec::origin::call(vm, id, this, args, new_target, construct)
@@ -5804,8 +5811,14 @@ pub(crate) fn call<'gc>(
         N_PARSE_FLOAT | N_NUM_PARSE_FLOAT => {
             Ok(Val::number(parse_float_js(&vm.to_string(arg(0))?)))
         }
-        N_RAF_REQUEST => vm.animation_frame_request(arg(0), args.len()),
-        N_RAF_CANCEL => vm.animation_frame_cancel(arg(0), args.len()),
+        N_RAF_REQUEST => {
+            crate::exec::window_extra::window_this(vm, this, true)?;
+            vm.animation_frame_request(arg(0), args.len())
+        }
+        N_RAF_CANCEL => {
+            crate::exec::window_extra::window_this(vm, this, true)?;
+            vm.animation_frame_cancel(arg(0), args.len())
+        }
         N_IS_NAN => Ok(Val::bool(vm.to_number(arg(0))?.is_nan())),
         N_NUM_IS_FINITE => Ok(Val::bool(
             vm.as_number(arg(0))
@@ -6489,7 +6502,10 @@ pub(crate) fn call<'gc>(
         N_URL_PARAMS_ENTRIES => vm.params_iterator(this, 2),
         N_URL_PARAMS_SIZE => vm.params_size(this),
         N_STORAGE => vm.storage_constructor(),
-        N_STRUCTURED_CLONE => vm.structured_clone(arg(0), arg(1)),
+        N_STRUCTURED_CLONE => {
+            crate::exec::window_extra::window_this(vm, this, true)?;
+            vm.structured_clone(arg(0), arg(1))
+        }
         N_STORAGE_LENGTH => vm.storage_length_method(this),
         N_CONSOLE_LOG => vm.console_logger(ConsoleLevel::Log, args),
         N_CONSOLE_INFO => vm.console_logger(ConsoleLevel::Info, args),
@@ -7321,22 +7337,34 @@ pub(crate) fn call<'gc>(
             vm.abort_remove_listener(this, arg(0), arg(1), arg(2), args.len())
         }
         N_ABORT_DISPATCH_EVENT => vm.abort_dispatch_event(this, arg(0), args.len()),
-        N_SET_TIMEOUT => vm.timer_schedule(
-            arg(0),
-            arg(1),
-            args.get(2..).unwrap_or(&[]),
-            false,
-            args.len(),
-        ),
-        N_CLEAR_TIMEOUT => vm.timer_clear(arg(0), args.len()),
-        N_SET_INTERVAL => vm.timer_schedule(
-            arg(0),
-            arg(1),
-            args.get(2..).unwrap_or(&[]),
-            true,
-            args.len(),
-        ),
-        N_CLEAR_INTERVAL => vm.timer_clear(arg(0), args.len()),
+        N_SET_TIMEOUT => {
+            crate::exec::window_extra::window_this(vm, this, true)?;
+            vm.timer_schedule(
+                arg(0),
+                arg(1),
+                args.get(2..).unwrap_or(&[]),
+                false,
+                args.len(),
+            )
+        }
+        N_CLEAR_TIMEOUT => {
+            crate::exec::window_extra::window_this(vm, this, true)?;
+            vm.timer_clear(arg(0), args.len())
+        }
+        N_SET_INTERVAL => {
+            crate::exec::window_extra::window_this(vm, this, true)?;
+            vm.timer_schedule(
+                arg(0),
+                arg(1),
+                args.get(2..).unwrap_or(&[]),
+                true,
+                args.len(),
+            )
+        }
+        N_CLEAR_INTERVAL => {
+            crate::exec::window_extra::window_this(vm, this, true)?;
+            vm.timer_clear(arg(0), args.len())
+        }
         N_REQUEST_IDLE_CALLBACK => vm.idle_request(arg(0), arg(1), args.len()),
         N_CANCEL_IDLE_CALLBACK => vm.idle_cancel(arg(0), args.len()),
         N_IDLE_DEADLINE_DID_TIMEOUT => vm.idle_deadline_did_timeout(this),
@@ -19940,6 +19968,15 @@ pub(crate) fn install_dom<'gc>(
     set_proto(scope, custom_elements, ce_proto)?;
     def_gc(
         scope,
+        cache,
+        "window.customElements.object",
+        custom_elements,
+        false,
+        false,
+        false,
+    )?;
+    def_gc(
+        scope,
         global,
         "customElements",
         custom_elements,
@@ -21518,6 +21555,14 @@ pub(crate) fn install_dom<'gc>(
         scope,
         document_proto,
         document_ctor,
+        object_proto,
+        string_proto,
+        function_proto,
+    )?;
+    crate::exec::window_extra::install(
+        scope,
+        global,
+        cache,
         object_proto,
         string_proto,
         function_proto,

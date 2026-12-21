@@ -2598,6 +2598,7 @@ pub(crate) mod origin;
 pub(crate) mod perf_api;
 mod promise;
 mod safepoint;
+pub(crate) mod window_extra;
 pub(crate) use safepoint::{NativeCell, NativeRoot};
 pub(crate) mod html_globals;
 mod selection;

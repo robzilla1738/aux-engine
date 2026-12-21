@@ -83,8 +83,14 @@ pub(crate) fn call<'gc>(
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let arg = |index: usize| args.get(index).copied().unwrap_or_else(Val::undef);
     match id {
-        N_QUEUE_MICROTASK => queue_microtask(vm, arg(0)),
-        N_REPORT_ERROR => report_error(vm, args),
+        N_QUEUE_MICROTASK => {
+            crate::exec::window_extra::window_this(vm, this, true)?;
+            queue_microtask(vm, arg(0))
+        }
+        N_REPORT_ERROR => {
+            crate::exec::window_extra::window_this(vm, this, true)?;
+            report_error(vm, args)
+        }
         // HTML §8.6: `Performance` exposes no constructor, so both the call
         // and the construct form are the Web IDL "Illegal constructor" throw.
         N_PERF_CONSTRUCT | N_PERF_TIMING_CONSTRUCT => Err(vm.type_error("Illegal constructor")),

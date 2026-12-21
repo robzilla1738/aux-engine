@@ -152,9 +152,22 @@ impl<'gc> Interp<'gc> {
         if arg_count == 0 {
             return Err(self.type_error("1 argument required, but only 0 present"));
         }
-        if !self.is_callable(callback)? {
-            return Err(self.type_error("parameter 1 is not of type 'Function'"));
-        }
+        let callback = if self.is_callable(callback)? {
+            callback
+        } else {
+            // TimerHandler is `(DOMString or Function)`: a string is compiled
+            // as a classic script body (WHATWG HTML §8.6.2).
+            let source = self.to_string(callback)?;
+            let source_val = self.new_string(&source)?;
+            self.create_dynamic_function(
+                &[source_val],
+                false,
+                false,
+                Val::undef(),
+                Val::undef(),
+                false,
+            )?
+        };
         // `ToNumber(delay)` runs page script when `delay` is an object with a
         // `valueOf`/`toString`, and a safepoint inside it relocates the nursery.
         // The native argument slice the dispatcher handed us is a copy, so every

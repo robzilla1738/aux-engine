@@ -14,6 +14,7 @@
 //! - Rapid navigation replacement, cancel, and Back/Forward guarantee zero
 //!   stale commits or cross-origin flashes.
 
+use std::fmt::Write as _;
 use std::io::{Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -763,11 +764,11 @@ fn preloaded_commit_prefetches_nested_es_module_graph_in_parallel() -> TestResul
     let mut imports = String::new();
     let mut list = String::new();
     for index in 0..chunk_count {
-        imports.push_str(&format!("import{{v{index}}}from\"/chunks/c{index}.js\";"));
+        let _ = write!(imports, "import{{v{index}}}from\"/chunks/c{index}.js\";");
         if index > 0 {
             list.push(',');
         }
-        list.push_str(&format!("v{index}"));
+        let _ = write!(list, "v{index}");
     }
     let entry_js = format!(
         "{imports}window.__modVals=[{list}].join(',');document.getElementById('out').textContent=window.__modVals;"

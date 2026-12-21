@@ -180,3 +180,39 @@ fn image_video_legend_script_selected_content_and_message_channel() -> TestResul
     )?;
     Ok(())
 }
+
+#[test]
+fn marquee_attributes_and_state_methods() -> TestResult {
+    let mut window = window()?;
+    assert_eval(
+        &mut window,
+        "var marquee = document.createElement('marquee'); document.body.appendChild(marquee); \
+         var surface = ['behavior','bgColor','direction','height','hspace','loop', \
+           'scrollAmount','scrollDelay','trueSpeed','vspace','width'].every(function (name) { \
+           var d = Object.getOwnPropertyDescriptor(HTMLMarqueeElement.prototype, name); \
+           return !!d && d.enumerable === true && typeof d.get === 'function' \
+             && typeof d.set === 'function'; \
+         }); \
+         var defaults = marquee.scrollAmount === 6 && marquee.scrollDelay === 85 \
+           && marquee.loop === -1 && marquee.trueSpeed === false; \
+         marquee.behavior = 'alternate'; marquee.bgColor = 'red'; \
+         marquee.direction = 'up'; marquee.height = '20'; marquee.hspace = 4; \
+         marquee.loop = 3; marquee.scrollAmount = 12; marquee.scrollDelay = 100; \
+         marquee.trueSpeed = true; marquee.vspace = 2; marquee.width = '50%'; \
+         var values = marquee.behavior === 'alternate' && marquee.bgColor === 'red' \
+           && marquee.direction === 'up' && marquee.height === '20' \
+           && marquee.hspace === 4 && marquee.loop === 3 \
+           && marquee.scrollAmount === 12 && marquee.scrollDelay === 100 \
+           && marquee.trueSpeed === true && marquee.vspace === 2 \
+           && marquee.width === '50%' \
+           && marquee.getAttribute('bgcolor') === 'red' \
+           && marquee.getAttribute('scrollamount') === '12'; \
+         var methods = marquee.start() === undefined && marquee.stop() === undefined; \
+         var wrong = 0; \
+         try { HTMLMarqueeElement.prototype.start.call({}); } \
+         catch (e) { if (e instanceof TypeError) wrong++; } \
+         surface && defaults && values && methods && wrong === 1",
+        "true",
+    )?;
+    Ok(())
+}

@@ -5605,6 +5605,7 @@ pub(crate) fn call<'gc>(
         id if crate::exec::misc_extra::owns(id) => {
             crate::exec::misc_extra::call(vm, id, this, args)
         }
+        id if crate::exec::marquee::owns(id) => crate::exec::marquee::call(vm, id, this, args),
         id if crate::exec::data_transfer::owns(id) => {
             crate::exec::data_transfer::call(vm, id, this, args, new_target, construct)
         }
@@ -21610,6 +21611,15 @@ pub(crate) fn install_dom<'gc>(
         function_proto,
         Some(drag_event_proto),
     )?;
+    if let Some(marquee_proto) = proto_for("HTMLMarqueeElement") {
+        crate::exec::marquee::install(
+            scope,
+            marquee_proto,
+            object_proto,
+            string_proto,
+            function_proto,
+        )?;
+    }
     crate::exec::document_extra::install(
         scope,
         document_proto,

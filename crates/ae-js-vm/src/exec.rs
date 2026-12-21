@@ -2590,6 +2590,7 @@ mod forms_api;
 pub(crate) mod forms_extra;
 pub(crate) mod hit_test;
 pub(crate) mod html_stream;
+pub(crate) mod marquee;
 pub(crate) mod media_extra;
 pub(crate) mod messaging;
 pub(crate) mod misc_extra;

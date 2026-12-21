@@ -8,8 +8,8 @@ node (N00) has passed its acceptance review.
 
 | Area | Latest recorded result | Limits |
 | --- | --- | --- |
-| [Workspace](#checkout-and-verification) | 4,902 tests passed / 0 failed / 13 ignored on Linux x86-64 final candidate (188 binaries + 53 doc-test groups `cargo xtask verify` all gates) | Linux x86-64 green; macOS arm64 build + Clippy pass, workspace tests blocked on this host by unreachable `MTLCompilerService`; Linux arm64 unmeasured. |
-| [CSS rendering](#measured-rendering) | 677 of 678 reference pairs passed, including 676 exact matches; `css-shapes` 164/245 (+134 over baseline) | Four CSS directories from Web Platform Tests (WPT). |
+| [Workspace](#checkout-and-verification) | 4,971 tests passed / 0 failed / 13 ignored on Linux x86-64 current integrated main (194 binaries + 53 doc-test groups, all `cargo xtask verify` gates green) | Linux x86-64 green; macOS arm64 build + Clippy pass, workspace tests blocked on this host by unreachable `MTLCompilerService`; Linux arm64 cross-check/QEMU only, native unmeasured. |
+| [CSS rendering](#measured-rendering) | 677 of 678 reference pairs passed, including 676 exact matches; WPT `css-shapes` **245/245** | Four CSS ratchet directories plus complete `css/css-shapes`. |
 | [JavaScript interpreter](#full-test262-run) | 52,336 of 52,336 runnable Test262 cases passed | Tier 0 only. Excludes staging and fixtures. |
 | [JavaScript compilers](#javascript-call-optimization) | 1,050 of 1,328 cases ran native code in at least one tier | Nine Test262 directories. A compiled callback can count even if its caller runs in the interpreter. |
 | [Live sites](#live-site-rendering-breadth) | 80/100 meaningful, 68/100 recognizable, 63/100 both widths, 48/100 Strong (`>=80`, `10/20` priority) on `63f3e5bc8` (`moonshot02-rc2`) | Chrome 160.0.8195.7 oracle; 74/100 native `v3-strict` (`74/89 = 83.1%` reachable, `16/20` priority, 0 crashes, 0 timeouts; 5/5 historical probes PASS). See [MOONSHOT-02-REPORT.md](MOONSHOT-02-REPORT.md) and [RESEARCH-PREVIEW-STATUS.md](RESEARCH-PREVIEW-STATUS.md). |
@@ -69,52 +69,66 @@ and `evidence/moonshot03/`. Highlights:
   session; `shape-outside`; Linux arm64/Wayland; full `cargo xtask verify` pending on
   this tree; DOM remaining classes listed in `evidence/moonshot03/`.
 
-### December 20 Moonshot 04 wave (local `main`, not pushed)
+### December 20–21 Moonshot 04 wave (local `main`, pushed to GitHub)
 
-A single integrated wave on top of `c9ea729c5` combines five swarm lanes with
-root-cause fixes; full gate details and honest open gaps are in
-[MOONSHOT-04-STATUS.md](MOONSHOT-04-STATUS.md) and
-[integrator-2026-12-20.md](../evidence/moonshot04/integrator-2026-12-20.md).
+Integrated waves on top of `c9ea729c5` combine five swarm lanes with
+follow-up conformance/portability work; full gate details and honest open gaps
+are in [MOONSHOT-04-STATUS.md](MOONSHOT-04-STATUS.md),
+[integrator-2026-12-20.md](../evidence/moonshot04/integrator-2026-12-20.md),
+and [integrator-2026-12-21.md](../evidence/moonshot04/integrator-2026-12-21.md).
 
 - **Linux x86-64 `cargo xtask verify`**: EXIT 0, all gates passed (provision,
   fmt, build, workspace Clippy, workspace tests, specgen, corpus smokes, parse
   audits, oracle smoke, fuzz compile, cargo-deny, unsafe ledger 0 violations,
-  Oxlint 0/0, WPT exclusions, binding parity): **4,902 passed, 0 failed, 13
-  ignored** across 188 test binaries and 53 doc-test groups (241 result
+  Oxlint 0/0, WPT exclusions, binding parity): **4,971 passed, 0 failed, 13
+  ignored** across 194 test binaries and 53 doc-test groups (247 result
   groups); log sha256
-  `da3f270ec499b50b0639d639b323eb2aec1438953dc04568b076dd814cebbcbc`.
+  `0c48697eb3d227710897346857d7729eb6bb877135859a9e59bbbcb6155291fb`.
   On macOS arm64 locally, build and workspace Clippy passed, then workspace
   tests stopped at `ae-compositor`'s `metal_offscreen_frame_matches_the_gpu_hal_triangle`
   because this host's user launchd domain is unreachable
   (`MTLCompilerService` XPC lookup error 141 `Reentrancy avoided`); full
-  macOS verify is not claimed green on this host. Linux arm64 remains
-  unmeasured.
-- **CSS Shapes + ratchets**: WPT `css-shapes` **30/245 → 164/245** (+134 net,
-  78 fail + 3 upstream errors documented, zero regressions among all 30
-  baseline-passing pairs) with real `path()`/`shape()` flattening,
-  `half-border-box`, atomic-inline `clear`, and per-glyph pixel snapping.
-  Four committed ratchets hold **677/678 recursive pairs, 676
-  pixel-identical, 0 fail, 1 skip** (`css-color` 320/321, `css-display`
-  226/226, `css-nesting` 17/17, `css-shadow` 114/114).
-- **WPT IDL/DOM**: 14-file idlharness **1,496/620/39 → 1,895/221/39**
-  (+399 pass); `html/dom/idlharness` **1,102/1,785/1 → 1,501/1,386/1**
-  (+399); URL 77/0, uievents 146/0, geometry 158/0/39, selection-api 65/14.
+  macOS verify is not claimed green on this host. Linux arm64 cross-check
+  (`cargo check`/Clippy `aarch64-unknown-linux-gnu` exit 0, QEMU `ae-ipc`
+  7/7 and `ae-ipc-schema` 8/8) is not a native gate.
+- **CSS Shapes + ratchets**: WPT `css-shapes` **30/245 → 164/245 → 245/245
+  pass, 0 fail/error/skip** with real `path()`/`shape()` flattening,
+  shape-image `url()`/linear-gradient alpha masks + `shape-image-threshold`,
+  vertical/sideways writing-mode layout/paint, shaped-float wrapping/RTL
+  fragmentation, positioned float paint layers, preload-link load events, ICC
+  D50→D65 adaptation, and viewport-clipped screenshots. Four ratchets hold
+  **677/678 recursive pairs, 676 pixel-identical, 0 fail, 1 skip** (`css-color`
+  320/321, `css-display` 226/226, `css-nesting` 17/17, `css-shadow` 114/114).
+- **WPT IDL/DOM/XSLT**: 14-file idlharness **1,496/620/39 → 1,895/221/39 →
+  1,955/161/39 → 1,969/147/39** (+473 pass over baseline);
+  `html/dom/idlharness` **1,102/1,785/1 → 1,501/1,386/1 → 1,691/1,196/1**;
+  URL 77/0, uievents 146/0, geometry 158/0/39, selection-api 65/14. Added
+  XPath 1.0 evaluator/DOM XPath interfaces, constraint validation/
+  ValidityState, event-handler attributes/interface enumerability, token-list
+  and reflected attribute surfaces, and real `XSLTProcessor` over `ae-xslt`.
 - **A11y**: static WPT accessibility runnable assertions **1,088/1,088 →
   1,188/1,188** (+100; 7 skipped, 18 unsupported documented).
-- **Networking**: `ae-net` lib 179 → 206; fresh URL 4,338/4,338,
+- **Networking**: `ae-net` lib **179 → 206 → 230**; fresh URL 4,338/4,338,
   URLSearchParams 78/78, Encoding 3,889/3,889, Fetch 64/64; RFC 9111/5861
-  cache, CSP/CORS/HSTS, RFC 6265bis cookies/CHIPS, H2/H3 settings fixes.
-- **Host/security**: protocol v4 child-authoritative accessibility IPC with
-  real-renderer proof and renderer-death request settlement; shadow call sites
-  in `interactive/mod.rs` 40 → 32. Integrator fixes close the baseline
-  Clippy failure, selection/message runtime tests (61/61 `dom_bridge`), Linux
-  IPC ABI (`SCM_RIGHTS` 6/6), SATB p99 515.67 µs → 31.8 µs, renderer HTTP
-  layout network isolation, Tier 0 `ae-audio`, WPT-prelude Oxlint (0/0), and
-  regenerated glyph-snap goldens.
-- Open: Linux arm64 native verify, full WPT/testdriver harness with browser
-  oracles, full Test262 all tiers, 10,000-site/300-app corpus, pinned perf
-  lab, remaining `css-shapes` shape-image/vertical-writing-mode failures,
-  shadow call sites 32 → 0, and remaining DOM API gaps.
+  cache, byte-range parsing/206 partial-content combining and cached range
+  serving, async stale-while-revalidate, HSTS canonicalization, RFC 6265bis
+  cookies/CHIPS/SameSite policy, CSP/CORS/HSTS, H2/H3 settings fixes.
+- **Host/security**: protocol v4 accessibility IPC + protocol v5
+  child-authoritative state/input/selection/geometry/history/animation/raster
+  routing; direct shadow `.embed()` call sites in `interactive/mod.rs`
+  **40 → 32 → 1** (only the `with_root_document` compatibility seam; 8
+  documented `.embed_mut()` mirror sites remain). Integrator fixes close the
+  baseline Clippy failure, selection/message runtime tests (61/61
+  `dom_bridge`), Linux IPC ABI (`SCM_RIGHTS` 6/6 Linux, 7/7 macOS), SATB p99
+  515.67 µs → 31.8 µs, renderer HTTP layout network isolation, Tier 0
+  `ae-audio`, WPT-prelude Oxlint (0/0), declared corpus-patch provisioning for
+  CI, glyph-snap goldens, a latched deterministic progressive-shell fixture,
+  and the broker's stray `setTimeout(sweep, 0)` timer.
+- Open: native Linux arm64/Wayland, macOS gate on a healthy login session/CI,
+  full WPT/testdriver harness with browser oracles, full Test262 four tiers,
+  10,000-site/300-app corpus, pinned perf lab, remaining HTML API/IDL gaps,
+  non-`with_root_document` shadow mirrors, and documented networking/a11y
+  edge gaps.
 
 ### December 17 Moonshot 03 M1 slice (`2b35a9270`)
 

@@ -3,7 +3,8 @@
 Baseline `main` SHA: `c9ea729c5095e3a9e58a805a8b34b57212eaaa94`
 (2026-12-20). Governing plan: [MOONSHOT-04-AGENT-HANDOFF.md](MOONSHOT-04-AGENT-HANDOFF.md).
 Baseline evidence: [BASELINE.md](../evidence/moonshot04/BASELINE.md).
-Integrated wave: local `main`, not pushed (2026-12-21).
+Current integrated state: local `main`, pushed to `robzilla1738/aux-engine` as
+work lands, latest verified commit recorded below.
 
 This dashboard reports only measured receipts. Unrun gates are listed as
 unmeasured, never as met. All counts use whole-suite denominators; a test that
@@ -22,148 +23,132 @@ cannot run is a failure in the denominator.
 | Pinned perf lab (Speedometer/JetStream/MotionMark vs Chrome) | unmeasured here | Existing perf lab measures local proxies/startup only. |
 | Unsafe ledger | 0 violations at baseline | `cargo xtask verify` runs the ratchet; budgets cannot increase. |
 
-## Gate state at integrated wave
+## Gate state at current integrated wave
 
 | Gate | Result | Note |
 | --- | --- | --- |
-| macOS arm64 `cargo xtask verify` | **FAILED (exit 101) at workspace tests — host GPU compiler unavailable** | Build (13m48s) and workspace Clippy `-D warnings` passed on this host. `ae-compositor` test `present::tests::metal_offscreen_frame_matches_the_gpu_hal_triangle` failed: `Unable to reach MTLCompilerService … Connection init failed at lookup with error 141 - Reentrancy avoided`; `launchctl print gui/501` / `user/501` fail with 141 and `dscl` fails (`eServerError`), so this host cannot reach the user launchd/XPC domain. Workspace tests stopped at that pre-existing GPU-environment failure; later verify stages were not reached in that local run. |
-| Linux x86-64 `cargo xtask verify` | **EXIT 0 — all gates passed** | Boat large VM `bx_uuv9a5qv` (Ubuntu 24.04 x86-64, 8 vCPU, 15 GiB, rustc 1.99.0); 4,902 passed / 0 failed / 13 ignored; log sha256 `da3f270ec499b50b0639d639b323eb2aec1438953dc04568b076dd814cebbcbc`. |
-| Linux arm64 `cargo xtask verify` | **unmeasured** | No arm64 hardware/VM available; CI workflow exists but not executed here. |
-| Full WPT (all standard directories, wptserve + testdriver) | **unmeasured** | Targeted WPT CSS shapes, CSS reftest ratchets, IDL harness slices and a11y corpus run below. |
-| Full Test262 all four tiers | **not rerun in this wave** | Baseline Tier 0 remains 52,336/52,336; tier-2 stale receipt remains flagged; tier-1/tier-3 unmeasured. |
-| 10,000-site corpus / 300 app journeys | **unmeasured** | No new site corpus run in this wave. |
-| Pinned perf lab (Speedometer/JetStream/MotionMark vs Chrome) | **unmeasured** | No new perf-lab run in this wave. |
+| Linux x86-64 `cargo xtask verify` | **EXIT 0 — all gates passed** | Latest run on Boat VM `bx_uuv9a5qv` (Ubuntu 24.04 x86-64, 8 vCPU, 15 GiB, rustc 1.99.0): **4,971 passed, 0 failed, 13 ignored** across 194 test binaries + 53 doc-test groups (247 result groups). Log sha256 `0c48697eb3d227710897346857d7729eb6bb877135859a9e59bbbcb6155291fb` (`evidence/moonshot04/verify-linux-x86_64-2026-12-21.log`). |
+| Linux arm64 `cargo xtask verify` | **unmeasured** | No arm64 host. Cross-compilation + emulation evidence: `cargo check --workspace --all-targets --target aarch64-unknown-linux-gnu` and Clippy `-D warnings` both exit 0; `qemu-aarch64` runs `ae-ipc` 7/7 and `ae-ipc-schema` 8/8 (including SCM_RIGHTS/shm). Not a substitute for native CI. |
+| macOS arm64 `cargo xtask verify` | **FAILED (exit 101) at workspace tests — host GPU compiler unavailable** | Build and workspace Clippy passed; `ae-compositor` Metal test fails because this host's user launchd/XPC domain is unreachable (`MTLCompilerService` error 141 `Reentrancy avoided`; `launchctl`/`dscl` fail). Local log: `evidence/moonshot04/verify-macos-arm64-host-blocked-2026-12-20.log`. Local targeted `ae-ipc` 7/7 and `ae-renderer` 3/3 pass; Oxlint, WPT exclusions, binding parity, provision check pass. Full macOS verify is not claimed green on this host. |
+| Full WPT (all standard directories, wptserve + testdriver) | **unmeasured** | Targeted CSS shapes/ratchets, IDL harness slices, a11y corpus and DOM runner slices exist; full harness remains open. |
+| Full Test262 all four tiers | **not completed** | Existing tier-0 52,336/52,336 and tier-2 42,481/52,218 (stale flag) receipts remain. A new all-tier release run on VM was terminated as too slow after `built-ins/RegExp` unit-cost check (~4.3 s per heavy regex test; no claim made). |
+| 10,000-site corpus / 300 app journeys | **unmeasured** | No new site corpus run. |
+| Pinned perf lab (Speedometer/JetStream/MotionMark vs Chrome) | **unmeasured** | No new perf-lab run. |
 | Unsafe ledger | **0 violations, budgets unchanged** | `ae-audio` Tier 0 attribute restored; no new `unsafe` or ledger budget increase. |
 
-## Integrated wave results (local `main`, one wave commit)
+## Integrated results
 
-Baseline lane commits are cherry-picked with `-n` into one integrated wave
-commit so the full Linux/macOS gates verify the combined tree once. Every lane
-retains its own commits on `m04/*` branches.
+Baseline lane commits are cherry-picked into `main`; lane branches keep their
+own commits. Detailed receipts are in `evidence/moonshot04/`.
 
-### Ground truth and Web APIs
+### CSS Shapes — complete WPT `css/css-shapes`
 
-- **IDL lane** (`da7a11b24`, `c58eef7a8`): Web IDL descriptor/enumerability,
-  required-argument validation, interface/mixin hierarchy, native reflected
-  attributes, shadow/slot reflection, event/URL surface fixes and regression
-  tests. Fresh idlharness receipts in `evidence/moonshot04/`:
-  - 14-file selection: **1,895 pass / 221 fail / 39 unsupported** of 2,155
-    (baseline stale receipt 1,496 / 620 / 39) — +399 pass.
-  - `html/dom/idlharness.any.js`: **1,501 pass / 1,386 fail / 1 unsupported**
-    of 2,888 (stale 1,102 / 1,785 / 1) — +399 pass (fresh local pre-fix 1,173).
-  - `url`: 77/0 fail/0 unsupported; `uievents`: 146/0/0; `geometry`: 158/0/39;
-    `selection-api`: 65/14/0.
-  - Focused tests: `ae-js-vm` 500 lib, `ae-runtime` 137 lib, `ae-dom` 180 lib;
-    integrator selection/message fixes bring `dom_bridge` to **61/61**.
-- **Accessibility lane** (`fcf67bd0f`, `fdbdb49ee`, `568780592`):
-  style/shadow-aware SnapshotProjection and AccName rules; WPT static a11y
-  corpus runnable assertions **1,088/1,088 → 1,188/1,188** (+100), with 7
-  skipped and 18 unsupported (all documented in
-  `evidence/moonshot04/a11y-2026-12-20.md`).
-- **Host lane** (`28a334836`, `7ea179919`, `afaec8a12`, `d5d65d320`):
-  protocol v4 `Accessibility` / `AccessibilityDone` IPC, child-authoritative
-  accessibility/focus queries and real-renderer proof, renderer-death pending
-  request settlement (`KernelError::Exited`) with kill -9 test, shadow call
-  sites in `interactive/mod.rs` **40 → 32**. New integration tests
-  `a11y_child_authority` and `renderer_loss_pending` pass.
-- **Networking lane** (`fb0b8a48f`, `45d53f26d`, `e25b9f747`, `37c4ca72a`,
-  `867c53dc6`, `914adc7fc`): RFC 9111/5861 HTTP cache freshness, validators
-  and stale extensions; CSP/CORS/HSTS/secure-context fixes; RFC 6265bis
-  cookie parsing/path/CHIPS; HTTP/2-framing, HTTP/3 SETTINGS and QPACK checks.
-  Focused `ae-net` lib **179 → 206** tests; fresh corpus receipts:
-  URL **4,338/4,338**, URLSearchParams **78/78**, Encoding **3,889/3,889**,
-  Fetch **64/64**.
-- **CSS shapes lane** (`edacdaa19`, `da2d713f3`):
-  `shape-outside` / `shape-margin` float exclusion geometry with real
-  `path()`/`shape()` parsing and polygon flattening, `half-border-box`, atomic
-  inline `clear` line clearance and per-glyph horizontal pixel snapping. WPT
-  `css-shapes`: baseline **30/245**, initial commit **145/245**, final
-  **164/245** (+134 net, zero regressions among all 30 baseline-passing
-  pairs; 78 fail + 3 upstream `reftest-wait` errors honestly recorded). Fresh
-  integrated ratchets: `css-color` **320/321** (1 upstream skip),
-  `css-display` **226/226**, `css-nesting` **17/17**, `css-shadow`
-  **114/114**; aggregate **677/678 recursive pairs pass, 676
-  pixel-identical, 0 fail, 1 skip**. Intentional glyph-snap goldens
-  regenerated and verified (`golden_pages` 6 pass / 1 ignored).
+- WPT `css-shapes` reftests: **30/245 baseline → 164/245 wave 1 → 245/245
+  pass, 0 fail, 0 error, 0 skip**.
+- Real `path()`/`shape()` parsing/flattening, `half-border-box`, shape images
+  (`url()` bitmaps and linear/repeating-linear gradients) with
+  `shape-image-threshold`, `shape-outside`/`shape-margin`, vertical/sideways
+  writing-mode shape axes and upright glyph paint, shaped-float wrapping/RTL
+  fragmented inline edges, positioned float paint layers, preload-link load
+  events, ICC D50→D65 adaptation, and viewport-clipped reftest screenshots.
+- Four ratchets: `css-color` **320/321** (1 upstream skip), `css-display`
+  **226/226**, `css-nesting` **17/17**, `css-shadow` **114/114**; aggregate
+  **677/678 recursive pairs, 676 pixel-identical, 0 fail, 1 skip**.
+- Tests: `ae-css/ae-style/ae-layout/ae-codec` 1,303 passed, 0 failed, 1 ignored;
+  `ae-paint` 149 passed excluding host-blocked GPU test; headless lib 62;
+  reftest runner 27; `golden_pages` 6 pass / 1 ignored; guarding tests added
+  for shape masks/thresholds/gradients/axes/line wrapping/RTL edges/paint/
+  ICC/preload/viewport clipping.
 
-### Integrator fixes (root-cause, baseline regressions closed)
+### Web IDL / DOM / XSLT
 
-1. `ae-runtime/dom/hit_test.rs`: grouped hit-walk arguments into `HitWalk`
-   (fixes baseline Clippy `too_many_arguments` failure).
-2. `ae-appkit/platform.rs`: non-macOS `SurfaceKey` test alias and cfg-gated
-   import; Linux all-targets check clean.
-3. `ae-runtime/dom.rs`: Selection operations use the live range source of
-   truth while mirroring the primary document snapshot; saved `Range` survives
-   `removeAllRanges` (Selection API §5). Fixes 7 pre-existing `dom_bridge`
-   failures; **61/61** pass.
-4. `ae-js-vm/exec/{messaging,web_platform}.rs`: write `MessageEvent.data`
-   through `dom_event_set_detail` instead of assigning through the Web IDL
-   getter-only prototype accessor.
-5. `ae-ipc/shm.rs`: Linux/Darwin-exact `msghdr`/`cmsghdr` layout, `O_*`/
-   `SOL_SOCKET` constants and cmsg validation; new SCM_RIGHTS round-trip test
-   `passes_a_descriptor_with_a_frame`; `ae-ipc` **6/6** on Linux x86-64.
-6. `ae-gc/trusted_space.rs`: persistent SATB concurrent cell directory across
-   cycles; `satb_latency` p99 515.67 µs → 31.8 µs, 5/5 runs pass without
-   changing the 500 µs threshold.
-7. `ae-jit/tests/tmp_probe*.rs`: removed two no-assertion tracked probes that
-   hardcoded `.corpora/test262` and failed fresh Linux checkouts.
-8. `ae-renderer/page.rs`: removed renderer child `NetLoader` path for HTTP(S)
-   documents (layout queries must not block on network I/O); added
-   `http_document_layout_never_opens_network_connections` guard. Linux
-   `progressive_shell` 9/9 passes in ~1 s.
-9. `ae-audio/lib.rs`: restored Tier 0 `#![forbid(unsafe_code)]` lost in the
-   resumed wave; `cargo xtask ledger` 0 violations with all budgets unchanged.
-10. `ae-testing/src/wpt_dom_prelude.js` + `oxlint.config.ts`: fixed 11 latent
-    Oxlint errors (shadowed parameter/loop names, unused catch bindings, and
-    added `__wptFrame`/`__wptNavigated` to the cross-engine protocol allow
-    list); `pnpm lint` 0 warnings / 0 errors.
-11. `ae-shell-headless/tests/golden/{block,inline,flex-grid}.png`: regenerated
-    for the intentional per-glyph horizontal pixel snapping after verifying
-    only glyph ink regions changed; deterministic and CLI parity tests pass.
+- Wave-1 IDL (`da7a11b24`, `c58eef7a8`): 14-file idlharness **1,496/620/39 →
+  1,895/221/39**; `html/dom/idlharness` **1,102/1,785/1 → 1,501/1,386/1**.
+- Wave-2 API (`d269c75b0`, `8815e7594`, `644e57857`, `e6d81baf1`, `1d6184679`):
+  XPath 1.0 evaluator/DOM XPath interfaces, constraint validation/ValidityState,
+  event-handler attributes and interface method enumerability, token-list and
+  reflected attributes. Fresh idlharness:
+  - 14-file selection **1,895/221/39 → 1,955/161/39** (+60);
+  - `html/dom/idlharness.any.js` **1,501/1,386/1 → 1,691/1,196/1** (+190);
+  - URL 77/0/0, uievents 146/0/0, geometry 158/0/39, selection-api 65/14/0.
+- XSLT (`978129dbe`, `1894fccd9`): real DOM `XSLTProcessor` over `ae-xslt`
+  (brand/required-arg checks, stylesheet import, parameters, reset,
+  document/fragment transforms). Fresh 14-file selection
+  **1,955/161/39 → 1,969/147/39** (+14; 0 PASS→FAIL regressions);
+  `dom.idlharness` **1,243/18/0 → 1,257/4/0**. 7 new integration tests.
+- Focused: `ae-js-vm` 503 lib, `ae-runtime` 137 lib, `ae-dom` 180 lib,
+  `dom_bridge` 61/61, xpath 6, validation 2, html_surface 1, html_reflection 2,
+  xslt 7.
+- Still open: HTML surface gaps (OffscreenCanvas/TextMetrics/EventSource/
+  Navigation/Sanitizer/media tracks/workers/DataTransfer/ElementInternals/
+  table/dialog/collections), XPath variables/namespace axes, XSLT external
+  document loading and output-method edge behavior.
 
-## Baseline capability ledger
+### Networking
 
-| Track | Latest recorded baseline result | Open |
-| --- | --- | --- |
-| G Ground truth | Four CSS reftest ratchets hold 677/678 recursive pairs (one upstream `rel=mismatch` skip); WPT DOM `nodes` 11,333/14,033, `ranges` 27,484 pass, `collections` 55/55; `html/dom/idlharness` 1,102/2,888; `dom.idlharness` 1,496/2,155; URL 4,338/4,338; Encoding 3,889/3,889; MIME 100%; Wasm core 65,492/65,492 + threads 459/459. | Full WPT harness with wptserve/testdriver and Chrome/Firefox/Safari oracles; ranked whole-corpus queue; CI-generated dashboard. |
-| K Process/security | Sandboxed `ae-renderer` child owns page DOM/JS/style/layout/paint; non-blocking IPC; child frame ring; resource broker; host tests green. | Shadow call sites 32 → 0; Linux sandbox parity; IPC fuzzing; OOPIFs; process taxonomy beyond renderer. |
-| N Networking | URL/Encoding/MIME corpora exact; HTTP/1.1/2/3 and policy modules with unit tests. | Streaming everywhere; byte-range cache; async stale-while-revalidate; full cache/cookies/CORS/CSP/COOP/COEP conformance; beat Chrome LCP. |
-| J JS/Wasm | Tier 0 Test262 52,336/52,336; nine-directory native union 1,311/1,328 (17 never-native parse negatives); Wasm current-spec core exact. | All four tiers on full Test262; module/async compiled paths; 99.8% gate; Speedometer/JetStream parity. |
-| R Rendering | CSS reftests 677/678; css-backgrounds 359 pass; static style/layout/paint pipeline. | shape images/gradients, vertical writing-mode fidelity, margin-trim, text-box-trim, initial-letter, css-grid/break/text/flexbox; GPU compositor parity. |
-| W Web APIs | DOM/idlharness slices running; extensions, SDK, agent surfaces. | Every interface from webref IDL; 100% Interop/Baseline; forms/editing/IME/device/WebAuthn; XPath/XSLT. |
-| S Storage/workers | Durable WAL store, quota/LRU, Cache/OPFS/IndexedDB additions, worker clone/lifecycle. | JS/runtime wiring, WPT IndexedDB/service-workers/streams adapters, offline app survival. |
-| M Media | 100 leaf tests across audio/codec/PDF/WebGPU/WebNN/WebRTC; PNG/JPEG/WebP/BMP/ICO; PDF display list/raster. | WPT media adapters, hardware decode/overlay, MSE/EME/WebCodecs/WebRTC, L3 media sites. |
-| A Accessibility | Static WPT accessibility assertions 1,188/1,188 runnable; AccName/AAM rules. | 7 skipped + 18 unsupported corpus rows; real screen-reader task suites. |
-| P Platforms | macOS arm64 active; Linux code paths compile per prior receipts. | Linux x86-64/arm64 full verify + native runs; Windows/Android/iOS. |
-| X Assurance | Zero unsafe violations; Miri/strict provenance CI workflow; fuzz targets exist; model proofs separate. | Continuous fuzzing incl. new IPC; ledger decreases; external red team. |
-| Y Agent-native | Structured snapshots, provenance, actions, replay. | Meet SPEC agent latency/determinism targets across isolated frames. |
+- Wave-1 (`fb0b8a48f`...`914adc7fc`): RFC 9111/5861 cache freshness/validators/
+  stale extensions, CSP/CORS/HSTS/secure contexts, RFC 6265bis cookies/CHIPS,
+  HTTP/2 framing/HTTP/3 SETTINGS.
+- Wave-2 (`02bf7085a`, `cbec2dc3e`, `0f7594d35`, `60b47abdd`, `620a73ba0`,
+  `843e01544`): RFC 9110/9111 byte-range parsing and partial-content cache
+  combining/serving, async stale-while-revalidate background refresh, HSTS
+  IDNA/trailing-dot/IP-literal canonicalization, SameSite Default/Lax-allow-
+  unsafe and configurable third-party policy.
+- `ae-net` lib tests **179 → 206 → 230**, MIME 4/4; fresh WPT URL
+  **4,338/4,338**, URLSearchParams **78/78**, Encoding **3,889/3,889**, Fetch
+  **64/64**.
 
-## Active swarm lanes (Moonshot 04 wave 1)
+### Accessibility
 
-| Lane | Track | Branch / worktree | Objective | Result |
-| --- | --- | --- | --- | --- |
-| `idl` | W/G | `m04/idl` · `worktrees/m04-idl` | WPT WebIDL/DOM conformance root causes (enumerability, argument/length/brand validation, existing member gaps) with fresh idlharness receipts. | **integrated** |
-| `css` | R | `m04/css` · `worktrees/m04-css` | `shape-outside` + `shape-margin` float exclusion geometry; preserve four reftest ratchets; measure `css-shapes`. | **integrated** |
-| `net` | N | `m04/net` · `worktrees/m04-net` | SPEC §6/§7 networking/security-policy/parser conformance fixes and tests. | **integrated** |
-| `host` | K | `m04/host` · `worktrees/m04-host` | Reduce `ae-shell` shadow document call sites via child-authoritative IPC with generation checks and tests. | **integrated** |
-| `a11y` | A | `m04/a11y` · `worktrees/m04-a11y` | Style/shadow-aware accessibility projection and AccName rules; convert skipped WPT assertions to runnable passes. | **integrated** |
+- Style/shadow-aware SnapshotProjection and AccName rules; static WPT a11y
+  runnable assertions **1,088/1,088 → 1,188/1,188** (+100); 7 skipped, 18
+  unsupported documented in `evidence/moonshot04/a11y-2026-12-20.md`.
 
-## Integration log
+### Host process boundary and child authority
 
-| SHA | Lane | Purpose | Verification |
-| --- | --- | --- | --- |
-| `c9ea729c5` | baseline | Local main baseline | full verify failed at Clippy (`too_many_arguments`) |
-| integrated wave (HEAD) | integrator | Moonshot 04 wave: IDL, CSS shapes, networking, host child-authority, a11y, integrator root-cause fixes | Linux x86-64 verify exit 0 (4,902 passed / 0 failed / 13 ignored); macOS arm64 build + Clippy pass, workspace tests blocked at host `MTLCompilerService` XPC error 141 |
+- Protocol v4 accessibility IPC + renderer-death settlement (`28a334836`,
+  `7ea179919`, `afaec8a12`, `d5d65d320`); direct shadow call sites 40 → 32.
+- Protocol v5 child-authoritative state/input/selection/geometry/history/
+  animation/raster/animation tick (`4513e2a99`, `f164595fc`, `96c6d6a37`):
+  direct `.embed()` call sites in `interactive/mod.rs` **32 → 1** (only the
+  documented `with_root_document` compatibility seam); 8 shadow-mirror
+  `.embed_mut()` sites remain and are listed in
+  `evidence/moonshot04/host-2-2026-12-21.md`.
+- Fixed host-lane Clippy (`a0df62732`, `89296fd1d`) and removed the broker's
+  unconditional `setTimeout(sweep, 0)` which left a fake pending timer on every
+  brokered document (`13043eb0f`); child-authoritative wake/tick tests pass.
+
+### Integrator / CI / cross-platform
+
+- `71f3d1762`: corpus provisioning now applies declared local patches from
+  `tools/ci/corpus-patches/` to clean checkouts; verify-only stays read-only;
+  payload digests checked; 24 `tools/ci` tests pass.
+- `0d6462e1f` / `d8f6e8a1b`: progressive-shell delayed image/font fixture now
+  uses an explicit latch instead of racing a fixed 380 ms server delay; engine
+  thresholds unchanged; Linux `progressive_shell` 9/9 repeated.
+- Linux arm64 cross/emulation evidence: check and Clippy for
+  `aarch64-unknown-linux-gnu` exit 0; QEMU `ae-ipc` 7/7 and `ae-ipc-schema`
+  8/8.
+- All `src` unsafe budgets unchanged; ledger 0 violations.
+
+### Active follow-up lane
+
+- `m04c/html` — HTML surface conformance wave (in progress; not merged at the
+  time of this status update).
 
 ## Remaining work queue (honest)
 
-- Linux arm64 native `cargo xtask verify` and Wayland gate.
-- Full WPT with wptserve/testdriver (all directories) and Chrome/Firefox/Safari
-  differential oracles; full Test262 all four tiers; 10,000-site corpus and 300
-  app journeys; pinned perf lab (Speedometer/JetStream/MotionMark) and memory/
-  energy comparison against Chrome.
-- CSS remaining `css-shapes` failures documented in
-  `evidence/moonshot04/css-2026-12-20.md` (notably shape images/gradients and
-  vertical writing-mode paint differences).
-- Host shadow call sites 32 → 0; IPC fuzzing; Linux sandbox parity; remaining
-  DOM/idlharness API gaps (XPath/XSLT, form validation, HTML interface surface).
+- Native Linux arm64 and Wayland gate; macOS full verify on a healthy login/XPC
+  session or CI.
+- Full WPT with wptserve/testdriver across all standard directories, with
+  Chrome/Firefox/Safari differential oracles; full Test262 all four tiers;
+  10,000-site corpus and 300 app journeys; pinned perf lab
+  (Speedometer/JetStream/MotionMark) plus memory/energy comparisons against
+  Chrome.
+- Web API/IDL gaps listed above; remaining shadow `.embed_mut()` mirrors and
+  legacy window painter; selection/clipboard/edit/form activation paths tied to
+  the `with_root_document` seam.
+- Networking: incomplete-200/proactive range request completion, partials in
+  revalidation/SWR, HSTS preload list, full COOP/COEP/CSP integration.
+- Accessibility real screen-reader task suites; 7 skipped / 18 unsupported
+  corpus rows.

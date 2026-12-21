@@ -422,6 +422,9 @@ pub struct FocusStop {
 ///
 /// Every field is read from the live document inside the sandboxed child; the
 /// host never answers these queries from its shadow copy.
+// The wire DTO mirrors each child-facing state flag explicitly; keeping them
+// separate is the protocol contract rather than an internal state machine.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DocumentState {
     /// Viewport scroll offset x in CSS pixels.
@@ -2493,6 +2496,7 @@ fn decode_selection_op(reader: &mut Reader<'_>) -> Result<SelectionOp, WireError
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn encode_dom_result(out: &mut Vec<u8>, result: &DomResult) -> Result<(), WireError> {
     match result {
         DomResult::State(state) => {
@@ -2613,6 +2617,7 @@ fn encode_dom_result(out: &mut Vec<u8>, result: &DomResult) -> Result<(), WireEr
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 fn decode_dom_result(reader: &mut Reader<'_>) -> Result<DomResult, WireError> {
     match reader.read_u8()? {
         0 => {

@@ -631,6 +631,120 @@ fn shape_outside_bitmap_mask_uses_alpha_and_threshold() -> Result<(), String> {
 }
 
 #[test]
+fn shaped_float_pushes_an_unbreakable_text_line_below_its_band() -> Result<(), String> {
+    // Spec: CSS 2.2 §9.5 — a shortened line box too small for its content is
+    // shifted below the float until it fits.
+    let root_style = styles(&[
+        ("font-size", "20px"),
+        ("font-family", "Aux Mono"),
+        ("line-height", "20px"),
+    ]);
+    let float_style = styles(&[
+        ("float", "left"),
+        ("width", "80px"),
+        ("height", "40px"),
+        ("shape-outside", "border-box"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&float_style, Vec::new())),
+            Node::Text("AB"),
+        ],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(100.0))
+        .map_err(|err| err.to_string())?;
+    let mut all = Vec::new();
+    collect(&tree.fragment_tree.root, &mut all);
+    let line = all
+        .iter()
+        .find(|fragment| matches!(fragment.kind, FragmentKind::Line))
+        .ok_or("missing retried line")?;
+    near("retried line y", line.rect.y, 40.0)?;
+    near("retried line x", line.rect.x, 0.0)?;
+    Ok(())
+}
+
+#[test]
+fn rtl_fragmented_inline_edges_land_on_physical_start_and_end_lines() -> Result<(), String> {
+    // Spec: CSS 2.2 §§8.4, 8.5.1, 8.5.3 and CSS Fragmentation 3 §5 — an RTL
+    // inline split across lines keeps its inline-start (right) edge on the
+    // first line and its inline-end (left) edge on the last line.
+    let root_style = styles(&[
+        ("display", "block"),
+        ("width", "200px"),
+        ("direction", "rtl"),
+        ("font-size", "20px"),
+        ("font-family", "Aux Mono"),
+        ("line-height", "20px"),
+    ]);
+    let span_style = styles(&[
+        ("display", "inline"),
+        ("direction", "rtl"),
+        ("padding-left", "10px"),
+        ("padding-right", "30px"),
+    ]);
+    let br_style = styles(&[]);
+    let span = named(
+        "span",
+        &span_style,
+        vec![
+            Node::Text("A"),
+            Node::Element(named("br", &br_style, Vec::new())),
+            Node::Text("B"),
+        ],
+    );
+    let root = element(&root_style, vec![Node::Element(span)]);
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let mut all = Vec::new();
+    collect(&tree.fragment_tree.root, &mut all);
+    let mut texts: Vec<_> = all
+        .iter()
+        .filter(|fragment| matches!(fragment.kind, FragmentKind::Text))
+        .collect();
+    texts.sort_by(|left, right| left.rect.y.total_cmp(&right.rect.y));
+    if texts.len() != 2 {
+        return Err(format!("{} text fragments", texts.len()));
+    }
+    // Line 1 reserves the right padding only; line 2 reserves the left one.
+    near("rtl first line text x", texts[0].rect.x, 154.0)?;
+    near("rtl second line text x", texts[1].rect.x, 184.0)?;
+    Ok(())
+}
+
+#[test]
+fn relative_ancestor_claims_hoisted_float_for_its_paint_layer() -> Result<(), String> {
+    // Spec: CSS 2.2 Appendix E step 8 — a float hoisted out of a positioned
+    // ancestor still paints inside that ancestor's positioned layer.
+    let root_style = styles(&[("display", "block")]);
+    let relative_slot = NodeSlot::new(51, 0);
+    let relative_style = styles(&[
+        ("display", "block"),
+        ("position", "relative"),
+        ("width", "200px"),
+        ("height", "100px"),
+    ]);
+    let float_style = styles(&[("float", "left"), ("width", "50px"), ("height", "50px")]);
+    let mut relative = element(
+        &relative_style,
+        vec![Node::Element(element(&float_style, Vec::new()))],
+    );
+    relative.node = Some(relative_slot);
+    let root = element(&root_style, vec![Node::Element(relative)]);
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let mut all = Vec::new();
+    collect(&tree.fragment_tree.root, &mut all);
+    let float = all
+        .iter()
+        .find(|fragment| matches!(fragment.kind, FragmentKind::Float { .. }))
+        .ok_or("missing hoisted float")?;
+    assert_eq!(float.paint_group(), Some(relative_slot));
+    Ok(())
+}
+
+#[test]
 fn path_and_shape_flatten_to_polygon_bands() -> Result<(), String> {
     let root_style = styles(&[
         ("font-size", "20px"),

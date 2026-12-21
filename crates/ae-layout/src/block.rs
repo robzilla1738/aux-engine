@@ -2211,7 +2211,7 @@ fn push_inline<'a>(
     }
     let mut edges = emit.ancestors.to_vec();
     let is_relative = used.position == Position::Relative;
-    let track_edges = is_relative || has_inline_margins(&used, emit.basis);
+    let track_edges = is_relative || has_inline_box_edges(&used, emit.basis);
     if track_edges {
         edges.push(rel_edge(path, is_relative, &used, emit.fonts, emit.basis));
     }
@@ -2264,7 +2264,7 @@ fn push_inline<'a>(
         }
     }
     if track_edges {
-        stamp_rel_ends(items, before, origin, path, &used, emit.basis, &edges);
+        stamp_rel_ends(items, before, origin, path, &edges);
     }
     Ok(())
 }
@@ -2360,7 +2360,9 @@ pub(crate) fn collect_inline_items<'a>(
     push_inline(element, origin, inherited, items, &[], &emit)
 }
 
-fn has_inline_margins(used: &UsedStyle, basis: f64) -> bool {
+/// Whether a non-replaced inline needs edge tracking for horizontal margins,
+/// borders, or padding (CSS 2.2 §8.4, §8.5.1, §8.5.3).
+fn has_inline_box_edges(used: &UsedStyle, basis: f64) -> bool {
     let left_m = margin_px(
         &used.margin.left,
         used.font_size,
@@ -2375,7 +2377,24 @@ fn has_inline_margins(used: &UsedStyle, basis: f64) -> bool {
         basis,
     )
     .unwrap_or(0.0);
-    left_m != 0.0 || right_m != 0.0
+    let left_p = padding_px(
+        &used.padding.left,
+        used.font_size,
+        used.root_font_size,
+        basis,
+    );
+    let right_p = padding_px(
+        &used.padding.right,
+        used.font_size,
+        used.root_font_size,
+        basis,
+    );
+    left_m != 0.0
+        || right_m != 0.0
+        || left_p != 0.0
+        || right_p != 0.0
+        || used.border.left != 0.0
+        || used.border.right != 0.0
 }
 
 fn rel_edge(
@@ -2393,24 +2412,35 @@ fn rel_edge(
         basis,
     )
     .unwrap_or(0.0);
+    let margin_right = margin_px(
+        &used.margin.right,
+        used.font_size,
+        used.root_font_size,
+        basis,
+    )
+    .unwrap_or(0.0);
+    let pad_left = padding_px(
+        &used.padding.left,
+        used.font_size,
+        used.root_font_size,
+        basis,
+    );
+    let pad_right = padding_px(
+        &used.padding.right,
+        used.font_size,
+        used.root_font_size,
+        basis,
+    );
     RelEdge {
         path: path.to_vec(),
         relative,
-        lead: 0.0,
-        tail: 0.0,
+        left: margin_left + used.border.left + pad_left,
+        right: margin_right + used.border.right + pad_right,
+        span: inline::EdgeSpan::None,
+        rtl: used.direction == ae_text::BaseDirection::Rtl,
         margin_left,
-        pad_left: padding_px(
-            &used.padding.left,
-            used.font_size,
-            used.root_font_size,
-            basis,
-        ),
-        pad_right: padding_px(
-            &used.padding.right,
-            used.font_size,
-            used.root_font_size,
-            basis,
-        ),
+        pad_left,
+        pad_right,
         pad_top: padding_px(
             &used.padding.top,
             used.font_size,
@@ -2434,45 +2464,16 @@ fn stamp_rel_ends(
     before: usize,
     origin: usize,
     path: &[usize],
-    used: &UsedStyle,
-    basis: f64,
     edges: &[RelEdge],
 ) {
-    let lead = margin_px(
-        &used.margin.left,
-        used.font_size,
-        used.root_font_size,
-        basis,
-    )
-    .unwrap_or(0.0)
-        + used.border.left
-        + padding_px(
-            &used.padding.left,
-            used.font_size,
-            used.root_font_size,
-            basis,
-        );
-    let tail = padding_px(
-        &used.padding.right,
-        used.font_size,
-        used.root_font_size,
-        basis,
-    ) + used.border.right
-        + margin_px(
-            &used.margin.right,
-            used.font_size,
-            used.root_font_size,
-            basis,
-        )
-        .unwrap_or(0.0);
     let only_static_marks = items[before..]
         .iter()
         .all(|item| matches!(item.body, InlineBody::StaticMark { .. }));
     if before >= items.len() || only_static_marks {
         let mut marker_edges = edges.to_vec();
         if let Some(edge) = marker_edges.iter_mut().find(|edge| edge.path == path) {
-            edge.lead = lead;
-            edge.tail = tail;
+            edge.span.mark_start();
+            edge.span.mark_end();
         }
         items.push(InlineItem {
             origin,
@@ -2486,14 +2487,14 @@ fn stamp_rel_ends(
         .iter_mut()
         .find_map(|item| item.edges.iter_mut().find(|edge| edge.path == path))
     {
-        edge.lead = lead;
+        edge.span.mark_start();
     }
     if let Some(edge) = items[before..]
         .iter_mut()
         .rev()
         .find_map(|item| item.edges.iter_mut().find(|edge| edge.path == path))
     {
-        edge.tail = tail;
+        edge.span.mark_end();
     }
 }
 
@@ -3497,8 +3498,7 @@ fn finish_box(
     let ctx = env.ctx;
     let style = env.style;
     let metrics = env.metrics;
-    let font = style.font_size;
-    let root = style.root_font_size;
+    let (font, root) = (style.font_size, style.root_font_size);
     let basis = ctx.constraint.percentage_inline_basis;
     let margin_top =
         Collapse::from_margin(margin_px(&style.margin.top, font, root, basis).unwrap_or(0.0));
@@ -3583,6 +3583,8 @@ fn finish_box(
         through,
         &mut state.containers,
     );
+    let mut floats = if is_bfc { Vec::new() } else { state.floats };
+    claim_float_paint_group(&mut floats, style, is_bfc, element.node);
     Ok(LaidBox {
         fragment,
         margin_top: exported_top,
@@ -3590,7 +3592,7 @@ fn finish_box(
         margin_left: metrics.solved.margin_left,
         margin_right: metrics.solved.margin_right,
         through,
-        floats: if is_bfc { Vec::new() } else { state.floats },
+        floats,
         break_token: state.break_token,
         line_split: state.line_split,
         containers: state.containers,
@@ -3603,6 +3605,30 @@ fn finish_box(
         inline_bounds: state.inline_bounds,
         dropped_out_of_flow: state.dropped_out_of_flow,
     })
+}
+
+/// Assigns hoisted float fragments to this positioned ancestor's paint layer.
+///
+/// Spec: CSS 2.2 Appendix E step 8 — a relative or sticky box paints as a
+/// positioned layer, so floats that originated inside it and were hoisted out
+/// for layout keep painting in that layer rather than in the root float phase.
+fn claim_float_paint_group(
+    floats: &mut [Fragment],
+    style: &UsedStyle,
+    is_bfc: bool,
+    owner: Option<ae_base::NodeSlot>,
+) {
+    if is_bfc || !matches!(style.position, Position::Relative | Position::Sticky) {
+        return;
+    }
+    let Some(owner) = owner else {
+        return;
+    };
+    for float in floats {
+        if float.paint_group().is_none() {
+            float.set_paint_group(Some(owner));
+        }
+    }
 }
 
 /// Places out-of-flow descendants against this box, or fixed ones against the root.

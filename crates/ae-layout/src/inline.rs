@@ -67,16 +67,56 @@ impl<'a> InlineItem<'a> {
     }
 }
 
-/// One `position: relative` inline ancestor of an in-flow item.
+/// Which logical ends of an inline box an item owns.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EdgeSpan {
+    None,
+    Start,
+    End,
+    Both,
+}
+
+impl EdgeSpan {
+    pub(crate) fn starts(self) -> bool {
+        matches!(self, Self::Start | Self::Both)
+    }
+
+    pub(crate) fn ends(self) -> bool {
+        matches!(self, Self::End | Self::Both)
+    }
+
+    pub(crate) fn mark_start(&mut self) {
+        *self = match *self {
+            Self::None => Self::Start,
+            Self::End => Self::Both,
+            current => current,
+        };
+    }
+
+    pub(crate) fn mark_end(&mut self) {
+        *self = match *self {
+            Self::None => Self::End,
+            Self::Start => Self::Both,
+            current => current,
+        };
+    }
+}
+
+/// One inline ancestor of an in-flow item that contributes horizontal edges.
 ///
-/// Spec: CSS 2.2 §10.1.4. The padding edge is the absolute containing block
-/// when this inline generates a single box.
+/// Spec: CSS 2.2 §§8.4, 8.5.1, 8.5.3, 10.1.4. `left` and `right` are the
+/// physical horizontal margin, border, and padding totals. `span` marks the
+/// first and last in-flow item of the inline so fragmented edges are applied
+/// once across line breaks. `rtl` selects which physical side is the
+/// inline-start/end edge.
 #[derive(Clone)]
 pub(crate) struct RelEdge {
     pub path: Vec<usize>,
     pub relative: bool,
-    pub lead: f64,
-    pub tail: f64,
+    pub left: f64,
+    pub right: f64,
+    pub span: EdgeSpan,
+    pub rtl: bool,
     pub margin_left: f64,
     pub pad_left: f64,
     pub pad_right: f64,
@@ -473,13 +513,15 @@ pub(crate) fn layout_lines(
         }
         // Spec: CSS 2.2 §9.5 — if a shortened line box is too small to
         // contain any content, shift it downward until it fits beside the
-        // floats or no floats remain. Shape-outside contours vary with y, so
-        // the first fitting position can be anywhere along the float.
+        // floats or no floats remain. This applies to an unbreakable text run
+        // as well as an atomic inline: a word wider than the remaining band
+        // moves below the float instead of overflowing through it. Shape-outside
+        // contours vary with y, so the first fitting position can be anywhere
+        // along the float.
         let available = (band.width - indent).max(0.0);
         if exclusions.has_shaped_float()
             && !fitted.stuck
             && fitted.ink > available + EPS
-            && line_starts_with_atomic(&runs, cursor)
             && let Some(shifted_y) =
                 find_line_shift(ctx, exclusions, local_y, band_height, indent, fitted.ink)
         {
@@ -636,7 +678,8 @@ fn shape_items(items: &[InlineItem<'_>], ctx: &LineContext<'_>) -> Result<Vec<Ru
     let mut runs = Vec::new();
     let mut collapse_state = CollapseState::new();
     for (index, item) in items.iter().enumerate() {
-        let (lead, tail) = edge_gaps(&item.edges);
+        let lead = edge_start_width(&item.edges);
+        let tail = edge_end_width(&item.edges);
         match &item.body {
             InlineBody::Float(_) => {
                 let mut run = Run::new(true, false, Some(index));
@@ -975,10 +1018,22 @@ fn vertical_align(style: &ComputedStyle, used: &UsedStyle) -> Result<VerticalAli
     }
 }
 
-fn edge_gaps(edges: &[RelEdge]) -> (f64, f64) {
-    let lead = edges.iter().map(|edge| edge.lead).sum();
-    let tail = edges.iter().map(|edge| edge.tail).sum();
-    (lead, tail)
+/// Logical inline-start edge width for a fragment beginning at this item.
+fn edge_start_width(edges: &[RelEdge]) -> f64 {
+    edges
+        .iter()
+        .filter(|edge| edge.span.starts())
+        .map(|edge| if edge.rtl { edge.right } else { edge.left })
+        .sum()
+}
+
+/// Logical inline-end edge width for a fragment ending at this item.
+fn edge_end_width(edges: &[RelEdge]) -> f64 {
+    edges
+        .iter()
+        .filter(|edge| edge.span.ends())
+        .map(|edge| if edge.rtl { edge.left } else { edge.right })
+        .sum()
 }
 
 fn edge_font(edges: &[RelEdge]) -> (f64, f64) {
@@ -1116,12 +1171,22 @@ fn font_line(fonts: &FontSet, font: &FontQuery, size: f64) -> (f64, f64, f64) {
 /// area in that height. `normal` uses the font's content area plus its line gap.
 fn line_strut(ascent: f64, descent: f64, gap: f64, line_height: Option<f64>) -> (f64, f64) {
     match line_height {
-        Some(height) => {
-            let half = (height - (ascent + descent)) / 2.0;
-            (ascent + half, descent + half)
-        }
+        Some(height) => split_leading(ascent, descent, height),
         None => (ascent + gap / 2.0, descent + gap / 2.0),
     }
+}
+
+/// Splits CSS 2.2 §10.8.1 half-leading around a font's content area, keeping
+/// the upper half on the pixel grid.
+///
+/// The spec distributes leading equally above and below, but an odd difference
+/// between `line-height` and the font content height leaves a half-pixel
+/// baseline. Snapping the upper half down keeps glyph ink aligned to the same
+/// pixel rows as box references without changing the total line height.
+fn split_leading(ascent: f64, descent: f64, height: f64) -> (f64, f64) {
+    let extra = height - (ascent + descent);
+    let upper = (extra / 2.0).floor();
+    (ascent + upper, descent + (extra - upper))
 }
 
 /// Shapes a `br` as a zero-width run that ends its line.
@@ -1141,21 +1206,6 @@ fn push_break_run(
     run.box_descent = descent;
     runs.push(run);
     Ok(())
-}
-
-/// Whether the line's first item is an atomic inline box. CSS 2.2 §9.5
-/// shifts a too-small line box down beside floats; text wraps or overflows
-/// normally, while an unbreakable atomic box is retried along the shape.
-fn line_starts_with_atomic(runs: &[Run], cursor: Cursor) -> bool {
-    let mut index = cursor.item;
-    while index < runs.len() {
-        if runs[index].is_float || runs[index].static_mark.is_some() {
-            index += 1;
-            continue;
-        }
-        return runs[index].atomic.is_some();
-    }
-    false
 }
 
 /// Finds the next block position at which a line with `ink` inline content
@@ -1563,10 +1613,7 @@ fn cluster_extent(cluster: &Cluster, line_height: Option<f64>) -> (f64, f64) {
             cluster.ascent + cluster.line_gap / 2.0,
             cluster.descent + cluster.line_gap / 2.0,
         ),
-        Some(height) => {
-            let half = (height - (cluster.ascent + cluster.descent)) / 2.0;
-            (cluster.ascent + half, cluster.descent + half)
-        }
+        Some(height) => split_leading(cluster.ascent, cluster.descent, height),
     }
 }
 
@@ -1855,6 +1902,11 @@ struct Painter<'a, 'b> {
     static_marks: Vec<(Vec<usize>, f64, f64)>,
     adopted: AdoptedLineRecords,
     open: std::collections::BTreeMap<Vec<usize>, OpenInline>,
+    /// Inline paths whose logical start or end falls on this line.
+    edge_starts: std::collections::BTreeMap<Vec<usize>, bool>,
+    edge_ends: std::collections::BTreeMap<Vec<usize>, bool>,
+    /// Number of closing fragments left for each path on this line.
+    edge_remaining: std::collections::BTreeMap<Vec<usize>, usize>,
 }
 
 impl<'a, 'b> Painter<'a, 'b> {
@@ -1876,6 +1928,30 @@ impl<'a, 'b> Painter<'a, 'b> {
             last[run] = slot;
         }
         let extents = run_extents(runs, &units, frame.first_line);
+        let mut edge_starts = std::collections::BTreeMap::new();
+        let mut edge_ends = std::collections::BTreeMap::new();
+        let mut edge_remaining = std::collections::BTreeMap::new();
+        let mut visible = vec![false; runs.len()];
+        for unit in &units {
+            visible[unit.run] = true;
+        }
+        for (index, run) in runs.iter().enumerate() {
+            if !visible[index] {
+                continue;
+            }
+            let (starts_here, ends_here) = extents[index];
+            for edge in &run.edges {
+                if starts_here && edge.span.starts() {
+                    edge_starts.insert(edge.path.clone(), true);
+                }
+                if ends_here && edge.span.ends() {
+                    edge_ends.insert(edge.path.clone(), true);
+                }
+                if ends_here {
+                    *edge_remaining.entry(edge.path.clone()).or_insert(0) += 1;
+                }
+            }
+        }
         let free = (frame.band.width - frame.indent - ink).max(0.0);
         let align = align_offset(frame.ctx.block.text_align, frame.ctx.block, free);
         // Spec: CSS Text 3 §7.3 — justification adds space at expansion
@@ -1912,6 +1988,9 @@ impl<'a, 'b> Painter<'a, 'b> {
             static_marks: Vec::new(),
             adopted: AdoptedLineRecords::default(),
             open: std::collections::BTreeMap::new(),
+            edge_starts,
+            edge_ends,
+            edge_remaining,
         }
     }
 
@@ -1930,7 +2009,14 @@ impl<'a, 'b> Painter<'a, 'b> {
             }
             if slot == self.last[unit.run] + 1 && self.extents[unit.run].1 {
                 let edges = &self.runs[unit.run].edges;
-                self.pen = close_edges(self.pen, edges, &mut self.open);
+                self.pen = close_edges(
+                    self.pen,
+                    edges,
+                    &self.edge_starts,
+                    &self.edge_ends,
+                    &mut self.edge_remaining,
+                    &mut self.open,
+                );
             }
         }
     }
@@ -1938,11 +2024,13 @@ impl<'a, 'b> Painter<'a, 'b> {
     /// Opens the run's relative-inline edges, adding padding lead once.
     fn enter(&mut self, run: usize) {
         let edges = &self.runs[run].edges;
-        if self.extents[run].0 {
-            self.pen = open_edges(self.pen, edges, &mut self.open);
-        } else {
-            note_open_edges(edges, self.pen, &mut self.open);
-        }
+        self.pen = open_edges(
+            self.pen,
+            edges,
+            &self.edge_starts,
+            &self.edge_ends,
+            &mut self.open,
+        );
     }
 
     fn place_box(&mut self, run: usize) {
@@ -2071,6 +2159,7 @@ impl<'a, 'b> Painter<'a, 'b> {
                 glyphs,
                 &self.runs[run],
             );
+            fragment.line_ascent = self.frame.ascent;
             // Spec: CSS 2.2 §10.6.1 — the content area of a non-replaced inline box is
             // determined by its font metrics, independent of the enclosing `line-height`.
             if content_top.is_finite() && content_bottom.is_finite() {
@@ -2226,37 +2315,33 @@ struct OpenInline {
     edge: RelEdge,
 }
 
-fn note_open_edges(
-    edges: &[RelEdge],
-    pen: f64,
-    open: &mut std::collections::BTreeMap<Vec<usize>, OpenInline>,
-) {
-    for edge in edges {
-        open.entry(edge.path.clone()).or_insert_with(|| OpenInline {
-            start_pen: pen,
-            content_end: pen,
-            edge: edge.clone(),
-        });
-    }
-}
-
 fn open_edges(
     mut pen: f64,
     edges: &[RelEdge],
+    edge_starts: &std::collections::BTreeMap<Vec<usize>, bool>,
+    edge_ends: &std::collections::BTreeMap<Vec<usize>, bool>,
     open: &mut std::collections::BTreeMap<Vec<usize>, OpenInline>,
 ) -> f64 {
     for edge in edges {
-        if !open.contains_key(&edge.path) {
-            open.insert(
-                edge.path.clone(),
-                OpenInline {
-                    start_pen: pen,
-                    content_end: pen,
-                    edge: edge.clone(),
-                },
-            );
+        if open.contains_key(&edge.path) {
+            continue;
         }
-        pen += edge.lead;
+        open.insert(
+            edge.path.clone(),
+            OpenInline {
+                start_pen: pen,
+                content_end: pen,
+                edge: edge.clone(),
+            },
+        );
+        let has_left = if edge.rtl {
+            edge_ends.get(&edge.path).copied().unwrap_or(false)
+        } else {
+            edge_starts.get(&edge.path).copied().unwrap_or(false)
+        };
+        if has_left {
+            pen += edge.left;
+        }
     }
     pen
 }
@@ -2264,13 +2349,29 @@ fn open_edges(
 fn close_edges(
     mut pen: f64,
     edges: &[RelEdge],
+    edge_starts: &std::collections::BTreeMap<Vec<usize>, bool>,
+    edge_ends: &std::collections::BTreeMap<Vec<usize>, bool>,
+    edge_remaining: &mut std::collections::BTreeMap<Vec<usize>, usize>,
     open: &mut std::collections::BTreeMap<Vec<usize>, OpenInline>,
 ) -> f64 {
     for edge in edges.iter().rev() {
         if let Some(span) = open.get_mut(&edge.path) {
             span.content_end = pen;
         }
-        pen += edge.tail;
+        let remaining = edge_remaining.entry(edge.path.clone()).or_insert(0);
+        let last_on_line = *remaining <= 1;
+        *remaining = remaining.saturating_sub(1);
+        if !last_on_line {
+            continue;
+        }
+        let has_right = if edge.rtl {
+            edge_starts.get(&edge.path).copied().unwrap_or(false)
+        } else {
+            edge_ends.get(&edge.path).copied().unwrap_or(false)
+        };
+        if has_right {
+            pen += edge.right;
+        }
     }
     pen
 }
@@ -3013,7 +3114,17 @@ pub(crate) fn measure_text_cached(
 
 #[cfg(test)]
 mod tests {
-    use super::visual_order;
+    use super::{split_leading, visual_order};
+
+    #[test]
+    fn split_leading_keeps_upper_half_on_the_pixel_grid() {
+        // 30px line-height around a 15px content box leaves 15px of leading:
+        // 7px above (floored) and 8px below, preserving the 30px total.
+        let (ascent, descent) = split_leading(12.0, 3.0, 30.0);
+        assert_eq!((ascent, descent), (19.0, 11.0));
+        let (ascent, descent) = split_leading(12.0, 3.0, 34.0);
+        assert_eq!((ascent, descent), (21.0, 13.0));
+    }
 
     // The line's visual order is exercised end-to-end through atomic inline
     // boxes in `tests/geometry.rs`. Shaped RTL-script runs currently lose

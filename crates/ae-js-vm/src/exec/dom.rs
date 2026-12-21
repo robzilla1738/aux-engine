@@ -3727,11 +3727,12 @@ impl<'gc> Interp<'gc> {
                         namespace.as_deref(),
                         Some(SVG_NAMESPACE_URI | MATHML_NAMESPACE_URI)
                     ))
-                    || (is_html && matches!(local_name.as_str(), "a" | "area" | "link"))
+                    || (is_html && matches!(local_name.as_str(), "a" | "area" | "form" | "link"))
             }
             2 => is_html && local_name == "link",
             3 => is_html && local_name == "iframe",
             4 => is_html && local_name == "output",
+            6 => is_html && matches!(local_name.as_str(), "link" | "script" | "style"),
             _ => true,
         })
     }
@@ -3774,6 +3775,16 @@ impl<'gc> Interp<'gc> {
             return Ok(Val::undef());
         }
         self.dom_token_list_for(element, 4)
+    }
+
+    /// `blocking` DOMTokenList reflection (WHATWG HTML §4.6): the `blocking`
+    /// tokens of an HTML `link`, `script`, or `style` element.
+    pub(crate) fn dom_blocking(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_element_handle(this)?;
+        if !self.dom_token_list_supported(element, 6)? {
+            return Ok(Val::undef());
+        }
+        self.dom_token_list_for(element, 6)
     }
 
     /// `Element.part` (CSS Shadow Parts §5.1): the live token list over the
@@ -3859,7 +3870,9 @@ impl<'gc> Interp<'gc> {
     /// Token-list content attributes by wrapper discriminant: `class` plus the
     /// `relList`/`sizes`/`sandbox`/`htmlFor` attributes (WHATWG DOM §7.1,
     /// WHATWG HTML §4.6). `htmlFor` reflects the `for` content attribute.
-    const TOKEN_LIST_ATTRS: [&'static str; 6] = ["class", "rel", "sizes", "sandbox", "for", "part"];
+    const TOKEN_LIST_ATTRS: [&'static str; 7] = [
+        "class", "rel", "sizes", "sandbox", "for", "part", "blocking",
+    ];
 
     /// The content attribute of a `DOMTokenList` receiver.
     fn dom_token_list_attr(&mut self, this: Val<'gc>) -> Result<&'static str, Fail<'gc>> {
@@ -4178,6 +4191,7 @@ impl<'gc> Interp<'gc> {
                     "prev",
                     "search",
                 ]),
+                ("link" | "script" | "style", "blocking") => Some(&["render"]),
                 ("iframe", "sandbox") => Some(&[
                     "allow-downloads",
                     "allow-forms",
@@ -4854,10 +4868,11 @@ impl<'gc> Interp<'gc> {
         let (name, kind, default) = self.dom_reflect_metadata(callee)?;
         let element = self.dom_reflect_element(this)?;
         use crate::native::{
-            REFLECT_BOOL, REFLECT_CONST_BOOL, REFLECT_CONST_NUMBER, REFLECT_NULLABLE_STRING,
-            REFLECT_NUMBER, REFLECT_READONLY_ATTR_STRING, REFLECT_STATE_ATTR_BOOL,
-            REFLECT_STATE_BOOL, REFLECT_STATE_NUMBER, REFLECT_STATE_OBJECT, REFLECT_STRING,
-            REFLECT_TEXT,
+            REFLECT_BOOL, REFLECT_CONST_BOOL, REFLECT_CONST_NUMBER, REFLECT_CONST_STRING,
+            REFLECT_NULLABLE_STRING, REFLECT_NUMBER, REFLECT_READONLY_ATTR_STRING,
+            REFLECT_STATE_ATTR_BOOL, REFLECT_STATE_BOOL, REFLECT_STATE_NUMBER,
+            REFLECT_STATE_OBJECT, REFLECT_STRING, REFLECT_TAB_INDEX, REFLECT_TEXT,
+            REFLECT_TEXT_LENGTH,
         };
         match kind {
             REFLECT_STRING => {
@@ -4883,6 +4898,23 @@ impl<'gc> Interp<'gc> {
                     .dom_host_call(|host| host.get_attribute(element, &name))?
                     .is_some();
                 Ok(Val::bool(present))
+            }
+            REFLECT_TAB_INDEX => {
+                let attribute =
+                    self.dom_host_call(|host| host.get_attribute(element, "tabindex"))?;
+                if let Some(text) = attribute {
+                    let parsed = text.trim().parse::<i32>().map_or(0.0, f64::from);
+                    return Ok(Val::number(parsed));
+                }
+                let focusable = self.dom_host_call(|host| host.is_focusable(element))?;
+                Ok(Val::number(if focusable { 0.0 } else { -1.0 }))
+            }
+            REFLECT_CONST_STRING => self.new_string(&name),
+            REFLECT_TEXT_LENGTH => {
+                let value = self.dom_host_call(|host| host.control_value(element))?;
+                let length = value.encode_utf16().count();
+                let length = u32::try_from(length).unwrap_or(u32::MAX);
+                Ok(Val::number(f64::from(length)))
             }
             REFLECT_NUMBER => {
                 let value = self.dom_host_call(|host| host.get_attribute(element, &name))?;
@@ -4948,7 +4980,7 @@ impl<'gc> Interp<'gc> {
         use crate::native::{
             REFLECT_BOOL, REFLECT_NULLABLE_STRING, REFLECT_NUMBER, REFLECT_STATE_ATTR_BOOL,
             REFLECT_STATE_BOOL, REFLECT_STATE_NUMBER, REFLECT_STATE_OBJECT, REFLECT_STRING,
-            REFLECT_TEXT,
+            REFLECT_TAB_INDEX, REFLECT_TEXT,
         };
         match kind {
             REFLECT_STRING | REFLECT_NULLABLE_STRING => {
@@ -4975,7 +5007,7 @@ impl<'gc> Interp<'gc> {
                 }
                 Ok(Val::undef())
             }
-            REFLECT_NUMBER => {
+            REFLECT_NUMBER | REFLECT_TAB_INDEX => {
                 let number = self.to_number(value)?;
                 let integer = if number.is_finite() {
                     number.trunc()

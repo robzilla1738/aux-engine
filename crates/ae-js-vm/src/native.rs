@@ -488,6 +488,8 @@ pub(crate) const N_DOM_DIALOG_OPEN_SET: u32 = 3175;
 /// `HTMLIFrameElement.src` getter/setter (WHATWG HTML §4.8).
 pub(crate) const N_DOM_IFRAME_SRC: u32 = 3176;
 pub(crate) const N_DOM_IFRAME_SRC_SET: u32 = 3177;
+/// `blocking` DOMTokenList reflection (WHATWG HTML §4.6).
+pub(crate) const N_DOM_BLOCKING: u32 = 24_050;
 /// `HTMLImageElement.alt` getter/setter (WHATWG HTML §4.8.4).
 pub(crate) const N_DOM_IMG_ALT: u32 = 3237;
 pub(crate) const N_DOM_IMG_ALT_SET: u32 = 3238;
@@ -1425,6 +1427,12 @@ pub(crate) const REFLECT_STATE_OBJECT: u32 = 8;
 pub(crate) const REFLECT_READONLY_ATTR_STRING: u32 = 9;
 pub(crate) const REFLECT_CONST_BOOL: u32 = 10;
 pub(crate) const REFLECT_CONST_NUMBER: u32 = 11;
+/// HTML `tabIndex`: parsed reflection or focusability default.
+pub(crate) const REFLECT_TAB_INDEX: u32 = 12;
+/// Constant string reflected attribute value (the metadata text is the value).
+pub(crate) const REFLECT_CONST_STRING: u32 = 13;
+/// Computed UTF-16 length of a form control's API value (`textLength`).
+pub(crate) const REFLECT_TEXT_LENGTH: u32 = 14;
 /// `Event.composed` getter (WHATWG DOM §2.9).
 pub(crate) const N_EVENT_COMPOSED: u32 = 3236;
 /// `Window.addEventListener`.
@@ -6774,6 +6782,7 @@ pub(crate) fn call<'gc>(
         N_DOM_SIZES => vm.dom_sizes(this),
         N_DOM_SANDBOX => vm.dom_sandbox(this),
         N_DOM_HTML_FOR => vm.dom_html_for(this),
+        N_DOM_BLOCKING => vm.dom_blocking(this),
         N_DOM_PART => vm.dom_part(this),
         N_DOM_PART_SET => vm.dom_set_part(this, arg(0)),
         N_DOM_DIALOG_OPEN => vm.dom_dialog_open(this),
@@ -14012,6 +14021,45 @@ fn install_reflect_specs<'gc>(
     Ok(())
 }
 
+/// Installs one `[SameObject, PutForwards=value] readonly attribute DOMTokenList`
+/// reflection: the getter reads the live token set for `attr_name`, and the
+/// setter forwards assignment to the content attribute exactly like
+/// `DOMTokenList.value = value`.
+fn def_token_list_reflection<'gc>(
+    scope: &mut GcScope<'gc>,
+    proto: Gc<'gc, JsCell>,
+    name: &str,
+    getter_id: u32,
+    attr_name: &'static str,
+    function_proto: Gc<'gc, JsCell>,
+) -> Result<(), GcError> {
+    if scope.get(proto)?.prop_pos_str(name).is_some() {
+        return Ok(());
+    }
+    let getter = make_fn(
+        scope,
+        &format!("get {name}"),
+        0,
+        getter_id,
+        function_proto,
+        false,
+    )?;
+    let setter = make_fn(
+        scope,
+        &format!("set {name}"),
+        1,
+        N_DOM_REFLECT_SET,
+        function_proto,
+        false,
+    )?;
+    mutate(scope, setter, |cell, _| {
+        cell.primitive_id = REFLECT_STRING;
+        cell.number = 0.0;
+        attr_name.clone_into(&mut cell.text);
+    })?;
+    def_enumerable_accessor_pair(scope, proto, name, Some(getter), Some(setter))
+}
+
 pub(crate) fn def_brand<'gc>(
     scope: &mut GcScope<'gc>,
     proto: Gc<'gc, JsCell>,
@@ -15972,6 +16020,31 @@ pub(crate) fn install_dom<'gc>(
                 html_interface_protos[index],
                 "sheet",
                 N_DOM_ELEMENT_SHEET,
+                function_proto,
+            )?;
+        }
+        for (prop, getter_id, attr_name) in match interface.name {
+            "HTMLAnchorElement" | "HTMLAreaElement" | "HTMLFormElement" => {
+                vec![("relList", N_DOM_REL_LIST, "rel")]
+            }
+            "HTMLLinkElement" => vec![
+                ("relList", N_DOM_REL_LIST, "rel"),
+                ("sizes", N_DOM_SIZES, "sizes"),
+                ("blocking", N_DOM_BLOCKING, "blocking"),
+            ],
+            "HTMLIFrameElement" => vec![("sandbox", N_DOM_SANDBOX, "sandbox")],
+            "HTMLOutputElement" => vec![("htmlFor", N_DOM_HTML_FOR, "for")],
+            "HTMLStyleElement" | "HTMLScriptElement" => {
+                vec![("blocking", N_DOM_BLOCKING, "blocking")]
+            }
+            _ => Vec::new(),
+        } {
+            def_token_list_reflection(
+                scope,
+                html_interface_protos[index],
+                prop,
+                getter_id,
+                attr_name,
                 function_proto,
             )?;
         }
@@ -18297,6 +18370,14 @@ pub(crate) fn install_dom<'gc>(
     ] {
         def_dom_accessor(scope, html_form_proto, key, getter, setter, function_proto)?;
     }
+    def_token_list_reflection(
+        scope,
+        html_form_proto,
+        "relList",
+        N_DOM_REL_LIST,
+        "rel",
+        function_proto,
+    )?;
 
     let html_form_controls_proto = ordinary(scope)?;
     set_proto(scope, html_form_controls_proto, html_collection_proto)?;
@@ -20490,6 +20571,15 @@ pub(crate) fn install_dom<'gc>(
                     true,
                 ),
                 ("popover", REFLECT_STRING, "popover", 0.0, true),
+                (
+                    "htmlCustomElementRegistry",
+                    REFLECT_STRING,
+                    "customelementregistry",
+                    0.0,
+                    true,
+                ),
+                ("autofocus", REFLECT_BOOL, "autofocus", 0.0, true),
+                ("tabIndex", REFLECT_TAB_INDEX, "tabindex", 0.0, true),
             ],
         )?;
     }
@@ -20676,6 +20766,20 @@ pub(crate) fn install_dom<'gc>(
                 ("useMap", REFLECT_STRING, "usemap", 0.0, true),
                 ("vspace", REFLECT_NUMBER, "vspace", 0.0, true),
                 ("width", REFLECT_NUMBER, "width", 0.0, true),
+                (
+                    "indeterminate",
+                    REFLECT_STATE_BOOL,
+                    "__aeInputIndeterminate",
+                    0.0,
+                    true,
+                ),
+                (
+                    "popoverTargetAction",
+                    REFLECT_STRING,
+                    "popovertargetaction",
+                    0.0,
+                    true,
+                ),
             ],
         )?;
     }
@@ -20696,6 +20800,7 @@ pub(crate) fn install_dom<'gc>(
                 ("required", REFLECT_BOOL, "required", 0.0, true),
                 ("rows", REFLECT_NUMBER, "rows", 2.0, true),
                 ("wrap", REFLECT_STRING, "wrap", 0.0, true),
+                ("textLength", REFLECT_TEXT_LENGTH, "value", 0.0, false),
             ],
         )?;
     }
@@ -20724,6 +20829,13 @@ pub(crate) fn install_dom<'gc>(
                 ("formMethod", REFLECT_STRING, "formmethod", 0.0, true),
                 ("formNoValidate", REFLECT_BOOL, "formnovalidate", 0.0, true),
                 ("formTarget", REFLECT_STRING, "formtarget", 0.0, true),
+                (
+                    "popoverTargetAction",
+                    REFLECT_STRING,
+                    "popovertargetaction",
+                    0.0,
+                    true,
+                ),
             ],
         )?;
     }
@@ -20935,6 +21047,7 @@ pub(crate) fn install_dom<'gc>(
                 ("encoding", REFLECT_STRING, "enctype", 0.0, true),
                 ("enctype", REFLECT_STRING, "enctype", 0.0, true),
                 ("method", REFLECT_STRING, "method", 0.0, true),
+                ("name", REFLECT_STRING, "name", 0.0, true),
                 ("noValidate", REFLECT_BOOL, "novalidate", 0.0, true),
                 ("rel", REFLECT_STRING, "rel", 0.0, true),
                 ("target", REFLECT_STRING, "target", 0.0, true),
@@ -21061,6 +21174,92 @@ pub(crate) fn install_dom<'gc>(
             proto,
             function_proto,
             &[("htmlFor", REFLECT_STRING, "for", 0.0, true)],
+        )?;
+    }
+    if let Some(proto) = proto_for("HTMLStyleElement") {
+        install_reflect_specs(
+            scope,
+            proto,
+            function_proto,
+            &[
+                ("media", REFLECT_STRING, "media", 0.0, true),
+                ("type", REFLECT_STRING, "type", 0.0, true),
+            ],
+        )?;
+    }
+    if let Some(proto) = proto_for("HTMLOutputElement") {
+        install_reflect_specs(
+            scope,
+            proto,
+            function_proto,
+            &[
+                ("name", REFLECT_STRING, "name", 0.0, true),
+                ("type", REFLECT_CONST_STRING, "output", 0.0, false),
+                ("defaultValue", REFLECT_TEXT, "defaultvalue", 0.0, true),
+                ("value", REFLECT_TEXT, "value", 0.0, true),
+            ],
+        )?;
+    }
+    if let Some(proto) = proto_for("HTMLFieldSetElement") {
+        install_reflect_specs(
+            scope,
+            proto,
+            function_proto,
+            &[("type", REFLECT_CONST_STRING, "fieldset", 0.0, false)],
+        )?;
+    }
+    for (interface, specs) in [
+        (
+            "HTMLFrameElement",
+            vec![
+                ("name", REFLECT_STRING, "name"),
+                ("scrolling", REFLECT_STRING, "scrolling"),
+                ("src", REFLECT_STRING, "src"),
+                ("frameBorder", REFLECT_STRING, "frameborder"),
+                ("longDesc", REFLECT_STRING, "longdesc"),
+                ("marginHeight", REFLECT_STRING, "marginheight"),
+                ("marginWidth", REFLECT_STRING, "marginwidth"),
+            ],
+        ),
+        (
+            "HTMLFrameSetElement",
+            vec![
+                ("cols", REFLECT_STRING, "cols"),
+                ("rows", REFLECT_STRING, "rows"),
+            ],
+        ),
+        (
+            "HTMLParamElement",
+            vec![
+                ("name", REFLECT_STRING, "name"),
+                ("value", REFLECT_STRING, "value"),
+                ("type", REFLECT_STRING, "type"),
+                ("valueType", REFLECT_STRING, "valuetype"),
+            ],
+        ),
+        (
+            "HTMLFontElement",
+            vec![
+                ("color", REFLECT_STRING, "color"),
+                ("face", REFLECT_STRING, "face"),
+                ("size", REFLECT_STRING, "size"),
+            ],
+        ),
+    ] {
+        if let Some(proto) = proto_for(interface) {
+            let specs: Vec<(&'static str, u32, &'static str, f64, bool)> = specs
+                .into_iter()
+                .map(|(name, kind, attr)| (name, kind, attr, 0.0, true))
+                .collect();
+            install_reflect_specs(scope, proto, function_proto, &specs)?;
+        }
+    }
+    if let Some(proto) = proto_for("HTMLFrameElement") {
+        install_reflect_specs(
+            scope,
+            proto,
+            function_proto,
+            &[("noResize", REFLECT_BOOL, "noresize", 0.0, true)],
         )?;
     }
     if let Some(proto) = proto_for("HTMLOptionElement") {

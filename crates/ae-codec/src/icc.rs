@@ -172,13 +172,13 @@ pub fn parse_icc_profile(input: &[u8]) -> Result<IccMatrixProfile, CodecError> {
     let red = read_tone_curve(input, red_trc)?;
     let green = read_tone_curve(input, green_trc)?;
     let blue = read_tone_curve(input, blue_trc)?;
-    // Media white point adapts the profile connection space to D65. A missing
-    // `wtpt` defaults to D50 (ICC §6.3.2); any other illuminant adapts from
-    // itself with the same Bradford matrix.
-    let white = find(b"wtpt")
-        .ok()
-        .and_then(|(offset, _)| read_xyz_number(input, offset).ok())
-        .unwrap_or([0.9642, 1.0, 0.8249]);
+    // Spec: ICC.1:2022 §4.3 and §9.2.3 — the profile connection space is
+    // always D50 XYZ, and the colorant tags are already PCS-relative. Relative
+    // colorimetric conversion to the sRGB D65 working space therefore adapts
+    // the fixed D50 PCS white to D65; the media white point (`wtpt`) describes
+    // the measured medium, not the PCS illuminant, so it must not replace this
+    // adaptation (an sRGB display profile with D65 `wtpt` otherwise rotates
+    // its D50-adapted primaries and shifts pure colors).
     // Columns are the colorants; rows below fold in the PCS→D65 adaptation and
     // the D65→linear-sRGB matrix so application is one multiply.
     let to_pcs = [
@@ -186,7 +186,7 @@ pub fn parse_icc_profile(input: &[u8]) -> Result<IccMatrixProfile, CodecError> {
         [red_xyz[1], green_xyz[1], blue_xyz[1]],
         [red_xyz[2], green_xyz[2], blue_xyz[2]],
     ];
-    let adapt = bradford_to_d65(white);
+    let adapt = bradford_to_d65(PCS_D50);
     let pcs_to_d65 = multiply_3x3(adapt, to_pcs);
     let matrix = multiply_3x3(XYZ_D65_TO_LINEAR_SRGB, pcs_to_d65);
     Ok(IccMatrixProfile {
@@ -410,6 +410,9 @@ fn bradford_to_d65(white: [f64; 3]) -> [[f64; 3]; 3] {
     multiply_3x3(MA_INV, multiply_3x3(diagonal, MA))
 }
 
+/// ICC profile connection space illuminant (D50, ICC.1:2022 §4.3).
+const PCS_D50: [f64; 3] = [0.9642, 1.0, 0.8249];
+
 /// CIE XYZ-D65 → linear sRGB (CSS Color 4 §17, double precision).
 const XYZ_D65_TO_LINEAR_SRGB: [[f64; 3]; 3] = [
     [3.240_454_2, -1.537_138_5, -0.498_531_4],
@@ -529,5 +532,94 @@ mod tests {
         let table = gamma_table(2.2);
         assert!((table[0] - 0.0).abs() < 1e-6);
         assert!((table[1023] - 1.0).abs() < 1e-6);
+    }
+
+    /// Builds a minimal matrix profile whose colorants are the D50-adapted
+    /// sRGB primaries and whose media white point is D65 (the layout used by
+    /// common v2 sRGB profiles).
+    #[allow(clippy::cast_possible_truncation)]
+    fn srgb_matrix_profile() -> Vec<u8> {
+        fn xyz_tag(body: &mut Vec<u8>, xyz: [f64; 3]) {
+            body.extend_from_slice(b"XYZ ");
+            body.extend_from_slice(&[0; 4]);
+            for value in xyz {
+                #[allow(clippy::cast_possible_truncation)]
+                let fixed = (value * 65_536.0).round() as i32;
+                body.extend_from_slice(&fixed.to_be_bytes());
+            }
+        }
+        let tags: Vec<([u8; 4], Vec<u8>)> = vec![
+            (b"wtpt".to_owned(), {
+                let mut b = Vec::new();
+                xyz_tag(&mut b, [0.950_45, 1.0, 1.089_05]);
+                b
+            }),
+            (b"rXYZ".to_owned(), {
+                let mut b = Vec::new();
+                xyz_tag(&mut b, [0.436_07, 0.222_49, 0.013_92]);
+                b
+            }),
+            (b"gXYZ".to_owned(), {
+                let mut b = Vec::new();
+                xyz_tag(&mut b, [0.385_15, 0.716_87, 0.097_08]);
+                b
+            }),
+            (b"bXYZ".to_owned(), {
+                let mut b = Vec::new();
+                xyz_tag(&mut b, [0.143_07, 0.060_61, 0.714_10]);
+                b
+            }),
+        ];
+        let trc = {
+            let mut b = Vec::new();
+            b.extend_from_slice(b"curv");
+            b.extend_from_slice(&[0; 4]);
+            b.extend_from_slice(&1_u32.to_be_bytes());
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let gamma = (2.2_f64 * 256.0).round() as u16;
+            b.extend_from_slice(&gamma.to_be_bytes());
+            b
+        };
+        let mut all_tags = tags;
+        for name in [b"rTRC", b"gTRC", b"bTRC"] {
+            all_tags.push((name.to_owned(), trc.clone()));
+        }
+        let table_start = 132 + all_tags.len() * 12;
+        let mut body = vec![0_u8; table_start];
+        body[0..4].copy_from_slice(&[0; 4]);
+        body[8..12].copy_from_slice(&[2, 0x10, 0, 0]);
+        body[12..16].copy_from_slice(b"mntr");
+        body[16..20].copy_from_slice(b"RGB ");
+        body[20..24].copy_from_slice(b"XYZ ");
+        body[128..132].copy_from_slice(&(all_tags.len() as u32).to_be_bytes());
+        let mut offset = table_start;
+        for (index, (name, data)) in all_tags.iter().enumerate() {
+            let entry = 132 + index * 12;
+            body[entry..entry + 4].copy_from_slice(name);
+            body[entry + 4..entry + 8].copy_from_slice(&(offset as u32).to_be_bytes());
+            body[entry + 8..entry + 12].copy_from_slice(&(data.len() as u32).to_be_bytes());
+            body.extend_from_slice(data);
+            while !body.len().is_multiple_of(4) {
+                body.push(0);
+            }
+            offset = body.len();
+        }
+        let size = body.len() as u32;
+        body[0..4].copy_from_slice(&size.to_be_bytes());
+        body
+    }
+
+    #[test]
+    fn d50_pcs_colorants_map_srgb_green_without_a_red_shift() -> Result<(), CodecError> {
+        let profile = srgb_matrix_profile();
+        let matrix = parse_icc_profile(&profile)?;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let green = (100.0_f64).round() as u8;
+        let mapped = matrix.map_pixel([0, green, 0]);
+        assert!(
+            i32::from(mapped[0]) <= 2 && (i32::from(mapped[1]) - 100).abs() <= 2 && mapped[2] == 0,
+            "mapped green {mapped:?}"
+        );
+        Ok(())
     }
 }

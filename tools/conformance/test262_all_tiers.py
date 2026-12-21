@@ -1,0 +1,652 @@
+#!/usr/bin/env python3
+"""Whole-corpus Test262 all-four-tiers orchestrator with checkpoint/resume.
+
+Spec: Aux Engine SPEC §1 (>= 99.8% of non-staging Test262 across all four JS
+tiers) and §24 (Test262 Tier 0/1/2/3 forced on, including Annex B).
+
+This orchestrator has no sampling, filter, skip, exclusion, tier-selection or
+timeout override options. It enumerates every non-staging Test262 JavaScript
+test (excluding `_FIXTURE.js` helper files, matching the Rust runner's
+`load_selected_test262_cases` selection authority), partitions the sorted list
+into deterministic chunks, stages each chunk by hard-link/copy so test ids stay
+root-relative, runs the pinned `test262_runner` with `--tier all`, validates
+every shard report, and merges the shards into one deterministic parity-matrix
+JSON compatible with `tools/evidence/test262_ratchet.py` and
+`tools/evidence/bundle.py`.
+
+Checkpoint/resume: each completed chunk report is stored under `--state-dir`
+and skipped on resume only when the corpus manifest, chunk layout, harness
+digest and runner binary digest all match. A changed configuration is rejected
+unless `--fresh` is passed. Nothing is reported as a full-corpus run unless the
+tests root is the pinned `.corpora/test262/test` directory and every enumerated
+case is present in the merged result.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+SCHEMA = "aux-engine/conformance/test262-all-tiers/1"
+TIERS = (
+    "tier0-interpreter",
+    "tier1-baseline-jit",
+    "tier2-fast-optimizing-jit",
+    "tier3-peak-optimizing-compiler",
+)
+TIER_SUMMARY_FIELDS = {
+    "tier0-interpreter": (
+        "passed",
+        "total",
+        "harness_errors",
+        "emitted",
+        "deoptimized",
+        "unavailable",
+        "osr",
+    ),
+    "tier1-baseline-jit": (
+        "passed",
+        "total",
+        "harness_errors",
+        "emitted",
+        "deoptimized",
+        "unavailable",
+        "osr",
+        "emitted_passed",
+        "osr_passed",
+        "emitted_not_passed",
+        "osr_not_passed",
+    ),
+    "tier2-fast-optimizing-jit": (
+        "passed",
+        "total",
+        "harness_errors",
+        "emitted",
+        "deoptimized",
+        "unavailable",
+        "osr",
+        "emitted_passed",
+        "osr_passed",
+        "emitted_not_passed",
+        "osr_not_passed",
+    ),
+    "tier3-peak-optimizing-compiler": (
+        "passed",
+        "total",
+        "harness_errors",
+        "emitted",
+        "deoptimized",
+        "unavailable",
+        "osr",
+        "emitted_passed",
+        "osr_passed",
+        "emitted_not_passed",
+        "osr_not_passed",
+    ),
+}
+OSR_FIELDS = (
+    "cases_with_compiled_entries",
+    "compiled_loops",
+    "compiled_entries",
+    "compiled_iterations",
+    "emulated_iterations",
+    "deopts",
+)
+ACCEPTED_STATES = {
+    TIERS[0]: {"interpreted", "unavailable", "failed", "error"},
+    TIERS[1]: {"emitted", "osr", "deoptimized", "unavailable", "failed", "error"},
+    TIERS[2]: {"emitted", "deoptimized", "unavailable", "failed", "error"},
+    TIERS[3]: {"emitted", "osr", "deoptimized", "unavailable", "failed", "error"},
+}
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+class OrchestratorError(Exception):
+    """Fatal orchestrator configuration, staging, runner, or merge failure."""
+
+
+def sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def sha256_tree(root: Path) -> str:
+    digest = hashlib.sha256()
+    entries: list[str] = []
+    for path in sorted(root.rglob("*")):
+        if path.is_file():
+            relative = path.relative_to(root).as_posix()
+            entries.append(f"{relative}\t{sha256_file(path)}")
+    digest.update("\n".join(entries).encode("utf-8"))
+    return digest.hexdigest()
+
+
+def display_path(path: Path, repo_root: Path) -> str:
+    try:
+        relative = os.path.relpath(os.path.abspath(path), os.path.abspath(repo_root))
+    except ValueError:
+        return f"<external>/{Path(path).name}"
+    if relative == ".." or relative.startswith("../") or os.path.isabs(relative):
+        return f"<external>/{Path(path).name}"
+    return relative.replace(os.sep, "/")
+
+
+def enumerate_test_ids(tests_root: Path) -> list[str]:
+    """Enumerate every non-staging, non-`_FIXTURE.js` case in root-relative order."""
+    root = Path(tests_root)
+    if not root.is_dir():
+        raise OrchestratorError(f"Test262 tests root is not a directory: {root}")
+    ids: list[str] = []
+    for path in root.rglob("*.js"):
+        if not path.is_file():
+            continue
+        relative = path.relative_to(root).as_posix()
+        parts = relative.split("/")
+        if any(part == "staging" for part in parts):
+            continue
+        if path.name.endswith("_FIXTURE.js"):
+            continue
+        ids.append(relative)
+    ids.sort()
+    if not ids:
+        raise OrchestratorError(f"no Test262 JavaScript tests found below {root}")
+    return ids
+
+
+def partition(ids: list[str], chunk_size: int) -> list[list[str]]:
+    if chunk_size < 1:
+        raise OrchestratorError("--chunk-size must be positive")
+    return [ids[index : index + chunk_size] for index in range(0, len(ids), chunk_size)]
+
+
+def _support_relative_paths(tests_root: Path, candidate_ids: set[str]) -> list[str]:
+    support: list[str] = []
+    for path in tests_root.rglob("*"):
+        if not path.is_file():
+            continue
+        relative = path.relative_to(tests_root).as_posix()
+        parts = relative.split("/")
+        if any(part == "staging" for part in parts):
+            continue
+        if relative in candidate_ids:
+            continue
+        support.append(relative)
+    support.sort()
+    return support
+
+
+def _link_or_copy(source: Path, destination: Path) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.exists():
+        return
+    try:
+        os.link(source, destination)
+    except OSError:
+        shutil.copy2(source, destination)
+
+
+def build_staging(
+    tests_root: Path,
+    shard_root: Path,
+    chunk_ids: list[str],
+    support_ids: list[str],
+) -> None:
+    if shard_root.exists():
+        shutil.rmtree(shard_root)
+    shard_root.mkdir(parents=True)
+    for relative in support_ids:
+        _link_or_copy(tests_root / relative, shard_root / relative)
+    for relative in chunk_ids:
+        _link_or_copy(tests_root / relative, shard_root / relative)
+
+
+def validate_shard_report(report: Any, expected_ids: list[str]) -> None:
+    if not isinstance(report, dict):
+        raise OrchestratorError("shard report is not a JSON object")
+    case_results = report.get("case_results")
+    if not isinstance(case_results, dict):
+        raise OrchestratorError("shard report lacks case_results object")
+    if set(case_results) != set(expected_ids):
+        missing = sorted(set(expected_ids) - set(case_results))[:5]
+        extra = sorted(set(case_results) - set(expected_ids))[:5]
+        raise OrchestratorError(
+            f"shard case_ids mismatch (missing={missing}, extra={extra})"
+        )
+    if report.get("case_count") != len(expected_ids):
+        raise OrchestratorError(
+            f"shard case_count {report.get('case_count')!r} != {len(expected_ids)}"
+        )
+    for test_id, cells in case_results.items():
+        if not isinstance(cells, dict) or set(cells) != set(TIERS):
+            raise OrchestratorError(f"shard case {test_id} lacks all four tiers")
+        for tier, state in cells.items():
+            if not isinstance(state, str) or state not in ACCEPTED_STATES[tier]:
+                raise OrchestratorError(
+                    f"shard case {test_id} has invalid {tier} state {state!r}"
+                )
+    tiers = report.get("tiers")
+    if not isinstance(tiers, dict) or set(tiers) != set(TIERS):
+        raise OrchestratorError("shard report lacks all four tier summaries")
+    for tier, fields in TIER_SUMMARY_FIELDS.items():
+        summary = tiers.get(tier)
+        if not isinstance(summary, dict):
+            raise OrchestratorError(f"shard tier summary {tier} is not an object")
+        for field in fields:
+            value = summary.get(field)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise OrchestratorError(f"shard tier {tier}.{field} is not a count")
+        if summary["total"] != len(expected_ids):
+            raise OrchestratorError(
+                f"shard tier {tier}.total {summary['total']} != {len(expected_ids)}"
+            )
+    osr = report.get("osr")
+    if not isinstance(osr, dict):
+        raise OrchestratorError("shard report lacks osr summary")
+    for field in OSR_FIELDS:
+        value = osr.get(field)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise OrchestratorError(f"shard osr.{field} is not a count")
+    if not isinstance(osr.get("refusals"), dict):
+        raise OrchestratorError("shard osr.refusals is not an object")
+    for field in ("divergent_cases", "tier0_failures"):
+        if not isinstance(report.get(field), list):
+            raise OrchestratorError(f"shard report lacks {field} list")
+    for field in ("diagnostic_samples", "variant_traces"):
+        if not isinstance(report.get(field), dict):
+            raise OrchestratorError(f"shard report lacks {field} object")
+
+
+def merge_shard_reports(
+    ids: list[str],
+    chunks: list[list[str]],
+    reports: list[dict[str, Any]],
+) -> dict[str, Any]:
+    if len(reports) != len(chunks):
+        raise OrchestratorError("merge received the wrong number of shards")
+    merged_cases: dict[str, Any] = {}
+    merged_tiers: dict[str, dict[str, int]] = {
+        tier: {field: 0 for field in fields} for tier, fields in TIER_SUMMARY_FIELDS.items()
+    }
+    merged_osr: dict[str, Any] = {field: 0 for field in OSR_FIELDS}
+    merged_refusals: dict[str, int] = {}
+    divergent: set[str] = set()
+    tier0_failures: dict[str, dict[str, Any]] = {}
+    diagnostic_samples: dict[str, dict[str, dict[str, Any]]] = {tier: {} for tier in TIERS}
+    variant_traces: dict[str, dict[str, Any]] = {tier: {} for tier in TIERS[1:]}
+
+    for expected_ids, report in zip(chunks, reports, strict=True):
+        validate_shard_report(report, expected_ids)
+        for test_id, cells in report["case_results"].items():
+            if test_id in merged_cases:
+                raise OrchestratorError(f"duplicate shard case {test_id}")
+            merged_cases[test_id] = cells
+        for tier, fields in TIER_SUMMARY_FIELDS.items():
+            for field in fields:
+                merged_tiers[tier][field] += report["tiers"][tier][field]
+        osr = report["osr"]
+        for field in OSR_FIELDS:
+            merged_osr[field] += osr[field]
+        for reason, count in osr["refusals"].items():
+            merged_refusals[str(reason)] = merged_refusals.get(str(reason), 0) + int(count)
+        divergent.update(str(case) for case in report["divergent_cases"])
+        for row in report["tier0_failures"]:
+            if isinstance(row, dict) and "id" in row:
+                tier0_failures[str(row["id"])] = row
+        for tier, samples in report["diagnostic_samples"].items():
+            if tier not in diagnostic_samples or not isinstance(samples, list):
+                continue
+            for sample in samples:
+                if isinstance(sample, dict) and "test_id" in sample:
+                    diagnostic_samples[tier][str(sample["test_id"])] = sample
+        for tier, traces in report["variant_traces"].items():
+            if tier not in variant_traces or not isinstance(traces, dict):
+                continue
+            for case_id, rows in traces.items():
+                if case_id in variant_traces[tier]:
+                    raise OrchestratorError(f"duplicate variant trace for {tier} {case_id}")
+                variant_traces[tier][str(case_id)] = rows
+
+    if set(merged_cases) != set(ids):
+        missing = sorted(set(ids) - set(merged_cases))[:5]
+        extra = sorted(set(merged_cases) - set(ids))[:5]
+        raise OrchestratorError(f"merged case set mismatch (missing={missing}, extra={extra})")
+    for tier in TIERS:
+        if merged_tiers[tier]["total"] != len(ids):
+            raise OrchestratorError(
+                f"merged tier {tier}.total {merged_tiers[tier]['total']} != {len(ids)}"
+            )
+    tier0_expected_failures = merged_tiers[TIERS[0]]["total"] - merged_tiers[TIERS[0]]["passed"]
+    if len(tier0_failures) != tier0_expected_failures:
+        raise OrchestratorError(
+            f"merged tier0 failures {len(tier0_failures)} != {tier0_expected_failures}"
+        )
+    merged_osr["refusals"] = dict(sorted(merged_refusals.items()))
+    aggregate: dict[str, Any] = {
+        "case_count": len(ids),
+        "case_results": {key: merged_cases[key] for key in sorted(merged_cases)},
+        "diagnostic_samples": {
+            tier: [diagnostic_samples[tier][key] for key in sorted(diagnostic_samples[tier])][:4096]
+            for tier in TIERS
+        },
+        "divergent_cases": sorted(divergent),
+        "osr": {key: merged_osr[key] for key in (*OSR_FIELDS, "refusals")},
+        "tier0_failures": [tier0_failures[key] for key in sorted(tier0_failures)],
+        "tiers": {
+            tier: {field: merged_tiers[tier][field] for field in fields}
+            for tier, fields in TIER_SUMMARY_FIELDS.items()
+        },
+        "variant_traces": {
+            tier: {key: variant_traces[tier][key] for key in sorted(variant_traces[tier])}
+            for tier in TIERS[1:]
+            if variant_traces[tier]
+        },
+    }
+    return aggregate
+
+
+def _write_json_atomic(path: Path, document: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(
+        json.dumps(document, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    os.replace(temporary, path)
+
+
+def _config_document(
+    *,
+    tests_root: Path,
+    harness: Path,
+    runner: Path,
+    ids: list[str],
+    chunks: list[list[str]],
+    chunk_size: int,
+    jobs: int,
+) -> dict[str, Any]:
+    return {
+        "schema": SCHEMA,
+        "tests_root_realpath": str(tests_root.resolve()),
+        "tests_root_display": display_path(tests_root, REPO_ROOT),
+        "harness_sha256": sha256_tree(harness),
+        "runner_sha256": sha256_file(runner),
+        "tests_manifest_digest": sha256_text("\n".join(ids)),
+        "test_count": len(ids),
+        "chunk_size": chunk_size,
+        "chunk_count": len(chunks),
+        "chunk_digests": [sha256_text("\n".join(chunk)) for chunk in chunks],
+        "tier_args": ["--tier", "all"],
+        "jobs_for_future_chunks": jobs,
+    }
+
+
+def _load_config(state_dir: Path) -> dict[str, Any] | None:
+    config_path = state_dir / "config.json"
+    if not config_path.exists():
+        return None
+    try:
+        document = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise OrchestratorError(f"cannot read state config {config_path}: {error}") from error
+    if not isinstance(document, dict) or document.get("schema") != SCHEMA:
+        raise OrchestratorError(f"state dir {state_dir} is not a compatible Test262 orchestration state")
+    return document
+
+
+def _state_compatible(existing: dict[str, Any], current: dict[str, Any]) -> list[str]:
+    differences: list[str] = []
+    keys = (
+        "tests_root_realpath",
+        "harness_sha256",
+        "runner_sha256",
+        "tests_manifest_digest",
+        "test_count",
+        "chunk_size",
+        "chunk_count",
+        "chunk_digests",
+        "tier_args",
+    )
+    for key in keys:
+        if existing.get(key) != current.get(key):
+            differences.append(key)
+    return differences
+
+
+def _reset_state_dir(state_dir: Path) -> None:
+    if not state_dir.exists():
+        return
+    existing = _load_config(state_dir)
+    if existing is None:
+        if any(state_dir.iterdir()):
+            raise OrchestratorError(
+                f"refusing to clear non-empty directory that is not Test262 state: {state_dir}"
+            )
+        return
+    shutil.rmtree(state_dir)
+
+
+def run_orchestrator(
+    *,
+    tests_root: Path,
+    harness: Path,
+    runner: Path,
+    out_path: Path,
+    state_dir: Path,
+    chunk_size: int = 512,
+    jobs: int = 1,
+    fresh: bool = False,
+    require_existing_state: bool = False,
+    meta_out: Path | None = None,
+    repo_root: Path = REPO_ROOT,
+) -> dict[str, Any]:
+    tests_root = Path(tests_root)
+    harness = Path(harness)
+    runner = Path(runner)
+    out_path = Path(out_path)
+    state_dir = Path(state_dir)
+    if not harness.is_dir():
+        raise OrchestratorError(f"Test262 harness dir does not exist: {harness}")
+    if not runner.is_file():
+        raise OrchestratorError(f"test262_runner binary does not exist: {runner}")
+    if jobs < 1:
+        raise OrchestratorError("--jobs must be positive")
+    ids = enumerate_test_ids(tests_root)
+    chunks = partition(ids, chunk_size)
+    config = _config_document(
+        tests_root=tests_root,
+        harness=harness,
+        runner=runner,
+        ids=ids,
+        chunks=chunks,
+        chunk_size=chunk_size,
+        jobs=jobs,
+    )
+
+    if fresh:
+        _reset_state_dir(state_dir)
+    existing_config = _load_config(state_dir) if state_dir.exists() else None
+    if require_existing_state and existing_config is None:
+        raise OrchestratorError(f"--resume requested but no checkpoint exists at {state_dir}")
+    if existing_config is not None:
+        differences = _state_compatible(existing_config, config)
+        if differences:
+            raise OrchestratorError(
+                "existing state dir is incompatible with this run ("
+                + ", ".join(differences)
+                + "); pass --fresh to discard it"
+            )
+    else:
+        if state_dir.exists() and any(state_dir.iterdir()):
+            raise OrchestratorError(
+                f"state dir {state_dir} is non-empty and not a Test262 orchestration state; refusing to overwrite"
+            )
+        state_dir.mkdir(parents=True, exist_ok=True)
+        _write_json_atomic(state_dir / "config.json", config)
+        existing_config = config
+
+    reports_dir = state_dir / "reports"
+    reports_dir.mkdir(parents=True, exist_ok=True)
+    staging_root = state_dir / "staging"
+    support_ids = _support_relative_paths(tests_root, set(ids))
+
+    shard_reports: list[dict[str, Any]] = []
+    executed_chunks = 0
+    resumed_chunks = 0
+
+    for index, chunk_ids in enumerate(chunks):
+        report_path = reports_dir / f"chunk-{index:04d}.json"
+        report: dict[str, Any] | None = None
+        if report_path.is_file():
+            try:
+                candidate = json.loads(report_path.read_text(encoding="utf-8"))
+                validate_shard_report(candidate, chunk_ids)
+                report = candidate
+                resumed_chunks += 1
+            except (OSError, json.JSONDecodeError, OrchestratorError):
+                report = None
+                try:
+                    report_path.unlink()
+                except OSError:
+                    pass
+        if report is None:
+            shard_root = staging_root / f"chunk-{index:04d}"
+            try:
+                build_staging(tests_root, shard_root, chunk_ids, support_ids)
+                temporary_report = reports_dir / f".chunk-{index:04d}.tmp.json"
+                if temporary_report.exists():
+                    temporary_report.unlink()
+                command = [
+                    str(runner),
+                    "--tests",
+                    str(shard_root),
+                    "--harness",
+                    str(harness),
+                    "--tier",
+                    "all",
+                    "--jobs",
+                    str(jobs),
+                    "--out",
+                    str(temporary_report),
+                ]
+                completed = subprocess.run(command, capture_output=True, text=True, check=False)
+                if completed.returncode != 0:
+                    detail = (completed.stderr or completed.stdout).strip().splitlines()
+                    tail = detail[-1] if detail else ""
+                    raise OrchestratorError(
+                        f"test262_runner failed on chunk {index} ({len(chunk_ids)} cases) "
+                        f"with exit {completed.returncode}: {tail[:300]}"
+                    )
+                if not temporary_report.is_file():
+                    raise OrchestratorError(f"test262_runner wrote no report for chunk {index}")
+                candidate = json.loads(temporary_report.read_text(encoding="utf-8"))
+                validate_shard_report(candidate, chunk_ids)
+                os.replace(temporary_report, report_path)
+                report = candidate
+                executed_chunks += 1
+            finally:
+                if shard_root.exists():
+                    shutil.rmtree(shard_root, ignore_errors=True)
+        shard_reports.append(report)
+
+    aggregate = merge_shard_reports(ids, chunks, shard_reports)
+    _write_json_atomic(out_path, aggregate)
+
+    is_full = tests_root.resolve() == (repo_root / ".corpora" / "test262" / "test").resolve()
+    meta = {
+        "schema": SCHEMA,
+        "tests_root": display_path(tests_root, repo_root),
+        "harness": display_path(harness, repo_root),
+        "runner_sha256": config["runner_sha256"],
+        "denominator_scope": "full-corpus" if is_full else "subset",
+        "is_full_corpus": is_full,
+        "case_count": len(ids),
+        "chunk_count": len(chunks),
+        "chunk_size": chunk_size,
+        "tiers": aggregate["tiers"],
+        "result_sha256": sha256_file(out_path),
+        "selection": "all non-staging .js tests excluding *_FIXTURE.js",
+    }
+    if meta_out is not None:
+        _write_json_atomic(meta_out, meta)
+    return {
+        "aggregate": aggregate,
+        "meta": meta,
+        "executed_chunks": executed_chunks,
+        "resumed_chunks": resumed_chunks,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--tests-root", default=".corpora/test262/test")
+    parser.add_argument("--harness", default=".corpora/test262/harness")
+    parser.add_argument("--runner", default="target/debug/test262_runner")
+    parser.add_argument("--out", required=True)
+    parser.add_argument("--state-dir", default="")
+    parser.add_argument("--meta-out", default="")
+    parser.add_argument("--chunk-size", type=int, default=512)
+    parser.add_argument("--jobs", type=int, default=1)
+    parser.add_argument("--fresh", action="store_true")
+    parser.add_argument("--resume", action="store_true")
+    args = parser.parse_args(argv)
+    if args.fresh and args.resume:
+        print("test262-all-tiers: --fresh and --resume are mutually exclusive", file=sys.stderr)
+        return 2
+    out_path = Path(args.out)
+    if not out_path.is_absolute():
+        out_path = Path.cwd() / out_path
+    state_dir = Path(args.state_dir) if args.state_dir else out_path.with_name(out_path.name + ".state")
+    if not state_dir.is_absolute():
+        state_dir = Path.cwd() / state_dir
+    meta_out = Path(args.meta_out) if args.meta_out else None
+    if meta_out is not None and not meta_out.is_absolute():
+        meta_out = Path.cwd() / meta_out
+    try:
+        result = run_orchestrator(
+            tests_root=Path(args.tests_root),
+            harness=Path(args.harness),
+            runner=Path(args.runner),
+            out_path=out_path,
+            state_dir=state_dir,
+            chunk_size=args.chunk_size,
+            jobs=args.jobs,
+            fresh=args.fresh,
+            require_existing_state=args.resume,
+            meta_out=meta_out,
+        )
+    except OrchestratorError as error:
+        print(f"test262-all-tiers: {error}", file=sys.stderr)
+        return 1
+    meta = result["meta"]
+    print(
+        f"test262-all-tiers: {meta['case_count']} cases, {meta['chunk_count']} chunks "
+        f"({meta['denominator_scope']}), executed {result['executed_chunks']}, "
+        f"resumed {result['resumed_chunks']} -> {out_path}",
+        file=sys.stderr,
+    )
+    for tier in TIERS:
+        row = meta["tiers"][tier]
+        print(
+            f"  {tier}: passed {row['passed']}/{row['total']} "
+            f"harness_errors {row['harness_errors']}",
+            file=sys.stderr,
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

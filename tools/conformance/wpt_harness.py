@@ -1,0 +1,1191 @@
+#!/usr/bin/env python3
+"""Full-suite WPT conformance harness with an honest whole-corpus denominator.
+
+Spec: Aux Engine SPEC §1 (WPT north-star pass floor and per-directory gates)
+and §24 (conformance suites, wpt.fyi-style evidence).
+
+The harness:
+1. Discovers all WPT top-level directories and every manifest test item
+   (including `.any.js` global variants and HTTPS/worker/module variants) with
+   `wpt_inventory.py`, without editing `wpt-exclusions.toml`.
+2. Runs the available Aux in-process runners for the test shapes they really
+   support: `wpt_dom_runner` (testharness HTML and window `.any.js`),
+   `wpt_idlharness_runner` (window `.idlharness.*.js`), `wpt_wasm_runner`
+   (`wasm/jsapi` window `.any.js`), `wpt_reftest_runner` (reftests) and the
+   `ae-shell-headless` crashtest adapter.
+3. Classifies every other item as an explicit `unmeasured` result with a reason
+   (missing dependency, unsupported variant, manual test) instead of silently
+   dropping it or counting it as a pass. Unrun and unsupported items are never
+   passes and remain part of the included denominator.
+4. Probes browser/wptserve/testdriver/worker dependencies and records explicit
+   receipts for what is present and what is missing on this host.
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from collections import Counter, defaultdict
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+import wpt_inventory
+from crashtest_runner import run_crashtest
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SCHEMA = "aux-engine/conformance/wpt-full-suite/1"
+RUNNER_FILES = {
+    "dom": "wpt_dom_runner",
+    "idlharness": "wpt_idlharness_runner",
+    "wasm": "wpt_wasm_runner",
+    "reftest": "wpt_reftest_runner",
+    "crashtest": "ae-shell-headless",
+    "test262": "test262_runner",
+}
+MARKUP_CANDIDATE_EXTENSIONS = {".html", ".htm", ".xht", ".xhtml", ".xml", ".svg"}
+REFTEST_EXTENSIONS = {".html", ".xht", ".xhtml", ".xml"}
+DOM_HTML_EXTENSIONS = {".html"}
+
+# Static dependency/limitation receipts. Each maps to an explicit plan reason
+# so an unavailable capability can never masquerade as a conformance pass.
+STATIC_LIMITATIONS = {
+    "worker-dedicated-runtime": "no in-process dedicated-worker test runner",
+    "worker-shared-runtime": "no in-process shared-worker test runner",
+    "worker-service-runtime": "no in-process service-worker test runner",
+    "worker-module-runtime": "no module-worker test runner",
+    "shadowrealm-runtime": "no ShadowRealm test runner",
+    "module-script-runner": "in-process HTML runner skips type=module scripts",
+    "jsshell-runner": "no jsshell Test262 runner",
+    "window-js-runner": "DOM runner executes .html and .any.js, not .window.js",
+    "extension-runner": "no WebExtension test runner",
+    "https-server": "offline in-process runners do not serve HTTPS/wptserve",
+    "wptserve-substitution": "offline runners do not implement .sub server substitution",
+    "reftest-extension": "reftest runner supports .html/.xht/.xhtml/.xml only",
+    "html-extension-runner": "DOM runner executes .html, not .htm/.xht/.xhtml/.svg",
+    "reftest-viewport": "reftest runner is fixed at WPT's 800x600 viewport",
+    "reftest-dpi": "reftest runner is fixed at 1x device pixel ratio",
+    "reftest-testdriver": "reftest runner has no testdriver/browser session",
+    "crashtest-testdriver": "crashtest adapter has no testdriver/browser session",
+    "crashtest-extension": "crashtest adapter renders HTML documents only",
+    "print-reftest-runner": "no print/PDF reftest runner",
+    "webdriver-browser": "no wptrunner/browser WebDriver session for wdspec",
+    "aamtest-runner": "no accessibility API mapping test runner",
+    "conformance-checker": "no HTML conformance-checker runner",
+    "visual-browser-runner": "no browser visual-test runner",
+    "wpt-test262-browser-runner": "WPT vendored Test262 wrapper needs a browser/wptrunner product",
+}
+
+
+class HarnessError(Exception):
+    """Fatal argument, corpus, or runner failure."""
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def display_path(path: Path, repo_root: Path) -> str:
+    """Render a path for a deterministic receipt without leaking host roots."""
+    try:
+        relative = os.path.relpath(os.path.abspath(path), os.path.abspath(repo_root))
+    except ValueError:
+        return f"<external>/{Path(path).name}"
+    if relative == ".." or relative.startswith("../") or os.path.isabs(relative):
+        return f"<external>/{Path(path).name}"
+    return relative.replace(os.sep, "/")
+
+
+def _chrome_pin(repo_root: Path) -> str | None:
+    pins = repo_root / "corpus-pins.toml"
+    if not pins.is_file():
+        return None
+    match = re.search(
+        r'^\[oracle\.chrome-for-testing\][^\[]*?^version\s*=\s*"([\d.]+)"',
+        pins.read_text(encoding="utf-8"),
+        re.MULTILINE | re.DOTALL,
+    )
+    return match.group(1) if match else None
+
+
+def _chrome_binary(repo_root: Path, version: str) -> Path:
+    base = repo_root / ".corpora" / "oracles" / "chrome-for-testing" / version
+    if sys.platform == "darwin":
+        return base / "chrome-mac-arm64" / "Google Chrome for Testing.app" / "Contents" / "MacOS" / "Google Chrome for Testing"
+    return base / "chrome-linux64" / "chrome"
+
+
+def _run_probe(command: list[str], timeout: float = 20.0) -> dict[str, Any]:
+    try:
+        completed = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": f"timeout after {timeout:g}s"}
+    except OSError as error:
+        return {"ok": False, "error": f"{type(error).__name__}: {error}"}
+    if completed.returncode != 0:
+        message = (completed.stderr or completed.stdout).strip().splitlines()
+        tail = message[-1] if message else ""
+        return {
+            "ok": False,
+            "exit": completed.returncode,
+            "error": tail[:240],
+        }
+    return {"ok": True, "exit": 0, "stdout": completed.stdout.strip()}
+
+
+def probe_wptserve(corpus_root: Path) -> dict[str, Any]:
+    tools_dir = corpus_root / "tools"
+    if not (tools_dir / "localpaths.py").is_file() or not (corpus_root / "tools" / "wptserve" / "wptserve" / "__init__.py").is_file():
+        return {
+            "available": False,
+            "reason": "vendored tools/wptserve not present in this corpus",
+        }
+    script = r"""
+import sys
+from urllib.request import urlopen
+tools, root = sys.argv[1], sys.argv[2]
+sys.path.insert(0, tools)
+import localpaths
+from wptserve import server
+httpd = server.WebTestHttpd(host="127.0.0.1", port=0, doc_root=root)
+httpd.start()
+try:
+    with urlopen(f"http://127.0.0.1:{httpd.port}/common/blank.html", timeout=5) as response:
+        body = response.read()
+        print(f"status={response.status} bytes={len(body)}")
+finally:
+    httpd.stop()
+"""
+    probe = _run_probe([sys.executable, "-B", "-c", script, str(tools_dir), str(corpus_root)], timeout=30.0)
+    if not probe["ok"]:
+        error = probe.get("error", "unknown failure")
+        return {
+            "available": False,
+            "reason": "wptserve import/start failed",
+            "error": error.replace(str(corpus_root), "<corpus>").replace(str(tools_dir), "<tools>"),
+        }
+    line = probe.get("stdout", "").splitlines()[-1] if probe.get("stdout") else ""
+    match = re.fullmatch(r"status=(\d+) bytes=(\d+)", line)
+    if not match:
+        return {"available": False, "reason": "wptserve probe produced unexpected output"}
+    return {
+        "available": True,
+        "http_status": int(match.group(1)),
+        "blank_html_bytes": int(match.group(2)),
+        "serves_http": int(match.group(1)) == 200,
+    }
+
+
+def probe_wptrunner(corpus_root: Path) -> dict[str, Any]:
+    tools_dir = corpus_root / "tools"
+    if not (tools_dir / "localpaths.py").is_file():
+        return {"importable": False, "reason": "tools/localpaths.py absent"}
+    script = (
+        "import sys; sys.path.insert(0, sys.argv[1]); import localpaths; "
+        "import wptrunner; print('wptrunner-import-ok')"
+    )
+    probe = _run_probe([sys.executable, "-B", "-c", script, str(tools_dir)], timeout=15.0)
+    if not probe["ok"]:
+        return {
+            "importable": False,
+            "reason": probe.get("error", "wptrunner import failed").replace(str(corpus_root), "<corpus>"),
+        }
+    return {"importable": True, "reason": None}
+
+
+def probe_browsers(repo_root: Path) -> dict[str, Any]:
+    version = _chrome_pin(repo_root)
+    chrome_path = _chrome_binary(repo_root, version) if version else None
+    chrome: dict[str, Any] = {
+        "installed": bool(chrome_path and chrome_path.is_file()),
+        "pin_version": version,
+        "automation_ready": False,
+    }
+    if chrome_path and chrome_path.is_file():
+        version_probe = _run_probe([str(chrome_path), "--version"], timeout=10.0)
+        chrome["binary_present"] = True
+        chrome["version_output"] = (version_probe.get("stdout") or "").strip()[:120] if version_probe["ok"] else None
+        chrome["matches_pin"] = bool(
+            version_probe["ok"] and chrome["version_output"] and chrome["version_output"].endswith(version or "")
+        )
+        chrome["path"] = display_path(chrome_path, repo_root)
+    else:
+        chrome["binary_present"] = False
+        chrome["matches_pin"] = False
+    chrome_driver = shutil.which("chromedriver")
+    chrome["driver_present"] = bool(chrome_driver)
+    chrome["missing"] = []
+    if not chrome["installed"]:
+        chrome["missing"].append("chrome-binary")
+    if not chrome_driver:
+        chrome["missing"].append("chromedriver")
+    chrome["missing"].append("wptrunner-aux-product")
+    chrome["reason"] = "no Chromium WebDriver session and no wptrunner product for Aux Engine"
+
+    firefox_candidates = [
+        shutil.which("firefox"),
+        "/Applications/Firefox.app/Contents/MacOS/firefox",
+    ]
+    firefox_binary = next((Path(item) for item in firefox_candidates if item and Path(item).is_file()), None)
+    geckodriver = shutil.which("geckodriver")
+    firefox = {
+        "installed": firefox_binary is not None,
+        "binary_present": firefox_binary is not None,
+        "driver_present": bool(geckodriver),
+        "automation_ready": False,
+    }
+    if firefox_binary:
+        version_probe = _run_probe([str(firefox_binary), "--version"], timeout=10.0)
+        firefox["version_output"] = (version_probe.get("stdout") or "").strip()[:120] if version_probe["ok"] else None
+    firefox["missing"] = []
+    if not firefox_binary:
+        firefox["missing"].append("firefox-binary")
+    if not geckodriver:
+        firefox["missing"].append("geckodriver")
+    firefox["missing"].append("wptrunner-aux-product")
+    firefox["reason"] = "no Gecko WebDriver session and no wptrunner product for Aux Engine"
+
+    safari_path = Path("/Applications/Safari.app")
+    safaridriver = shutil.which("safaridriver") or (
+        "/usr/bin/safaridriver" if Path("/usr/bin/safaridriver").is_file() else None
+    )
+    safari = {
+        "installed": safari_path.exists(),
+        "app_present": safari_path.exists(),
+        "driver_present": bool(safaridriver),
+        "automation_ready": False,
+        "missing": [],
+        "reason": "wptrunner Safari session is not enabled/integrated for Aux Engine",
+    }
+    if not safari["installed"]:
+        safari["missing"].append("safari-app")
+    if not safaridriver:
+        safari["missing"].append("safaridriver")
+    safari["missing"].append("wptrunner-aux-product")
+
+    return {"chrome": chrome, "firefox": firefox, "safari": safari}
+
+
+def resolve_binaries(runner_dir: Path, repo_root: Path, headless_override: Path | None = None) -> dict[str, Any]:
+    binaries: dict[str, Any] = {}
+    for key, filename in RUNNER_FILES.items():
+        if key == "crashtest" and headless_override is not None:
+            path = Path(headless_override)
+        else:
+            path = runner_dir / filename
+        available = path.is_file() and os.access(path, os.X_OK)
+        record: dict[str, Any] = {
+            "name": filename,
+            "available": available,
+            "path": display_path(path, repo_root),
+        }
+        if available:
+            record["sha256"] = sha256_file(path)
+            record["bytes"] = path.stat().st_size
+        binaries[key] = record
+    return binaries
+
+
+def probe_dependencies(
+    repo_root: Path,
+    corpus_root: Path,
+    runner_dir: Path,
+    headless_override: Path | None = None,
+) -> tuple[dict[str, Any], dict[str, Path]]:
+    binaries = resolve_binaries(runner_dir, repo_root, headless_override)
+    paths = {
+        key: (Path(headless_override) if key == "crashtest" and headless_override is not None else runner_dir / filename)
+        for key, filename in RUNNER_FILES.items()
+    }
+    wptserve = probe_wptserve(corpus_root)
+    wptrunner = probe_wptrunner(corpus_root)
+    browsers = probe_browsers(repo_root)
+    receipts: list[dict[str, Any]] = []
+    for key, record in sorted(binaries.items()):
+        receipts.append(
+            {
+                "id": f"runner:{key}",
+                "available": bool(record["available"]),
+                "detail": record.get("name", key),
+            }
+        )
+    receipts.append(
+        {
+            "id": "wptserve:http",
+            "available": bool(wptserve.get("available")),
+            "detail": wptserve.get("reason") or f"HTTP {wptserve.get('http_status')}",
+        }
+    )
+    receipts.append(
+        {
+            "id": "wptserve:aux-http-transport",
+            "available": False,
+            "detail": "Aux in-process runners load from disk; no HTTP/wptserve-backed runner exists",
+        }
+    )
+    receipts.append(
+        {
+            "id": "wptrunner:import",
+            "available": bool(wptrunner.get("importable")),
+            "detail": wptrunner.get("reason") or "importable",
+        }
+    )
+    for browser_name, record in browsers.items():
+        receipts.append(
+            {
+                "id": f"browser:{browser_name}:installed",
+                "available": bool(record.get("installed")),
+                "detail": record.get("reason") or "installed",
+            }
+        )
+        receipts.append(
+            {
+                "id": f"browser:{browser_name}:automation",
+                "available": bool(record.get("automation_ready")),
+                "detail": record.get("reason") or "ready",
+            }
+        )
+    receipts.append(
+        {
+            "id": "testdriver:in-process-subset",
+            "available": True,
+            "detail": "DOM prelude implements click, get_computed_label, get_computed_role",
+        }
+    )
+    receipts.append(
+        {
+            "id": "testdriver:full-browser",
+            "available": False,
+            "detail": "needs a browser/wptrunner WebDriver session",
+        }
+    )
+    for dependency, detail in sorted(STATIC_LIMITATIONS.items()):
+        receipts.append({"id": dependency, "available": False, "detail": detail})
+    receipts.sort(key=lambda row: row["id"])
+    missing = sorted(row["id"] for row in receipts if not row["available"])
+    dependencies = {
+        "schema": "aux-engine/conformance/wpt-dependencies/1",
+        "binaries": binaries,
+        "wptserve": wptserve,
+        "wptrunner": wptrunner,
+        "browsers": browsers,
+        "testdriver": {
+            "in_process_subset": ["click", "get_computed_label", "get_computed_role"],
+            "full_browser": False,
+        },
+        "receipts": receipts,
+        "missing_dependencies": missing,
+    }
+    return dependencies, paths
+
+
+def _binary_reason(runner: str) -> str:
+    return f"missing-dependency:runner:{runner}"
+
+
+def _is_idlharness_source(filename: str) -> bool:
+    return filename.endswith(".js") and (
+        filename.startswith("idlharness") or ".idlharness." in filename
+    )
+
+
+def _static_reason(dependency: str) -> str:
+    return f"missing-dependency:{dependency}"
+
+
+def _variant_info(item: dict[str, Any]) -> dict[str, Any]:
+    source = str(item["source"])
+    url = urlsplit(str(item["url"]))
+    path = url.path
+    query = url.query
+    fragment = url.fragment
+    filename = source.rsplit("/", 1)[-1]
+    ext = os.path.splitext(filename)[1].lower()
+    source_url = "/" + source
+    is_https = bool(item.get("https")) or ".https." in source or ".h2." in source
+    has_variant = bool(query or fragment)
+    kind = "unknown"
+    if item["type"] == "testharness":
+        if source.endswith(".any.js"):
+            if bool(item.get("jsshell")) or path == source_url:
+                kind = "jsshell"
+            elif "-module" in path or "module" in filename:
+                kind = "module"
+            elif "shadowrealm" in path or "shadowrealm" in filename:
+                kind = "shadowrealm"
+            elif path.endswith(".any.worker.html"):
+                kind = "dedicatedworker"
+            elif path.endswith(".any.serviceworker.html"):
+                kind = "serviceworker"
+            elif path.endswith(".any.sharedworker.html"):
+                kind = "sharedworker"
+            elif path.endswith(".any.html"):
+                kind = "window"
+            else:
+                kind = "unknown-any"
+        elif source.endswith(".window.js"):
+            kind = "window-js" if path.endswith(".window.html") else "unknown-window"
+        elif source.endswith(".worker.js"):
+            kind = "dedicatedworker" if path.endswith(".worker.html") else "unknown-worker"
+        elif source.endswith(".extension.js"):
+            kind = "extension" if path.endswith(".extension.html") else "unknown-extension"
+        elif ext in MARKUP_CANDIDATE_EXTENSIONS:
+            kind = "markup" if path == source_url else "variant-markup"
+        else:
+            kind = "unknown"
+    return {
+        "source": source,
+        "path": path,
+        "query": query,
+        "fragment": fragment,
+        "has_variant": has_variant,
+        "is_https": is_https,
+        "filename": filename,
+        "ext": ext,
+        "source_url": source_url,
+        "path_matches_source": path == source_url,
+        "kind": kind,
+        "has_testdriver": bool(item.get("testdriver")),
+        "jsshell": bool(item.get("jsshell")),
+    }
+
+
+def plan_item(item: dict[str, Any], *, binaries: dict[str, Any], excluded_dirs: set[str]) -> dict[str, Any]:
+    """Decide the honest execution path for one manifest test item."""
+    source = str(item["source"])
+    directory = source.split("/", 1)[0] if "/" in source else "."
+    base = {
+        "id": f"{item['type']}:{item['url']}",
+        "type": item["type"],
+        "url": item["url"],
+        "source": source,
+        "directory": directory,
+        "action": "unrun",
+        "runner": None,
+        "reason": None,
+    }
+    if directory in excluded_dirs:
+        base["action"] = "excluded"
+        base["reason"] = "excluded:wpt-exclusions.toml"
+        return base
+
+    info = _variant_info(item)
+    item_type = item["type"]
+
+    def unrun(reason: str) -> dict[str, Any]:
+        base["reason"] = reason
+        return base
+
+    def run(runner: str) -> dict[str, Any]:
+        if not binaries.get(runner, {}).get("available"):
+            return unrun(_binary_reason(runner))
+        base["action"] = "run"
+        base["runner"] = runner
+        return base
+
+    if item_type == "testharness":
+        if info["kind"] == "jsshell":
+            return unrun(_static_reason("jsshell-runner"))
+        if info["kind"] == "module":
+            return unrun(_static_reason("module-script-runner"))
+        if info["kind"] == "shadowrealm":
+            return unrun(_static_reason("shadowrealm-runtime"))
+        if info["kind"] in ("dedicatedworker", "worker"):
+            return unrun(_static_reason("worker-dedicated-runtime"))
+        if info["kind"] == "serviceworker":
+            return unrun(_static_reason("worker-service-runtime"))
+        if info["kind"] == "sharedworker":
+            return unrun(_static_reason("worker-shared-runtime"))
+        if info["kind"] == "extension":
+            return unrun(_static_reason("extension-runner"))
+        if info["kind"] == "window-js":
+            if _is_idlharness_source(info["filename"]):
+                return run("idlharness")
+            return unrun(_static_reason("window-js-runner"))
+        if info["kind"] not in ("window", "markup"):
+            return unrun("unsupported-variant")
+        if info["has_variant"]:
+            return unrun("unsupported-variant:query-or-fragment")
+        if info["is_https"]:
+            return unrun(_static_reason("https-server"))
+        if ".sub." in info["filename"]:
+            return unrun(_static_reason("wptserve-substitution"))
+        if info["kind"] == "window":
+            if source.endswith(".any.js"):
+                if _is_idlharness_source(info["filename"]):
+                    return run("idlharness")
+                if source.startswith("wasm/jsapi/"):
+                    return run("wasm")
+                return run("dom")
+            if info["ext"] == ".html":
+                return run("dom")
+            return unrun(_static_reason("html-extension-runner"))
+        # markup testharness item
+        if info["path_matches_source"] and info["ext"] == ".html":
+            return run("dom")
+        return unrun(_static_reason("html-extension-runner"))
+
+    if item_type == "reftest":
+        if not info["path_matches_source"] or info["has_variant"]:
+            return unrun("unsupported-variant:query-or-fragment")
+        if info["ext"] not in REFTEST_EXTENSIONS:
+            return unrun("missing-dependency:reftest-extension")
+        if ".sub." in info["filename"]:
+            return unrun(_static_reason("wptserve-substitution"))
+        if info["is_https"]:
+            return unrun(_static_reason("https-server"))
+        viewport = item.get("viewport_size")
+        if viewport is not None and str(viewport).replace(" ", "") != "800x600":
+            return unrun(_static_reason("reftest-viewport"))
+        if item.get("dpi") is not None:
+            return unrun(_static_reason("reftest-dpi"))
+        if info["has_testdriver"]:
+            return unrun(_static_reason("reftest-testdriver"))
+        return run("reftest")
+
+    if item_type == "crashtest":
+        if not info["path_matches_source"] or info["has_variant"]:
+            return unrun("unsupported-variant:query-or-fragment")
+        if info["ext"] not in (".html", ".htm"):
+            return unrun(_static_reason("crashtest-extension"))
+        if ".sub." in info["filename"]:
+            return unrun(_static_reason("wptserve-substitution"))
+        if info["is_https"]:
+            return unrun(_static_reason("https-server"))
+        if info["has_testdriver"]:
+            return unrun(_static_reason("crashtest-testdriver"))
+        return run("crashtest")
+
+    if item_type == "manual":
+        return unrun("manual-test")
+    if item_type == "print-reftest":
+        return unrun(_static_reason("print-reftest-runner"))
+    if item_type == "wdspec":
+        return unrun(_static_reason("webdriver-browser"))
+    if item_type == "aamtest":
+        return unrun(_static_reason("aamtest-runner"))
+    if item_type == "conformancechecker":
+        return unrun(_static_reason("conformance-checker"))
+    if item_type == "visual":
+        return unrun(_static_reason("visual-browser-runner"))
+    if item_type == "test262":
+        return unrun(_static_reason("wpt-test262-browser-runner"))
+    return unrun(f"unsupported-test-type:{item_type}")
+
+
+def _subtest_verdict(counts: dict[str, Any], *, skipped_externals: list[Any] | None = None, notes: list[Any] | None = None) -> tuple[str, str | None, dict[str, Any]]:
+    passed = int(counts.get("PASS", 0) or 0)
+    failed = int(counts.get("FAIL", 0) or 0)
+    errored = int(counts.get("ERROR", 0) or 0)
+    unsupported = int(counts.get("UNSUPPORTED", 0) or 0)
+    total = passed + failed + errored + unsupported
+    skipped_count = len(skipped_externals or [])
+    note_list = [str(note) for note in (notes or [])]
+    module_note = any("module" in note.lower() for note in note_list)
+    detail = {
+        "subtests": total,
+        "pass": passed,
+        "fail": failed,
+        "error": errored,
+        "unsupported": unsupported,
+        "skipped_externals": skipped_count,
+        "notes": len(note_list),
+    }
+    if total == 0:
+        return "fail", "runner-no-subtests", detail
+    if failed or errored:
+        return "fail", "subtest-failure", detail
+    if unsupported:
+        return "fail", "subtest-unsupported", detail
+    if module_note:
+        return "fail", "module-script-skipped", detail
+    if skipped_count:
+        return "fail", "external-include-skipped", detail
+    return "pass", None, detail
+
+
+def _parse_dom_like_report(report_path: Path, expected: list[tuple[str, str]]) -> dict[str, dict[str, Any]]:
+    """Map expected source paths to verdicts from a DOM/WASM/IDL report.
+
+    expected is [(source_relative_path, row_path_label)]. A missing report row
+    is an explicit error for that item, never a silent pass.
+    """
+    results: dict[str, dict[str, Any]] = {}
+    try:
+        document = json.loads(report_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        for source, _ in expected:
+            results[source] = {
+                "status": "error",
+                "reason": f"runner-report-unreadable:{type(error).__name__}",
+                "detail": {},
+            }
+        return results
+    files = document.get("files")
+    rows = files if isinstance(files, list) else []
+    by_path: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for row in rows:
+        if isinstance(row, dict):
+            by_path[str(row.get("path", ""))].append(row)
+    for source, label in expected:
+        candidates = by_path.get(label, [])
+        if not candidates and label != os.path.basename(source):
+            candidates = by_path.get(os.path.basename(source), [])
+        if not candidates:
+            results[source] = {"status": "error", "reason": "runner-missing-file-row", "detail": {}}
+            continue
+        row = candidates[0]
+        if isinstance(row.get("counts"), dict):
+            counts = row["counts"]
+        else:
+            counts = Counter()
+            for subtest in row.get("subtests", []):
+                if isinstance(subtest, dict):
+                    counts[str(subtest.get("status", ""))] += 1
+            counts = dict(counts)
+        status, reason, detail = _subtest_verdict(
+            counts,
+            skipped_externals=row.get("skipped_external") if isinstance(row.get("skipped_external"), list) else [],
+            notes=row.get("notes") if isinstance(row.get("notes"), list) else [],
+        )
+        results[source] = {"status": status, "reason": reason, "detail": detail}
+    return results
+
+
+def _invoke_dom_like(
+    binary: Path,
+    runner: str,
+    source: Path,
+    corpus_root: Path,
+    report_path: Path,
+    repo_root: Path,
+) -> subprocess.CompletedProcess[str]:
+    if runner == "wasm":
+        command = [
+            str(binary),
+            "--tests",
+            str(source),
+            "--root",
+            str(corpus_root),
+            "--out",
+            str(report_path),
+        ]
+    else:
+        command = [
+            str(binary),
+            "--tests",
+            str(source),
+            "--corpus-root",
+            str(corpus_root),
+            "--out",
+            str(report_path),
+        ]
+    return subprocess.run(command, cwd=str(repo_root), capture_output=True, text=True, check=False)
+
+
+def _safe_slug(text: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", text)[:60].strip("_") or "x"
+
+
+def execute_planned(
+    plan_rows: list[dict[str, Any]],
+    *,
+    corpus_root: Path,
+    repo_root: Path,
+    runners: dict[str, Path],
+    work_dir: Path,
+    jobs: int,
+    selection_mode: bool,
+) -> dict[str, dict[str, Any]]:
+    """Execute all planned `run` rows, returning item id -> result dict."""
+    by_id = {row["id"]: row for row in plan_rows}
+    run_rows = [row for row in plan_rows if row["action"] == "run"]
+    results: dict[str, dict[str, Any]] = {}
+
+    # Group supported source files by runner. One source file can have at most
+    # one runnable item in this harness; reject an unexpected double map.
+    sources_by_runner: dict[str, dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
+    for row in run_rows:
+        sources_by_runner[row["runner"]][row["source"]].append(row["id"])
+
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    def run_dom_like(runner: str, source: str) -> dict[str, dict[str, Any]]:
+        source_path = corpus_root / source
+        report_path = work_dir / f"{runner}-{hashlib.sha256(source.encode()).hexdigest()[:16]}.json"
+        binary = runners[runner]
+        stage_dir: Path | None = None
+        invocation_source = source_path
+        try:
+            if runner == "wasm":
+                # The WASM runner only accepts a directory root; stage just
+                # this source file so one manifest item maps to one file row.
+                stage_dir = work_dir / f"wasm-stage-{hashlib.sha256(source.encode()).hexdigest()[:16]}"
+                if stage_dir.exists():
+                    shutil.rmtree(stage_dir)
+                stage_dir.mkdir(parents=True)
+                staged = stage_dir / os.path.basename(source)
+                try:
+                    os.link(source_path, staged)
+                except OSError:
+                    shutil.copy2(source_path, staged)
+                invocation_source = stage_dir
+            completed = _invoke_dom_like(binary, runner, invocation_source, corpus_root, report_path, repo_root)
+        except OSError as error:
+            return {
+                item_id: {"status": "error", "reason": f"runner-spawn-failed:{type(error).__name__}", "detail": {}}
+                for item_id in sources_by_runner[runner][source]
+            }
+        finally:
+            if stage_dir is not None and stage_dir.exists():
+                shutil.rmtree(stage_dir, ignore_errors=True)
+        if completed.returncode != 0:
+            return {
+                item_id: {
+                    "status": "error",
+                    "reason": f"runner-exit:{completed.returncode}",
+                    "detail": {"runner": runner},
+                }
+                for item_id in sources_by_runner[runner][source]
+            }
+        mapped = _parse_dom_like_report(report_path, [(source, os.path.basename(source))])
+        item_outcome = mapped[source]
+        return {item_id: dict(item_outcome) for item_id in sources_by_runner[runner][source]}
+
+    def run_crashtest_item(source: str) -> dict[str, dict[str, Any]]:
+        outcome = run_crashtest(runners["crashtest"], corpus_root / source)
+        return {item_id: outcome for item_id in sources_by_runner["crashtest"][source]}
+
+    def run_reftest_group(top_dir: str, sources: list[str], *, group_by_top: bool) -> dict[str, dict[str, Any]]:
+        target_dir = corpus_root / top_dir if group_by_top else corpus_root / sources[0].rsplit("/", 1)[0] if "/" in sources[0] else corpus_root
+        report_path = work_dir / f"reftest-{hashlib.sha256((top_dir + '|' + ','.join(sorted(sources))).encode()).hexdigest()[:16]}.json"
+        command = [
+            str(runners["reftest"]),
+            "--tests",
+            str(target_dir),
+            "--corpus-root",
+            str(corpus_root),
+            "--artifact-paths",
+            "none",
+            "--out",
+            str(report_path),
+        ]
+        if not group_by_top:
+            basename = sources[0].rsplit("/", 1)[-1]
+            command.extend(["--filter", basename])
+        try:
+            completed = subprocess.run(command, cwd=str(repo_root), capture_output=True, text=True, check=False)
+        except OSError as error:
+            error_row = {"status": "error", "reason": f"runner-spawn-failed:{type(error).__name__}", "detail": {"runner": "reftest"}}
+            return {
+                item_id: dict(error_row)
+                for source in sources
+                for item_id in sources_by_runner["reftest"][source]
+            }
+        if completed.returncode != 0:
+            error_row = {"status": "error", "reason": f"runner-exit:{completed.returncode}", "detail": {"runner": "reftest"}}
+            return {
+                item_id: dict(error_row)
+                for source in sources
+                for item_id in sources_by_runner["reftest"][source]
+            }
+        try:
+            document = json.loads(report_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as error:
+            error_row = {"status": "error", "reason": f"runner-report-unreadable:{type(error).__name__}", "detail": {}}
+            return {
+                item_id: dict(error_row)
+                for source in sources
+                for item_id in sources_by_runner["reftest"][source]
+            }
+        rows = document.get("tests", [])
+        by_name = {str(row.get("name")): row for row in rows if isinstance(row, dict)}
+        outcome: dict[str, dict[str, Any]] = {}
+        for source in sources:
+            if group_by_top:
+                label = source[len(top_dir) + 1 :] if source.startswith(top_dir + "/") else source
+            else:
+                label = source.rsplit("/", 1)[-1]
+            row = by_name.get(label)
+            if row is None:
+                mapped = {"status": "error", "reason": "runner-missing-test-row", "detail": {"label": label}}
+            else:
+                runner_status = str(row.get("status", ""))
+                if runner_status == "pass":
+                    mapped = {"status": "pass", "reason": None, "detail": {"runner_status": "pass", "differing_pixels": row.get("differing_pixels"), "max_channel_delta": row.get("max_channel_delta")}}
+                elif runner_status == "fail":
+                    mapped = {"status": "fail", "reason": "pixel-mismatch", "detail": {"runner_status": "fail", "differing_pixels": row.get("differing_pixels"), "max_channel_delta": row.get("max_channel_delta")}}
+                elif runner_status == "skip":
+                    mapped = {"status": "fail", "reason": f"runner-skip:{str(row.get('reason', 'unsupported'))[:100]}", "detail": {"runner_status": "skip"}}
+                else:
+                    mapped = {"status": "error", "reason": f"runner-status:{runner_status}", "detail": {"runner_status": runner_status}}
+            for item_id in sources_by_runner["reftest"][source]:
+                outcome[item_id] = dict(mapped)
+        return outcome
+
+    # Build work units.
+    work_units: list[tuple[str, Any]] = []
+    for runner in ("dom", "idlharness", "wasm"):
+        for source in sorted(sources_by_runner.get(runner, {})):
+            work_units.append(("dom-like", (runner, source)))
+    reftest_sources = sorted(sources_by_runner.get("reftest", {}))
+    if reftest_sources:
+        if selection_mode:
+            for source in reftest_sources:
+                work_units.append(("reftest-select", source))
+        else:
+            by_top: dict[str, list[str]] = defaultdict(list)
+            for source in reftest_sources:
+                by_top[source.split("/", 1)[0]].append(source)
+            for top_dir in sorted(by_top):
+                work_units.append(("reftest-top", (top_dir, sorted(by_top[top_dir]))))
+    for source in sorted(sources_by_runner.get("crashtest", {})):
+        work_units.append(("crashtest", source))
+
+    def run_unit(unit: tuple[str, Any]) -> dict[str, dict[str, Any]]:
+        kind, payload = unit
+        if kind == "dom-like":
+            runner, source = payload
+            return run_dom_like(runner, source)
+        if kind == "reftest-select":
+            source = str(payload)
+            return run_reftest_group(source.rsplit("/", 1)[0] if "/" in source else ".", [source], group_by_top=False)
+        if kind == "reftest-top":
+            top_dir, sources = payload
+            return run_reftest_group(top_dir, list(sources), group_by_top=True)
+        return run_crashtest_item(str(payload))
+
+    if jobs <= 1:
+        for unit in work_units:
+            results.update(run_unit(unit))
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+            for partial in pool.map(run_unit, work_units):
+                results.update(partial)
+    return results
+
+
+def _selection_matches(source: str, url: str, selectors: dict[str, list[str]]) -> bool:
+    for selector in selectors.get("source_prefixes", []):
+        if source == selector or source.startswith(selector):
+            return True
+    for selector in selectors.get("url_prefixes", []):
+        if url == selector or url.startswith(selector):
+            return True
+    return False
+
+
+def run_harness(
+    *,
+    repo_root: Path,
+    corpus_root: Path,
+    exclusions_path: Path,
+    out_path: Path,
+    runner_dir: Path,
+    work_dir: Path,
+    headless_override: Path | None = None,
+    classifier: str = "auto",
+    jobs: int = 1,
+    select_source_prefixes: list[str] | None = None,
+    select_url_prefixes: list[str] | None = None,
+    include_results: bool = False,
+    results_out: Path | None = None,
+    inventory_jobs: int | None = None,
+) -> dict[str, Any]:
+    inventory = wpt_inventory.classify_corpus(corpus_root, classifier=classifier, jobs=inventory_jobs)
+    inventory["corpus_revision"] = wpt_inventory._corpus_revision(corpus_root)
+    exclusions_data = wpt_inventory.load_exclusions(corpus_root, exclusions_path, inventory)
+    denominator_summary = wpt_inventory.summarize_inventory(inventory, exclusions_data)
+    denominator_summary["corpus_root"] = display_path(corpus_root, repo_root)
+    denominator_summary["exclusion_notes"] = exclusions_data["exclusion_manifest"]["entries"]
+    denominator_summary["missing_exclusion_directories"] = exclusions_data["missing_exclusion_directories"]
+
+    dependencies, runner_paths = probe_dependencies(repo_root, corpus_root, runner_dir, headless_override)
+    excluded_dirs = set(exclusions_data["excluded_directories"])
+    items = inventory["items"]
+    plan_rows = [
+        plan_item(item, binaries=dependencies["binaries"], excluded_dirs=excluded_dirs)
+        for item in items
+    ]
+
+    selectors = {
+        "source_prefixes": sorted(select_source_prefixes or []),
+        "url_prefixes": sorted(select_url_prefixes or []),
+    }
+    selection_active = bool(selectors["source_prefixes"] or selectors["url_prefixes"])
+
+    # Mark unselected items explicitly; they stay in the whole denominator.
+    selected_ids: set[str] = set()
+    for item, row in zip(items, plan_rows, strict=True):
+        if selection_active:
+            if _selection_matches(row["source"], row["url"], selectors):
+                selected_ids.add(row["id"])
+                if row["action"] == "run":
+                    pass
+            else:
+                # Preserve the planned reason for unsupported/excluded items?
+                # Unselected items are unmeasured because this run is partial.
+                if row["action"] != "excluded":
+                    row["action"] = "unselected"
+                    row["runner"] = None
+                    row["reason"] = "not-selected"
+        else:
+            selected_ids.add(row["id"])
+
+    execution_results = execute_planned(
+        [row for row in plan_rows if row["action"] == "run"],
+        corpus_root=corpus_root,
+        repo_root=repo_root,
+        runners=runner_paths,
+        work_dir=work_dir,
+        jobs=jobs,
+        selection_mode=selection_active,
+    )
+
+    statuses: dict[str, dict[str, Any]] = {}
+    for item, row in zip(items, plan_rows, strict=True):
+        if row["action"] == "excluded":
+            statuses[row["id"]] = {"status": "excluded", "reason": row["reason"], "detail": {}}
+        elif row["action"] == "unselected":
+            statuses[row["id"]] = {"status": "unmeasured", "reason": "not-selected", "detail": {}}
+        elif row["action"] == "unrun":
+            statuses[row["id"]] = {"status": "unmeasured", "reason": row["reason"], "detail": {}}
+        else:
+            result = execution_results.get(row["id"])
+            if result is None:
+                result = {"status": "error", "reason": "runner-result-missing", "detail": {}}
+            statuses[row["id"]] = result
+
+    # Aggregate statuses over whole corpus and included denominator.
+    all_counts: Counter[str] = Counter()
+    included_counts: Counter[str] = Counter()
+    by_directory: dict[str, dict[str, Any]] = {}
+    by_type: dict[str, Counter[str]] = defaultdict(Counter)
+    unmeasured_reasons: Counter[str] = Counter()
+    unmeasured_by_dependency: Counter[str] = Counter()
+    item_rows_for_digest: list[str] = []
+    item_results: list[dict[str, Any]] = []
+    directory_totals: dict[str, dict[str, Any]] = {}
+    for directory in sorted(set(inventory["by_directory"]) | set(directory_totals)):
+        directory_totals[directory] = {
+            "excluded": directory in excluded_dirs,
+            "total": sum(inventory["by_directory"].get(directory, {}).values()),
+            "types": dict(sorted(inventory["by_directory"].get(directory, {}).items())),
+            "statuses": Counter(),
+            "unmeasured_reasons": Counter(),
+        }
+    executed_runner_counts: Counter[str] = Counter()
+    for item, row in zip(items, plan_rows, strict=True):
+        outcome = statuses[row["id"]]
+        status = str(outcome["status"])
+        reason = outcome.get("reason")
+        all_counts[status] += 1
+        if status != "excluded":
+            included_counts[status] += 1
+        by_type[item["type"]][status] += 1
+        directory = row["directory"]
+        directory_totals.setdefault(
+            directory,
+            {
+                "excluded": False,
+                "total": 0,
+                "types": {},
+                "statuses": Counter(),
+                "unmeasured_reasons": Counter(),
+            },
+        )
+        directory_totals[directory]["statuses"][status] += 1
+        if status == "unmeasured" and reason:
+            unmeasured_reasons[str(reason)] += 1
+            directory_totals[directory]["unmeasured_reasons"][str(reason)] += 1
+            if str(reason).startswith("missing-dependency:"):
+                dependency_id = str(reason).split("missing-dependency:", 1)[1]
+                unmeasured_by_dependency[dependency_id] += 1
+        if status != "unmeasured":
+            if row.get("runner"):
+                executed_runner_counts[str(row["runner"])] += 1
+        item_rows_for_digest.append(f"{row['id']}\t{status}\t{reason or ''}")
+        include_item = (
+            include_results
+            or results_out is not None
+            or (selection_active and row["action"] != "unselected")
+        )
+        if include_item:
+            item_results.append(
+                {
+                    "id": row["id"],
+                    "type": item["type"],
+                    "url": item["url"],
+                    "source": row["source"],
+                    "directory": directory,
+                    "status": status,
+                    "reason": reason,
+                    "runner": row.get("runner"),
+                    "detail": outcome.get("detail", {}),
+                }
+            )
+    for directory, record in directory_totals.items():
+        record["statuses"] = dict(sorted(record["statuses"].items()))
+        record["unmeasured_reasons"] = dict(sorted(record["unmeasured_reasons"].items()))
+        by_directory[directory] = record
+
+    results_digest = hashlib.sha256("\n".join(sorted(item_rows_for_digest)).encode("utf-8")).hexdigest()
+    included_total = included_counts["pass"] + included_counts["fail"] + included_counts["error"] + included_counts["unmeasured"]
+    whole_total = sum(all_counts.values())
+
+    receipt: dict[str, Any] = {
+        "schema": SCHEMA,
+        "generator": "tools/conformance/wpt_harness.py",
+        "corpus": {
+            "root": display_path(corpus_root, repo_root),
+            "revision": inventory.get("corpus_revision"),
+            "classifier": inventory["classifier"],
+            "items_digest": inventory["items_digest"],
+            "exclusion_manifest_sha256": exclusions_data["exclusion_manifest"]["sha256"],
+            "denominator": denominator_summary,
+        },
+        "selection": {
+            "mode": "filtered" if selection_active else "full",
+            "is_full_corpus": not selection_active,
+            "selectors": selectors,
+            "selected_items": len(selected_ids),
+        },
+        "dependencies": dependencies,
+        "run": {
+            "runner_binaries": dependencies["binaries"],
+            "execution_mode": "in-process-aux-runners+headless-crashtest-adapter",
+            "status_counts": {
+                "whole_corpus": dict(sorted(all_counts.items())),
+                "included": dict(sorted(included_counts.items())),
+            },
+            "denominator": {
+                "whole_corpus_items": whole_total,
+                "excluded_items": exclusions_data["excluded_items"],
+                "included_items": included_total,
+            },
+            "pass_rate": {
+                "passed": included_counts["pass"],
+                "denominator": included_total,
+                "permille": (included_counts["pass"] * 1000 // included_total) if included_total else 0,
+            },
+            "by_type": {key: dict(sorted(counts.items())) for key, counts in sorted(by_type.items())},
+            "by_directory": by_directory,
+            "unmeasured_reasons": dict(sorted(unmeasured_reasons.items())),
+            "unmeasured_by_dependency": dict(sorted(unmeasured_by_dependency.items())),
+            "executed_runner_counts": dict(sorted(executed_runner_counts.items())),
+            "results_digest": results_digest,
+            "results_included": bool(item_results),
+            "results": sorted(item_results, key=lambda row: row["id"]) if item_results else None,
+        },
+    }
+    if receipt["run"].get("results") is None:
+        receipt["run"].pop("results", None)
+
+    if results_out is not None:
+        results_out.parent.mkdir(parents=True, exist_ok=True)
+        rows = sorted(item_results, key=lambda row: row["id"])
+        results_out.write_text(json.dumps({"schema": "aux-engine/conformance/wpt-item-results/1", "results": rows}, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return receipt
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--repo-root", default=str(REPO_ROOT))
+    parser.add_argument("--corpus-root", default=".corpora/wpt")
+    parser.add_argument("--exclusions", default="wpt-exclusions.toml")
+    parser.add_argument("--out", required=True)
+    parser.add_argument("--runner-dir", default="")
+    parser.add_argument("--headless-bin", default="")
+    parser.add_argument("--work-dir", default="target/conformance/wpt-work")
+    parser.add_argument("--classifier", choices=("auto", "wpt-manifest", "builtin"), default="auto")
+    parser.add_argument("--jobs", type=int, default=1)
+    parser.add_argument("--inventory-jobs", type=int, default=0)
+    parser.add_argument("--select-source", action="append", default=[])
+    parser.add_argument("--select-url", action="append", default=[])
+    parser.add_argument("--include-results", action="store_true")
+    parser.add_argument("--results-out", default="")
+    parser.add_argument("--probe-only", action="store_true")
+    args = parser.parse_args(argv)
+    repo_root = Path(args.repo_root).resolve()
+    corpus_root = Path(args.corpus_root)
+    if not corpus_root.is_absolute():
+        corpus_root = (repo_root / corpus_root).resolve() if not (Path.cwd() / corpus_root).exists() else (Path.cwd() / corpus_root).resolve()
+    exclusions_path = Path(args.exclusions)
+    if not exclusions_path.is_absolute():
+        exclusions_path = (Path.cwd() / exclusions_path).resolve() if (Path.cwd() / exclusions_path).exists() else (repo_root / exclusions_path).resolve()
+    out_path = Path(args.out)
+    if not out_path.is_absolute():
+        out_path = Path.cwd() / out_path
+    runner_dir = Path(args.runner_dir) if args.runner_dir else repo_root / "target" / "debug"
+    if not runner_dir.is_absolute():
+        runner_dir = Path.cwd() / runner_dir
+    headless = Path(args.headless_bin) if args.headless_bin else None
+    if headless is not None and not headless.is_absolute():
+        headless = Path.cwd() / headless
+    work_dir = Path(args.work_dir)
+    if not work_dir.is_absolute():
+        work_dir = Path.cwd() / work_dir
+    try:
+        if args.probe_only:
+            deps, _ = probe_dependencies(repo_root, corpus_root, runner_dir, headless)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(json.dumps(deps, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            print(
+                f"wpt-harness probe: {len(deps['missing_dependencies'])} missing dependencies -> {out_path}",
+                file=sys.stderr,
+            )
+            return 0
+        receipt = run_harness(
+            repo_root=repo_root,
+            corpus_root=corpus_root,
+            exclusions_path=exclusions_path,
+            out_path=out_path,
+            runner_dir=runner_dir,
+            work_dir=work_dir,
+            headless_override=headless,
+            classifier=args.classifier,
+            jobs=max(1, args.jobs),
+            select_source_prefixes=args.select_source,
+            select_url_prefixes=args.select_url,
+            include_results=args.include_results,
+            results_out=Path(args.results_out) if args.results_out else None,
+            inventory_jobs=args.inventory_jobs or None,
+        )
+    except (wpt_inventory.InventoryError, HarnessError, OSError, ValueError) as error:
+        print(f"wpt-harness: {error}", file=sys.stderr)
+        return 2
+    included = receipt["run"]["status_counts"]["included"]
+    print(
+        "wpt-harness: "
+        f"denominator {receipt['run']['denominator']['included_items']} included items "
+        f"(whole corpus {receipt['run']['denominator']['whole_corpus_items']}), "
+        f"pass={included.get('pass', 0)} fail={included.get('fail', 0)} "
+        f"error={included.get('error', 0)} unmeasured={included.get('unmeasured', 0)}, "
+        f"selection={receipt['selection']['mode']} -> {out_path}",
+        file=sys.stderr,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

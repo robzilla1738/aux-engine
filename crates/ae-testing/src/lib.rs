@@ -14,6 +14,7 @@ pub mod memory;
 pub mod oracle;
 pub mod perf;
 pub mod repeatability;
+pub mod replay;
 pub mod startup;
 pub mod test262;
 pub mod test262_vm;

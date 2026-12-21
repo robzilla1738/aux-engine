@@ -852,6 +852,14 @@ fn fetch_one_noncritical(
 ) -> bool {
     let remaining = page_deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
+        cache.insert_failed(
+            item.url.clone(),
+            ResourceFailure::new(
+                item.url.clone(),
+                Some(item.url.clone()),
+                ResourceFailureReason::Deadline,
+            ),
+        );
         return false;
     }
     let budget = resource_timeout.min(remaining);

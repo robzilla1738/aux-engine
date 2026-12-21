@@ -328,7 +328,13 @@ function parseTest262(path: string, hash: string, doc: JsonObject): ReceiptObser
     const summary = asObject(tiers[tier], `${path}.tiers.${tier}`);
     const passed = requireInt(summary, "passed", `${path}.tiers.${tier}`);
     const total = requireInt(summary, "total", `${path}.tiers.${tier}`);
-    const failed = optionalInt(summary, "failed", 0, `${path}.tiers.${tier}`);
+    // Some all-tier orchestrator receipts omit `failed` and record only
+    // `passed`/`total` plus deoptimized/unavailable buckets. Every case that
+    // did not pass stays in the whole-corpus denominator and counts as failed.
+    const failed =
+      summary["failed"] === undefined || summary["failed"] === null
+        ? Math.max(0, total - passed)
+        : requireInt(summary, "failed", `${path}.tiers.${tier}`);
     const errors = optionalInt(summary, "harness_errors", 0, `${path}.tiers.${tier}`);
     const counts: ConformanceCounts = {
       passed,

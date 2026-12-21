@@ -156,6 +156,32 @@ test("aggregates pass, fail, pending, and unmeasured gate states without claimin
   assert.ok(dashboard.summary.gateCounts.unmeasured > 0);
 });
 
+test("Test262 receipts without an explicit failed field count every non-passing case as failed", () => {
+  const root = makeRepo();
+  writeJson(root, "evidence/moonshot05/test262-smoke.json", {
+    schema: "aux-engine/conformance/test262-all-tiers/1",
+    case_count: 3,
+    tiers: {
+      "tier0-interpreter": { passed: 3, total: 3 },
+      "tier1-baseline-jit": { passed: 0, total: 3, deoptimized: 2, unavailable: 1 },
+      "tier2-fast-optimizing-jit": { passed: 2, total: 3, unavailable: 1 },
+    },
+    case_results: {},
+  });
+  const dashboard = loadAndBuild(root, TIP_A);
+  const tier0 = gateById(dashboard, "test262/subset/test262-smoke/tier0-interpreter");
+  const tier1 = gateById(dashboard, "test262/subset/test262-smoke/tier1-baseline-jit");
+  const tier2 = gateById(dashboard, "test262/subset/test262-smoke/tier2-fast-optimizing-jit");
+  assert.equal(tier0.status, "pass");
+  assert.equal(tier0.counts?.failed, 0);
+  assert.equal(tier1.status, "fail");
+  assert.equal(tier1.counts?.passed, 0);
+  assert.equal(tier1.counts?.failed, 3);
+  assert.equal(tier1.counts?.total, 3);
+  assert.equal(tier2.status, "fail");
+  assert.equal(tier2.counts?.failed, 1);
+});
+
 test("empty evidence leaves catalogued gates unmeasured, never passing", () => {
   const root = makeRepo();
   const dashboard = loadAndBuild(root, TIP_A);

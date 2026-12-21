@@ -316,7 +316,7 @@ function aggregateGate(definition: StaticGate, byId: Map<string, GateResult>, ti
     recordedAt: firstReceipt?.recordedAt ?? null,
     counts: null,
     numbers: [],
-    summary: `${subgates.filter((gate) => gate.status !== "unmeasured").length}/${definition.aggregateIds.length} tiers measured: ${parts.join(", ")}`,
+    summary: `${subgates.filter((gate) => gate.status !== "unmeasured").length}/${definition.aggregateIds.length} tiers have receipts: ${parts.join(", ")}`,
     checks: [],
     subgateIds: definition.aggregateIds,
   };

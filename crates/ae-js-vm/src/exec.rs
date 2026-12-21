@@ -2554,6 +2554,7 @@ pub(crate) mod fetch_api;
 mod forms_api;
 pub(crate) mod forms_extra;
 pub(crate) mod hit_test;
+pub(crate) mod media_extra;
 pub(crate) mod messaging;
 mod mutation_observer;
 pub(crate) mod navigation;

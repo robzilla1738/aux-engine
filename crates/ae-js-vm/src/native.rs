@@ -5429,7 +5429,17 @@ fn webidl_required_args(id: u32) -> Option<usize> {
         | crate::exec::canvas2d::N_CANVAS_TO_BLOB
         | crate::exec::canvas2d::N_OFFSCREEN_GET_CONTEXT
         | crate::exec::canvas2d::N_IBR_TRANSFER_FROM_IMAGE_BITMAP
-        | crate::exec::forms_extra::N_FORMS_SET_RANGE_TEXT => Some(1),
+        | crate::exec::forms_extra::N_FORMS_SET_RANGE_TEXT
+        | crate::exec::media_extra::N_MEDIA_TIME_RANGES_START
+        | crate::exec::media_extra::N_MEDIA_TIME_RANGES_END
+        | crate::exec::media_extra::N_MEDIA_ELEMENT_CAN_PLAY_TYPE
+        | crate::exec::media_extra::N_MEDIA_ELEMENT_FAST_SEEK
+        | crate::exec::media_extra::N_MEDIA_ELEMENT_ADD_TEXT_TRACK
+        | crate::exec::media_extra::N_MEDIA_TRACK_LIST_GET_BY_ID
+        | crate::exec::media_extra::N_MEDIA_TEXT_TRACK_ADD_CUE
+        | crate::exec::media_extra::N_MEDIA_TEXT_TRACK_REMOVE_CUE
+        | crate::exec::media_extra::N_MEDIA_CUE_LIST_GET_BY_ID => Some(1),
+        crate::exec::media_extra::N_MEDIA_VTT_CUE_CTOR => Some(3),
         crate::exec::events::N_FORMDATA_EVENT_CTOR
         | crate::exec::canvas2d::N_OFFSCREEN_CANVAS_CTOR
         | crate::exec::canvas2d::N_CANVAS_CREATE_PATTERN
@@ -5520,6 +5530,9 @@ pub(crate) fn call<'gc>(
         id if crate::exec::tables::owns(id) => crate::exec::tables::call(vm, id, this, args),
         id if crate::exec::forms_extra::owns(id) => {
             crate::exec::forms_extra::call(vm, id, this, args, new_target, construct)
+        }
+        id if crate::exec::media_extra::owns(id) => {
+            crate::exec::media_extra::call(vm, id, this, args, new_target, construct)
         }
         id if crate::exec::dialog::owns(id) => crate::exec::dialog::call(vm, id, this, args),
         id if crate::exec::origin::owns(id) => {
@@ -20406,6 +20419,18 @@ pub(crate) fn install_dom<'gc>(
         string_proto,
         function_proto,
         &proto_for,
+    )?;
+    crate::exec::media_extra::install(
+        scope,
+        global,
+        cache,
+        object_proto,
+        string_proto,
+        function_proto,
+        event_target_proto,
+        event_target_ctor,
+        proto_for("HTMLMediaElement"),
+        proto_for("HTMLTrackElement"),
     )?;
     // WHATWG HTML §7.5: the `Origin` platform object and `Origin.from`.
     crate::exec::origin::install(

@@ -289,6 +289,10 @@ pub(crate) const KIND_IMAGE_BITMAP: u8 = 86;
 /// `TextMetrics` platform object (WHATWG HTML canvas 2D). Metric values live
 /// in hidden `\0`-prefixed own properties read by the prototype accessors.
 pub(crate) const KIND_TEXT_METRICS: u8 = 87;
+/// Generic HTML media platform object (`TimeRanges`, `MediaError`, tracks,
+/// cues, track lists). `name` is the interface brand for receiver checks and
+/// each object's fields live in hidden `\0`-prefixed own properties.
+pub(crate) const KIND_MEDIA_OBJECT: u8 = 88;
 
 /// FNV-1a 64-bit offset basis for [`JsCell::layout_id`].
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;

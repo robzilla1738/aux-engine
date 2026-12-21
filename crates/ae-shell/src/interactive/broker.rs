@@ -131,7 +131,7 @@ pub(crate) fn broker_document(
         "if(!R[k]){try{k=new URL(k,location.href).href;}catch(x){}}",
         "if(R[k]&&!e.textContent){e.removeAttribute('src');e.textContent=R[k].body;}}};",
         "document.addEventListener('DOMContentLoaded',sweep);",
-        "addEventListener('load',sweep);setTimeout(sweep,0);})();",
+        "addEventListener('load',sweep);})();",
     ));
     map.push_str("</script>");
 

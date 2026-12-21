@@ -386,6 +386,9 @@ mod tests {
         Ok(())
     }
 
+    // Loopback TCP scheduling and timing are host-integration tests;
+    // Miri's socket/time model does not reliably schedule the server thread.
+    #[cfg(not(miri))]
     #[test]
     fn local_server_serves_recorded_bytes_and_deterministic_404() -> Result<(), String> {
         let corpus = ReplayCorpus::parse(SAMPLE)?;
@@ -411,6 +414,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn small_replay_responses_do_not_wait_for_nagle_delayed_ack() -> Result<(), String> {
         let corpus = ReplayCorpus::parse(SAMPLE)?;
@@ -436,6 +440,9 @@ mod tests {
         Ok(())
     }
 
+    // Decoding the full recorded corpus under Miri takes minutes and exercises
+    // no unsafe/provenance-relevant code; normal tests and CI still run it.
+    #[cfg(not(miri))]
     #[test]
     fn committed_corpus_has_three_hundred_pages_and_recorded_responses() -> Result<(), String> {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -452,6 +459,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(not(miri))]
     fn read_response(stream: &mut TcpStream) -> Result<String, String> {
         let mut data = Vec::new();
         let mut buffer = [0u8; 512];

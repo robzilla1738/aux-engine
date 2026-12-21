@@ -7277,7 +7277,7 @@ fn idle_tick(
         Duration::from_millis(500),
         WakeReason::Timer,
     );
-    if let Some(runner) = journey.as_deref_mut()
+    if let Some(runner) = journey
         && let Some(delay) = runner.next_wake_delay(session)
     {
         push_wake(&mut next_wake, delay, WakeReason::Journey);

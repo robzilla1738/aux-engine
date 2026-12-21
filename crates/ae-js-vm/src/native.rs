@@ -5462,6 +5462,12 @@ fn webidl_required_args(id: u32) -> Option<usize> {
         | crate::exec::navigator_extra::N_MIME_TYPE_ARRAY_NAMED_ITEM => Some(1),
         crate::exec::navigator_extra::N_NAV_REGISTER_PROTOCOL
         | crate::exec::navigator_extra::N_NAV_UNREGISTER_PROTOCOL => Some(2),
+        crate::exec::document_extra::N_DOC_EXEC_COMMAND
+        | crate::exec::document_extra::N_DOC_QUERY_COMMAND_ENABLED
+        | crate::exec::document_extra::N_DOC_QUERY_COMMAND_INDETERM
+        | crate::exec::document_extra::N_DOC_QUERY_COMMAND_STATE
+        | crate::exec::document_extra::N_DOC_QUERY_COMMAND_SUPPORTED
+        | crate::exec::document_extra::N_DOC_QUERY_COMMAND_VALUE => Some(1),
         crate::exec::events::N_FORMDATA_EVENT_CTOR
         | crate::exec::canvas2d::N_OFFSCREEN_CANVAS_CTOR
         | crate::exec::canvas2d::N_CANVAS_CREATE_PATTERN
@@ -5561,6 +5567,9 @@ pub(crate) fn call<'gc>(
         }
         id if crate::exec::navigator_extra::owns(id) => {
             crate::exec::navigator_extra::call(vm, id, this, args)
+        }
+        id if crate::exec::document_extra::owns(id) => {
+            crate::exec::document_extra::call(vm, id, this, args)
         }
         id if crate::exec::dialog::owns(id) => crate::exec::dialog::call(vm, id, this, args),
         id if crate::exec::origin::owns(id) => {
@@ -16557,7 +16566,7 @@ pub(crate) fn install_dom<'gc>(
         "parseHTMLUnsafe",
         parse_html_unsafe_fn,
         true,
-        false,
+        true,
         true,
     )?;
     install_enumerable(
@@ -21482,6 +21491,14 @@ pub(crate) fn install_dom<'gc>(
         )?;
     }
 
+    crate::exec::document_extra::install(
+        scope,
+        document_proto,
+        document_ctor,
+        object_proto,
+        string_proto,
+        function_proto,
+    )?;
     let installed_storage = install_web_storage(scope)?;
     Ok(InstalledDom {
         document: scope.root(document)?,

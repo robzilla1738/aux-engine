@@ -2558,6 +2558,7 @@ pub(crate) mod css_style;
 pub(crate) mod cssom;
 mod custom_elements;
 pub(crate) mod dialog;
+pub(crate) mod document_extra;
 mod dom;
 mod dom_attr;
 mod dom_collections;

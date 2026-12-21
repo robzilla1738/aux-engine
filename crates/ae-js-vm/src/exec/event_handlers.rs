@@ -658,6 +658,46 @@ impl<'gc> Interp<'gc> {
         Ok(Val::undef())
     }
 
+    /// Document-only special event handler IDL attributes
+    /// (`onreadystatechange` and `onvisibilitychange`, WHATWG HTML §4.5).
+    ///
+    /// The handler lives in the realm listener registry under the document
+    /// handle key, so a dispatched `readystatechange`/`visibilitychange` event
+    /// reaches it in registration order with `addEventListener` listeners.
+    pub(crate) fn dom_document_special_handler_get(
+        &mut self,
+        this: Val<'gc>,
+        type_name: &str,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let handle = self.dom_document_handle(this)?;
+        let key = handle.to_string();
+        if let Some(record) = self.dom_find_active_idl_handler(&key, type_name)? {
+            let callback = self.get_str(record, "2")?;
+            if self.is_callable(callback)? {
+                return Ok(callback);
+            }
+        }
+        Ok(Val::null())
+    }
+
+    /// Setter for a document-only special event handler IDL attribute.
+    pub(crate) fn dom_document_special_handler_set(
+        &mut self,
+        this: Val<'gc>,
+        type_name: &str,
+        value: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let handle = self.dom_document_handle(this)?;
+        let key = handle.to_string();
+        self.dom_mark_idl_handler_overridden(&key, type_name)?;
+        if self.is_callable(value)? {
+            self.dom_activate_or_update_idl_handler(&key, type_name, value)?;
+        } else {
+            self.dom_deactivate_idl_handler(&key, type_name)?;
+        }
+        Ok(Val::undef())
+    }
+
     fn idl_window_handler_get(
         &mut self,
         this: Val<'gc>,

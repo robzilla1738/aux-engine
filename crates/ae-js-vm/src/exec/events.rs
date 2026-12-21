@@ -158,7 +158,13 @@ pub(crate) fn call<'gc>(
         N_MESSAGE_EVENT_SOURCE => vm.event_hidden_nullable(this, H_SOURCE),
         N_MESSAGE_EVENT_PORTS => vm.message_event_ports(this),
         N_MESSAGE_EVENT_INIT => vm.message_event_init(this, args),
-        N_CAPTURE_EVENTS | N_RELEASE_EVENTS => Ok(Val::undef()),
+        N_CAPTURE_EVENTS | N_RELEASE_EVENTS => {
+            let global = vm.window_object()?;
+            if !vm.same_value(this, global)? {
+                let _ = vm.dom_document_handle(this)?;
+            }
+            Ok(Val::undef())
+        }
         _ => Err(host("unknown event extension native id")),
     }
 }

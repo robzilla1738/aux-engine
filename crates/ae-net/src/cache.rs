@@ -9,8 +9,139 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::headers::Headers;
+use crate::headers::{HeaderName, Headers};
 use crate::partition::NetworkPartitionKey;
+use crate::range::{ByteRange, ContentRange};
+
+/// A strong validator usable for combining partial responses.
+///
+/// Spec: RFC 9110 §8.8.1 (weak versus strong), §8.8.2.2 (Last-Modified
+/// comparison), §8.8.3.2 (strong ETag comparison), RFC 9111 §3.4.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StrongValidator {
+    /// A strong entity-tag (never the weak `W/` form).
+    EntityTag(String),
+    /// A strong `Last-Modified` value (Unix seconds), established when the
+    /// stored response includes a `Date` at least one second later.
+    LastModified(u64),
+}
+
+/// Parses an HTTP entity-tag, returning `(is_weak, opaque_tag_with_quotes)`.
+///
+/// Spec: RFC 9110 §8.8.3 (`entity-tag = [ weak ] opaque-tag`).
+fn parse_entity_tag(value: &str) -> Option<(bool, &str)> {
+    let value = value.trim();
+    let (weak, tag) = match value.strip_prefix("W/") {
+        Some(rest) => (true, rest),
+        None => (false, value),
+    };
+    if tag.len() < 2 || !tag.starts_with('"') || !tag.ends_with('"') {
+        return None;
+    }
+    let inner = tag.get(1..tag.len() - 1)?;
+    if !inner
+        .bytes()
+        .all(|byte| byte == 0x21 || matches!(byte, 0x23..=0x7E | 0x80..=0xFF))
+    {
+        return None;
+    }
+    Some((weak, tag))
+}
+
+/// Extracts the strong validator of a stored response, if it has one.
+///
+/// A weak ETag is never a strong validator (RFC 9110 §8.8.3.2). A
+/// `Last-Modified` value is treated as strong only when the response also
+/// carries a `Date` at least one second after it (RFC 9110 §8.8.2.2).
+#[must_use]
+pub fn strong_validator(headers: &Headers) -> Option<StrongValidator> {
+    if let Some(etag) = header_text(headers, "etag") {
+        let (weak, tag) = parse_entity_tag(etag)?;
+        return if weak {
+            None
+        } else {
+            Some(StrongValidator::EntityTag(tag.to_owned()))
+        };
+    }
+    let last_modified = header_text(headers, "last-modified").and_then(parse_http_date)?;
+    let date = header_text(headers, "date").and_then(parse_http_date)?;
+    if date >= last_modified.saturating_add(1) {
+        Some(StrongValidator::LastModified(last_modified))
+    } else {
+        None
+    }
+}
+
+fn has_non_identity_content_encoding(headers: &Headers) -> bool {
+    headers
+        .get_all("content-encoding")
+        .into_iter()
+        .filter_map(|value| value.as_str())
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .any(|token| !token.is_empty() && !token.eq_ignore_ascii_case("identity"))
+}
+
+fn remove_header(headers: &mut Headers, name: &str) {
+    if let Ok(field) = HeaderName::new(name) {
+        headers.remove(&field);
+    }
+}
+
+fn set_header(headers: &mut Headers, name: &str, value: &str) {
+    if let Ok(field) = HeaderName::new(name) {
+        drop(headers.set_str(field.as_str(), value));
+    }
+}
+
+/// A stored incomplete (206) response representation with continuous byte
+/// segments, returned by [`HttpCache::partial_lookup`].
+///
+/// Spec: RFC 9111 §3.3 (storing incomplete responses), §3.4 (combining partial
+/// content), RFC 9110 §15.3.7.3.
+#[derive(Debug, Clone)]
+pub struct PartialCacheView {
+    /// Metadata entry for the stored partial representation. `status` is 206
+    /// and `body` is empty; bytes live in `segments`.
+    pub meta: CacheEntry,
+    /// Complete representation length from the stored `Content-Range`.
+    pub complete_length: u64,
+    /// Continuous stored byte segments in ascending order.
+    pub segments: Vec<(ByteRange, Vec<u8>)>,
+}
+
+impl PartialCacheView {
+    /// Whether `range` is wholly covered by a stored segment.
+    #[must_use]
+    pub fn covers(&self, range: ByteRange) -> bool {
+        self.segments
+            .iter()
+            .any(|(segment, _)| segment.contains(range))
+    }
+
+    /// Extracts the bytes of `range` when wholly covered by one segment.
+    #[must_use]
+    pub fn slice(&self, range: ByteRange) -> Option<Vec<u8>> {
+        let (segment, body) = self
+            .segments
+            .iter()
+            .find(|(segment, _)| segment.contains(range))?;
+        let start = usize::try_from(range.first.checked_sub(segment.first)?).ok()?;
+        let len = usize::try_from(range.len()).ok()?;
+        let end = start.checked_add(len)?;
+        body.get(start..end).map(<[u8]>::to_vec)
+    }
+}
+
+/// Internal stored partial representation: one normalize/merged set of
+/// disjoint, non-adjacent byte segments sharing a validator and full length.
+#[derive(Debug, Clone)]
+struct PartialSet {
+    complete_length: u64,
+    strong_validator: Option<StrongValidator>,
+    segments: Vec<(ByteRange, Vec<u8>)>,
+    meta: CacheEntry,
+}
 
 /// A cache entry storing the response head and body with metadata.
 #[derive(Debug, Clone)]
@@ -478,14 +609,74 @@ pub fn freshness_lifetime(headers: &Headers, status: u16, now_unix: u64) -> u64 
     0
 }
 
+/// Whether a 206 response is eligible for partial storage before validating
+/// the range framing (method, no-store, and identity content coding).
+///
+/// A multipart/byteranges 206 carries `Content-Range` only in each body part
+/// (RFC 9110 §15.3.7.2), so callers validate the parts themselves; a
+/// single-part 206 must additionally pass [`is_partial_storable`].
+///
+/// Spec: RFC 9111 §3, §3.3.
+#[must_use]
+pub fn partial_response_store_allowed(
+    method: &str,
+    status: u16,
+    request_cc: Option<&str>,
+    response_headers: &Headers,
+) -> bool {
+    if method != "GET" || status != 206 {
+        return false;
+    }
+    let no_store = request_cc.is_some_and(|cc| {
+        cache_directives(cc).any(|(directive, _)| directive.eq_ignore_ascii_case("no-store"))
+    }) || has_cache_directive(response_headers, "no-store");
+    if no_store {
+        return false;
+    }
+    // RFC 9111 §3.3: a cache without identity encoding support must not store
+    // partial content; only the identity coding is supported for reassembly.
+    !has_non_identity_content_encoding(response_headers)
+}
+
+/// Whether a 206 (Partial Content) response may be stored as partial content.
+///
+/// Spec: RFC 9111 §3 (storing), §3.3 (storing incomplete responses). The cache
+/// understands `bytes` ranges with a known complete length and can combine
+/// them (§3.4); a 206 without a valid byte `Content-Range`, with an unknown
+/// complete length, or with a content coding other than identity MUST NOT be
+/// stored as partial content.
+#[must_use]
+pub fn is_partial_storable(
+    method: &str,
+    status: u16,
+    request_cc: Option<&str>,
+    response_headers: &Headers,
+) -> bool {
+    if !partial_response_store_allowed(method, status, request_cc, response_headers) {
+        return false;
+    }
+    let Some(value) = header_text(response_headers, "content-range") else {
+        return false;
+    };
+    let Some(ContentRange::Range {
+        unit,
+        first,
+        last,
+        complete_length: Some(complete_length),
+    }) = ContentRange::parse(value)
+    else {
+        return false;
+    };
+    unit == "bytes" && first <= last && complete_length > last
+}
+
 /// Whether a response may be stored in this client's (private) cache.
 ///
 /// Spec: RFC 9111 §3 (storing). A private cache may store `private`
 /// responses (`private` also makes the response explicitly storable, §5.2.2.7),
-/// but `no-store` from either request or response forbids storage. Partial
-/// (206) responses are only storable when the cache implements Range and
-/// Content-Range assembly (§3.3), which [`CacheEntry`] does not carry, so
-/// they are refused rather than replayed as a complete representation.
+/// but `no-store` from either request or response forbids storage. A 206
+/// response is storable only through [`is_partial_storable`] and the partial
+/// storage path ([`HttpCache::store_partial`]), never as a complete response.
 #[must_use]
 pub fn is_storable(
     method: &str,
@@ -496,8 +687,10 @@ pub fn is_storable(
     if !matches!(method, "GET" | "HEAD") {
         return false;
     }
-    // RFC 9111 §3: final responses only; 304 is a validation update, and 206
-    // needs range support this cache does not implement.
+    // RFC 9111 §3: final responses only; 304 is a validation update, 206 is
+    // partial content stored through the separate partial path
+    // ([`is_partial_storable`] / [`HttpCache::store_partial`]), and 1xx is not
+    // final. A caller must never replay a 206 as a complete response.
     if status == 206 || status == 304 || (100..200).contains(&status) {
         return false;
     }
@@ -520,21 +713,223 @@ pub fn is_storable(
 }
 
 /// Partitioned HTTP cache. Entries never cross partition boundaries.
+///
+/// Complete responses live in `entries`; stored 206 partial representations
+/// live in `partials` and are assembled per RFC 9111 §3.3/§3.4 without ever
+/// being replayed as complete responses unless the union is promoted.
 #[derive(Debug, Default)]
 pub struct HttpCache {
     entries: HashMap<(NetworkPartitionKey, String, String), Vec<CacheEntry>>,
+    partials: HashMap<(NetworkPartitionKey, String, String), Vec<PartialSet>>,
 }
 
 impl HttpCache {
-    /// Stores a response if storable, replacing same-key variants.
+    /// Stores a complete response, replacing same-key variants.
     /// RFC 9111 §4.1: a stored response is replaced when a newer response selects
     /// the same secondary key — including the empty vary key, which the previous
     /// implementation accidentally exempted, letting duplicates accumulate.
     pub fn store(&mut self, partition: &NetworkPartitionKey, entry: CacheEntry) {
+        if entry.status == 206 {
+            let _ = self.store_partial(partition, entry);
+            return;
+        }
         let key = (partition.clone(), entry.method.clone(), entry.uri.clone());
+        if let Some(partial_variants) = self.partials.get_mut(&key) {
+            partial_variants.retain(|set| set.meta.vary_key != entry.vary_key);
+        }
         let variants = self.entries.entry(key).or_default();
         variants.retain(|e| e.vary_key != entry.vary_key);
         variants.push(entry);
+    }
+
+    /// Stores a 206 (Partial Content) response as incomplete content and
+    /// combines it with stored partials that share the same strong validator
+    /// and complete length.
+    ///
+    /// Spec: RFC 9111 §3.3 (storing incomplete responses), §3.4 (combining
+    /// partial content), §3.2 (updating stored header fields); RFC 9110
+    /// §8.8.1 (strong validators), §14.4 (Content-Range), §15.3.7.3.
+    ///
+    /// The entry must be a `GET` 206 whose `Content-Range` is a valid `bytes`
+    /// range with a known complete length, whose body length equals
+    /// `last - first + 1`, and whose content coding is identity. When the union
+    /// of stored segments covers the entire representation, the partials are
+    /// promoted to a complete 200 entry and returned.
+    pub fn store_partial(
+        &mut self,
+        partition: &NetworkPartitionKey,
+        entry: CacheEntry,
+    ) -> Option<CacheEntry> {
+        if entry.method != "GET" || entry.status != 206 {
+            return None;
+        }
+        if has_non_identity_content_encoding(&entry.headers) {
+            return None;
+        }
+        let content_range =
+            header_text(&entry.headers, "content-range").and_then(ContentRange::parse)?;
+        let (range, Some(complete_length)) = content_range.byte_range()? else {
+            return None;
+        };
+        if complete_length <= range.last || u64::try_from(entry.body.len()).ok()? != range.len() {
+            return None;
+        }
+        let validator = strong_validator(&entry.headers);
+        let key = (partition.clone(), entry.method.clone(), entry.uri.clone());
+
+        // A complete stored response for the same variant supersedes partials.
+        // If it has the same strong validator the incoming 206 is redundant;
+        // if the 206 carries a different strong validator it belongs to a newer
+        // representation, so drop the stale complete variant.
+        let mut drop_complete_variant = false;
+        if let Some(variants) = self.entries.get(&key) {
+            for existing in variants.iter().filter(|e| e.vary_key == entry.vary_key) {
+                let existing_validator = strong_validator(&existing.headers);
+                if validator.is_some() && existing_validator == validator {
+                    return None;
+                }
+                if validator.is_some() && existing_validator != validator {
+                    drop_complete_variant = true;
+                } else {
+                    return None;
+                }
+            }
+        }
+        if drop_complete_variant && let Some(variants) = self.entries.get_mut(&key) {
+            variants.retain(|existing| existing.vary_key != entry.vary_key);
+        }
+
+        let new_body = entry.body.clone();
+        let new_range = range;
+        let new_headers = entry.headers.clone();
+        let new_stored_at = entry.stored_at_unix;
+        let new_age = entry.age_secs;
+        let new_meta = PartialSet {
+            complete_length,
+            strong_validator: validator.clone(),
+            segments: vec![(new_range, new_body.clone())],
+            meta: {
+                let mut meta = entry;
+                meta.body = Vec::new();
+                meta.status = 206;
+                strip_partial_entity_length_headers(&mut meta.headers);
+                meta
+            },
+        };
+
+        let promoted = {
+            let variants = self.partials.entry(key.clone()).or_default();
+            let matching_index = variants.iter().position(|set| {
+                set.meta.vary_key == new_meta.meta.vary_key
+                    && validator.is_some()
+                    && set.strong_validator == validator
+                    && set.complete_length == complete_length
+            });
+            if let Some(index) = matching_index {
+                let set = &mut variants[index];
+                let merged = merge_segments(&set.segments, new_range, new_body);
+                set.segments = merged;
+                // RFC 9111 §3.2/§15.3.7.3: update stored header fields from
+                // the new response (Content-Range and Content-Length excluded).
+                merge_stored_header_fields(&mut set.meta.headers, &new_headers);
+                strip_partial_entity_length_headers(&mut set.meta.headers);
+                set.meta.stored_at_unix = new_stored_at;
+                set.meta.age_secs = new_age;
+                set.meta.status = 206;
+                set.meta.body = Vec::new();
+                set.meta.date_unix =
+                    header_text(&set.meta.headers, "date").and_then(parse_http_date);
+                set.meta.freshness_lifetime_secs =
+                    freshness_lifetime(&set.meta.headers, 206, new_stored_at);
+                let covered = set.segments.len() == 1
+                    && set.segments[0].0.first == 0
+                    && set.segments[0].0.last + 1 == complete_length
+                    && u64::try_from(set.segments[0].1.len()).ok() == Some(complete_length);
+                if covered {
+                    let body = set.segments[0].1.clone();
+                    Some(complete_from_partial(set, body))
+                } else {
+                    None
+                }
+            } else {
+                variants.retain(|set| {
+                    !(set.meta.vary_key == new_meta.meta.vary_key
+                        && (validator.is_none()
+                            || set.strong_validator != validator
+                            || set.complete_length != complete_length))
+                });
+                variants.push(new_meta);
+                // A single 206 whose range is the entire representation is
+                // processed as a complete 200 response (§15.3.7.3).
+                let set = variants.last_mut();
+                match set {
+                    Some(set)
+                        if set.segments.len() == 1
+                            && set.segments[0].0.first == 0
+                            && set.segments[0].0.last + 1 == complete_length =>
+                    {
+                        let body = set.segments[0].1.clone();
+                        Some(complete_from_partial(set, body))
+                    }
+                    _ => None,
+                }
+            }
+        };
+        if let Some(complete) = promoted {
+            let complete_clone = complete.clone();
+            self.store(partition, complete);
+            return Some(complete_clone);
+        }
+        None
+    }
+
+    /// Looks up a stored incomplete representation (206) matching `request_headers`
+    /// and applies the same cache decision logic as [`HttpCache::lookup`].
+    ///
+    /// Spec: RFC 9111 §3.3 — an incomplete response MUST NOT answer a request
+    /// unless the request is partial and specifies a range wholly within the
+    /// stored response, or the response has been made complete. Callers must
+    /// therefore only serve stored partials for Range requests covered by the
+    /// returned view.
+    #[must_use]
+    pub fn partial_lookup(
+        &self,
+        partition: &NetworkPartitionKey,
+        method: &str,
+        uri: &str,
+        request_headers: &Headers,
+        now_unix: u64,
+    ) -> (CacheDecision, Option<PartialCacheView>) {
+        let key = (partition.clone(), method.to_owned(), uri.to_owned());
+        let Some(variants) = self.partials.get(&key) else {
+            return (CacheDecision::Miss, None);
+        };
+        let recency = |set: &PartialSet| {
+            header_text(&set.meta.headers, "date")
+                .and_then(parse_http_date)
+                .or(set.meta.date_unix)
+                .unwrap_or(set.meta.stored_at_unix)
+        };
+        let Some(set) = variants
+            .iter()
+            .filter(|set| entry_matches_vary(&set.meta, request_headers))
+            .max_by_key(|set| recency(set))
+        else {
+            return (CacheDecision::Miss, None);
+        };
+        let decision = cache_decision_for_entry(&set.meta, request_headers, now_unix);
+        let view = PartialCacheView {
+            meta: set.meta.clone(),
+            complete_length: set.complete_length,
+            segments: set.segments.clone(),
+        };
+        (decision, Some(view))
+    }
+
+    /// Number of stored partial representation sets.
+    #[must_use]
+    pub fn partial_count(&self) -> usize {
+        self.partials.values().map(Vec::len).sum()
     }
 
     /// Computes the secondary cache key for a stored response: the request's
@@ -579,32 +974,7 @@ impl HttpCache {
         let Some(variants) = self.entries.get(&key) else {
             return (CacheDecision::Miss, None);
         };
-        // RFC 9111 §4.1 secondary key matching: combine ALL Vary header fields
-        // (RFC 9110 §5.3), normalize field names case-insensitively, and reject
-        // any response containing `*` in any Vary field.
-        let matches_request = |entry: &&CacheEntry| {
-            let Some(vary) = header_combined(&entry.headers, "vary") else {
-                return true;
-            };
-            let names: Vec<String> = vary
-                .split(',')
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-                .map(str::to_ascii_lowercase)
-                .collect();
-            if names.iter().any(|n| n == "*") {
-                return false;
-            }
-            names.iter().all(|name| {
-                entry
-                    .vary_key
-                    .iter()
-                    .find(|(n, _)| n == name)
-                    .is_some_and(|(_, v)| {
-                        header_combined(request_headers, name).unwrap_or_default() == *v
-                    })
-            })
-        };
+        let matches_request = |entry: &&CacheEntry| entry_matches_vary(entry, request_headers);
         // RFC 9111 §4/§4.1: when multiple stored responses match, use the most
         // recent one as determined by the Date header field.
         let recency = |entry: &CacheEntry| {
@@ -620,130 +990,10 @@ impl HttpCache {
         else {
             return (CacheDecision::Miss, None);
         };
-        let response_cc =
-            header_combined(&entry.headers, "cache-control").map(|s| s.to_ascii_lowercase());
-        let response_directives: Vec<&str> = response_cc
-            .as_deref()
-            .map_or_default(|cc| cc.split(',').map(str::trim).collect());
-        if response_directives
-            .iter()
-            .any(|d| *d == "no-cache" || d.starts_with("no-cache="))
-        {
-            return (CacheDecision::Revalidate, Some(entry));
-        }
-        // RFC 9111 §5.2.2.10: s-maxage implies proxy-revalidate, so a stale
-        // s-maxage response cannot be served under max-stale.
-        let has_s_maxage = response_directives.iter().any(|directive| {
-            directive
-                .strip_prefix("s-maxage=")
-                .is_some_and(|value| value.trim_matches('"').parse::<u64>().is_ok())
-        });
-        let response_must_revalidate = has_s_maxage
-            || response_directives
-                .iter()
-                .any(|d| *d == "must-revalidate" || *d == "proxy-revalidate");
-        // RFC 9111 §5.2.1 request directives constrain reuse from the cache:
-        // no-cache and max-age=0 force revalidation; max-age=N tightens the
-        // freshness window; min-fresh requires remaining lifetime; max-stale
-        // permits serving stale responses unless must-revalidate / proxy-revalidate.
-        let request_cc =
-            header_combined(request_headers, "cache-control").map(|s| s.to_ascii_lowercase());
-        if request_cc.is_none()
-            && header_combined(request_headers, "pragma").is_some_and(|p| {
-                p.to_ascii_lowercase()
-                    .split(',')
-                    .any(|d| d.trim() == "no-cache")
-            })
-        {
-            // RFC 9111 §5.4: Pragma: no-cache when Cache-Control is absent.
-            return (CacheDecision::Revalidate, Some(entry));
-        }
-        let directives: Vec<&str> = request_cc
-            .as_deref()
-            .map_or_default(|cc| cc.split(',').map(str::trim).collect());
-        if directives.contains(&"no-cache") {
-            return (CacheDecision::Revalidate, Some(entry));
-        }
-        let mut request_max_age: Option<u64> = None;
-        let mut min_fresh: Option<u64> = None;
-        for directive in &directives {
-            if let Some(value) = directive.strip_prefix("max-age=")
-                && let Some(secs) = parse_delta_seconds(value)
-            {
-                request_max_age = Some(request_max_age.map_or(secs, |previous| previous.min(secs)));
-            } else if let Some(value) = directive.strip_prefix("min-fresh=")
-                && let Some(secs) = parse_delta_seconds(value)
-            {
-                min_fresh = Some(min_fresh.map_or(secs, |previous| previous.min(secs)));
-            }
-        }
-        // `max-age=0` is a request for end-to-end revalidation (RFC 9111
-        // §5.2.1.1); it must not be satisfied by a stale allowance later.
-        if request_max_age == Some(0) {
-            return (CacheDecision::Revalidate, Some(entry));
-        }
-        let age = entry.current_age(now_unix);
-        let mut lifetime = entry.freshness_lifetime_secs;
-        if let Some(secs) = request_max_age {
-            lifetime = lifetime.min(secs);
-        }
-        // RFC 9111 §5.2.1.7 only-if-cached: the client accepts ONLY a cached
-        // response — no network forward, no revalidation.
-        if directives.contains(&"only-if-cached") {
-            return (CacheDecision::Fresh, Some(entry));
-        }
-        if let Some(min_fresh) = min_fresh
-            && lifetime.saturating_sub(age) < min_fresh
-        {
-            return (CacheDecision::Revalidate, Some(entry));
-        }
-        if age < lifetime {
-            return (CacheDecision::Fresh, Some(entry));
-        }
-        // Entry is stale. RFC 9111 §5.2.2.2 / §5.2.2.8: `must-revalidate` and
-        // `proxy-revalidate` prohibit serving a stale entry even when the
-        // request includes `max-stale`. RFC 9111 §4.2.4 and RFC 5861 §3 also
-        // prohibit stale-while-revalidate under those directives.
-        if !response_must_revalidate {
-            // RFC 9111 §5.2.1.2: bare `max-stale` accepts any staleness;
-            // `max-stale=N` bounds it. Repeated values combine restrictively —
-            // the smallest numeric bound wins over a bare token — and a
-            // malformed value (`max-stale=invalid`) is ignored, never unbounded.
-            let mut bare = false;
-            let mut bound: Option<u64> = None;
-            for directive in &directives {
-                if *directive == "max-stale" {
-                    bare = true;
-                } else if let Some(value) = directive.strip_prefix("max-stale=")
-                    && let Ok(secs) = value.trim_matches('"').parse::<u64>()
-                {
-                    bound = Some(bound.map_or(secs, |prev| prev.min(secs)));
-                }
-            }
-            let staleness = age.saturating_sub(lifetime);
-            let allowed = match bound {
-                Some(secs) => staleness <= secs,
-                None => bare,
-            };
-            if allowed {
-                return (CacheDecision::Fresh, Some(entry));
-            }
-            // RFC 5861 §3: stale-while-revalidate allows serving the stale
-            // response during its window while the cache revalidates. A
-            // request `max-age`/`min-fresh` restriction is not widened by the
-            // response extension, so only serve it when the request did not
-            // tighten freshness and did not ask for max-stale.
-            if request_max_age.is_none()
-                && min_fresh.is_none()
-                && !bare
-                && bound.is_none()
-                && let Some(window) = CacheEntry::stale_while_revalidate_seconds(&entry.headers)
-                && staleness <= window
-            {
-                return (CacheDecision::StaleWhileRevalidate, Some(entry));
-            }
-        }
-        (CacheDecision::Revalidate, Some(entry))
+        (
+            cache_decision_for_entry(entry, request_headers, now_unix),
+            Some(entry),
+        )
     }
 
     /// Invalidates entries for a URI after non-error unsafe methods.
@@ -755,6 +1005,49 @@ impl HttpCache {
             .retain(|(key_partition, _method, entry_uri), _| {
                 !(key_partition == partition && entry_uri == uri)
             });
+        self.partials
+            .retain(|(key_partition, _method, entry_uri), _| {
+                !(key_partition == partition && entry_uri == uri)
+            });
+    }
+
+    /// Applies a 304 validation response to a stored complete entry whose
+    /// secondary key and validator snapshot still match.
+    ///
+    /// Used by asynchronous background revalidation so a completion can never
+    /// overwrite an entry that was replaced or evicted while the refresh was
+    /// in flight.
+    ///
+    /// Spec: RFC 9111 §4.3.4 (freshening stored responses upon validation),
+    /// §3.2 (updating stored header fields).
+    pub fn apply_background_revalidation(
+        &mut self,
+        partition: &NetworkPartitionKey,
+        method: &str,
+        uri: &str,
+        vary_key: &[(String, String)],
+        expected_etag: Option<&str>,
+        expected_last_modified: Option<&str>,
+        response_headers: &Headers,
+        request_headers: &Headers,
+        now_unix: u64,
+    ) -> bool {
+        let key = (partition.clone(), method.to_owned(), uri.to_owned());
+        let Some(variants) = self.entries.get_mut(&key) else {
+            return false;
+        };
+        let Some(entry) = variants.iter_mut().find(|entry| {
+            entry.vary_key == *vary_key
+                && header_text(&entry.headers, "etag") == expected_etag
+                && header_text(&entry.headers, "last-modified") == expected_last_modified
+        }) else {
+            return false;
+        };
+        entry.apply_validation_response(response_headers, now_unix);
+        entry.vary_key = HttpCache::vary_key_for(&entry.headers, request_headers);
+        let updated = entry.clone();
+        self.store(partition, updated);
+        true
     }
 
     /// Builds conditional revalidation headers from a stale entry.
@@ -777,16 +1070,16 @@ impl HttpCache {
         entry.current_age(now_unix)
     }
 
-    /// Number of stored variant entries.
+    /// Number of stored variant entries (complete and partial sets).
     #[must_use]
     pub fn len(&self) -> usize {
-        self.entries.values().map(Vec::len).sum()
+        self.entries.values().map(Vec::len).sum::<usize>() + self.partial_count()
     }
 
     /// Whether the cache is empty.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.entries.is_empty() && self.partials.is_empty()
     }
 
     /// Purges entries whose staleness exceeds a multiple of their freshness lifetime.
@@ -798,7 +1091,255 @@ impl HttpCache {
             });
             !variants.is_empty()
         });
+        self.partials.retain(|_, variants| {
+            variants.retain(|set| {
+                set.meta.current_age(now_unix)
+                    <= set.meta.freshness_lifetime_secs.saturating_add(max)
+            });
+            !variants.is_empty()
+        });
     }
+}
+
+fn strip_partial_entity_length_headers(headers: &mut Headers) {
+    remove_header(headers, "content-range");
+    remove_header(headers, "content-length");
+}
+
+/// Merges a new contiguous byte range into sorted stored segments, preferring
+/// the newer bytes on overlap (the caller has already verified the strong
+/// validator is identical) and coalescing adjacent segments.
+fn merge_segments(
+    existing: &[(ByteRange, Vec<u8>)],
+    new_range: ByteRange,
+    new_body: Vec<u8>,
+) -> Vec<(ByteRange, Vec<u8>)> {
+    let mut result = Vec::with_capacity(existing.len() + 1);
+    for (range, body) in existing {
+        if range.last < new_range.first || range.first > new_range.last {
+            result.push((*range, body.clone()));
+            continue;
+        }
+        if range.first < new_range.first {
+            let end = new_range.first - 1;
+            if let Ok(len) = usize::try_from(end - range.first + 1)
+                && let Some(prefix) = body.get(..len)
+            {
+                result.push((
+                    ByteRange {
+                        first: range.first,
+                        last: end,
+                    },
+                    prefix.to_vec(),
+                ));
+            }
+        }
+        if range.last > new_range.last {
+            let start = new_range.last + 1;
+            if let Ok(offset) = usize::try_from(start - range.first)
+                && let Some(suffix) = body.get(offset..)
+            {
+                result.push((
+                    ByteRange {
+                        first: start,
+                        last: range.last,
+                    },
+                    suffix.to_vec(),
+                ));
+            }
+        }
+    }
+    result.push((new_range, new_body));
+    result.sort_by_key(|(range, _)| range.first);
+    let mut merged: Vec<(ByteRange, Vec<u8>)> = Vec::with_capacity(result.len());
+    for (range, body) in result {
+        if let Some((last_range, last_body)) = merged.last_mut()
+            && last_range.last.saturating_add(1) == range.first
+        {
+            last_range.last = range.last;
+            last_body.extend_from_slice(&body);
+            continue;
+        }
+        merged.push((range, body));
+    }
+    merged
+}
+
+/// Builds the complete 200 entry produced when stored partial segments cover the
+/// entire representation.
+///
+/// Spec: RFC 9110 §15.3.7.3 ("If the union consists of the entire range of the
+/// representation, then the client MUST process the combined response as if it
+/// were a complete 200 (OK) response, including a Content-Length header field
+/// that reflects the complete length").
+fn complete_from_partial(set: &PartialSet, body: Vec<u8>) -> CacheEntry {
+    let mut meta = set.meta.clone();
+    meta.status = 200;
+    meta.body = body;
+    remove_header(&mut meta.headers, "content-range");
+    let length = meta.body.len().to_string();
+    set_header(&mut meta.headers, "content-length", &length);
+    meta.date_unix = header_text(&meta.headers, "date").and_then(parse_http_date);
+    meta.freshness_lifetime_secs = freshness_lifetime(&meta.headers, 200, meta.stored_at_unix);
+    meta
+}
+
+/// RFC 9111 §4.1 secondary key matching: combine ALL Vary header fields
+/// (RFC 9110 §5.3), normalize field names case-insensitively, and reject any
+/// response containing `*` in any Vary field.
+fn entry_matches_vary(entry: &CacheEntry, request_headers: &Headers) -> bool {
+    let Some(vary) = header_combined(&entry.headers, "vary") else {
+        return true;
+    };
+    let names: Vec<String> = vary
+        .split(',')
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    if names.iter().any(|n| n == "*") {
+        return false;
+    }
+    names.iter().all(|name| {
+        entry
+            .vary_key
+            .iter()
+            .find(|(n, _)| n == name)
+            .is_some_and(|(_, v)| header_combined(request_headers, name).unwrap_or_default() == *v)
+    })
+}
+
+/// RFC 9111 §4/§5.2 cache-reuse decision for one selected stored response.
+/// Shared by complete-response and partial-response lookup.
+fn cache_decision_for_entry(
+    entry: &CacheEntry,
+    request_headers: &Headers,
+    now_unix: u64,
+) -> CacheDecision {
+    let response_cc =
+        header_combined(&entry.headers, "cache-control").map(|s| s.to_ascii_lowercase());
+    let response_directives: Vec<&str> = response_cc
+        .as_deref()
+        .map_or_default(|cc| cc.split(',').map(str::trim).collect());
+    if response_directives
+        .iter()
+        .any(|d| *d == "no-cache" || d.starts_with("no-cache="))
+    {
+        return CacheDecision::Revalidate;
+    }
+    // RFC 9111 §5.2.2.10: s-maxage implies proxy-revalidate, so a stale
+    // s-maxage response cannot be served under max-stale.
+    let has_s_maxage = response_directives.iter().any(|directive| {
+        directive
+            .strip_prefix("s-maxage=")
+            .is_some_and(|value| value.trim_matches('"').parse::<u64>().is_ok())
+    });
+    let response_must_revalidate = has_s_maxage
+        || response_directives
+            .iter()
+            .any(|d| *d == "must-revalidate" || *d == "proxy-revalidate");
+    // RFC 9111 §5.2.1 request directives constrain reuse from the cache:
+    // no-cache and max-age=0 force revalidation; max-age=N tightens the
+    // freshness window; min-fresh requires remaining lifetime; max-stale
+    // permits serving stale responses unless must-revalidate / proxy-revalidate.
+    let request_cc =
+        header_combined(request_headers, "cache-control").map(|s| s.to_ascii_lowercase());
+    if request_cc.is_none()
+        && header_combined(request_headers, "pragma").is_some_and(|p| {
+            p.to_ascii_lowercase()
+                .split(',')
+                .any(|d| d.trim() == "no-cache")
+        })
+    {
+        // RFC 9111 §5.4: Pragma: no-cache when Cache-Control is absent.
+        return CacheDecision::Revalidate;
+    }
+    let directives: Vec<&str> = request_cc
+        .as_deref()
+        .map_or_default(|cc| cc.split(',').map(str::trim).collect());
+    if directives.contains(&"no-cache") {
+        return CacheDecision::Revalidate;
+    }
+    let mut request_max_age: Option<u64> = None;
+    let mut min_fresh: Option<u64> = None;
+    for directive in &directives {
+        if let Some(value) = directive.strip_prefix("max-age=")
+            && let Some(secs) = parse_delta_seconds(value)
+        {
+            request_max_age = Some(request_max_age.map_or(secs, |previous| previous.min(secs)));
+        } else if let Some(value) = directive.strip_prefix("min-fresh=")
+            && let Some(secs) = parse_delta_seconds(value)
+        {
+            min_fresh = Some(min_fresh.map_or(secs, |previous| previous.min(secs)));
+        }
+    }
+    // `max-age=0` is a request for end-to-end revalidation (RFC 9111
+    // §5.2.1.1); it must not be satisfied by a stale allowance later.
+    if request_max_age == Some(0) {
+        return CacheDecision::Revalidate;
+    }
+    let age = entry.current_age(now_unix);
+    let mut lifetime = entry.freshness_lifetime_secs;
+    if let Some(secs) = request_max_age {
+        lifetime = lifetime.min(secs);
+    }
+    // RFC 9111 §5.2.1.7 only-if-cached: the client accepts ONLY a cached
+    // response — no network forward, no revalidation.
+    if directives.contains(&"only-if-cached") {
+        return CacheDecision::Fresh;
+    }
+    if let Some(min_fresh) = min_fresh
+        && lifetime.saturating_sub(age) < min_fresh
+    {
+        return CacheDecision::Revalidate;
+    }
+    if age < lifetime {
+        return CacheDecision::Fresh;
+    }
+    // Entry is stale. RFC 9111 §5.2.2.2 / §5.2.2.8: `must-revalidate` and
+    // `proxy-revalidate` prohibit serving a stale entry even when the
+    // request includes `max-stale`. RFC 9111 §4.2.4 and RFC 5861 §3 also
+    // prohibit stale-while-revalidate under those directives.
+    if !response_must_revalidate {
+        // RFC 9111 §5.2.1.2: bare `max-stale` accepts any staleness;
+        // `max-stale=N` bounds it. Repeated values combine restrictively —
+        // the smallest numeric bound wins over a bare token — and a
+        // malformed value (`max-stale=invalid`) is ignored, never unbounded.
+        let mut bare = false;
+        let mut bound: Option<u64> = None;
+        for directive in &directives {
+            if *directive == "max-stale" {
+                bare = true;
+            } else if let Some(value) = directive.strip_prefix("max-stale=")
+                && let Ok(secs) = value.trim_matches('"').parse::<u64>()
+            {
+                bound = Some(bound.map_or(secs, |prev| prev.min(secs)));
+            }
+        }
+        let staleness = age.saturating_sub(lifetime);
+        let allowed = match bound {
+            Some(secs) => staleness <= secs,
+            None => bare,
+        };
+        if allowed {
+            return CacheDecision::Fresh;
+        }
+        // RFC 5861 §3: stale-while-revalidate allows serving the stale
+        // response during its window while the cache revalidates. A
+        // request `max-age`/`min-fresh` restriction is not widened by the
+        // response extension, so only serve it when the request did not
+        // tighten freshness and did not ask for max-stale.
+        if request_max_age.is_none()
+            && min_fresh.is_none()
+            && !bare
+            && bound.is_none()
+            && let Some(window) = CacheEntry::stale_while_revalidate_seconds(&entry.headers)
+            && staleness <= window
+        {
+            return CacheDecision::StaleWhileRevalidate;
+        }
+    }
+    CacheDecision::Revalidate
 }
 
 /// Current Unix time helper (system-dependent, never fails hard).
@@ -1702,6 +2243,313 @@ mod tests {
         assert_eq!(entry.freshness_lifetime_secs, 300);
         assert_eq!(entry.stored_at_unix, 2000);
         assert_eq!(entry.age_secs, 7);
+        Ok(())
+    }
+
+    fn partial_entry(
+        uri: &str,
+        range_header: &str,
+        body: &[u8],
+        etag: &str,
+        headers: &[(&str, &str)],
+    ) -> TestResult<CacheEntry> {
+        let mut response_headers = headers_with(headers)?;
+        response_headers.append_str("content-range", range_header)?;
+        response_headers.append_str("etag", etag)?;
+        let stored_at = 1000;
+        Ok(CacheEntry {
+            status: 206,
+            freshness_lifetime_secs: freshness_lifetime(&response_headers, 206, stored_at),
+            headers: response_headers,
+            body: body.to_vec(),
+            stored_at_unix: stored_at,
+            method: "GET".to_owned(),
+            uri: uri.to_owned(),
+            vary_key: Vec::new(),
+            date_unix: None,
+            age_secs: 0,
+        })
+    }
+
+    #[test]
+    fn partial_storability_requires_bytes_content_range_and_identity() -> TestResult<()> {
+        let headers = headers_with(&[
+            ("cache-control", "max-age=300"),
+            ("content-range", "bytes 0-4/10"),
+        ])?;
+        assert!(is_partial_storable("GET", 206, None, &headers));
+        // A 206 without Content-Range is not understood and must not be stored.
+        let bare = headers_with(&[("cache-control", "max-age=300")])?;
+        assert!(!is_partial_storable("GET", 206, None, &bare));
+        assert!(!is_storable(
+            "GET",
+            206,
+            None,
+            &headers_with(&[("cache-control", "max-age=500")])?
+        ));
+        // is_storable covers complete responses; 206 uses partial storage.
+        assert!(!is_storable("GET", 206, None, &headers));
+        // Unknown complete length and non-byte units cannot be combined.
+        for bad in [
+            "bytes 0-4/*",
+            "items 0-4/10",
+            "bytes 5-1/10",
+            "bytes 0-10/10",
+            "bytes */10",
+        ] {
+            let h = headers_with(&[("content-range", bad)])?;
+            assert!(!is_partial_storable("GET", 206, None, &h), "{bad}");
+        }
+        let encoded = headers_with(&[
+            ("content-range", "bytes 0-4/10"),
+            ("content-encoding", "gzip"),
+        ])?;
+        assert!(!is_partial_storable("GET", 206, None, &encoded));
+        assert!(!is_partial_storable("GET", 206, Some("no-store"), &headers));
+        assert!(!is_partial_storable("HEAD", 206, None, &headers));
+        Ok(())
+    }
+
+    #[test]
+    fn partial_lookup_serves_covered_ranges_without_full_replay() -> TestResult<()> {
+        let pa = partition()?;
+        let uri = "https://example.com/video";
+        let mut cache = HttpCache::default();
+        let e = partial_entry(
+            uri,
+            "bytes 0-4/10",
+            b"Hello",
+            "\"v1\"",
+            &[("cache-control", "max-age=300")],
+        )?;
+        assert!(cache.store_partial(&pa, e).is_none());
+        assert_eq!(cache.partial_count(), 1);
+        // A complete-response lookup must not replay a partial body as 200.
+        let empty = Headers::new();
+        assert_eq!(
+            cache.lookup(&pa, "GET", uri, &empty, 1001).0,
+            CacheDecision::Miss
+        );
+        let (decision, view) = cache.partial_lookup(&pa, "GET", uri, &empty, 1001);
+        assert_eq!(decision, CacheDecision::Fresh);
+        let view = view.ok_or("partial view")?;
+        assert_eq!(view.complete_length, 10);
+        assert_eq!(view.meta.status, 206);
+        let sub = ByteRange::new(2, 4).ok_or("range")?;
+        assert!(view.covers(sub));
+        assert_eq!(view.slice(sub).as_deref(), Some(b"llo".as_slice()));
+        assert!(!view.covers(ByteRange::new(5, 6).ok_or("range")?));
+        // Past freshness lifetime the partial lookup reports revalidation.
+        let (stale, _) = cache.partial_lookup(&pa, "GET", uri, &empty, 2000);
+        assert_eq!(stale, CacheDecision::Revalidate);
+        Ok(())
+    }
+
+    #[test]
+    fn adjacent_partials_combine_into_complete_response() -> TestResult<()> {
+        let pa = partition()?;
+        let uri = "https://example.com/combine";
+        let mut cache = HttpCache::default();
+        let first = partial_entry(
+            uri,
+            "bytes 0-4/10",
+            b"Hello",
+            "\"v1\"",
+            &[
+                ("cache-control", "max-age=300"),
+                ("content-type", "text/plain"),
+                ("content-length", "5"),
+            ],
+        )?;
+        assert!(cache.store_partial(&pa, first).is_none());
+        let second = partial_entry(
+            uri,
+            "bytes 5-9/10",
+            b"World",
+            "\"v1\"",
+            &[
+                ("cache-control", "max-age=120"),
+                ("x-latest", "yes"),
+                ("content-length", "5"),
+            ],
+        )?;
+        let completed = cache
+            .store_partial(&pa, second)
+            .ok_or("combined to complete")?;
+        assert_eq!(completed.status, 200);
+        assert_eq!(completed.body, b"HelloWorld");
+        assert_eq!(completed.freshness_lifetime_secs, 120);
+        assert_eq!(
+            completed
+                .headers
+                .get("content-length")
+                .and_then(|v| v.as_str()),
+            Some("10")
+        );
+        assert!(completed.headers.get("content-range").is_none());
+        assert_eq!(
+            completed.headers.get("x-latest").and_then(|v| v.as_str()),
+            Some("yes")
+        );
+        assert_eq!(
+            completed
+                .headers
+                .get("content-type")
+                .and_then(|v| v.as_str()),
+            Some("text/plain")
+        );
+        assert_eq!(cache.partial_count(), 0);
+        let (decision, found) = cache.lookup(&pa, "GET", uri, &Headers::new(), 1001);
+        assert_eq!(decision, CacheDecision::Fresh);
+        assert_eq!(
+            found.map(|e| e.body.as_slice()),
+            Some(b"HelloWorld".as_slice())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn partial_combining_requires_same_strong_validator_and_valid_body() -> TestResult<()> {
+        let pa = partition()?;
+        let uri = "https://example.com/validator";
+        let mut cache = HttpCache::default();
+        // Weak ETag cannot combine with a later partial.
+        let weak_a = partial_entry(
+            uri,
+            "bytes 0-4/10",
+            b"Hello",
+            "W/\"v1\"",
+            &[("cache-control", "max-age=300")],
+        )?;
+        assert!(cache.store_partial(&pa, weak_a).is_none());
+        let weak_b = partial_entry(
+            uri,
+            "bytes 5-9/10",
+            b"World",
+            "W/\"v1\"",
+            &[("cache-control", "max-age=300")],
+        )?;
+        assert!(
+            cache.store_partial(&pa, weak_b).is_none(),
+            "weak validators must not combine"
+        );
+        let (_, view) = cache.partial_lookup(&pa, "GET", uri, &Headers::new(), 1001);
+        assert!(
+            !view
+                .ok_or("view")?
+                .covers(ByteRange::new(0, 4).ok_or("range")?),
+            "second weak partial replaces the first as the newer response"
+        );
+
+        // Different strong validators never combine and supersede older partials.
+        let mut cache = HttpCache::default();
+        let v1 = partial_entry(
+            uri,
+            "bytes 0-4/10",
+            b"Hello",
+            "\"v1\"",
+            &[("cache-control", "max-age=300")],
+        )?;
+        assert!(cache.store_partial(&pa, v1).is_none());
+        let v2 = partial_entry(
+            uri,
+            "bytes 5-9/10",
+            b"Other",
+            "\"v2\"",
+            &[("cache-control", "max-age=300")],
+        )?;
+        assert!(cache.store_partial(&pa, v2).is_none());
+        let (_, view) = cache.partial_lookup(&pa, "GET", uri, &Headers::new(), 1001);
+        let view = view.ok_or("view")?;
+        assert!(view.covers(ByteRange::new(5, 9).ok_or("range")?));
+        assert!(!view.covers(ByteRange::new(0, 4).ok_or("range")?));
+
+        // Invalid range responses (body length mismatch, invalid range, coded)
+        // are refused rather than stored.
+        let mut cache = HttpCache::default();
+        let wrong_len = partial_entry(
+            uri,
+            "bytes 0-4/10",
+            b"Hi",
+            "\"v1\"",
+            &[("cache-control", "max-age=300")],
+        )?;
+        assert!(cache.store_partial(&pa, wrong_len).is_none());
+        assert_eq!(cache.partial_count(), 0);
+        let invalid_range = partial_entry(
+            uri,
+            "bytes 6-4/10",
+            b"Hi",
+            "\"v1\"",
+            &[("cache-control", "max-age=300")],
+        )?;
+        assert!(cache.store_partial(&pa, invalid_range).is_none());
+        let unknown_len = partial_entry(
+            uri,
+            "bytes 0-4/*",
+            b"Hello",
+            "\"v1\"",
+            &[("cache-control", "max-age=300")],
+        )?;
+        assert!(cache.store_partial(&pa, unknown_len).is_none());
+        let coded = partial_entry(
+            uri,
+            "bytes 0-4/10",
+            b"Hello",
+            "\"v1\"",
+            &[
+                ("cache-control", "max-age=300"),
+                ("content-encoding", "gzip"),
+            ],
+        )?;
+        assert!(cache.store_partial(&pa, coded).is_none());
+        assert!(cache.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn overlapping_partials_prefer_new_bytes_and_strong_last_modified_combines() -> TestResult<()> {
+        let pa = partition()?;
+        let uri = "https://example.com/overlap";
+        let mut cache = HttpCache::default();
+        let date = "Sun, 06 Nov 1994 08:49:37 GMT";
+        let lm = "Sun, 06 Nov 1994 08:49:30 GMT";
+        let mut first = partial_entry(
+            uri,
+            "bytes 0-4/10",
+            b"Hello",
+            "",
+            &[
+                ("cache-control", "max-age=300"),
+                ("last-modified", lm),
+                ("date", date),
+            ],
+        )?;
+        // No ETag header should be present; remove the empty ETag added by helper.
+        remove_header(&mut first.headers, "etag");
+        assert_eq!(
+            strong_validator(&first.headers),
+            Some(StrongValidator::LastModified(784_111_770))
+        );
+        assert!(cache.store_partial(&pa, first).is_none());
+        let mut second = partial_entry(
+            uri,
+            "bytes 3-7/10",
+            b"loWor",
+            "",
+            &[
+                ("cache-control", "max-age=300"),
+                ("last-modified", lm),
+                ("date", date),
+            ],
+        )?;
+        remove_header(&mut second.headers, "etag");
+        assert!(cache.store_partial(&pa, second).is_none());
+        let (_, view) = cache.partial_lookup(&pa, "GET", uri, &Headers::new(), 1001);
+        let view = view.ok_or("view")?;
+        assert_eq!(view.segments.len(), 1);
+        assert_eq!(view.segments[0].0, ByteRange::new(0, 7).ok_or("range")?);
+        assert_eq!(&view.segments[0].1, b"HelloWor");
         Ok(())
     }
 }

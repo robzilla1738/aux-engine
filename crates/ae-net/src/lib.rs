@@ -79,6 +79,7 @@ pub mod partition;
 pub mod proxy;
 pub mod qpack_dyn;
 pub mod quic;
+pub mod range;
 pub mod realtime;
 pub mod reputation;
 pub mod security;

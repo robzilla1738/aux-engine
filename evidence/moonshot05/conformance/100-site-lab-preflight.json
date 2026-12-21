@@ -1,0 +1,123 @@
+{
+  "blockers": [
+    {
+      "code": "chrome-launch-failed",
+      "detail": "exit=-6 signal=SIGABRT output_present=False"
+    },
+    {
+      "code": "network-unreachable",
+      "detail": "no corpus host resolved and accepted TCP/443"
+    }
+  ],
+  "generator": "tools/conformance/run_100_site_lab.py",
+  "label": "moonshot05-conformance-preflight",
+  "live_lab": null,
+  "preflight": {
+    "aux": {
+      "binary": "target/debug/ae-shell-headless",
+      "exists": true,
+      "local_fixture_smoke": {
+        "exit": 0,
+        "ok": true,
+        "output_bytes": 43522,
+        "output_present": true,
+        "signal": null,
+        "timed_out": false
+      },
+      "sha256": "3e8ceffd0a63d030bb22cf032ee56832e0a8cbad2b81aa360beb2c66d61d016e",
+      "source": "target"
+    },
+    "baseline_last_measured": {
+      "chrome_version": "160.0.8195.7",
+      "engine_sha": "63f3e5bc8283b8e5c60413a01ddf710440bf290f",
+      "evidence": "evidence/compat-lab/moonshot02-rc2-100-2026-12-17.json",
+      "generated_at": "2026-12-17T11:31:00.947Z",
+      "metrics": {
+        "chromeNetworkAvailable": 87,
+        "crashes": 0,
+        "meaningfulRendersDesktop": 80,
+        "meaningfulRendersNarrow": 81,
+        "priorityMeaningfulDesktop": 16,
+        "priorityRecognizableDesktop": 13,
+        "recognizablyCorrectDesktop": 68,
+        "recognizablyCorrectNarrow": 66,
+        "timeouts": 1,
+        "totalSites": 100
+      },
+      "run_label": "moonshot02-rc2-100",
+      "sha256": "40833d1a28fbb583f8859a7462edf6adc99f98966315e4bf4bf31ae816ace08c"
+    },
+    "blockers": [
+      {
+        "code": "chrome-launch-failed",
+        "detail": "exit=-6 signal=SIGABRT output_present=False"
+      },
+      {
+        "code": "network-unreachable",
+        "detail": "no corpus host resolved and accepted TCP/443"
+      }
+    ],
+    "chrome": {
+      "binary": ".corpora/oracles/chrome-for-testing/160.0.8195.7/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+      "binary_present": true,
+      "launch": {
+        "exit": -6,
+        "ok": false,
+        "output_present": false,
+        "signal": "SIGABRT",
+        "stderr_tail": "",
+        "timed_out": false
+      },
+      "matches_pin": true,
+      "sha256": "999bb5a35f825e78aee5226543fb85c8123e279ec055af11d4c3c41a855939d3",
+      "verification": "run",
+      "version_output": "Google Chrome for Testing 160.0.8195.7"
+    },
+    "corpus": {
+      "exists": true,
+      "path": "evidence/compat-lab/corpus-100.json",
+      "sha256": "3ab368cdc8c0838b61d552f54d3b0c0ec724b5a2e47aad1253ae6a64ac4cb47a",
+      "total_sites": 100,
+      "version": "2026-12-15"
+    },
+    "network": {
+      "hosts_checked": [
+        {
+          "dns_ok": false,
+          "error": "dns:gaierror:nodename nor servname provided, or not known",
+          "host": "withaux.com",
+          "tcp_443_ok": false
+        },
+        {
+          "dns_ok": false,
+          "error": "dns:gaierror:nodename nor servname provided, or not known",
+          "host": "google.com",
+          "tcp_443_ok": false
+        },
+        {
+          "dns_ok": false,
+          "error": "dns:gaierror:nodename nor servname provided, or not known",
+          "host": "wikipedia.org",
+          "tcp_443_ok": false
+        }
+      ],
+      "ok": false,
+      "reason": "no corpus host resolved and accepted TCP/443"
+    },
+    "node": {
+      "exists": true,
+      "live_lab_present": true,
+      "path": "<external>/node",
+      "version": "v25.6.1"
+    },
+    "ok": false,
+    "pins": {
+      "chrome_version": "160.0.8195.7",
+      "exists": true,
+      "path": "corpus-pins.toml",
+      "sha256": "fe34a8883b8f720e9c1caadee3c4a7632ba7d83f178136d398dbe61df31fe363"
+    }
+  },
+  "schema": "aux-engine/conformance/100-site-lab-receipt/1",
+  "status": "blocked"
+}

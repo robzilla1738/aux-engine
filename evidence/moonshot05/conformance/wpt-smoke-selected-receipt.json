@@ -1,0 +1,7025 @@
+{
+  "corpus": {
+    "classifier": "wpt-manifest",
+    "denominator": {
+      "classification_errors": [],
+      "classifier": "wpt-manifest",
+      "corpus_revision": "791182be1d23ddd7e5d05b14d07fd53fe6c76c7f",
+      "corpus_root": "<external>/wpt",
+      "exclusion_notes": [
+        {
+          "directory": "attribution-reporting",
+          "reason": "Vendor-specific ad-tech proposal outside standard web platform."
+        },
+        {
+          "directory": "fledge",
+          "reason": "Vendor-specific Protected Audience ad-tech proposal outside standard web platform."
+        },
+        {
+          "directory": "topics",
+          "reason": "Vendor-specific ad-tech proposal outside standard web platform."
+        },
+        {
+          "directory": "websql",
+          "reason": "Deprecated and removed from all modern web standards."
+        }
+      ],
+      "exclusions": {
+        "excluded_by_type": {},
+        "excluded_directories": [
+          "attribution-reporting",
+          "fledge",
+          "topics",
+          "websql"
+        ],
+        "excluded_items": 0,
+        "manifest_sha256": "2c1c9f9acf72a178ee57df9da9e416d88fe154cdef8f2bb8073d2889a34677a9"
+      },
+      "included": {
+        "by_type": {
+          "aamtest": 301,
+          "crashtest": 2203,
+          "manual": 3047,
+          "print-reftest": 460,
+          "reftest": 29930,
+          "test262": 53891,
+          "testharness": 41026,
+          "visual": 2714,
+          "wdspec": 703
+        },
+        "directories": [
+          "FileAPI",
+          "IndexedDB",
+          "WebCryptoAPI",
+          "accelerometer",
+          "accessibility",
+          "accname",
+          "acid",
+          "ai",
+          "ambient-light",
+          "animation-worklet",
+          "annotation-model",
+          "annotation-protocol",
+          "annotation-vocab",
+          "apng",
+          "appmanifest",
+          "aria",
+          "audio-output",
+          "audio-session",
+          "autoplay-policy-detection",
+          "avif",
+          "background-fetch",
+          "background-sync",
+          "badging",
+          "battery-status",
+          "beacon",
+          "bluetooth",
+          "captured-mouse-events",
+          "clear-site-data",
+          "client-hints",
+          "clipboard-apis",
+          "close-watcher",
+          "compat",
+          "compression",
+          "compute-pressure",
+          "connection-allowlist",
+          "console",
+          "contacts",
+          "container-timing",
+          "content-dpr",
+          "content-index",
+          "content-security-policy",
+          "contenteditable",
+          "cookies",
+          "cookiestore",
+          "core-aam",
+          "cors",
+          "cpu-performance",
+          "credential-management",
+          "css",
+          "cssom",
+          "custom-elements",
+          "delegated-ink",
+          "density-size-correction",
+          "deprecation-reporting",
+          "device-bound-session-credentials",
+          "device-memory",
+          "device-posture",
+          "digital-credentials",
+          "direct-sockets",
+          "document-picture-in-picture",
+          "document-policy",
+          "dom",
+          "domparsing",
+          "domxpath",
+          "dpub-aam",
+          "dpub-aria",
+          "ecmascript",
+          "editing",
+          "element-timing",
+          "encoding",
+          "encoding-detection",
+          "encrypted-media",
+          "entries-api",
+          "event-timing",
+          "eventsource",
+          "eyedropper",
+          "fedcm",
+          "fenced-frame",
+          "fetch",
+          "file-system-access",
+          "focus",
+          "font-access",
+          "forced-colors-mode",
+          "fs",
+          "fullscreen",
+          "gamepad",
+          "generic-sensor",
+          "geolocation",
+          "geolocation-sensor",
+          "gif",
+          "gpc",
+          "graphics-aam",
+          "graphics-aria",
+          "gyroscope",
+          "hr-time",
+          "hsts",
+          "html",
+          "html-aam",
+          "html-longdesc",
+          "html-media-capture",
+          "html-ruby-extensions",
+          "https-upgrades",
+          "idle-detection",
+          "imagebitmap-renderingcontext",
+          "import-maps",
+          "inert",
+          "infrastructure",
+          "input-device-capabilities",
+          "input-events",
+          "installedapp",
+          "intersection-observer",
+          "intervention-reporting",
+          "is-input-pending",
+          "jpegxl",
+          "js",
+          "js-self-profiling",
+          "keyboard-lock",
+          "keyboard-map",
+          "largest-contentful-paint",
+          "layout-instability",
+          "loading",
+          "long-animation-frame",
+          "longtask-timing",
+          "magnetometer",
+          "managed",
+          "mathml",
+          "mathml-aam",
+          "measure-memory",
+          "media-capabilities",
+          "media-playback-quality",
+          "media-source",
+          "mediacapture-extensions",
+          "mediacapture-fromelement",
+          "mediacapture-handle",
+          "mediacapture-image",
+          "mediacapture-insertable-streams",
+          "mediacapture-record",
+          "mediacapture-region",
+          "mediacapture-streams",
+          "mediasession",
+          "merchant-validation",
+          "mimesniff",
+          "mixed-content",
+          "mst-content-hint",
+          "nav-tracking-mitigations",
+          "navigation-api",
+          "navigation-timing",
+          "netinfo",
+          "network-error-logging",
+          "notifications",
+          "old-tests",
+          "orientation-event",
+          "orientation-sensor",
+          "page-lifecycle",
+          "page-visibility",
+          "paint-timing",
+          "payment-method-basic-card",
+          "payment-method-id",
+          "payment-method-manifest",
+          "payment-request",
+          "performance-timeline",
+          "periodic-background-sync",
+          "permissions",
+          "permissions-policy",
+          "permissions-request",
+          "permissions-revoke",
+          "picture-in-picture",
+          "png",
+          "pointerevents",
+          "pointerlock",
+          "preload",
+          "presentation-api",
+          "print",
+          "private-click-measurement",
+          "proximity",
+          "push-api",
+          "quirks",
+          "referrer-policy",
+          "remote-playback",
+          "reporting",
+          "requestidlecallback",
+          "resize-observer",
+          "resource-timing",
+          "sanitizer-api",
+          "savedata",
+          "scheduler",
+          "screen-capture",
+          "screen-details",
+          "screen-orientation",
+          "screen-wake-lock",
+          "scroll-animations",
+          "scroll-performance-timing",
+          "scroll-to-text-fragment",
+          "secure-contexts",
+          "secure-payment-confirmation",
+          "selection",
+          "serial",
+          "server-timing",
+          "service-workers",
+          "shadow-dom",
+          "shape-detection",
+          "signed-exchange",
+          "soft-navigation-heuristics",
+          "speculation-rules",
+          "speech-api",
+          "storage",
+          "storage-access-api",
+          "streams",
+          "subapps",
+          "subresource-integrity",
+          "svg",
+          "svg-aam",
+          "third_party",
+          "timing-entrytypes-registry",
+          "touch-events",
+          "trust-tokens",
+          "trusted-types",
+          "ua-client-hints",
+          "uievents",
+          "upgrade-insecure-requests",
+          "url",
+          "urlpattern",
+          "user-timing",
+          "vibration",
+          "video-rvfc",
+          "viewport",
+          "viewport-segments",
+          "virtual-keyboard",
+          "visual-viewport",
+          "wai-aria",
+          "wasm",
+          "web-animations",
+          "web-based-payment-handler",
+          "web-bundle",
+          "web-extensions",
+          "web-install",
+          "web-locks",
+          "web-monetization",
+          "web-nfc",
+          "web-otp",
+          "web-share",
+          "webaudio",
+          "webauthn",
+          "webcodecs",
+          "webdriver",
+          "webgl",
+          "webhid",
+          "webidl",
+          "webmcp",
+          "webmessaging",
+          "webmidi",
+          "webnn",
+          "webrtc",
+          "webrtc-encoded-transform",
+          "webrtc-extensions",
+          "webrtc-ice",
+          "webrtc-identity",
+          "webrtc-priority",
+          "webrtc-stats",
+          "webrtc-svc",
+          "websockets",
+          "webstorage",
+          "webtransport",
+          "webusb",
+          "webvtt",
+          "webxr",
+          "window-management",
+          "workers",
+          "worklets",
+          "x-frame-options",
+          "xhr",
+          "xml"
+        ],
+        "test_items": 134275
+      },
+      "items_digest": "9d756a506c9287c57c8b61d71e6f1d2dc9a9bd9ea1ca2ed746c484c828700a95",
+      "missing_exclusion_directories": [
+        "attribution-reporting",
+        "fledge",
+        "topics",
+        "websql"
+      ],
+      "per_directory": {
+        "FileAPI": {
+          "excluded": false,
+          "total": 128,
+          "types": {
+            "crashtest": 2,
+            "manual": 12,
+            "reftest": 1,
+            "testharness": 113
+          }
+        },
+        "IndexedDB": {
+          "excluded": false,
+          "total": 820,
+          "types": {
+            "testharness": 820
+          }
+        },
+        "WebCryptoAPI": {
+          "excluded": false,
+          "total": 340,
+          "types": {
+            "testharness": 340
+          }
+        },
+        "accelerometer": {
+          "excluded": false,
+          "total": 13,
+          "types": {
+            "manual": 1,
+            "testharness": 12
+          }
+        },
+        "accessibility": {
+          "excluded": false,
+          "total": 60,
+          "types": {
+            "crashtest": 59,
+            "testharness": 1
+          }
+        },
+        "accname": {
+          "excluded": false,
+          "total": 181,
+          "types": {
+            "manual": 159,
+            "testharness": 22
+          }
+        },
+        "acid": {
+          "excluded": false,
+          "total": 3,
+          "types": {
+            "reftest": 2,
+            "testharness": 1
+          }
+        },
+        "ai": {
+          "excluded": false,
+          "total": 200,
+          "types": {
+            "crashtest": 1,
+            "testharness": 199
+          }
+        },
+        "ambient-light": {
+          "excluded": false,
+          "total": 10,
+          "types": {
+            "testharness": 10
+          }
+        },
+        "animation-worklet": {
+          "excluded": false,
+          "total": 39,
+          "types": {
+            "reftest": 15,
+            "testharness": 24
+          }
+        },
+        "annotation-model": {
+          "excluded": false,
+          "total": 7,
+          "types": {
+            "manual": 7
+          }
+        },
+        "annotation-protocol": {
+          "excluded": false,
+          "total": 1,
+          "types": {
+            "manual": 1
+          }
+        },
+        "annotation-vocab": {
+          "excluded": false,
+          "total": 6,
+          "types": {
+            "manual": 6
+          }
+        },
+        "apng": {
+          "excluded": false,
+          "total": 2,
+          "types": {
+            "reftest": 1,
+            "testharness": 1
+          }
+        },
+        "appmanifest": {
+          "excluded": false,
+          "total": 60,
+          "types": {
+            "manual": 60
+          }
+        },
+        "aria": {
+          "excluded": false,
+          "total": 2,
+          "types": {
+            "aamtest": 2
+          }
+        },
+        "audio-output": {
+          "excluded": false,
+          "total": 11,
+          "types": {
+            "manual": 1,
+            "testharness": 10
+          }
+        },
+        "audio-session": {
+          "excluded": false,
+          "total": 3,
+          "types": {
+            "testharness": 3
+          }
+        },
+        "autoplay-policy-detection": {
+          "excluded": false,
+          "total": 3,
+          "types": {
+            "testharness": 3
+          }
+        },
+        "avif": {
+          "excluded": false,
+          "total": 2,
+          "types": {
+            "reftest": 2
+          }
+        },
+        "background-fetch": {
+          "excluded": false,
+          "total": 16,
+          "types": {
+            "testharness": 16
+          }
+        },
+        "background-sync": {
+          "excluded": false,
+          "total": 3,
+          "types": {
+            "crashtest": 1,
+            "testharness": 2
+          }
+        },
+        "badging": {
+          "excluded": false,
+          "total": 8,
+          "types": {
+            "testharness": 8
+          }
+        },
+        "battery-status": {
+          "excluded": false,
+          "total": 22,
+          "types": {
+            "manual": 5,
+            "testharness": 17
+          }
+        },
+        "beacon": {
+          "excluded": false,
+          "total": 17,
+          "types": {
+            "testharness": 17
+          }
+        },
+        "bluetooth": {
+          "excluded": false,
+          "total": 158,
+          "types": {
+            "testharness": 158
+          }
+        },
+        "captured-mouse-events": {
+          "excluded": false,
+          "total": 5,
+          "types": {
+            "manual": 1,
+            "testharness": 4
+          }
+        },
+        "clear-site-data": {
+          "excluded": false,
+          "total": 15,
+          "types": {
+            "testharness": 15
+          }
+        },
+        "client-hints": {
+          "excluded": false,
+          "total": 132,
+          "types": {
+            "testharness": 132
+          }
+        },
+        "clipboard-apis": {
+          "excluded": false,
+          "total": 65,
+          "types": {
+            "manual": 3,
+            "testharness": 62
+          }
+        },
+        "close-watcher": {
+          "excluded": false,
+          "total": 70,
+          "types": {
+            "testharness": 70
+          }
+        },
+        "compat": {
+          "excluded": false,
+          "total": 48,
+          "types": {
+            "reftest": 34,
+            "testharness": 14
+          }
+        },
+        "compression": {
+          "excluded": false,
+          "total": 78,
+          "types": {
+            "testharness": 78
+          }
+        },
+        "compute-pressure": {
+          "excluded": false,
+          "total": 45,
+          "types": {
+            "testharness": 45
+          }
+        },
+        "connection-allowlist": {
+          "excluded": false,
+          "total": 91,
+          "types": {
+            "testharness": 91
+          }
+        },
+        "console": {
+          "excluded": false,
+          "total": 20,
+          "types": {
+            "manual": 1,
+            "testharness": 19
+          }
+        },
+        "contacts": {
+          "excluded": false,
+          "total": 1,
+          "types": {
+            "testharness": 1
+          }
+        },
+        "container-timing": {
+          "excluded": false,
+          "total": 51,
+          "types": {
+            "testharness": 51
+          }
+        },
+        "content-dpr": {
+          "excluded": false,
+          "total": 6,
+          "types": {
+            "reftest": 5,
+            "testharness": 1
+          }
+        },
+        "content-index": {
+          "excluded": false,
+          "total": 5,
+          "types": {
+            "testharness": 5
+          }
+        },
+        "content-security-policy": {
+          "excluded": false,
+          "total": 980,
+          "types": {
+            "reftest": 8,
+            "testharness": 972
+          }
+        },
+        "contenteditable": {
+          "excluded": false,
+          "total": 6,
+          "types": {
+            "crashtest": 1,
+            "reftest": 1,
+            "testharness": 4
+          }
+        },
+        "cookies": {
+          "excluded": false,
+          "total": 89,
+          "types": {
+            "testharness": 89
+          }
+        },
+        "cookiestore": {
+          "excluded": false,
+          "total": 76,
+          "types": {
+            "testharness": 76
+          }
+        },
+        "core-aam": {
+          "excluded": false,
+          "total": 361,
+          "types": {
+            "aamtest": 182,
+            "manual": 178,
+            "testharness": 1
+          }
+        },
+        "cors": {
+          "excluded": false,
+          "total": 27,
+          "types": {
+            "testharness": 27
+          }
+        },
+        "cpu-performance": {
+          "excluded": false,
+          "total": 1,
+          "types": {
+            "testharness": 1
+          }
+        },
+        "credential-management": {
+          "excluded": false,
+          "total": 16,
+          "types": {
+            "testharness": 16
+          }
+        },
+        "css": {
+          "excluded": false,
+          "total": 40494,
+          "types": {
+            "crashtest": 1265,
+            "manual": 1150,
+            "print-reftest": 420,
+            "reftest": 26539,
+            "testharness": 8410,
+            "visual": 2710
+          }
+        },
+        "cssom": {
+          "excluded": false,
+          "total": 2,
+          "types": {
+            "crashtest": 2
+          }
+        },
+        "custom-elements": {
+          "excluded": false,
+          "total": 235,
+          "types": {
+            "crashtest": 9,
+            "print-reftest": 2,
+            "reftest": 2,
+            "testharness": 222
+          }
+        },
+        "delegated-ink": {
+          "excluded": false,
+          "total": 5,
+          "types": {
+            "testharness": 5
+          }
+        },
+        "density-size-correction": {
+          "excluded": false,
+          "total": 22,
+          "types": {
+            "reftest": 20,
+            "testharness": 2
+          }
+        },
+        "deprecation-reporting": {
+          "excluded": false,
+          "total": 2,
+          "types": {
+            "testharness": 2
+          }
+        },
+        "device-bound-session-credentials": {
+          "excluded": false,
+          "total": 34,
+          "types": {
+            "testharness": 34
+          }
+        },
+        "device-memory": {
+          "excluded": false,
+          "total": 4,
+          "types": {
+            "testharness": 4
+          }
+        },
+        "device-posture": {
+          "excluded": false,
+          "total": 5,
+          "types": {
+            "testharness": 5
+          }
+        },
+        "digital-credentials": {
+          "excluded": false,
+          "total": 35,
+          "types": {
+            "testharness": 35
+          }
+        },
+        "direct-sockets": {
+          "excluded": false,
+          "total": 5,
+          "types": {
+            "testharness": 5
+          }
+        },
+        "document-picture-in-picture": {
+          "excluded": false,
+          "total": 24,
+          "types": {
+            "manual": 2,
+            "testharness": 22
+          }
+        },
+        "document-policy": {
+          "excluded": false,
+          "total": 10,
+          "types": {
+            "testharness": 10
+          }
+        },
+        "dom": {
+          "excluded": false,
+          "total": 871,
+          "types": {
+            "crashtest": 49,
+            "reftest": 5,
+            "testharness": 817
+          }
+        },
+        "domparsing": {
+          "excluded": false,
+          "total": 101,
+          "types": {
+            "crashtest": 3,
+            "testharness": 98
+          }
+        },
+        "domxpath": {
+          "excluded": false,
+          "total": 37,
+          "types": {
+            "crashtest": 2,
+            "testharness": 35
+          }
+        },
+        "dpub-aam": {
+          "excluded": false,
+          "total": 40,
+          "types": {
+            "manual": 39,
+            "testharness": 1
+          }
+        },
+        "dpub-aria": {
+          "excluded": false,
+          "total": 1,
+          "types": {
+            "manual": 1
+          }
+        },
+        "ecmascript": {
+          "excluded": false,
+          "total": 2,
+          "types": {
+            "testharness": 2
+          }
+        },
+        "editing": {
+          "excluded": false,
+          "total": 904,
+          "types": {
+            "crashtest": 157,
+            "manual": 9,
+            "reftest": 2,
+            "testharness": 736
+          }
+        },
+        "element-timing": {
+          "excluded": false,
+          "total": 53,
+          "types": {
+            "testharness": 53
+          }
+        },
+        "encoding": {
+          "excluded": false,
+          "total": 1349,
+          "types": {
+            "crashtest": 2,
+            "reftest": 4,
+            "testharness": 1343
+          }
+        },
+        "encoding-detection": {
+          "excluded": false,
+          "total": 75,
+          "types": {
+            "testharness": 75
+          }
+        },
+        "encrypted-media": {
+          "excluded": false,
+          "total": 100,
+          "types": {
+            "testharness": 100
+          }
+        },
+        "entries-api": {
+          "excluded": false,
+          "total": 21,
+          "types": {
+            "manual": 15,
+            "testharness": 6
+          }
+        },
+        "event-timing": {
+          "excluded": false,
+          "total": 78,
+          "types": {
+            "manual": 1,
+            "testharness": 77
+          }
+        },
+        "eventsource": {
+          "excluded": false,
+          "total": 109,
+          "types": {
+            "testharness": 109
+          }
+        },
+        "eyedropper": {
+          "excluded": false,
+          "total": 2,
+          "types": {
+            "testharness": 2
+          }
+        },
+        "fedcm": {
+          "excluded": false,
+          "total": 82,
+          "types": {
+            "testharness": 82
+          }
+        },
+        "fenced-frame": {
+          "excluded": false,
+          "total": 9,
+          "types": {
+            "testharness": 9
+          }
+        },
+        "fetch": {
+          "excluded": false,
+          "total": 969,
+          "types": {
+            "crashtest": 4,
+            "reftest": 11,
+            "testharness": 954
+          }
+        },
+        "file-system-access": {
+          "excluded": false,
+          "total": 39,
+          "types": {
+            "manual": 29,
+            "testharness": 10
+          }
+        },
+        "focus": {
+          "excluded": false,
+          "total": 43,
+          "types": {
+            "crashtest": 2,
+            "reftest": 2,
+            "testharness": 39
+          }
+        },
+        "font-access": {
+          "excluded": false,
+          "total": 12,
+          "types": {
+            "testharness": 12
+          }
+        },
+        "forced-colors-mode": {
+          "excluded": false,
+          "total": 64,
+          "types": {
+            "reftest": 49,
+            "testharness": 15
+          }
+        },
+        "fs": {
+          "excluded": false,
+          "total": 103,
+          "types": {
+            "testharness": 103
+          }
+        },
+        "fullscreen": {
+          "excluded": false,
+          "total": 103,
+          "types": {
+            "crashtest": 6,
+            "reftest": 6,
+            "testharness": 91
+          }
+        },
+        "gamepad": {
+          "excluded": false,
+          "total": 13,
+          "types": {
+            "manual": 7,
+            "testharness": 6
+          }
+        },
+        "generic-sensor": {
+          "excluded": false,
+          "total": 3,
+          "types": {
+            "testharness": 3
+          }
+        },
+        "geolocation": {
+          "excluded": false,
+          "total": 24,
+          "types": {
+            "testharness": 24
+          }
+        },
+        "geolocation-sensor": {
+          "excluded": false,
+          "total": 1,
+          "types": {
+            "testharness": 1
+          }
+        },
+        "gif": {
+          "excluded": false,
+          "total": 1,
+          "types": {
+            "reftest": 1
+          }
+        },
+        "gpc": {
+          "excluded": false,
+          "total": 7,
+          "types": {
+            "testharness": 7
+          }
+        },
+        "graphics-aam": {
+          "excluded": false,
+          "total": 6,
+          "types": {
+            "manual": 6
+          }
+        },
+        "graphics-aria": {
+          "excluded": false,
+          "total": 1,
+          "types": {
+            "testharness": 1
+          }
+        },
+        "gyroscope": {
+          "excluded": false,
+          "total": 10,
+          "types": {
+            "testharness": 10
+          }
+        },
+        "hr-time": {
+          "excluded": false,
+          "total": 23,
+          "types": {
+            "manual": 1,
+            "testharness": 22
+          }
+        },
+        "hsts": {
+          "excluded": false,
+          "total": 1,
+          "types": {
+            "testharness": 1
+          }
+        },
+        "html": {
+          "excluded": false,
+          "total": 11437,
+          "types": {
+            "crashtest": 220,
+            "manual": 358,
+            "print-reftest": 17,
+            "reftest": 1559,
+            "testharness": 9283
+          }
+        },
+        "html-aam": {
+          "excluded": false,
+          "total": 150,
+          "types": {
+            "aamtest": 113,
+            "testharness": 37
+          }
+        },
+        "html-longdesc": {
+          "excluded": false,
+          "total": 23,
+          "types": {
+            "manual": 23
+          }
+        },
+        "html-media-capture": {
+          "excluded": false,
+          "total": 15,
+          "types": {
+            "manual": 13,
+            "testharness": 2
+          }
+        },
+        "html-ruby-extensions": {
+          "excluded": false,
+          "total": 84,
+          "types": {
+            "reftest": 84
+          }
+        },
+        "https-upgrades": {
+          "excluded": false,
+          "total": 6,
+          "types": {
+            "testharness": 6
+          }
+        },
+        "idle-detection": {
+          "excluded": false,
+          "total": 12,
+          "types": {
+            "testharness": 12
+          }
+        },
+        "imagebitmap-renderingcontext": {
+          "excluded": false,
+          "total": 14,
+          "types": {
+            "testharness": 14
+          }
+        },
+        "import-maps": {
+          "excluded": false,
+          "total": 59,
+          "types": {
+            "testharness": 59
+          }
+        },
+        "inert": {
+          "excluded": false,
+          "total": 29,
+          "types": {
+            "testharness": 29
+          }
+        },
+        "infrastructure": {
+          "excluded": false,
+          "total": 220,
+          "types": {
+            "crashtest": 4,
+            "print-reftest": 8,
+            "reftest": 53,
+            "test262": 20,
+            "testharness": 134,
+            "wdspec": 1
+          }
+        },
+        "input-device-capabilities": {
+          "excluded": false,
+          "total": 3,
+          "types": {
+            "testharness": 3
+          }
+        },
+        "input-events": {
+          "excluded": false,
+          "total": 35,
+          "types": {
+            "crashtest": 1,
+            "testharness": 34
+          }
+        },
+        "installedapp": {
+          "excluded": false,
+          "total": 2,
+          "types": {
+            "testharness": 2
+          }
+        },
+        "intersection-observer": {
+          "excluded": false,
+          "total": 168,
+          "types": {
+            "crashtest": 3,
+            "reftest": 1,
+            "testharness": 164
+          }
+        },
+        "intervention-reporting": {
+          "excluded": false,
+          "total": 2,
+          "types": {
+            "testharness": 2
+          }
+        },
+        "is-input-pending": {
+          "excluded": false,
+          "total": 12,
+          "types": {
+            "testharness": 12
+          }
+        },
+        "jpegxl": {
+          "excluded": false,
+          "total": 68,
+          "types": {
+            "crashtest": 2,
+            "reftest": 51,
+            "testharness": 12,
+            "visual": 3
+          }
+        },
+        "js": {
+          "excluded": false,
+          "total": 35,
+          "types": {
+            "testharness": 35
+          }
+        },
+        "js-self-profiling": {
+          "excluded": false,
+          "total": 28,
+          "types": {
+            "testharness": 28
+          }
+        },
+        "keyboard-lock": {
+          "excluded": false,
+          "total": 7,
+          "types": {
+            "testharness": 7
+          }
+        },
+        "keyboard-map": {
+          "excluded": false,
+          "total": 8,
+          "types": {
+            "testharness": 8
+          }
+        },
+        "largest-contentful-paint": {
+          "excluded": false,
+          "total": 75,
+          "types": {
+            "testharness": 75
+          }
+        },
+        "layout-instability": {
+          "excluded": false,
+          "total": 83,
+          "types": {
+            "testharness": 83
+          }
+        },
+        "loading": {
+          "excluded": false,
+          "total": 53,
+          "types": {
+            "testharness": 53
+          }
+        },
+        "long-animation-frame": {
+          "excluded": false,
+          "total": 55,
+          "types": {
+            "testharness": 55
+          }
+        },
+        "longtask-timing": {
+          "excluded": false,
+          "total": 22,
+          "types": {
+            "testharness": 22
+          }
+        },
+        "magnetometer": {
+          "excluded": false,
+          "total": 10,
+          "types": {
+            "testharness": 10
+          }
+        },
+        "managed": {
+          "excluded": false,
+          "total": 2,
+          "types": {
+            "testharness": 2
+          }
+        },
+        "mathml": {
+          "excluded": false,
+          "total": 635,
+          "types": {
+            "crashtest": 126,
+            "reftest": 285,
+            "testharness": 224
+          }
+        },
+        "mathml-aam": {
+          "excluded": false,
+          "total": 4,
+          "types": {
+            "aamtest": 4
+          }
+        },
+        "measure-memory": {
+          "excluded": false,
+          "total": 16,
+          "types": {
+            "testharness": 16
+          }
+        },
+        "media-capabilities": {
+          "excluded": false,
+          "total": 12,
+          "types": {
+            "testharness": 12
+          }
+        },
+        "media-playback-quality": {
+          "excluded": false,
+          "total": 1,
+          "types": {
+            "testharness": 1
+          }
+        },
+        "media-source": {
+          "excluded": false,
+          "total": 99,
+          "types": {
+            "reftest": 1,
+            "testharness": 98
+          }
+        },
+        "mediacapture-extensions": {
+          "excluded": false,
+          "total": 13,
+          "types": {
+            "testharness": 13
+          }
+        },
+        "mediacapture-fromelement": {
+          "excluded": false,
+          "total": 12,
+          "types": {
+            "testharness": 12
+          }
+        },
+        "mediacapture-handle": {
+          "excluded": false,
+          "total": 1,
+          "types": {
+            "testharness": 1
+          }
+        },
+        "mediacapture-image": {
+          "excluded": false,
+          "total": 24,
+          "types": {
+            "crashtest": 1,
+            "testharness": 23
+          }
+        },
+        "mediacapture-insertable-streams": {
+          "excluded": false,
+          "total": 20,
+          "types": {
+            "testharness": 20
+          }
+        },
+        "mediacapture-record": {
+          "excluded": false,
+          "total": 120,
+          "types": {
+            "testharness": 120
+          }
+        },
+        "mediacapture-region": {
+          "excluded": false,
+          "total": 1,
+          "types": {
+            "testharness": 1
+          }
+        },
+        "mediacapture-streams": {
+          "excluded": false,
+          "total": 62,
+          "types": {
+            "crashtest": 1,
+            "manual": 1,
+            "testharness": 60
+          }
+        },
+        "mediasession": {
+          "excluded": false,
+          "total": 9,
+          "types": {
+            "testharness": 9
+          }
+        },
+        "merchant-validation": {
+          "excluded": false,
+          "total": 4,
+          "types": {
+            "testharness": 4
+          }
+        },
+        "mimesniff": {
+          "excluded": false,
+          "total": 7,
+          "types": {
+            "testharness": 7
+          }
+        },
+        "mixed-content": {
+          "excluded": false,
+          "total": 389,
+          "types": {
+            "testharness": 389
+          }
+        },
+        "mst-content-hint": {
+          "excluded": false,
+          "total": 4,
+          "types": {
+            "testharness": 4
+          }
+        },
+        "nav-tracking-mitigations": {
+          "excluded": false,
+          "total": 2,
+          "types": {
+            "testharness": 2
+          }
+        },
+        "navigation-api": {
+          "excluded": false,
+          "total": 538,
+          "types": {
+            "crashtest": 3,
+            "manual": 1,
+            "testharness": 534
+          }
+        },
+        "navigation-timing": {
+          "excluded": false,
+          "total": 62,
+          "types": {
+            "testharness": 62
+          }
+        },
+        "netinfo": {
+          "excluded": false,
+          "total": 3,
+          "types": {
+            "testharness": 3
+          }
+        },
+        "network-error-logging": {
+          "excluded": false,
+          "total": 12,
+          "types": {
+            "testharness": 12
+          }
+        },
+        "notifications": {
+          "excluded": false,
+          "total": 42,
+          "types": {
+            "crashtest": 2,
+            "manual": 11,
+            "testharness": 29
+          }
+        },
+        "old-tests": {
+          "excluded": false,
+          "total": 15,
+          "types": {
+            "testharness": 15
+          }
+        },
+        "orientation-event": {
+          "excluded": false,
+          "total": 39,
+          "types": {
+            "manual": 10,
+            "testharness": 29
+          }
+        },
+        "orientation-sensor": {
+          "excluded": false,
+          "total": 16,
+          "types": {
+            "testharness": 16
+          }
+        },
+        "page-lifecycle": {
+          "excluded": false,
+          "total": 6,
+          "types": {
+            "reftest": 1,
+            "testharness": 5
+          }
+        },
+        "page-visibility": {
+          "excluded": false,
+          "total": 13,
+          "types": {
+            "manual": 2,
+            "testharness": 11
+          }
+        },
+        "paint-timing": {
+          "excluded": false,
+          "total": 59,
+          "types": {
+            "testharness": 59
+          }
+        },
+        "payment-method-basic-card": {
+          "excluded": false,
+          "total": 6,
+          "types": {
+            "manual": 2,
+            "testharness": 4
+          }
+        },
+        "payment-method-id": {
+          "excluded": false,
+          "total": 1,
+          "types": {
+            "testharness": 1
+          }
+        },
+        "payment-method-manifest": {
+          "excluded": false,
+          "total": 11,
+          "types": {
+            "testharness": 11
+          }
+        },
+        "payment-request": {
+          "excluded": false,
+          "total": 68,
+          "types": {
+            "manual": 35,
+            "testharness": 33
+          }
+        },
+        "performance-timeline": {
+          "excluded": false,
+          "total": 76,
+          "types": {
+            "testharness": 76
+          }
+        },
+        "periodic-background-sync": {
+          "excluded": false,
+          "total": 3,
+          "types": {
+            "testharness": 3
+          }
+        },
+        "permissions": {
+          "excluded": false,
+          "total": 19,
+          "types": {
+            "testharness": 19
+          }
+        },
+        "permissions-policy": {
+          "excluded": false,
+          "total": 131,
+          "types": {
+            "manual": 5,
+            "reftest": 1,
+            "testharness": 125
+          }
+        },
+        "permissions-request": {
+          "excluded": false,
+          "total": 2,
+          "types": {
+            "testharness": 2
+          }
+        },
+        "permissions-revoke": {
+          "excluded": false,
+          "total": 2,
+          "types": {
+            "testharness": 2
+          }
+        },
+        "picture-in-picture": {
+          "excluded": false,
+          "total": 18,
+          "types": {
+            "testharness": 18
+          }
+        },
+        "png": {
+          "excluded": false,
+          "total": 73,
+          "types": {
+            "manual": 8,
+            "reftest": 61,
+            "testharness": 4
+          }
+        },
+        "pointerevents": {
+          "excluded": false,
+          "total": 271,
+          "types": {
+            "crashtest": 1,
+            "manual": 8,
+            "testharness": 262
+          }
+        },
+        "pointerlock": {
+          "excluded": false,
+          "total": 27,
+          "types": {
+            "manual": 7,
+            "testharness": 20
+          }
+        },
+        "preload": {
+          "excluded": false,
+          "total": 90,
+          "types": {
+            "crashtest": 1,
+            "reftest": 1,
+            "testharness": 88
+          }
+        },
+        "presentation-api": {
+          "excluded": false,
+          "total": 37,
+          "types": {
+            "manual": 24,
+            "testharness": 13
+          }
+        },
+        "print": {
+          "excluded": false,
+          "total": 1,
+          "types": {
+            "crashtest": 1
+          }
+        },
+        "private-click-measurement": {
+          "excluded": false,
+          "total": 1,
+          "types": {
+            "testharness": 1
+          }
+        },
+        "proximity": {
+          "excluded": false,
+          "total": 4,
+          "types": {
+            "testharness": 4
+          }
+        },
+        "push-api": {
+          "excluded": false,
+          "total": 18,
+          "types": {
+            "testharness": 18
+          }
+        },
+        "quirks": {
+          "excluded": false,
+          "total": 59,
+          "types": {
+            "crashtest": 3,
+            "manual": 1,
+            "reftest": 36,
+            "testharness": 19
+          }
+        },
+        "referrer-policy": {
+          "excluded": false,
+          "total": 1483,
+          "types": {
+            "reftest": 1,
+            "testharness": 1482
+          }
+        },
+        "remote-playback": {
+          "excluded": false,
+          "total": 18,
+          "types": {
+            "manual": 9,
+            "testharness": 9
+          }
+        },
+        "reporting": {
+          "excluded": false,
+          "total": 34,
+          "types": {
+            "testharness": 34
+          }
+        },
+        "requestidlecallback": {
+          "excluded": false,
+          "total": 21,
+          "types": {
+            "testharness": 21
+          }
+        },
+        "resize-observer": {
+          "excluded": false,
+          "total": 41,
+          "types": {
+            "crashtest": 1,
+            "reftest": 3,
+            "testharness": 37
+          }
+        },
+        "resource-timing": {
+          "excluded": false,
+          "total": 176,
+          "types": {
+            "testharness": 176
+          }
+        },
+        "sanitizer-api": {
+          "excluded": false,
+          "total": 51,
+          "types": {
+            "testharness": 51
+          }
+        },
+        "savedata": {
+          "excluded": false,
+          "total": 2,
+          "types": {
+            "testharness": 2
+          }
+        },
+        "scheduler": {
+          "excluded": false,
+          "total": 118,
+          "types": {
+            "testharness": 118
+          }
+        },
+        "screen-capture": {
+          "excluded": false,
+          "total": 15,
+          "types": {
+            "testharness": 15
+          }
+        },
+        "screen-details": {
+          "excluded": false,
+          "total": 3,
+          "types": {
+            "testharness": 3
+          }
+        },
+        "screen-orientation": {
+          "excluded": false,
+          "total": 16,
+          "types": {
+            "manual": 1,
+            "testharness": 15
+          }
+        },
+        "screen-wake-lock": {
+          "excluded": false,
+          "total": 19,
+          "types": {
+            "testharness": 19
+          }
+        },
+        "scroll-animations": {
+          "excluded": false,
+          "total": 293,
+          "types": {
+            "crashtest": 23,
+            "print-reftest": 4,
+            "reftest": 33,
+            "testharness": 233
+          }
+        },
+        "scroll-performance-timing": {
+          "excluded": false,
+          "total": 1,
+          "types": {
+            "testharness": 1
+          }
+        },
+        "scroll-to-text-fragment": {
+          "excluded": false,
+          "total": 39,
+          "types": {
+            "reftest": 1,
+            "testharness": 38
+          }
+        },
+        "secure-contexts": {
+          "excluded": false,
+          "total": 13,
+          "types": {
+            "testharness": 13
+          }
+        },
+        "secure-payment-confirmation": {
+          "excluded": false,
+          "total": 20,
+          "types": {
+            "testharness": 20
+          }
+        },
+        "selection": {
+          "excluded": false,
+          "total": 242,
+          "types": {
+            "crashtest": 39,
+            "manual": 1,
+            "print-reftest": 1,
+            "reftest": 24,
+            "testharness": 177
+          }
+        },
+        "serial": {
+          "excluded": false,
+          "total": 15,
+          "types": {
+            "manual": 6,
+            "testharness": 9
+          }
+        },
+        "server-timing": {
+          "excluded": false,
+          "total": 10,
+          "types": {
+            "testharness": 10
+          }
+        },
+        "service-workers": {
+          "excluded": false,
+          "total": 342,
+          "types": {
+            "crashtest": 3,
+            "manual": 5,
+            "reftest": 1,
+            "testharness": 333
+          }
+        },
+        "shadow-dom": {
+          "excluded": false,
+          "total": 424,
+          "types": {
+            "crashtest": 45,
+            "reftest": 28,
+            "testharness": 351
+          }
+        },
+        "shape-detection": {
+          "excluded": false,
+          "total": 28,
+          "types": {
+            "testharness": 28
+          }
+        },
+        "signed-exchange": {
+          "excluded": false,
+          "total": 60,
+          "types": {
+            "testharness": 60
+          }
+        },
+        "soft-navigation-heuristics": {
+          "excluded": false,
+          "total": 96,
+          "types": {
+            "testharness": 96
+          }
+        },
+        "speculation-rules": {
+          "excluded": false,
+          "total": 551,
+          "types": {
+            "testharness": 551
+          }
+        },
+        "speech-api": {
+          "excluded": false,
+          "total": 26,
+          "types": {
+            "manual": 8,
+            "testharness": 18
+          }
+        },
+        "storage": {
+          "excluded": false,
+          "total": 57,
+          "types": {
+            "manual": 1,
+            "testharness": 56
+          }
+        },
+        "storage-access-api": {
+          "excluded": false,
+          "total": 42,
+          "types": {
+            "testharness": 42
+          }
+        },
+        "streams": {
+          "excluded": false,
+          "total": 319,
+          "types": {
+            "crashtest": 11,
+            "testharness": 308
+          }
+        },
+        "subapps": {
+          "excluded": false,
+          "total": 8,
+          "types": {
+            "testharness": 8
+          }
+        },
+        "subresource-integrity": {
+          "excluded": false,
+          "total": 39,
+          "types": {
+            "testharness": 39
+          }
+        },
+        "svg": {
+          "excluded": false,
+          "total": 2124,
+          "types": {
+            "crashtest": 57,
+            "manual": 514,
+            "print-reftest": 8,
+            "reftest": 717,
+            "testharness": 827,
+            "visual": 1
+          }
+        },
+        "svg-aam": {
+          "excluded": false,
+          "total": 7,
+          "types": {
+            "testharness": 7
+          }
+        },
+        "third_party": {
+          "excluded": false,
+          "total": 53871,
+          "types": {
+            "test262": 53871
+          }
+        },
+        "timing-entrytypes-registry": {
+          "excluded": false,
+          "total": 3,
+          "types": {
+            "testharness": 3
+          }
+        },
+        "touch-events": {
+          "excluded": false,
+          "total": 16,
+          "types": {
+            "crashtest": 1,
+            "manual": 1,
+            "testharness": 14
+          }
+        },
+        "trust-tokens": {
+          "excluded": false,
+          "total": 3,
+          "types": {
+            "testharness": 3
+          }
+        },
+        "trusted-types": {
+          "excluded": false,
+          "total": 251,
+          "types": {
+            "crashtest": 1,
+            "reftest": 1,
+            "testharness": 249
+          }
+        },
+        "ua-client-hints": {
+          "excluded": false,
+          "total": 4,
+          "types": {
+            "testharness": 4
+          }
+        },
+        "uievents": {
+          "excluded": false,
+          "total": 82,
+          "types": {
+            "crashtest": 1,
+            "manual": 6,
+            "testharness": 75
+          }
+        },
+        "upgrade-insecure-requests": {
+          "excluded": false,
+          "total": 195,
+          "types": {
+            "testharness": 195
+          }
+        },
+        "url": {
+          "excluded": false,
+          "total": 79,
+          "types": {
+            "testharness": 79
+          }
+        },
+        "urlpattern": {
+          "excluded": false,
+          "total": 30,
+          "types": {
+            "testharness": 30
+          }
+        },
+        "user-timing": {
+          "excluded": false,
+          "total": 61,
+          "types": {
+            "testharness": 61
+          }
+        },
+        "vibration": {
+          "excluded": false,
+          "total": 14,
+          "types": {
+            "manual": 10,
+            "testharness": 4
+          }
+        },
+        "video-rvfc": {
+          "excluded": false,
+          "total": 8,
+          "types": {
+            "testharness": 8
+          }
+        },
+        "viewport": {
+          "excluded": false,
+          "total": 1,
+          "types": {
+            "testharness": 1
+          }
+        },
+        "viewport-segments": {
+          "excluded": false,
+          "total": 3,
+          "types": {
+            "testharness": 3
+          }
+        },
+        "virtual-keyboard": {
+          "excluded": false,
+          "total": 5,
+          "types": {
+            "manual": 2,
+            "testharness": 3
+          }
+        },
+        "visual-viewport": {
+          "excluded": false,
+          "total": 31,
+          "types": {
+            "manual": 10,
+            "testharness": 21
+          }
+        },
+        "wai-aria": {
+          "excluded": false,
+          "total": 268,
+          "types": {
+            "manual": 233,
+            "testharness": 35
+          }
+        },
+        "wasm": {
+          "excluded": false,
+          "total": 628,
+          "types": {
+            "testharness": 628
+          }
+        },
+        "web-animations": {
+          "excluded": false,
+          "total": 208,
+          "types": {
+            "crashtest": 46,
+            "reftest": 18,
+            "testharness": 144
+          }
+        },
+        "web-based-payment-handler": {
+          "excluded": false,
+          "total": 19,
+          "types": {
+            "manual": 6,
+            "testharness": 13
+          }
+        },
+        "web-bundle": {
+          "excluded": false,
+          "total": 29,
+          "types": {
+            "testharness": 29
+          }
+        },
+        "web-extensions": {
+          "excluded": false,
+          "total": 7,
+          "types": {
+            "testharness": 7
+          }
+        },
+        "web-install": {
+          "excluded": false,
+          "total": 5,
+          "types": {
+            "testharness": 5
+          }
+        },
+        "web-locks": {
+          "excluded": false,
+          "total": 91,
+          "types": {
+            "crashtest": 5,
+            "testharness": 86
+          }
+        },
+        "web-monetization": {
+          "excluded": false,
+          "total": 1,
+          "types": {
+            "testharness": 1
+          }
+        },
+        "web-nfc": {
+          "excluded": false,
+          "total": 15,
+          "types": {
+            "manual": 4,
+            "testharness": 11
+          }
+        },
+        "web-otp": {
+          "excluded": false,
+          "total": 1,
+          "types": {
+            "testharness": 1
+          }
+        },
+        "web-share": {
+          "excluded": false,
+          "total": 30,
+          "types": {
+            "manual": 15,
+            "testharness": 15
+          }
+        },
+        "webaudio": {
+          "excluded": false,
+          "total": 360,
+          "types": {
+            "crashtest": 9,
+            "testharness": 351
+          }
+        },
+        "webauthn": {
+          "excluded": false,
+          "total": 57,
+          "types": {
+            "manual": 1,
+            "testharness": 56
+          }
+        },
+        "webcodecs": {
+          "excluded": false,
+          "total": 365,
+          "types": {
+            "crashtest": 4,
+            "testharness": 361
+          }
+        },
+        "webdriver": {
+          "excluded": false,
+          "total": 703,
+          "types": {
+            "testharness": 1,
+            "wdspec": 702
+          }
+        },
+        "webgl": {
+          "excluded": false,
+          "total": 29,
+          "types": {
+            "crashtest": 1,
+            "reftest": 2,
+            "testharness": 26
+          }
+        },
+        "webhid": {
+          "excluded": false,
+          "total": 6,
+          "types": {
+            "testharness": 6
+          }
+        },
+        "webidl": {
+          "excluded": false,
+          "total": 63,
+          "types": {
+            "testharness": 63
+          }
+        },
+        "webmcp": {
+          "excluded": false,
+          "total": 89,
+          "types": {
+            "crashtest": 5,
+            "testharness": 84
+          }
+        },
+        "webmessaging": {
+          "excluded": false,
+          "total": 170,
+          "types": {
+            "testharness": 170
+          }
+        },
+        "webmidi": {
+          "excluded": false,
+          "total": 1,
+          "types": {
+            "testharness": 1
+          }
+        },
+        "webnn": {
+          "excluded": false,
+          "total": 622,
+          "types": {
+            "testharness": 622
+          }
+        },
+        "webrtc": {
+          "excluded": false,
+          "total": 271,
+          "types": {
+            "testharness": 271
+          }
+        },
+        "webrtc-encoded-transform": {
+          "excluded": false,
+          "total": 42,
+          "types": {
+            "testharness": 42
+          }
+        },
+        "webrtc-extensions": {
+          "excluded": false,
+          "total": 14,
+          "types": {
+            "testharness": 14
+          }
+        },
+        "webrtc-ice": {
+          "excluded": false,
+          "total": 1,
+          "types": {
+            "testharness": 1
+          }
+        },
+        "webrtc-identity": {
+          "excluded": false,
+          "total": 4,
+          "types": {
+            "testharness": 4
+          }
+        },
+        "webrtc-priority": {
+          "excluded": false,
+          "total": 2,
+          "types": {
+            "testharness": 2
+          }
+        },
+        "webrtc-stats": {
+          "excluded": false,
+          "total": 11,
+          "types": {
+            "testharness": 11
+          }
+        },
+        "webrtc-svc": {
+          "excluded": false,
+          "total": 5,
+          "types": {
+            "testharness": 5
+          }
+        },
+        "websockets": {
+          "excluded": false,
+          "total": 800,
+          "types": {
+            "testharness": 800
+          }
+        },
+        "webstorage": {
+          "excluded": false,
+          "total": 56,
+          "types": {
+            "manual": 2,
+            "testharness": 54
+          }
+        },
+        "webtransport": {
+          "excluded": false,
+          "total": 155,
+          "types": {
+            "crashtest": 1,
+            "testharness": 154
+          }
+        },
+        "webusb": {
+          "excluded": false,
+          "total": 54,
+          "types": {
+            "manual": 5,
+            "testharness": 49
+          }
+        },
+        "webvtt": {
+          "excluded": false,
+          "total": 329,
+          "types": {
+            "reftest": 254,
+            "testharness": 75
+          }
+        },
+        "webxr": {
+          "excluded": false,
+          "total": 184,
+          "types": {
+            "testharness": 184
+          }
+        },
+        "window-management": {
+          "excluded": false,
+          "total": 6,
+          "types": {
+            "testharness": 6
+          }
+        },
+        "workers": {
+          "excluded": false,
+          "total": 340,
+          "types": {
+            "testharness": 340
+          }
+        },
+        "worklets": {
+          "excluded": false,
+          "total": 22,
+          "types": {
+            "testharness": 22
+          }
+        },
+        "x-frame-options": {
+          "excluded": false,
+          "total": 6,
+          "types": {
+            "testharness": 6
+          }
+        },
+        "xhr": {
+          "excluded": false,
+          "total": 450,
+          "types": {
+            "manual": 3,
+            "testharness": 447
+          }
+        },
+        "xml": {
+          "excluded": false,
+          "total": 34,
+          "types": {
+            "crashtest": 16,
+            "reftest": 3,
+            "testharness": 15
+          }
+        }
+      },
+      "schema": "aux-engine/conformance/wpt-denominator/1",
+      "spec_items_classified": 0,
+      "support_files_classified": 22148,
+      "whole_corpus": {
+        "all_top_level_directories": 282,
+        "by_type": {
+          "aamtest": 301,
+          "crashtest": 2203,
+          "manual": 3047,
+          "print-reftest": 460,
+          "reftest": 29930,
+          "test262": 53891,
+          "testharness": 41026,
+          "visual": 2714,
+          "wdspec": 703
+        },
+        "non_test_directories": [
+          "common",
+          "conformance-checkers",
+          "docs",
+          "fonts",
+          "images",
+          "interfaces",
+          "media",
+          "resources",
+          "tools",
+          "webgpu"
+        ],
+        "standard_directories": [
+          "FileAPI",
+          "IndexedDB",
+          "WebCryptoAPI",
+          "accelerometer",
+          "accessibility",
+          "accname",
+          "acid",
+          "ai",
+          "ambient-light",
+          "animation-worklet",
+          "annotation-model",
+          "annotation-protocol",
+          "annotation-vocab",
+          "apng",
+          "appmanifest",
+          "aria",
+          "audio-output",
+          "audio-session",
+          "autoplay-policy-detection",
+          "avif",
+          "background-fetch",
+          "background-sync",
+          "badging",
+          "battery-status",
+          "beacon",
+          "bluetooth",
+          "captured-mouse-events",
+          "clear-site-data",
+          "client-hints",
+          "clipboard-apis",
+          "close-watcher",
+          "compat",
+          "compression",
+          "compute-pressure",
+          "connection-allowlist",
+          "console",
+          "contacts",
+          "container-timing",
+          "content-dpr",
+          "content-index",
+          "content-security-policy",
+          "contenteditable",
+          "cookies",
+          "cookiestore",
+          "core-aam",
+          "cors",
+          "cpu-performance",
+          "credential-management",
+          "css",
+          "cssom",
+          "custom-elements",
+          "delegated-ink",
+          "density-size-correction",
+          "deprecation-reporting",
+          "device-bound-session-credentials",
+          "device-memory",
+          "device-posture",
+          "digital-credentials",
+          "direct-sockets",
+          "document-picture-in-picture",
+          "document-policy",
+          "dom",
+          "domparsing",
+          "domxpath",
+          "dpub-aam",
+          "dpub-aria",
+          "ecmascript",
+          "editing",
+          "element-timing",
+          "encoding",
+          "encoding-detection",
+          "encrypted-media",
+          "entries-api",
+          "event-timing",
+          "eventsource",
+          "eyedropper",
+          "fedcm",
+          "fenced-frame",
+          "fetch",
+          "file-system-access",
+          "focus",
+          "font-access",
+          "forced-colors-mode",
+          "fs",
+          "fullscreen",
+          "gamepad",
+          "generic-sensor",
+          "geolocation",
+          "geolocation-sensor",
+          "gif",
+          "gpc",
+          "graphics-aam",
+          "graphics-aria",
+          "gyroscope",
+          "hr-time",
+          "hsts",
+          "html",
+          "html-aam",
+          "html-longdesc",
+          "html-media-capture",
+          "html-ruby-extensions",
+          "https-upgrades",
+          "idle-detection",
+          "imagebitmap-renderingcontext",
+          "import-maps",
+          "inert",
+          "infrastructure",
+          "input-device-capabilities",
+          "input-events",
+          "installedapp",
+          "intersection-observer",
+          "intervention-reporting",
+          "is-input-pending",
+          "jpegxl",
+          "js",
+          "js-self-profiling",
+          "keyboard-lock",
+          "keyboard-map",
+          "largest-contentful-paint",
+          "layout-instability",
+          "loading",
+          "long-animation-frame",
+          "longtask-timing",
+          "magnetometer",
+          "managed",
+          "mathml",
+          "mathml-aam",
+          "measure-memory",
+          "media-capabilities",
+          "media-playback-quality",
+          "media-source",
+          "mediacapture-extensions",
+          "mediacapture-fromelement",
+          "mediacapture-handle",
+          "mediacapture-image",
+          "mediacapture-insertable-streams",
+          "mediacapture-record",
+          "mediacapture-region",
+          "mediacapture-streams",
+          "mediasession",
+          "merchant-validation",
+          "mimesniff",
+          "mixed-content",
+          "mst-content-hint",
+          "nav-tracking-mitigations",
+          "navigation-api",
+          "navigation-timing",
+          "netinfo",
+          "network-error-logging",
+          "notifications",
+          "old-tests",
+          "orientation-event",
+          "orientation-sensor",
+          "page-lifecycle",
+          "page-visibility",
+          "paint-timing",
+          "payment-method-basic-card",
+          "payment-method-id",
+          "payment-method-manifest",
+          "payment-request",
+          "performance-timeline",
+          "periodic-background-sync",
+          "permissions",
+          "permissions-policy",
+          "permissions-request",
+          "permissions-revoke",
+          "picture-in-picture",
+          "png",
+          "pointerevents",
+          "pointerlock",
+          "preload",
+          "presentation-api",
+          "print",
+          "private-click-measurement",
+          "proximity",
+          "push-api",
+          "quirks",
+          "referrer-policy",
+          "remote-playback",
+          "reporting",
+          "requestidlecallback",
+          "resize-observer",
+          "resource-timing",
+          "sanitizer-api",
+          "savedata",
+          "scheduler",
+          "screen-capture",
+          "screen-details",
+          "screen-orientation",
+          "screen-wake-lock",
+          "scroll-animations",
+          "scroll-performance-timing",
+          "scroll-to-text-fragment",
+          "secure-contexts",
+          "secure-payment-confirmation",
+          "selection",
+          "serial",
+          "server-timing",
+          "service-workers",
+          "shadow-dom",
+          "shape-detection",
+          "signed-exchange",
+          "soft-navigation-heuristics",
+          "speculation-rules",
+          "speech-api",
+          "storage",
+          "storage-access-api",
+          "streams",
+          "subapps",
+          "subresource-integrity",
+          "svg",
+          "svg-aam",
+          "third_party",
+          "timing-entrytypes-registry",
+          "touch-events",
+          "trust-tokens",
+          "trusted-types",
+          "ua-client-hints",
+          "uievents",
+          "upgrade-insecure-requests",
+          "url",
+          "urlpattern",
+          "user-timing",
+          "vibration",
+          "video-rvfc",
+          "viewport",
+          "viewport-segments",
+          "virtual-keyboard",
+          "visual-viewport",
+          "wai-aria",
+          "wasm",
+          "web-animations",
+          "web-based-payment-handler",
+          "web-bundle",
+          "web-extensions",
+          "web-install",
+          "web-locks",
+          "web-monetization",
+          "web-nfc",
+          "web-otp",
+          "web-share",
+          "webaudio",
+          "webauthn",
+          "webcodecs",
+          "webdriver",
+          "webgl",
+          "webhid",
+          "webidl",
+          "webmcp",
+          "webmessaging",
+          "webmidi",
+          "webnn",
+          "webrtc",
+          "webrtc-encoded-transform",
+          "webrtc-extensions",
+          "webrtc-ice",
+          "webrtc-identity",
+          "webrtc-priority",
+          "webrtc-stats",
+          "webrtc-svc",
+          "websockets",
+          "webstorage",
+          "webtransport",
+          "webusb",
+          "webvtt",
+          "webxr",
+          "window-management",
+          "workers",
+          "worklets",
+          "x-frame-options",
+          "xhr",
+          "xml"
+        ],
+        "standard_top_level_directories": 272,
+        "test_items": 134275
+      }
+    },
+    "exclusion_manifest_sha256": "2c1c9f9acf72a178ee57df9da9e416d88fe154cdef8f2bb8073d2889a34677a9",
+    "items_digest": "9d756a506c9287c57c8b61d71e6f1d2dc9a9bd9ea1ca2ed746c484c828700a95",
+    "revision": "791182be1d23ddd7e5d05b14d07fd53fe6c76c7f",
+    "root": "<external>/wpt"
+  },
+  "dependencies": {
+    "binaries": {
+      "crashtest": {
+        "available": true,
+        "bytes": 128788832,
+        "name": "ae-shell-headless",
+        "path": "target/debug/ae-shell-headless",
+        "sha256": "3e8ceffd0a63d030bb22cf032ee56832e0a8cbad2b81aa360beb2c66d61d016e"
+      },
+      "dom": {
+        "available": true,
+        "bytes": 105168592,
+        "name": "wpt_dom_runner",
+        "path": "target/debug/wpt_dom_runner",
+        "sha256": "faa1349eb021d0c4e2f871d900072cff42e393a7960f2458d2d29e790a173d05"
+      },
+      "idlharness": {
+        "available": true,
+        "bytes": 105131992,
+        "name": "wpt_idlharness_runner",
+        "path": "target/debug/wpt_idlharness_runner",
+        "sha256": "a1a9ea9e13b42fdcadc022a7096eb0d40a10db2cbeb2e03cca40232328648e54"
+      },
+      "reftest": {
+        "available": true,
+        "bytes": 126369200,
+        "name": "wpt_reftest_runner",
+        "path": "target/debug/wpt_reftest_runner",
+        "sha256": "66381cb2294b508e0a7823d06164572ee9a295ea7f373b7d0a6f184f5c377c07"
+      },
+      "test262": {
+        "available": true,
+        "bytes": 75413824,
+        "name": "test262_runner",
+        "path": "target/debug/test262_runner",
+        "sha256": "93ab82ae0a687f7babddb15b991313e97f919a0af63e3135ebdd2741530e2bf1"
+      },
+      "wasm": {
+        "available": true,
+        "bytes": 72883664,
+        "name": "wpt_wasm_runner",
+        "path": "target/debug/wpt_wasm_runner",
+        "sha256": "4a91427da1e9b384b6a1a1ca9096971cda0f17c099197617f5a195a31baa49b5"
+      }
+    },
+    "browsers": {
+      "chrome": {
+        "automation_ready": false,
+        "binary_present": true,
+        "driver_present": false,
+        "installed": true,
+        "matches_pin": true,
+        "missing": [
+          "chromedriver",
+          "wptrunner-aux-product"
+        ],
+        "path": ".corpora/oracles/chrome-for-testing/160.0.8195.7/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+        "pin_version": "160.0.8195.7",
+        "reason": "no Chromium WebDriver session and no wptrunner product for Aux Engine",
+        "version_output": "Google Chrome for Testing 160.0.8195.7"
+      },
+      "firefox": {
+        "automation_ready": false,
+        "binary_present": false,
+        "driver_present": false,
+        "installed": false,
+        "missing": [
+          "firefox-binary",
+          "geckodriver",
+          "wptrunner-aux-product"
+        ],
+        "reason": "no Gecko WebDriver session and no wptrunner product for Aux Engine"
+      },
+      "safari": {
+        "app_present": true,
+        "automation_ready": false,
+        "driver_present": true,
+        "installed": true,
+        "missing": [
+          "wptrunner-aux-product"
+        ],
+        "reason": "wptrunner Safari session is not enabled/integrated for Aux Engine"
+      }
+    },
+    "missing_dependencies": [
+      "aamtest-runner",
+      "browser:chrome:automation",
+      "browser:firefox:automation",
+      "browser:firefox:installed",
+      "browser:safari:automation",
+      "conformance-checker",
+      "crashtest-extension",
+      "crashtest-testdriver",
+      "extension-runner",
+      "html-extension-runner",
+      "https-server",
+      "jsshell-runner",
+      "module-script-runner",
+      "print-reftest-runner",
+      "reftest-dpi",
+      "reftest-extension",
+      "reftest-testdriver",
+      "reftest-viewport",
+      "shadowrealm-runtime",
+      "testdriver:full-browser",
+      "visual-browser-runner",
+      "webdriver-browser",
+      "window-js-runner",
+      "worker-dedicated-runtime",
+      "worker-module-runtime",
+      "worker-service-runtime",
+      "worker-shared-runtime",
+      "wpt-test262-browser-runner",
+      "wptserve-substitution",
+      "wptserve:aux-http-transport"
+    ],
+    "receipts": [
+      {
+        "available": false,
+        "detail": "no accessibility API mapping test runner",
+        "id": "aamtest-runner"
+      },
+      {
+        "available": false,
+        "detail": "no Chromium WebDriver session and no wptrunner product for Aux Engine",
+        "id": "browser:chrome:automation"
+      },
+      {
+        "available": true,
+        "detail": "no Chromium WebDriver session and no wptrunner product for Aux Engine",
+        "id": "browser:chrome:installed"
+      },
+      {
+        "available": false,
+        "detail": "no Gecko WebDriver session and no wptrunner product for Aux Engine",
+        "id": "browser:firefox:automation"
+      },
+      {
+        "available": false,
+        "detail": "no Gecko WebDriver session and no wptrunner product for Aux Engine",
+        "id": "browser:firefox:installed"
+      },
+      {
+        "available": false,
+        "detail": "wptrunner Safari session is not enabled/integrated for Aux Engine",
+        "id": "browser:safari:automation"
+      },
+      {
+        "available": true,
+        "detail": "wptrunner Safari session is not enabled/integrated for Aux Engine",
+        "id": "browser:safari:installed"
+      },
+      {
+        "available": false,
+        "detail": "no HTML conformance-checker runner",
+        "id": "conformance-checker"
+      },
+      {
+        "available": false,
+        "detail": "crashtest adapter renders HTML documents only",
+        "id": "crashtest-extension"
+      },
+      {
+        "available": false,
+        "detail": "crashtest adapter has no testdriver/browser session",
+        "id": "crashtest-testdriver"
+      },
+      {
+        "available": false,
+        "detail": "no WebExtension test runner",
+        "id": "extension-runner"
+      },
+      {
+        "available": false,
+        "detail": "DOM runner executes .html, not .htm/.xht/.xhtml/.svg",
+        "id": "html-extension-runner"
+      },
+      {
+        "available": false,
+        "detail": "offline in-process runners do not serve HTTPS/wptserve",
+        "id": "https-server"
+      },
+      {
+        "available": false,
+        "detail": "no jsshell Test262 runner",
+        "id": "jsshell-runner"
+      },
+      {
+        "available": false,
+        "detail": "in-process HTML runner skips type=module scripts",
+        "id": "module-script-runner"
+      },
+      {
+        "available": false,
+        "detail": "no print/PDF reftest runner",
+        "id": "print-reftest-runner"
+      },
+      {
+        "available": false,
+        "detail": "reftest runner is fixed at 1x device pixel ratio",
+        "id": "reftest-dpi"
+      },
+      {
+        "available": false,
+        "detail": "reftest runner supports .html/.xht/.xhtml/.xml only",
+        "id": "reftest-extension"
+      },
+      {
+        "available": false,
+        "detail": "reftest runner has no testdriver/browser session",
+        "id": "reftest-testdriver"
+      },
+      {
+        "available": false,
+        "detail": "reftest runner is fixed at WPT's 800x600 viewport",
+        "id": "reftest-viewport"
+      },
+      {
+        "available": true,
+        "detail": "ae-shell-headless",
+        "id": "runner:crashtest"
+      },
+      {
+        "available": true,
+        "detail": "wpt_dom_runner",
+        "id": "runner:dom"
+      },
+      {
+        "available": true,
+        "detail": "wpt_idlharness_runner",
+        "id": "runner:idlharness"
+      },
+      {
+        "available": true,
+        "detail": "wpt_reftest_runner",
+        "id": "runner:reftest"
+      },
+      {
+        "available": true,
+        "detail": "test262_runner",
+        "id": "runner:test262"
+      },
+      {
+        "available": true,
+        "detail": "wpt_wasm_runner",
+        "id": "runner:wasm"
+      },
+      {
+        "available": false,
+        "detail": "no ShadowRealm test runner",
+        "id": "shadowrealm-runtime"
+      },
+      {
+        "available": false,
+        "detail": "needs a browser/wptrunner WebDriver session",
+        "id": "testdriver:full-browser"
+      },
+      {
+        "available": true,
+        "detail": "DOM prelude implements click, get_computed_label, get_computed_role",
+        "id": "testdriver:in-process-subset"
+      },
+      {
+        "available": false,
+        "detail": "no browser visual-test runner",
+        "id": "visual-browser-runner"
+      },
+      {
+        "available": false,
+        "detail": "no wptrunner/browser WebDriver session for wdspec",
+        "id": "webdriver-browser"
+      },
+      {
+        "available": false,
+        "detail": "DOM runner executes .html and .any.js, not .window.js",
+        "id": "window-js-runner"
+      },
+      {
+        "available": false,
+        "detail": "no in-process dedicated-worker test runner",
+        "id": "worker-dedicated-runtime"
+      },
+      {
+        "available": false,
+        "detail": "no module-worker test runner",
+        "id": "worker-module-runtime"
+      },
+      {
+        "available": false,
+        "detail": "no in-process service-worker test runner",
+        "id": "worker-service-runtime"
+      },
+      {
+        "available": false,
+        "detail": "no in-process shared-worker test runner",
+        "id": "worker-shared-runtime"
+      },
+      {
+        "available": false,
+        "detail": "WPT vendored Test262 wrapper needs a browser/wptrunner product",
+        "id": "wpt-test262-browser-runner"
+      },
+      {
+        "available": true,
+        "detail": "importable",
+        "id": "wptrunner:import"
+      },
+      {
+        "available": false,
+        "detail": "offline runners do not implement .sub server substitution",
+        "id": "wptserve-substitution"
+      },
+      {
+        "available": false,
+        "detail": "Aux in-process runners load from disk; no HTTP/wptserve-backed runner exists",
+        "id": "wptserve:aux-http-transport"
+      },
+      {
+        "available": true,
+        "detail": "HTTP 200",
+        "id": "wptserve:http"
+      }
+    ],
+    "schema": "aux-engine/conformance/wpt-dependencies/1",
+    "testdriver": {
+      "full_browser": false,
+      "in_process_subset": [
+        "click",
+        "get_computed_label",
+        "get_computed_role"
+      ]
+    },
+    "wptrunner": {
+      "importable": true,
+      "reason": null
+    },
+    "wptserve": {
+      "available": true,
+      "blank_html_bytes": 0,
+      "http_status": 200,
+      "serves_http": true
+    }
+  },
+  "generator": "tools/conformance/wpt_harness.py",
+  "run": {
+    "by_directory": {
+      "FileAPI": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 128
+        },
+        "total": 128,
+        "types": {
+          "crashtest": 2,
+          "manual": 12,
+          "reftest": 1,
+          "testharness": 113
+        },
+        "unmeasured_reasons": {
+          "not-selected": 128
+        }
+      },
+      "IndexedDB": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 820
+        },
+        "total": 820,
+        "types": {
+          "testharness": 820
+        },
+        "unmeasured_reasons": {
+          "not-selected": 820
+        }
+      },
+      "WebCryptoAPI": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 340
+        },
+        "total": 340,
+        "types": {
+          "testharness": 340
+        },
+        "unmeasured_reasons": {
+          "not-selected": 340
+        }
+      },
+      "accelerometer": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 13
+        },
+        "total": 13,
+        "types": {
+          "manual": 1,
+          "testharness": 12
+        },
+        "unmeasured_reasons": {
+          "not-selected": 13
+        }
+      },
+      "accessibility": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 60
+        },
+        "total": 60,
+        "types": {
+          "crashtest": 59,
+          "testharness": 1
+        },
+        "unmeasured_reasons": {
+          "not-selected": 60
+        }
+      },
+      "accname": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 181
+        },
+        "total": 181,
+        "types": {
+          "manual": 159,
+          "testharness": 22
+        },
+        "unmeasured_reasons": {
+          "not-selected": 181
+        }
+      },
+      "acid": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 3
+        },
+        "total": 3,
+        "types": {
+          "reftest": 2,
+          "testharness": 1
+        },
+        "unmeasured_reasons": {
+          "not-selected": 3
+        }
+      },
+      "ai": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 200
+        },
+        "total": 200,
+        "types": {
+          "crashtest": 1,
+          "testharness": 199
+        },
+        "unmeasured_reasons": {
+          "not-selected": 200
+        }
+      },
+      "ambient-light": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 10
+        },
+        "total": 10,
+        "types": {
+          "testharness": 10
+        },
+        "unmeasured_reasons": {
+          "not-selected": 10
+        }
+      },
+      "animation-worklet": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 39
+        },
+        "total": 39,
+        "types": {
+          "reftest": 15,
+          "testharness": 24
+        },
+        "unmeasured_reasons": {
+          "not-selected": 39
+        }
+      },
+      "annotation-model": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 7
+        },
+        "total": 7,
+        "types": {
+          "manual": 7
+        },
+        "unmeasured_reasons": {
+          "not-selected": 7
+        }
+      },
+      "annotation-protocol": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 1
+        },
+        "total": 1,
+        "types": {
+          "manual": 1
+        },
+        "unmeasured_reasons": {
+          "not-selected": 1
+        }
+      },
+      "annotation-vocab": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 6
+        },
+        "total": 6,
+        "types": {
+          "manual": 6
+        },
+        "unmeasured_reasons": {
+          "not-selected": 6
+        }
+      },
+      "apng": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 2
+        },
+        "total": 2,
+        "types": {
+          "reftest": 1,
+          "testharness": 1
+        },
+        "unmeasured_reasons": {
+          "not-selected": 2
+        }
+      },
+      "appmanifest": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 60
+        },
+        "total": 60,
+        "types": {
+          "manual": 60
+        },
+        "unmeasured_reasons": {
+          "not-selected": 60
+        }
+      },
+      "aria": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 2
+        },
+        "total": 2,
+        "types": {
+          "aamtest": 2
+        },
+        "unmeasured_reasons": {
+          "not-selected": 2
+        }
+      },
+      "audio-output": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 11
+        },
+        "total": 11,
+        "types": {
+          "manual": 1,
+          "testharness": 10
+        },
+        "unmeasured_reasons": {
+          "not-selected": 11
+        }
+      },
+      "audio-session": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 3
+        },
+        "total": 3,
+        "types": {
+          "testharness": 3
+        },
+        "unmeasured_reasons": {
+          "not-selected": 3
+        }
+      },
+      "autoplay-policy-detection": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 3
+        },
+        "total": 3,
+        "types": {
+          "testharness": 3
+        },
+        "unmeasured_reasons": {
+          "not-selected": 3
+        }
+      },
+      "avif": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 2
+        },
+        "total": 2,
+        "types": {
+          "reftest": 2
+        },
+        "unmeasured_reasons": {
+          "not-selected": 2
+        }
+      },
+      "background-fetch": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 16
+        },
+        "total": 16,
+        "types": {
+          "testharness": 16
+        },
+        "unmeasured_reasons": {
+          "not-selected": 16
+        }
+      },
+      "background-sync": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 3
+        },
+        "total": 3,
+        "types": {
+          "crashtest": 1,
+          "testharness": 2
+        },
+        "unmeasured_reasons": {
+          "not-selected": 3
+        }
+      },
+      "badging": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 8
+        },
+        "total": 8,
+        "types": {
+          "testharness": 8
+        },
+        "unmeasured_reasons": {
+          "not-selected": 8
+        }
+      },
+      "battery-status": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 22
+        },
+        "total": 22,
+        "types": {
+          "manual": 5,
+          "testharness": 17
+        },
+        "unmeasured_reasons": {
+          "not-selected": 22
+        }
+      },
+      "beacon": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 17
+        },
+        "total": 17,
+        "types": {
+          "testharness": 17
+        },
+        "unmeasured_reasons": {
+          "not-selected": 17
+        }
+      },
+      "bluetooth": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 158
+        },
+        "total": 158,
+        "types": {
+          "testharness": 158
+        },
+        "unmeasured_reasons": {
+          "not-selected": 158
+        }
+      },
+      "captured-mouse-events": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 5
+        },
+        "total": 5,
+        "types": {
+          "manual": 1,
+          "testharness": 4
+        },
+        "unmeasured_reasons": {
+          "not-selected": 5
+        }
+      },
+      "clear-site-data": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 15
+        },
+        "total": 15,
+        "types": {
+          "testharness": 15
+        },
+        "unmeasured_reasons": {
+          "not-selected": 15
+        }
+      },
+      "client-hints": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 132
+        },
+        "total": 132,
+        "types": {
+          "testharness": 132
+        },
+        "unmeasured_reasons": {
+          "not-selected": 132
+        }
+      },
+      "clipboard-apis": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 65
+        },
+        "total": 65,
+        "types": {
+          "manual": 3,
+          "testharness": 62
+        },
+        "unmeasured_reasons": {
+          "not-selected": 65
+        }
+      },
+      "close-watcher": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 70
+        },
+        "total": 70,
+        "types": {
+          "testharness": 70
+        },
+        "unmeasured_reasons": {
+          "not-selected": 70
+        }
+      },
+      "compat": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 48
+        },
+        "total": 48,
+        "types": {
+          "reftest": 34,
+          "testharness": 14
+        },
+        "unmeasured_reasons": {
+          "not-selected": 48
+        }
+      },
+      "compression": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 78
+        },
+        "total": 78,
+        "types": {
+          "testharness": 78
+        },
+        "unmeasured_reasons": {
+          "not-selected": 78
+        }
+      },
+      "compute-pressure": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 45
+        },
+        "total": 45,
+        "types": {
+          "testharness": 45
+        },
+        "unmeasured_reasons": {
+          "not-selected": 45
+        }
+      },
+      "connection-allowlist": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 91
+        },
+        "total": 91,
+        "types": {
+          "testharness": 91
+        },
+        "unmeasured_reasons": {
+          "not-selected": 91
+        }
+      },
+      "console": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 20
+        },
+        "total": 20,
+        "types": {
+          "manual": 1,
+          "testharness": 19
+        },
+        "unmeasured_reasons": {
+          "not-selected": 20
+        }
+      },
+      "contacts": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 1
+        },
+        "total": 1,
+        "types": {
+          "testharness": 1
+        },
+        "unmeasured_reasons": {
+          "not-selected": 1
+        }
+      },
+      "container-timing": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 51
+        },
+        "total": 51,
+        "types": {
+          "testharness": 51
+        },
+        "unmeasured_reasons": {
+          "not-selected": 51
+        }
+      },
+      "content-dpr": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 6
+        },
+        "total": 6,
+        "types": {
+          "reftest": 5,
+          "testharness": 1
+        },
+        "unmeasured_reasons": {
+          "not-selected": 6
+        }
+      },
+      "content-index": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 5
+        },
+        "total": 5,
+        "types": {
+          "testharness": 5
+        },
+        "unmeasured_reasons": {
+          "not-selected": 5
+        }
+      },
+      "content-security-policy": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 980
+        },
+        "total": 980,
+        "types": {
+          "reftest": 8,
+          "testharness": 972
+        },
+        "unmeasured_reasons": {
+          "not-selected": 980
+        }
+      },
+      "contenteditable": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 6
+        },
+        "total": 6,
+        "types": {
+          "crashtest": 1,
+          "reftest": 1,
+          "testharness": 4
+        },
+        "unmeasured_reasons": {
+          "not-selected": 6
+        }
+      },
+      "cookies": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 89
+        },
+        "total": 89,
+        "types": {
+          "testharness": 89
+        },
+        "unmeasured_reasons": {
+          "not-selected": 89
+        }
+      },
+      "cookiestore": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 76
+        },
+        "total": 76,
+        "types": {
+          "testharness": 76
+        },
+        "unmeasured_reasons": {
+          "not-selected": 76
+        }
+      },
+      "core-aam": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 361
+        },
+        "total": 361,
+        "types": {
+          "aamtest": 182,
+          "manual": 178,
+          "testharness": 1
+        },
+        "unmeasured_reasons": {
+          "not-selected": 361
+        }
+      },
+      "cors": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 27
+        },
+        "total": 27,
+        "types": {
+          "testharness": 27
+        },
+        "unmeasured_reasons": {
+          "not-selected": 27
+        }
+      },
+      "cpu-performance": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 1
+        },
+        "total": 1,
+        "types": {
+          "testharness": 1
+        },
+        "unmeasured_reasons": {
+          "not-selected": 1
+        }
+      },
+      "credential-management": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 16
+        },
+        "total": 16,
+        "types": {
+          "testharness": 16
+        },
+        "unmeasured_reasons": {
+          "not-selected": 16
+        }
+      },
+      "css": {
+        "excluded": false,
+        "statuses": {
+          "pass": 1,
+          "unmeasured": 40493
+        },
+        "total": 40494,
+        "types": {
+          "crashtest": 1265,
+          "manual": 1150,
+          "print-reftest": 420,
+          "reftest": 26539,
+          "testharness": 8410,
+          "visual": 2710
+        },
+        "unmeasured_reasons": {
+          "not-selected": 40493
+        }
+      },
+      "cssom": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 2
+        },
+        "total": 2,
+        "types": {
+          "crashtest": 2
+        },
+        "unmeasured_reasons": {
+          "not-selected": 2
+        }
+      },
+      "custom-elements": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 235
+        },
+        "total": 235,
+        "types": {
+          "crashtest": 9,
+          "print-reftest": 2,
+          "reftest": 2,
+          "testharness": 222
+        },
+        "unmeasured_reasons": {
+          "not-selected": 235
+        }
+      },
+      "delegated-ink": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 5
+        },
+        "total": 5,
+        "types": {
+          "testharness": 5
+        },
+        "unmeasured_reasons": {
+          "not-selected": 5
+        }
+      },
+      "density-size-correction": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 22
+        },
+        "total": 22,
+        "types": {
+          "reftest": 20,
+          "testharness": 2
+        },
+        "unmeasured_reasons": {
+          "not-selected": 22
+        }
+      },
+      "deprecation-reporting": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 2
+        },
+        "total": 2,
+        "types": {
+          "testharness": 2
+        },
+        "unmeasured_reasons": {
+          "not-selected": 2
+        }
+      },
+      "device-bound-session-credentials": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 34
+        },
+        "total": 34,
+        "types": {
+          "testharness": 34
+        },
+        "unmeasured_reasons": {
+          "not-selected": 34
+        }
+      },
+      "device-memory": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 4
+        },
+        "total": 4,
+        "types": {
+          "testharness": 4
+        },
+        "unmeasured_reasons": {
+          "not-selected": 4
+        }
+      },
+      "device-posture": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 5
+        },
+        "total": 5,
+        "types": {
+          "testharness": 5
+        },
+        "unmeasured_reasons": {
+          "not-selected": 5
+        }
+      },
+      "digital-credentials": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 35
+        },
+        "total": 35,
+        "types": {
+          "testharness": 35
+        },
+        "unmeasured_reasons": {
+          "not-selected": 35
+        }
+      },
+      "direct-sockets": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 5
+        },
+        "total": 5,
+        "types": {
+          "testharness": 5
+        },
+        "unmeasured_reasons": {
+          "not-selected": 5
+        }
+      },
+      "document-picture-in-picture": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 24
+        },
+        "total": 24,
+        "types": {
+          "manual": 2,
+          "testharness": 22
+        },
+        "unmeasured_reasons": {
+          "not-selected": 24
+        }
+      },
+      "document-policy": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 10
+        },
+        "total": 10,
+        "types": {
+          "testharness": 10
+        },
+        "unmeasured_reasons": {
+          "not-selected": 10
+        }
+      },
+      "dom": {
+        "excluded": false,
+        "statuses": {
+          "pass": 2,
+          "unmeasured": 869
+        },
+        "total": 871,
+        "types": {
+          "crashtest": 49,
+          "reftest": 5,
+          "testharness": 817
+        },
+        "unmeasured_reasons": {
+          "missing-dependency:worker-dedicated-runtime": 1,
+          "not-selected": 868
+        }
+      },
+      "domparsing": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 101
+        },
+        "total": 101,
+        "types": {
+          "crashtest": 3,
+          "testharness": 98
+        },
+        "unmeasured_reasons": {
+          "not-selected": 101
+        }
+      },
+      "domxpath": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 37
+        },
+        "total": 37,
+        "types": {
+          "crashtest": 2,
+          "testharness": 35
+        },
+        "unmeasured_reasons": {
+          "not-selected": 37
+        }
+      },
+      "dpub-aam": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 40
+        },
+        "total": 40,
+        "types": {
+          "manual": 39,
+          "testharness": 1
+        },
+        "unmeasured_reasons": {
+          "not-selected": 40
+        }
+      },
+      "dpub-aria": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 1
+        },
+        "total": 1,
+        "types": {
+          "manual": 1
+        },
+        "unmeasured_reasons": {
+          "not-selected": 1
+        }
+      },
+      "ecmascript": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 2
+        },
+        "total": 2,
+        "types": {
+          "testharness": 2
+        },
+        "unmeasured_reasons": {
+          "not-selected": 2
+        }
+      },
+      "editing": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 904
+        },
+        "total": 904,
+        "types": {
+          "crashtest": 157,
+          "manual": 9,
+          "reftest": 2,
+          "testharness": 736
+        },
+        "unmeasured_reasons": {
+          "not-selected": 904
+        }
+      },
+      "element-timing": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 53
+        },
+        "total": 53,
+        "types": {
+          "testharness": 53
+        },
+        "unmeasured_reasons": {
+          "not-selected": 53
+        }
+      },
+      "encoding": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 1349
+        },
+        "total": 1349,
+        "types": {
+          "crashtest": 2,
+          "reftest": 4,
+          "testharness": 1343
+        },
+        "unmeasured_reasons": {
+          "not-selected": 1349
+        }
+      },
+      "encoding-detection": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 75
+        },
+        "total": 75,
+        "types": {
+          "testharness": 75
+        },
+        "unmeasured_reasons": {
+          "not-selected": 75
+        }
+      },
+      "encrypted-media": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 100
+        },
+        "total": 100,
+        "types": {
+          "testharness": 100
+        },
+        "unmeasured_reasons": {
+          "not-selected": 100
+        }
+      },
+      "entries-api": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 21
+        },
+        "total": 21,
+        "types": {
+          "manual": 15,
+          "testharness": 6
+        },
+        "unmeasured_reasons": {
+          "not-selected": 21
+        }
+      },
+      "event-timing": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 78
+        },
+        "total": 78,
+        "types": {
+          "manual": 1,
+          "testharness": 77
+        },
+        "unmeasured_reasons": {
+          "not-selected": 78
+        }
+      },
+      "eventsource": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 109
+        },
+        "total": 109,
+        "types": {
+          "testharness": 109
+        },
+        "unmeasured_reasons": {
+          "not-selected": 109
+        }
+      },
+      "eyedropper": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 2
+        },
+        "total": 2,
+        "types": {
+          "testharness": 2
+        },
+        "unmeasured_reasons": {
+          "not-selected": 2
+        }
+      },
+      "fedcm": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 82
+        },
+        "total": 82,
+        "types": {
+          "testharness": 82
+        },
+        "unmeasured_reasons": {
+          "not-selected": 82
+        }
+      },
+      "fenced-frame": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 9
+        },
+        "total": 9,
+        "types": {
+          "testharness": 9
+        },
+        "unmeasured_reasons": {
+          "not-selected": 9
+        }
+      },
+      "fetch": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 969
+        },
+        "total": 969,
+        "types": {
+          "crashtest": 4,
+          "reftest": 11,
+          "testharness": 954
+        },
+        "unmeasured_reasons": {
+          "not-selected": 969
+        }
+      },
+      "file-system-access": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 39
+        },
+        "total": 39,
+        "types": {
+          "manual": 29,
+          "testharness": 10
+        },
+        "unmeasured_reasons": {
+          "not-selected": 39
+        }
+      },
+      "focus": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 43
+        },
+        "total": 43,
+        "types": {
+          "crashtest": 2,
+          "reftest": 2,
+          "testharness": 39
+        },
+        "unmeasured_reasons": {
+          "not-selected": 43
+        }
+      },
+      "font-access": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 12
+        },
+        "total": 12,
+        "types": {
+          "testharness": 12
+        },
+        "unmeasured_reasons": {
+          "not-selected": 12
+        }
+      },
+      "forced-colors-mode": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 64
+        },
+        "total": 64,
+        "types": {
+          "reftest": 49,
+          "testharness": 15
+        },
+        "unmeasured_reasons": {
+          "not-selected": 64
+        }
+      },
+      "fs": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 103
+        },
+        "total": 103,
+        "types": {
+          "testharness": 103
+        },
+        "unmeasured_reasons": {
+          "not-selected": 103
+        }
+      },
+      "fullscreen": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 103
+        },
+        "total": 103,
+        "types": {
+          "crashtest": 6,
+          "reftest": 6,
+          "testharness": 91
+        },
+        "unmeasured_reasons": {
+          "not-selected": 103
+        }
+      },
+      "gamepad": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 13
+        },
+        "total": 13,
+        "types": {
+          "manual": 7,
+          "testharness": 6
+        },
+        "unmeasured_reasons": {
+          "not-selected": 13
+        }
+      },
+      "generic-sensor": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 3
+        },
+        "total": 3,
+        "types": {
+          "testharness": 3
+        },
+        "unmeasured_reasons": {
+          "not-selected": 3
+        }
+      },
+      "geolocation": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 24
+        },
+        "total": 24,
+        "types": {
+          "testharness": 24
+        },
+        "unmeasured_reasons": {
+          "not-selected": 24
+        }
+      },
+      "geolocation-sensor": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 1
+        },
+        "total": 1,
+        "types": {
+          "testharness": 1
+        },
+        "unmeasured_reasons": {
+          "not-selected": 1
+        }
+      },
+      "gif": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 1
+        },
+        "total": 1,
+        "types": {
+          "reftest": 1
+        },
+        "unmeasured_reasons": {
+          "not-selected": 1
+        }
+      },
+      "gpc": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 7
+        },
+        "total": 7,
+        "types": {
+          "testharness": 7
+        },
+        "unmeasured_reasons": {
+          "not-selected": 7
+        }
+      },
+      "graphics-aam": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 6
+        },
+        "total": 6,
+        "types": {
+          "manual": 6
+        },
+        "unmeasured_reasons": {
+          "not-selected": 6
+        }
+      },
+      "graphics-aria": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 1
+        },
+        "total": 1,
+        "types": {
+          "testharness": 1
+        },
+        "unmeasured_reasons": {
+          "not-selected": 1
+        }
+      },
+      "gyroscope": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 10
+        },
+        "total": 10,
+        "types": {
+          "testharness": 10
+        },
+        "unmeasured_reasons": {
+          "not-selected": 10
+        }
+      },
+      "hr-time": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 23
+        },
+        "total": 23,
+        "types": {
+          "manual": 1,
+          "testharness": 22
+        },
+        "unmeasured_reasons": {
+          "not-selected": 23
+        }
+      },
+      "hsts": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 1
+        },
+        "total": 1,
+        "types": {
+          "testharness": 1
+        },
+        "unmeasured_reasons": {
+          "not-selected": 1
+        }
+      },
+      "html": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 11437
+        },
+        "total": 11437,
+        "types": {
+          "crashtest": 220,
+          "manual": 358,
+          "print-reftest": 17,
+          "reftest": 1559,
+          "testharness": 9283
+        },
+        "unmeasured_reasons": {
+          "not-selected": 11437
+        }
+      },
+      "html-aam": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 150
+        },
+        "total": 150,
+        "types": {
+          "aamtest": 113,
+          "testharness": 37
+        },
+        "unmeasured_reasons": {
+          "not-selected": 150
+        }
+      },
+      "html-longdesc": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 23
+        },
+        "total": 23,
+        "types": {
+          "manual": 23
+        },
+        "unmeasured_reasons": {
+          "not-selected": 23
+        }
+      },
+      "html-media-capture": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 15
+        },
+        "total": 15,
+        "types": {
+          "manual": 13,
+          "testharness": 2
+        },
+        "unmeasured_reasons": {
+          "not-selected": 15
+        }
+      },
+      "html-ruby-extensions": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 84
+        },
+        "total": 84,
+        "types": {
+          "reftest": 84
+        },
+        "unmeasured_reasons": {
+          "not-selected": 84
+        }
+      },
+      "https-upgrades": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 6
+        },
+        "total": 6,
+        "types": {
+          "testharness": 6
+        },
+        "unmeasured_reasons": {
+          "not-selected": 6
+        }
+      },
+      "idle-detection": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 12
+        },
+        "total": 12,
+        "types": {
+          "testharness": 12
+        },
+        "unmeasured_reasons": {
+          "not-selected": 12
+        }
+      },
+      "imagebitmap-renderingcontext": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 14
+        },
+        "total": 14,
+        "types": {
+          "testharness": 14
+        },
+        "unmeasured_reasons": {
+          "not-selected": 14
+        }
+      },
+      "import-maps": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 59
+        },
+        "total": 59,
+        "types": {
+          "testharness": 59
+        },
+        "unmeasured_reasons": {
+          "not-selected": 59
+        }
+      },
+      "inert": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 29
+        },
+        "total": 29,
+        "types": {
+          "testharness": 29
+        },
+        "unmeasured_reasons": {
+          "not-selected": 29
+        }
+      },
+      "infrastructure": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 220
+        },
+        "total": 220,
+        "types": {
+          "crashtest": 4,
+          "print-reftest": 8,
+          "reftest": 53,
+          "test262": 20,
+          "testharness": 134,
+          "wdspec": 1
+        },
+        "unmeasured_reasons": {
+          "not-selected": 220
+        }
+      },
+      "input-device-capabilities": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 3
+        },
+        "total": 3,
+        "types": {
+          "testharness": 3
+        },
+        "unmeasured_reasons": {
+          "not-selected": 3
+        }
+      },
+      "input-events": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 35
+        },
+        "total": 35,
+        "types": {
+          "crashtest": 1,
+          "testharness": 34
+        },
+        "unmeasured_reasons": {
+          "not-selected": 35
+        }
+      },
+      "installedapp": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 2
+        },
+        "total": 2,
+        "types": {
+          "testharness": 2
+        },
+        "unmeasured_reasons": {
+          "not-selected": 2
+        }
+      },
+      "intersection-observer": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 168
+        },
+        "total": 168,
+        "types": {
+          "crashtest": 3,
+          "reftest": 1,
+          "testharness": 164
+        },
+        "unmeasured_reasons": {
+          "not-selected": 168
+        }
+      },
+      "intervention-reporting": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 2
+        },
+        "total": 2,
+        "types": {
+          "testharness": 2
+        },
+        "unmeasured_reasons": {
+          "not-selected": 2
+        }
+      },
+      "is-input-pending": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 12
+        },
+        "total": 12,
+        "types": {
+          "testharness": 12
+        },
+        "unmeasured_reasons": {
+          "not-selected": 12
+        }
+      },
+      "jpegxl": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 68
+        },
+        "total": 68,
+        "types": {
+          "crashtest": 2,
+          "reftest": 51,
+          "testharness": 12,
+          "visual": 3
+        },
+        "unmeasured_reasons": {
+          "not-selected": 68
+        }
+      },
+      "js": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 35
+        },
+        "total": 35,
+        "types": {
+          "testharness": 35
+        },
+        "unmeasured_reasons": {
+          "not-selected": 35
+        }
+      },
+      "js-self-profiling": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 28
+        },
+        "total": 28,
+        "types": {
+          "testharness": 28
+        },
+        "unmeasured_reasons": {
+          "not-selected": 28
+        }
+      },
+      "keyboard-lock": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 7
+        },
+        "total": 7,
+        "types": {
+          "testharness": 7
+        },
+        "unmeasured_reasons": {
+          "not-selected": 7
+        }
+      },
+      "keyboard-map": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 8
+        },
+        "total": 8,
+        "types": {
+          "testharness": 8
+        },
+        "unmeasured_reasons": {
+          "not-selected": 8
+        }
+      },
+      "largest-contentful-paint": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 75
+        },
+        "total": 75,
+        "types": {
+          "testharness": 75
+        },
+        "unmeasured_reasons": {
+          "not-selected": 75
+        }
+      },
+      "layout-instability": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 83
+        },
+        "total": 83,
+        "types": {
+          "testharness": 83
+        },
+        "unmeasured_reasons": {
+          "not-selected": 83
+        }
+      },
+      "loading": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 53
+        },
+        "total": 53,
+        "types": {
+          "testharness": 53
+        },
+        "unmeasured_reasons": {
+          "not-selected": 53
+        }
+      },
+      "long-animation-frame": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 55
+        },
+        "total": 55,
+        "types": {
+          "testharness": 55
+        },
+        "unmeasured_reasons": {
+          "not-selected": 55
+        }
+      },
+      "longtask-timing": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 22
+        },
+        "total": 22,
+        "types": {
+          "testharness": 22
+        },
+        "unmeasured_reasons": {
+          "not-selected": 22
+        }
+      },
+      "magnetometer": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 10
+        },
+        "total": 10,
+        "types": {
+          "testharness": 10
+        },
+        "unmeasured_reasons": {
+          "not-selected": 10
+        }
+      },
+      "managed": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 2
+        },
+        "total": 2,
+        "types": {
+          "testharness": 2
+        },
+        "unmeasured_reasons": {
+          "not-selected": 2
+        }
+      },
+      "mathml": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 635
+        },
+        "total": 635,
+        "types": {
+          "crashtest": 126,
+          "reftest": 285,
+          "testharness": 224
+        },
+        "unmeasured_reasons": {
+          "not-selected": 635
+        }
+      },
+      "mathml-aam": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 4
+        },
+        "total": 4,
+        "types": {
+          "aamtest": 4
+        },
+        "unmeasured_reasons": {
+          "not-selected": 4
+        }
+      },
+      "measure-memory": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 16
+        },
+        "total": 16,
+        "types": {
+          "testharness": 16
+        },
+        "unmeasured_reasons": {
+          "not-selected": 16
+        }
+      },
+      "media-capabilities": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 12
+        },
+        "total": 12,
+        "types": {
+          "testharness": 12
+        },
+        "unmeasured_reasons": {
+          "not-selected": 12
+        }
+      },
+      "media-playback-quality": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 1
+        },
+        "total": 1,
+        "types": {
+          "testharness": 1
+        },
+        "unmeasured_reasons": {
+          "not-selected": 1
+        }
+      },
+      "media-source": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 99
+        },
+        "total": 99,
+        "types": {
+          "reftest": 1,
+          "testharness": 98
+        },
+        "unmeasured_reasons": {
+          "not-selected": 99
+        }
+      },
+      "mediacapture-extensions": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 13
+        },
+        "total": 13,
+        "types": {
+          "testharness": 13
+        },
+        "unmeasured_reasons": {
+          "not-selected": 13
+        }
+      },
+      "mediacapture-fromelement": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 12
+        },
+        "total": 12,
+        "types": {
+          "testharness": 12
+        },
+        "unmeasured_reasons": {
+          "not-selected": 12
+        }
+      },
+      "mediacapture-handle": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 1
+        },
+        "total": 1,
+        "types": {
+          "testharness": 1
+        },
+        "unmeasured_reasons": {
+          "not-selected": 1
+        }
+      },
+      "mediacapture-image": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 24
+        },
+        "total": 24,
+        "types": {
+          "crashtest": 1,
+          "testharness": 23
+        },
+        "unmeasured_reasons": {
+          "not-selected": 24
+        }
+      },
+      "mediacapture-insertable-streams": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 20
+        },
+        "total": 20,
+        "types": {
+          "testharness": 20
+        },
+        "unmeasured_reasons": {
+          "not-selected": 20
+        }
+      },
+      "mediacapture-record": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 120
+        },
+        "total": 120,
+        "types": {
+          "testharness": 120
+        },
+        "unmeasured_reasons": {
+          "not-selected": 120
+        }
+      },
+      "mediacapture-region": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 1
+        },
+        "total": 1,
+        "types": {
+          "testharness": 1
+        },
+        "unmeasured_reasons": {
+          "not-selected": 1
+        }
+      },
+      "mediacapture-streams": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 62
+        },
+        "total": 62,
+        "types": {
+          "crashtest": 1,
+          "manual": 1,
+          "testharness": 60
+        },
+        "unmeasured_reasons": {
+          "not-selected": 62
+        }
+      },
+      "mediasession": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 9
+        },
+        "total": 9,
+        "types": {
+          "testharness": 9
+        },
+        "unmeasured_reasons": {
+          "not-selected": 9
+        }
+      },
+      "merchant-validation": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 4
+        },
+        "total": 4,
+        "types": {
+          "testharness": 4
+        },
+        "unmeasured_reasons": {
+          "not-selected": 4
+        }
+      },
+      "mimesniff": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 7
+        },
+        "total": 7,
+        "types": {
+          "testharness": 7
+        },
+        "unmeasured_reasons": {
+          "not-selected": 7
+        }
+      },
+      "mixed-content": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 389
+        },
+        "total": 389,
+        "types": {
+          "testharness": 389
+        },
+        "unmeasured_reasons": {
+          "not-selected": 389
+        }
+      },
+      "mst-content-hint": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 4
+        },
+        "total": 4,
+        "types": {
+          "testharness": 4
+        },
+        "unmeasured_reasons": {
+          "not-selected": 4
+        }
+      },
+      "nav-tracking-mitigations": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 2
+        },
+        "total": 2,
+        "types": {
+          "testharness": 2
+        },
+        "unmeasured_reasons": {
+          "not-selected": 2
+        }
+      },
+      "navigation-api": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 538
+        },
+        "total": 538,
+        "types": {
+          "crashtest": 3,
+          "manual": 1,
+          "testharness": 534
+        },
+        "unmeasured_reasons": {
+          "not-selected": 538
+        }
+      },
+      "navigation-timing": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 62
+        },
+        "total": 62,
+        "types": {
+          "testharness": 62
+        },
+        "unmeasured_reasons": {
+          "not-selected": 62
+        }
+      },
+      "netinfo": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 3
+        },
+        "total": 3,
+        "types": {
+          "testharness": 3
+        },
+        "unmeasured_reasons": {
+          "not-selected": 3
+        }
+      },
+      "network-error-logging": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 12
+        },
+        "total": 12,
+        "types": {
+          "testharness": 12
+        },
+        "unmeasured_reasons": {
+          "not-selected": 12
+        }
+      },
+      "notifications": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 42
+        },
+        "total": 42,
+        "types": {
+          "crashtest": 2,
+          "manual": 11,
+          "testharness": 29
+        },
+        "unmeasured_reasons": {
+          "not-selected": 42
+        }
+      },
+      "old-tests": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 15
+        },
+        "total": 15,
+        "types": {
+          "testharness": 15
+        },
+        "unmeasured_reasons": {
+          "not-selected": 15
+        }
+      },
+      "orientation-event": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 39
+        },
+        "total": 39,
+        "types": {
+          "manual": 10,
+          "testharness": 29
+        },
+        "unmeasured_reasons": {
+          "not-selected": 39
+        }
+      },
+      "orientation-sensor": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 16
+        },
+        "total": 16,
+        "types": {
+          "testharness": 16
+        },
+        "unmeasured_reasons": {
+          "not-selected": 16
+        }
+      },
+      "page-lifecycle": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 6
+        },
+        "total": 6,
+        "types": {
+          "reftest": 1,
+          "testharness": 5
+        },
+        "unmeasured_reasons": {
+          "not-selected": 6
+        }
+      },
+      "page-visibility": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 13
+        },
+        "total": 13,
+        "types": {
+          "manual": 2,
+          "testharness": 11
+        },
+        "unmeasured_reasons": {
+          "not-selected": 13
+        }
+      },
+      "paint-timing": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 59
+        },
+        "total": 59,
+        "types": {
+          "testharness": 59
+        },
+        "unmeasured_reasons": {
+          "not-selected": 59
+        }
+      },
+      "payment-method-basic-card": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 6
+        },
+        "total": 6,
+        "types": {
+          "manual": 2,
+          "testharness": 4
+        },
+        "unmeasured_reasons": {
+          "not-selected": 6
+        }
+      },
+      "payment-method-id": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 1
+        },
+        "total": 1,
+        "types": {
+          "testharness": 1
+        },
+        "unmeasured_reasons": {
+          "not-selected": 1
+        }
+      },
+      "payment-method-manifest": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 11
+        },
+        "total": 11,
+        "types": {
+          "testharness": 11
+        },
+        "unmeasured_reasons": {
+          "not-selected": 11
+        }
+      },
+      "payment-request": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 68
+        },
+        "total": 68,
+        "types": {
+          "manual": 35,
+          "testharness": 33
+        },
+        "unmeasured_reasons": {
+          "not-selected": 68
+        }
+      },
+      "performance-timeline": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 76
+        },
+        "total": 76,
+        "types": {
+          "testharness": 76
+        },
+        "unmeasured_reasons": {
+          "not-selected": 76
+        }
+      },
+      "periodic-background-sync": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 3
+        },
+        "total": 3,
+        "types": {
+          "testharness": 3
+        },
+        "unmeasured_reasons": {
+          "not-selected": 3
+        }
+      },
+      "permissions": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 19
+        },
+        "total": 19,
+        "types": {
+          "testharness": 19
+        },
+        "unmeasured_reasons": {
+          "not-selected": 19
+        }
+      },
+      "permissions-policy": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 131
+        },
+        "total": 131,
+        "types": {
+          "manual": 5,
+          "reftest": 1,
+          "testharness": 125
+        },
+        "unmeasured_reasons": {
+          "not-selected": 131
+        }
+      },
+      "permissions-request": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 2
+        },
+        "total": 2,
+        "types": {
+          "testharness": 2
+        },
+        "unmeasured_reasons": {
+          "not-selected": 2
+        }
+      },
+      "permissions-revoke": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 2
+        },
+        "total": 2,
+        "types": {
+          "testharness": 2
+        },
+        "unmeasured_reasons": {
+          "not-selected": 2
+        }
+      },
+      "picture-in-picture": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 18
+        },
+        "total": 18,
+        "types": {
+          "testharness": 18
+        },
+        "unmeasured_reasons": {
+          "not-selected": 18
+        }
+      },
+      "png": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 73
+        },
+        "total": 73,
+        "types": {
+          "manual": 8,
+          "reftest": 61,
+          "testharness": 4
+        },
+        "unmeasured_reasons": {
+          "not-selected": 73
+        }
+      },
+      "pointerevents": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 271
+        },
+        "total": 271,
+        "types": {
+          "crashtest": 1,
+          "manual": 8,
+          "testharness": 262
+        },
+        "unmeasured_reasons": {
+          "not-selected": 271
+        }
+      },
+      "pointerlock": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 27
+        },
+        "total": 27,
+        "types": {
+          "manual": 7,
+          "testharness": 20
+        },
+        "unmeasured_reasons": {
+          "not-selected": 27
+        }
+      },
+      "preload": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 90
+        },
+        "total": 90,
+        "types": {
+          "crashtest": 1,
+          "reftest": 1,
+          "testharness": 88
+        },
+        "unmeasured_reasons": {
+          "not-selected": 90
+        }
+      },
+      "presentation-api": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 37
+        },
+        "total": 37,
+        "types": {
+          "manual": 24,
+          "testharness": 13
+        },
+        "unmeasured_reasons": {
+          "not-selected": 37
+        }
+      },
+      "print": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 1
+        },
+        "total": 1,
+        "types": {
+          "crashtest": 1
+        },
+        "unmeasured_reasons": {
+          "not-selected": 1
+        }
+      },
+      "private-click-measurement": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 1
+        },
+        "total": 1,
+        "types": {
+          "testharness": 1
+        },
+        "unmeasured_reasons": {
+          "not-selected": 1
+        }
+      },
+      "proximity": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 4
+        },
+        "total": 4,
+        "types": {
+          "testharness": 4
+        },
+        "unmeasured_reasons": {
+          "not-selected": 4
+        }
+      },
+      "push-api": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 18
+        },
+        "total": 18,
+        "types": {
+          "testharness": 18
+        },
+        "unmeasured_reasons": {
+          "not-selected": 18
+        }
+      },
+      "quirks": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 59
+        },
+        "total": 59,
+        "types": {
+          "crashtest": 3,
+          "manual": 1,
+          "reftest": 36,
+          "testharness": 19
+        },
+        "unmeasured_reasons": {
+          "not-selected": 59
+        }
+      },
+      "referrer-policy": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 1483
+        },
+        "total": 1483,
+        "types": {
+          "reftest": 1,
+          "testharness": 1482
+        },
+        "unmeasured_reasons": {
+          "not-selected": 1483
+        }
+      },
+      "remote-playback": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 18
+        },
+        "total": 18,
+        "types": {
+          "manual": 9,
+          "testharness": 9
+        },
+        "unmeasured_reasons": {
+          "not-selected": 18
+        }
+      },
+      "reporting": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 34
+        },
+        "total": 34,
+        "types": {
+          "testharness": 34
+        },
+        "unmeasured_reasons": {
+          "not-selected": 34
+        }
+      },
+      "requestidlecallback": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 21
+        },
+        "total": 21,
+        "types": {
+          "testharness": 21
+        },
+        "unmeasured_reasons": {
+          "not-selected": 21
+        }
+      },
+      "resize-observer": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 41
+        },
+        "total": 41,
+        "types": {
+          "crashtest": 1,
+          "reftest": 3,
+          "testharness": 37
+        },
+        "unmeasured_reasons": {
+          "not-selected": 41
+        }
+      },
+      "resource-timing": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 176
+        },
+        "total": 176,
+        "types": {
+          "testharness": 176
+        },
+        "unmeasured_reasons": {
+          "not-selected": 176
+        }
+      },
+      "sanitizer-api": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 51
+        },
+        "total": 51,
+        "types": {
+          "testharness": 51
+        },
+        "unmeasured_reasons": {
+          "not-selected": 51
+        }
+      },
+      "savedata": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 2
+        },
+        "total": 2,
+        "types": {
+          "testharness": 2
+        },
+        "unmeasured_reasons": {
+          "not-selected": 2
+        }
+      },
+      "scheduler": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 118
+        },
+        "total": 118,
+        "types": {
+          "testharness": 118
+        },
+        "unmeasured_reasons": {
+          "not-selected": 118
+        }
+      },
+      "screen-capture": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 15
+        },
+        "total": 15,
+        "types": {
+          "testharness": 15
+        },
+        "unmeasured_reasons": {
+          "not-selected": 15
+        }
+      },
+      "screen-details": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 3
+        },
+        "total": 3,
+        "types": {
+          "testharness": 3
+        },
+        "unmeasured_reasons": {
+          "not-selected": 3
+        }
+      },
+      "screen-orientation": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 16
+        },
+        "total": 16,
+        "types": {
+          "manual": 1,
+          "testharness": 15
+        },
+        "unmeasured_reasons": {
+          "not-selected": 16
+        }
+      },
+      "screen-wake-lock": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 19
+        },
+        "total": 19,
+        "types": {
+          "testharness": 19
+        },
+        "unmeasured_reasons": {
+          "not-selected": 19
+        }
+      },
+      "scroll-animations": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 293
+        },
+        "total": 293,
+        "types": {
+          "crashtest": 23,
+          "print-reftest": 4,
+          "reftest": 33,
+          "testharness": 233
+        },
+        "unmeasured_reasons": {
+          "not-selected": 293
+        }
+      },
+      "scroll-performance-timing": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 1
+        },
+        "total": 1,
+        "types": {
+          "testharness": 1
+        },
+        "unmeasured_reasons": {
+          "not-selected": 1
+        }
+      },
+      "scroll-to-text-fragment": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 39
+        },
+        "total": 39,
+        "types": {
+          "reftest": 1,
+          "testharness": 38
+        },
+        "unmeasured_reasons": {
+          "not-selected": 39
+        }
+      },
+      "secure-contexts": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 13
+        },
+        "total": 13,
+        "types": {
+          "testharness": 13
+        },
+        "unmeasured_reasons": {
+          "not-selected": 13
+        }
+      },
+      "secure-payment-confirmation": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 20
+        },
+        "total": 20,
+        "types": {
+          "testharness": 20
+        },
+        "unmeasured_reasons": {
+          "not-selected": 20
+        }
+      },
+      "selection": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 242
+        },
+        "total": 242,
+        "types": {
+          "crashtest": 39,
+          "manual": 1,
+          "print-reftest": 1,
+          "reftest": 24,
+          "testharness": 177
+        },
+        "unmeasured_reasons": {
+          "not-selected": 242
+        }
+      },
+      "serial": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 15
+        },
+        "total": 15,
+        "types": {
+          "manual": 6,
+          "testharness": 9
+        },
+        "unmeasured_reasons": {
+          "not-selected": 15
+        }
+      },
+      "server-timing": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 10
+        },
+        "total": 10,
+        "types": {
+          "testharness": 10
+        },
+        "unmeasured_reasons": {
+          "not-selected": 10
+        }
+      },
+      "service-workers": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 342
+        },
+        "total": 342,
+        "types": {
+          "crashtest": 3,
+          "manual": 5,
+          "reftest": 1,
+          "testharness": 333
+        },
+        "unmeasured_reasons": {
+          "not-selected": 342
+        }
+      },
+      "shadow-dom": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 424
+        },
+        "total": 424,
+        "types": {
+          "crashtest": 45,
+          "reftest": 28,
+          "testharness": 351
+        },
+        "unmeasured_reasons": {
+          "not-selected": 424
+        }
+      },
+      "shape-detection": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 28
+        },
+        "total": 28,
+        "types": {
+          "testharness": 28
+        },
+        "unmeasured_reasons": {
+          "not-selected": 28
+        }
+      },
+      "signed-exchange": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 60
+        },
+        "total": 60,
+        "types": {
+          "testharness": 60
+        },
+        "unmeasured_reasons": {
+          "not-selected": 60
+        }
+      },
+      "soft-navigation-heuristics": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 96
+        },
+        "total": 96,
+        "types": {
+          "testharness": 96
+        },
+        "unmeasured_reasons": {
+          "not-selected": 96
+        }
+      },
+      "speculation-rules": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 551
+        },
+        "total": 551,
+        "types": {
+          "testharness": 551
+        },
+        "unmeasured_reasons": {
+          "not-selected": 551
+        }
+      },
+      "speech-api": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 26
+        },
+        "total": 26,
+        "types": {
+          "manual": 8,
+          "testharness": 18
+        },
+        "unmeasured_reasons": {
+          "not-selected": 26
+        }
+      },
+      "storage": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 57
+        },
+        "total": 57,
+        "types": {
+          "manual": 1,
+          "testharness": 56
+        },
+        "unmeasured_reasons": {
+          "not-selected": 57
+        }
+      },
+      "storage-access-api": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 42
+        },
+        "total": 42,
+        "types": {
+          "testharness": 42
+        },
+        "unmeasured_reasons": {
+          "not-selected": 42
+        }
+      },
+      "streams": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 319
+        },
+        "total": 319,
+        "types": {
+          "crashtest": 11,
+          "testharness": 308
+        },
+        "unmeasured_reasons": {
+          "not-selected": 319
+        }
+      },
+      "subapps": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 8
+        },
+        "total": 8,
+        "types": {
+          "testharness": 8
+        },
+        "unmeasured_reasons": {
+          "not-selected": 8
+        }
+      },
+      "subresource-integrity": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 39
+        },
+        "total": 39,
+        "types": {
+          "testharness": 39
+        },
+        "unmeasured_reasons": {
+          "not-selected": 39
+        }
+      },
+      "svg": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 2124
+        },
+        "total": 2124,
+        "types": {
+          "crashtest": 57,
+          "manual": 514,
+          "print-reftest": 8,
+          "reftest": 717,
+          "testharness": 827,
+          "visual": 1
+        },
+        "unmeasured_reasons": {
+          "not-selected": 2124
+        }
+      },
+      "svg-aam": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 7
+        },
+        "total": 7,
+        "types": {
+          "testharness": 7
+        },
+        "unmeasured_reasons": {
+          "not-selected": 7
+        }
+      },
+      "third_party": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 53871
+        },
+        "total": 53871,
+        "types": {
+          "test262": 53871
+        },
+        "unmeasured_reasons": {
+          "not-selected": 53871
+        }
+      },
+      "timing-entrytypes-registry": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 3
+        },
+        "total": 3,
+        "types": {
+          "testharness": 3
+        },
+        "unmeasured_reasons": {
+          "not-selected": 3
+        }
+      },
+      "touch-events": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 16
+        },
+        "total": 16,
+        "types": {
+          "crashtest": 1,
+          "manual": 1,
+          "testharness": 14
+        },
+        "unmeasured_reasons": {
+          "not-selected": 16
+        }
+      },
+      "trust-tokens": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 3
+        },
+        "total": 3,
+        "types": {
+          "testharness": 3
+        },
+        "unmeasured_reasons": {
+          "not-selected": 3
+        }
+      },
+      "trusted-types": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 251
+        },
+        "total": 251,
+        "types": {
+          "crashtest": 1,
+          "reftest": 1,
+          "testharness": 249
+        },
+        "unmeasured_reasons": {
+          "not-selected": 251
+        }
+      },
+      "ua-client-hints": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 4
+        },
+        "total": 4,
+        "types": {
+          "testharness": 4
+        },
+        "unmeasured_reasons": {
+          "not-selected": 4
+        }
+      },
+      "uievents": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 82
+        },
+        "total": 82,
+        "types": {
+          "crashtest": 1,
+          "manual": 6,
+          "testharness": 75
+        },
+        "unmeasured_reasons": {
+          "not-selected": 82
+        }
+      },
+      "upgrade-insecure-requests": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 195
+        },
+        "total": 195,
+        "types": {
+          "testharness": 195
+        },
+        "unmeasured_reasons": {
+          "not-selected": 195
+        }
+      },
+      "url": {
+        "excluded": false,
+        "statuses": {
+          "pass": 1,
+          "unmeasured": 78
+        },
+        "total": 79,
+        "types": {
+          "testharness": 79
+        },
+        "unmeasured_reasons": {
+          "missing-dependency:worker-dedicated-runtime": 1,
+          "not-selected": 77
+        }
+      },
+      "urlpattern": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 30
+        },
+        "total": 30,
+        "types": {
+          "testharness": 30
+        },
+        "unmeasured_reasons": {
+          "not-selected": 30
+        }
+      },
+      "user-timing": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 61
+        },
+        "total": 61,
+        "types": {
+          "testharness": 61
+        },
+        "unmeasured_reasons": {
+          "not-selected": 61
+        }
+      },
+      "vibration": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 14
+        },
+        "total": 14,
+        "types": {
+          "manual": 10,
+          "testharness": 4
+        },
+        "unmeasured_reasons": {
+          "not-selected": 14
+        }
+      },
+      "video-rvfc": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 8
+        },
+        "total": 8,
+        "types": {
+          "testharness": 8
+        },
+        "unmeasured_reasons": {
+          "not-selected": 8
+        }
+      },
+      "viewport": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 1
+        },
+        "total": 1,
+        "types": {
+          "testharness": 1
+        },
+        "unmeasured_reasons": {
+          "not-selected": 1
+        }
+      },
+      "viewport-segments": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 3
+        },
+        "total": 3,
+        "types": {
+          "testharness": 3
+        },
+        "unmeasured_reasons": {
+          "not-selected": 3
+        }
+      },
+      "virtual-keyboard": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 5
+        },
+        "total": 5,
+        "types": {
+          "manual": 2,
+          "testharness": 3
+        },
+        "unmeasured_reasons": {
+          "not-selected": 5
+        }
+      },
+      "visual-viewport": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 31
+        },
+        "total": 31,
+        "types": {
+          "manual": 10,
+          "testharness": 21
+        },
+        "unmeasured_reasons": {
+          "not-selected": 31
+        }
+      },
+      "wai-aria": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 268
+        },
+        "total": 268,
+        "types": {
+          "manual": 233,
+          "testharness": 35
+        },
+        "unmeasured_reasons": {
+          "not-selected": 268
+        }
+      },
+      "wasm": {
+        "excluded": false,
+        "statuses": {
+          "pass": 1,
+          "unmeasured": 627
+        },
+        "total": 628,
+        "types": {
+          "testharness": 628
+        },
+        "unmeasured_reasons": {
+          "missing-dependency:jsshell-runner": 1,
+          "missing-dependency:worker-dedicated-runtime": 1,
+          "not-selected": 625
+        }
+      },
+      "web-animations": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 208
+        },
+        "total": 208,
+        "types": {
+          "crashtest": 46,
+          "reftest": 18,
+          "testharness": 144
+        },
+        "unmeasured_reasons": {
+          "not-selected": 208
+        }
+      },
+      "web-based-payment-handler": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 19
+        },
+        "total": 19,
+        "types": {
+          "manual": 6,
+          "testharness": 13
+        },
+        "unmeasured_reasons": {
+          "not-selected": 19
+        }
+      },
+      "web-bundle": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 29
+        },
+        "total": 29,
+        "types": {
+          "testharness": 29
+        },
+        "unmeasured_reasons": {
+          "not-selected": 29
+        }
+      },
+      "web-extensions": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 7
+        },
+        "total": 7,
+        "types": {
+          "testharness": 7
+        },
+        "unmeasured_reasons": {
+          "not-selected": 7
+        }
+      },
+      "web-install": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 5
+        },
+        "total": 5,
+        "types": {
+          "testharness": 5
+        },
+        "unmeasured_reasons": {
+          "not-selected": 5
+        }
+      },
+      "web-locks": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 91
+        },
+        "total": 91,
+        "types": {
+          "crashtest": 5,
+          "testharness": 86
+        },
+        "unmeasured_reasons": {
+          "not-selected": 91
+        }
+      },
+      "web-monetization": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 1
+        },
+        "total": 1,
+        "types": {
+          "testharness": 1
+        },
+        "unmeasured_reasons": {
+          "not-selected": 1
+        }
+      },
+      "web-nfc": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 15
+        },
+        "total": 15,
+        "types": {
+          "manual": 4,
+          "testharness": 11
+        },
+        "unmeasured_reasons": {
+          "not-selected": 15
+        }
+      },
+      "web-otp": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 1
+        },
+        "total": 1,
+        "types": {
+          "testharness": 1
+        },
+        "unmeasured_reasons": {
+          "not-selected": 1
+        }
+      },
+      "web-share": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 30
+        },
+        "total": 30,
+        "types": {
+          "manual": 15,
+          "testharness": 15
+        },
+        "unmeasured_reasons": {
+          "not-selected": 30
+        }
+      },
+      "webaudio": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 360
+        },
+        "total": 360,
+        "types": {
+          "crashtest": 9,
+          "testharness": 351
+        },
+        "unmeasured_reasons": {
+          "not-selected": 360
+        }
+      },
+      "webauthn": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 57
+        },
+        "total": 57,
+        "types": {
+          "manual": 1,
+          "testharness": 56
+        },
+        "unmeasured_reasons": {
+          "not-selected": 57
+        }
+      },
+      "webcodecs": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 365
+        },
+        "total": 365,
+        "types": {
+          "crashtest": 4,
+          "testharness": 361
+        },
+        "unmeasured_reasons": {
+          "not-selected": 365
+        }
+      },
+      "webdriver": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 703
+        },
+        "total": 703,
+        "types": {
+          "testharness": 1,
+          "wdspec": 702
+        },
+        "unmeasured_reasons": {
+          "not-selected": 703
+        }
+      },
+      "webgl": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 29
+        },
+        "total": 29,
+        "types": {
+          "crashtest": 1,
+          "reftest": 2,
+          "testharness": 26
+        },
+        "unmeasured_reasons": {
+          "not-selected": 29
+        }
+      },
+      "webhid": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 6
+        },
+        "total": 6,
+        "types": {
+          "testharness": 6
+        },
+        "unmeasured_reasons": {
+          "not-selected": 6
+        }
+      },
+      "webidl": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 63
+        },
+        "total": 63,
+        "types": {
+          "testharness": 63
+        },
+        "unmeasured_reasons": {
+          "not-selected": 63
+        }
+      },
+      "webmcp": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 89
+        },
+        "total": 89,
+        "types": {
+          "crashtest": 5,
+          "testharness": 84
+        },
+        "unmeasured_reasons": {
+          "not-selected": 89
+        }
+      },
+      "webmessaging": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 170
+        },
+        "total": 170,
+        "types": {
+          "testharness": 170
+        },
+        "unmeasured_reasons": {
+          "not-selected": 170
+        }
+      },
+      "webmidi": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 1
+        },
+        "total": 1,
+        "types": {
+          "testharness": 1
+        },
+        "unmeasured_reasons": {
+          "not-selected": 1
+        }
+      },
+      "webnn": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 622
+        },
+        "total": 622,
+        "types": {
+          "testharness": 622
+        },
+        "unmeasured_reasons": {
+          "not-selected": 622
+        }
+      },
+      "webrtc": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 271
+        },
+        "total": 271,
+        "types": {
+          "testharness": 271
+        },
+        "unmeasured_reasons": {
+          "not-selected": 271
+        }
+      },
+      "webrtc-encoded-transform": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 42
+        },
+        "total": 42,
+        "types": {
+          "testharness": 42
+        },
+        "unmeasured_reasons": {
+          "not-selected": 42
+        }
+      },
+      "webrtc-extensions": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 14
+        },
+        "total": 14,
+        "types": {
+          "testharness": 14
+        },
+        "unmeasured_reasons": {
+          "not-selected": 14
+        }
+      },
+      "webrtc-ice": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 1
+        },
+        "total": 1,
+        "types": {
+          "testharness": 1
+        },
+        "unmeasured_reasons": {
+          "not-selected": 1
+        }
+      },
+      "webrtc-identity": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 4
+        },
+        "total": 4,
+        "types": {
+          "testharness": 4
+        },
+        "unmeasured_reasons": {
+          "not-selected": 4
+        }
+      },
+      "webrtc-priority": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 2
+        },
+        "total": 2,
+        "types": {
+          "testharness": 2
+        },
+        "unmeasured_reasons": {
+          "not-selected": 2
+        }
+      },
+      "webrtc-stats": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 11
+        },
+        "total": 11,
+        "types": {
+          "testharness": 11
+        },
+        "unmeasured_reasons": {
+          "not-selected": 11
+        }
+      },
+      "webrtc-svc": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 5
+        },
+        "total": 5,
+        "types": {
+          "testharness": 5
+        },
+        "unmeasured_reasons": {
+          "not-selected": 5
+        }
+      },
+      "websockets": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 800
+        },
+        "total": 800,
+        "types": {
+          "testharness": 800
+        },
+        "unmeasured_reasons": {
+          "not-selected": 800
+        }
+      },
+      "webstorage": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 56
+        },
+        "total": 56,
+        "types": {
+          "manual": 2,
+          "testharness": 54
+        },
+        "unmeasured_reasons": {
+          "not-selected": 56
+        }
+      },
+      "webtransport": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 155
+        },
+        "total": 155,
+        "types": {
+          "crashtest": 1,
+          "testharness": 154
+        },
+        "unmeasured_reasons": {
+          "not-selected": 155
+        }
+      },
+      "webusb": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 54
+        },
+        "total": 54,
+        "types": {
+          "manual": 5,
+          "testharness": 49
+        },
+        "unmeasured_reasons": {
+          "not-selected": 54
+        }
+      },
+      "webvtt": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 329
+        },
+        "total": 329,
+        "types": {
+          "reftest": 254,
+          "testharness": 75
+        },
+        "unmeasured_reasons": {
+          "not-selected": 329
+        }
+      },
+      "webxr": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 184
+        },
+        "total": 184,
+        "types": {
+          "testharness": 184
+        },
+        "unmeasured_reasons": {
+          "not-selected": 184
+        }
+      },
+      "window-management": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 6
+        },
+        "total": 6,
+        "types": {
+          "testharness": 6
+        },
+        "unmeasured_reasons": {
+          "not-selected": 6
+        }
+      },
+      "workers": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 340
+        },
+        "total": 340,
+        "types": {
+          "testharness": 340
+        },
+        "unmeasured_reasons": {
+          "not-selected": 340
+        }
+      },
+      "worklets": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 22
+        },
+        "total": 22,
+        "types": {
+          "testharness": 22
+        },
+        "unmeasured_reasons": {
+          "not-selected": 22
+        }
+      },
+      "x-frame-options": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 6
+        },
+        "total": 6,
+        "types": {
+          "testharness": 6
+        },
+        "unmeasured_reasons": {
+          "not-selected": 6
+        }
+      },
+      "xhr": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 450
+        },
+        "total": 450,
+        "types": {
+          "manual": 3,
+          "testharness": 447
+        },
+        "unmeasured_reasons": {
+          "not-selected": 450
+        }
+      },
+      "xml": {
+        "excluded": false,
+        "statuses": {
+          "unmeasured": 34
+        },
+        "total": 34,
+        "types": {
+          "crashtest": 16,
+          "reftest": 3,
+          "testharness": 15
+        },
+        "unmeasured_reasons": {
+          "not-selected": 34
+        }
+      }
+    },
+    "by_type": {
+      "aamtest": {
+        "unmeasured": 301
+      },
+      "crashtest": {
+        "pass": 1,
+        "unmeasured": 2202
+      },
+      "manual": {
+        "unmeasured": 3047
+      },
+      "print-reftest": {
+        "unmeasured": 460
+      },
+      "reftest": {
+        "pass": 1,
+        "unmeasured": 29929
+      },
+      "test262": {
+        "unmeasured": 53891
+      },
+      "testharness": {
+        "pass": 3,
+        "unmeasured": 41023
+      },
+      "visual": {
+        "unmeasured": 2714
+      },
+      "wdspec": {
+        "unmeasured": 703
+      }
+    },
+    "denominator": {
+      "excluded_items": 0,
+      "included_items": 134275,
+      "whole_corpus_items": 134275
+    },
+    "executed_runner_counts": {
+      "crashtest": 1,
+      "dom": 1,
+      "idlharness": 1,
+      "reftest": 1,
+      "wasm": 1
+    },
+    "execution_mode": "in-process-aux-runners+headless-crashtest-adapter",
+    "pass_rate": {
+      "denominator": 134275,
+      "passed": 5,
+      "permille": 0
+    },
+    "results": [
+      {
+        "detail": {
+          "exit_code": 0,
+          "output_bytes": 14755,
+          "output_sha256": "bc99d85e2f08900528ead57fb35caf99ba8f182391182adf16c2c575ee72819f",
+          "report_error": "",
+          "report_readable": true,
+          "script_errors": 0,
+          "scripts_executed": 1,
+          "timeout_ms": 10000
+        },
+        "directory": "dom",
+        "id": "crashtest:/dom/crashtests/adoptNode-reparenting.html",
+        "reason": null,
+        "runner": "crashtest",
+        "source": "dom/crashtests/adoptNode-reparenting.html",
+        "status": "pass",
+        "type": "crashtest",
+        "url": "/dom/crashtests/adoptNode-reparenting.html"
+      },
+      {
+        "detail": {
+          "differing_pixels": 0,
+          "max_channel_delta": 0,
+          "runner_status": "pass"
+        },
+        "directory": "css",
+        "id": "reftest:/css/css-color/a98rgb-001.html",
+        "reason": null,
+        "runner": "reftest",
+        "source": "css/css-color/a98rgb-001.html",
+        "status": "pass",
+        "type": "reftest",
+        "url": "/css/css-color/a98rgb-001.html"
+      },
+      {
+        "detail": {
+          "error": 0,
+          "fail": 0,
+          "notes": 0,
+          "pass": 4,
+          "skipped_externals": 0,
+          "subtests": 4,
+          "unsupported": 0
+        },
+        "directory": "dom",
+        "id": "testharness:/dom/events/AddEventListenerOptions-once.any.html",
+        "reason": null,
+        "runner": "dom",
+        "source": "dom/events/AddEventListenerOptions-once.any.js",
+        "status": "pass",
+        "type": "testharness",
+        "url": "/dom/events/AddEventListenerOptions-once.any.html"
+      },
+      {
+        "detail": {},
+        "directory": "dom",
+        "id": "testharness:/dom/events/AddEventListenerOptions-once.any.worker.html",
+        "reason": "missing-dependency:worker-dedicated-runtime",
+        "runner": null,
+        "source": "dom/events/AddEventListenerOptions-once.any.js",
+        "status": "unmeasured",
+        "type": "testharness",
+        "url": "/dom/events/AddEventListenerOptions-once.any.worker.html"
+      },
+      {
+        "detail": {
+          "error": 0,
+          "fail": 0,
+          "notes": 0,
+          "pass": 77,
+          "skipped_externals": 0,
+          "subtests": 77,
+          "unsupported": 0
+        },
+        "directory": "url",
+        "id": "testharness:/url/idlharness.any.html",
+        "reason": null,
+        "runner": "idlharness",
+        "source": "url/idlharness.any.js",
+        "status": "pass",
+        "type": "testharness",
+        "url": "/url/idlharness.any.html"
+      },
+      {
+        "detail": {},
+        "directory": "url",
+        "id": "testharness:/url/idlharness.any.worker.html",
+        "reason": "missing-dependency:worker-dedicated-runtime",
+        "runner": null,
+        "source": "url/idlharness.any.js",
+        "status": "unmeasured",
+        "type": "testharness",
+        "url": "/url/idlharness.any.worker.html"
+      },
+      {
+        "detail": {
+          "error": 0,
+          "fail": 0,
+          "notes": 1,
+          "pass": 10,
+          "skipped_externals": 0,
+          "subtests": 10,
+          "unsupported": 0
+        },
+        "directory": "wasm",
+        "id": "testharness:/wasm/jsapi/module/constructor.any.html",
+        "reason": null,
+        "runner": "wasm",
+        "source": "wasm/jsapi/module/constructor.any.js",
+        "status": "pass",
+        "type": "testharness",
+        "url": "/wasm/jsapi/module/constructor.any.html"
+      },
+      {
+        "detail": {},
+        "directory": "wasm",
+        "id": "testharness:/wasm/jsapi/module/constructor.any.js",
+        "reason": "missing-dependency:jsshell-runner",
+        "runner": null,
+        "source": "wasm/jsapi/module/constructor.any.js",
+        "status": "unmeasured",
+        "type": "testharness",
+        "url": "/wasm/jsapi/module/constructor.any.js"
+      },
+      {
+        "detail": {},
+        "directory": "wasm",
+        "id": "testharness:/wasm/jsapi/module/constructor.any.worker.html",
+        "reason": "missing-dependency:worker-dedicated-runtime",
+        "runner": null,
+        "source": "wasm/jsapi/module/constructor.any.js",
+        "status": "unmeasured",
+        "type": "testharness",
+        "url": "/wasm/jsapi/module/constructor.any.worker.html"
+      }
+    ],
+    "results_digest": "8d2a8cada9a000aa6603cbc2153f0440da2eb8f5172e9fd998f8af47a2317d6a",
+    "results_included": true,
+    "runner_binaries": {
+      "crashtest": {
+        "available": true,
+        "bytes": 128788832,
+        "name": "ae-shell-headless",
+        "path": "target/debug/ae-shell-headless",
+        "sha256": "3e8ceffd0a63d030bb22cf032ee56832e0a8cbad2b81aa360beb2c66d61d016e"
+      },
+      "dom": {
+        "available": true,
+        "bytes": 105168592,
+        "name": "wpt_dom_runner",
+        "path": "target/debug/wpt_dom_runner",
+        "sha256": "faa1349eb021d0c4e2f871d900072cff42e393a7960f2458d2d29e790a173d05"
+      },
+      "idlharness": {
+        "available": true,
+        "bytes": 105131992,
+        "name": "wpt_idlharness_runner",
+        "path": "target/debug/wpt_idlharness_runner",
+        "sha256": "a1a9ea9e13b42fdcadc022a7096eb0d40a10db2cbeb2e03cca40232328648e54"
+      },
+      "reftest": {
+        "available": true,
+        "bytes": 126369200,
+        "name": "wpt_reftest_runner",
+        "path": "target/debug/wpt_reftest_runner",
+        "sha256": "66381cb2294b508e0a7823d06164572ee9a295ea7f373b7d0a6f184f5c377c07"
+      },
+      "test262": {
+        "available": true,
+        "bytes": 75413824,
+        "name": "test262_runner",
+        "path": "target/debug/test262_runner",
+        "sha256": "93ab82ae0a687f7babddb15b991313e97f919a0af63e3135ebdd2741530e2bf1"
+      },
+      "wasm": {
+        "available": true,
+        "bytes": 72883664,
+        "name": "wpt_wasm_runner",
+        "path": "target/debug/wpt_wasm_runner",
+        "sha256": "4a91427da1e9b384b6a1a1ca9096971cda0f17c099197617f5a195a31baa49b5"
+      }
+    },
+    "status_counts": {
+      "included": {
+        "pass": 5,
+        "unmeasured": 134270
+      },
+      "whole_corpus": {
+        "pass": 5,
+        "unmeasured": 134270
+      }
+    },
+    "unmeasured_by_dependency": {
+      "jsshell-runner": 1,
+      "worker-dedicated-runtime": 3
+    },
+    "unmeasured_reasons": {
+      "missing-dependency:jsshell-runner": 1,
+      "missing-dependency:worker-dedicated-runtime": 3,
+      "not-selected": 134266
+    }
+  },
+  "schema": "aux-engine/conformance/wpt-full-suite/1",
+  "selection": {
+    "is_full_corpus": false,
+    "mode": "filtered",
+    "selected_items": 9,
+    "selectors": {
+      "source_prefixes": [
+        "css/css-color/a98rgb-001.html",
+        "dom/crashtests/adoptNode-reparenting.html",
+        "dom/events/AddEventListenerOptions-once.any.js",
+        "url/idlharness.any.js",
+        "wasm/jsapi/module/constructor.any.js"
+      ],
+      "url_prefixes": []
+    }
+  }
+}

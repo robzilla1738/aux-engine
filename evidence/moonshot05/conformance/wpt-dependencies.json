@@ -1,0 +1,343 @@
+{
+  "binaries": {
+    "crashtest": {
+      "available": true,
+      "bytes": 128788832,
+      "name": "ae-shell-headless",
+      "path": "target/debug/ae-shell-headless",
+      "sha256": "3e8ceffd0a63d030bb22cf032ee56832e0a8cbad2b81aa360beb2c66d61d016e"
+    },
+    "dom": {
+      "available": true,
+      "bytes": 105168592,
+      "name": "wpt_dom_runner",
+      "path": "target/debug/wpt_dom_runner",
+      "sha256": "faa1349eb021d0c4e2f871d900072cff42e393a7960f2458d2d29e790a173d05"
+    },
+    "idlharness": {
+      "available": true,
+      "bytes": 105131992,
+      "name": "wpt_idlharness_runner",
+      "path": "target/debug/wpt_idlharness_runner",
+      "sha256": "a1a9ea9e13b42fdcadc022a7096eb0d40a10db2cbeb2e03cca40232328648e54"
+    },
+    "reftest": {
+      "available": true,
+      "bytes": 126369200,
+      "name": "wpt_reftest_runner",
+      "path": "target/debug/wpt_reftest_runner",
+      "sha256": "66381cb2294b508e0a7823d06164572ee9a295ea7f373b7d0a6f184f5c377c07"
+    },
+    "test262": {
+      "available": true,
+      "bytes": 75413824,
+      "name": "test262_runner",
+      "path": "target/debug/test262_runner",
+      "sha256": "93ab82ae0a687f7babddb15b991313e97f919a0af63e3135ebdd2741530e2bf1"
+    },
+    "wasm": {
+      "available": true,
+      "bytes": 72883664,
+      "name": "wpt_wasm_runner",
+      "path": "target/debug/wpt_wasm_runner",
+      "sha256": "4a91427da1e9b384b6a1a1ca9096971cda0f17c099197617f5a195a31baa49b5"
+    }
+  },
+  "browsers": {
+    "chrome": {
+      "automation_ready": false,
+      "binary_present": true,
+      "driver_present": false,
+      "installed": true,
+      "matches_pin": true,
+      "missing": [
+        "chromedriver",
+        "wptrunner-aux-product"
+      ],
+      "path": ".corpora/oracles/chrome-for-testing/160.0.8195.7/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+      "pin_version": "160.0.8195.7",
+      "reason": "no Chromium WebDriver session and no wptrunner product for Aux Engine",
+      "version_output": "Google Chrome for Testing 160.0.8195.7"
+    },
+    "firefox": {
+      "automation_ready": false,
+      "binary_present": false,
+      "driver_present": false,
+      "installed": false,
+      "missing": [
+        "firefox-binary",
+        "geckodriver",
+        "wptrunner-aux-product"
+      ],
+      "reason": "no Gecko WebDriver session and no wptrunner product for Aux Engine"
+    },
+    "safari": {
+      "app_present": true,
+      "automation_ready": false,
+      "driver_present": true,
+      "installed": true,
+      "missing": [
+        "wptrunner-aux-product"
+      ],
+      "reason": "wptrunner Safari session is not enabled/integrated for Aux Engine"
+    }
+  },
+  "missing_dependencies": [
+    "aamtest-runner",
+    "browser:chrome:automation",
+    "browser:firefox:automation",
+    "browser:firefox:installed",
+    "browser:safari:automation",
+    "conformance-checker",
+    "crashtest-extension",
+    "crashtest-testdriver",
+    "extension-runner",
+    "html-extension-runner",
+    "https-server",
+    "jsshell-runner",
+    "module-script-runner",
+    "print-reftest-runner",
+    "reftest-dpi",
+    "reftest-extension",
+    "reftest-testdriver",
+    "reftest-viewport",
+    "shadowrealm-runtime",
+    "testdriver:full-browser",
+    "visual-browser-runner",
+    "webdriver-browser",
+    "window-js-runner",
+    "worker-dedicated-runtime",
+    "worker-module-runtime",
+    "worker-service-runtime",
+    "worker-shared-runtime",
+    "wpt-test262-browser-runner",
+    "wptserve-substitution",
+    "wptserve:aux-http-transport"
+  ],
+  "receipts": [
+    {
+      "available": false,
+      "detail": "no accessibility API mapping test runner",
+      "id": "aamtest-runner"
+    },
+    {
+      "available": false,
+      "detail": "no Chromium WebDriver session and no wptrunner product for Aux Engine",
+      "id": "browser:chrome:automation"
+    },
+    {
+      "available": true,
+      "detail": "no Chromium WebDriver session and no wptrunner product for Aux Engine",
+      "id": "browser:chrome:installed"
+    },
+    {
+      "available": false,
+      "detail": "no Gecko WebDriver session and no wptrunner product for Aux Engine",
+      "id": "browser:firefox:automation"
+    },
+    {
+      "available": false,
+      "detail": "no Gecko WebDriver session and no wptrunner product for Aux Engine",
+      "id": "browser:firefox:installed"
+    },
+    {
+      "available": false,
+      "detail": "wptrunner Safari session is not enabled/integrated for Aux Engine",
+      "id": "browser:safari:automation"
+    },
+    {
+      "available": true,
+      "detail": "wptrunner Safari session is not enabled/integrated for Aux Engine",
+      "id": "browser:safari:installed"
+    },
+    {
+      "available": false,
+      "detail": "no HTML conformance-checker runner",
+      "id": "conformance-checker"
+    },
+    {
+      "available": false,
+      "detail": "crashtest adapter renders HTML documents only",
+      "id": "crashtest-extension"
+    },
+    {
+      "available": false,
+      "detail": "crashtest adapter has no testdriver/browser session",
+      "id": "crashtest-testdriver"
+    },
+    {
+      "available": false,
+      "detail": "no WebExtension test runner",
+      "id": "extension-runner"
+    },
+    {
+      "available": false,
+      "detail": "DOM runner executes .html, not .htm/.xht/.xhtml/.svg",
+      "id": "html-extension-runner"
+    },
+    {
+      "available": false,
+      "detail": "offline in-process runners do not serve HTTPS/wptserve",
+      "id": "https-server"
+    },
+    {
+      "available": false,
+      "detail": "no jsshell Test262 runner",
+      "id": "jsshell-runner"
+    },
+    {
+      "available": false,
+      "detail": "in-process HTML runner skips type=module scripts",
+      "id": "module-script-runner"
+    },
+    {
+      "available": false,
+      "detail": "no print/PDF reftest runner",
+      "id": "print-reftest-runner"
+    },
+    {
+      "available": false,
+      "detail": "reftest runner is fixed at 1x device pixel ratio",
+      "id": "reftest-dpi"
+    },
+    {
+      "available": false,
+      "detail": "reftest runner supports .html/.xht/.xhtml/.xml only",
+      "id": "reftest-extension"
+    },
+    {
+      "available": false,
+      "detail": "reftest runner has no testdriver/browser session",
+      "id": "reftest-testdriver"
+    },
+    {
+      "available": false,
+      "detail": "reftest runner is fixed at WPT's 800x600 viewport",
+      "id": "reftest-viewport"
+    },
+    {
+      "available": true,
+      "detail": "ae-shell-headless",
+      "id": "runner:crashtest"
+    },
+    {
+      "available": true,
+      "detail": "wpt_dom_runner",
+      "id": "runner:dom"
+    },
+    {
+      "available": true,
+      "detail": "wpt_idlharness_runner",
+      "id": "runner:idlharness"
+    },
+    {
+      "available": true,
+      "detail": "wpt_reftest_runner",
+      "id": "runner:reftest"
+    },
+    {
+      "available": true,
+      "detail": "test262_runner",
+      "id": "runner:test262"
+    },
+    {
+      "available": true,
+      "detail": "wpt_wasm_runner",
+      "id": "runner:wasm"
+    },
+    {
+      "available": false,
+      "detail": "no ShadowRealm test runner",
+      "id": "shadowrealm-runtime"
+    },
+    {
+      "available": false,
+      "detail": "needs a browser/wptrunner WebDriver session",
+      "id": "testdriver:full-browser"
+    },
+    {
+      "available": true,
+      "detail": "DOM prelude implements click, get_computed_label, get_computed_role",
+      "id": "testdriver:in-process-subset"
+    },
+    {
+      "available": false,
+      "detail": "no browser visual-test runner",
+      "id": "visual-browser-runner"
+    },
+    {
+      "available": false,
+      "detail": "no wptrunner/browser WebDriver session for wdspec",
+      "id": "webdriver-browser"
+    },
+    {
+      "available": false,
+      "detail": "DOM runner executes .html and .any.js, not .window.js",
+      "id": "window-js-runner"
+    },
+    {
+      "available": false,
+      "detail": "no in-process dedicated-worker test runner",
+      "id": "worker-dedicated-runtime"
+    },
+    {
+      "available": false,
+      "detail": "no module-worker test runner",
+      "id": "worker-module-runtime"
+    },
+    {
+      "available": false,
+      "detail": "no in-process service-worker test runner",
+      "id": "worker-service-runtime"
+    },
+    {
+      "available": false,
+      "detail": "no in-process shared-worker test runner",
+      "id": "worker-shared-runtime"
+    },
+    {
+      "available": false,
+      "detail": "WPT vendored Test262 wrapper needs a browser/wptrunner product",
+      "id": "wpt-test262-browser-runner"
+    },
+    {
+      "available": true,
+      "detail": "importable",
+      "id": "wptrunner:import"
+    },
+    {
+      "available": false,
+      "detail": "offline runners do not implement .sub server substitution",
+      "id": "wptserve-substitution"
+    },
+    {
+      "available": false,
+      "detail": "Aux in-process runners load from disk; no HTTP/wptserve-backed runner exists",
+      "id": "wptserve:aux-http-transport"
+    },
+    {
+      "available": true,
+      "detail": "HTTP 200",
+      "id": "wptserve:http"
+    }
+  ],
+  "schema": "aux-engine/conformance/wpt-dependencies/1",
+  "testdriver": {
+    "full_browser": false,
+    "in_process_subset": [
+      "click",
+      "get_computed_label",
+      "get_computed_role"
+    ]
+  },
+  "wptrunner": {
+    "importable": true,
+    "reason": null
+  },
+  "wptserve": {
+    "available": true,
+    "blank_html_bytes": 0,
+    "http_status": 200,
+    "serves_http": true
+  }
+}

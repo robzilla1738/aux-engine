@@ -1,0 +1,1097 @@
+{
+  "generator": "tools/conformance/failure_ranking.py",
+  "inputs": [
+    {
+      "path": "evidence/compat-lab/moonshot02-rc2-100-2026-12-17.json",
+      "sha256": "40833d1a28fbb583f8859a7462edf6adc99f98966315e4bf4bf31ae816ace08c"
+    },
+    {
+      "path": "evidence/moonshot04/idl-4-after-html-dom.json",
+      "sha256": "f496651f72839b565552804801230053a7f18a3543fb2b03ac744e5645a613f3"
+    },
+    {
+      "path": "evidence/moonshot04/idl-4-after-selection.json",
+      "sha256": "0c4cc5c77a08cc1408b91a29cc03ff8dc22d199b57663ca986e4f0319506219b"
+    },
+    {
+      "path": "evidence/reftests/css-color.json",
+      "sha256": "161e5245532f94ff62b79066598caf22486508b1b7757bce6c8c4fb5ea21fd18"
+    },
+    {
+      "path": "evidence/reftests/css-display.json",
+      "sha256": "11f41fe0aea9f68d4481e1da10763c639f8afe1f8780dd3cbdd245cd11fcce08"
+    },
+    {
+      "path": "evidence/reftests/css-nesting.json",
+      "sha256": "3e2fbb75e8d88c6701f48d7a8b6828f7b58516b78fed8f676742e970b90be97d"
+    },
+    {
+      "path": "evidence/reftests/css-shadow.json",
+      "sha256": "07fe8da6a9c545ab38003e9113e4174990382a76ebbc715ff1ffe087d3706278"
+    },
+    {
+      "path": "evidence/test262-full-2026-12-19-tier2.json",
+      "sha256": "764dbbb9699cecdf7a3b83668e073f4c57be8fffae827308b84a0908c67fdd5d"
+    },
+    {
+      "path": "evidence/wpt-dom-abort-full.json",
+      "sha256": "fdee93fcdd80d8608b2c47a1d22c0f1a00160d7f4cf4003e86910c91e7994dc7"
+    },
+    {
+      "path": "evidence/wpt-dom-collections-full.json",
+      "sha256": "63dc4e5d5c3d193f74cba27755ba55d1ecd2ab9180a41e61b6d4bdc3f73954e8"
+    },
+    {
+      "path": "evidence/wpt-dom-crashtests-full.json",
+      "sha256": "62173d2d86a838286b25ad1382279d44063f1e6d796b5914b9f37b37f53b5956"
+    },
+    {
+      "path": "evidence/wpt-dom-events-full.json",
+      "sha256": "84a26b9090d41cb09b4a04d497a8521fb5ec628822b9f9136c846a6b097d29b7"
+    },
+    {
+      "path": "evidence/wpt-dom-lists-full.json",
+      "sha256": "061aeef4cbe512e04601b3adad95c90468a17ca3b6cfa2e73409ea4b7de4a825"
+    },
+    {
+      "path": "evidence/wpt-dom-nodes-toplevel-testharness.json",
+      "sha256": "5080ee52c80ee9ecd68be8df107a71095f71be673f64740b55f32c8e239e773a"
+    },
+    {
+      "path": "evidence/wpt-dom-observable-full.json",
+      "sha256": "e62cdefbe0170233c51168fb29bcbdd8c288ba3599529e4c3d9ae444750c4205"
+    },
+    {
+      "path": "evidence/wpt-dom-ranges-full.json",
+      "sha256": "de3e03e0819d8ba97a77fa7e12b4084af4a68e5de748113260b8a43664c41b81"
+    },
+    {
+      "path": "evidence/wpt-dom-traversal-full.json",
+      "sha256": "8f8ef89d18880802b58605e2f184a10116ed95fc2b000eece0bc77f88eaa2184"
+    },
+    {
+      "path": "evidence/wpt-html-dom-reflection-embedded.json",
+      "sha256": "50b3131766928cd1571e03f1255c03c33cb64215199ffa9aa5c7ccca1692bd5f"
+    },
+    {
+      "path": "evidence/wpt-html-dom-reflection-forms-weekmonth.json",
+      "sha256": "7f9895c5f1b2e1e388989dd51734d04d1243d787a70533d924bca36c1e8de70d"
+    },
+    {
+      "path": "evidence/wpt-html-dom-reflection-forms.json",
+      "sha256": "5849b5e02a9265a51336d67b99d3e52a50b360018844f9c0bf2c6faf597d2fd7"
+    },
+    {
+      "path": "evidence/wpt-html-dom-reflection-grouping.json",
+      "sha256": "3be8b5ede6f59a1d5cb10ecf9eaf043eb16132623be790413ad3826959de3f6b"
+    },
+    {
+      "path": "evidence/wpt-html-dom-reflection-metadata.json",
+      "sha256": "0335cebc49a11cc3173b4eb4233d63a4a7642e3f12f9a37afac88b1a55adc586"
+    },
+    {
+      "path": "evidence/wpt-html-dom-reflection-misc.json",
+      "sha256": "61e0232108fe912d88720cb6eeb2ec2840833133a3c1e7ecf093ee9ba09dc6d7"
+    },
+    {
+      "path": "evidence/wpt-html-dom-reflection-obsolete.json",
+      "sha256": "44054653e769fd02185dcd53dfd1b9f3a1d257184d77f3e8568a2c41fde160c9"
+    },
+    {
+      "path": "evidence/wpt-html-dom-reflection-original.json",
+      "sha256": "caa7e9e0da3b54bcaa90975a3cd58c1076557e28df2bca0ce9fa7fa3565c8bad"
+    },
+    {
+      "path": "evidence/wpt-html-dom-reflection-overridden-methods.json",
+      "sha256": "f7fcc0cc5a57de4457b15db0e02c6b50ac3acaa99c2bf8e6117e7b02301d4781"
+    },
+    {
+      "path": "evidence/wpt-html-dom-reflection-sections.json",
+      "sha256": "db58dab256eed078a7ebd8d027b0173b75d34631f97dc1a8fa35036cd55df547"
+    },
+    {
+      "path": "evidence/wpt-html-dom-reflection-tabular.json",
+      "sha256": "1c34939768b2c4f6414a5d48028d4b36495eab3fe068130f45d15c61531e686a"
+    },
+    {
+      "path": "evidence/wpt-html-dom-reflection-text.json",
+      "sha256": "c0a8934e1c2d494c0892d8aa29c5c7697b395713b2baaf52ef547b3ff311f771"
+    }
+  ],
+  "inputs_sha256": "005e3d9bed0eef52346f3c85e5dbf538de4b6c7b83aa75ce41d49d3a2e70db43",
+  "ranking_policy": "primary rank sorts by sites_blocked desc, tests_blocked desc, id asc; rank_by_tests and rank_by_sites expose independent orders",
+  "rows": [
+    {
+      "area": "100-site-lab",
+      "bucket": "svg-unsupported-elements",
+      "detail": {
+        "blocked_site_ids": [
+          "cloudflare-com",
+          "fly-io",
+          "google-com",
+          "gwern-net",
+          "lucide-dev",
+          "nextjs-org",
+          "notion-com",
+          "picocss-com",
+          "raycast-com",
+          "react-dev",
+          "stripe-com",
+          "vercel-com",
+          "wolframalpha-com"
+        ],
+        "chrome_version": "160.0.8195.7",
+        "engine_sha": "63f3e5bc8283b8e5c60413a01ddf710440bf290f",
+        "priority_blocked_site_ids": [
+          "google-com",
+          "notion-com",
+          "react-dev",
+          "stripe-com",
+          "vercel-com"
+        ],
+        "run_label": "moonshot02-rc2-100",
+        "total_sites_denominator": 100
+      },
+      "evidence": [
+        "evidence/compat-lab/moonshot02-rc2-100-2026-12-17.json"
+      ],
+      "id": "compat-lab:svg-unsupported-elements",
+      "owner_hint": "render-eng",
+      "priority_sites_blocked": 5,
+      "rank": 1,
+      "rank_by_sites": 1,
+      "rank_by_tests": 33,
+      "sites_blocked": 13,
+      "tests_blocked": 0,
+      "tests_failing": 0,
+      "tests_passed": 0,
+      "tests_total": 0,
+      "tests_unsupported": 0
+    },
+    {
+      "area": "100-site-lab",
+      "bucket": "bot-challenge-or-auth-wall",
+      "detail": {
+        "blocked_site_ids": [
+          "apnews-com",
+          "codepen-io",
+          "ebay-com",
+          "etsy-com",
+          "medium-com",
+          "npmjs-com",
+          "openai-com",
+          "pexels-com",
+          "svgrepo-com",
+          "unsplash-com"
+        ],
+        "chrome_version": "160.0.8195.7",
+        "engine_sha": "63f3e5bc8283b8e5c60413a01ddf710440bf290f",
+        "priority_blocked_site_ids": [
+          "openai-com"
+        ],
+        "run_label": "moonshot02-rc2-100",
+        "total_sites_denominator": 100
+      },
+      "evidence": [
+        "evidence/compat-lab/moonshot02-rc2-100-2026-12-17.json"
+      ],
+      "id": "compat-lab:bot-challenge-or-auth-wall",
+      "owner_hint": "external-gate",
+      "priority_sites_blocked": 1,
+      "rank": 2,
+      "rank_by_sites": 2,
+      "rank_by_tests": 26,
+      "sites_blocked": 10,
+      "tests_blocked": 0,
+      "tests_failing": 0,
+      "tests_passed": 0,
+      "tests_total": 0,
+      "tests_unsupported": 0
+    },
+    {
+      "area": "100-site-lab",
+      "bucket": "js-runtime-errors-degraded",
+      "detail": {
+        "blocked_site_ids": [
+          "flickr-com",
+          "ietf-org",
+          "lemonde-fr",
+          "nasa-gov",
+          "netlify-com",
+          "pastebin-com",
+          "railway-com",
+          "sentry-io",
+          "theverge-com"
+        ],
+        "chrome_version": "160.0.8195.7",
+        "engine_sha": "63f3e5bc8283b8e5c60413a01ddf710440bf290f",
+        "priority_blocked_site_ids": [],
+        "run_label": "moonshot02-rc2-100",
+        "total_sites_denominator": 100
+      },
+      "evidence": [
+        "evidence/compat-lab/moonshot02-rc2-100-2026-12-17.json"
+      ],
+      "id": "compat-lab:js-runtime-errors-degraded",
+      "owner_hint": "runtime-net",
+      "priority_sites_blocked": 0,
+      "rank": 3,
+      "rank_by_sites": 3,
+      "rank_by_tests": 28,
+      "sites_blocked": 9,
+      "tests_blocked": 0,
+      "tests_failing": 0,
+      "tests_passed": 0,
+      "tests_total": 0,
+      "tests_unsupported": 0
+    },
+    {
+      "area": "100-site-lab",
+      "bucket": "layout-visual-divergence",
+      "detail": {
+        "blocked_site_ids": [
+          "ar-wikipedia-org",
+          "bing-com",
+          "en-wikipedia-web-browser",
+          "lwn-net",
+          "substack-com",
+          "zh-wikipedia-org"
+        ],
+        "chrome_version": "160.0.8195.7",
+        "engine_sha": "63f3e5bc8283b8e5c60413a01ddf710440bf290f",
+        "priority_blocked_site_ids": [
+          "en-wikipedia-web-browser"
+        ],
+        "run_label": "moonshot02-rc2-100",
+        "total_sites_denominator": 100
+      },
+      "evidence": [
+        "evidence/compat-lab/moonshot02-rc2-100-2026-12-17.json"
+      ],
+      "id": "compat-lab:layout-visual-divergence",
+      "owner_hint": "render-eng",
+      "priority_sites_blocked": 1,
+      "rank": 4,
+      "rank_by_sites": 4,
+      "rank_by_tests": 29,
+      "sites_blocked": 6,
+      "tests_blocked": 0,
+      "tests_failing": 0,
+      "tests_passed": 0,
+      "tests_total": 0,
+      "tests_unsupported": 0
+    },
+    {
+      "area": "100-site-lab",
+      "bucket": "subresource-failures-degraded",
+      "detail": {
+        "blocked_site_ids": [
+          "apple-com",
+          "bbc-com",
+          "duckduckgo-com",
+          "smashingmagazine-com",
+          "vite-dev"
+        ],
+        "chrome_version": "160.0.8195.7",
+        "engine_sha": "63f3e5bc8283b8e5c60413a01ddf710440bf290f",
+        "priority_blocked_site_ids": [
+          "apple-com"
+        ],
+        "run_label": "moonshot02-rc2-100",
+        "total_sites_denominator": 100
+      },
+      "evidence": [
+        "evidence/compat-lab/moonshot02-rc2-100-2026-12-17.json"
+      ],
+      "id": "compat-lab:subresource-failures-degraded",
+      "owner_hint": "runtime-net",
+      "priority_sites_blocked": 1,
+      "rank": 5,
+      "rank_by_sites": 5,
+      "rank_by_tests": 32,
+      "sites_blocked": 5,
+      "tests_blocked": 0,
+      "tests_failing": 0,
+      "tests_passed": 0,
+      "tests_total": 0,
+      "tests_unsupported": 0
+    },
+    {
+      "area": "100-site-lab",
+      "bucket": "blank-or-collapsed-layout",
+      "detail": {
+        "blocked_site_ids": [
+          "figma-com",
+          "reddit-com",
+          "regex101-com",
+          "youtube-com"
+        ],
+        "chrome_version": "160.0.8195.7",
+        "engine_sha": "63f3e5bc8283b8e5c60413a01ddf710440bf290f",
+        "priority_blocked_site_ids": [
+          "figma-com",
+          "reddit-com",
+          "youtube-com"
+        ],
+        "run_label": "moonshot02-rc2-100",
+        "total_sites_denominator": 100
+      },
+      "evidence": [
+        "evidence/compat-lab/moonshot02-rc2-100-2026-12-17.json"
+      ],
+      "id": "compat-lab:blank-or-collapsed-layout",
+      "owner_hint": "render-eng",
+      "priority_sites_blocked": 3,
+      "rank": 6,
+      "rank_by_sites": 6,
+      "rank_by_tests": 25,
+      "sites_blocked": 4,
+      "tests_blocked": 0,
+      "tests_failing": 0,
+      "tests_passed": 0,
+      "tests_total": 0,
+      "tests_unsupported": 0
+    },
+    {
+      "area": "100-site-lab",
+      "bucket": "aux-http-blocked-chrome-ok",
+      "detail": {
+        "blocked_site_ids": [
+          "npr-org",
+          "w3-org"
+        ],
+        "chrome_version": "160.0.8195.7",
+        "engine_sha": "63f3e5bc8283b8e5c60413a01ddf710440bf290f",
+        "priority_blocked_site_ids": [],
+        "run_label": "moonshot02-rc2-100",
+        "total_sites_denominator": 100
+      },
+      "evidence": [
+        "evidence/compat-lab/moonshot02-rc2-100-2026-12-17.json"
+      ],
+      "id": "compat-lab:aux-http-blocked-chrome-ok",
+      "owner_hint": "runtime-net",
+      "priority_sites_blocked": 0,
+      "rank": 7,
+      "rank_by_sites": 7,
+      "rank_by_tests": 24,
+      "sites_blocked": 2,
+      "tests_blocked": 0,
+      "tests_failing": 0,
+      "tests_passed": 0,
+      "tests_total": 0,
+      "tests_unsupported": 0
+    },
+    {
+      "area": "100-site-lab",
+      "bucket": "missing-text-or-csr-unrendered",
+      "detail": {
+        "blocked_site_ids": [
+          "amazon-com",
+          "simpleicons-org"
+        ],
+        "chrome_version": "160.0.8195.7",
+        "engine_sha": "63f3e5bc8283b8e5c60413a01ddf710440bf290f",
+        "priority_blocked_site_ids": [],
+        "run_label": "moonshot02-rc2-100",
+        "total_sites_denominator": 100
+      },
+      "evidence": [
+        "evidence/compat-lab/moonshot02-rc2-100-2026-12-17.json"
+      ],
+      "id": "compat-lab:missing-text-or-csr-unrendered",
+      "owner_hint": "runtime-net",
+      "priority_sites_blocked": 0,
+      "rank": 8,
+      "rank_by_sites": 8,
+      "rank_by_tests": 30,
+      "sites_blocked": 2,
+      "tests_blocked": 0,
+      "tests_failing": 0,
+      "tests_passed": 0,
+      "tests_total": 0,
+      "tests_unsupported": 0
+    },
+    {
+      "area": "100-site-lab",
+      "bucket": "engine-timeout",
+      "detail": {
+        "blocked_site_ids": [
+          "gsap-com"
+        ],
+        "chrome_version": "160.0.8195.7",
+        "engine_sha": "63f3e5bc8283b8e5c60413a01ddf710440bf290f",
+        "priority_blocked_site_ids": [],
+        "run_label": "moonshot02-rc2-100",
+        "total_sites_denominator": 100
+      },
+      "evidence": [
+        "evidence/compat-lab/moonshot02-rc2-100-2026-12-17.json"
+      ],
+      "id": "compat-lab:engine-timeout",
+      "owner_hint": "runtime-net",
+      "priority_sites_blocked": 0,
+      "rank": 9,
+      "rank_by_sites": 9,
+      "rank_by_tests": 27,
+      "sites_blocked": 1,
+      "tests_blocked": 0,
+      "tests_failing": 0,
+      "tests_passed": 0,
+      "tests_total": 0,
+      "tests_unsupported": 0
+    },
+    {
+      "area": "100-site-lab",
+      "bucket": "network-transport",
+      "detail": {
+        "blocked_site_ids": [
+          "info-cern-ch"
+        ],
+        "chrome_version": "160.0.8195.7",
+        "engine_sha": "63f3e5bc8283b8e5c60413a01ddf710440bf290f",
+        "priority_blocked_site_ids": [],
+        "run_label": "moonshot02-rc2-100",
+        "total_sites_denominator": 100
+      },
+      "evidence": [
+        "evidence/compat-lab/moonshot02-rc2-100-2026-12-17.json"
+      ],
+      "id": "compat-lab:network-transport",
+      "owner_hint": "runtime-net",
+      "priority_sites_blocked": 0,
+      "rank": 10,
+      "rank_by_sites": 10,
+      "rank_by_tests": 31,
+      "sites_blocked": 1,
+      "tests_blocked": 0,
+      "tests_failing": 0,
+      "tests_passed": 0,
+      "tests_total": 0,
+      "tests_unsupported": 0
+    },
+    {
+      "area": "test262",
+      "bucket": "test262-tier2-fast-optimizing-jit-full-corpus",
+      "detail": {
+        "case_count": 52218,
+        "harness_errors": 0,
+        "states": {
+          "deoptimized": 309,
+          "emitted": 44438,
+          "failed": 1957,
+          "unavailable": 5514
+        },
+        "tier": "tier2-fast-optimizing-jit"
+      },
+      "evidence": [
+        "evidence/test262-full-2026-12-19-tier2.json"
+      ],
+      "id": "test262:test262-full-2026-12-19-tier2",
+      "owner_hint": "runtime-js",
+      "priority_sites_blocked": 0,
+      "rank": 11,
+      "rank_by_sites": 11,
+      "rank_by_tests": 1,
+      "sites_blocked": 0,
+      "tests_blocked": 9737,
+      "tests_failing": 1957,
+      "tests_passed": 42481,
+      "tests_total": 52218,
+      "tests_unsupported": 5823
+    },
+    {
+      "area": "wpt-dom",
+      "bucket": "ranges",
+      "detail": {
+        "error": 40,
+        "fail": 5654,
+        "files_selected": 74,
+        "missing_apis": [],
+        "unsupported": 188
+      },
+      "evidence": [
+        "evidence/wpt-dom-ranges-full.json"
+      ],
+      "id": "wpt-dom:ranges",
+      "owner_hint": "runtime-dom",
+      "priority_sites_blocked": 0,
+      "rank": 12,
+      "rank_by_sites": 18,
+      "rank_by_tests": 2,
+      "sites_blocked": 0,
+      "tests_blocked": 5882,
+      "tests_failing": 5694,
+      "tests_passed": 186,
+      "tests_total": 6068,
+      "tests_unsupported": 188
+    },
+    {
+      "area": "wpt-html-reflection",
+      "bucket": "embedded",
+      "detail": {
+        "error": 0,
+        "fail": 5861,
+        "files_selected": 1,
+        "unsupported": 0
+      },
+      "evidence": [
+        "evidence/wpt-html-dom-reflection-embedded.json"
+      ],
+      "id": "wpt-html-reflection:embedded",
+      "owner_hint": "runtime-html",
+      "priority_sites_blocked": 0,
+      "rank": 13,
+      "rank_by_sites": 20,
+      "rank_by_tests": 3,
+      "sites_blocked": 0,
+      "tests_blocked": 5861,
+      "tests_failing": 5861,
+      "tests_passed": 3568,
+      "tests_total": 9429,
+      "tests_unsupported": 0
+    },
+    {
+      "area": "wpt-html-reflection",
+      "bucket": "forms",
+      "detail": {
+        "error": 0,
+        "fail": 5436,
+        "files_selected": 1,
+        "unsupported": 0
+      },
+      "evidence": [
+        "evidence/wpt-html-dom-reflection-forms.json"
+      ],
+      "id": "wpt-html-reflection:forms",
+      "owner_hint": "runtime-html",
+      "priority_sites_blocked": 0,
+      "rank": 14,
+      "rank_by_sites": 21,
+      "rank_by_tests": 4,
+      "sites_blocked": 0,
+      "tests_blocked": 5436,
+      "tests_failing": 5436,
+      "tests_passed": 3420,
+      "tests_total": 8856,
+      "tests_unsupported": 0
+    },
+    {
+      "area": "wpt-html-reflection",
+      "bucket": "text",
+      "detail": {
+        "error": 0,
+        "fail": 5230,
+        "files_selected": 1,
+        "unsupported": 0
+      },
+      "evidence": [
+        "evidence/wpt-html-dom-reflection-text.json"
+      ],
+      "id": "wpt-html-reflection:text",
+      "owner_hint": "runtime-html",
+      "priority_sites_blocked": 0,
+      "rank": 15,
+      "rank_by_sites": 30,
+      "rank_by_tests": 5,
+      "sites_blocked": 0,
+      "tests_blocked": 5230,
+      "tests_failing": 5230,
+      "tests_passed": 6103,
+      "tests_total": 11333,
+      "tests_unsupported": 0
+    },
+    {
+      "area": "wpt-html-reflection",
+      "bucket": "tabular",
+      "detail": {
+        "error": 0,
+        "fail": 4474,
+        "files_selected": 1,
+        "unsupported": 0
+      },
+      "evidence": [
+        "evidence/wpt-html-dom-reflection-tabular.json"
+      ],
+      "id": "wpt-html-reflection:tabular",
+      "owner_hint": "runtime-html",
+      "priority_sites_blocked": 0,
+      "rank": 16,
+      "rank_by_sites": 29,
+      "rank_by_tests": 6,
+      "sites_blocked": 0,
+      "tests_blocked": 4474,
+      "tests_failing": 4474,
+      "tests_passed": 2032,
+      "tests_total": 6506,
+      "tests_unsupported": 0
+    },
+    {
+      "area": "wpt-html-reflection",
+      "bucket": "sections",
+      "detail": {
+        "error": 0,
+        "fail": 3144,
+        "files_selected": 1,
+        "unsupported": 0
+      },
+      "evidence": [
+        "evidence/wpt-html-dom-reflection-sections.json"
+      ],
+      "id": "wpt-html-reflection:sections",
+      "owner_hint": "runtime-html",
+      "priority_sites_blocked": 0,
+      "rank": 17,
+      "rank_by_sites": 28,
+      "rank_by_tests": 7,
+      "sites_blocked": 0,
+      "tests_blocked": 3144,
+      "tests_failing": 3144,
+      "tests_passed": 3045,
+      "tests_total": 6189,
+      "tests_unsupported": 0
+    },
+    {
+      "area": "wpt-html-reflection",
+      "bucket": "grouping",
+      "detail": {
+        "error": 0,
+        "fail": 3057,
+        "files_selected": 1,
+        "unsupported": 0
+      },
+      "evidence": [
+        "evidence/wpt-html-dom-reflection-grouping.json"
+      ],
+      "id": "wpt-html-reflection:grouping",
+      "owner_hint": "runtime-html",
+      "priority_sites_blocked": 0,
+      "rank": 18,
+      "rank_by_sites": 23,
+      "rank_by_tests": 8,
+      "sites_blocked": 0,
+      "tests_blocked": 3057,
+      "tests_failing": 3057,
+      "tests_passed": 2847,
+      "tests_total": 5904,
+      "tests_unsupported": 0
+    },
+    {
+      "area": "wpt-html-reflection",
+      "bucket": "misc",
+      "detail": {
+        "error": 0,
+        "fail": 2665,
+        "files_selected": 1,
+        "unsupported": 0
+      },
+      "evidence": [
+        "evidence/wpt-html-dom-reflection-misc.json"
+      ],
+      "id": "wpt-html-reflection:misc",
+      "owner_hint": "runtime-html",
+      "priority_sites_blocked": 0,
+      "rank": 19,
+      "rank_by_sites": 25,
+      "rank_by_tests": 9,
+      "sites_blocked": 0,
+      "tests_blocked": 2665,
+      "tests_failing": 2665,
+      "tests_passed": 2680,
+      "tests_total": 5345,
+      "tests_unsupported": 0
+    },
+    {
+      "area": "wpt-dom",
+      "bucket": "nodes",
+      "detail": {
+        "error": 0,
+        "fail": 1403,
+        "files_selected": 172,
+        "missing_apis": [],
+        "unsupported": 742
+      },
+      "evidence": [
+        "evidence/wpt-dom-nodes-toplevel-testharness.json"
+      ],
+      "id": "wpt-dom:nodes",
+      "owner_hint": "runtime-dom",
+      "priority_sites_blocked": 0,
+      "rank": 20,
+      "rank_by_sites": 16,
+      "rank_by_tests": 10,
+      "sites_blocked": 0,
+      "tests_blocked": 2145,
+      "tests_failing": 1403,
+      "tests_passed": 10143,
+      "tests_total": 12288,
+      "tests_unsupported": 742
+    },
+    {
+      "area": "wpt-html-reflection",
+      "bucket": "obsolete",
+      "detail": {
+        "error": 0,
+        "fail": 1798,
+        "files_selected": 1,
+        "unsupported": 0
+      },
+      "evidence": [
+        "evidence/wpt-html-dom-reflection-obsolete.json"
+      ],
+      "id": "wpt-html-reflection:obsolete",
+      "owner_hint": "runtime-html",
+      "priority_sites_blocked": 0,
+      "rank": 21,
+      "rank_by_sites": 26,
+      "rank_by_tests": 11,
+      "sites_blocked": 0,
+      "tests_blocked": 1798,
+      "tests_failing": 1798,
+      "tests_passed": 1018,
+      "tests_total": 2816,
+      "tests_unsupported": 0
+    },
+    {
+      "area": "wpt-html-reflection",
+      "bucket": "metadata",
+      "detail": {
+        "error": 0,
+        "fail": 1539,
+        "files_selected": 1,
+        "unsupported": 0
+      },
+      "evidence": [
+        "evidence/wpt-html-dom-reflection-metadata.json"
+      ],
+      "id": "wpt-html-reflection:metadata",
+      "owner_hint": "runtime-html",
+      "priority_sites_blocked": 0,
+      "rank": 22,
+      "rank_by_sites": 24,
+      "rank_by_tests": 12,
+      "sites_blocked": 0,
+      "tests_blocked": 1539,
+      "tests_failing": 1539,
+      "tests_passed": 1805,
+      "tests_total": 3344,
+      "tests_unsupported": 0
+    },
+    {
+      "area": "wpt-html-reflection",
+      "bucket": "forms-weekmonth",
+      "detail": {
+        "error": 0,
+        "fail": 1321,
+        "files_selected": 1,
+        "unsupported": 0
+      },
+      "evidence": [
+        "evidence/wpt-html-dom-reflection-forms-weekmonth.json"
+      ],
+      "id": "wpt-html-reflection:forms-weekmonth",
+      "owner_hint": "runtime-html",
+      "priority_sites_blocked": 0,
+      "rank": 23,
+      "rank_by_sites": 22,
+      "rank_by_tests": 13,
+      "sites_blocked": 0,
+      "tests_blocked": 1321,
+      "tests_failing": 1321,
+      "tests_passed": 297,
+      "tests_total": 1618,
+      "tests_unsupported": 0
+    },
+    {
+      "area": "wpt-idlharness",
+      "bucket": "html-dom-idlharness",
+      "detail": {
+        "error": 0,
+        "fail": 368,
+        "files_selected": 1,
+        "missing_interfaces": [
+          "PerformanceEntry",
+          "PerformanceObserverEntryList",
+          "Touch",
+          "TouchList"
+        ],
+        "unsupported": 1
+      },
+      "evidence": [
+        "evidence/moonshot04/idl-4-after-html-dom.json"
+      ],
+      "id": "wpt-idlharness:html-dom-idlharness",
+      "owner_hint": "runtime-idl",
+      "priority_sites_blocked": 0,
+      "rank": 24,
+      "rank_by_sites": 32,
+      "rank_by_tests": 14,
+      "sites_blocked": 0,
+      "tests_blocked": 369,
+      "tests_failing": 368,
+      "tests_passed": 2519,
+      "tests_total": 2888,
+      "tests_unsupported": 1
+    },
+    {
+      "area": "wpt-dom",
+      "bucket": "observable",
+      "detail": {
+        "error": 1,
+        "fail": 49,
+        "files_selected": 28,
+        "missing_apis": [
+          {
+            "name": "Observable",
+            "occurrences": 229
+          }
+        ],
+        "unsupported": 232
+      },
+      "evidence": [
+        "evidence/wpt-dom-observable-full.json"
+      ],
+      "id": "wpt-dom:observable",
+      "owner_hint": "runtime-dom",
+      "priority_sites_blocked": 0,
+      "rank": 25,
+      "rank_by_sites": 17,
+      "rank_by_tests": 15,
+      "sites_blocked": 0,
+      "tests_blocked": 282,
+      "tests_failing": 50,
+      "tests_passed": 2,
+      "tests_total": 284,
+      "tests_unsupported": 232
+    },
+    {
+      "area": "wpt-idlharness",
+      "bucket": "dom-idlharness-14-files",
+      "detail": {
+        "error": 0,
+        "fail": 139,
+        "files_selected": 14,
+        "missing_interfaces": [
+          "CaretPosition",
+          "DOMPoint",
+          "DOMPointReadOnly",
+          "DOMQuad",
+          "MediaQueryListEvent",
+          "PerformanceEntry",
+          "PerformanceObserverEntryList",
+          "VisualViewport"
+        ],
+        "unsupported": 39
+      },
+      "evidence": [
+        "evidence/moonshot04/idl-4-after-selection.json"
+      ],
+      "id": "wpt-idlharness:dom-idlharness-14-files",
+      "owner_hint": "runtime-idl",
+      "priority_sites_blocked": 0,
+      "rank": 26,
+      "rank_by_sites": 31,
+      "rank_by_tests": 16,
+      "sites_blocked": 0,
+      "tests_blocked": 178,
+      "tests_failing": 139,
+      "tests_passed": 1977,
+      "tests_total": 2155,
+      "tests_unsupported": 39
+    },
+    {
+      "area": "wpt-dom",
+      "bucket": "events",
+      "detail": {
+        "error": 2,
+        "fail": 110,
+        "files_selected": 189,
+        "missing_apis": [
+          {
+            "name": "test_driver_internal.action_sequence",
+            "occurrences": 28
+          },
+          {
+            "name": "test_driver_internal.send_keys",
+            "occurrences": 2
+          }
+        ],
+        "unsupported": 35
+      },
+      "evidence": [
+        "evidence/wpt-dom-events-full.json"
+      ],
+      "id": "wpt-dom:events",
+      "owner_hint": "runtime-dom",
+      "priority_sites_blocked": 0,
+      "rank": 27,
+      "rank_by_sites": 15,
+      "rank_by_tests": 17,
+      "sites_blocked": 0,
+      "tests_blocked": 147,
+      "tests_failing": 112,
+      "tests_passed": 661,
+      "tests_total": 808,
+      "tests_unsupported": 35
+    },
+    {
+      "area": "wpt-dom",
+      "bucket": "traversal",
+      "detail": {
+        "error": 6,
+        "fail": 3,
+        "files_selected": 19,
+        "missing_apis": [],
+        "unsupported": 0
+      },
+      "evidence": [
+        "evidence/wpt-dom-traversal-full.json"
+      ],
+      "id": "wpt-dom:traversal",
+      "owner_hint": "runtime-dom",
+      "priority_sites_blocked": 0,
+      "rank": 28,
+      "rank_by_sites": 19,
+      "rank_by_tests": 18,
+      "sites_blocked": 0,
+      "tests_blocked": 9,
+      "tests_failing": 9,
+      "tests_passed": 59,
+      "tests_total": 68,
+      "tests_unsupported": 0
+    },
+    {
+      "area": "wpt-dom",
+      "bucket": "collections",
+      "detail": {
+        "error": 0,
+        "fail": 5,
+        "files_selected": 12,
+        "missing_apis": [],
+        "unsupported": 0
+      },
+      "evidence": [
+        "evidence/wpt-dom-collections-full.json"
+      ],
+      "id": "wpt-dom:collections",
+      "owner_hint": "runtime-dom",
+      "priority_sites_blocked": 0,
+      "rank": 29,
+      "rank_by_sites": 13,
+      "rank_by_tests": 19,
+      "sites_blocked": 0,
+      "tests_blocked": 5,
+      "tests_failing": 5,
+      "tests_passed": 50,
+      "tests_total": 55,
+      "tests_unsupported": 0
+    },
+    {
+      "area": "wpt-dom",
+      "bucket": "abort",
+      "detail": {
+        "error": 0,
+        "fail": 0,
+        "files_selected": 9,
+        "missing_apis": [],
+        "unsupported": 2
+      },
+      "evidence": [
+        "evidence/wpt-dom-abort-full.json"
+      ],
+      "id": "wpt-dom:abort",
+      "owner_hint": "runtime-dom",
+      "priority_sites_blocked": 0,
+      "rank": 30,
+      "rank_by_sites": 12,
+      "rank_by_tests": 20,
+      "sites_blocked": 0,
+      "tests_blocked": 2,
+      "tests_failing": 0,
+      "tests_passed": 35,
+      "tests_total": 37,
+      "tests_unsupported": 2
+    },
+    {
+      "area": "wpt-dom",
+      "bucket": "crashtests",
+      "detail": {
+        "error": 2,
+        "fail": 0,
+        "files_selected": 4,
+        "missing_apis": [],
+        "unsupported": 0
+      },
+      "evidence": [
+        "evidence/wpt-dom-crashtests-full.json"
+      ],
+      "id": "wpt-dom:crashtests",
+      "owner_hint": "runtime-dom",
+      "priority_sites_blocked": 0,
+      "rank": 31,
+      "rank_by_sites": 14,
+      "rank_by_tests": 21,
+      "sites_blocked": 0,
+      "tests_blocked": 2,
+      "tests_failing": 2,
+      "tests_passed": 0,
+      "tests_total": 2,
+      "tests_unsupported": 0
+    },
+    {
+      "area": "wpt-html-reflection",
+      "bucket": "original",
+      "detail": {
+        "error": 1,
+        "fail": 0,
+        "files_selected": 1,
+        "unsupported": 0
+      },
+      "evidence": [
+        "evidence/wpt-html-dom-reflection-original.json"
+      ],
+      "id": "wpt-html-reflection:original",
+      "owner_hint": "runtime-html",
+      "priority_sites_blocked": 0,
+      "rank": 32,
+      "rank_by_sites": 27,
+      "rank_by_tests": 22,
+      "sites_blocked": 0,
+      "tests_blocked": 1,
+      "tests_failing": 1,
+      "tests_passed": 0,
+      "tests_total": 1,
+      "tests_unsupported": 0
+    },
+    {
+      "area": "wpt-reftests",
+      "bucket": "css-color",
+      "detail": {
+        "errors": 0,
+        "failed": 0,
+        "policy": {
+          "background": "#ffffff",
+          "channel_threshold": 0,
+          "pixel_budget": 0
+        },
+        "skipped": 1
+      },
+      "evidence": [
+        "evidence/reftests/css-color.json"
+      ],
+      "id": "wpt-reftest:css-color",
+      "owner_hint": "render-eng",
+      "priority_sites_blocked": 0,
+      "rank": 33,
+      "rank_by_sites": 33,
+      "rank_by_tests": 23,
+      "sites_blocked": 0,
+      "tests_blocked": 1,
+      "tests_failing": 0,
+      "tests_passed": 320,
+      "tests_total": 321,
+      "tests_unsupported": 1
+    }
+  ],
+  "schema": "aux-engine/conformance/failure-ranking/1"
+}

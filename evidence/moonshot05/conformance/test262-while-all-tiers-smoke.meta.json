@@ -1,0 +1,63 @@
+{
+  "case_count": 38,
+  "chunk_count": 2,
+  "chunk_size": 20,
+  "denominator_scope": "subset",
+  "harness": ".corpora/test262/harness",
+  "is_full_corpus": false,
+  "result_sha256": "028f580f005a07bbc5ebf41d7db5f6ef9e5ca7c616bbc2dacbebaf84597a392a",
+  "runner_sha256": "93ab82ae0a687f7babddb15b991313e97f919a0af63e3135ebdd2741530e2bf1",
+  "schema": "aux-engine/conformance/test262-all-tiers/1",
+  "selection": "all non-staging .js tests excluding *_FIXTURE.js",
+  "tests_root": ".corpora/test262/test/language/statements/while",
+  "tiers": {
+    "tier0-interpreter": {
+      "deoptimized": 0,
+      "emitted": 0,
+      "harness_errors": 0,
+      "osr": 0,
+      "passed": 38,
+      "total": 38,
+      "unavailable": 0
+    },
+    "tier1-baseline-jit": {
+      "deoptimized": 22,
+      "emitted": 0,
+      "emitted_not_passed": 0,
+      "emitted_passed": 0,
+      "harness_errors": 0,
+      "osr": 0,
+      "osr_not_passed": 0,
+      "osr_passed": 0,
+      "passed": 0,
+      "total": 38,
+      "unavailable": 16
+    },
+    "tier2-fast-optimizing-jit": {
+      "deoptimized": 0,
+      "emitted": 22,
+      "emitted_not_passed": 0,
+      "emitted_passed": 22,
+      "harness_errors": 0,
+      "osr": 0,
+      "osr_not_passed": 0,
+      "osr_passed": 0,
+      "passed": 22,
+      "total": 38,
+      "unavailable": 16
+    },
+    "tier3-peak-optimizing-compiler": {
+      "deoptimized": 3,
+      "emitted": 1,
+      "emitted_not_passed": 0,
+      "emitted_passed": 1,
+      "harness_errors": 0,
+      "osr": 0,
+      "osr_not_passed": 0,
+      "osr_passed": 0,
+      "passed": 1,
+      "total": 38,
+      "unavailable": 34
+    }
+  }
+}

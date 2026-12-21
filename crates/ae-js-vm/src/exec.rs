@@ -2576,6 +2576,7 @@ mod web_storage;
 pub(crate) mod web_url;
 mod window_event;
 pub(crate) mod xhr;
+pub(crate) mod xpath;
 
 pub(crate) use animation_frame::install as install_animation_frames;
 pub use console::{ConsoleHost, ConsoleLevel, ConsoleRecord};

@@ -248,6 +248,17 @@ pub(crate) const KIND_CSS_RULE: u8 = 75;
 /// CSSOM §6.3 live `CSSRuleList`.
 pub(crate) const KIND_CSS_RULE_LIST: u8 = 76;
 
+/// Host-backed `XPathResult` (DOM Level 3 XPath `XPathResult`). `primitive_id`
+/// is the result type; `number`, `text`, and `iter_done` hold the scalar
+/// value; `target` is the hidden array of node wrappers; `iter_index` is the
+/// iterator cursor; `keys` holds the creation mutation epoch and node count.
+pub(crate) const KIND_DOM_XPATH_RESULT: u8 = 77;
+/// Compiled `XPathExpression` (DOM Level 3 XPath). `text` is the source and
+/// `keys` stores resolved `(prefix, namespaceURI)` pairs.
+pub(crate) const KIND_DOM_XPATH_EXPRESSION: u8 = 78;
+/// Host-backed `XPathEvaluator` platform object.
+pub(crate) const KIND_DOM_XPATH_EVALUATOR: u8 = 79;
+
 /// FNV-1a 64-bit offset basis for [`JsCell::layout_id`].
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 /// FNV-1a 64-bit prime for [`JsCell::layout_id`].

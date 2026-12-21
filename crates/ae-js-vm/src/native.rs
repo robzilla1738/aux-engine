@@ -2332,10 +2332,10 @@ pub(crate) const N_TEXT_DECODER_IGNORE_BOM: u32 = 2107;
 /// `TextDecoder.prototype.decode`.
 pub(crate) const N_TEXT_DECODER_DECODE: u32 = 2108;
 
-struct Method {
-    name: &'static str,
-    id: u32,
-    length: u32,
+pub(crate) struct Method {
+    pub(crate) name: &'static str,
+    pub(crate) id: u32,
+    pub(crate) length: u32,
 }
 
 pub(crate) struct Boot {
@@ -5396,7 +5396,11 @@ fn webidl_required_args(id: u32) -> Option<usize> {
         | N_URL_PARAMS_HAS
         | N_STORAGE_KEY
         | N_STORAGE_GET
-        | N_STORAGE_REMOVE => Some(1),
+        | N_STORAGE_REMOVE
+        | crate::exec::xpath::N_DOM_XPATH_CREATE_EXPRESSION
+        | crate::exec::xpath::N_DOM_XPATH_CREATE_NS_RESOLVER
+        | crate::exec::xpath::N_DOM_XPATH_EXPRESSION_EVALUATE
+        | crate::exec::xpath::N_DOM_XPATH_RESULT_SNAPSHOT_ITEM => Some(1),
         // Two required arguments.
         N_DOM_INSERT_BEFORE
         | N_DOM_MOVE_BEFORE
@@ -5427,7 +5431,8 @@ fn webidl_required_args(id: u32) -> Option<usize> {
         | N_DOM_IMPL_CREATE_DOCUMENT
         | N_URL_PARAMS_APPEND
         | N_URL_PARAMS_SET
-        | N_STORAGE_SET => Some(2),
+        | N_STORAGE_SET
+        | crate::exec::xpath::N_DOM_XPATH_EVALUATE => Some(2),
         // Three required arguments.
         N_DOM_SET_ATTRIBUTE_NS
         | N_DOM_REPLACE_DATA
@@ -5458,6 +5463,9 @@ pub(crate) fn call<'gc>(
     }
     let arg = |index: usize| args.get(index).copied().unwrap_or_else(Val::undef);
     match id {
+        id if crate::exec::xpath::owns(id) => {
+            crate::exec::xpath::call(vm, id, this, args, new_target, construct)
+        }
         id if crate::exec::perf_api::owns(id) => {
             crate::exec::perf_api::call(vm, id, this, args, construct)
         }
@@ -13742,7 +13750,7 @@ fn def_accessor<'gc>(
 ///
 /// Spec: WHATWG Web IDL §3.7.3: an attribute property is
 /// `{ [[Get]]: G, [[Set]]: undefined, [[Enumerable]]: true, [[Configurable]]: true }`.
-fn def_dom_attribute<'gc>(
+pub(crate) fn def_dom_attribute<'gc>(
     scope: &mut GcScope<'gc>,
     obj: Gc<'gc, JsCell>,
     key: &str,
@@ -14000,7 +14008,7 @@ fn install_reflect_specs<'gc>(
     Ok(())
 }
 
-fn def_brand<'gc>(
+pub(crate) fn def_brand<'gc>(
     scope: &mut GcScope<'gc>,
     proto: Gc<'gc, JsCell>,
     string_proto: Gc<'gc, JsCell>,
@@ -14946,7 +14954,7 @@ pub(crate) struct InstalledDom {
 /// attributes; `constructor` on the prototype points back at the interface
 /// object. A child interface inherits its parent interface object so static
 /// members resolve through the chain.
-fn def_interface<'gc>(
+pub(crate) fn def_interface<'gc>(
     scope: &mut GcScope<'gc>,
     name: &str,
     proto: Gc<'gc, JsCell>,
@@ -14967,7 +14975,7 @@ fn def_interface<'gc>(
 /// Same property attributes as [`def_interface`], but the function is
 /// constructable: its native creates the platform object. `prototype` is the
 /// existing wrapper prototype, and `prototype.constructor` points back here.
-fn def_constructible_interface<'gc>(
+pub(crate) fn def_constructible_interface<'gc>(
     scope: &mut GcScope<'gc>,
     name: &str,
     length: u32,
@@ -19586,6 +19594,15 @@ pub(crate) fn install_dom<'gc>(
 
     let cache = ordinary(scope)?;
     set_proto(scope, cache, object_proto)?;
+    crate::exec::xpath::install(
+        scope,
+        global,
+        cache,
+        document_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+    )?;
     if let Some((proto, image_data_proto, path2d_proto)) = canvas_context_proto {
         def_gc(
             scope,
@@ -22769,7 +22786,7 @@ pub(crate) fn restore_aggregate_error_intrinsics(
     Ok(Some(scope.root(proto)?))
 }
 
-fn ordinary<'gc>(scope: &mut GcScope<'gc>) -> Result<Gc<'gc, JsCell>, GcError> {
+pub(crate) fn ordinary<'gc>(scope: &mut GcScope<'gc>) -> Result<Gc<'gc, JsCell>, GcError> {
     scope.alloc(JsCell::ordinary())
 }
 
@@ -22777,7 +22794,7 @@ fn blank<'gc>(scope: &mut GcScope<'gc>, kind: u8) -> Result<Gc<'gc, JsCell>, GcE
     scope.alloc(JsCell::blank(kind))
 }
 
-fn set_proto<'gc>(
+pub(crate) fn set_proto<'gc>(
     scope: &mut GcScope<'gc>,
     obj: Gc<'gc, JsCell>,
     proto: Gc<'gc, JsCell>,
@@ -23519,7 +23536,7 @@ fn install<'gc>(
 /// `install` itself stays non-enumerable because the ECMAScript builtins it also
 /// installs (`Function.prototype`, `Number.isFinite`, …) must stay hidden from
 /// `for`-`in` and `Object.keys`.
-fn install_enumerable<'gc>(
+pub(crate) fn install_enumerable<'gc>(
     scope: &mut GcScope<'gc>,
     obj: Gc<'gc, JsCell>,
     object_proto: Gc<'gc, JsCell>,

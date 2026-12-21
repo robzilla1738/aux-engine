@@ -5572,19 +5572,36 @@ fn child_focusables(
     Ok(kernel.focusables_in_frame(frame, view, nav, &mut trace)?)
 }
 
-const PRELOADED_FALLBACK_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
+/// Maximum wall-clock budget spent fetching un-preloaded non-`async` scripts or
+/// minified ES module dependencies during a progressive `CriticalReady` commit.
+///
+/// Restored to its pre-raise 12 s value; nested module graphs are prefetched in
+/// parallel so slow serial module walks no longer need a 20 s allowance.
+const PRELOADED_FALLBACK_BUDGET: std::time::Duration = std::time::Duration::from_secs(12);
 
-/// Collects unique external HTTP(S) `<script src="...">` URLs from `document`
-/// in document order, partitioning non-`async` critical/deferred/module scripts
-/// from `<script async>` URLs (WHATWG HTML §4.12.1.1).
-fn collect_document_script_urls(
-    document: &Document,
-    document_url: &str,
-) -> (Vec<String>, HashSet<String>) {
+/// External script URLs discovered in one document scan, partitioned for the
+/// progressive commit preloader.
+#[derive(Default)]
+struct DocumentScriptUrls {
+    /// Non-`async` critical/deferred/module script URLs in document order.
+    critical: Vec<String>,
+    /// ES module seeds (external module scripts and inline module imports)
+    /// whose transitive static dependency graph must be prefetched in parallel.
+    modules: HashSet<String>,
+    /// Cross-site classic `<script async>` URLs skipped through initial commit.
+    async_urls: HashSet<String>,
+}
+
+/// Collects unique external HTTP(S) `<script src="...">` URLs and inline ES
+/// module import seeds from `document`, partitioning non-`async`
+/// critical/deferred/module scripts from `<script async>` URLs
+/// (WHATWG HTML §4.12.1.1).
+fn collect_document_script_urls(document: &Document, document_url: &str) -> DocumentScriptUrls {
     let Ok(base) = Url::parse(document_url) else {
-        return (Vec::new(), HashSet::new());
+        return DocumentScriptUrls::default();
     };
     let mut critical_urls = Vec::new();
+    let mut module_seeds = HashSet::new();
     let mut seen_critical = HashSet::new();
     let mut async_urls = HashSet::new();
     let mut stack = vec![document.root()];
@@ -5608,6 +5625,7 @@ fn collect_document_script_urls(
                     .trim()
                     .to_ascii_lowercase()
             });
+            let is_module = script_type.as_deref() == Some("module");
             let executable = match script_type.as_deref() {
                 Some("module") => true,
                 None
@@ -5620,24 +5638,38 @@ fn collect_document_script_urls(
                 ) => !has_nomodule,
                 Some(_) => false,
             };
-            if executable
-                && let Some(src) = document.attribute(slot, "src").ok().flatten()
-                && let Ok(resolved) = base.join(src)
-                && matches!(resolved.protocol().as_str(), "http:" | "https:")
-            {
-                let href = resolved.href();
-                let is_module = script_type.as_deref() == Some("module");
-                let same_site = is_same_site_url(&base, &resolved);
-                // Align with `ae-shell-headless::progressive`: same-site
-                // `<script async>` bundles (e.g. Next.js App Router chunks on
-                // origin or first-party `static.<site>` CDN subdomains) and
-                // `<script type="module">` CDN bundles stay eligible for
-                // commit, while third-party classic `<script async>` trackers
-                // never block initial progressive paint (WHATWG HTML §4.12.1.1).
-                if has_async && !is_module && !same_site {
-                    async_urls.insert(href);
-                } else if seen_critical.insert(href.clone()) {
-                    critical_urls.push(href);
+            if executable {
+                if let Some(src) = document.attribute(slot, "src").ok().flatten()
+                    && let Ok(resolved) = base.join(src)
+                    && matches!(resolved.protocol().as_str(), "http:" | "https:")
+                {
+                    let href = resolved.href();
+                    if is_module {
+                        module_seeds.insert(href.clone());
+                    }
+                    let same_site = is_same_site_url(&base, &resolved);
+                    // Align with `ae-shell-headless::progressive`: same-site
+                    // `<script async>` bundles (e.g. Next.js App Router chunks
+                    // on origin or first-party `static.<site>` CDN subdomains)
+                    // and `<script type="module">` CDN bundles stay eligible
+                    // for commit, while third-party classic `<script async>`
+                    // trackers never block initial progressive paint
+                    // (WHATWG HTML §4.12.1.1).
+                    if has_async && !is_module && !same_site {
+                        async_urls.insert(href);
+                    } else if seen_critical.insert(href.clone()) {
+                        critical_urls.push(href);
+                    }
+                } else if is_module && let Ok(source) = document.text_content(slot) {
+                    for spec in
+                        ae_shell_headless::progressive::extract_static_module_specifiers(&source)
+                    {
+                        if let Ok(resolved) = base.join(&spec)
+                            && matches!(resolved.protocol().as_str(), "http:" | "https:")
+                        {
+                            module_seeds.insert(resolved.href());
+                        }
+                    }
                 }
             }
             continue;
@@ -5653,7 +5685,11 @@ fn collect_document_script_urls(
         }
     }
     async_urls.retain(|url| !seen_critical.contains(url));
-    (critical_urls, async_urls)
+    DocumentScriptUrls {
+        critical: critical_urls,
+        modules: module_seeds,
+        async_urls,
+    }
 }
 
 fn host_tail2(host: &str) -> Option<(&str, &str)> {
@@ -5696,7 +5732,7 @@ fn prefetch_external_scripts(urls: &[String], cache: &ScriptCache, deadline: Opt
         .map(String::as_str)
         .filter(|url| cache.get(url).is_none())
         .collect();
-    if missing.len() <= 1 {
+    if missing.is_empty() {
         return;
     }
     let workers = missing.len().min(MAX_SCRIPT_PREFETCH_WORKERS);
@@ -5719,6 +5755,76 @@ fn prefetch_external_scripts(urls: &[String], cache: &ScriptCache, deadline: Opt
             });
         }
     });
+}
+
+/// Upper bound on module URLs prefetched for one initial script graph, and on
+/// static import traversal depth.
+const MAX_MODULE_PREFETCH_URLS: usize = 256;
+const MAX_MODULE_PREFETCH_DEPTH: usize = 16;
+
+/// Resolves a static import specifier against its importing module URL when it
+/// names an absolute or relative HTTP(S) dependency (WHATWG HTML §8.1.3.2).
+fn resolve_module_specifier(importer_url: &str, specifier: &str) -> Option<String> {
+    let specifier = specifier.trim();
+    if !(specifier.starts_with("./")
+        || specifier.starts_with("../")
+        || specifier.starts_with('/')
+        || specifier.starts_with("http://")
+        || specifier.starts_with("https://"))
+    {
+        return None;
+    }
+    let base = Url::parse(importer_url).ok()?;
+    let resolved = base.join(specifier).ok()?;
+    matches!(resolved.protocol().as_str(), "http:" | "https:").then(|| resolved.href())
+}
+
+/// Prefetches a complete static ES module dependency graph in parallel breadth
+/// rounds into `cache`, so sequential module-graph loading by the VM never pays
+/// serial network round-trips for nested imports. Completions are collected by
+/// joining the scoped fetch workers (event-driven, no polling sleeps); when
+/// `deadline` is provided, no new fetch or frontier round starts after it.
+fn prefetch_module_graph(seeds: &HashSet<String>, cache: &ScriptCache, deadline: Option<Instant>) {
+    if seeds.is_empty() {
+        return;
+    }
+    let mut seen: HashSet<String> = seeds
+        .iter()
+        .take(MAX_MODULE_PREFETCH_URLS)
+        .cloned()
+        .collect();
+    let mut frontier: Vec<(String, usize)> = seen.iter().cloned().map(|url| (url, 0)).collect();
+    // Preserve deterministic order for tests/receipts.
+    frontier.sort_by(|a, b| a.0.cmp(&b.0));
+    while !frontier.is_empty() {
+        if deadline.is_some_and(|limit| Instant::now() >= limit) {
+            break;
+        }
+        let urls: Vec<String> = frontier.iter().map(|(url, _)| url.clone()).collect();
+        prefetch_external_scripts(&urls, cache, deadline);
+        let mut next = Vec::new();
+        for (url, depth) in frontier {
+            let Some(CachedScript::Hit(body)) = cache.get(&url) else {
+                continue;
+            };
+            if depth >= MAX_MODULE_PREFETCH_DEPTH {
+                continue;
+            }
+            for specifier in ae_shell_headless::progressive::extract_static_module_specifiers(&body)
+            {
+                if seen.len() >= MAX_MODULE_PREFETCH_URLS {
+                    break;
+                }
+                if let Some(href) = resolve_module_specifier(&url, &specifier)
+                    && seen.insert(href.clone())
+                {
+                    next.push((href, depth + 1));
+                }
+            }
+        }
+        next.sort_by(|a, b| a.0.cmp(&b.0));
+        frontier = next;
+    }
 }
 
 /// Runs one view's classic scripts, import maps, and ES modules, resolving
@@ -5761,20 +5867,22 @@ fn run_view_scripts_with_mode(
         })
         .ok();
     let skipped_async_urls: Arc<HashSet<String>> = if let Some(document) = scan_document.as_ref() {
-        let (mut critical_urls, async_urls) = collect_document_script_urls(document, document_url);
+        let mut urls = collect_document_script_urls(document, document_url);
         if include_async_scripts {
-            for url in async_urls {
-                critical_urls.push(url);
+            for url in urls.async_urls.drain() {
+                urls.critical.push(url);
             }
-            prefetch_external_scripts(&critical_urls, cache, None);
+            prefetch_external_scripts(&urls.critical, cache, None);
+            prefetch_module_graph(&urls.modules, cache, None);
             Arc::new(HashSet::new())
         } else {
             // Prefetch any critical/deferred/module scripts that exceeded
             // Phase 1's preload cap under a bounded fallback deadline, while
             // never blocking first paint on `<script async>` trackers
             // (WHATWG HTML §4.12.1.1).
-            prefetch_external_scripts(&critical_urls, cache, fallback_deadline);
-            Arc::new(async_urls)
+            prefetch_external_scripts(&urls.critical, cache, fallback_deadline);
+            prefetch_module_graph(&urls.modules, cache, fallback_deadline);
+            Arc::new(urls.async_urls)
         }
     } else {
         Arc::new(HashSet::new())
@@ -6189,6 +6297,36 @@ mod tests {
         assert!(!PendingKind::Pointer.retries_when_stale());
         assert!(!PendingKind::Key.retries_when_stale());
         assert!(!PendingKind::Load.retries_when_stale());
+    }
+
+    #[test]
+    fn preloaded_fallback_budget_matches_pre_raise_value() {
+        assert_eq!(
+            super::PRELOADED_FALLBACK_BUDGET,
+            std::time::Duration::from_secs(12)
+        );
+    }
+
+    #[test]
+    fn module_specifier_resolution_accepts_relative_and_absolute_http_only() {
+        assert_eq!(
+            super::resolve_module_specifier("https://app.example/a/entry.js", "./dep.js")
+                .as_deref(),
+            Some("https://app.example/a/dep.js")
+        );
+        assert_eq!(
+            super::resolve_module_specifier("https://app.example/a/entry.js", "/chunk.js")
+                .as_deref(),
+            Some("https://app.example/chunk.js")
+        );
+        assert_eq!(
+            super::resolve_module_specifier("https://app.example/a/entry.js", "bare-spec"),
+            None
+        );
+        assert_eq!(
+            super::resolve_module_specifier("https://app.example/a/entry.js", "file:///etc/passwd"),
+            None
+        );
     }
 
     #[test]

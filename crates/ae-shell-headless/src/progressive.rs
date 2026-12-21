@@ -1355,7 +1355,13 @@ fn is_same_site(base: &Url, resolved: &str) -> bool {
 /// Handles both formatted and minified Rollup/Vite/esbuild syntax (multiple
 /// statements per line, `import{a}from"./chunk.js"`, `export*from"./b.js"`,
 /// and bare side-effect `import"./poly.js"`).
-fn extract_static_module_specifiers(source: &str) -> Vec<String> {
+/// Extracts static `import`/`export ... from` and dynamic `import()` specifiers
+/// from one ES module source in source order, ignoring strings and comments.
+///
+/// Used by the critical-path preloader and the shell fallback loader to
+/// prefetch a complete module graph in parallel before executing entry scripts.
+#[must_use]
+pub fn extract_static_module_specifiers(source: &str) -> Vec<String> {
     let bytes = source.as_bytes();
     let len = bytes.len();
     let mut specs = Vec::new();

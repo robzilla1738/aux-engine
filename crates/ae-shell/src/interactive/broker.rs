@@ -14,7 +14,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::time::{Duration, Instant};
 
 /// Largest resource the broker inlines, keeping one document comfortably under
 /// the IPC message cap.
@@ -71,7 +70,7 @@ pub(crate) fn broker_document(
                         .into_iter()
                         .filter_map(|raw| resolve(&source, raw, base_dir))
                         .collect();
-                    fetcher.prefetch_within(&wanted, std::time::Duration::from_millis(120));
+                    fetcher.prefetch_available(&wanted);
                     out.push_str(&link_rest[..start]);
                     out.push_str("<style>");
                     out.push_str(&rewrite_css(
@@ -198,7 +197,7 @@ fn prefetch_css_assets(html: &str, url: &str, base_dir: Option<&Path>, fetcher: 
         rest = &rest[close_end..];
     }
     if !wanted.is_empty() {
-        fetcher.prefetch_within(&wanted, Duration::from_millis(120));
+        fetcher.prefetch_available(&wanted);
     }
 }
 
@@ -331,14 +330,14 @@ fn inline_images(
         }
         cursor = end;
     }
-    // Images stay out of the commit path: one bounded quick round fetches all
-    // of them in parallel and only answers already cached/in time are inlined.
+    // Images stay out of the commit path: reuse already-cached bodies or
+    // local files, and leave late HTTP images to the background loader.
     let sources: Vec<String> = candidates
         .iter()
         .map(|(_, _, _, source)| source.clone())
         .collect();
     if !sources.is_empty() {
-        fetcher.prefetch_within(&sources, Duration::from_millis(10));
+        fetcher.prefetch_available(&sources);
     }
     for (start, end, tag, source) in candidates.into_iter().rev() {
         let Some(data) = fetcher
@@ -802,15 +801,9 @@ impl Fetcher {
         }
     }
 
-    /// Fetches every not-yet-known URL at once, so N delayed resources cost the
-    /// slowest one rather than their sum.
-    fn prefetch(&mut self, urls: &[String]) {
-        self.prefetch_within(urls, Duration::from_millis(2500));
-    }
-
-    /// [`Self::prefetch`] with an explicit per-resource deadline for
-    /// non-blocking resources (fonts/images in a stylesheet).
-    fn prefetch_within(&mut self, urls: &[String], budget: Duration) {
+    /// Resolves `urls` from local memory or the shared progressive cache and
+    /// returns the URLs still missing. Each URL is considered once per call.
+    fn resolve_known(&mut self, urls: &[String]) -> Vec<String> {
         let mut missing = Vec::new();
         let mut seen = HashSet::new();
         for url in urls {
@@ -827,37 +820,48 @@ impl Fetcher {
             }
             missing.push(url.clone());
         }
+        missing
+    }
+
+    /// Fetches every not-yet-known blocking URL at once and joins the workers
+    /// until they complete (event-driven completion, no fixed quick deadline).
+    /// Each worker's own transport timeout is the only network budget, so
+    /// several delayed stylesheets/scripts cost the slowest one rather than
+    /// their sum.
+    fn prefetch(&mut self, urls: &[String]) {
+        let missing = self.resolve_known(urls);
         if missing.is_empty() {
             return;
         }
-        let (sender, receiver) = std::sync::mpsc::channel();
-        for url in &missing {
-            let sender = sender.clone();
-            let url = url.clone();
-            std::thread::spawn(move || {
-                let _ = sender.send((url.clone(), fetch_bytes_now(&url)));
-            });
-        }
-        drop(sender);
-        let deadline = Instant::now() + budget;
-        let mut remaining = missing.len();
-        while remaining > 0 {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                break;
+        let results = std::thread::scope(|scope| {
+            let handles: Vec<(String, _)> = missing
+                .into_iter()
+                .map(|url| {
+                    let target = url.clone();
+                    (url, scope.spawn(move || fetch_bytes_now(&target)))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|(url, handle)| {
+                    let bytes = handle.join().unwrap_or(None);
+                    (url, bytes)
+                })
+                .collect::<Vec<_>>()
+        });
+        self.bytes.extend(results);
+    }
+
+    /// Resolves non-blocking assets (fonts/images) without delaying commit:
+    /// reuse shared-cache entries and read local files synchronously, but never
+    /// spawn an HTTP round with a fixed quick-fetch deadline. Late HTTP assets
+    /// remain with the progressive background loader instead of stalling
+    /// first paint on an arbitrary timer.
+    fn prefetch_available(&mut self, urls: &[String]) {
+        for url in self.resolve_known(urls) {
+            if url.starts_with("file://") {
+                self.bytes.insert(url.clone(), fetch_bytes_now(&url));
             }
-            match receiver.recv_timeout(left) {
-                Ok((url, bytes)) => {
-                    self.bytes.insert(url, bytes);
-                    remaining -= 1;
-                }
-                Err(_) => break,
-            }
-        }
-        // Record unresolved quick misses as unavailable so a later stylesheet
-        // or image pass does not pay the same bounded wait again.
-        for url in &missing {
-            self.bytes.entry(url.clone()).or_insert(None);
         }
     }
 

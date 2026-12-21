@@ -757,6 +757,74 @@ fn preloaded_commit_loads_minified_module_imports_and_dcl_scripts_while_skipping
 }
 
 #[test]
+fn preloaded_commit_prefetches_nested_es_module_graph_in_parallel() -> TestResult {
+    let _serial = serial();
+    let chunk_count = 12_usize;
+    let mut imports = String::new();
+    let mut list = String::new();
+    for index in 0..chunk_count {
+        imports.push_str(&format!("import{{v{index}}}from\"/chunks/c{index}.js\";"));
+        if index > 0 {
+            list.push(',');
+        }
+        list.push_str(&format!("v{index}"));
+    }
+    let entry_js = format!(
+        "{imports}window.__modVals=[{list}].join(',');document.getElementById('out').textContent=window.__modVals;"
+    );
+    let html = br#"<!doctype html><html><head>
+  <script type="module" src="/entry.js"></script>
+</head><body><div id="out">Pending</div></body></html>"#;
+    let server = ScriptedServer::start(move |path| {
+        if path == "/app.html" {
+            return (
+                Duration::ZERO,
+                http_reply(200, "text/html; charset=utf-8", html),
+            );
+        }
+        if path == "/entry.js" {
+            return (
+                Duration::ZERO,
+                http_reply(200, "application/javascript", entry_js.as_bytes()),
+            );
+        }
+        if let Some(rest) = path.strip_prefix("/chunks/c")
+            && let Some(index) = rest.strip_suffix(".js")
+        {
+            return (
+                Duration::from_millis(250),
+                http_reply(
+                    200,
+                    "application/javascript",
+                    format!("export const v{index}={index};").as_bytes(),
+                ),
+            );
+        }
+        (Duration::ZERO, http_reply(404, "text/plain", b"not found"))
+    })?;
+
+    let mut browser = open_test_browser()?;
+    let url = server.url("/app.html");
+    let preloaded = std::collections::HashMap::new();
+    let started = Instant::now();
+    let _ = browser.navigate_root_preloaded(&url, std::str::from_utf8(html)?, &preloaded)?;
+    let elapsed = started.elapsed();
+    let root = browser.root_frame();
+    let rendered = browser.evaluate_in_frame(root, "document.getElementById('out').textContent")?;
+    let expected = (0..chunk_count)
+        .map(|index| index.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    assert_eq!(rendered, expected);
+    assert!(
+        elapsed < Duration::from_millis(1_800),
+        "nested module graph was fetched serially ({elapsed:?}) instead of parallel prefetch"
+    );
+    browser.shutdown()?;
+    Ok(())
+}
+
+#[test]
 fn preloaded_commit_reuses_progressive_stylesheet_without_refetching() -> TestResult {
     let _serial = serial();
     let style_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));

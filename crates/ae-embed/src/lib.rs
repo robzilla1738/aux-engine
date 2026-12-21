@@ -74,9 +74,13 @@ const EMBED_SCRIPT_FUEL: u64 = 40_000_000;
 const EMBED_TICK_TASK_BUDGET: std::time::Duration = std::time::Duration::from_millis(250);
 /// Hard wall-clock cap for a single embedded background tick callback so a
 /// pathological loop cannot hang native navigation while legitimate
-/// `ShellDocumentView`-backed layout/hydration ticks and large SPA route
-/// commits (`EMBED_SCRIPT_FUEL = 40M`) complete without mid-commit aborts.
-const EMBED_TICK_EVAL_BUDGET: std::time::Duration = std::time::Duration::from_millis(8_000);
+/// `ShellDocumentView`-backed layout/hydration ticks complete cleanly.
+///
+/// Restored to its pre-raise 1.5 s value (from 8 s); timer pumps already yield
+/// cooperatively between macrotasks at `EMBED_TICK_TASK_BUDGET` and report the
+/// exact next wake deadline, so multi-tick work spans frames without needing a
+/// long single-callback allowance.
+const EMBED_TICK_EVAL_BUDGET: std::time::Duration = std::time::Duration::from_millis(1_500);
 /// Interactive wall-clock cap for user-initiated pointer/click dispatch (CPU
 /// time excluding host `fetch()`/`import()` network I/O) so SPA `onClick`
 /// routers finish cleanly without hanging the window on an infinite loop.
@@ -2245,10 +2249,18 @@ mod tests {
         let elapsed = started.elapsed();
         assert!(report.ran_callbacks);
         assert!(
-            elapsed < std::time::Duration::from_secs(3),
-            "bounded tick_detailed took too long: {elapsed:?}"
+            elapsed < std::time::Duration::from_millis(2_500),
+            "bounded tick_detailed exceeded the restored 1.5 s eval budget: {elapsed:?}"
         );
         Ok(())
+    }
+
+    #[test]
+    fn embed_tick_eval_budget_matches_pre_raise_value() {
+        assert_eq!(
+            super::EMBED_TICK_EVAL_BUDGET,
+            std::time::Duration::from_millis(1_500)
+        );
     }
 
     #[test]

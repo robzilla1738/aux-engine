@@ -1925,14 +1925,25 @@ impl IsolatedSession {
     /// # Errors
     /// Returns the request's own error, or [`KernelError::Timeout`].
     pub fn wait_for(&mut self, id: RequestId, trace: &mut Trace) -> Result<Outcome, KernelError> {
+        let deadline = Instant::now() + self.request_deadline;
+        self.wait_for_until(id, deadline, trace)
+    }
+
+    /// [`Self::wait_for`] with an explicit absolute deadline (used by shutdown
+    /// wind-down so every pending reply shares one grace window).
+    fn wait_for_until(
+        &mut self,
+        id: RequestId,
+        deadline: Instant,
+        trace: &mut Trace,
+    ) -> Result<Outcome, KernelError> {
         use ae_ipc_schema::RendererToKernel as M;
-        let started = Instant::now();
         loop {
             if let Some(settled) = self.settled.remove(&id) {
                 return settled.result;
             }
             let now = Instant::now();
-            if now.saturating_duration_since(started) >= self.request_deadline {
+            if now >= deadline {
                 let _ = self.poll_deadline(now, trace);
                 if let Some(settled) = self.settled.remove(&id) {
                     return settled.result;
@@ -1955,7 +1966,7 @@ impl IsolatedSession {
                 return Err(KernelError::Timeout);
             };
             let process_id = self.frame_process(frame)?;
-            let remaining = (started + self.request_deadline).saturating_duration_since(now);
+            let remaining = deadline.saturating_duration_since(now);
             if remaining.is_zero() {
                 continue;
             }
@@ -2435,11 +2446,19 @@ impl IsolatedSession {
     /// Returns [`KernelError`] when a child refuses the shutdown handshake.
     pub fn shutdown(mut self) -> Result<(), KernelError> {
         // Let in-flight replies land so they do not arrive under the ack.
+        // Block on the owning renderer socket (event-driven completion) rather
+        // than polling with fixed sleeps; the 500 ms grace is a wind-down bound.
         let mut trace = crate::Trace::sink();
-        let started = Instant::now();
-        while !self.pending.is_empty() && started.elapsed() < Duration::from_millis(500) {
+        let deadline = Instant::now() + Duration::from_millis(500);
+        loop {
             let _ = self.try_poll(&mut trace);
-            std::thread::sleep(Duration::from_micros(200));
+            let Some(id) = self.pending.keys().next().copied() else {
+                break;
+            };
+            if Instant::now() >= deadline {
+                break;
+            }
+            let _ = self.wait_for_until(id, deadline, &mut trace);
         }
         self.processes.shutdown()
     }

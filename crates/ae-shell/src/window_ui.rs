@@ -5405,8 +5405,12 @@ fn build_session(
 /// Maximum bounded post-commit/post-click settle ticks `JourneyRunner::WaitIdle`
 /// allows for multi-tick concurrent JS renders (e.g. React 18/19 `MessageChannel`
 /// fiber slices) without affecting normal interactive browsing or idle CPU.
-const MAX_POST_COMMIT_SETTLE_TICKS: u8 = 24;
-const POST_COMMIT_SETTLE_WINDOW: Duration = Duration::from_secs(15);
+///
+/// Restored to its pre-raise 16-tick / 10 s window; each settle wake now uses
+/// the child's exact next-wake deadline instead of a fixed 4 ms poll, so those
+/// ticks are driven by due work rather than fixed timer polls.
+const MAX_POST_COMMIT_SETTLE_TICKS: u8 = 16;
+const POST_COMMIT_SETTLE_WINDOW: Duration = Duration::from_secs(10);
 
 struct JourneyRunner {
     steps: Vec<JourneyStep>,
@@ -5427,21 +5431,30 @@ impl JourneyRunner {
         }
     }
 
-    fn next_wake_delay(&self, session: &Session) -> Option<Duration> {
+    fn next_wake_delay(&self, session: &mut Session) -> Option<Duration> {
         let step = self.steps.get(self.index)?;
         match *step {
             JourneyStep::WaitMs(ms) => match self.wait_started {
                 Some(started) => Some(Duration::from_millis(ms).saturating_sub(started.elapsed())),
                 None => Some(Duration::ZERO),
             },
-            JourneyStep::WaitIdle { .. } => {
+            JourneyStep::WaitIdle { timeout_ms } => {
                 if session.active().loading {
-                    Some(Duration::from_millis(16))
+                    let remaining = self.wait_started.map(|started| {
+                        Duration::from_millis(timeout_ms).saturating_sub(started.elapsed())
+                    });
+                    Some(remaining.map_or(Duration::from_millis(16), |left| {
+                        left.min(Duration::from_millis(16))
+                    }))
                 } else if session.active().schedule.post_commit_settle_ticks > 0
                     && session.active().schedule.post_commit_settle_ticks
                         < MAX_POST_COMMIT_SETTLE_TICKS
                 {
-                    Some(Duration::from_millis(4))
+                    let remaining = self.wait_started.map(|started| {
+                        Duration::from_millis(timeout_ms).saturating_sub(started.elapsed())
+                    });
+                    let next_script_delay = near_term_script_delay_ms(session);
+                    Some(settle_wake_delay(next_script_delay, remaining))
                 } else {
                     Some(Duration::ZERO)
                 }
@@ -7264,7 +7277,7 @@ fn idle_tick(
         Duration::from_millis(500),
         WakeReason::Timer,
     );
-    if let Some(runner) = journey.as_deref()
+    if let Some(runner) = journey.as_deref_mut()
         && let Some(delay) = runner.next_wake_delay(session)
     {
         push_wake(&mut next_wake, delay, WakeReason::Journey);
@@ -7374,6 +7387,17 @@ fn idle_tick(
         &mut next_wake,
     );
     Ok(next_wake)
+}
+
+/// Wake delay for a settling `WaitIdle` step: use the exact next due script
+/// deadline reported by the child (zero when no near-term work remains), capped
+/// by the journey step's remaining timeout. No fixed polling interval.
+fn settle_wake_delay(
+    near_term_delay_ms: Option<u64>,
+    remaining_timeout: Option<Duration>,
+) -> Duration {
+    let delay = near_term_delay_ms.map_or(Duration::ZERO, Duration::from_millis);
+    remaining_timeout.map_or(delay, |remaining| delay.min(remaining))
 }
 
 fn near_term_script_delay_ms(session: &mut Session) -> Option<u64> {
@@ -9566,5 +9590,35 @@ mod tests {
         assert_eq!(super::key_code_for('\r'), 36);
         assert_eq!(super::key_code_for('-'), 27);
         assert_eq!(super::key_code_for('a'), 0);
+    }
+
+    #[test]
+    fn restored_post_commit_settle_budgets_match_pre_raise_values() {
+        assert_eq!(super::MAX_POST_COMMIT_SETTLE_TICKS, 16);
+        assert_eq!(
+            super::POST_COMMIT_SETTLE_WINDOW,
+            std::time::Duration::from_secs(10)
+        );
+    }
+
+    #[test]
+    fn settle_wake_delay_uses_exact_next_deadline_and_respects_timeout() {
+        use super::settle_wake_delay;
+        use std::time::Duration;
+        // Due-immediate work wakes immediately; a future deadline wakes exactly
+        // at that deadline instead of polling every 4 ms.
+        assert_eq!(settle_wake_delay(Some(0), None), Duration::ZERO);
+        assert_eq!(settle_wake_delay(Some(37), None), Duration::from_millis(37));
+        assert_eq!(settle_wake_delay(None, None), Duration::ZERO);
+        // The journey timeout caps a long wait, and an already-zero timeout
+        // returns zero instead of overshooting.
+        assert_eq!(
+            settle_wake_delay(Some(37), Some(Duration::from_millis(5))),
+            Duration::from_millis(5)
+        );
+        assert_eq!(
+            settle_wake_delay(Some(37), Some(Duration::ZERO)),
+            Duration::ZERO
+        );
     }
 }

@@ -454,8 +454,7 @@ fn layout_vertical(
             &format!("{} with fragmentation", mode_keyword(mode)),
         ));
     }
-    let raw_direction = inherited_direction(element.style, Direction::Ltr)?;
-    let direction = effective_direction(mode, raw_direction);
+    let direction = inherited_direction(element.style, Direction::Ltr)?;
     let owned = logicalize(element, mode, direction)?;
     let root = materialize(&owned);
     // Spec: CSS Writing Modes 4 §7.1 and CSS Sizing 3 §5.1. The inline size of
@@ -500,7 +499,7 @@ fn layout_vertical(
     let mut inner = ExclusionSpace::new();
     let mut laid = layout_block(&root, &inner_ctx, &mut inner)?;
     let used = resolve(&owned.style, &ctx.inherited)?;
-    physical_margins(&mut laid, &used, mode, inline_available);
+    physical_margins(&mut laid, &used, mode, direction, inline_available);
     let map = AxisMap {
         mode,
         direction,
@@ -508,8 +507,18 @@ fn layout_vertical(
         inline_extent: laid.fragment.rect.width,
     };
     physicalize(&mut laid.fragment, &map);
+    // Floats placed inside a non-BFC vertical box participate in the enclosing
+    // horizontal BFC (CSS 2.2 §9.5; CSS Writing Modes 4 §5). Their fragments
+    // are physicalized relative to this box first, then translated into the
+    // enclosing BFC's coordinate space, where the caller adopts them without
+    // shifting (unlike this box's own fragment, which the caller shifts). A
+    // vertical box that establishes its own BFC already keeps its floats in
+    // `laid.fragment.children`, so `laid.floats` is empty for it.
+    let bfc_x = ctx.constraint.bfc_inline_offset + laid.margin_left;
+    let bfc_y = ctx.constraint.bfc_block_offset;
     for float in &mut laid.floats {
         physicalize(float, &map);
+        shift_fragment(float, bfc_x, bfc_y);
     }
     physicalize_records(&mut laid, &map);
     Ok(laid)
@@ -542,14 +551,19 @@ fn inherited_direction(
     }
 }
 
-/// Sideways writing modes fix their inline progression direction: clockwise
-/// for `sideways-rl` (top-to-bottom) and counter-clockwise for `sideways-lr`
-/// (bottom-to-top), independent of `direction` (CSS Writing Modes 4 §7.1).
-const fn effective_direction(mode: WritingMode, direction: Direction) -> Direction {
+/// Whether the transposed inline axis is reflected when mapped back to
+/// physical coordinates.
+///
+/// Spec: CSS Writing Modes 4 §6.4 (abstract-to-physical mappings). In a
+/// horizontal transposition, CSS x advances along the original inline axis:
+/// top-to-bottom for `ltr` vertical modes, bottom-to-top for `rtl`, and
+/// reversed for `sideways-lr` because its glyphs are rotated
+/// counter-clockwise. `sideways-rl` shares vertical-rl's line orientation.
+const fn transposed_flip_y(mode: WritingMode, direction: Direction) -> bool {
+    let rtl = matches!(direction, Direction::Rtl);
     match mode {
-        WritingMode::SidewaysRl => Direction::Ltr,
-        WritingMode::SidewaysLr => Direction::Rtl,
-        _ => direction,
+        WritingMode::SidewaysLr => !rtl,
+        _ => rtl,
     }
 }
 
@@ -573,8 +587,7 @@ fn logicalize(
         ));
     }
     reject_vertical_box(element.style)?;
-    let raw_direction = inherited_direction(element.style, parent_direction)?;
-    let direction = effective_direction(mode, raw_direction);
+    let direction = inherited_direction(element.style, parent_direction)?;
     let style = transposed_style(element.style, mode, direction);
     let children = element
         .children
@@ -643,11 +656,10 @@ struct SideMap {
 /// sides for `horizontal-tb` and to vertical sides for the vertical modes;
 /// block sides follow the writing mode's block flow direction.
 fn side_map(mode: WritingMode, direction: Direction) -> SideMap {
-    let (inline_start, inline_end) = match mode {
-        WritingMode::SidewaysRl => ("top", "bottom"),
-        WritingMode::SidewaysLr => ("bottom", "top"),
-        _ if direction == Direction::Ltr => ("top", "bottom"),
-        _ => ("bottom", "top"),
+    let (left, right) = if transposed_flip_y(mode, direction) {
+        ("bottom", "top")
+    } else {
+        ("top", "bottom")
     };
     match mode {
         WritingMode::HorizontalTb => SideMap {
@@ -658,15 +670,15 @@ fn side_map(mode: WritingMode, direction: Direction) -> SideMap {
         },
         WritingMode::VerticalRl | WritingMode::SidewaysRl => SideMap {
             top: "right",
-            right: inline_end,
+            right,
             bottom: "left",
-            left: inline_start,
+            left,
         },
         WritingMode::VerticalLr | WritingMode::SidewaysLr => SideMap {
             top: "left",
-            right: inline_end,
+            right,
             bottom: "right",
-            left: inline_start,
+            left,
         },
     }
 }
@@ -717,7 +729,28 @@ fn transposed_style(
         copy_property(&mut out, style, transposed, physical);
     }
     let reflect_x = matches!(mode, WritingMode::VerticalRl | WritingMode::SidewaysRl);
-    let reflect_y = direction == Direction::Rtl;
+    let reflect_y = transposed_flip_y(mode, direction);
+    if direction == Direction::Rtl {
+        // Spec: CSS Writing Modes 4 §7.5 — `float`, `clear`, and `text-align`
+        // left/right are line-relative sides of the containing block. The
+        // transposed box has its inline axis reversed for rtl, so the
+        // line-relative sides swap.
+        let line_sides = [
+            ("left", "right"),
+            ("right", "left"),
+            ("inline-start", "inline-end"),
+            ("inline-end", "inline-start"),
+        ];
+        for name in ["float", "clear"] {
+            swap_keyword(style, &mut out, name, &line_sides);
+        }
+        swap_keyword(
+            style,
+            &mut out,
+            "text-align",
+            &[("left", "right"), ("right", "left")],
+        );
+    }
     if let Some(PropertyValue::Tokens(tokens)) = style.get("shape-outside")
         && let Some(transformed) =
             ae_css::shape::transpose_shape_outside(tokens, reflect_x, reflect_y)
@@ -727,6 +760,33 @@ fn transposed_style(
             PropertyValue::Tokens(transformed),
         );
     }
+    transpose_corner_radii(style, &mut out, reflect_x, reflect_y);
+    out.properties.insert(
+        "writing-mode".to_owned(),
+        PropertyValue::Keyword("horizontal-tb".to_owned()),
+    );
+    // The transposed horizontal formatting context always advances along the
+    // original inline progression axis: physical coordinates are reflected in
+    // `AxisMap` instead, and line-start alignment follows the original
+    // inline-start side from the transposed left edge.
+    out.properties.insert(
+        "direction".to_owned(),
+        PropertyValue::Keyword("ltr".to_owned()),
+    );
+    out
+}
+
+/// Maps each physical `border-*-radius` onto its transposed corner.
+///
+/// Spec: CSS Writing Modes 4 §6.1 and CSS Backgrounds 3 §5.5 — each logical
+/// (transposed) corner takes the radius of the physical corner that maps onto
+/// it after swapping the axes and applying the block and inline reflections.
+fn transpose_corner_radii(
+    style: &ComputedStyle,
+    out: &mut ComputedStyle,
+    reflect_x: bool,
+    reflect_y: bool,
+) {
     let corner_names = [
         "border-top-left-radius",
         "border-top-right-radius",
@@ -739,8 +799,12 @@ fn transposed_style(
     for (internal, name) in corner_names.iter().enumerate() {
         let internal_top = internal < 2;
         let internal_right = matches!(internal, 1 | 2);
-        let physical_top = reflect_y ^ internal_right;
-        let physical_right = reflect_x ^ internal_top;
+        // Spec: CSS Writing Modes 4 §6.1 and CSS Backgrounds 3 §5.5 — each
+        // logical (transposed) corner takes the radius of the physical corner
+        // that maps onto it after swapping the axes and applying the block and
+        // inline reflections.
+        let physical_top = !(reflect_y ^ internal_right);
+        let physical_right = !(reflect_x ^ internal_top);
         let physical_index = match (physical_top, physical_right) {
             (true, false) => 0,
             (true, true) => 1,
@@ -758,21 +822,25 @@ fn transposed_style(
             out.properties.insert((*name).to_owned(), transformed);
         }
     }
+}
+
+/// Replaces one keyword property in `out` with its line-relative swap.
+fn swap_keyword(
+    style: &ComputedStyle,
+    out: &mut ComputedStyle,
+    name: &str,
+    pairs: &[(&str, &str)],
+) {
+    let Some(PropertyValue::Keyword(keyword)) = style.get(name) else {
+        return;
+    };
+    let Some((_, swapped)) = pairs.iter().find(|(from, _)| *from == keyword) else {
+        return;
+    };
     out.properties.insert(
-        "writing-mode".to_owned(),
-        PropertyValue::Keyword("horizontal-tb".to_owned()),
+        name.to_owned(),
+        PropertyValue::Keyword((*swapped).to_owned()),
     );
-    out.properties.insert(
-        "direction".to_owned(),
-        PropertyValue::Keyword(
-            match direction {
-                Direction::Ltr => "ltr",
-                Direction::Rtl => "rtl",
-            }
-            .to_owned(),
-        ),
-    );
-    out
 }
 
 fn copy_property(out: &mut ComputedStyle, style: &ComputedStyle, target: &str, source: &str) {
@@ -790,16 +858,23 @@ fn copy_property(out: &mut ComputedStyle, style: &ComputedStyle, target: &str, s
 ///
 /// Physical margins stay physical across the boundary, so the logicalized
 /// margins are mapped back to the top/bottom and left/right edges.
-fn physical_margins(laid: &mut LaidBox, used: &UsedStyle, mode: WritingMode, basis: f64) {
+fn physical_margins(
+    laid: &mut LaidBox,
+    used: &UsedStyle,
+    mode: WritingMode,
+    direction: Direction,
+    basis: f64,
+) {
     let font = used.font_size;
     let root = used.root_font_size;
     let edge = |spec: &crate::used::Specified| margin_px(spec, font, root, basis).unwrap_or(0.0);
     let (inline_start, inline_end) = (edge(&used.margin.left), edge(&used.margin.right));
     let (block_start, block_end) = (edge(&used.margin.top), edge(&used.margin.bottom));
-    let (top, bottom) = if used.direction == ae_text::BaseDirection::Ltr {
-        (inline_start, inline_end)
-    } else {
+    let flip_y = transposed_flip_y(mode, direction);
+    let (top, bottom) = if flip_y {
         (inline_end, inline_start)
+    } else {
+        (inline_start, inline_end)
     };
     let (left, right) = if matches!(mode, WritingMode::VerticalRl | WritingMode::SidewaysRl) {
         (block_end, block_start)
@@ -830,10 +905,15 @@ impl AxisMap {
         }
     }
 
+    fn flip_y(&self) -> bool {
+        transposed_flip_y(self.mode, self.direction)
+    }
+
     fn y_of(&self, inline: f64) -> f64 {
-        match self.direction {
-            Direction::Ltr => inline,
-            Direction::Rtl => self.inline_extent - inline,
+        if self.flip_y() {
+            self.inline_extent - inline
+        } else {
+            inline
         }
     }
 
@@ -844,9 +924,10 @@ impl AxisMap {
             }
             WritingMode::VerticalLr | WritingMode::SidewaysLr | WritingMode::HorizontalTb => rect.y,
         };
-        let y = match self.direction {
-            Direction::Ltr => rect.x,
-            Direction::Rtl => self.inline_extent - (rect.x + rect.width),
+        let y = if self.flip_y() {
+            self.inline_extent - (rect.x + rect.width)
+        } else {
+            rect.x
         };
         PhysicalRect::new(x, y, rect.height, rect.width)
     }
@@ -880,7 +961,16 @@ fn physicalize(fragment: &mut Fragment, map: &AxisMap) {
     fragment.border = map.edge(fragment.border);
     fragment.inline_content_box = None;
     for glyph in &mut fragment.glyphs {
-        let (x, y) = map.point(glyph.x, glyph.y);
+        // Glyph advances run along the transposed inline axis. When that axis
+        // is reflected, the glyph's physical inline origin follows the far
+        // edge of its advance box, so the whole advance lands on the correct
+        // physical side while the perpendicular baseline is unchanged.
+        let inline = if map.flip_y() {
+            glyph.x + glyph.advance
+        } else {
+            glyph.x
+        };
+        let (x, y) = map.point(inline, glyph.y);
         glyph.x = x;
         glyph.y = y;
     }

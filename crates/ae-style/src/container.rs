@@ -563,25 +563,39 @@ const fn block_end(writing_mode: WritingMode) -> PhysicalEdge {
     }
 }
 
+/// Spec: CSS Writing Modes 4 §6.4 (abstract-to-physical mappings).
 const fn inline_start(writing_mode: WritingMode, direction: Direction) -> PhysicalEdge {
     match (writing_mode, direction) {
         (WritingMode::HorizontalTb, Direction::Ltr) => PhysicalEdge::Left,
         (WritingMode::HorizontalTb, Direction::Rtl) => PhysicalEdge::Right,
-        (WritingMode::VerticalRl | WritingMode::VerticalLr, Direction::Ltr)
-        | (WritingMode::SidewaysRl, _) => PhysicalEdge::Top,
-        (WritingMode::VerticalRl | WritingMode::VerticalLr, Direction::Rtl)
-        | (WritingMode::SidewaysLr, _) => PhysicalEdge::Bottom,
+        (
+            WritingMode::VerticalRl | WritingMode::VerticalLr | WritingMode::SidewaysRl,
+            Direction::Ltr,
+        )
+        | (WritingMode::SidewaysLr, Direction::Rtl) => PhysicalEdge::Top,
+        (
+            WritingMode::VerticalRl | WritingMode::VerticalLr | WritingMode::SidewaysRl,
+            Direction::Rtl,
+        )
+        | (WritingMode::SidewaysLr, Direction::Ltr) => PhysicalEdge::Bottom,
     }
 }
 
+/// Spec: CSS Writing Modes 4 §6.4 (abstract-to-physical mappings).
 const fn inline_end(writing_mode: WritingMode, direction: Direction) -> PhysicalEdge {
     match (writing_mode, direction) {
         (WritingMode::HorizontalTb, Direction::Ltr) => PhysicalEdge::Right,
         (WritingMode::HorizontalTb, Direction::Rtl) => PhysicalEdge::Left,
-        (WritingMode::VerticalRl | WritingMode::VerticalLr, Direction::Ltr)
-        | (WritingMode::SidewaysRl, _) => PhysicalEdge::Bottom,
-        (WritingMode::VerticalRl | WritingMode::VerticalLr, Direction::Rtl)
-        | (WritingMode::SidewaysLr, _) => PhysicalEdge::Top,
+        (
+            WritingMode::VerticalRl | WritingMode::VerticalLr | WritingMode::SidewaysRl,
+            Direction::Ltr,
+        )
+        | (WritingMode::SidewaysLr, Direction::Rtl) => PhysicalEdge::Bottom,
+        (
+            WritingMode::VerticalRl | WritingMode::VerticalLr | WritingMode::SidewaysRl,
+            Direction::Rtl,
+        )
+        | (WritingMode::SidewaysLr, Direction::Ltr) => PhysicalEdge::Top,
     }
 }
 

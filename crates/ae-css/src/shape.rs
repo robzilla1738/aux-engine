@@ -1631,8 +1631,14 @@ fn transpose_border_radius(
         radius.vertical[3].clone(),
     ];
     for (index, &(internal_top, internal_right)) in names.iter().enumerate() {
-        let physical_top = reflect_y ^ internal_right;
-        let physical_right = reflect_x ^ internal_top;
+        // Spec: CSS Shapes 1 §3.1 and CSS Writing Modes 4 §6.1 — transposing a
+        // physical corner into the logical box swaps both axes, so a corner's
+        // physical horizontal side is the logical inline side reflected by the
+        // inline direction, and its physical vertical side is the logical
+        // block side reflected by the block flow. The XNOR captures the swap
+        // of top/bottom with left/right as well as each axis reflection.
+        let physical_top = !(reflect_y ^ internal_right);
+        let physical_right = !(reflect_x ^ internal_top);
         let source = corner_index(physical_top, physical_right);
         horizontal[index] = radius.vertical[source].clone();
         vertical[index] = radius.horizontal[source].clone();
@@ -1865,6 +1871,55 @@ mod tests {
         assert_eq!(
             outside("half-border-box"),
             Some(ShapeOutside::Box(ShapeBox::HalfBorderBox))
+        );
+    }
+
+    #[test]
+    fn transposes_shape_geometry_and_corner_radii_between_axes() {
+        // Spec: CSS Shapes 1 §3.1 and CSS Writing Modes 4 §6.4: a vertical
+        // writing-mode transposition swaps the axes and reflects each axis
+        // that runs right-to-left (vertical-rl) or bottom-to-top (rtl).
+        let source = parse_component_values_str("circle(50% at left 40px top 60px) border-box");
+        let transposed = transpose_shape_outside(&source, true, true);
+        assert_eq!(
+            transposed.as_deref().and_then(parse_shape_outside),
+            Some(ShapeOutside::Shape {
+                basic: BasicShape::Circle {
+                    radius: ShapeRadius::LengthPercentage(LengthPercentage::Percentage(50.0)),
+                    center: ShapePosition {
+                        x: PositionAxis {
+                            from_end: true,
+                            offset: LengthPercentage::Length(60.0, LengthUnit::Px),
+                        },
+                        y: PositionAxis {
+                            from_end: true,
+                            offset: LengthPercentage::Length(40.0, LengthUnit::Px),
+                        },
+                    },
+                },
+                reference: ShapeBox::BorderBox,
+            })
+        );
+
+        // Reflection swaps horizontal and vertical radii and maps each logical
+        // corner back to its physical corner.
+        let source =
+            parse_component_values_str("inset(1px round 1px 2px 3px 4px / 5px 6px 7px 8px)");
+        let transposed = transpose_shape_outside(&source, true, false);
+        assert_eq!(
+            transposed.as_deref().and_then(parse_shape_outside),
+            parse_shape_outside(&parse_component_values_str(
+                "inset(1px round 6px 7px 8px 5px / 2px 3px 4px 1px)",
+            ))
+        );
+
+        // The transposed inset edges also swap physical top/left with logical
+        // right/bottom under both reflections.
+        let source = parse_component_values_str("inset(1px 2px 3px 4px)");
+        let transposed = transpose_shape_outside(&source, true, true);
+        assert_eq!(
+            transposed.as_deref().and_then(parse_shape_outside),
+            parse_shape_outside(&parse_component_values_str("inset(2px 1px 4px 3px)"))
         );
     }
 

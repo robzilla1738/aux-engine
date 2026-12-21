@@ -587,6 +587,8 @@ impl WritingMode {
     }
 
     /// The inline-start side for this writing mode and base direction.
+    ///
+    /// Spec: CSS Writing Modes 4 §6.4 (abstract-to-physical mappings).
     #[must_use]
     pub const fn inline_start_side(self, direction: Direction) -> PhysicalSide {
         match self {
@@ -594,12 +596,14 @@ impl WritingMode {
                 Direction::Ltr => PhysicalSide::Left,
                 Direction::Rtl => PhysicalSide::Right,
             },
-            Self::VerticalRl | Self::VerticalLr => match direction {
+            Self::VerticalRl | Self::VerticalLr | Self::SidewaysRl => match direction {
                 Direction::Ltr => PhysicalSide::Top,
                 Direction::Rtl => PhysicalSide::Bottom,
             },
-            Self::SidewaysRl => PhysicalSide::Top,
-            Self::SidewaysLr => PhysicalSide::Bottom,
+            Self::SidewaysLr => match direction {
+                Direction::Ltr => PhysicalSide::Bottom,
+                Direction::Rtl => PhysicalSide::Top,
+            },
         }
     }
 }
@@ -1708,6 +1712,28 @@ mod tests {
         let initial = AnchorContext::from_style(&ComputedStyle::default(), ctx().containing_block);
         assert_eq!(initial.writing_mode, WritingMode::HorizontalTb);
         assert_eq!(initial.direction, Direction::Ltr);
+
+        // Spec: CSS Writing Modes 4 §6.4 (abstract-to-physical mappings).
+        assert_eq!(
+            WritingMode::VerticalRl.inline_start_side(Direction::Rtl),
+            PhysicalSide::Bottom
+        );
+        assert_eq!(
+            WritingMode::SidewaysRl.inline_start_side(Direction::Ltr),
+            PhysicalSide::Top
+        );
+        assert_eq!(
+            WritingMode::SidewaysRl.inline_start_side(Direction::Rtl),
+            PhysicalSide::Bottom
+        );
+        assert_eq!(
+            WritingMode::SidewaysLr.inline_start_side(Direction::Ltr),
+            PhysicalSide::Bottom
+        );
+        assert_eq!(
+            WritingMode::SidewaysLr.inline_start_side(Direction::Rtl),
+            PhysicalSide::Top
+        );
     }
 
     #[test]

@@ -13598,6 +13598,180 @@ fn vertical_rl_maps_physical_padding_to_the_inline_and_block_edges() -> Result<(
 }
 
 #[test]
+fn vertical_rtl_float_shape_and_line_alignment_follow_physical_axes() -> Result<(), String> {
+    // Spec: CSS Writing Modes 4 §6.4 (abstract-to-physical mappings) and §7.5
+    // (line-relative float sides). In vertical-rl with direction: rtl the
+    // inline-start side is the physical bottom, `float: right` floats to the
+    // physical top, and the shaped exclusion wraps lines while the aligned
+    // inline-block sits on the physical inline-start edge of its band.
+    let root_style = vertical_text_style(
+        "vertical-rl",
+        &[
+            ("direction", "rtl"),
+            ("height", "200px"),
+            ("line-height", "0"),
+        ],
+    );
+    let float_style = styles(&[
+        ("float", "right"),
+        ("width", "120px"),
+        ("height", "120px"),
+        ("margin-top", "20px"),
+        ("margin-right", "20px"),
+        ("margin-bottom", "20px"),
+        ("margin-left", "20px"),
+        ("shape-outside", "border-box"),
+    ]);
+    let box_style = styles(&[
+        ("display", "inline-block"),
+        ("width", "12px"),
+        ("height", "60px"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&float_style, Vec::new())),
+            Node::Element(element(&box_style, Vec::new())),
+        ],
+    );
+    let tree = layout(&root, &fonts()?, &scrolled(200.0, 200.0, 0.0, 0.0))
+        .map_err(|err| err.to_string())?;
+    let root_fragment = &tree.fragment_tree.root;
+    near("root width", root_fragment.rect.width, 160.0)?;
+    near("root height", root_fragment.rect.height, 200.0)?;
+    let float = root_fragment
+        .children
+        .iter()
+        .find(|fragment| matches!(fragment.kind, FragmentKind::Float { .. }))
+        .ok_or("missing vertical rtl float")?;
+    near("float x", float.rect.x, 20.0)?;
+    near("float y", float.rect.y, 60.0)?;
+    let mut all = Vec::new();
+    collect(root_fragment, &mut all);
+    let inline_block = all
+        .iter()
+        .find(|fragment| matches!(fragment.kind, FragmentKind::InlineBlock))
+        .ok_or("missing vertical rtl inline-block")?;
+    near("inline-block x", inline_block.rect.x, 148.0)?;
+    near("inline-block y", inline_block.rect.y, 140.0)?;
+    near("inline-block width", inline_block.rect.width, 12.0)?;
+    near("inline-block height", inline_block.rect.height, 60.0)?;
+    Ok(())
+}
+
+#[test]
+fn sideways_lr_rtl_float_and_box_use_physical_axes() -> Result<(), String> {
+    // Spec: CSS Writing Modes 4 §6.4: sideways-lr with direction: rtl has
+    // block-start on the physical left and inline-start on the physical top;
+    // its line-relative float side still resolves from the physical line.
+    let root_style = vertical_text_style(
+        "sideways-lr",
+        &[
+            ("direction", "rtl"),
+            ("height", "200px"),
+            ("line-height", "0"),
+        ],
+    );
+    let float_style = styles(&[
+        ("float", "right"),
+        ("width", "120px"),
+        ("height", "120px"),
+        ("margin-top", "20px"),
+        ("margin-right", "20px"),
+        ("margin-bottom", "20px"),
+        ("margin-left", "20px"),
+        ("shape-outside", "border-box"),
+    ]);
+    let box_style = styles(&[
+        ("display", "inline-block"),
+        ("width", "12px"),
+        ("height", "60px"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&float_style, Vec::new())),
+            Node::Element(element(&box_style, Vec::new())),
+        ],
+    );
+    let tree = layout(&root, &fonts()?, &scrolled(200.0, 200.0, 0.0, 0.0))
+        .map_err(|err| err.to_string())?;
+    let root_fragment = &tree.fragment_tree.root;
+    near("root width", root_fragment.rect.width, 160.0)?;
+    let float = root_fragment
+        .children
+        .iter()
+        .find(|fragment| matches!(fragment.kind, FragmentKind::Float { .. }))
+        .ok_or("missing sideways-lr float")?;
+    near("float x", float.rect.x, 20.0)?;
+    near("float y", float.rect.y, 20.0)?;
+    let mut all = Vec::new();
+    collect(root_fragment, &mut all);
+    let inline_block = all
+        .iter()
+        .find(|fragment| matches!(fragment.kind, FragmentKind::InlineBlock))
+        .ok_or("missing sideways-lr inline-block")?;
+    near("inline-block x", inline_block.rect.x, 0.0)?;
+    near("inline-block y", inline_block.rect.y, 0.0)?;
+    Ok(())
+}
+
+#[test]
+fn non_bfc_vertical_child_floats_are_translated_into_the_parent_bfc() -> Result<(), String> {
+    // Spec: CSS 2.2 §9.5 and CSS Writing Modes 4 §5. A vertical-rl child that
+    // does not establish its own BFC shares the parent's BFC; its physicalized
+    // float fragment must therefore include the child's border-box offset
+    // (root padding 10px here) rather than remaining in child-local space.
+    let outer_style = styles(&[
+        ("display", "block"),
+        ("padding-top", "10px"),
+        ("padding-right", "10px"),
+        ("padding-bottom", "10px"),
+        ("padding-left", "10px"),
+    ]);
+    let inner_style = vertical_text_style(
+        "vertical-rl",
+        &[
+            ("direction", "rtl"),
+            ("width", "160px"),
+            ("height", "200px"),
+            ("line-height", "0"),
+        ],
+    );
+    let float_style = styles(&[
+        ("float", "right"),
+        ("width", "120px"),
+        ("height", "120px"),
+        ("margin-top", "20px"),
+        ("margin-right", "20px"),
+        ("margin-bottom", "20px"),
+        ("margin-left", "20px"),
+        ("shape-outside", "border-box"),
+    ]);
+    let outer = element(
+        &outer_style,
+        vec![Node::Element(element(
+            &inner_style,
+            vec![Node::Element(element(&float_style, Vec::new()))],
+        ))],
+    );
+    let tree = layout(&outer, &fonts()?, &scrolled(400.0, 400.0, 0.0, 0.0))
+        .map_err(|err| err.to_string())?;
+    let root_fragment = &tree.fragment_tree.root;
+    let inner = block_at(root_fragment, 0)?;
+    near("inner x", inner.rect.x, 10.0)?;
+    near("inner y", inner.rect.y, 10.0)?;
+    let float = root_fragment
+        .children
+        .iter()
+        .find(|fragment| matches!(fragment.kind, FragmentKind::Float { .. }))
+        .ok_or("missing translated vertical float")?;
+    near("translated float x", float.rect.x, 30.0)?;
+    near("translated float y", float.rect.y, 70.0)?;
+    Ok(())
+}
+
+#[test]
 fn a_horizontal_box_inside_a_vertical_context_is_unsupported() -> Result<(), String> {
     let root_style = vertical_text_style("vertical-rl", &[]);
     let child_style = styles(&[

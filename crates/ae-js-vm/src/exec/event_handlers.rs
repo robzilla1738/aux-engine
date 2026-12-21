@@ -57,6 +57,7 @@ pub(crate) const GLOBAL_EVENT_HANDLERS: &[&str] = &[
     "onanimationstart",
     "onauxclick",
     "onbeforeinput",
+    "onbeforematch",
     "onbeforetoggle",
     "onblur",
     "oncancel",
@@ -65,8 +66,12 @@ pub(crate) const GLOBAL_EVENT_HANDLERS: &[&str] = &[
     "onchange",
     "onclick",
     "onclose",
+    "oncommand",
+    "oncontextlost",
     "oncontextmenu",
+    "oncontextrestored",
     "oncopy",
+    "oncuechange",
     "oncut",
     "ondblclick",
     "ondrag",
@@ -76,6 +81,9 @@ pub(crate) const GLOBAL_EVENT_HANDLERS: &[&str] = &[
     "ondragover",
     "ondragstart",
     "ondrop",
+    "ondurationchange",
+    "onemptied",
+    "onended",
     "onerror",
     "onfocus",
     "onfocusin",
@@ -88,6 +96,8 @@ pub(crate) const GLOBAL_EVENT_HANDLERS: &[&str] = &[
     "onkeypress",
     "onkeyup",
     "onload",
+    "onloadeddata",
+    "onloadedmetadata",
     "onloadstart",
     "onlostpointercapture",
     "onmousedown",
@@ -98,6 +108,9 @@ pub(crate) const GLOBAL_EVENT_HANDLERS: &[&str] = &[
     "onmouseover",
     "onmouseup",
     "onpaste",
+    "onpause",
+    "onplay",
+    "onplaying",
     "onpointercancel",
     "onpointerdown",
     "onpointerenter",
@@ -106,15 +119,23 @@ pub(crate) const GLOBAL_EVENT_HANDLERS: &[&str] = &[
     "onpointerout",
     "onpointerover",
     "onpointerup",
+    "onprogress",
+    "onratechange",
     "onreset",
     "onresize",
     "onscroll",
     "onscrollend",
+    "onsecuritypolicyviolation",
+    "onseeked",
+    "onseeking",
     "onselect",
     "onselectionchange",
     "onselectstart",
     "onslotchange",
+    "onstalled",
     "onsubmit",
+    "onsuspend",
+    "ontimeupdate",
     "ontoggle",
     "ontouchcancel",
     "ontouchend",
@@ -124,6 +145,8 @@ pub(crate) const GLOBAL_EVENT_HANDLERS: &[&str] = &[
     "ontransitionend",
     "ontransitionrun",
     "ontransitionstart",
+    "onvolumechange",
+    "onwaiting",
     "onwebkitanimationend",
     "onwebkitanimationiteration",
     "onwebkitanimationstart",
@@ -158,7 +181,9 @@ pub(crate) const WINDOW_EVENT_HANDLERS: &[&str] = &[
     "onoffline",
     "ononline",
     "onpagehide",
+    "onpagereveal",
     "onpageshow",
+    "onpageswap",
     "onpopstate",
     "onrejectionhandled",
     "onstorage",
@@ -598,7 +623,15 @@ impl<'gc> Interp<'gc> {
         this: Val<'gc>,
         attr_name: &str,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let (target_key, element_handle) = self.idl_global_handler_target(this)?;
+        let (target_key, element_handle) = match self.idl_global_handler_target(this) {
+            Ok(target) => target,
+            // Spec: WHATWG HTML §8.1.7.2 `[LegacyLenientThis]` on the two
+            // mouse transition handlers returns undefined for a wrong receiver.
+            Err(_) if matches!(attr_name, "onmouseenter" | "onmouseleave") => {
+                return Ok(Val::undef());
+            }
+            Err(fail) => return Err(fail),
+        };
         let type_name = handler_attr_to_event_type(attr_name);
         if let Some(record) = self.dom_find_active_idl_handler(&target_key, type_name)? {
             let cb = self.get_str(record, "2")?;
@@ -622,7 +655,13 @@ impl<'gc> Interp<'gc> {
         attr_name: &str,
         value: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let (target_key, _) = self.idl_global_handler_target(this)?;
+        let (target_key, _) = match self.idl_global_handler_target(this) {
+            Ok(target) => target,
+            Err(_) if matches!(attr_name, "onmouseenter" | "onmouseleave") => {
+                return Ok(Val::undef());
+            }
+            Err(fail) => return Err(fail),
+        };
         let type_name = handler_attr_to_event_type(attr_name);
         self.dom_mark_idl_handler_overridden(&target_key, type_name)?;
         if self.is_callable(value)? {

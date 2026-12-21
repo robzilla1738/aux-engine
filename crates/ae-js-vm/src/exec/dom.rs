@@ -3510,7 +3510,7 @@ impl<'gc> Interp<'gc> {
     /// window itself).
     fn dom_handler_receiver(&mut self, this: Val<'gc>) -> Result<(), Fail<'gc>> {
         let window = self.window_object()?;
-        if self.same_value(this, window)? {
+        if self.is_nullish(this) || self.same_value(this, window)? {
             return Ok(());
         }
         let Some(cell) = this.cell else {

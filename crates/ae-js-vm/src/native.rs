@@ -15941,7 +15941,7 @@ pub(crate) fn install_dom<'gc>(
                 Some(N_DOM_SLOT_NAME_SET),
                 function_proto,
             )?;
-            install(
+            install_enumerable(
                 scope,
                 html_interface_protos[index],
                 object_proto,
@@ -16342,7 +16342,7 @@ pub(crate) fn install_dom<'gc>(
                 function_proto,
                 false,
             )?;
-            def_gc(scope, proto, "getContext", get_context, true, false, true)?;
+            def_gc(scope, proto, "getContext", get_context, true, true, true)?;
             def_dom_accessor(
                 scope,
                 proto,

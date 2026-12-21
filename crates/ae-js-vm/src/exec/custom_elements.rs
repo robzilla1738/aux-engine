@@ -876,18 +876,25 @@ impl<'gc> Interp<'gc> {
             return Ok(());
         }
         for &(handle, _) in elements {
-            let store = self.ce_store()?;
-            let Some(record) = self.ce_record(&store, handle)? else {
-                continue;
+            let (was, upgraded) = {
+                let store = self.ce_store()?;
+                let Some(record) = self.ce_record(&store, handle)? else {
+                    continue;
+                };
+                (
+                    self.ce_record_flag(record, ELEMENT_CONNECTED)?,
+                    self.ce_record_flag(record, ELEMENT_UPGRADED)?,
+                )
             };
-            if !self.ce_record_flag(record, ELEMENT_UPGRADED)? {
+            if !upgraded {
                 continue;
             }
-            let was = self.ce_record_flag(record, ELEMENT_CONNECTED)?;
             let now = self.ce_is_connected(handle)?;
             if now == was {
                 continue;
             }
+            // `ce_is_connected` can allocate, so the record is fetched again
+            // rather than kept unrooted across that call.
             let store = self.ce_store()?;
             let Some(record) = self.ce_record(&store, handle)? else {
                 continue;
@@ -909,16 +916,25 @@ impl<'gc> Interp<'gc> {
     /// definition exists and whose state is still undefined (§4.13.5).
     fn ce_upgrade_connected_scoped(&mut self, elements: &[(u64, String)]) -> Result<(), Fail<'gc>> {
         for &(handle, ref local_name) in elements {
-            let store = self.ce_store()?;
-            if self.ce_record(&store, handle)?.is_some() {
-                continue;
+            {
+                let store = self.ce_store()?;
+                if self.ce_record(&store, handle)?.is_some() {
+                    continue;
+                }
+                if self.ce_definition_by_name(&store, local_name)?.is_none() {
+                    continue;
+                }
             }
-            let Some(definition) = self.ce_definition_by_name(&store, local_name)? else {
-                continue;
-            };
             if !self.ce_is_connected(handle)? {
                 continue;
             }
+            // Re-read the definition after `ce_is_connected`: keeping a GC
+            // value unrooted across a host call that can allocate would risk
+            // a stale pointer after a nursery collection.
+            let store = self.ce_store()?;
+            let Some(definition) = self.ce_definition_by_name(&store, local_name)? else {
+                continue;
+            };
             self.ce_upgrade_element(handle, definition, local_name)?;
         }
         Ok(())

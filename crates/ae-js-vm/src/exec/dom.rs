@@ -3163,14 +3163,18 @@ impl<'gc> Interp<'gc> {
         let viable = self.dom_viable_next_sibling(handle, &excluded)?;
         let document = self.dom_document_of(parent)?;
         let node = self.dom_convert_nodes(args, document)?;
-        let mut roots = self.dom_mutation_inserted_roots(node)?;
+        let inserted_roots = self.dom_mutation_inserted_roots(node)?;
+        let mut roots = Vec::with_capacity(inserted_roots.len() + 1);
         if self.dom_host_call(|host| host.parent(handle))? == Some(parent) {
             self.dom_pre_remove_node(handle)?;
             self.dom_host_call(|host| host.replace_child(parent, node, handle))?;
+            // The removal runs before the replacement is inserted; queue the
+            // disconnected reaction root first to preserve CEReactions order.
             roots.push(handle);
         } else {
             self.dom_host_call(|host| host.insert_before(parent, node, viable))?;
         }
+        roots.extend(inserted_roots);
         self.ce_after_tree_mutation(Val::undef(), &roots)
     }
 

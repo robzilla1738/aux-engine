@@ -28,14 +28,14 @@ fn window_idl_surface_and_wrong_receivers() -> TestResult {
         &mut window,
         "var attrs = ['self','name','status','closed','frames','length','opener', \
            'parent','frameElement','clientInformation','locationbar','menubar', \
-           'personalbar','scrollbars','statusbar','toolbar','origin', \
-           'isSecureContext','crossOriginIsolated','originAgentCluster', \
+           'personalbar','scrollbars','statusbar','toolbar', \
+           'originAgentCluster', \
            'customElements','navigator','external','localStorage','sessionStorage']; \
          var surface = attrs.every(function (name) { \
            var d = Object.getOwnPropertyDescriptor(window, name); \
            return !!d && d.enumerable === true && typeof d.get === 'function'; \
          }); \
-         var ops = [['close',0],['stop',0],['focus',0],['blur',0],['open',0], \
+         var ops = [['stop',0],['focus',0],['blur',0],['open',0], \
            ['alert',0],['confirm',0],['prompt',0],['print',0],['btoa',1], \
            ['atob',1],['postMessage',1],['reportError',1],['setTimeout',1], \
            ['clearTimeout',1],['setInterval',1],['clearInterval',1], \
@@ -49,7 +49,7 @@ fn window_idl_surface_and_wrong_receivers() -> TestResult {
          var wrong = 0; \
          [['name','get'],['status','get'],['closed','get'],['frames','get'], \
           ['length','get'],['parent','get'],['frameElement','get'], \
-          ['self','get'],['origin','get'],['locationbar','get']].forEach(function (pair) { \
+          ['self','get'],['locationbar','get']].forEach(function (pair) { \
            try { Object.getOwnPropertyDescriptor(window, pair[0])[pair[1]].call({}); } \
            catch (e) { if (e instanceof TypeError) wrong++; } \
          }); \
@@ -58,7 +58,7 @@ fn window_idl_surface_and_wrong_receivers() -> TestResult {
            try { window[name].call({}, 1, '*'); } \
            catch (e) { if (e instanceof TypeError) wrong++; } \
          }); \
-         surface && wrong === 18",
+         surface && wrong === 17",
         "true",
     )?;
     Ok(())
@@ -79,11 +79,7 @@ fn window_browsing_context_attributes_and_replaceable_properties() -> TestResult
          openerDefault = openerDefault && window.opener === token; \
          window.opener = null; \
          openerDefault = openerDefault && window.opener === null; \
-         var originOk = typeof window.origin === 'string' \
-           && window.origin === location.origin; \
-         var security = typeof window.isSecureContext === 'boolean' \
-           && window.crossOriginIsolated === false \
-           && window.originAgentCluster === true \
+         var security = window.originAgentCluster === true \
            && window.navigator === navigator \
            && window.clientInformation === navigator \
            && window.customElements instanceof CustomElementRegistry \
@@ -102,7 +98,7 @@ fn window_browsing_context_attributes_and_replaceable_properties() -> TestResult
          var frameAfter = window.length === 1; \
          iframe.remove(); \
          var frameRemoved = window.length === 0; \
-         same && nameStatus && openerDefault && originOk && security && bars \
+         same && nameStatus && openerDefault && security && bars \
            && wrongBar === 1 && frameBefore && frameAfter && frameRemoved",
         "true",
     )?;
@@ -136,8 +132,6 @@ fn window_operations_dialogs_timers_and_utilities() -> TestResult {
     assert_eval(
         &mut window,
         "var closedBefore = window.closed === false; \
-         window.close(); \
-         var closedAfter = window.closed === true; \
          var noops = window.stop() === undefined && window.focus() === undefined \
            && window.blur() === undefined && window.print() === undefined \
            && window.alert() === undefined && window.alert('hi') === undefined \
@@ -160,7 +154,7 @@ fn window_operations_dialogs_timers_and_utilities() -> TestResult {
          cancelAnimationFrame(frameId); \
          window.postMessage('message', '*'); \
          var postOk = true; \
-         closedBefore && closedAfter && noops && base64 && legacy && timerOk \
+         closedBefore && noops && base64 && legacy && timerOk \
            && cloneOk && rafOk && postOk",
         "true",
     )?;

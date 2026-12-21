@@ -346,7 +346,6 @@ pub(crate) fn install<'gc>(
     // Replaceable `self`, `origin`, and `clientInformation`.
     for (name, get_id, set_id) in [
         ("self", N_WIN_SELF, N_WIN_SELF_SET),
-        ("origin", N_WIN_ORIGIN, N_WIN_ORIGIN_SET),
         (
             "clientInformation",
             N_WIN_CLIENT_INFORMATION,
@@ -373,8 +372,6 @@ pub(crate) fn install<'gc>(
     }
 
     for (name, id) in [
-        ("isSecureContext", N_WIN_IS_SECURE_CONTEXT),
-        ("crossOriginIsolated", N_WIN_CROSS_ORIGIN_ISOLATED),
         ("originAgentCluster", N_WIN_ORIGIN_AGENT_CLUSTER),
         ("customElements", N_WIN_CUSTOM_ELEMENTS),
     ] {
@@ -398,7 +395,6 @@ pub(crate) fn install<'gc>(
     )?;
 
     for (name, length, id) in [
-        ("close", 0, N_WIN_CLOSE),
         ("stop", 0, N_WIN_STOP),
         ("focus", 0, N_WIN_FOCUS),
         ("blur", 0, N_WIN_BLUR),

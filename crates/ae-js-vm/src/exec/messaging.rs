@@ -13,7 +13,10 @@ use super::{Fail, Interp, Val, host};
 use crate::cell::{JsCell, KIND_DOM_EVENT, KIND_DOM_EVENT_TARGET, KIND_ORDINARY};
 use crate::native::{DOM_MESSAGE_EVENT_PROTO_ROOT, apply_new_target};
 
-pub(crate) const N_MSG_BASE: u32 = 4080;
+/// Free block between the XSLT natives (end 5076) and the HTML table natives
+/// (start 5200). Earlier channel-messaging IDs sat at 4080..4087 and could not
+/// grow without colliding with `Document.cookie` (4088/4089).
+pub(crate) const N_MSG_BASE: u32 = 5100;
 /// `new MessageChannel()` constructor (HTML §9.3.2).
 pub(crate) const N_MSG_CHANNEL_CTOR: u32 = N_MSG_BASE;
 /// `MessagePort` constructor (Illegal constructor, HTML §9.3.3).
@@ -35,6 +38,10 @@ pub(crate) const N_MSG_CHANNEL_PORT1: u32 = N_MSG_BASE + 8;
 /// `MessageChannel.prototype.port2` (HTML §9.3.2).
 pub(crate) const N_MSG_CHANNEL_PORT2: u32 = N_MSG_BASE + 9;
 const N_MSG_END: u32 = N_MSG_BASE + 10;
+const _: () = assert!(
+    N_MSG_BASE > crate::exec::xslt::N_DOM_XSLT_PROCESSOR_RESET
+        && N_MSG_END <= crate::exec::tables::N_TABLE_CAPTION
+);
 
 /// Whether `id` belongs to channel messaging.
 pub(crate) fn owns(id: u32) -> bool {

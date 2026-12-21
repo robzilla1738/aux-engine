@@ -1,0 +1,53 @@
+name: Scoreboard
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  scoreboard:
+    name: Generated scoreboard and regression gate
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+
+      - name: Run scoreboard unit tests
+        run: node --test tools/scoreboard/scoreboard.test.ts
+
+      - name: Regenerate dashboard and reject regressions or stale STATUS
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          args=(check --out target/scoreboard/dashboard.json)
+          if [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ && ! "$BASE_SHA" =~ ^0+$ ]]; then
+            git fetch --no-tags --depth=1 origin "$BASE_SHA" 2>/dev/null || true
+            if git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
+              args+=(--baseline-ref "$BASE_SHA")
+            fi
+          fi
+          node tools/scoreboard/cli.ts "${args[@]}"
+
+      - name: Upload machine-readable dashboard
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: scoreboard-dashboard
+          path: target/scoreboard/dashboard.json
+          retention-days: 90

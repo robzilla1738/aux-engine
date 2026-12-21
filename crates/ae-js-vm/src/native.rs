@@ -5467,7 +5467,18 @@ fn webidl_required_args(id: u32) -> Option<usize> {
         | crate::exec::document_extra::N_DOC_QUERY_COMMAND_INDETERM
         | crate::exec::document_extra::N_DOC_QUERY_COMMAND_STATE
         | crate::exec::document_extra::N_DOC_QUERY_COMMAND_SUPPORTED
-        | crate::exec::document_extra::N_DOC_QUERY_COMMAND_VALUE => Some(1),
+        | crate::exec::document_extra::N_DOC_QUERY_COMMAND_VALUE
+        | crate::exec::element_extra::N_EL_SET_HTML
+        | crate::exec::element_extra::N_EL_APPEND_HTML
+        | crate::exec::element_extra::N_EL_PREPEND_HTML
+        | crate::exec::element_extra::N_EL_BEFORE_HTML
+        | crate::exec::element_extra::N_EL_AFTER_HTML
+        | crate::exec::element_extra::N_EL_REPLACE_WITH_HTML
+        | crate::exec::element_extra::N_EL_APPEND_HTML_UNSAFE
+        | crate::exec::element_extra::N_EL_PREPEND_HTML_UNSAFE
+        | crate::exec::element_extra::N_EL_BEFORE_HTML_UNSAFE
+        | crate::exec::element_extra::N_EL_AFTER_HTML_UNSAFE
+        | crate::exec::element_extra::N_EL_REPLACE_WITH_HTML_UNSAFE => Some(1),
         crate::exec::events::N_FORMDATA_EVENT_CTOR
         | crate::exec::canvas2d::N_OFFSCREEN_CANVAS_CTOR
         | crate::exec::canvas2d::N_CANVAS_CREATE_PATTERN
@@ -5570,6 +5581,9 @@ pub(crate) fn call<'gc>(
         }
         id if crate::exec::document_extra::owns(id) => {
             crate::exec::document_extra::call(vm, id, this, args)
+        }
+        id if crate::exec::element_extra::owns(id) => {
+            crate::exec::element_extra::call(vm, id, this, args)
         }
         id if crate::exec::dialog::owns(id) => crate::exec::dialog::call(vm, id, this, args),
         id if crate::exec::origin::owns(id) => {
@@ -21491,6 +21505,15 @@ pub(crate) fn install_dom<'gc>(
         )?;
     }
 
+    crate::exec::element_extra::install(
+        scope,
+        element_proto,
+        shadow_root_proto,
+        html_element_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+    )?;
     crate::exec::document_extra::install(
         scope,
         document_proto,

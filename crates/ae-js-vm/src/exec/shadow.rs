@@ -79,7 +79,10 @@ impl<'gc> Interp<'gc> {
     /// Spec: WHATWG DOM §4.8. Every `ShadowRoot` member brands the receiver as a
     /// node *and* as a shadow root, so a `DocumentFragment` or element receiver
     /// is `Illegal invocation`.
-    fn dom_shadow_receiver(&mut self, this: Val<'gc>) -> Result<(u64, ShadowRootInfo), Fail<'gc>> {
+    pub(crate) fn dom_shadow_receiver(
+        &mut self,
+        this: Val<'gc>,
+    ) -> Result<(u64, ShadowRootInfo), Fail<'gc>> {
         let Some(cell) = this.cell else {
             return Err(self.type_error("Illegal invocation"));
         };

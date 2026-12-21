@@ -2694,7 +2694,7 @@ impl<'gc> Interp<'gc> {
     }
 
     /// `HTMLElement.prototype.innerText` getter (WHATWG HTML §3.2.7).
-    fn dom_html_inner_text(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+    pub(crate) fn dom_html_inner_text(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let handle = self.require_html_element_handle(this)?;
         let text = self.dom_host_call(|host| host.text_content(handle))?;
         self.new_string(&text)

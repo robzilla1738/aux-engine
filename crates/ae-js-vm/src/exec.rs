@@ -2579,6 +2579,7 @@ mod dom_traversal_node_iterator;
 #[cfg(test)]
 mod dom_traversal_test_host;
 mod dom_traversal_tree_walker;
+pub(crate) mod element_extra;
 pub(crate) mod event_handlers;
 pub(crate) mod events;
 mod exec_eval;

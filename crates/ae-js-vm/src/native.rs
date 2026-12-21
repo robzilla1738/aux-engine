@@ -5488,6 +5488,7 @@ pub(crate) fn call<'gc>(
             crate::exec::validation::call(vm, id, this, args)
         }
         id if crate::exec::tables::owns(id) => crate::exec::tables::call(vm, id, this, args),
+        id if crate::exec::dialog::owns(id) => crate::exec::dialog::call(vm, id, this, args),
         id if crate::exec::perf_api::owns(id) => {
             crate::exec::perf_api::call(vm, id, this, args, construct)
         }
@@ -16468,6 +16469,15 @@ pub(crate) fn install_dom<'gc>(
                 false,
             )?;
             def_dom_attribute_pair(scope, proto, "open", Some(getter), Some(setter))?;
+            if interface.name == "HTMLDialogElement" {
+                crate::exec::dialog::install(
+                    scope,
+                    proto,
+                    object_proto,
+                    string_proto,
+                    function_proto,
+                )?;
+            }
         }
         if matches!(
             interface.name,

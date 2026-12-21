@@ -3619,6 +3619,69 @@ impl DomHost for RuntimeDomHost {
         self.with_at_no_layout(index, |document| document.table_cell_index(slot))
     }
 
+    fn dialog_show(&mut self, dialog: u64) -> Result<(), DomHostError> {
+        let (index, slot) = unpack(dialog);
+        self.with_at(index, |document| document.show_dialog(slot))
+    }
+
+    fn dialog_show_modal(&mut self, dialog: u64) -> Result<(), DomHostError> {
+        let (index, slot) = unpack(dialog);
+        self.with_at(index, |document| document.show_modal_dialog(slot))
+    }
+
+    fn dialog_close(
+        &mut self,
+        dialog: u64,
+        return_value: Option<&str>,
+    ) -> Result<(), DomHostError> {
+        let (index, slot) = unpack(dialog);
+        self.with_at(index, |document| document.close_dialog(slot, return_value))
+    }
+
+    fn dialog_request_close(
+        &mut self,
+        dialog: u64,
+        return_value: Option<&str>,
+    ) -> Result<(), DomHostError> {
+        let (index, slot) = unpack(dialog);
+        self.with_at(index, |document| {
+            document.request_close_dialog(slot, return_value)
+        })
+    }
+
+    fn dialog_return_value(&mut self, dialog: u64) -> Result<String, DomHostError> {
+        let (index, slot) = unpack(dialog);
+        self.with_at_no_layout(index, |document| document.dialog_return_value(slot))
+    }
+
+    fn set_dialog_return_value(&mut self, dialog: u64, value: &str) -> Result<(), DomHostError> {
+        let (index, slot) = unpack(dialog);
+        self.with_at_no_layout(index, |document| {
+            document.set_dialog_return_value(slot, value)
+        })
+    }
+
+    fn dialog_closed_by(&mut self, dialog: u64) -> Result<String, DomHostError> {
+        let (index, slot) = unpack(dialog);
+        self.with_at_no_layout(index, |document| {
+            document
+                .dialog_closed_by(slot)
+                .map(|closed_by| match closed_by {
+                    ae_dom::ClosedBy::Any => "any",
+                    ae_dom::ClosedBy::CloseRequest => "closerequest",
+                    ae_dom::ClosedBy::None => "none",
+                })
+        })
+        .map(str::to_owned)
+    }
+
+    fn set_dialog_closed_by(&mut self, dialog: u64, value: &str) -> Result<(), DomHostError> {
+        let (index, slot) = unpack(dialog);
+        self.with_at(index, |document| {
+            document.set_attribute(slot, "closedby", value)
+        })
+    }
+
     fn first_child(&mut self, handle: u64) -> Result<Option<u64>, DomHostError> {
         let (index, slot) = unpack(handle);
         self.read_at(index, |document| document.first_child(slot))

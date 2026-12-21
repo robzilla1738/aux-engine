@@ -1680,6 +1680,71 @@ pub trait DomHost {
         ))
     }
 
+    /// `HTMLDialogElement.show()` (WHATWG HTML §4.11).
+    fn dialog_show(&mut self, _dialog: u64) -> Result<(), DomHostError> {
+        Err(DomHostError::NotSupported(
+            "this host has no HTML dialogs".to_owned(),
+        ))
+    }
+
+    /// `HTMLDialogElement.showModal()` (WHATWG HTML §4.11).
+    fn dialog_show_modal(&mut self, _dialog: u64) -> Result<(), DomHostError> {
+        Err(DomHostError::NotSupported(
+            "this host has no HTML dialogs".to_owned(),
+        ))
+    }
+
+    /// `HTMLDialogElement.close(returnValue)` (WHATWG HTML §4.11).
+    fn dialog_close(
+        &mut self,
+        _dialog: u64,
+        _return_value: Option<&str>,
+    ) -> Result<(), DomHostError> {
+        Err(DomHostError::NotSupported(
+            "this host has no HTML dialogs".to_owned(),
+        ))
+    }
+
+    /// `HTMLDialogElement.requestClose(returnValue)` (WHATWG HTML §4.11).
+    fn dialog_request_close(
+        &mut self,
+        _dialog: u64,
+        _return_value: Option<&str>,
+    ) -> Result<(), DomHostError> {
+        Err(DomHostError::NotSupported(
+            "this host has no HTML dialogs".to_owned(),
+        ))
+    }
+
+    /// `HTMLDialogElement.returnValue` getter (WHATWG HTML §4.11).
+    fn dialog_return_value(&mut self, _dialog: u64) -> Result<String, DomHostError> {
+        Err(DomHostError::NotSupported(
+            "this host has no HTML dialogs".to_owned(),
+        ))
+    }
+
+    /// `HTMLDialogElement.returnValue` setter (WHATWG HTML §4.11).
+    fn set_dialog_return_value(&mut self, _dialog: u64, _value: &str) -> Result<(), DomHostError> {
+        Err(DomHostError::NotSupported(
+            "this host has no HTML dialogs".to_owned(),
+        ))
+    }
+
+    /// `HTMLDialogElement.closedBy` computed getter (WHATWG HTML §4.11).
+    fn dialog_closed_by(&mut self, _dialog: u64) -> Result<String, DomHostError> {
+        Err(DomHostError::NotSupported(
+            "this host has no HTML dialogs".to_owned(),
+        ))
+    }
+
+    /// `HTMLDialogElement.closedBy` setter; reflects the `closedby` content
+    /// attribute (`[ReflectSetter]`, WHATWG HTML §4.11).
+    fn set_dialog_closed_by(&mut self, _dialog: u64, _value: &str) -> Result<(), DomHostError> {
+        Err(DomHostError::NotSupported(
+            "this host has no HTML dialogs".to_owned(),
+        ))
+    }
+
     /// `Element.innerHTML` getter, WHATWG DOM §4.6, as serialized by WHATWG HTML
     /// §13.3. A `<template>` receiver serializes its template contents.
     fn inner_html(&mut self, handle: u64) -> Result<String, DomHostError>;

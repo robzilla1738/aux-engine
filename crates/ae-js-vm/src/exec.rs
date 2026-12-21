@@ -2525,6 +2525,7 @@ mod console;
 pub(crate) mod css_style;
 pub(crate) mod cssom;
 mod custom_elements;
+pub(crate) mod dialog;
 mod dom;
 mod dom_attr;
 mod dom_collections;

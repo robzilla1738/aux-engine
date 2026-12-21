@@ -327,6 +327,8 @@ pub(crate) struct UsedStyle {
     /// Unresolved `shape-margin`; percentages refer to the containing block's
     /// inline size (CSS Shapes Level 1 §6.3).
     pub shape_margin: LengthPercentage,
+    /// Alpha threshold for `shape-outside` images (CSS Shapes Level 1 §6.2).
+    pub shape_image_threshold: f64,
 }
 
 pub(crate) fn resolve_cached(
@@ -430,6 +432,7 @@ pub(crate) fn resolve_with_fonts(
         columns: columns_of(style, font_size, root_font_size)?,
         shape_outside: shape_outside_of(style)?,
         shape_margin: shape_margin_of(style)?,
+        shape_image_threshold: shape_image_threshold_of(style),
         font,
         features: font_features(style)?,
         font_size,
@@ -1206,6 +1209,14 @@ fn shape_outside_of(style: &ComputedStyle) -> Result<ShapeOutside, LayoutError> 
             "shape-outside",
             &other.serialize(),
         )),
+    }
+}
+
+fn shape_image_threshold_of(style: &ComputedStyle) -> f64 {
+    match style.get("shape-image-threshold") {
+        Some(PropertyValue::Number(value)) => value.clamp(0.0, 1.0),
+        Some(PropertyValue::Percentage(value)) => (value / 100.0).clamp(0.0, 1.0),
+        _ => 0.0,
     }
 }
 

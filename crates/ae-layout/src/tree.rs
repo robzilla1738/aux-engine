@@ -89,7 +89,31 @@ pub fn layout(
     fonts: &FontSet,
     constraint: &ConstraintSpace,
 ) -> Result<LayoutResult, LayoutError> {
-    layout_with_break(root, fonts, constraint, None)
+    let empty = crate::shape_image::ShapeImageMap::new();
+    layout_with_shape_images(root, fonts, constraint, &empty)
+}
+
+/// Lays out `root` with decoded alpha masks for `shape-outside` images.
+///
+/// Spec: CSS Shapes 1 §§4, 6.1. Resources are keyed by the float element's DOM
+/// slot; a missing image behaves as `shape-outside: none` at the use site.
+///
+/// # Errors
+/// Returns [`LayoutError::Unsupported`] when a layout-affecting value is not
+/// implemented, and [`LayoutError::Text`] when shaping or font selection fails.
+pub fn layout_with_shape_images(
+    root: &ElementNode<'_>,
+    fonts: &FontSet,
+    constraint: &ConstraintSpace,
+    shape_images: &crate::shape_image::ShapeImageMap,
+) -> Result<LayoutResult, LayoutError> {
+    layout_with_break_and_resources(
+        root,
+        fonts,
+        constraint,
+        None,
+        std::sync::Arc::new(shape_images.clone()),
+    )
 }
 
 /// Lays out `root`, resuming at `break_token` when a previous fragment broke.
@@ -103,7 +127,27 @@ pub fn layout_with_break(
     constraint: &ConstraintSpace,
     break_token: Option<&BreakToken>,
 ) -> Result<LayoutResult, LayoutError> {
-    let cache = Rc::new(LayoutCache::for_tree_with_fonts(root, Some(fonts)));
+    layout_with_break_and_resources(
+        root,
+        fonts,
+        constraint,
+        break_token,
+        std::sync::Arc::new(crate::shape_image::ShapeImageMap::new()),
+    )
+}
+
+fn layout_with_break_and_resources(
+    root: &ElementNode<'_>,
+    fonts: &FontSet,
+    constraint: &ConstraintSpace,
+    break_token: Option<&BreakToken>,
+    shape_images: std::sync::Arc<crate::shape_image::ShapeImageMap>,
+) -> Result<LayoutResult, LayoutError> {
+    let cache = Rc::new(LayoutCache::for_tree_with_resources(
+        root,
+        Some(fonts),
+        shape_images,
+    ));
     let ctx = BlockContext::with_cache(
         fonts,
         constraint,

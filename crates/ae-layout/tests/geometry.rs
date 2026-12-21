@@ -10,8 +10,8 @@ use ae_css::parse_component_values_str;
 use ae_css::stylesheet::Stylesheet;
 use ae_css::{LengthPercentage, LengthUnit, MediaEnvironment};
 use ae_layout::{
-    BreakToken, ConstraintSpace, ElementNode, Fragment, FragmentKind, LayoutError, Node, layout,
-    layout_with_break,
+    BreakToken, ConstraintSpace, ElementNode, Fragment, FragmentKind, LayoutError, Node,
+    ShapeImage, ShapeImageMap, layout, layout_with_break, layout_with_shape_images,
 };
 use ae_style::computed::{ComputedStyle, PropertyValue, compute_value};
 use ae_style::{StyleResolver, TestTree};
@@ -493,6 +493,140 @@ fn shape_outside_circle_shortens_bands_by_its_contour() -> Result<(), String> {
     }
     near("circle text 1 width", texts[0].rect.width, 120.0)?;
     near("circle text 2 width", texts[1].rect.width, 40.0)?;
+    Ok(())
+}
+
+#[test]
+fn shape_outside_gradient_masks_lines_by_alpha() -> Result<(), String> {
+    // Spec: CSS Shapes 1 §§4, 6.1 — a linear-gradient's alpha channel above
+    // shape-image-threshold defines the float area.
+    let root_style = styles(&[
+        ("font-size", "20px"),
+        ("font-family", "Aux Mono"),
+        ("word-break", "break-all"),
+    ]);
+    let float_style = styles(&[
+        ("float", "left"),
+        ("width", "100px"),
+        ("height", "100px"),
+        (
+            "shape-outside",
+            "linear-gradient(to right, black 50%, transparent 50%)",
+        ),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&float_style, Vec::new())),
+            Node::Text("AB"),
+        ],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let mut all = Vec::new();
+    collect(&tree.fragment_tree.root, &mut all);
+    let line = all
+        .iter()
+        .find(|fragment| matches!(fragment.kind, FragmentKind::Line))
+        .ok_or("missing gradient line")?;
+    near("gradient line x", line.rect.x, 50.0)?;
+    near("gradient line width", line.rect.width, 150.0)?;
+    Ok(())
+}
+
+#[test]
+fn shape_outside_bitmap_mask_uses_alpha_and_threshold() -> Result<(), String> {
+    // Spec: CSS Shapes 1 §§4, 6.1, 6.2 — the bitmap is stretched to the content
+    // box and its pixels contribute where alpha > shape-image-threshold.
+    let root_style = styles(&[
+        ("font-size", "20px"),
+        ("font-family", "Aux Mono"),
+        ("word-break", "break-all"),
+    ]);
+    let float_style = styles(&[
+        ("float", "left"),
+        ("width", "100px"),
+        ("height", "100px"),
+        ("shape-outside", "url(left-half.png)"),
+    ]);
+    let slot = NodeSlot::new(41, 0);
+    let mut float_node = element(&float_style, Vec::new());
+    float_node.node = Some(slot);
+    let root = element(
+        &root_style,
+        vec![Node::Element(float_node), Node::Text("AB")],
+    );
+    let mut images = ShapeImageMap::new();
+    images.insert(
+        slot,
+        ShapeImage::new(2, 1, vec![255, 0]).ok_or("valid shape image")?,
+    );
+    let tree = layout_with_shape_images(
+        &root,
+        &fonts()?,
+        &ConstraintSpace::horizontal(200.0),
+        &images,
+    )
+    .map_err(|err| err.to_string())?;
+    let mut all = Vec::new();
+    collect(&tree.fragment_tree.root, &mut all);
+    let line = all
+        .iter()
+        .find(|fragment| matches!(fragment.kind, FragmentKind::Line))
+        .ok_or("missing bitmap line")?;
+    near("bitmap line x", line.rect.x, 50.0)?;
+    near("bitmap line width", line.rect.width, 150.0)?;
+
+    let threshold_style = styles(&[
+        ("float", "left"),
+        ("width", "100px"),
+        ("height", "100px"),
+        ("shape-outside", "url(left-half.png)"),
+        ("shape-image-threshold", "0.6"),
+    ]);
+    let mut threshold_node = element(&threshold_style, Vec::new());
+    threshold_node.node = Some(slot);
+    let threshold_root = element(
+        &root_style,
+        vec![Node::Element(threshold_node), Node::Text("AB")],
+    );
+    let mut faint = ShapeImageMap::new();
+    faint.insert(
+        slot,
+        ShapeImage::new(2, 1, vec![128, 0]).ok_or("valid shape image")?,
+    );
+    let tree = layout_with_shape_images(
+        &threshold_root,
+        &fonts()?,
+        &ConstraintSpace::horizontal(200.0),
+        &faint,
+    )
+    .map_err(|err| err.to_string())?;
+    let mut all = Vec::new();
+    collect(&tree.fragment_tree.root, &mut all);
+    let line = all
+        .iter()
+        .find(|fragment| matches!(fragment.kind, FragmentKind::Line))
+        .ok_or("missing threshold line")?;
+    // 128/255 is below 0.6, so the mask is empty and the line starts at x = 0.
+    near("threshold line x", line.rect.x, 0.0)?;
+
+    // Spec: CSS Shapes 1 §6.1 — a failed shape-image fetch behaves as `none`,
+    // so the float keeps its margin-box float area.
+    let missing_tree = layout_with_shape_images(
+        &root,
+        &fonts()?,
+        &ConstraintSpace::horizontal(200.0),
+        &ShapeImageMap::new(),
+    )
+    .map_err(|err| err.to_string())?;
+    let mut all = Vec::new();
+    collect(&missing_tree.fragment_tree.root, &mut all);
+    let line = all
+        .iter()
+        .find(|fragment| matches!(fragment.kind, FragmentKind::Line))
+        .ok_or("missing fallback line")?;
+    near("missing image line x", line.rect.x, 100.0)?;
     Ok(())
 }
 

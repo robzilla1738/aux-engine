@@ -5,9 +5,9 @@
 //! `<shape-box>`, and `shape-margin`.
 //!
 //! Spec: CSS Shapes Module Level 1 §§3–6 (basic shapes, shape boxes,
-//! `shape-outside`, `shape-margin`). Unsupported syntax (shape images,
-//! `path()`, `shape()`, polygon vertex rounding) is rejected instead of
-//! being approximated.
+//! `shape-outside`, `shape-margin`). Shape images (`url()`, gradients) are
+//! accepted structurally and resolved by the layout engine; unsupported
+//! basic-shape syntax is rejected instead of being approximated.
 
 use crate::parser::ComponentValue;
 use crate::tokenizer::Token;
@@ -52,8 +52,7 @@ impl ShapeBox {
     }
 }
 
-/// A resolved `shape-outside` value. Shape images are not implemented and are
-/// rejected by the parser.
+/// A resolved `shape-outside` value.
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum ShapeOutside {
@@ -66,6 +65,9 @@ pub enum ShapeOutside {
         basic: BasicShape,
         reference: ShapeBox,
     },
+    /// An `<image>` float area: the alpha channel above
+    /// `shape-image-threshold` defines the shape (CSS Shapes 1 §4, §6.1).
+    Image,
 }
 
 /// SVG fill rule accepted by `polygon()`.
@@ -1229,6 +1231,36 @@ fn parse_shape_function(args: &[&ComponentValue]) -> Option<BasicShape> {
     })
 }
 
+/// Structural `<image>` matcher for shape-outside values.
+///
+/// Spec: CSS Shapes 1 §6.1 and CSS Images 3 §2. The layout engine resolves
+/// URL bitmaps and linear gradients; other valid `<image>` functions stay
+/// valid at parse time so the declaration is not dropped.
+fn parse_shape_image(item: &ComponentValue) -> Option<ShapeOutside> {
+    match item {
+        ComponentValue::PreservedToken(Token::Url(_)) => Some(ShapeOutside::Image),
+        ComponentValue::Function { name, value } => {
+            let lower = name.to_ascii_lowercase();
+            let valid = match lower.as_str() {
+                "url" => value
+                    .iter()
+                    .any(|part| matches!(part, ComponentValue::PreservedToken(Token::String(_)))),
+                "linear-gradient"
+                | "repeating-linear-gradient"
+                | "radial-gradient"
+                | "repeating-radial-gradient"
+                | "conic-gradient"
+                | "repeating-conic-gradient" => {
+                    crate::parser::split_top_level_commas(value).len() >= 2
+                }
+                _ => false,
+            };
+            valid.then_some(ShapeOutside::Image)
+        }
+        _ => None,
+    }
+}
+
 /// Parses a `shape-outside` value.
 ///
 /// Spec: CSS Shapes 1 §6.1 (`none | [ <basic-shape> || <shape-box> ] | <image>`).
@@ -1247,10 +1279,13 @@ pub fn parse_shape_outside(values: &[ComponentValue]) -> Option<ShapeOutside> {
         if let Some(name) = ident(only) {
             return ShapeBox::from_ident(name).map(ShapeOutside::Box);
         }
-        return parse_basic_shape(only).map(|basic| ShapeOutside::Shape {
-            basic,
-            reference: ShapeBox::MarginBox,
-        });
+        if let Some(basic) = parse_basic_shape(only) {
+            return Some(ShapeOutside::Shape {
+                basic,
+                reference: ShapeBox::MarginBox,
+            });
+        }
+        return parse_shape_image(only);
     }
     if values.len() == 2 {
         let (shape_item, reference) = if let Some(name) = ident(values[0]) {
@@ -1576,7 +1611,9 @@ fn serialize_shape_commands(commands: &[PathCommand]) -> String {
 
 fn serialize_shape_outside(shape: &ShapeOutside) -> String {
     match shape {
-        ShapeOutside::None => "none".to_owned(),
+        // Image tokens are not spatially transposed; this serializer is only
+        // used by the vertical writing-mode shape transposition path.
+        ShapeOutside::None | ShapeOutside::Image => "none".to_owned(),
         ShapeOutside::Box(shape_box) => shape_box.as_str().to_owned(),
         ShapeOutside::Shape { basic, reference } => {
             let basic_text = serialize_basic_shape(basic);
@@ -1784,6 +1821,10 @@ pub fn transpose_shape_outside(
             basic: transpose_basic_shape(&basic, reflect_x, reflect_y)?,
             reference,
         },
+        // Spec: CSS Shapes 1 §4 — an image is sized to the physical content
+        // box and its pixels are mapped into the transposed axes at layout
+        // time, so the tokens themselves stay unchanged.
+        ShapeOutside::Image => return None,
     };
     let css = serialize_shape_outside(&transposed);
     let values = crate::parser::parse_component_values_str(&css);
@@ -1852,9 +1893,13 @@ mod tests {
         assert!(outside("circle(at)").is_none());
         assert!(outside("circle(at left 4px top)").is_none());
         assert!(outside("circle(at right 30% top 60px)").is_some());
-        // Unsupported features fail parsing.
-        assert!(outside("url(shape.png)").is_none());
-        assert!(outside("linear-gradient(black, transparent)").is_none());
+        // Shape images are accepted structurally; malformed image syntax fails.
+        assert_eq!(outside("url(shape.png)"), Some(ShapeOutside::Image));
+        assert_eq!(
+            outside("linear-gradient(black, transparent)"),
+            Some(ShapeOutside::Image)
+        );
+        assert!(outside("linear-gradient()").is_none());
         assert!(outside("polygon(round 10px, 0 0, 10px 0, 10px 10px)").is_none());
         // path(), shape(), and the tentative half-border-box box.
         assert!(outside("path('M 0 0 L 10 0 L 10 10 Z')").is_some());

@@ -53,6 +53,8 @@ pub(crate) struct BlockContext<'a> {
     pub adopted: Option<AdoptedGrid>,
     /// Per-pass memoization tables shared across the whole layout tree.
     pub cache: Rc<LayoutCache>,
+    /// Physical-to-layout axis mapping for shape images in a vertical context.
+    pub shape_axes: crate::shape_image::ShapeAxes,
 }
 
 /// Tracks a subgrid takes from the parent grid area it spans.
@@ -109,6 +111,7 @@ impl<'a> BlockContext<'a> {
             fixed_viewport_adjust: (0.0, 0.0),
             adopted: None,
             cache,
+            shape_axes: crate::shape_image::ShapeAxes::PHYSICAL,
         }
     }
 }
@@ -173,6 +176,7 @@ pub(crate) struct FloatPlace<'a> {
     pub content_right: f64,
     pub y0: f64,
     pub cache: Option<Rc<LayoutCache>>,
+    pub shape_axes: crate::shape_image::ShapeAxes,
 }
 
 pub(crate) fn layout_block(
@@ -313,7 +317,7 @@ pub(crate) fn place_floated(
         scroll_inline: 0.0,
         scroll_block: 0.0,
     };
-    let ctx = BlockContext::with_cache(
+    let mut ctx = BlockContext::with_cache(
         place.fonts,
         &constraint,
         Role::Float,
@@ -324,6 +328,8 @@ pub(crate) fn place_floated(
             .clone()
             .unwrap_or_else(|| Rc::new(LayoutCache::default())),
     );
+    ctx.shape_axes = place.shape_axes;
+    let shape_image = ctx.cache.shape_image(element.node);
     let mut inner = ExclusionSpace::new();
     let mut laid = layout_block(element, &ctx, &mut inner)?;
     let used = resolve(element.style, place.inherited)?;
@@ -350,6 +356,8 @@ pub(crate) fn place_floated(
     let area = crate::shape::resolve_float_area(&crate::shape::FloatBox {
         style: element.style,
         used: &used,
+        shape_image,
+        shape_axes: place.shape_axes,
         cb_width: place.cb_width,
         border_x: x,
         border_y: y,
@@ -496,6 +504,10 @@ fn layout_vertical(
     inner_ctx.forced_content_width = ctx.forced_content_height;
     inner_ctx.forced_content_height = ctx.forced_content_width;
     inner_ctx.fixed_viewport_adjust = (ctx.fixed_viewport_adjust.1, ctx.fixed_viewport_adjust.0);
+    inner_ctx.shape_axes = crate::shape_image::ShapeAxes::transposed(
+        matches!(mode, WritingMode::VerticalRl | WritingMode::SidewaysRl),
+        transposed_flip_y(mode, direction),
+    );
     let mut inner = ExclusionSpace::new();
     let mut laid = layout_block(&root, &inner_ctx, &mut inner)?;
     let used = resolve(&owned.style, &ctx.inherited)?;
@@ -1441,6 +1453,7 @@ pub(crate) fn layout_column(
         fixed_viewport_adjust: env.ctx.fixed_viewport_adjust,
         adopted: env.ctx.adopted.clone(),
         cache: Rc::clone(&env.ctx.cache),
+        shape_axes: env.ctx.shape_axes,
     };
     let mut metrics = env.metrics.clone();
     metrics.solved.content = content_width;
@@ -1618,6 +1631,7 @@ fn layout_run(
         first_line,
         first_line_origin: Some(first_line_origin),
         cache: Some(Rc::clone(&ctx.cache)),
+        shape_axes: ctx.shape_axes,
     };
     let lines = inline::layout_lines(items, &line_ctx, exclusions, line_resume(ctx.resume))?;
     if !lines.lines.is_empty() {
@@ -1692,6 +1706,7 @@ fn line_split(
         first_line: ctx.first_line,
         first_line_origin: ctx.first_line_origin,
         cache: ctx.cache.clone(),
+        shape_axes: ctx.shape_axes,
     };
     let mut probe = exclusions.clone();
     let rest = inline::layout_lines(items, &rest_ctx, &mut probe, Some(token))?;
@@ -2934,6 +2949,7 @@ fn layout_bfc_avoiding_floats(
             Rc::clone(&ctx.cache),
         );
         child_ctx.forced_content_height = state.fieldset_content_height;
+        child_ctx.shape_axes = ctx.shape_axes;
         let mut fresh = ExclusionSpace::new();
         let laid = layout_block(element, &child_ctx, &mut fresh)?;
         let box_w = laid.fragment.rect.width;
@@ -3119,6 +3135,7 @@ fn place_float_at(
         content_right: content_left + metrics.solved.content,
         y0: bfc_origin.1 + state.cursor,
         cache: Some(Rc::clone(&ctx.cache)),
+        shape_axes: ctx.shape_axes,
     };
     state
         .floats
@@ -3228,6 +3245,7 @@ fn layout_child_in(
         Rc::clone(&ctx.cache),
     );
     child_ctx.forced_content_height = state.fieldset_content_height;
+    child_ctx.shape_axes = ctx.shape_axes;
     let Some(used) = child_used else {
         return layout_block_contents(element, &child_ctx, exclusions, run);
     };
@@ -3315,6 +3333,7 @@ fn layout_non_bfc_child_aligned(
                 Rc::clone(&env.ctx.cache),
             );
             retry_ctx.forced_content_height = state.fieldset_content_height;
+            retry_ctx.shape_axes = env.ctx.shape_axes;
             laid = layout_block(element, &retry_ctx, exclusions)?;
         }
     }
@@ -4577,6 +4596,7 @@ fn layout_positioned_root(
     inner.forced_content_width = Some(solved.content_width);
     inner.forced_content_height = Some(solved.content_height);
     inner.fixed_viewport_adjust = (-solved.border_x, -solved.border_y);
+    inner.shape_axes = ctx.shape_axes;
     let mut exclusions = ExclusionSpace::new();
     let mut laid = layout_block(element, &inner, &mut exclusions)?;
     shift_fragment(&mut laid.fragment, solved.border_x, solved.border_y);
@@ -4629,6 +4649,7 @@ fn layout_absolute(
                 );
                 abs_ctx.forced_content_width = Some(solved.content_width);
                 abs_ctx.forced_content_height = Some(solved.content_height);
+                abs_ctx.shape_axes = ctx.shape_axes;
                 let mut exclusions = ExclusionSpace::new();
                 let laid = layout_block(element, &abs_ctx, &mut exclusions)?;
                 (solved, laid)
@@ -4648,6 +4669,7 @@ fn layout_absolute(
                     Rc::clone(&ctx.cache),
                 );
                 abs_ctx.forced_content_width = Some(provisional.content_width);
+                abs_ctx.shape_axes = ctx.shape_axes;
                 let mut exclusions = ExclusionSpace::new();
                 let laid = layout_block(element, &abs_ctx, &mut exclusions)?;
                 let content =
@@ -5309,6 +5331,7 @@ pub(crate) fn layout_in_context_adopted(
     ctx.forced_content_width = request.width;
     ctx.forced_content_height = request.height;
     ctx.adopted.clone_from(&request.adopted);
+    ctx.shape_axes = env.ctx.shape_axes;
     let mut exclusions = ExclusionSpace::new();
     let laid = layout_block(element, &ctx, &mut exclusions)?;
     if let Some(key) = memo_key {

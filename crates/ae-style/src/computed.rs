@@ -338,6 +338,7 @@ pub fn initial_value(name: &str) -> Option<PropertyValue> {
         | "inline-size" | "block-size" | "min-inline-size" | "min-block-size"
         | "max-inline-size" | "max-block-size" => "auto",
         "opacity" => return Some(PropertyValue::Number(1.0)),
+        "shape-image-threshold" => return Some(PropertyValue::Number(0.0)),
         "font-size" => return Some(PropertyValue::Keyword("medium".to_owned())),
         _ => return None,
     };
@@ -1423,7 +1424,12 @@ fn compute_math_numeric_value(name: &str, trimmed: &[ComponentValue]) -> Option<
             _ => None,
         },
         // Spec: CSS Color 3 §3.2, CSS Color 4 §15, SVG 2 §13.3 — evaluate and clamp `[0, 1]`.
-        "opacity" | "fill-opacity" | "stroke-opacity" | "flood-opacity" | "stop-opacity" => {
+        "opacity"
+        | "shape-image-threshold"
+        | "fill-opacity"
+        | "stroke-opacity"
+        | "flood-opacity"
+        | "stop-opacity" => {
             match trimmed {
                 [ComponentValue::PreservedToken(Token::Number { value, .. })] => {
                     return Some(PropertyValue::Number(clamp_opacity_value(*value)));
@@ -2115,6 +2121,31 @@ mod tests {
         assert_eq!(computed, PropertyValue::Number(0.0));
         if let PropertyValue::Number(negative_zero) = computed {
             assert!(!negative_zero.is_sign_negative());
+        }
+    }
+
+    #[test]
+    fn shape_image_threshold_computes_and_clamps_like_opacity() {
+        // Spec: CSS Shapes 1 §6.2 — the computed value is a number in [0, 1].
+        assert_eq!(
+            initial_value("shape-image-threshold"),
+            Some(PropertyValue::Number(0.0))
+        );
+        for (specified, expected) in [
+            ("0.5", 0.5),
+            ("50%", 0.5),
+            ("-1", 0.0),
+            ("2", 1.0),
+            ("calc(25% * 2)", 0.5),
+        ] {
+            assert_eq!(
+                compute_value(
+                    "shape-image-threshold",
+                    &parse_component_values_str(specified)
+                ),
+                PropertyValue::Number(expected),
+                "shape-image-threshold: {specified}"
+            );
         }
     }
 

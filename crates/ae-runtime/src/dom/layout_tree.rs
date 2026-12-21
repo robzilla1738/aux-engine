@@ -284,6 +284,8 @@ pub struct LayoutArena {
     root: OwnedElement,
     /// The single face set used for every box of this tree.
     fonts: Arc<FontSet>,
+    /// Decoded alpha masks for `shape-outside` images on this page.
+    shape_images: ae_layout::ShapeImageMap,
     /// Originating DOM node of each layout node, in the view's pre-order.
     slots: Vec<NodeSlot>,
     /// Number of coalesced text runs; elements are `slots.len() - texts`.
@@ -326,6 +328,29 @@ impl LayoutArena {
         fonts: Arc<FontSet>,
         images: &std::collections::HashMap<NodeSlot, (u32, u32)>,
     ) -> Result<Self, LayoutTreeError> {
+        Self::build_with_resources(
+            document,
+            styles,
+            fonts,
+            images,
+            ae_layout::ShapeImageMap::new(),
+        )
+    }
+
+    /// Projects with pre-decoded intrinsic sizes and shape-image alpha masks.
+    ///
+    /// Spec: CSS Shapes 1 §§4, 6.1. `shape_images` maps the float element's
+    /// DOM slot to its decoded alpha mask.
+    ///
+    /// # Errors
+    /// Same as [`Self::build`].
+    pub fn build_with_resources(
+        document: &Document,
+        styles: &StyleMap,
+        fonts: Arc<FontSet>,
+        images: &std::collections::HashMap<NodeSlot, (u32, u32)>,
+        shape_images: ae_layout::ShapeImageMap,
+    ) -> Result<Self, LayoutTreeError> {
         let root_slot = document_element(document)?;
         let mut builder = Builder {
             document,
@@ -347,6 +372,7 @@ impl LayoutArena {
         Ok(Self {
             root,
             fonts,
+            shape_images,
             slots,
             texts,
             hidden: builder.hidden,
@@ -368,7 +394,12 @@ impl LayoutArena {
     /// Returns [`LayoutTreeError::Layout`] when a used value is not implemented, or when
     /// shaping reports a text error ([`ae_layout::LayoutError::Text`]).
     pub fn layout(&self, constraint: &ConstraintSpace) -> Result<LayoutResult, LayoutTreeError> {
-        Ok(ae_layout::layout(&self.root(), &self.fonts, constraint)?)
+        Ok(ae_layout::layout_with_shape_images(
+            &self.root(),
+            &self.fonts,
+            constraint,
+            &self.shape_images,
+        )?)
     }
 
     /// The face set every box of this tree shapes against.

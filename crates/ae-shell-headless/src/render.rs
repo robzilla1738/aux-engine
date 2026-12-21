@@ -532,6 +532,8 @@ fn cjk_system_faces() -> &'static [Face] {
 struct PageImages {
     /// Intrinsic sizes for layout, keyed by `img` DOM slot.
     intrinsic: std::collections::HashMap<NodeSlot, (u32, u32)>,
+    /// Decoded alpha masks for `shape-outside` images, keyed by float slot.
+    shape_images: ae_layout::ShapeImageMap,
     /// Paint store: shared pixels plus slot/URL resolution.
     paint: ae_paint::ImagePaintStore,
 }
@@ -659,10 +661,35 @@ fn load_page_images(
             intrinsic.insert(*slot, (image.width, image.height));
         }
     }
+    let mut shape_images = ae_layout::ShapeImageMap::new();
+    for (&slot, element_style) in styles.map() {
+        let Some(ae_style::computed::PropertyValue::Tokens(tokens)) =
+            element_style.get("shape-outside")
+        else {
+            continue;
+        };
+        let mut hrefs = Vec::new();
+        collect_page_urls(tokens, &mut hrefs);
+        let Some(raw) = hrefs.first() else {
+            continue;
+        };
+        let Some(key) = loader.and_then(|loader| loader.resolve_key(raw)) else {
+            continue;
+        };
+        let Some(image) = pixels.get(&key) else {
+            continue;
+        };
+        if let Some(mask) =
+            ae_layout::ShapeImage::from_rgba(image.width, image.height, &image.pixels)
+        {
+            shape_images.insert(slot, mask);
+        }
+    }
     let mut canvas = collect_canvas_bitmaps(document);
     canvas.retain(|slot, _| !by_slot.contains_key(slot));
     Ok(PageImages {
         intrinsic,
+        shape_images,
         paint: ae_paint::ImagePaintStore {
             by_url: pixels,
             by_slot,
@@ -695,6 +722,7 @@ fn style_image_references(styles: &ae_render_tree::StyleMap) -> Vec<String> {
                 "-webkit-mask",
                 "list-style-image",
                 "content",
+                "shape-outside",
             ] {
                 let Some(ae_style::computed::PropertyValue::Tokens(tokens)) = style.get(property)
                 else {
@@ -3602,6 +3630,16 @@ fn measure_query_containers(
     measured_boxes
 }
 
+fn validate_viewport_width(base: &RenderOptions) -> Result<(), RenderError> {
+    if !base.viewport_width.is_finite() || base.viewport_width <= 0.0 {
+        return Err(RenderError::Encode(format!(
+            "viewport width must be finite and positive, got {}",
+            base.viewport_width
+        )));
+    }
+    Ok(())
+}
+
 fn layout_page_with_frames(
     document: &Document,
     base: &RenderOptions,
@@ -3610,13 +3648,7 @@ fn layout_page_with_frames(
     caches: Option<&mut PageRenderCaches>,
     evaluate_container_queries: bool,
 ) -> Result<PageLayout, RenderError> {
-    if !base.viewport_width.is_finite() || base.viewport_width <= 0.0 {
-        return Err(RenderError::Encode(format!(
-            "viewport width must be finite and positive, got {}",
-            base.viewport_width
-        )));
-    }
-
+    validate_viewport_width(base)?;
     let empty_overrides = HashMap::new();
     let empty_adopted = HashMap::new();
     let (cssom_overrides, adopted_sheets, seeded_snapshot) = match caches.as_deref() {
@@ -3667,11 +3699,12 @@ fn layout_page_with_frames(
     )
     .map_err(RenderError::Html)?;
     insert_connected_frame_intrinsics(document, frames, &mut image_store.intrinsic);
-    let arena = LayoutArena::build_with_images(
+    let arena = LayoutArena::build_with_resources(
         document,
         &cascade.styles,
         Arc::clone(&fonts),
         &image_store.intrinsic,
+        image_store.shape_images.clone(),
     )
     .map_err(RenderError::Layout)?;
     let mut constraint = ConstraintSpace::horizontal(base.viewport_width);
@@ -3692,6 +3725,7 @@ fn layout_page_with_frames(
                 measured.clone(),
                 &fonts,
                 &image_store.intrinsic,
+                &image_store.shape_images,
                 &constraint,
             )?;
             if let Some(container_cache) = container_cache {
@@ -3720,6 +3754,7 @@ fn re_layout_for_container_queries(
     container_boxes: HashMap<NodeSlot, ae_style::ContainerBox>,
     fonts: &Arc<FontSet>,
     intrinsic: &HashMap<NodeSlot, (u32, u32)>,
+    shape_images: &ae_layout::ShapeImageMap,
     constraint: &ConstraintSpace,
 ) -> Result<ae_layout::LayoutResult, RenderError> {
     let options = ScopedBuildOptions {
@@ -3737,9 +3772,14 @@ fn re_layout_for_container_queries(
     .map_err(RenderError::Styles)?;
     apply_widget_presentation(document, &mut styles).map_err(RenderError::Html)?;
     cascade.styles = styles;
-    let second_arena =
-        LayoutArena::build_with_images(document, &cascade.styles, Arc::clone(fonts), intrinsic)
-            .map_err(RenderError::Layout)?;
+    let second_arena = LayoutArena::build_with_resources(
+        document,
+        &cascade.styles,
+        Arc::clone(fonts),
+        intrinsic,
+        shape_images.clone(),
+    )
+    .map_err(RenderError::Layout)?;
     second_arena.layout(constraint).map_err(RenderError::Layout)
 }
 

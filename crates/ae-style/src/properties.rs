@@ -418,7 +418,8 @@ fn property_grammar(name: &str) -> Option<(Grammar, GrammarCoverage)> {
         // Numbers / integers. `opacity` is split out: its specified grammar is
         // `<number> | <percentage>` with no range restriction (CSS Color 3 §3.2 —
         // out-of-range values clamp only at computed-value time).
-        "opacity" => (Grammar::Opacity, full),
+        // Spec: CSS Shapes 1 §6.2 (`<opacity-value>`, clamped at computed-value time).
+        "opacity" | "shape-image-threshold" => (Grammar::Opacity, full),
         "flex-grow" | "flex-shrink" | "fill-opacity" | "stroke-opacity" => {
             (NonNegativeNumber, full)
         }
@@ -1701,6 +1702,7 @@ const PROPERTY_REGISTRY: &[&str] = &[
     "clip-path",
     "shape-outside",
     "shape-margin",
+    "shape-image-threshold",
     "filter",
     "backdrop-filter",
     "-webkit-backdrop-filter",
@@ -2045,38 +2047,40 @@ mod tests {
     fn opacity_accepts_any_number_percentage_or_number_math() {
         // CSS Color 3 §3.2: negatives and overrange values are valid specified
         // values; clamping to [0, 1] happens at computed-value time only.
-        for value in [
-            "1",
-            "0.5",
-            "0",
-            "-2",
-            "3",
-            "-0.0",
-            "-7439.79",
-            "-100%",
-            "50%",
-            "300%",
-            "calc(-50% - 50%)",
-            "calc(25% * 2)",
-            "calc(-0.5 - 0.5)",
-            "calc(1 + 1)",
-            "clamp(50%, 80%, 70%)",
-            "min(-40%, 50%)",
-            "max(0.5, 0)",
-            "2.5e-1",
-            "2.5e1%",
-        ] {
-            assert!(valid("opacity", value), "opacity: {value} must be valid");
-        }
-        for value in [
-            "auto",
-            "10px",
-            "0 1",
-            "1.",
-            "calc(1px + 1px)",
-            "calc(1 + 1px)",
-        ] {
-            assert!(!valid("opacity", value), "opacity: {value} must be invalid");
+        for name in ["opacity", "shape-image-threshold"] {
+            for value in [
+                "1",
+                "0.5",
+                "0",
+                "-2",
+                "3",
+                "-0.0",
+                "-7439.79",
+                "-100%",
+                "50%",
+                "300%",
+                "calc(-50% - 50%)",
+                "calc(25% * 2)",
+                "calc(-0.5 - 0.5)",
+                "calc(1 + 1)",
+                "clamp(50%, 80%, 70%)",
+                "min(-40%, 50%)",
+                "max(0.5, 0)",
+                "2.5e-1",
+                "2.5e1%",
+            ] {
+                assert!(valid(name, value), "{name}: {value} must be valid");
+            }
+            for value in [
+                "auto",
+                "10px",
+                "0 1",
+                "1.",
+                "calc(1px + 1px)",
+                "calc(1 + 1px)",
+            ] {
+                assert!(!valid(name, value), "{name}: {value} must be invalid");
+            }
         }
         // The shared NonNegativeNumber group keeps its range restriction.
         assert!(!valid("flex-grow", "-1"));

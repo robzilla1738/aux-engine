@@ -31,6 +31,7 @@ mod math;
 mod multicol;
 pub mod ruby;
 mod shape;
+mod shape_image;
 mod svg;
 mod svg_path;
 mod table;
@@ -48,6 +49,7 @@ pub use constraint::ConstraintSpace;
 pub use error::LayoutError;
 pub use exclusion::{Clear, ExclusionSpace, FloatSide};
 pub use fragment::{Fragment, FragmentKind, FragmentTree, PhysicalRect, PositionedGlyph};
+pub use shape_image::{ShapeImage, ShapeImageMap};
 pub use svg::{
     SvgAlign, SvgAlignX, SvgAlignY, SvgDiffuseLighting, SvgDraw, SvgFill, SvgLayout, SvgLength,
     SvgLinearGradient, SvgMeetOrSlice, SvgNode, SvgPaint, SvgPreserveAspectRatio, SvgRect,
@@ -61,5 +63,8 @@ pub use svg_path::{
     rect_to_svg_ops, svg_viewport_affine,
 };
 pub use token::BreakToken;
-pub use tree::{ElementNode, LaidQueryContainer, LayoutResult, Node, layout, layout_with_break};
+pub use tree::{
+    ElementNode, LaidQueryContainer, LayoutResult, Node, layout, layout_with_break,
+    layout_with_shape_images,
+};
 pub use used::font_families;

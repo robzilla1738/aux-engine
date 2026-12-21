@@ -34,6 +34,7 @@ use ae_css::{ComponentValue, LengthPercentage, LengthUnit, Token};
 use ae_style::computed::{ComputedStyle, PropertyValue};
 
 use crate::error::LayoutError;
+use crate::shape_image::{MaskRow, ShapeAxes, ShapeImage, bitmap_mask, gradient_mask};
 use crate::used::{Edges, UsedStyle, padding_px, resolve_length_for};
 
 /// A resolved physical rectangle in BFC coordinates.
@@ -85,6 +86,12 @@ enum ShapeGeometry {
     Polygon {
         vertices: Vec<(f64, f64)>,
     },
+    /// Raster alpha mask from `shape-outside: <image>` in layout coordinates.
+    Mask {
+        rows: Vec<MaskRow>,
+        top: f64,
+        bottom: f64,
+    },
 }
 
 impl FloatArea {
@@ -115,13 +122,12 @@ impl FloatArea {
         }
         let mut lo = y0.max(self.clip.y);
         let mut hi = y1.min(self.clip.bottom());
-        if self.margin <= 0.0 {
-            // A shape boundary coincident with a line-box edge does not
-            // intersect the line box itself; evaluate the open vertical band.
-            let eps = 1e-7;
-            lo += eps;
-            hi -= eps;
-        }
+        // A shape boundary coincident with a line-box edge does not intersect
+        // the line box itself (CSS 2.2 §9.5); evaluate the open vertical band
+        // even when shape-margin produces a tangent rounded boundary.
+        let eps = 1e-7;
+        lo += eps;
+        hi -= eps;
         if !(hi > lo + 1e-9) {
             return None;
         }
@@ -182,6 +188,12 @@ impl ShapeGeometry {
                 }
                 (lo, hi)
             }
+            Self::Mask { rows, top, bottom } => {
+                if rows.is_empty() || !top.is_finite() || !bottom.is_finite() {
+                    return None;
+                }
+                (*top, *bottom)
+            }
         };
         Some((top - margin, bottom + margin))
     }
@@ -199,8 +211,45 @@ impl ShapeGeometry {
                 ellipse_extreme(*cx, *cy, *rx, *ry, y0, y1, margin, sx)
             }
             Self::Polygon { vertices } => polygon_extreme(vertices, y0, y1, margin, sx),
+            Self::Mask { rows, .. } => mask_extreme(rows, y0, y1, margin, sx),
         }
     }
+}
+
+/// Maximizes `sx * x` over the disk-expanded union of mask cell rectangles
+/// whose expansion intersects the horizontal band `[y0, y1]`.
+fn mask_extreme(rows: &[MaskRow], y0: f64, y1: f64, margin: f64, sx: f64) -> Option<f64> {
+    let mut best: Option<f64> = None;
+    for row in rows {
+        let gap = if row.y1 <= y0 {
+            y0 - row.y1
+        } else if row.y0 >= y1 {
+            row.y0 - y1
+        } else {
+            0.0
+        };
+        if !(gap.is_finite()) || gap > margin + 1e-9 {
+            continue;
+        }
+        let reach = if margin <= 0.0 {
+            if gap > 0.0 {
+                continue;
+            }
+            0.0
+        } else if gap <= 0.0 {
+            margin
+        } else {
+            (margin * margin - gap * gap).max(0.0).sqrt()
+        };
+        for &(x0, x1) in &row.spans {
+            let value = if sx >= 0.0 { x1 + reach } else { reach - x0 };
+            best = Some(match best {
+                Some(current) => current.max(value),
+                None => value,
+            });
+        }
+    }
+    best
 }
 
 /// Horizontal reach of a disk of radius `margin` from a shape point at
@@ -620,6 +669,8 @@ fn rounded_rect_extreme(
 pub(crate) struct FloatBox<'a> {
     pub style: &'a ComputedStyle,
     pub used: &'a UsedStyle,
+    pub shape_image: Option<&'a ShapeImage>,
+    pub shape_axes: ShapeAxes,
     pub cb_width: f64,
     pub border_x: f64,
     pub border_y: f64,
@@ -726,6 +777,40 @@ pub(crate) fn resolve_float_area(box_: &FloatBox<'_>) -> Result<Option<FloatArea
                 None => return Ok(None),
             }
         }
+        ShapeOutside::Image => {
+            let content = (
+                content_rect.x,
+                content_rect.y,
+                content_rect.w,
+                content_rect.h,
+            );
+            let rows = match style.get("shape-outside") {
+                Some(PropertyValue::Tokens(tokens)) => {
+                    if let Some(rows) = gradient_mask(
+                        tokens,
+                        style,
+                        used,
+                        content,
+                        used.shape_image_threshold,
+                        box_.shape_axes,
+                    ) {
+                        rows
+                    } else if let Some(image) = box_.shape_image {
+                        bitmap_mask(image, content, used.shape_image_threshold, box_.shape_axes)
+                    } else {
+                        // Spec: CSS Shapes 1 §6.1 — a failed image fetch behaves
+                        // as `shape-outside: none`.
+                        return Ok(None);
+                    }
+                }
+                _ => return Ok(None),
+            };
+            let (top, bottom) = match (rows.first(), rows.last()) {
+                (Some(first), Some(last)) => (first.y0, last.y1),
+                _ => (0.0, 0.0),
+            };
+            ShapeGeometry::Mask { rows, top, bottom }
+        }
     };
     if !geometry_is_finite(&geometry) {
         return Ok(None);
@@ -755,6 +840,18 @@ fn geometry_is_finite(geometry: &ShapeGeometry) -> bool {
         }
         ShapeGeometry::Polygon { vertices } => {
             vertices.iter().all(|(x, y)| x.is_finite() && y.is_finite())
+        }
+        ShapeGeometry::Mask { rows, top, bottom } => {
+            top.is_finite()
+                && bottom.is_finite()
+                && rows.iter().all(|row| {
+                    row.y0.is_finite()
+                        && row.y1.is_finite()
+                        && row
+                            .spans
+                            .iter()
+                            .all(|(x0, x1)| x0.is_finite() && x1.is_finite())
+                })
         }
     }
 }
@@ -1702,6 +1799,32 @@ mod tests {
         };
         let right = area.right_extent(90.0, 100.0).unwrap_or(f64::NAN);
         assert!((right - 97.3205).abs() < 0.01, "right extent {right}");
+    }
+
+    #[test]
+    fn shape_margin_tangent_band_uses_only_interior_contour() {
+        // The expanded top arm of this concave polygon is tangent to the
+        // band's top edge at y = 60. CSS 2.2 §9.5 does not shorten a line box
+        // that only touches the float boundary, so the left extent comes from
+        // the right column (100 - 20 = 80), not the tangent point (0).
+        let area = FloatArea {
+            clip: rect(0.0, 0.0, 140.0, 120.0),
+            geometry: ShapeGeometry::Polygon {
+                vertices: vec![
+                    (0.0, 0.0),
+                    (140.0, 0.0),
+                    (140.0, 120.0),
+                    (60.0, 120.0),
+                    (60.0, 100.0),
+                    (100.0, 100.0),
+                    (100.0, 40.0),
+                    (0.0, 40.0),
+                ],
+            },
+            margin: 20.0,
+        };
+        let left = area.left_extent(60.0, 80.0).unwrap_or(f64::NAN);
+        assert!((left - 80.0).abs() < 1e-4, "left extent {left}");
     }
 
     #[test]

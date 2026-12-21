@@ -147,6 +147,8 @@ pub(crate) struct LineContext<'a> {
     pub first_line_origin: Option<&'a ComputedStyle>,
     /// Shared pass-local cache, when available.
     pub cache: Option<Rc<LayoutCache>>,
+    /// Physical-to-layout axis mapping for shape images in a vertical context.
+    pub shape_axes: crate::shape_image::ShapeAxes,
 }
 
 pub(crate) struct LineLayout {
@@ -1009,6 +1011,7 @@ fn place_item_float(
         content_right: content_left + ctx.content_width,
         y0: ctx.constraint.bfc_block_offset + local_y,
         cache: ctx.cache.clone(),
+        shape_axes: ctx.shape_axes,
     };
     let fragment = crate::block::place_floated(element, &place, exclusions)?;
     Ok(wrap_effect_groups(fragment, &groups))
@@ -2637,7 +2640,7 @@ fn layout_atomic(
         scroll_inline: 0.0,
         scroll_block: 0.0,
     };
-    let block_ctx = if let Some(cache) = &ctx.cache {
+    let mut block_ctx = if let Some(cache) = &ctx.cache {
         BlockContext::with_cache(
             ctx.fonts,
             &constraint,
@@ -2649,6 +2652,7 @@ fn layout_atomic(
     } else {
         BlockContext::new(ctx.fonts, &constraint, Role::Atomic, None, inherited)
     };
+    block_ctx.shape_axes = ctx.shape_axes;
     let mut exclusions = ExclusionSpace::new();
     let laid = layout_block(element, &block_ctx, &mut exclusions)?;
     let basis = ctx.content_width;
@@ -2845,6 +2849,7 @@ fn layout_ruby_part(
         first_line: None,
         first_line_origin: None,
         cache: ctx.cache.clone(),
+        shape_axes: ctx.shape_axes,
     };
     layout_lines(items, &part, &mut ExclusionSpace::new(), None)
 }

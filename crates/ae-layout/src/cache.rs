@@ -225,12 +225,27 @@ pub(crate) struct LayoutCache {
     intrinsic_memo: RefCell<FxHashMap<IntrinsicKey, (f64, f64)>>,
     layout_memo: RefCell<FxHashMap<LayoutKey, LaidBox>>,
     shape_memo: RefCell<FxHashMap<u64, Vec<ShapeEntry>>>,
+    shape_images: Arc<crate::shape_image::ShapeImageMap>,
 }
 
 impl LayoutCache {
     /// Indexes every persistent [`ElementNode`] address in `root` once before
     /// layout starts, retaining `fonts` for font-metric length resolution (`ch`).
+    #[cfg(test)]
     pub(crate) fn for_tree_with_fonts(root: &ElementNode<'_>, fonts: Option<&FontSet>) -> Self {
+        Self::for_tree_with_resources(
+            root,
+            fonts,
+            Arc::new(crate::shape_image::ShapeImageMap::new()),
+        )
+    }
+
+    /// Indexes the tree and retains the page's decoded shape-image resources.
+    pub(crate) fn for_tree_with_resources(
+        root: &ElementNode<'_>,
+        fonts: Option<&FontSet>,
+        shape_images: Arc<crate::shape_image::ShapeImageMap>,
+    ) -> Self {
         let mut persistent_nodes = FxHashMap::default();
         let mut persistent_styles = FxHashSet::default();
         let mut next_id = 0_u32;
@@ -248,7 +263,15 @@ impl LayoutCache {
             intrinsic_memo: RefCell::new(FxHashMap::default()),
             layout_memo: RefCell::new(FxHashMap::default()),
             shape_memo: RefCell::new(FxHashMap::default()),
+            shape_images,
         }
+    }
+
+    pub(crate) fn shape_image(
+        &self,
+        node: Option<ae_base::NodeSlot>,
+    ) -> Option<&crate::shape_image::ShapeImage> {
+        self.shape_images.get(&node?)
     }
 
     pub(crate) fn resolve_used(

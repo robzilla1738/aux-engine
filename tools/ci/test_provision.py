@@ -152,3 +152,40 @@ class ProvisionTests(unittest.TestCase):
         )
         report = self.verify(failures=1)
         self.assertIn("undeclared local change", report["corpora"][0]["detail"])
+
+    def test_provisioning_applies_declared_patches_to_a_clean_checkout(self):
+        payload = b"patched data"
+        digest = hashlib.sha256(payload).hexdigest()
+        payload_dir = self.root / "tools" / "ci" / "corpus-patches" / "sample"
+        payload_dir.mkdir(parents=True)
+        (payload_dir / "fixture").write_bytes(payload)
+        self.declare_patch("fixture", digest=digest)
+        (self.root / "corpus-pins.toml").write_text(
+            f'[corpus.sample]\nurl = "file:///unused"\nrevision = "{self.revision}"\n'
+        )
+        result = subprocess.run(
+            ["node", SCRIPT, "--corpora-root", self.data, "--out", "report.json"],
+            cwd=self.root, env=self.env, capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads((self.root / "report.json").read_text())
+        self.assertEqual(report["failures"], 0, result.stderr)
+        self.assertEqual(report["corpora"][0]["status"], "verified")
+        self.assertIn("declared local patches: fixture", report["corpora"][0]["detail"])
+        self.assertEqual((self.corpus / "fixture").read_bytes(), payload)
+        # Re-running verify-only accepts the applied digest and does not rewrite it.
+        verified = self.verify()
+        self.assertEqual(verified["failures"], 0)
+
+    def test_declared_patch_payload_missing_fails_provisioning(self):
+        self.declare_patch("fixture", digest="0" * 64)
+        (self.root / "corpus-pins.toml").write_text(
+            f'[corpus.sample]\nurl = "file:///unused"\nrevision = "{self.revision}"\n'
+        )
+        result = subprocess.run(
+            ["node", SCRIPT, "--corpora-root", self.data, "--out", "report.json"],
+            cwd=self.root, env=self.env, capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(result.returncode, 1, result.stderr)
+        report = json.loads((self.root / "report.json").read_text())
+        self.assertIn("payload missing", report["corpora"][0]["detail"])

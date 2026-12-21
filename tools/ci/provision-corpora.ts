@@ -56,6 +56,11 @@ interface Pins {
   oracles: OraclePin[];
 }
 
+interface AppliedPatches {
+  verdict: string | null;
+  failure: string | null;
+}
+
 interface CorpusEvidence {
   name: string;
   revision: string;
@@ -213,12 +218,53 @@ function verifyLocalPatches(
   return accepted.length === 0 ? "clean checkout" : `declared local patches: ${accepted.join(", ")}`;
 }
 
+function applyDeclaredPatches(
+  pin: CorpusPin,
+  target: string,
+  patches: Map<string, LocalPatch>,
+  payloadRoot: string,
+): string | null {
+  const declared = [...patches.values()].filter((patch) => patch.corpus === pin.name);
+  for (const patch of declared) {
+    const payload = join(payloadRoot, patch.corpus, patch.path);
+    if (!existsSync(payload)) {
+      return `declared local patch payload missing: ${patch.path}`;
+    }
+    if (sha256File(payload) !== patch.sha256) {
+      return `declared local patch payload digest mismatch: ${patch.path}`;
+    }
+    const destination = join(target, patch.path);
+    if (existsSync(destination) && sha256File(destination) === patch.sha256) continue;
+    mkdirSync(dirname(destination), { recursive: true });
+    writeFileSync(destination, readFileSync(payload));
+  }
+  return null;
+}
+
+function verifyAppliedPatches(
+  pin: CorpusPin,
+  target: string,
+  patches: Map<string, LocalPatch>,
+  scratch: string[],
+): AppliedPatches {
+  const changes = run("git", ["--no-optional-locks", "-C", target, "status", "--porcelain=v1", "--untracked-files=normal"]);
+  if (changes.status !== 0) {
+    return { verdict: null, failure: `cannot inspect corpus: ${changes.stderr.slice(0, 200)}` };
+  }
+  const verdict = verifyLocalPatches(pin, target, changes.stdout, patches, scratch);
+  if (verdict !== null && (verdict.startsWith("undeclared local change") || verdict.startsWith("declared local change drifted"))) {
+    return { verdict: null, failure: `corpus has ${verdict}` };
+  }
+  return { verdict, failure: null };
+}
+
 function provisionCorpus(
   pin: CorpusPin,
   root: string,
   verifyOnly: boolean,
   patches: Map<string, LocalPatch>,
   scratch: string[],
+  payloadRoot: string,
 ): CorpusEvidence {
   const target = join(root, pin.name);
   if (existsSync(join(target, ".git"))) {
@@ -236,6 +282,23 @@ function provisionCorpus(
       return { name: pin.name, revision, path: target, status: "failed", detail: patchVerdict };
     }
     if (head.status === 0 && revision === pin.revision) {
+      if (!verifyOnly && patchVerdict === "clean checkout") {
+        const applyError = applyDeclaredPatches(pin, target, patches, payloadRoot);
+        if (applyError !== null) {
+          return { name: pin.name, revision, path: target, status: "failed", detail: applyError };
+        }
+        const applied = verifyAppliedPatches(pin, target, patches, scratch);
+        if (applied.failure !== null) {
+          return { name: pin.name, revision, path: target, status: "failed", detail: applied.failure };
+        }
+        return {
+          name: pin.name,
+          revision,
+          path: target,
+          status: "verified",
+          detail: `pinned revision; ${applied.verdict ?? "clean checkout"}`,
+        };
+      }
       return {
         name: pin.name,
         revision,
@@ -266,7 +329,21 @@ function provisionCorpus(
     if (confirm !== pin.revision) {
       return { name: pin.name, revision: confirm, path: target, status: "failed", detail: "post-checkout HEAD mismatch" };
     }
-    return { name: pin.name, revision: confirm, path: target, status: "cloned", detail: "re-pinned existing clone" };
+    const applyError = applyDeclaredPatches(pin, target, patches, payloadRoot);
+    if (applyError !== null) {
+      return { name: pin.name, revision: confirm, path: target, status: "failed", detail: applyError };
+    }
+    const applied = verifyAppliedPatches(pin, target, patches, scratch);
+    if (applied.failure !== null) {
+      return { name: pin.name, revision: confirm, path: target, status: "failed", detail: applied.failure };
+    }
+    return {
+      name: pin.name,
+      revision: confirm,
+      path: target,
+      status: "cloned",
+      detail: `re-pinned existing clone; ${applied.verdict ?? "clean checkout"}`,
+    };
   }
   if (verifyOnly) {
     return { name: pin.name, revision: "", path: target, status: "failed", detail: "checkout absent in verify-only mode" };
@@ -286,7 +363,21 @@ function provisionCorpus(
   if (confirm !== pin.revision) {
     return { name: pin.name, revision: confirm, path: target, status: "failed", detail: "post-clone HEAD mismatch" };
   }
-  return { name: pin.name, revision: confirm, path: target, status: "cloned", detail: "fresh pinned clone" };
+  const applyError = applyDeclaredPatches(pin, target, patches, payloadRoot);
+  if (applyError !== null) {
+    return { name: pin.name, revision: confirm, path: target, status: "failed", detail: applyError };
+  }
+  const applied = verifyAppliedPatches(pin, target, patches, scratch);
+  if (applied.failure !== null) {
+    return { name: pin.name, revision: confirm, path: target, status: "failed", detail: applied.failure };
+  }
+  return {
+    name: pin.name,
+    revision: confirm,
+    path: target,
+    status: "cloned",
+    detail: `fresh pinned clone; ${applied.verdict ?? "clean checkout"}`,
+  };
 }
 
 function sha256File(path: string): string {
@@ -395,7 +486,10 @@ function main(): void {
   }
 
   if (!verifyOnly) mkdirSync(corporaRoot, { recursive: true });
-  const corpusEvidence = pins.corpora.map((pin) => provisionCorpus(pin, corporaRoot, verifyOnly, localPatches, scratchPrefixes));
+  const payloadRoot = join(dirname(manifestPath), "tools", "ci", "corpus-patches");
+  const corpusEvidence = pins.corpora.map((pin) =>
+    provisionCorpus(pin, corporaRoot, verifyOnly, localPatches, scratchPrefixes, payloadRoot),
+  );
   for (const row of corpusEvidence) {
     if (row.status === "failed") console.error(`${row.name}: ${row.detail}`);
   }

@@ -1,0 +1,68 @@
+<!DOCTYPE HTML>
+<html>
+
+<head>
+  <meta charset="utf-8">
+  <title>Changing content targetting :has-slotted(...) through a single shadow root</title>
+  <link rel="attribution" href="local rebaseline: expectations follow CSS Shadow 1 §3.2.5 (empty slot -> both `:not()` fail)">
+  <link rel="help" href="https://github.com/w3c/csswg-drafts/pull/10586">
+  <script src="/resources/testharness.js"></script>
+  <script src="/resources/testharnessreport.js"></script>
+  <script src="/resources/testdriver.js"></script>
+  <script src="/resources/testdriver-vendor.js"></script>
+  <script src="/resources/testdriver-actions.js"></script>
+</head>
+
+<body>
+
+  <div id="test">
+    <template shadowrootmode="open">
+      <slot></slot>
+      <p id="target">This text will be styled.</p>
+      <style>
+        p {
+          color: rgb(0 255 0);
+        }
+        slot:not(:has-slotted(span)) + p {
+          color: rgb(0 0 255);
+        }
+        slot:not(:has-slotted(div)) + p {
+          color: rgb(255 0 255);
+        }
+      </style>
+    </template>
+  </div>
+
+  <script>
+    const blue = 'rgb(0, 0, 255)';
+    const green = 'rgb(0, 255, 0)';
+    const fuchsia = 'rgb(255, 0, 255)';
+    test(function () {
+      const test = document.getElementById('test');
+      const target = test.shadowRoot.getElementById('target');
+      let styles = getComputedStyle(target);
+      assert_equals(styles.getPropertyValue('color'), fuchsia);
+      test.innerHTML = '<span></span>';
+      styles = getComputedStyle(target);
+      assert_equals(styles.getPropertyValue('color'), fuchsia);
+      test.textContent = '';
+      styles = getComputedStyle(target);
+      assert_equals(styles.getPropertyValue('color'), fuchsia);
+      const div = document.createElement('div');
+      // The host has no children after `textContent = ''`, so `replaceChild` would
+      // need a non-null `child`; replaceCleanliness the list instead.
+      test.replaceChildren(div);
+      styles = getComputedStyle(target);
+      assert_equals(styles.getPropertyValue('color'), blue);
+      const span = document.createElement('span');
+      test.replaceChildren(span);
+      styles = getComputedStyle(target);
+      assert_equals(styles.getPropertyValue('color'), fuchsia);
+      test.replaceChildren();
+      styles = getComputedStyle(target);
+      assert_equals(styles.getPropertyValue('color'), fuchsia);
+    });
+  </script>
+</body>
+
+</html>

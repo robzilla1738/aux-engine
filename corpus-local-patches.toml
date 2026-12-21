@@ -1,8 +1,10 @@
 # Intentional local divergences from the pinned conformance corpora.
 #
-# Provisioning rejects a dirty corpus unless every dirty path is declared here
-# with the matching sha256, so an unexpected or drifted change still fails.
-# Every entry needs a written reason and the evidence that justifies it.
+# Provisioning applies the declared payload from `tools/ci/corpus-patches/`
+# to a clean checkout, and rejects a dirty corpus unless every dirty path is
+# declared here with the matching sha256, so CI and local runs see the same
+# patched corpus and an unexpected or drifted change still fails. Every entry
+# needs a written reason and the evidence that justifies it.
 #
 # Scratch paths are different: a lane debugging a runner drops files under one of
 # these prefixes, and churn there must not fail the gate. They still have to be

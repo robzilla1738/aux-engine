@@ -7,7 +7,9 @@
 //! directory, renders both sides through
 //! [`ae_shell_headless::render::render_html`] (or `render_xhtml` for `.xht`,
 //! `.xhtml`, and `.xml`) at WPT's default 800x600 viewport,
-//! and compares the decoded RGBA buffers under an explicit tolerance.
+//! and compares the decoded RGBA buffers under an explicit tolerance. Each
+//! screenshot is clipped to that 800x600 viewport, matching WPT reftest
+//! semantics rather than expanding the canvas to the document scroll height.
 //!
 //! Usage:
 //! `wpt_reftest_runner --tests <dir> --out <json> [--out-dir <dir>] [--suite <label>]`
@@ -1163,7 +1165,9 @@ fn render_path(path: &Path, html: &str, suite: &SuiteOptions) -> RenderOutcome {
     );
     options.background = suite.background;
     options.viewport_height = VIEWPORT_HEIGHT;
-    options.canvas_covers_viewport = true;
+    // WPT reftest screenshots capture the default 800x600 viewport even when
+    // positioned descendants make the document scroll height taller.
+    options.scroll = Some((0, 0));
     let rendered = if is_xhtml_document(path) {
         render_xhtml(html, &options)
     } else {
@@ -2305,6 +2309,27 @@ mod tests {
         assert_eq!(first, second);
         assert!(first.contains("\"actual_non_background_pixels\": 800"));
         assert!(first.contains("\"expected_non_background_pixels\": 800"));
+        Ok(())
+    }
+
+    #[test]
+    fn screenshots_are_clipped_to_the_800x600_viewport() -> Result<(), Box<dyn std::error::Error>> {
+        let tree = TempTree::new("viewport")?;
+        let html = "<!doctype html><html><head><style>\
+                    html, body { margin: 0 }\
+                    div { width: 40px; height: 2000px; background-color: rgb(32, 64, 96) }\
+                    </style></head><body><div></div></body></html>";
+        tree.write("tall.html", html)?;
+        tree.write("tall-ref.html", html)?;
+        let options = render_options(&tree.root);
+        let report = run_suite(&options)?;
+        let case = &report.cases[0];
+        assert_eq!(case.status, Status::Pass);
+        assert_eq!(case.actual.as_ref().map(|side| side.size), Some((800, 600)));
+        assert_eq!(
+            case.expected.as_ref().map(|side| side.size),
+            Some((800, 600))
+        );
         Ok(())
     }
 

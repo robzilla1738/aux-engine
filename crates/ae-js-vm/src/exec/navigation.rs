@@ -12,9 +12,8 @@ use super::window_event::WINDOW_TARGET_KEY;
 use super::{Fail, Interp, PKey, Val, host};
 use crate::cell::{JsCell, KIND_ARRAY, KIND_DOM_EVENT, KIND_ORDINARY};
 use crate::native::{
-    DOM_CACHE_ROOT, DOM_EVENT_PROTO_ROOT, DOM_HASH_CHANGE_PROTO_ROOT, Method, SYM_TO_STRING_TAG,
-    URL_BASE_ROOT, apply_new_target, def_accessor_pair, def_gc, def_gc_key, install_enumerable,
-    make_fn,
+    DOM_CACHE_ROOT, DOM_EVENT_PROTO_ROOT, DOM_HASH_CHANGE_PROTO_ROOT, SYM_TO_STRING_TAG,
+    URL_BASE_ROOT, apply_new_target, def_accessor_pair, def_gc, def_gc_key, make_fn,
 };
 
 pub(crate) const N_LOCATION_ILLEGAL_CTOR: u32 = 3590;
@@ -265,17 +264,24 @@ pub(crate) fn install<'gc>(
         true,
     )?;
     def_gc(scope, global, "Location", location_ctor, true, false, true)?;
-    install_enumerable(
+    let location_to_string = make_fn(
+        scope,
+        "toString",
+        0,
+        N_LOCATION_TO_STRING,
+        function_proto,
+        false,
+    )?;
+    // The stringifier mirrors `[LegacyUnforgeable] href`, so the operation is
+    // enumerable but not writable for the Web IDL harness.
+    def_gc(
         scope,
         location_proto,
-        object_proto,
-        string_proto,
-        function_proto,
-        &[Method {
-            name: "toString",
-            id: N_LOCATION_TO_STRING,
-            length: 0,
-        }],
+        "toString",
+        location_to_string,
+        false,
+        true,
+        true,
     )?;
 
     let loc_singleton = scope.alloc_with(|token| {

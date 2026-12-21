@@ -30,7 +30,11 @@ pub(crate) const N_MSG_PORT_ONMESSAGE_GET: u32 = N_MSG_BASE + 5;
 pub(crate) const N_MSG_PORT_ONMESSAGE_SET: u32 = N_MSG_BASE + 6;
 /// Internal task callback delivering one queued message to a `MessagePort`.
 pub(crate) const N_MSG_PORT_DELIVER: u32 = N_MSG_BASE + 7;
-const N_MSG_END: u32 = N_MSG_BASE + 8;
+/// `MessageChannel.prototype.port1` (HTML §9.3.2).
+pub(crate) const N_MSG_CHANNEL_PORT1: u32 = N_MSG_BASE + 8;
+/// `MessageChannel.prototype.port2` (HTML §9.3.2).
+pub(crate) const N_MSG_CHANNEL_PORT2: u32 = N_MSG_BASE + 9;
+const N_MSG_END: u32 = N_MSG_BASE + 10;
 
 /// Whether `id` belongs to channel messaging.
 pub(crate) fn owns(id: u32) -> bool {
@@ -56,6 +60,8 @@ pub(crate) fn call<'gc>(
         N_MSG_PORT_ONMESSAGE_GET => vm.msg_port_onmessage_get(this),
         N_MSG_PORT_ONMESSAGE_SET => vm.msg_port_onmessage_set(this, arg(0)),
         N_MSG_PORT_DELIVER => vm.msg_port_deliver(arg(0), arg(1)),
+        N_MSG_CHANNEL_PORT1 => vm.msg_channel_port(this, false),
+        N_MSG_CHANNEL_PORT2 => vm.msg_channel_port(this, true),
         _ => Err(host("unknown MessageChannel/MessagePort native id")),
     }
 }
@@ -90,9 +96,54 @@ impl<'gc> Interp<'gc> {
             obj
         })?;
         let channel = apply_new_target(self, Val::from_cell(channel_cell), new_target)?;
-        self.set_str(channel, "port1", port1, false)?;
-        self.set_str(channel, "port2", port2, false)?;
+        if let Some(cell) = channel.cell {
+            self.def_val(
+                cell,
+                &super::PKey::Str("\0channel.brand".to_owned()),
+                Val::bool(true),
+                false,
+                false,
+                false,
+            )?;
+            self.def_val(
+                cell,
+                &super::PKey::Str("\0channel.port1".to_owned()),
+                port1,
+                false,
+                false,
+                false,
+            )?;
+            self.def_val(
+                cell,
+                &super::PKey::Str("\0channel.port2".to_owned()),
+                port2,
+                false,
+                false,
+                false,
+            )?;
+        }
         Ok(channel)
+    }
+
+    fn msg_channel_port(&mut self, this: Val<'gc>, second: bool) -> Result<Val<'gc>, Fail<'gc>> {
+        let Some(cell) = this.cell else {
+            return Err(self.type_error("Illegal invocation"));
+        };
+        if self.kind(cell)? != KIND_ORDINARY {
+            return Err(self.type_error("Illegal invocation"));
+        }
+        let brand = self.get_str(this, "\0channel.brand")?;
+        if self.is_undefined(brand) || !self.to_boolean(brand)? {
+            return Err(self.type_error("Illegal invocation"));
+        }
+        self.get_str(
+            this,
+            if second {
+                "\0channel.port2"
+            } else {
+                "\0channel.port1"
+            },
+        )
     }
 
     fn alloc_message_port(&mut self, port_proto: Gc<'gc, JsCell>) -> Result<Val<'gc>, Fail<'gc>> {

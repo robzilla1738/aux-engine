@@ -3108,6 +3108,7 @@ fn call_extra<'gc>(
             &["low", "medium", "high"],
         ),
         N_CANVAS_CREATE_LINEAR_GRADIENT => {
+            let _ = vm.ctx_element_checked(this)?;
             let values = vm.canvas_finite_args(args, 4)?;
             if let Some(values) = values {
                 vm.canvas_create_gradient(0, &values)
@@ -3116,6 +3117,7 @@ fn call_extra<'gc>(
             }
         }
         N_CANVAS_CREATE_RADIAL_GRADIENT => {
+            let _ = vm.ctx_element_checked(this)?;
             let values = vm.canvas_finite_args(args, 6)?;
             if let Some(values) = values {
                 if values[2] < 0.0 || values[5] < 0.0 {
@@ -3130,6 +3132,7 @@ fn call_extra<'gc>(
             }
         }
         N_CANVAS_CREATE_CONIC_GRADIENT => {
+            let _ = vm.ctx_element_checked(this)?;
             let values = vm.canvas_finite_args(args, 3)?;
             if let Some(values) = values {
                 vm.canvas_create_gradient(2, &values)

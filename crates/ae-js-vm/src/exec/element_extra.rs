@@ -129,6 +129,7 @@ enum Insert {
 pub(crate) fn install<'gc>(
     scope: &mut ae_gc::GcScope<'gc>,
     element_proto: ae_gc::Gc<'gc, crate::cell::JsCell>,
+    character_data_proto: ae_gc::Gc<'gc, crate::cell::JsCell>,
     shadow_root_proto: ae_gc::Gc<'gc, crate::cell::JsCell>,
     html_element_proto: ae_gc::Gc<'gc, crate::cell::JsCell>,
     object_proto: ae_gc::Gc<'gc, crate::cell::JsCell>,
@@ -238,6 +239,45 @@ pub(crate) fn install<'gc>(
             Method {
                 name: "prependHTMLUnsafe",
                 id: N_EL_PREPEND_HTML_UNSAFE,
+                length: 1,
+            },
+        ],
+    )?;
+    install_enumerable(
+        scope,
+        character_data_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[
+            Method {
+                name: "beforeHTML",
+                id: N_EL_BEFORE_HTML,
+                length: 1,
+            },
+            Method {
+                name: "afterHTML",
+                id: N_EL_AFTER_HTML,
+                length: 1,
+            },
+            Method {
+                name: "replaceWithHTML",
+                id: N_EL_REPLACE_WITH_HTML,
+                length: 1,
+            },
+            Method {
+                name: "beforeHTMLUnsafe",
+                id: N_EL_BEFORE_HTML_UNSAFE,
+                length: 1,
+            },
+            Method {
+                name: "afterHTMLUnsafe",
+                id: N_EL_AFTER_HTML_UNSAFE,
+                length: 1,
+            },
+            Method {
+                name: "replaceWithHTMLUnsafe",
+                id: N_EL_REPLACE_WITH_HTML_UNSAFE,
                 length: 1,
             },
         ],
@@ -389,7 +429,7 @@ impl<'gc> Interp<'gc> {
         Ok(())
     }
 
-    fn parsed_children(
+    pub(crate) fn parsed_children(
         &mut self,
         document: u64,
         markup: &str,
@@ -420,6 +460,90 @@ impl<'gc> Interp<'gc> {
             self.dom_host_call(|host| host.inner_html(element))?
         };
         self.new_string(&markup)
+    }
+
+    pub(crate) fn element_non_doctype_handle(&mut self, this: Val<'gc>) -> Result<u64, Fail<'gc>> {
+        let handle = self.dom_handle(this)?;
+        let node_type = self.dom_host_call(|host| host.node_type(handle))?;
+        if matches!(node_type, 1 | 3 | 4 | 7 | 8) {
+            Ok(handle)
+        } else {
+            Err(self.type_error("Illegal invocation"))
+        }
+    }
+
+    /// Applies parsed fragment children to `target` in one of the six HTML
+    /// insertion positions (0 set, 1 append, 2 prepend, 3 before, 4 after,
+    /// 5 replace).
+    pub(crate) fn element_apply_children(
+        &mut self,
+        target: u64,
+        mode: u32,
+        children: Vec<u64>,
+    ) -> Result<(), Fail<'gc>> {
+        match mode {
+            0 => {
+                let existing = self.dom_host_call(|host| host.child_nodes(target))?;
+                for child in existing {
+                    self.dom_host_call(|host| host.remove_child(target, child))?;
+                }
+                for child in children {
+                    self.dom_host_call(|host| host.append_child(target, child))?;
+                }
+            }
+            1 => {
+                for child in children {
+                    self.dom_host_call(|host| host.append_child(target, child))?;
+                }
+            }
+            2 => {
+                let existing = self.dom_host_call(|host| host.child_nodes(target))?;
+                let first = existing.first().copied();
+                for child in children {
+                    self.dom_host_call(|host| host.insert_before(target, child, first))?;
+                }
+            }
+            3..=5 => {
+                let Some(parent) = self.dom_host_call(|host| host.parent(target))? else {
+                    return Ok(());
+                };
+                let reference = match mode {
+                    3 | 5 => Some(target),
+                    _ => {
+                        let siblings = self.dom_host_call(|host| host.child_nodes(parent))?;
+                        siblings
+                            .iter()
+                            .position(|node| *node == target)
+                            .and_then(|index| siblings.get(index + 1).copied())
+                    }
+                };
+                for child in children {
+                    self.dom_host_call(|host| host.insert_before(parent, child, reference))?;
+                }
+                if mode == 5 {
+                    self.dom_host_call(|host| host.remove_child(parent, target))?;
+                }
+            }
+            _ => return Err(host("invalid HTML insertion mode")),
+        }
+        Ok(())
+    }
+
+    pub(crate) fn element_stream_target(
+        &mut self,
+        this: Val<'gc>,
+        mode: u32,
+    ) -> Result<u64, Fail<'gc>> {
+        match mode {
+            3..=5 => self.element_non_doctype_handle(this),
+            _ => {
+                if let Ok((root, _)) = self.dom_shadow_receiver(this) {
+                    Ok(root)
+                } else {
+                    self.dom_element_handle(this)
+                }
+            }
+        }
     }
 
     fn element_set_outer_html(
@@ -495,55 +619,18 @@ impl<'gc> Interp<'gc> {
         if !self.is_undefined(options) && !self.is_null(options) && !self.is_object(options)? {
             return Err(self.type_error("SetHTMLOptions must be an object"));
         }
-        let target = match position {
-            Insert::Before | Insert::After | Insert::Replace => self.element_handle_only(this)?,
-            Insert::Append | Insert::Prepend => {
-                if let Ok((root, _)) = self.dom_shadow_receiver(this) {
-                    root
-                } else {
-                    self.dom_element_handle(this)?
-                }
-            }
+        let mode = match position {
+            Insert::Append => 1,
+            Insert::Prepend => 2,
+            Insert::Before => 3,
+            Insert::After => 4,
+            Insert::Replace => 5,
         };
+        let target = self.element_stream_target(this, mode)?;
         let markup = self.to_string(html)?;
         let document = self.dom_host_call(|host| host.owner_document(target))?;
         let children = self.parsed_children(document, &markup, sanitize)?;
-        match position {
-            Insert::Append => {
-                for child in children {
-                    self.dom_host_call(|host| host.append_child(target, child))?;
-                }
-            }
-            Insert::Prepend => {
-                let existing = self.dom_host_call(|host| host.child_nodes(target))?;
-                let first = existing.first().copied();
-                for child in children {
-                    self.dom_host_call(|host| host.insert_before(target, child, first))?;
-                }
-            }
-            Insert::Before | Insert::After | Insert::Replace => {
-                let Some(parent) = self.dom_host_call(|host| host.parent(target))? else {
-                    return Ok(Val::undef());
-                };
-                let reference = match position {
-                    Insert::Before | Insert::Replace => Some(target),
-                    Insert::After => {
-                        let siblings = self.dom_host_call(|host| host.child_nodes(parent))?;
-                        siblings
-                            .iter()
-                            .position(|node| *node == target)
-                            .and_then(|index| siblings.get(index + 1).copied())
-                    }
-                    _ => None,
-                };
-                for child in children {
-                    self.dom_host_call(|host| host.insert_before(parent, child, reference))?;
-                }
-                if position == Insert::Replace {
-                    self.dom_host_call(|host| host.remove_child(parent, target))?;
-                }
-            }
-        }
+        self.element_apply_children(target, mode, children)?;
         Ok(Val::undef())
     }
 

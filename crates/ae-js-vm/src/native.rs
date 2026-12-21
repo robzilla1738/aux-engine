@@ -5483,6 +5483,7 @@ fn webidl_required_args(id: u32) -> Option<usize> {
         | crate::exec::element_extra::N_EL_BEFORE_HTML_UNSAFE
         | crate::exec::element_extra::N_EL_AFTER_HTML_UNSAFE
         | crate::exec::element_extra::N_EL_REPLACE_WITH_HTML_UNSAFE => Some(1),
+        crate::exec::misc_extra::N_MISC_SCRIPT_SUPPORTS => Some(1),
         crate::exec::events::N_FORMDATA_EVENT_CTOR
         | crate::exec::canvas2d::N_OFFSCREEN_CANVAS_CTOR
         | crate::exec::canvas2d::N_CANVAS_CREATE_PATTERN
@@ -5591,6 +5592,12 @@ pub(crate) fn call<'gc>(
         }
         id if crate::exec::window_extra::owns(id) => {
             crate::exec::window_extra::call(vm, id, this, args)
+        }
+        id if crate::exec::html_stream::owns(id) => {
+            crate::exec::html_stream::call(vm, id, this, args)
+        }
+        id if crate::exec::misc_extra::owns(id) => {
+            crate::exec::misc_extra::call(vm, id, this, args)
         }
         id if crate::exec::dialog::owns(id) => crate::exec::dialog::call(vm, id, this, args),
         id if crate::exec::origin::owns(id) => {
@@ -14596,6 +14603,12 @@ fn install_channel_messaging<'gc>(
     let channel_proto = ordinary(scope)?;
     set_proto(scope, channel_proto, object_proto)?;
     def_brand(scope, channel_proto, string_proto, "MessageChannel")?;
+    for (name, id) in [
+        ("port1", crate::exec::messaging::N_MSG_CHANNEL_PORT1),
+        ("port2", crate::exec::messaging::N_MSG_CHANNEL_PORT2),
+    ] {
+        def_dom_attribute(scope, channel_proto, name, id, function_proto)?;
+    }
     let channel_ctor = def_constructible_interface(
         scope,
         "MessageChannel",
@@ -21545,8 +21558,36 @@ pub(crate) fn install_dom<'gc>(
     crate::exec::element_extra::install(
         scope,
         element_proto,
+        character_data_proto,
         shadow_root_proto,
         html_element_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+    )?;
+    crate::exec::html_stream::install(
+        scope,
+        element_proto,
+        character_data_proto,
+        shadow_root_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+    )?;
+    let script_ctor = HTML_INTERFACES
+        .iter()
+        .position(|entry| entry.name == "HTMLScriptElement")
+        .and_then(|index| html_interface_ctors[index]);
+    crate::exec::misc_extra::install(
+        scope,
+        global,
+        cache,
+        proto_for("HTMLInputElement"),
+        proto_for("HTMLImageElement"),
+        proto_for("HTMLVideoElement"),
+        proto_for("HTMLLegendElement"),
+        proto_for("HTMLScriptElement"),
+        script_ctor,
         object_proto,
         string_proto,
         function_proto,

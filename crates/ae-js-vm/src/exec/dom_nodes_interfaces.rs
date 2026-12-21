@@ -211,6 +211,10 @@ pub(crate) const HTML_INTERFACES: &[HtmlInterface] = &[
         parent: None,
     },
     HtmlInterface {
+        name: "HTMLSelectedContentElement",
+        parent: None,
+    },
+    HtmlInterface {
         name: "HTMLSlotElement",
         parent: None,
     },
@@ -342,6 +346,7 @@ const TAG_INTERFACES: &[(&str, &str)] = &[
     ("progress", "HTMLProgressElement"),
     ("q", "HTMLQuoteElement"),
     ("script", "HTMLScriptElement"),
+    ("selectedcontent", "HTMLSelectedContentElement"),
     ("slot", "HTMLSlotElement"),
     ("source", "HTMLSourceElement"),
     ("style", "HTMLStyleElement"),

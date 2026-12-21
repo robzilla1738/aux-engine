@@ -3421,6 +3421,12 @@ impl DomHost for RuntimeDomHost {
         })
     }
 
+    fn selected_options(&mut self, select: u64) -> Result<Vec<u64>, DomHostError> {
+        let (index, slot) = unpack(select);
+        self.with_at_no_layout(index, |document| document.selected_options(slot))
+            .map(|found| found.into_iter().map(|slot| pack_in(index, slot)).collect())
+    }
+
     fn table_caption(&mut self, table: u64) -> Result<Option<u64>, DomHostError> {
         let (index, slot) = unpack(table);
         self.with_at_no_layout(index, |document| document.table_caption(slot))

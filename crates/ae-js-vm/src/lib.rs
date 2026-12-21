@@ -1490,6 +1490,12 @@ pub trait DomHost {
         ))
     }
 
+    /// Currently selected options of a `<select>` control, in tree order
+    /// (WHATWG HTML §4.10.7).
+    fn selected_options(&mut self, _select: u64) -> Result<Vec<u64>, DomHostError> {
+        Ok(Vec::new())
+    }
+
     /// `HTMLTableElement.caption` getter (WHATWG HTML §4.9.1).
     fn table_caption(&mut self, _table: u64) -> Result<Option<u64>, DomHostError> {
         Err(DomHostError::NotSupported(

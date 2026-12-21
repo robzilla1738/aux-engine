@@ -253,9 +253,9 @@ pub(crate) fn install<'gc>(
     body_proto: Option<Gc<'gc, JsCell>>,
     frameset_proto: Option<Gc<'gc, JsCell>>,
     image_proto: Option<Gc<'gc, JsCell>>,
-    image_ctor_proto: Option<Gc<'gc, JsCell>>,
+    _image_ctor_proto: Option<Gc<'gc, JsCell>>,
     option_proto: Gc<'gc, JsCell>,
-    option_ctor_proto: Gc<'gc, JsCell>,
+    _option_ctor_proto: Gc<'gc, JsCell>,
     string_proto: Gc<'gc, JsCell>,
     function_proto: Gc<'gc, JsCell>,
 ) -> Result<(), GcError> {
@@ -327,14 +327,7 @@ pub(crate) fn install<'gc>(
 
     // WHATWG HTML §4.8.4: `[LegacyFactoryFunction=Image(optional unsigned long width, optional unsigned long height)]`
     if let Some(img_proto) = image_proto {
-        let image_ctor = make_fn(
-            scope,
-            "Image",
-            0,
-            N_HTML_IMAGE_CTOR,
-            image_ctor_proto.unwrap_or(function_proto),
-            true,
-        )?;
+        let image_ctor = make_fn(scope, "Image", 0, N_HTML_IMAGE_CTOR, function_proto, true)?;
         def_gc(
             scope,
             image_ctor,
@@ -366,14 +359,7 @@ pub(crate) fn install<'gc>(
     // WHATWG HTML §4.10.10: `[LegacyFactoryFunction=Option(optional DOMString text = "",
     // optional DOMString value, optional boolean defaultSelected = false,
     // optional boolean selected = false)]`
-    let option_ctor = make_fn(
-        scope,
-        "Option",
-        0,
-        N_HTML_OPTION_CTOR,
-        option_ctor_proto,
-        true,
-    )?;
+    let option_ctor = make_fn(scope, "Option", 0, N_HTML_OPTION_CTOR, function_proto, true)?;
     def_gc(
         scope,
         option_ctor,

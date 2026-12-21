@@ -5428,13 +5428,15 @@ fn webidl_required_args(id: u32) -> Option<usize> {
         | crate::exec::canvas2d::N_CANVAS_DRAW_FOCUS_IF_NEEDED
         | crate::exec::canvas2d::N_CANVAS_TO_BLOB
         | crate::exec::canvas2d::N_OFFSCREEN_GET_CONTEXT
-        | crate::exec::canvas2d::N_IBR_TRANSFER_FROM_IMAGE_BITMAP => Some(1),
+        | crate::exec::canvas2d::N_IBR_TRANSFER_FROM_IMAGE_BITMAP
+        | crate::exec::forms_extra::N_FORMS_SET_RANGE_TEXT => Some(1),
         crate::exec::events::N_FORMDATA_EVENT_CTOR
         | crate::exec::canvas2d::N_OFFSCREEN_CANVAS_CTOR
         | crate::exec::canvas2d::N_CANVAS_CREATE_PATTERN
         | crate::exec::canvas2d::N_CANVAS_GRADIENT_ADD_COLOR_STOP
         | crate::exec::canvas2d::N_CANVAS_IS_POINT_IN_PATH
-        | crate::exec::canvas2d::N_CANVAS_IS_POINT_IN_STROKE => Some(2),
+        | crate::exec::canvas2d::N_CANVAS_IS_POINT_IN_STROKE
+        | crate::exec::forms_extra::N_FORMS_SET_SELECTION_RANGE => Some(2),
         // Two required arguments.
         N_DOM_INSERT_BEFORE
         | N_DOM_MOVE_BEFORE
@@ -5516,6 +5518,9 @@ pub(crate) fn call<'gc>(
             crate::exec::validation::call(vm, id, this, args)
         }
         id if crate::exec::tables::owns(id) => crate::exec::tables::call(vm, id, this, args),
+        id if crate::exec::forms_extra::owns(id) => {
+            crate::exec::forms_extra::call(vm, id, this, args, new_target, construct)
+        }
         id if crate::exec::dialog::owns(id) => crate::exec::dialog::call(vm, id, this, args),
         id if crate::exec::origin::owns(id) => {
             crate::exec::origin::call(vm, id, this, args, new_target, construct)
@@ -20394,6 +20399,14 @@ pub(crate) fn install_dom<'gc>(
             )?;
         }
     }
+    crate::exec::forms_extra::install(
+        scope,
+        cache,
+        object_proto,
+        string_proto,
+        function_proto,
+        &proto_for,
+    )?;
     // WHATWG HTML §7.5: the `Origin` platform object and `Origin.from`.
     crate::exec::origin::install(
         scope,

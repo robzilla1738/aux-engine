@@ -134,12 +134,12 @@ fn protocol_handlers_and_external_interface_work() -> TestResult {
          var gone = 0; \
          try { navigator.unregisterProtocolHandler('web+foo', 'https://x/?q=%s'); } \
          catch (e) { if (e.name === 'NotFoundError') gone++; } \
-         var external = window.external; \
+         var ext = window.external; \
          var externalDesc = Object.getOwnPropertyDescriptor(window, 'external'); \
-         var externalOk = external instanceof External \
+         var externalOk = ext instanceof External \
            && typeof externalDesc.get === 'function' && externalDesc.enumerable === true \
-           && external.AddSearchProvider() === undefined \
-           && external.IsSearchProviderInstalled() === undefined \
+           && ext.AddSearchProvider() === undefined \
+           && ext.IsSearchProviderInstalled() === undefined \
            && External.length === 0 \
            && ['AddSearchProvider','IsSearchProviderInstalled'].every(function (name) { \
              var d = Object.getOwnPropertyDescriptor(External.prototype, name); \

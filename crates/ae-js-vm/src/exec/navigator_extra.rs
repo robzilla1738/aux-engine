@@ -78,10 +78,11 @@ pub(crate) const N_MIME_TYPE_ARRAY_NAMED_ITEM: u32 = 5844;
 pub(crate) const N_EXTERNAL_ADD_SEARCH_PROVIDER: u32 = 5845;
 pub(crate) const N_EXTERNAL_IS_SEARCH_PROVIDER_INSTALLED: u32 = 5846;
 pub(crate) const N_EXTERNAL_GLOBAL_GET: u32 = 5847;
+pub(crate) const N_EXTERNAL_GLOBAL_SET: u32 = 5848;
 
 /// Whether `id` belongs to this navigator extension module.
 pub(crate) fn owns(id: u32) -> bool {
-    (N_NAV_APP_CODE_NAME..=N_EXTERNAL_GLOBAL_GET).contains(&id)
+    (N_NAV_APP_CODE_NAME..=N_EXTERNAL_GLOBAL_SET).contains(&id)
 }
 
 /// Dispatches the navigator-extension native calls.
@@ -190,6 +191,7 @@ pub(crate) fn call<'gc>(
             Ok(Val::undef())
         }
         N_EXTERNAL_GLOBAL_GET => vm.window_cached_object(this, KEY_EXTERNAL_OBJECT),
+        N_EXTERNAL_GLOBAL_SET => vm.external_global_set(this, arg(0)),
         _ => Err(host("unknown navigator extension native id")),
     }
 }
@@ -619,7 +621,23 @@ pub(crate) fn install<'gc>(
     let nav_getter = make_getter(scope, "navigator", N_NAV_GLOBAL_GET, function_proto)?;
     def_accessor_pair(scope, global, "navigator", Some(nav_getter), None)?;
     let external_getter = make_getter(scope, "external", N_EXTERNAL_GLOBAL_GET, function_proto)?;
-    def_accessor_pair(scope, global, "external", Some(external_getter), None)?;
+    let external_setter = crate::native::make_fn(
+        scope,
+        "set external",
+        1,
+        N_EXTERNAL_GLOBAL_SET,
+        function_proto,
+        false,
+    )?;
+    // WHATWG HTML §8.8.3 / WHATWG Web IDL §3.7.5: `external` is `[Replaceable]`,
+    // so assigning it replaces the global property with the assigned value.
+    def_accessor_pair(
+        scope,
+        global,
+        "external",
+        Some(external_getter),
+        Some(external_setter),
+    )?;
     def_gc(scope, cache, KEY_NAV_OBJECT, nav_obj, false, false, false)?;
     def_gc(
         scope,
@@ -673,6 +691,29 @@ impl<'gc> Interp<'gc> {
         }
         let cache = self.dom_cache_value()?;
         self.get_str(cache, cache_key)
+    }
+
+    fn external_global_set(
+        &mut self,
+        this: Val<'gc>,
+        value: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let global = self.window_object()?;
+        if !self.same_value(this, global)? {
+            return Err(self.type_error("Illegal invocation"));
+        }
+        let Some(cell) = global.cell else {
+            return Err(host("window lost its global object"));
+        };
+        self.def_val(
+            cell,
+            &crate::exec::PKey::Str("external".to_owned()),
+            value,
+            true,
+            true,
+            true,
+        )?;
+        Ok(Val::undef())
     }
 
     fn nav_register_protocol(

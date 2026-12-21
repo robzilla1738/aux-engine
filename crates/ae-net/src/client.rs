@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use ae_base::phase_trace::{self, Phase};
@@ -887,14 +887,31 @@ pub struct HttpClient {
     pending_refreshes: Vec<BackgroundRefresh>,
 }
 
+/// Process-wide platform-verified TLS configuration for h2 + http/1.1.
+///
+/// Building the platform verifier reads the OS trust store and can be costly
+/// on macOS; every `HttpClient` shares the immutable config via `Arc` instead
+/// of reloading trust roots for each document/worker client.
+static SHARED_TLS_CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+
+fn shared_tls_config() -> Result<Arc<rustls::ClientConfig>, ClientError> {
+    if let Some(config) = SHARED_TLS_CONFIG.get() {
+        return Ok(Arc::clone(config));
+    }
+    let created = Arc::new(tls::client_config(&[ALPN_H2, ALPN_HTTP11]).map_err(ClientError::Tls)?);
+    match SHARED_TLS_CONFIG.set(Arc::clone(&created)) {
+        Ok(()) => Ok(created),
+        Err(_) => Ok(SHARED_TLS_CONFIG.get().map_or(created, Arc::clone)),
+    }
+}
+
 impl HttpClient {
     /// Builds a client with platform-verified TLS advertising h2 + http/1.1.
     ///
     /// # Errors
     /// Returns TLS configuration errors.
     pub fn new(user_agent: UserAgent) -> Result<Self, ClientError> {
-        let config = tls::client_config(&[ALPN_H2, ALPN_HTTP11]).map_err(ClientError::Tls)?;
-        Ok(Self::with_tls_config(user_agent, Arc::new(config)))
+        Ok(Self::with_tls_config(user_agent, shared_tls_config()?))
     }
 
     /// Builds a client with a caller-supplied TLS configuration (testing/pinning).
@@ -2934,6 +2951,17 @@ mod fetch_client_tests {
             Platform::Linux,
             131,
         ))?)
+    }
+
+    #[test]
+    fn clients_share_cached_platform_tls_config() -> TestResult<()> {
+        let first = client()?;
+        let second = client()?;
+        assert!(std::sync::Arc::ptr_eq(
+            &first.tls_config,
+            &second.tls_config
+        ));
+        Ok(())
     }
 
     #[test]

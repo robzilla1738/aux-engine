@@ -142,6 +142,17 @@ where
     Err("timed out waiting for progressive event".into())
 }
 
+/// Initializes the process-wide platform TLS verifier before timing a
+/// concurrency assertion, so OS trust-store load time is not attributed to the
+/// two HTTP fetches under test.
+fn warm_tls_config() -> Result<(), TestError> {
+    let _ = ae_net::client::HttpClient::new(ae_net::ua::UserAgent::chromium_compatible(
+        ae_net::ua::Platform::Linux,
+        131,
+    ))?;
+    Ok(())
+}
+
 fn wait_critical(
     nav: &ProgressiveNavigation,
 ) -> Result<ae_shell_headless::progressive::CriticalDocumentReady, TestError> {
@@ -595,6 +606,7 @@ fn critical_stylesheet_and_script_fetch_concurrently() -> Result<(), TestError> 
         request_id: 1,
     };
     let cache = SharedSubresourceCache::new();
+    warm_tls_config()?;
     let started = Instant::now();
     let nav = ProgressiveNavigation::start_with_wake(
         token,
@@ -666,6 +678,7 @@ fn late_enqueued_subresources_fetch_concurrently_and_settle_failures() -> Result
         server.url("/late-b.png"),
         server.url("/missing.png"),
     ];
+    warm_tls_config()?;
     let started = Instant::now();
     let accepted = nav.enqueue_missing(ProgressiveResourceKind::Image, &urls);
     assert_eq!(accepted.len(), 3);

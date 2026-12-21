@@ -156,7 +156,7 @@ pub struct HstsEntry {
 
 /// In-memory partitioned HSTS host cache.
 /// Spec: RFC 6797 §8.1 — UA host cache semantics.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct HstsStore {
     entries: Vec<HstsEntry>,
 }

@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ae_url::Url;
@@ -820,6 +820,40 @@ impl ConnectionPool {
     }
 }
 
+/// Result written by a background stale-while-revalidate worker.
+#[derive(Debug)]
+enum BackgroundResult {
+    Fetched(BackgroundOutcome),
+    Failed,
+}
+
+/// Response material produced by a background revalidation fetch, before it is
+/// applied to the owning client's cache and cookie jar on the caller thread.
+#[derive(Debug)]
+struct BackgroundOutcome {
+    final_url: String,
+    redirected: bool,
+    status: u16,
+    headers: Headers,
+    body: Vec<u8>,
+}
+
+/// One in-flight asynchronous stale-while-revalidate refresh.
+#[derive(Debug)]
+struct BackgroundRefresh {
+    /// Cache key coalescing duplicate refreshes for the same target.
+    key: (NetworkPartitionKey, String, String),
+    /// Secondary key snapshot of the stale entry that triggered the refresh.
+    vary_key: Vec<(String, String)>,
+    expected_etag: Option<String>,
+    expected_last_modified: Option<String>,
+    /// Original caller request (for Vary recomputation and cookie policy).
+    request: FetchRequest,
+    /// Slot filled exactly once by the worker thread.
+    slot: Arc<Mutex<Option<BackgroundResult>>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
 /// The embedder-facing blocking HTTP client.
 #[derive(Debug)]
 pub struct HttpClient {
@@ -841,6 +875,15 @@ pub struct HttpClient {
     pub max_redirects: u8,
     /// Wall-clock budgets applied to every fetch.
     pub timeouts: Timeouts,
+    /// When true (default), a stale-while-revalidate hit serves the stale
+    /// response immediately and refreshes on a background worker thread.
+    /// Set false to perform the conditional request synchronously.
+    ///
+    /// Spec: RFC 5861 §3.
+    pub background_revalidate: bool,
+    /// In-flight background revalidations, polled non-blockingly at the start
+    /// of each fetch.
+    pending_refreshes: Vec<BackgroundRefresh>,
 }
 
 impl HttpClient {
@@ -866,6 +909,8 @@ impl HttpClient {
             user_agent,
             max_redirects: 20,
             timeouts: Timeouts::default(),
+            background_revalidate: true,
+            pending_refreshes: Vec::new(),
         }
     }
 
@@ -998,8 +1043,10 @@ impl HttpClient {
         document: Option<&Url>,
     ) -> Result<FetchResponse, ClientError> {
         // 0. Total budget: checked before every hop so a redirect chain cannot
-        // stretch a fetch past its overall deadline.
+        // stretch a fetch past its overall deadline. Completed background
+        // stale-while-revalidate refreshes are applied without blocking.
         check_deadline(deadline)?;
+        self.poll_background_refreshes();
         // 1. Reputation hook (off by default).
         if let Some(delegate) = &self.reputation
             && delegate.check_url(&request.url) == ReputationVerdict::Block
@@ -1048,30 +1095,49 @@ impl HttpClient {
         let requested_range = parse_request_range(request);
         let mut cached_for_revalidation: Option<CacheEntry> = None;
         if matches!(request.method.as_str(), "GET" | "HEAD") {
-            let (decision, entry) = self.cache.lookup(
-                &request.partition,
-                &request.method,
-                &uri,
-                &request.headers,
-                now,
-            );
+            let (decision, entry_snapshot) = {
+                let (decision, entry) = self.cache.lookup(
+                    &request.partition,
+                    &request.method,
+                    &uri,
+                    &request.headers,
+                    now,
+                );
+                (decision, entry.cloned())
+            };
             match decision {
                 CacheDecision::Fresh => {
-                    if let Some(entry) = entry {
+                    if let Some(entry) = entry_snapshot {
                         return Ok(cached_entry_response(
                             &uri,
-                            entry,
+                            &entry,
                             &requested_range,
                             now,
                             true,
                         ));
                     }
                 }
-                // This synchronous client cannot overlap a background refresh
-                // with serving the stale response; it performs the conditional
-                // request immediately using the stored validators.
-                CacheDecision::Revalidate | CacheDecision::StaleWhileRevalidate => {
-                    cached_for_revalidation = entry.cloned();
+                CacheDecision::StaleWhileRevalidate => {
+                    if let Some(entry) = entry_snapshot {
+                        if self.background_revalidate
+                            && self.schedule_background_refresh(request, &uri, &entry)
+                        {
+                            // RFC 5861 §3: serve the still-stale response
+                            // immediately; the worker refreshes it in the
+                            // background without blocking this fetch.
+                            return Ok(cached_entry_response(
+                                &uri,
+                                &entry,
+                                &requested_range,
+                                now,
+                                true,
+                            ));
+                        }
+                        cached_for_revalidation = Some(entry);
+                    }
+                }
+                CacheDecision::Revalidate => {
+                    cached_for_revalidation = entry_snapshot;
                 }
                 CacheDecision::Miss | CacheDecision::Uncacheable => {}
             }
@@ -1260,6 +1326,230 @@ impl HttpClient {
             self.pool.put(key, conn);
         }
         Ok(response)
+    }
+
+    /// Number of in-flight background stale-while-revalidate refreshes.
+    #[must_use]
+    pub fn pending_background_refreshes(&self) -> usize {
+        self.pending_refreshes.len()
+    }
+
+    /// Starts an asynchronous stale-while-revalidate refresh for a stale cache
+    /// entry without blocking the caller.
+    ///
+    /// A dedicated worker thread revalidates the complete stored response
+    /// using the stored validators; completion is collected on the owning
+    /// thread by [`HttpClient::poll_background_refreshes`] or
+    /// [`HttpClient::wait_for_background_refreshes`]. Duplicate refreshes for
+    /// the same partition/method/URI are coalesced.
+    ///
+    /// Spec: RFC 5861 §3, RFC 9111 §4.3.1/§4.3.4.
+    fn schedule_background_refresh(
+        &mut self,
+        request: &FetchRequest,
+        uri: &str,
+        entry: &CacheEntry,
+    ) -> bool {
+        let key = (
+            request.partition.clone(),
+            request.method.clone(),
+            uri.to_owned(),
+        );
+        if self
+            .pending_refreshes
+            .iter()
+            .any(|refresh| refresh.key == key)
+        {
+            return true;
+        }
+        let mut worker =
+            HttpClient::with_tls_config(self.user_agent.clone(), Arc::clone(&self.tls_config));
+        worker.timeouts = self.timeouts;
+        worker.max_redirects = self.max_redirects;
+        worker.cookies = self.cookies.clone();
+        worker.hsts = self.hsts.clone();
+        worker.background_revalidate = false;
+        let mut worker_request = request.clone();
+        remove_wire_header(&mut worker_request.headers, "range");
+        remove_wire_header(&mut worker_request.headers, "if-range");
+        for (name, value) in entry.revalidation_headers() {
+            if worker_request.headers.contains(&name) {
+                continue;
+            }
+            if let (Ok(field), Ok(header_value)) = (
+                HeaderName::new(&name),
+                crate::headers::HeaderValue::from_str_value(&value),
+            ) {
+                worker_request.headers.append(field, header_value);
+            }
+        }
+        let slot: Arc<Mutex<Option<BackgroundResult>>> = Arc::new(Mutex::new(None));
+        let thread_slot = Arc::clone(&slot);
+        let spawned = std::thread::Builder::new()
+            .name("ae-net-swr".to_owned())
+            .spawn(move || {
+                let result = match worker.fetch(&worker_request) {
+                    Ok(response) => BackgroundResult::Fetched(BackgroundOutcome {
+                        final_url: response.url,
+                        redirected: response.redirected,
+                        status: response.status,
+                        headers: response.headers,
+                        body: response.body,
+                    }),
+                    Err(_) => BackgroundResult::Failed,
+                };
+                if let Ok(mut guard) = thread_slot.lock() {
+                    *guard = Some(result);
+                }
+            });
+        let Ok(handle) = spawned else {
+            return false;
+        };
+        self.pending_refreshes.push(BackgroundRefresh {
+            key,
+            vary_key: entry.vary_key.clone(),
+            expected_etag: entry
+                .headers
+                .get("etag")
+                .and_then(crate::headers::HeaderValue::as_str)
+                .map(str::to_owned),
+            expected_last_modified: entry
+                .headers
+                .get("last-modified")
+                .and_then(crate::headers::HeaderValue::as_str)
+                .map(str::to_owned),
+            request: request.clone(),
+            slot,
+            handle: Some(handle),
+        });
+        true
+    }
+
+    /// Collects every completed background stale-while-revalidate refresh,
+    /// joins its worker, and applies its result to the cache and cookie jar.
+    /// Never waits for still-running workers. Returns the number applied.
+    pub fn poll_background_refreshes(&mut self) -> usize {
+        let mut applied = 0;
+        let mut index = 0;
+        while index < self.pending_refreshes.len() {
+            let ready = self.pending_refreshes[index]
+                .slot
+                .try_lock()
+                .ok()
+                .and_then(|mut guard| guard.take());
+            if let Some(result) = ready {
+                let mut refresh = self.pending_refreshes.swap_remove(index);
+                if let Some(handle) = refresh.handle.take() {
+                    drop(handle.join());
+                }
+                self.apply_background_refresh(&refresh, result);
+                applied += 1;
+            } else {
+                index += 1;
+            }
+        }
+        applied
+    }
+
+    /// Waits for all in-flight background refreshes to finish and applies
+    /// their results. Intended for orderly shutdown and deterministic tests;
+    /// normal rendering/fetch paths should use non-blocking
+    /// [`HttpClient::poll_background_refreshes`] instead. Returns the number
+    /// applied.
+    pub fn wait_for_background_refreshes(&mut self) -> usize {
+        let pending = std::mem::take(&mut self.pending_refreshes);
+        let mut applied = 0;
+        for mut refresh in pending {
+            if let Some(handle) = refresh.handle.take() {
+                drop(handle.join());
+            }
+            let result = refresh.slot.lock().ok().and_then(|mut guard| guard.take());
+            if let Some(result) = result {
+                self.apply_background_refresh(&refresh, result);
+                applied += 1;
+            }
+        }
+        applied
+    }
+
+    fn apply_background_refresh(&mut self, refresh: &BackgroundRefresh, result: BackgroundResult) {
+        let BackgroundResult::Fetched(outcome) = result else {
+            return;
+        };
+        let (partition, method, uri) = &refresh.key;
+        if outcome.redirected || outcome.final_url != *uri {
+            return;
+        }
+        // Background worker used a cookie jar clone; persist Set-Cookie and
+        // other response side effects on the owning client.
+        if let Ok(url) = Url::parse(uri) {
+            let host = url.hostname();
+            let mut target = url.serialize_path();
+            if target.is_empty() {
+                "/".clone_into(&mut target);
+            }
+            if let Some(query) = url.query() {
+                target.push('?');
+                target.push_str(query);
+            }
+            let secure = url.scheme() == "https";
+            self.process_response_cookies(
+                &refresh.request,
+                &host,
+                &target,
+                secure,
+                &outcome.headers,
+            );
+        }
+        let now = now_unix();
+        if outcome.status == 304 {
+            let _ = self.cache.apply_background_revalidation(
+                partition,
+                method,
+                uri,
+                &refresh.vary_key,
+                refresh.expected_etag.as_deref(),
+                refresh.expected_last_modified.as_deref(),
+                &outcome.headers,
+                &refresh.request.headers,
+                now,
+            );
+            return;
+        }
+        let request_cc = combined_request_cache_control(&refresh.request.headers);
+        if !is_storable(
+            method,
+            outcome.status,
+            request_cc.as_deref(),
+            &outcome.headers,
+        ) {
+            return;
+        }
+        let lifetime = freshness_lifetime(&outcome.headers, outcome.status, now);
+        if lifetime == 0 {
+            return;
+        }
+        let vary_key =
+            crate::cache::HttpCache::vary_key_for(&outcome.headers, &refresh.request.headers);
+        self.cache.store(
+            partition,
+            CacheEntry {
+                status: outcome.status,
+                headers: outcome.headers.clone(),
+                body: outcome.body,
+                stored_at_unix: now,
+                freshness_lifetime_secs: lifetime,
+                method: method.clone(),
+                uri: uri.clone(),
+                vary_key,
+                date_unix: outcome
+                    .headers
+                    .get("date")
+                    .and_then(|value| value.as_str())
+                    .and_then(crate::cache::parse_http_date),
+                age_secs: crate::cache::age_value(&outcome.headers),
+            },
+        );
     }
 
     /// Stores a received response into the partitioned cache when RFC 9111
@@ -3684,6 +3974,145 @@ mod fetch_client_tests {
         assert_eq!(full.status, 200);
         assert_eq!(full.body, b"0123456789");
         assert!(!full.from_cache);
+        assert_eq!(server.request_count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn stale_while_revalidate_serves_stale_immediately_and_refreshes_in_background()
+    -> TestResult<()> {
+        let server = ScriptedServer::start(vec![
+            ScriptedResponse::ok(b"old".to_vec())
+                .header("cache-control", "max-age=1, stale-while-revalidate=60")
+                .header("etag", "\"v1\"")
+                .header("age", "10"),
+            ScriptedResponse::ok(b"new".to_vec())
+                .header("cache-control", "max-age=300")
+                .header("etag", "\"v2\"")
+                .delayed(Duration::from_millis(400)),
+        ])?;
+        let mut http = client()?;
+        let url = server.url("/swr-async");
+        let first = http.fetch(&FetchRequest::get(&url, partition()?))?;
+        assert_eq!(first.body, b"old");
+        assert!(!first.from_cache);
+
+        let start = std::time::Instant::now();
+        let stale = http.fetch(&FetchRequest::get(&url, partition()?))?;
+        let elapsed = start.elapsed();
+        assert_eq!(stale.status, 200);
+        assert_eq!(stale.body, b"old");
+        assert!(stale.from_cache);
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "stale fetch must not wait for the delayed refresh (took {elapsed:?})"
+        );
+        assert_eq!(http.pending_background_refreshes(), 1);
+
+        let applied = http.wait_for_background_refreshes();
+        assert_eq!(applied, 1);
+        assert_eq!(http.pending_background_refreshes(), 0);
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].header("if-none-match"), Some("\"v1\""));
+        assert_eq!(requests[1].header("range"), None);
+
+        let fresh = http.fetch(&FetchRequest::get(&url, partition()?))?;
+        assert_eq!(fresh.status, 200);
+        assert_eq!(fresh.body, b"new");
+        assert!(fresh.from_cache);
+        assert_eq!(server.request_count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn stale_while_revalidate_background_304_merges_headers() -> TestResult<()> {
+        let server = ScriptedServer::start(vec![
+            ScriptedResponse::ok(b"body".to_vec())
+                .header("cache-control", "max-age=1, stale-while-revalidate=60")
+                .header("etag", "\"v1\"")
+                .header("x-version", "one")
+                .header("age", "10"),
+            ScriptedResponse::with_status(304, Vec::new())
+                .header("cache-control", "max-age=300")
+                .header("etag", "\"v1\"")
+                .header("x-version", "two"),
+        ])?;
+        let mut http = client()?;
+        let url = server.url("/swr-304");
+        let _ = http.fetch(&FetchRequest::get(&url, partition()?))?;
+        let stale = http.fetch(&FetchRequest::get(&url, partition()?))?;
+        assert_eq!(stale.body, b"body");
+        assert!(stale.from_cache);
+        let applied = http.wait_for_background_refreshes();
+        assert_eq!(applied, 1);
+        let refreshed = http.fetch(&FetchRequest::get(&url, partition()?))?;
+        assert_eq!(refreshed.body, b"body");
+        assert!(refreshed.from_cache);
+        assert_eq!(
+            refreshed.headers.get("x-version").and_then(|v| v.as_str()),
+            Some("two")
+        );
+        assert_eq!(
+            refreshed
+                .headers
+                .get("cache-control")
+                .and_then(|v| v.as_str()),
+            Some("max-age=300")
+        );
+        assert_eq!(server.request_count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn background_refresh_coalesces_duplicate_stale_hits() -> TestResult<()> {
+        let server = ScriptedServer::start(vec![
+            ScriptedResponse::ok(b"old".to_vec())
+                .header("cache-control", "max-age=1, stale-while-revalidate=60")
+                .header("etag", "\"v1\"")
+                .header("age", "10"),
+            ScriptedResponse::ok(b"new".to_vec())
+                .header("cache-control", "max-age=300")
+                .delayed(Duration::from_millis(200)),
+        ])?;
+        let mut http = client()?;
+        let url = server.url("/swr-coalesce");
+        let _ = http.fetch(&FetchRequest::get(&url, partition()?))?;
+        let first_stale = http.fetch(&FetchRequest::get(&url, partition()?))?;
+        let second_stale = http.fetch(&FetchRequest::get(&url, partition()?))?;
+        assert_eq!(first_stale.body, b"old");
+        assert_eq!(second_stale.body, b"old");
+        assert!(first_stale.from_cache && second_stale.from_cache);
+        assert_eq!(http.pending_background_refreshes(), 1);
+        assert_eq!(http.wait_for_background_refreshes(), 1);
+        assert_eq!(server.request_count(), 2);
+        let fresh = http.fetch(&FetchRequest::get(&url, partition()?))?;
+        assert_eq!(fresh.body, b"new");
+        assert!(fresh.from_cache);
+        Ok(())
+    }
+
+    #[test]
+    fn synchronous_swr_fallback_remains_available() -> TestResult<()> {
+        let server = ScriptedServer::start(vec![
+            ScriptedResponse::ok(b"old".to_vec())
+                .header("cache-control", "max-age=1, stale-while-revalidate=60")
+                .header("etag", "\"v1\"")
+                .header("age", "10"),
+            ScriptedResponse::ok(b"new".to_vec()).header("cache-control", "max-age=300"),
+        ])?;
+        let mut http = client()?;
+        http.background_revalidate = false;
+        let url = server.url("/swr-sync");
+        let _ = http.fetch(&FetchRequest::get(&url, partition()?))?;
+        let second = http.fetch(&FetchRequest::get(&url, partition()?))?;
+        assert_eq!(second.status, 200);
+        assert_eq!(second.body, b"new");
+        assert!(!second.from_cache);
+        assert_eq!(http.pending_background_refreshes(), 0);
+        let third = http.fetch(&FetchRequest::get(&url, partition()?))?;
+        assert_eq!(third.body, b"new");
+        assert!(third.from_cache);
         assert_eq!(server.request_count(), 2);
         Ok(())
     }

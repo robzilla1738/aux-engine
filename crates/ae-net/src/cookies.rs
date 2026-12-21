@@ -379,7 +379,7 @@ pub struct CookieRequest<'a> {
 
 /// Partitioned cookie store keyed by (partition, domain, path, name).
 /// Spec: RFC 6265bis §6.1 storage model + CHIPS partition dimension.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct CookieStore {
     cookies: BTreeMap<(String, String, String, String), Cookie>,
 }

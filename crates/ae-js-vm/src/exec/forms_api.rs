@@ -204,8 +204,9 @@ impl<'gc> Interp<'gc> {
 
     /// `HTMLFormControlsCollection.namedItem(name)`.
     ///
-    /// Spec: WHATWG HTML §4.10.4. A radio group answers its first element in
-    /// tree order rather than a `RadioNodeList`; this tier has no RadioNodeList.
+    /// Spec: WHATWG HTML §4.10.4. When exactly one non-radio control matches,
+    /// it answers that element; a radio button group, or several matches,
+    /// answers a `RadioNodeList` in tree order.
     pub(crate) fn dom_form_controls_named_item(
         &mut self,
         this: Val<'gc>,
@@ -217,16 +218,34 @@ impl<'gc> Interp<'gc> {
             return Ok(Val::null());
         }
         let length = self.form_collection_len(items)?;
+        let mut matches = Vec::new();
+        let mut single_is_radio = false;
         for index in 0..length {
             let wrapper = self.get(items, PKey::Index(index), items)?;
             let handle = self.dom_handle(wrapper)?;
             if self.form_reflected(handle, "id")? == name
                 || self.form_reflected(handle, "name")? == name
             {
-                return Ok(wrapper);
+                let local = self.dom_host_call(|host| host.local_name(handle))?;
+                let type_name = self
+                    .dom_host_call(|host| host.get_attribute(handle, "type"))?
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                single_is_radio = local == "input" && type_name == "radio";
+                matches.push((handle, wrapper));
+                if matches.len() > 1 {
+                    break;
+                }
             }
         }
-        Ok(Val::null())
+        match matches.len() {
+            0 => Ok(Val::null()),
+            1 if !single_is_radio => Ok(matches[0].1),
+            _ => {
+                let handles: Vec<u64> = matches.iter().map(|(handle, _)| *handle).collect();
+                self.collections_radio_node_list(&handles)
+            }
+        }
     }
 
     /// `HTMLFormElement.submit()`, WHATWG HTML §4.10.21.3.1.
@@ -487,7 +506,7 @@ impl<'gc> Interp<'gc> {
 
     /// The `option` elements of `select` in tree order, skipping a nested
     /// `select`'s subtree (WHATWG HTML §4.10.7, "list of options").
-    fn select_options(&mut self, select: u64) -> Result<Vec<u64>, Fail<'gc>> {
+    pub(crate) fn select_options(&mut self, select: u64) -> Result<Vec<u64>, Fail<'gc>> {
         let mut options = Vec::new();
         self.collect_options(select, &mut options)?;
         Ok(options)
@@ -600,11 +619,11 @@ impl<'gc> Interp<'gc> {
         Ok(Val::undef())
     }
 
-    /// `HTMLSelectElement.options`; an `HTMLCollection` snapshot in tree order.
+    /// `HTMLSelectElement.options`; an `HTMLOptionsCollection` snapshot in tree order.
     pub(crate) fn dom_select_options(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let select = self.form_receiver(this, &[FormInterface::Select])?;
         let options = self.select_options(select)?;
-        self.dom_collection(&options, DOM_HTML_COLLECTION_PROTO_ROOT, COLLECTION_HTML)
+        self.collections_options_collection(this, &options)
     }
 
     /// `HTMLSelectElement.length`: the number of options.

@@ -1763,6 +1763,15 @@ pub(crate) const DOM_RECT_LIST_PROTO_ROOT: &str = "web.dom.rectList.proto";
 pub(crate) const DOM_NODE_LIST_PROTO_ROOT: &str = "web.dom.nodeList.proto";
 /// Hidden root of `HTMLCollection.prototype` (WHATWG DOM §4.9).
 pub(crate) const DOM_HTML_COLLECTION_PROTO_ROOT: &str = "web.dom.htmlCollection.proto";
+/// Hidden root of `HTMLOptionsCollection.prototype` (WHATWG HTML §4.10.7).
+pub(crate) const DOM_HTML_OPTIONS_COLLECTION_PROTO_ROOT: &str =
+    "web.dom.htmlOptionsCollection.proto";
+/// Hidden root of `HTMLAllCollection.prototype` (WHATWG HTML §4.2.1).
+pub(crate) const DOM_HTML_ALL_COLLECTION_PROTO_ROOT: &str = "web.dom.htmlAllCollection.proto";
+/// Hidden root of `RadioNodeList.prototype` (WHATWG HTML §4.10.4).
+pub(crate) const DOM_RADIO_NODE_LIST_PROTO_ROOT: &str = "web.dom.radioNodeList.proto";
+/// Hidden root of `DOMStringList.prototype` (WHATWG HTML §2.7).
+pub(crate) const DOM_STRING_LIST_PROTO_ROOT: &str = "web.dom.domStringList.proto";
 /// Hidden root of `HTMLFormElement.prototype` (WHATWG HTML §4.10.4).
 pub(crate) const DOM_HTML_FORM_PROTO_ROOT: &str = "web.dom.htmlFormElement.proto";
 /// Hidden root of `HTMLFormControlsCollection.prototype` (WHATWG HTML §4.10.4).
@@ -5440,6 +5449,11 @@ fn webidl_required_args(id: u32) -> Option<usize> {
         | crate::exec::media_extra::N_MEDIA_TEXT_TRACK_REMOVE_CUE
         | crate::exec::media_extra::N_MEDIA_CUE_LIST_GET_BY_ID => Some(1),
         crate::exec::media_extra::N_MEDIA_VTT_CUE_CTOR => Some(3),
+        crate::exec::collections_extra::N_COLL_OPTIONS_ADD
+        | crate::exec::collections_extra::N_COLL_OPTIONS_REMOVE
+        | crate::exec::collections_extra::N_COLL_ALL_NAMED_ITEM
+        | crate::exec::collections_extra::N_COLL_STRING_ITEM
+        | crate::exec::collections_extra::N_COLL_STRING_CONTAINS => Some(1),
         crate::exec::events::N_FORMDATA_EVENT_CTOR
         | crate::exec::canvas2d::N_OFFSCREEN_CANVAS_CTOR
         | crate::exec::canvas2d::N_CANVAS_CREATE_PATTERN
@@ -5533,6 +5547,9 @@ pub(crate) fn call<'gc>(
         }
         id if crate::exec::media_extra::owns(id) => {
             crate::exec::media_extra::call(vm, id, this, args, new_target, construct)
+        }
+        id if crate::exec::collections_extra::owns(id) => {
+            crate::exec::collections_extra::call(vm, id, this, args)
         }
         id if crate::exec::dialog::owns(id) => crate::exec::dialog::call(vm, id, this, args),
         id if crate::exec::origin::owns(id) => {
@@ -15010,6 +15027,10 @@ pub(crate) struct InstalledDom {
     pub rect_list_proto: Root<JsCell>,
     pub node_list_proto: Root<JsCell>,
     pub html_collection_proto: Root<JsCell>,
+    pub html_options_collection_proto: Root<JsCell>,
+    pub html_all_collection_proto: Root<JsCell>,
+    pub radio_node_list_proto: Root<JsCell>,
+    pub string_list_proto: Root<JsCell>,
     pub tree_walker_proto: Root<JsCell>,
     pub html_form_proto: Root<JsCell>,
     pub html_form_controls_proto: Root<JsCell>,
@@ -18020,6 +18041,18 @@ pub(crate) fn install_dom<'gc>(
         html_collection_proto,
         function_proto,
         None,
+    )?;
+    let installed_collections = crate::exec::collections_extra::install(
+        scope,
+        global,
+        document_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        node_list_proto,
+        node_list_ctor,
+        html_collection_proto,
+        html_collection_ctor,
     )?;
 
     // `NodeFilter` (WHATWG DOM §6.3) is a callback interface. Spec: WHATWG
@@ -21469,6 +21502,11 @@ pub(crate) fn install_dom<'gc>(
         rect_list_proto: scope.root(rect_list_proto)?,
         node_list_proto: scope.root(node_list_proto)?,
         html_collection_proto: scope.root(html_collection_proto)?,
+        html_options_collection_proto: scope
+            .root(installed_collections.html_options_collection_proto)?,
+        html_all_collection_proto: scope.root(installed_collections.html_all_collection_proto)?,
+        radio_node_list_proto: scope.root(installed_collections.radio_node_list_proto)?,
+        string_list_proto: scope.root(installed_collections.string_list_proto)?,
         tree_walker_proto: scope.root(tree_walker_proto)?,
         html_form_proto: scope.root(html_form_proto)?,
         html_form_controls_proto: scope.root(html_form_controls_proto)?,

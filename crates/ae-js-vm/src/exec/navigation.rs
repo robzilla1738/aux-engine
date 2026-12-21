@@ -12,8 +12,9 @@ use super::window_event::WINDOW_TARGET_KEY;
 use super::{Fail, Interp, PKey, Val, host};
 use crate::cell::{JsCell, KIND_ARRAY, KIND_DOM_EVENT, KIND_ORDINARY};
 use crate::native::{
-    DOM_CACHE_ROOT, DOM_EVENT_PROTO_ROOT, DOM_HASH_CHANGE_PROTO_ROOT, SYM_TO_STRING_TAG,
-    URL_BASE_ROOT, apply_new_target, def_accessor_pair, def_gc, def_gc_key, make_fn,
+    DOM_CACHE_ROOT, DOM_EVENT_PROTO_ROOT, DOM_HASH_CHANGE_PROTO_ROOT, Method, SYM_TO_STRING_TAG,
+    URL_BASE_ROOT, apply_new_target, def_accessor_pair, def_gc, def_gc_key, install_enumerable,
+    make_fn,
 };
 
 pub(crate) const N_LOCATION_ILLEGAL_CTOR: u32 = 3590;
@@ -119,7 +120,14 @@ pub(crate) fn call<'gc>(
         N_LOCATION_ANCESTOR_ORIGINS => {
             vm.location_check(this)?;
             let cache = vm.nav_cache()?;
-            vm.get_str(cache, KEY_ANCESTOR_ORIGINS)
+            let existing = vm.get_str(cache, KEY_ANCESTOR_ORIGINS)?;
+            if vm.is_undefined(existing) {
+                let list = vm.collections_string_list(&[])?;
+                vm.set_str(cache, KEY_ANCESTOR_ORIGINS, list, true)?;
+                Ok(list)
+            } else {
+                Ok(existing)
+            }
         }
         N_LOCATION_HREF_SET | N_LOCATION_ASSIGN => {
             vm.location_navigate(this, arg(0), false, args.len())
@@ -257,6 +265,18 @@ pub(crate) fn install<'gc>(
         true,
     )?;
     def_gc(scope, global, "Location", location_ctor, true, false, true)?;
+    install_enumerable(
+        scope,
+        location_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[Method {
+            name: "toString",
+            id: N_LOCATION_TO_STRING,
+            length: 0,
+        }],
+    )?;
 
     let loc_singleton = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_ORDINARY);
@@ -321,21 +341,6 @@ pub(crate) fn install<'gc>(
         def_gc(scope, loc_singleton, name, f, false, true, false)?;
     }
 
-    let ancestor_origins = scope.alloc_with(|token| {
-        let mut cell = JsCell::blank(KIND_ARRAY);
-        cell.proto = token.field(array_proto);
-        cell.extensible = false;
-        cell
-    })?;
-    def_gc(
-        scope,
-        cache,
-        KEY_ANCESTOR_ORIGINS,
-        ancestor_origins,
-        false,
-        false,
-        false,
-    )?;
     def_gc(
         scope,
         cache,

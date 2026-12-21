@@ -780,6 +780,28 @@ impl Realm {
             )
             .map_err(host_gc)?;
         for (root, proto) in [
+            (
+                native::DOM_HTML_OPTIONS_COLLECTION_PROTO_ROOT,
+                &installed.html_options_collection_proto,
+            ),
+            (
+                native::DOM_HTML_ALL_COLLECTION_PROTO_ROOT,
+                &installed.html_all_collection_proto,
+            ),
+            (
+                native::DOM_RADIO_NODE_LIST_PROTO_ROOT,
+                &installed.radio_node_list_proto,
+            ),
+            (
+                native::DOM_STRING_LIST_PROTO_ROOT,
+                &installed.string_list_proto,
+            ),
+        ] {
+            self.heap
+                .register_named_root(root, proto)
+                .map_err(host_gc)?;
+        }
+        for (root, proto) in [
             (native::DOM_HTML_FORM_PROTO_ROOT, &installed.html_form_proto),
             (
                 native::DOM_HTML_FORM_CONTROLS_PROTO_ROOT,
@@ -2521,6 +2543,7 @@ pub(crate) struct Interp<'gc> {
 mod abort;
 mod animation_frame;
 pub(crate) mod canvas2d;
+pub(crate) mod collections_extra;
 mod console;
 pub(crate) mod css_style;
 pub(crate) mod cssom;

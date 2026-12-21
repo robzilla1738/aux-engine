@@ -606,6 +606,16 @@ impl<'gc> Interp<'gc> {
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let select = self.forms_element(this, &["select"])?;
         let new_len = self.dom_unsigned_long(value)?;
+        self.forms_set_select_length_handle(select, new_len)?;
+        Ok(Val::undef())
+    }
+
+    /// Resizes a `select`'s option list to `new_len` (WHATWG HTML §4.10.7).
+    pub(crate) fn forms_set_select_length_handle(
+        &mut self,
+        select: u64,
+        new_len: u32,
+    ) -> Result<(), Fail<'gc>> {
         let document = self.dom_document_of(select)?;
         // Collect options in the select's option list.
         let mut options = Vec::new();
@@ -642,7 +652,7 @@ impl<'gc> Interp<'gc> {
                 }
             }
         }
-        Ok(Val::undef())
+        Ok(())
     }
 
     fn forms_select_selected_options(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {

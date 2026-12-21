@@ -246,7 +246,10 @@ fn handshake(
 }
 
 fn read_command(channel: &mut RendererChannel, wire: Wire) -> Result<KernelToRenderer, Fail> {
-    let payload = channel.recv_raw()?;
+    let payload = {
+        let _ipc_span = ae_base::phase_trace::span(ae_base::phase_trace::Phase::Ipc);
+        channel.recv_raw()?
+    };
     let message = match wire {
         Wire::Legacy => ae_ipc_schema::decode_kernel_message_v1(&payload)?,
         Wire::Current => ae_ipc_schema::decode_kernel_message(&payload)?,
@@ -255,14 +258,62 @@ fn read_command(channel: &mut RendererChannel, wire: Wire) -> Result<KernelToRen
 }
 
 fn send(channel: &mut RendererChannel, wire: Wire, message: &RendererToKernel) -> Result<(), Fail> {
-    let payload = match wire {
-        Wire::Legacy => {
-            ae_ipc_schema::encode_renderer_message_at(PROTOCOL_LEGACY_VERSION, message)?
+    let payload = {
+        let _ipc_span = ae_base::phase_trace::span(ae_base::phase_trace::Phase::Ipc);
+        match wire {
+            Wire::Legacy => {
+                ae_ipc_schema::encode_renderer_message_at(PROTOCOL_LEGACY_VERSION, message)?
+            }
+            Wire::Current => ae_ipc_schema::encode_renderer_message(message)?,
         }
-        Wire::Current => ae_ipc_schema::encode_renderer_message(message)?,
     };
+    let _ipc_span = ae_base::phase_trace::span(ae_base::phase_trace::Phase::Ipc);
     channel.send_raw(&payload)?;
     Ok(())
+}
+
+/// Active per-page renderer trace. Clears the thread session on drop so a
+/// cancelled or failed load never leaks a session into the next command.
+struct RendererPageTrace {
+    session: Option<ae_base::phase_trace::TraceSession>,
+}
+
+impl RendererPageTrace {
+    fn start() -> Self {
+        let session = ae_base::phase_trace::new_session();
+        ae_base::phase_trace::install_session(session.clone());
+        Self {
+            session: Some(session),
+        }
+    }
+
+    fn finish(mut self, view: ViewId, nav: NavId, request: u64, url: &str) {
+        ae_base::phase_trace::clear_session();
+        let Some(session) = self.session.take() else {
+            return;
+        };
+        let mut trace = ae_base::phase_trace::finish_session(&session);
+        if trace.page_url.is_none() {
+            trace.page_url = Some(url.to_owned());
+        }
+        if let Some(dir) = std::env::var_os("AE_PHASE_TRACE_DIR") {
+            let path = std::path::PathBuf::from(dir).join(format!(
+                "renderer-{}-{}-{}-{request}.json",
+                std::process::id(),
+                view.raw(),
+                nav.raw()
+            ));
+            let _ = std::fs::write(path, trace.to_json());
+        }
+    }
+}
+
+impl Drop for RendererPageTrace {
+    fn drop(&mut self) {
+        if self.session.is_some() {
+            ae_base::phase_trace::clear_session();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -350,6 +401,7 @@ impl State {
                 };
                 let (width, height, scale) = blank.geometry();
                 self.running = Some((task, request));
+                let trace = RendererPageTrace::start();
                 let mut pump = Pump::new(channel, queue, wire, task);
                 let started = Instant::now();
                 let parsed = Page::load(
@@ -378,6 +430,7 @@ impl State {
                             request: self.running.map_or(0, |(_, request)| request),
                         },
                     )?;
+                    trace.finish(view, nav, request, &url);
                     return Ok(None);
                 }
                 match parsed {
@@ -411,6 +464,7 @@ impl State {
                         )?;
                     }
                 }
+                trace.finish(view, nav, request, &url);
             }
             KernelToRenderer::Tick {
                 view,

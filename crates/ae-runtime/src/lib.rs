@@ -908,6 +908,7 @@ impl WindowProxy {
     /// Returns [`RuntimeError::Dom`] with [`ae_dom::DomError::InvalidState`] when no
     /// document is installed, or the parse/import failure for the markup.
     pub fn set_document_html(&mut self, html: &str) -> Result<(), RuntimeError> {
+        let _parse_span = ae_base::phase_trace::span(ae_base::phase_trace::Phase::Parse);
         let document = self
             .dom
             .as_ref()

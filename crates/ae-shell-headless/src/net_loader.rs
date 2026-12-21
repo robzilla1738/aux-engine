@@ -834,13 +834,22 @@ impl NetLoader {
         let policy = self.policy;
         let deadline = self.deadline.get();
         let mut fetched = Vec::new();
+        let trace_session = ae_base::phase_trace::current_session();
         std::thread::scope(|scope| {
             let handles: Vec<_> = clients
                 .drain(..)
                 .map(|client| {
                     let partition = partition.clone();
                     let queue = &queue;
-                    scope.spawn(move || fetch_worker(queue, client, &partition, policy, deadline))
+                    let session = trace_session.clone();
+                    scope.spawn(move || {
+                        if let Some(session) = session {
+                            ae_base::phase_trace::install_session(session);
+                        }
+                        let result = fetch_worker(queue, client, &partition, policy, deadline);
+                        ae_base::phase_trace::clear_session();
+                        result
+                    })
                 })
                 .collect();
             for handle in handles {

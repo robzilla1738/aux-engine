@@ -9,6 +9,7 @@
 use std::collections::VecDeque;
 use std::fmt;
 
+use ae_base::phase_trace::{self as trace_phase, Phase as TracePhase};
 use ae_gc::cage::CompressedPtr;
 use ae_gc::snapshot::SnapshotTypeRegistry;
 use ae_gc::{
@@ -996,7 +997,10 @@ impl Realm {
     /// # Errors
     /// Syntax, compile, exception, or host failure.
     pub fn eval(&mut self, source: &str) -> Result<EvalOutcome, VmError> {
-        let script = parse_script(source).map_err(|err| VmError::Syntax(err.to_string()))?;
+        let script = {
+            let _compile_span = trace_phase::span(TracePhase::ScriptCompile);
+            parse_script(source).map_err(|err| VmError::Syntax(err.to_string()))?
+        };
         self.eval_script(script)
     }
 
@@ -1023,6 +1027,7 @@ impl Realm {
         modules: &[(String, String)],
         entry: &str,
     ) -> Result<EvalOutcome, VmError> {
+        let compile_span = trace_phase::span(TracePhase::ScriptCompile);
         // Duplicate exported names are an early SyntaxError and do not require
         // the requested module to exist (ECMA-262 §16.2.1.1).
         if let Some((_, source)) = modules.iter().find(|(id, _)| id == entry) {
@@ -1066,6 +1071,8 @@ impl Realm {
             mains.push(main);
             eval_pcs.push(compiled.eval_pc);
         }
+        drop(compile_span);
+        let _run_span = trace_phase::span(TracePhase::ScriptRun);
         self.with_interp_raw(false, move |vm| {
             vm.module_graph = prepared;
             vm.module_mains = mains;
@@ -1100,14 +1107,20 @@ impl Realm {
     ) -> Result<EvalOutcome, VmError> {
         let entry_owned = entry_id.to_owned();
         let inline_owned = inline_source.map(str::to_owned);
+        let _run_span = trace_phase::span(TracePhase::ScriptRun);
         self.with_interp_raw(true, move |vm| {
             vm.run_page_module(&entry_owned, inline_owned.as_deref())
         })
     }
 
     fn eval_script(&mut self, script: ae_js_syntax::Script) -> Result<EvalOutcome, VmError> {
-        let compiled = compile_script(&script).map_err(|err| VmError::Compile(err.to_string()))?;
-        let main = link(&mut self.program, compiled)?;
+        let main = {
+            let _compile_span = trace_phase::span(TracePhase::ScriptCompile);
+            let compiled =
+                compile_script(&script).map_err(|err| VmError::Compile(err.to_string()))?;
+            link(&mut self.program, compiled)?
+        };
+        let _run_span = trace_phase::span(TracePhase::ScriptRun);
         self.with_interp(move |vm| vm.run(main))
     }
 
@@ -1127,6 +1140,7 @@ impl Realm {
     /// # Errors
     /// The interpreter could not be set up or the heap failed.
     pub fn run_due_timers(&mut self, now_ms: i64) -> Result<TimerOutcome, VmError> {
+        let _run_span = trace_phase::span(TracePhase::ScriptRun);
         self.with_interp(|vm| match vm.timer_pump(now_ms) {
             Ok(outcome) => Ok(outcome),
             Err(fail) => Err(vm.fail_to_vm(fail)),

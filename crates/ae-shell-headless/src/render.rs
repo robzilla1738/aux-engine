@@ -106,13 +106,14 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use ae_base::NodeSlot;
+use ae_base::phase_trace::{self, Phase, PhaseTrace};
 use ae_css::media::MediaEnvironment;
 use ae_css::{FontFaceSource, Stylesheet, UnicodeRange};
 use ae_dom::{Document, DomError};
 use ae_layout::{ConstraintSpace, Fragment, FragmentKind, FragmentTree, PhysicalRect};
 use ae_paint::{
-    BuildDiagnostics, DecorationGeometry, DecorationMetrics, DisplayListBuilder, FontFaceId,
-    PaintError, TextProvider,
+    BuildDiagnostics, DecorationGeometry, DecorationMetrics, DisplayItemKind, DisplayList,
+    DisplayListBuilder, FontFaceId, PaintError, TextProvider,
 };
 use ae_raster::{
     CpuRasterizer, FaceId, GlyphAtlas, GlyphKey, GlyphMask, LinearColor, OutlineSource, Path,
@@ -326,6 +327,10 @@ pub struct RenderedPage {
     pub console_messages: Vec<String>,
     /// Optional headless interaction probe telemetry (`--probe-interactions`).
     pub interaction_probe: Option<InteractionProbe>,
+    /// Always-collected phase trace for this page load (DNS/connect/TLS/fetch,
+    /// parse/script/style/layout/paint/raster, IPC, idle wait) with timings and
+    /// JSON receipt serialization ([`PhaseTrace::to_json`]).
+    pub phase_trace: PhaseTrace,
 }
 
 /// Results of probing live DOM & JS interactions after page load.
@@ -1240,8 +1245,13 @@ fn collect_img_urls(
 /// Returns [`RenderError`] if parsing, resource loading, layout, paint
 /// lowering, rasterization or PNG encoding rejects the page.
 pub fn render_html(html: &str, base: &RenderOptions) -> Result<RenderedPage, RenderError> {
-    let view = Rc::new(PageView::new(base.clone(), open_loader(base)?));
-    render_html_with(html, base, &view)
+    let (result, trace) = phase_trace::collect_page(|| {
+        let view = Rc::new(PageView::new(base.clone(), open_loader(base)?));
+        render_html_with(html, base, &view)
+    });
+    let mut page = result?;
+    page.phase_trace = trace;
+    Ok(page)
 }
 
 /// Rasterizes an already-live [`Document`] (as held by an interactive
@@ -1681,17 +1691,23 @@ pub fn render_live_document_view(
 /// Returns [`RenderError::Network`] when the document itself cannot be fetched,
 /// and the same later-stage errors as [`render_html`].
 pub fn render_url(url: &str, options: &RenderOptions) -> Result<RenderedPage, RenderError> {
-    let (document, client) =
-        net_loader::fetch_document_with_client(url, options.network.document_timeout)?;
-    let mut options = options.clone();
-    options.document_url = Some(document.final_url);
-    options.document_dir = None;
-    options.server_root = None;
-    let view = Rc::new(PageView::new(
-        options.clone(),
-        open_loader_with_client(&options, Some(client))?,
-    ));
-    render_html_with(&document.html, &options, &view)
+    let (result, trace) = phase_trace::collect_page(|| -> Result<RenderedPage, RenderError> {
+        let (document, client) =
+            net_loader::fetch_document_with_client(url, options.network.document_timeout)?;
+        let mut options = options.clone();
+        phase_trace::record_page_url(&document.final_url);
+        options.document_url = Some(document.final_url);
+        options.document_dir = None;
+        options.server_root = None;
+        let view = Rc::new(PageView::new(
+            options.clone(),
+            open_loader_with_client(&options, Some(client))?,
+        ));
+        render_html_with(&document.html, &options, &view)
+    });
+    let mut page = result?;
+    page.phase_trace = trace;
+    Ok(page)
 }
 
 enum OpenedLoader {
@@ -2224,8 +2240,10 @@ fn prepare_xhtml_document_loop(
         .window()
         .document_ref()
         .ok_or_else(|| RenderError::Xml("installed XHTML document is missing".to_owned()))?;
-    let mut streaming =
-        import_xhtml_incrementally(xhtml, &mut event_loop, &document_ref, &view.opened)?;
+    let mut streaming = {
+        let _parse_span = phase_trace::span(Phase::Parse);
+        import_xhtml_incrementally(xhtml, &mut event_loop, &document_ref, &view.opened)?
+    };
     let (event_loop, mut post_parse) = drive_document_loop(event_loop, base, view, depth)?;
     streaming.executed += post_parse.executed;
     streaming.errors.append(&mut post_parse.errors);
@@ -2277,6 +2295,7 @@ fn drive_document_loop(
     {
         scripts.errors.push(error.to_string());
     }
+    phase_trace::mark("load");
     publish_window_named_elements(event_loop.window(), &mut scripts.errors);
     run_dynamic_scripts(&mut event_loop, &view.opened, &mut scripts)?;
     fire_preload_link_loads(
@@ -2316,6 +2335,7 @@ fn pump_animation_frames(
     budget: Option<std::time::Duration>,
     errors: &mut Vec<String>,
 ) -> usize {
+    let _idle_span = phase_trace::span(Phase::IdleWait);
     let started = std::time::Instant::now();
     // Bound cooperative macrotask/rAF chains inside a single `pump(1)` to the
     // embedder's wall-clock budget, plus a hard eval deadline (at least 6s) so
@@ -3320,8 +3340,13 @@ fn document_load_error(error: ae_runtime::RuntimeError) -> RenderError {
 /// Returns [`RenderError::Xml`] when the document is not well-formed, and the
 /// same later-stage errors as [`render_html`].
 pub fn render_xhtml(xhtml: &str, base: &RenderOptions) -> Result<RenderedPage, RenderError> {
-    let view = Rc::new(PageView::new(base.clone(), open_loader(base)?));
-    render_xhtml_with(xhtml, base, &view)
+    let (result, trace) = phase_trace::collect_page(|| {
+        let view = Rc::new(PageView::new(base.clone(), open_loader(base)?));
+        render_xhtml_with(xhtml, base, &view)
+    });
+    let mut page = result?;
+    page.phase_trace = trace;
+    Ok(page)
 }
 
 fn collect_page_sheets(
@@ -3571,6 +3596,7 @@ fn resolve_styles(
     adopted_sheets: &AdoptedSheetMap,
     seeded_container_boxes: &HashMap<NodeSlot, ae_style::ContainerBox>,
 ) -> Result<Cascade, RenderError> {
+    let _style_span = phase_trace::span(Phase::Style);
     // External stylesheets resolve against the file roots or the document URL
     // when the host supplied one; otherwise every `<link>` stays inert.
     // ICC color profiles (`@color-profile`) resolve the same way.
@@ -3833,6 +3859,7 @@ fn layout_page_with_frames(
     )
     .map_err(RenderError::Html)?;
     insert_connected_frame_intrinsics(document, frames, &mut image_store.intrinsic);
+    let _layout_span = phase_trace::span(Phase::Layout);
     let arena = LayoutArena::build_with_resources(
         document,
         &cascade.styles,
@@ -4115,6 +4142,44 @@ fn compute_resource_signature(
     mix_fnv64(sig, frame_xor)
 }
 
+/// Largest-contentful-paint candidate area from painted text and image items,
+/// clipped to the viewport. The engine renders one snapshot frame, so the
+/// candidate paints at first paint; the receipt records both the area and that
+/// paint instant.
+///
+/// Spec: W3C Largest Contentful Paint §2 (content types: text and images).
+fn largest_content_paint_area_px2(
+    display_list: &DisplayList,
+    width: u32,
+    height: u32,
+) -> Option<u64> {
+    let viewport_width = f64::from(width);
+    let viewport_height = f64::from(height);
+    let mut best: Option<f64> = None;
+    for item in &display_list.items {
+        let bounds = match &item.kind {
+            DisplayItemKind::GlyphRun(run) => Some(run.bounds),
+            DisplayItemKind::ClippedTextBackground { mask, .. } => Some(mask.bounds),
+            DisplayItemKind::Image(tile) => Some(tile.rect),
+            DisplayItemKind::RepeatedImage { rect, .. } => Some(*rect),
+            _ => None,
+        };
+        let Some(rect) = bounds else {
+            continue;
+        };
+        let x0 = f64::from(rect.x0).clamp(0.0, viewport_width);
+        let x1 = f64::from(rect.x1).clamp(0.0, viewport_width);
+        let y0 = f64::from(rect.y0).clamp(0.0, viewport_height);
+        let y1 = f64::from(rect.y1).clamp(0.0, viewport_height);
+        let area = (x1 - x0).max(0.0) * (y1 - y0).max(0.0);
+        if area.is_finite() && area > 0.0 && best.is_none_or(|current| area > current) {
+            best = Some(area);
+        }
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    best.map(|area| area.round() as u64)
+}
+
 fn rasterize_document_image(
     document: &Document,
     base: &RenderOptions,
@@ -4189,6 +4254,7 @@ fn rasterize_document_image_with_glyph_cache(
     let layout_root = laid.fragment_tree.root.rect;
     let (width, height) = canvas_size(layout_root, base, scroll)?;
 
+    let paint_span = phase_trace::span(Phase::Paint);
     let (paint_styles, keying) = paint_styles(&laid.fragment_tree, &styles, document);
     let mut builder =
         DisplayListBuilder::with_images(&laid.fragment_tree, &paint_styles, &image_store.paint);
@@ -4229,10 +4295,18 @@ fn rasterize_document_image_with_glyph_cache(
         text,
     )
     .map_err(RenderError::Paint)?;
+    if let Some(area) = largest_content_paint_area_px2(&display_list, width, height) {
+        phase_trace::record_lcp_area(area);
+    }
+    drop(paint_span);
 
-    let image = CpuRasterizer::new()
-        .rasterize(&scene)
-        .map_err(RenderError::Raster)?;
+    let image = {
+        let _raster_span = phase_trace::span(Phase::Raster);
+        CpuRasterizer::new()
+            .rasterize(&scene)
+            .map_err(RenderError::Raster)?
+    };
+    phase_trace::mark("first_paint");
 
     let diagnostics = RenderDiagnostics {
         stylesheets: sheet_count,
@@ -4290,7 +4364,10 @@ fn render_document_with_caches(
         frames,
         caches,
     )?;
-    let png = encode_rgba_png(image.width, image.height, &image.pixels)?;
+    let png = {
+        let _raster_span = phase_trace::span(Phase::Raster);
+        encode_rgba_png(image.width, image.height, &image.pixels)?
+    };
     let resource_errors = loader
         .as_deref()
         .map(PageLoader::failures)
@@ -4311,6 +4388,7 @@ fn render_document_with_caches(
         script_error_messages: Vec::new(),
         console_messages: Vec::new(),
         interaction_probe: None,
+        phase_trace: PhaseTrace::default(),
     })
 }
 

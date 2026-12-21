@@ -407,3 +407,50 @@ fn live_tls_loopback_unnotified_eof_retries_idempotent_get_and_not_post() -> Tes
         .map_err(|_| std::io::Error::other("server panicked"))??;
     Ok(())
 }
+
+#[test]
+fn phase_trace_records_dns_connect_tls_and_fetch() -> TestResult<()> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let server_config = test_server_config(&[crate::tls::ALPN_HTTP11])?;
+    let server = thread::spawn(move || -> TestResult<()> {
+        let (stream, _) = listener.accept()?;
+        let conn = ServerConnection::new(server_config)?;
+        let mut tls = StreamOwned::new(conn, stream);
+        while tls.conn.is_handshaking() {
+            tls.conn.complete_io(&mut tls.sock)?;
+        }
+        serve_h1_once(&mut tls)?;
+        tls.conn.send_close_notify();
+        tls.flush()?;
+        Ok(())
+    });
+    let client_config = test_client_config();
+    let mut client = HttpClient::with_tls_config(
+        UserAgent::chromium_compatible(Platform::Linux, 131),
+        client_config,
+    );
+    let request = FetchRequest::get(&format!("https://{addr}/secure"), partition()?);
+    let (result, trace) = ae_base::phase_trace::collect_page(|| client.fetch(&request));
+    let response = result?;
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body, b"tls-body");
+    server
+        .join()
+        .map_err(|_| std::io::Error::other("server panicked"))??;
+
+    use ae_base::phase_trace::Phase as TracePhase;
+    assert_eq!(trace.phase_count(TracePhase::Dns), 1);
+    assert_eq!(trace.phase_count(TracePhase::Connect), 1);
+    assert_eq!(trace.phase_count(TracePhase::Tls), 1);
+    assert_eq!(trace.phase_count(TracePhase::Fetch), 1);
+    assert!(trace.phase_total_ns(TracePhase::Fetch) > 0);
+    let json = trace.to_json();
+    for name in ["dns", "connect", "tls", "fetch"] {
+        assert!(
+            json.contains(&format!("\"{name}\":{{\"count\":1")),
+            "missing {name} in {json}"
+        );
+    }
+    Ok(())
+}

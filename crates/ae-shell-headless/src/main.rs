@@ -22,7 +22,7 @@ use ae_shell_headless::render::{
 use ae_url::Url;
 
 const USAGE: &str = "usage: ae-shell-headless <expression> | \
-                     ae-shell-headless render <file.html|http-url> <out.png> [--width <css-px>] [--height <css-px>] [--report <path.json>] [--builtin-fonts] [--probe-interactions] | \
+                     ae-shell-headless render <file.html|http-url> <out.png> [--width <css-px>] [--height <css-px>] [--report <path.json>] [--trace <path.json>] [--builtin-fonts] [--probe-interactions] | \
                      ae-shell-headless serve";
 
 fn main() -> ExitCode {
@@ -65,12 +65,14 @@ fn run(args: impl IntoIterator<Item = OsString>) -> Result<String, String> {
 ///
 /// An `http` or `https` input is fetched. Anything else is a filesystem path.
 /// Exits non-zero with the typed pipeline error when any stage rejects the document.
+#[allow(clippy::too_many_lines)]
 fn render_command(args: impl IntoIterator<Item = OsString>) -> Result<String, String> {
     let mut input: Option<PathBuf> = None;
     let mut output: Option<PathBuf> = None;
     let mut width = None;
     let mut height = None;
     let mut report = None;
+    let mut trace = None;
     let mut system_fonts = true;
     let mut probe_interactions = false;
     let mut args = args.into_iter();
@@ -81,7 +83,7 @@ fn render_command(args: impl IntoIterator<Item = OsString>) -> Result<String, St
         let (flag, inline) = text
             .split_once('=')
             .map_or((text.as_str(), None), |(flag, value)| (flag, Some(value)));
-        if matches!(flag, "--width" | "--height" | "--report") {
+        if matches!(flag, "--width" | "--height" | "--report" | "--trace") {
             let value = inline
                 .map(OsString::from)
                 .or_else(|| args.next())
@@ -89,6 +91,10 @@ fn render_command(args: impl IntoIterator<Item = OsString>) -> Result<String, St
                 .ok_or_else(|| format!("{flag} needs a value\n{USAGE}"))?;
             if flag == "--report" {
                 report = Some(PathBuf::from(value));
+                continue;
+            }
+            if flag == "--trace" {
+                trace = Some(PathBuf::from(value));
                 continue;
             }
             let value = value
@@ -141,10 +147,27 @@ fn render_command(args: impl IntoIterator<Item = OsString>) -> Result<String, St
     {
         return Err("report path must differ from input and output".to_owned());
     }
+    if trace
+        .as_ref()
+        .is_some_and(|path| path == &input || path == &output)
+    {
+        return Err("trace path must differ from input and output".to_owned());
+    }
     let started = std::time::Instant::now();
     let result = render_input(&input, &mut options);
     if let Some(path) = report {
         let data = render_report(result.as_ref(), started.elapsed().as_micros());
+        std::fs::write(&path, data)
+            .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+    }
+    if let Some(path) = trace {
+        let data = match &result {
+            Ok(page) => page.phase_trace.to_json(),
+            Err(error) => format!(
+                "{{\"schema\":\"aux-engine/phase-trace@1\",\"error\":{}}}\n",
+                json_string(error)
+            ),
+        };
         std::fs::write(&path, data)
             .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
     }
@@ -205,6 +228,7 @@ fn render_report(result: Result<&RenderedPage, &String>, elapsed_us: u128) -> St
         .interaction_probe
         .as_ref()
         .map_or_else(|| "null".to_owned(), format_interaction_probe);
+    let phase_trace = page.phase_trace.to_json().trim_end().to_owned();
     format!(
         r#"{{
   "schema":1,"elapsed_us":{elapsed_us},"width":{},"height":{},"png_bytes":{},
@@ -213,7 +237,7 @@ fn render_report(result: Result<&RenderedPage, &String>, elapsed_us: u128) -> St
   "stylesheets":{},"inert_stylesheets":{},"resolved_elements":{},
   "fragments":{},"dropped_out_of_flow":{},"missing_element_styles":{},
   "display_items":{},"glyph_runs":{},"scene_commands":{},"unsupported_svg_elements":{},
-  "interaction_probe":{interaction_probe}
+  "interaction_probe":{interaction_probe},"phase_trace":{phase_trace}
 }}"#,
         page.width,
         page.height,

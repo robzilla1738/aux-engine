@@ -25,6 +25,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use ae_base::phase_trace::{self, Phase};
 use ae_url::Url;
 use rustls::{ClientConnection, StreamOwned};
 
@@ -945,6 +946,7 @@ impl HttpClient {
         request: &FetchRequest,
         document: Option<&Url>,
     ) -> Result<FetchResponse, ClientError> {
+        let _fetch_span = phase_trace::span(Phase::Fetch);
         let mut current = request.clone();
         let mut redirects = 0u8;
         let mut redirect_chain = Vec::new();
@@ -1950,6 +1952,7 @@ impl HttpClient {
         // gets (RFC 8305 §4-§5): an address family that accepts the connection
         // and then black-holes the handshake must not eat the whole budget, it
         // has to fail over to the next rotated candidate.
+        let _tls_span = phase_trace::span(Phase::Tls);
         let handshake_budget =
             stage_budget(self.timeouts.connect, deadline)?.min(Duration::from_secs(3));
         drop(stream.set_read_timeout(Some(handshake_budget)));
@@ -2014,10 +2017,13 @@ impl HttpClient {
         if std::env::var_os("AE_NET_TRACE").is_some() {
             eprintln!("[net] resolve {address}");
         }
-        let resolved: Vec<std::net::SocketAddr> = address
-            .to_socket_addrs()
-            .map_err(|e| ClientError::Transport(format!("resolve {address}: {e}")))?
-            .collect();
+        let resolved: Vec<std::net::SocketAddr> = {
+            let _dns_span = phase_trace::span(Phase::Dns);
+            address
+                .to_socket_addrs()
+                .map_err(|e| ClientError::Transport(format!("resolve {address}: {e}")))?
+                .collect()
+        };
         if resolved.is_empty() {
             return Err(ClientError::Transport(format!(
                 "resolve {address}: no address"
@@ -2042,6 +2048,7 @@ impl HttpClient {
             if std::env::var_os("AE_NET_TRACE").is_some() {
                 eprintln!("[net] connect {candidate} budget {budget:?}");
             }
+            let _connect_span = phase_trace::span(Phase::Connect);
             match TcpStream::connect_timeout(&candidate, budget) {
                 Ok(stream) => {
                     if std::env::var_os("AE_NET_TRACE").is_some() {

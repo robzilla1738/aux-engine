@@ -198,6 +198,7 @@ dependencies = [
 name = "ae-js-vm"
 version = "0.1.0"
 dependencies = [
+ "ae-base",
  "ae-css",
  "ae-encoding",
  "ae-gc",

@@ -5,6 +5,7 @@
 
 pub mod atom;
 pub mod id;
+pub mod phase_trace;
 pub mod slot;
 
 pub use atom::{Atom, AtomTable};

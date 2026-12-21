@@ -5424,8 +5424,17 @@ fn webidl_required_args(id: u32) -> Option<usize> {
         | crate::exec::events::N_TRACK_EVENT_CTOR
         | crate::exec::events::N_STORAGE_EVENT_CTOR
         | crate::exec::events::N_STORAGE_EVENT_INIT
-        | crate::exec::events::N_MESSAGE_EVENT_INIT => Some(1),
-        crate::exec::events::N_FORMDATA_EVENT_CTOR => Some(2),
+        | crate::exec::events::N_MESSAGE_EVENT_INIT
+        | crate::exec::canvas2d::N_CANVAS_DRAW_FOCUS_IF_NEEDED
+        | crate::exec::canvas2d::N_CANVAS_TO_BLOB
+        | crate::exec::canvas2d::N_OFFSCREEN_GET_CONTEXT
+        | crate::exec::canvas2d::N_IBR_TRANSFER_FROM_IMAGE_BITMAP => Some(1),
+        crate::exec::events::N_FORMDATA_EVENT_CTOR
+        | crate::exec::canvas2d::N_OFFSCREEN_CANVAS_CTOR
+        | crate::exec::canvas2d::N_CANVAS_CREATE_PATTERN
+        | crate::exec::canvas2d::N_CANVAS_GRADIENT_ADD_COLOR_STOP
+        | crate::exec::canvas2d::N_CANVAS_IS_POINT_IN_PATH
+        | crate::exec::canvas2d::N_CANVAS_IS_POINT_IN_STROKE => Some(2),
         // Two required arguments.
         N_DOM_INSERT_BEFORE
         | N_DOM_MOVE_BEFORE
@@ -5461,12 +5470,17 @@ fn webidl_required_args(id: u32) -> Option<usize> {
         | crate::exec::xslt::N_DOM_XSLT_PROCESSOR_TRANSFORM_TO_FRAGMENT
         | crate::exec::xslt::N_DOM_XSLT_PROCESSOR_GET_PARAMETER
         | crate::exec::xslt::N_DOM_XSLT_PROCESSOR_REMOVE_PARAMETER => Some(2),
+        // Four required arguments.
+        crate::exec::canvas2d::N_CANVAS_CREATE_LINEAR_GRADIENT => Some(4),
+        // Six required arguments.
+        crate::exec::canvas2d::N_CANVAS_CREATE_RADIAL_GRADIENT => Some(6),
         // Three required arguments.
         N_DOM_SET_ATTRIBUTE_NS
         | N_DOM_REPLACE_DATA
         | N_DOM_CREATE_DOCUMENT_TYPE
         | N_DOM_IMPL_CREATE_DOCTYPE
-        | crate::exec::xslt::N_DOM_XSLT_PROCESSOR_SET_PARAMETER => Some(3),
+        | crate::exec::xslt::N_DOM_XSLT_PROCESSOR_SET_PARAMETER
+        | crate::exec::canvas2d::N_CANVAS_CREATE_CONIC_GRADIENT => Some(3),
         _ => None,
     }
 }
@@ -15087,253 +15101,13 @@ fn install_canvas_context<'gc>(
     use crate::exec::canvas2d::*;
     let proto = ordinary(scope)?;
     set_proto(scope, proto, object_proto)?;
-    def_dom_accessor(
+    crate::exec::canvas2d::install_context_members(
         scope,
         proto,
-        "canvas",
-        N_CANVAS_CANVAS,
-        None,
-        function_proto,
-    )?;
-    for (name, getter, setter) in [
-        ("fillStyle", N_CANVAS_FILL_STYLE, N_CANVAS_FILL_STYLE_SET),
-        (
-            "strokeStyle",
-            N_CANVAS_STROKE_STYLE,
-            N_CANVAS_STROKE_STYLE_SET,
-        ),
-        ("lineWidth", N_CANVAS_LINE_WIDTH, N_CANVAS_LINE_WIDTH_SET),
-        ("lineCap", N_CANVAS_LINE_CAP, N_CANVAS_LINE_CAP_SET),
-        ("lineJoin", N_CANVAS_LINE_JOIN, N_CANVAS_LINE_JOIN_SET),
-        ("miterLimit", N_CANVAS_MITER_LIMIT, N_CANVAS_MITER_LIMIT_SET),
-        (
-            "globalAlpha",
-            N_CANVAS_GLOBAL_ALPHA,
-            N_CANVAS_GLOBAL_ALPHA_SET,
-        ),
-        (
-            "globalCompositeOperation",
-            N_CANVAS_COMPOSITE_OP,
-            N_CANVAS_COMPOSITE_OP_SET,
-        ),
-        ("shadowBlur", N_CANVAS_SHADOW_BLUR, N_CANVAS_SHADOW_BLUR_SET),
-        (
-            "shadowColor",
-            N_CANVAS_SHADOW_COLOR,
-            N_CANVAS_SHADOW_COLOR_SET,
-        ),
-        (
-            "shadowOffsetX",
-            N_CANVAS_SHADOW_OFFSET_X,
-            N_CANVAS_SHADOW_OFFSET_X_SET,
-        ),
-        (
-            "shadowOffsetY",
-            N_CANVAS_SHADOW_OFFSET_Y,
-            N_CANVAS_SHADOW_OFFSET_Y_SET,
-        ),
-        (
-            "lineDashOffset",
-            N_CANVAS_LINE_DASH_OFFSET,
-            N_CANVAS_LINE_DASH_OFFSET_SET,
-        ),
-        ("font", N_CANVAS_FONT, N_CANVAS_FONT_SET),
-    ] {
-        def_dom_accessor(scope, proto, name, getter, Some(setter), function_proto)?;
-    }
-    install_enumerable(
-        scope,
-        proto,
+        "CanvasRenderingContext2D",
         object_proto,
         string_proto,
         function_proto,
-        &[
-            Method {
-                name: "save",
-                id: N_CANVAS_SAVE,
-                length: 0,
-            },
-            Method {
-                name: "restore",
-                id: N_CANVAS_RESTORE,
-                length: 0,
-            },
-            Method {
-                name: "reset",
-                id: N_CANVAS_RESET,
-                length: 0,
-            },
-            Method {
-                name: "scale",
-                id: N_CANVAS_SCALE,
-                length: 2,
-            },
-            Method {
-                name: "rotate",
-                id: N_CANVAS_ROTATE,
-                length: 1,
-            },
-            Method {
-                name: "translate",
-                id: N_CANVAS_TRANSLATE,
-                length: 2,
-            },
-            Method {
-                name: "transform",
-                id: N_CANVAS_TRANSFORM,
-                length: 6,
-            },
-            Method {
-                name: "setTransform",
-                id: N_CANVAS_SET_TRANSFORM,
-                length: 0,
-            },
-            Method {
-                name: "resetTransform",
-                id: N_CANVAS_RESET_TRANSFORM,
-                length: 0,
-            },
-            Method {
-                name: "getTransform",
-                id: N_CANVAS_GET_TRANSFORM,
-                length: 0,
-            },
-            Method {
-                name: "beginPath",
-                id: N_CANVAS_BEGIN_PATH,
-                length: 0,
-            },
-            Method {
-                name: "closePath",
-                id: N_CANVAS_CLOSE_PATH,
-                length: 0,
-            },
-            Method {
-                name: "moveTo",
-                id: N_CANVAS_MOVE_TO,
-                length: 2,
-            },
-            Method {
-                name: "lineTo",
-                id: N_CANVAS_LINE_TO,
-                length: 2,
-            },
-            Method {
-                name: "quadraticCurveTo",
-                id: N_CANVAS_QUAD_TO,
-                length: 4,
-            },
-            Method {
-                name: "bezierCurveTo",
-                id: N_CANVAS_BEZIER_TO,
-                length: 6,
-            },
-            Method {
-                name: "arc",
-                id: N_CANVAS_ARC,
-                length: 5,
-            },
-            Method {
-                name: "arcTo",
-                id: N_CANVAS_ARC_TO,
-                length: 5,
-            },
-            Method {
-                name: "ellipse",
-                id: N_CANVAS_ELLIPSE,
-                length: 7,
-            },
-            Method {
-                name: "rect",
-                id: N_CANVAS_RECT,
-                length: 4,
-            },
-            Method {
-                name: "roundRect",
-                id: N_CANVAS_ROUND_RECT,
-                length: 4,
-            },
-            Method {
-                name: "fill",
-                id: N_CANVAS_FILL,
-                length: 0,
-            },
-            Method {
-                name: "stroke",
-                id: N_CANVAS_STROKE,
-                length: 0,
-            },
-            Method {
-                name: "strokeRect",
-                id: N_CANVAS_STROKE_RECT,
-                length: 4,
-            },
-            Method {
-                name: "clip",
-                id: N_CANVAS_CLIP,
-                length: 0,
-            },
-            Method {
-                name: "fillRect",
-                id: N_CANVAS_FILL_RECT,
-                length: 4,
-            },
-            Method {
-                name: "clearRect",
-                id: N_CANVAS_CLEAR_RECT,
-                length: 4,
-            },
-            Method {
-                name: "drawImage",
-                id: N_CANVAS_DRAW_IMAGE,
-                length: 3,
-            },
-            Method {
-                name: "setLineDash",
-                id: N_CANVAS_SET_LINE_DASH,
-                length: 1,
-            },
-            Method {
-                name: "getLineDash",
-                id: N_CANVAS_GET_LINE_DASH,
-                length: 0,
-            },
-            Method {
-                name: "fillText",
-                id: N_CANVAS_FILL_TEXT,
-                length: 3,
-            },
-            Method {
-                name: "strokeText",
-                id: N_CANVAS_STROKE_TEXT,
-                length: 3,
-            },
-            Method {
-                name: "measureText",
-                id: N_CANVAS_MEASURE_TEXT,
-                length: 1,
-            },
-            Method {
-                name: "getContextAttributes",
-                id: N_CANVAS_GET_CONTEXT_ATTRIBUTES,
-                length: 0,
-            },
-            Method {
-                name: "getImageData",
-                id: N_CANVAS_GET_IMAGE_DATA,
-                length: 4,
-            },
-            Method {
-                name: "createImageData",
-                id: N_CANVAS_CREATE_IMAGE_DATA,
-                length: 1,
-            },
-            Method {
-                name: "putImageData",
-                id: N_CANVAS_PUT_IMAGE_DATA,
-                length: 3,
-            },
-        ],
     )?;
     def_brand(scope, proto, string_proto, "CanvasRenderingContext2D")?;
     let ctor = def_interface(
@@ -19758,6 +19532,24 @@ pub(crate) fn install_dom<'gc>(
             false,
             false,
         )?;
+        if let Some(canvas_element_proto) = HTML_INTERFACES
+            .iter()
+            .position(|entry| entry.name == "HTMLCanvasElement")
+            .map(|index| html_interface_protos[index])
+        {
+            crate::exec::canvas2d::install_extra(
+                scope,
+                global,
+                cache,
+                object_proto,
+                string_proto,
+                function_proto,
+                event_target_proto,
+                event_target_ctor,
+                image_data_proto,
+                canvas_element_proto,
+            )?;
+        }
     }
     // `Event.prototype.isTrusted` is `[LegacyUnforgeable]` (WHATWG DOM §2.2),
     // so every event carries its own accessor. One shared getter function keeps

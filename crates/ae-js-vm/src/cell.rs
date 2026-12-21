@@ -272,6 +272,23 @@ pub(crate) const KIND_DOM_XSLT_PROCESSOR: u8 = 81;
 /// `text` is the serialized tuple origin (`scheme://host[:port]`) and `number`
 /// carries the unique opaque-origin id.
 pub(crate) const KIND_DOM_ORIGIN: u8 = 82;
+/// `CanvasGradient` opaque object (WHATWG HTML canvas 2D). `primitive_id`
+/// selects linear (`0`), radial (`1`), or conic (`2`); stops live in the hidden
+/// `\0stops` property.
+pub(crate) const KIND_CANVAS_GRADIENT: u8 = 83;
+/// `CanvasPattern` opaque object (WHATWG HTML canvas 2D). `text` is the source
+/// image element handle as decimal, `name` is the repetition string, and the
+/// pattern transform lives in the hidden `\0transform` property.
+pub(crate) const KIND_CANVAS_PATTERN: u8 = 84;
+/// `OffscreenCanvas` platform object (WHATWG HTML canvas). `text` stores the
+/// hidden detached canvas element handle as decimal.
+pub(crate) const KIND_OFFSCREEN_CANVAS: u8 = 85;
+/// `ImageBitmap` platform object (WHATWG HTML canvas). `text` stores the
+/// hidden detached canvas element holding its pixels as decimal.
+pub(crate) const KIND_IMAGE_BITMAP: u8 = 86;
+/// `TextMetrics` platform object (WHATWG HTML canvas 2D). Metric values live
+/// in hidden `\0`-prefixed own properties read by the prototype accessors.
+pub(crate) const KIND_TEXT_METRICS: u8 = 87;
 
 /// FNV-1a 64-bit offset basis for [`JsCell::layout_id`].
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;

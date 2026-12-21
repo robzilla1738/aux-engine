@@ -282,7 +282,57 @@ impl<'gc> Interp<'gc> {
             cell.proto = token.field(proto);
             cell
         })?;
+        let array = self.new_array()?;
+        self.def_val(
+            cell,
+            &PKey::Str("\0fileList.files".to_owned()),
+            array,
+            true,
+            false,
+            false,
+        )?;
         Ok(Val::from_cell(cell))
+    }
+
+    pub(crate) fn new_file_list_with(&mut self, files: &[Val<'gc>]) -> Result<Val<'gc>, Fail<'gc>> {
+        let list = self.new_empty_file_list()?;
+        self.set_file_list_files(list, files)?;
+        Ok(list)
+    }
+
+    pub(crate) fn set_file_list_files(
+        &mut self,
+        list: Val<'gc>,
+        files: &[Val<'gc>],
+    ) -> Result<(), Fail<'gc>> {
+        let array = self.new_array()?;
+        for (index, file) in files.iter().enumerate() {
+            self.set_str(array, &index.to_string(), *file, false)?;
+        }
+        self.set_length(
+            array,
+            f64::from(u32::try_from(files.len()).unwrap_or(u32::MAX)),
+        )?;
+        if let Some(cell) = list.cell {
+            self.def_val(
+                cell,
+                &PKey::Str("\0fileList.files".to_owned()),
+                array,
+                true,
+                false,
+                false,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn file_list_array(&mut self, this: Val<'gc>) -> Result<Option<Val<'gc>>, Fail<'gc>> {
+        let files = self.get_str(this, "\0fileList.files")?;
+        if self.is_undefined(files) {
+            Ok(None)
+        } else {
+            Ok(Some(files))
+        }
     }
 
     fn file_list_brand(&mut self, this: Val<'gc>) -> Result<(), Fail<'gc>> {
@@ -306,13 +356,24 @@ impl<'gc> Interp<'gc> {
 
     fn file_list_length(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         self.file_list_brand(this)?;
-        Ok(Val::number(0.0))
+        let Some(array) = self.file_list_array(this)? else {
+            return Ok(Val::number(0.0));
+        };
+        let length = self.length_of(array)?;
+        Ok(Val::number(length.max(0.0)))
     }
 
     fn file_list_item(&mut self, this: Val<'gc>, index: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         self.file_list_brand(this)?;
-        let _ = self.dom_unsigned_long(index)?;
-        Ok(Val::null())
+        let index = self.dom_unsigned_long(index)?;
+        let Some(array) = self.file_list_array(this)? else {
+            return Ok(Val::null());
+        };
+        let length = self.length_of(array)?;
+        if f64::from(index) >= length {
+            return Ok(Val::null());
+        }
+        self.get_index(array, index)
     }
 
     fn html_local_checked(&mut self, this: Val<'gc>, local: &str) -> Result<u64, Fail<'gc>> {

@@ -3025,6 +3025,18 @@ impl<'gc> Interp<'gc> {
         self.dom_ui_store(cell, H_ALT, Val::bool(alt))?;
         self.dom_ui_store(cell, H_META, Val::bool(meta))?;
         self.dom_ui_store(cell, H_RELATED, related)?;
+        let is_drag = if let Some(target_cell) = new_target.cell {
+            self.scope
+                .get(target_cell)
+                .map_err(|_| super::host("GC failure"))?
+                .name
+                == "DragEvent"
+        } else {
+            false
+        };
+        if is_drag {
+            crate::exec::data_transfer::drag_event_init(self, cell, probe, has_dictionary)?;
+        }
         crate::native::apply_new_target(self, event, new_target)
     }
 

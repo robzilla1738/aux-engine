@@ -5484,6 +5484,12 @@ fn webidl_required_args(id: u32) -> Option<usize> {
         | crate::exec::element_extra::N_EL_AFTER_HTML_UNSAFE
         | crate::exec::element_extra::N_EL_REPLACE_WITH_HTML_UNSAFE => Some(1),
         crate::exec::misc_extra::N_MISC_SCRIPT_SUPPORTS => Some(1),
+        crate::exec::data_transfer::N_DT_LIST_ADD
+        | crate::exec::data_transfer::N_DT_LIST_REMOVE
+        | crate::exec::data_transfer::N_DT_GET_DATA
+        | crate::exec::data_transfer::N_DT_ITEM_GET_AS_STRING => Some(1),
+        crate::exec::data_transfer::N_DT_SET_DATA => Some(2),
+        crate::exec::data_transfer::N_DT_SET_DRAG_IMAGE => Some(3),
         crate::exec::events::N_FORMDATA_EVENT_CTOR
         | crate::exec::canvas2d::N_OFFSCREEN_CANVAS_CTOR
         | crate::exec::canvas2d::N_CANVAS_CREATE_PATTERN
@@ -5598,6 +5604,9 @@ pub(crate) fn call<'gc>(
         }
         id if crate::exec::misc_extra::owns(id) => {
             crate::exec::misc_extra::call(vm, id, this, args)
+        }
+        id if crate::exec::data_transfer::owns(id) => {
+            crate::exec::data_transfer::call(vm, id, this, args, new_target, construct)
         }
         id if crate::exec::dialog::owns(id) => crate::exec::dialog::call(vm, id, this, args),
         id if crate::exec::origin::owns(id) => {
@@ -21591,6 +21600,15 @@ pub(crate) fn install_dom<'gc>(
         object_proto,
         string_proto,
         function_proto,
+    )?;
+    crate::exec::data_transfer::install(
+        scope,
+        global,
+        cache,
+        object_proto,
+        string_proto,
+        function_proto,
+        Some(drag_event_proto),
     )?;
     crate::exec::document_extra::install(
         scope,

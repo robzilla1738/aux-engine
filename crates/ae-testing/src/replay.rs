@@ -264,6 +264,9 @@ fn serve_connection(
     shutdown: &AtomicBool,
 ) {
     let _ = socket.set_nonblocking(false);
+    // Small loopback responses otherwise stall on Nagle + delayed ACK when
+    // headers and body are written as separate packets.
+    let _ = socket.set_nodelay(true);
     let _ = socket.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = socket.set_write_timeout(Some(Duration::from_secs(2)));
     while !shutdown.load(Ordering::Relaxed) {
@@ -313,10 +316,11 @@ fn serve_connection(
             response.content_type,
             response.body.len()
         );
-        if socket.write_all(head.as_bytes()).is_err() {
-            return;
+        let mut wire = head.into_bytes();
+        if !method.eq_ignore_ascii_case("HEAD") {
+            wire.extend_from_slice(&response.body);
         }
-        if !method.eq_ignore_ascii_case("HEAD") && socket.write_all(&response.body).is_err() {
+        if socket.write_all(&wire).is_err() {
             return;
         }
         if socket.flush().is_err() {
@@ -404,6 +408,31 @@ mod tests {
         assert!(second.starts_with("HTTP/1.1 404 Error"));
         assert!(second.ends_with("missing"));
         assert_eq!(server.request_count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn small_replay_responses_do_not_wait_for_nagle_delayed_ack() -> Result<(), String> {
+        let corpus = ReplayCorpus::parse(SAMPLE)?;
+        let server = ReplayServer::start(&corpus).map_err(|error| error.to_string())?;
+        let started = std::time::Instant::now();
+        for _ in 0..20 {
+            let mut stream =
+                TcpStream::connect(server.address()).map_err(|error| error.to_string())?;
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .map_err(|error| error.to_string())?;
+            stream
+                .write_all(b"GET /assets/app.js HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .map_err(|error| error.to_string())?;
+            let response = read_response(&mut stream)?;
+            assert!(response.ends_with("alert(1);"));
+        }
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "small loopback responses stalled for {:?}",
+            started.elapsed()
+        );
         Ok(())
     }
 

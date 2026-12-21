@@ -29,13 +29,19 @@ use ae_url::Url;
 use rustls::{ClientConnection, StreamOwned};
 
 use crate::cache::{
-    CacheDecision, CacheEntry, HttpCache, freshness_lifetime, is_storable, now_unix,
+    CacheDecision, CacheEntry, HttpCache, PartialCacheView, freshness_lifetime,
+    is_partial_storable, is_storable, now_unix, partial_response_store_allowed,
 };
 use crate::cookies::{CookieRequest, CookieStore, parse_set_cookie};
 use crate::h2::{H2Connection, H2Event, H2Role, request_headers};
-use crate::headers::Headers;
+use crate::headers::{HeaderName, Headers};
 use crate::hpack::HpackField;
 use crate::partition::{ConnectionKey, NetworkPartitionKey};
+use crate::range::{
+    ByteRange, ByteRangePart, ByteRangeResolution, RangeRequest, format_content_range,
+    format_unsatisfied_range, parse_multipart_byteranges, parse_range_header, resolve_byte_ranges,
+    serialize_multipart_byteranges,
+};
 use crate::reputation::{ReputationVerdict, UrlReputationDelegate};
 use crate::security::HstsStore;
 use crate::tls::{self, ALPN_H2, ALPN_HTTP11};
@@ -96,7 +102,18 @@ fn negotiation_defaults(request: &FetchRequest) -> Vec<(&'static str, &'static s
         defaults.push(("accept-language", DOCUMENT_ACCEPT_LANGUAGE));
     }
     if !request.headers.contains("accept-encoding") {
-        defaults.push(("accept-encoding", DEFAULT_ACCEPT_ENCODING));
+        // Byte ranges are defined over the selected representation data,
+        // including any content coding (RFC 9110 §14.1.2). When the caller
+        // asks for a byte range, advertise identity by default so the offsets
+        // refer to the bytes this client decodes and stores; an explicit
+        // Accept-Encoding from the caller still wins.
+        let accept_encoding =
+            if request.method.eq_ignore_ascii_case("GET") && request.headers.contains("range") {
+                "identity"
+            } else {
+                DEFAULT_ACCEPT_ENCODING
+            };
+        defaults.push(("accept-encoding", accept_encoding));
     }
     defaults
 }
@@ -159,6 +176,331 @@ fn cached_response(url: &str, entry: &CacheEntry, now_unix: u64) -> FetchRespons
         redirected: false,
         redirect_chain: Vec::new(),
     }
+}
+
+/// Parsed `Range` header from the caller's request.
+///
+/// RFC 9110 §14.2: GET is the only method for which range handling is defined;
+/// a malformed field or one with an unsupported range unit is ignored by a
+/// server/cache (serving the full representation), while a valid `bytes` range
+/// set is resolved against the representation.
+#[derive(Debug, Clone)]
+enum RequestedRange {
+    None,
+    Ignore,
+    Bytes(RangeRequest),
+}
+
+fn parse_request_range(request: &FetchRequest) -> RequestedRange {
+    if !request.method.eq_ignore_ascii_case("GET") {
+        return RequestedRange::None;
+    }
+    let values: Vec<&str> = request
+        .headers
+        .get_all("range")
+        .into_iter()
+        .filter_map(crate::headers::HeaderValue::as_str)
+        .collect();
+    if values.is_empty() {
+        return RequestedRange::None;
+    }
+    if values.len() > 1 {
+        return RequestedRange::Ignore;
+    }
+    match parse_range_header(values[0]) {
+        Ok(parsed) if parsed.unit == "bytes" => RequestedRange::Bytes(parsed),
+        _ => RequestedRange::Ignore,
+    }
+}
+
+fn set_wire_header(headers: &mut Headers, name: &str, value: &str) {
+    if let Ok(field) = HeaderName::new(name) {
+        drop(headers.set_str(field.as_str(), value));
+    }
+}
+
+fn remove_wire_header(headers: &mut Headers, name: &str) {
+    if let Ok(field) = HeaderName::new(name) {
+        headers.remove(&field);
+    }
+}
+
+fn has_non_identity_content_encoding(headers: &Headers) -> bool {
+    headers
+        .get_all("content-encoding")
+        .into_iter()
+        .filter_map(crate::headers::HeaderValue::as_str)
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .any(|token| !token.is_empty() && !token.eq_ignore_ascii_case("identity"))
+}
+
+fn slice_bytes(body: &[u8], range: ByteRange) -> Option<Vec<u8>> {
+    let start = usize::try_from(range.first).ok()?;
+    let len = usize::try_from(range.len()).ok()?;
+    let end = start.checked_add(len)?;
+    body.get(start..end).map(<[u8]>::to_vec)
+}
+
+fn choose_multipart_boundary(parts: &[Vec<u8>]) -> String {
+    let mut suffix = 0u32;
+    loop {
+        let boundary = if suffix == 0 {
+            "aux_byteranges_boundary".to_owned()
+        } else {
+            format!("aux_byteranges_boundary_{suffix}")
+        };
+        let needle = boundary.as_bytes();
+        if !parts
+            .iter()
+            .any(|part| part.windows(needle.len()).any(|window| window == needle))
+        {
+            return boundary;
+        }
+        suffix = suffix.wrapping_add(1);
+    }
+}
+
+fn range_base_headers(source: &Headers) -> Headers {
+    let mut headers = source.clone();
+    for name in [
+        "content-length",
+        "content-range",
+        "content-encoding",
+        "transfer-encoding",
+    ] {
+        remove_wire_header(&mut headers, name);
+    }
+    headers
+}
+
+/// Builds a 206 response from stored representation metadata and already
+/// resolved byte ranges/parts.
+///
+/// Spec: RFC 9110 §14.4 (Content-Range), §14.6 and §15.3.7.2
+/// (multipart/byteranges), §15.3.7.1 (single part).
+fn build_range_response(
+    url: &str,
+    source_headers: &Headers,
+    complete_length: u64,
+    ranges: &[ByteRange],
+    parts: Vec<Vec<u8>>,
+    age_secs: Option<u64>,
+    from_cache: bool,
+) -> FetchResponse {
+    let mut headers = range_base_headers(source_headers);
+    if let Some(age) = age_secs {
+        set_wire_header(&mut headers, "age", &age.to_string());
+    }
+    let body = if ranges.len() == 1 {
+        let range = ranges
+            .first()
+            .copied()
+            .unwrap_or(ByteRange { first: 0, last: 0 });
+        let part = parts.into_iter().next().unwrap_or_default();
+        set_wire_header(
+            &mut headers,
+            "content-range",
+            &format_content_range(range, complete_length),
+        );
+        set_wire_header(&mut headers, "content-length", &part.len().to_string());
+        part
+    } else {
+        let content_type = source_headers
+            .get("content-type")
+            .and_then(crate::headers::HeaderValue::as_str)
+            .map(str::to_owned);
+        let boundary = choose_multipart_boundary(&parts);
+        set_wire_header(
+            &mut headers,
+            "content-type",
+            &format!("multipart/byteranges; boundary={boundary}"),
+        );
+        let body_parts: Vec<ByteRangePart<'_>> = ranges
+            .iter()
+            .zip(parts.iter())
+            .map(|(range, body)| ByteRangePart {
+                range: *range,
+                content_type: content_type.as_deref(),
+                body: body.as_slice(),
+            })
+            .collect();
+        let body = serialize_multipart_byteranges(&boundary, complete_length, &body_parts);
+        set_wire_header(&mut headers, "content-length", &body.len().to_string());
+        body
+    };
+    FetchResponse {
+        url: url.to_owned(),
+        status: 206,
+        status_text: String::new(),
+        headers,
+        body,
+        protocol: NegotiatedProtocol::Http11,
+        from_cache,
+        redirected: false,
+        redirect_chain: Vec::new(),
+    }
+}
+
+/// Builds a 416 Range Not Satisfiable response for a known complete length.
+///
+/// Spec: RFC 9110 §15.5.17 — SHOULD send `Content-Range: bytes */complete-length`.
+fn range_not_satisfiable_response(
+    url: &str,
+    source_headers: &Headers,
+    complete_length: u64,
+    age_secs: Option<u64>,
+    from_cache: bool,
+) -> FetchResponse {
+    let mut headers = source_headers.clone();
+    for name in [
+        "content-length",
+        "content-type",
+        "content-range",
+        "content-encoding",
+        "transfer-encoding",
+    ] {
+        remove_wire_header(&mut headers, name);
+    }
+    set_wire_header(
+        &mut headers,
+        "content-range",
+        &format_unsatisfied_range(complete_length),
+    );
+    set_wire_header(&mut headers, "content-length", "0");
+    if let Some(age) = age_secs {
+        set_wire_header(&mut headers, "age", &age.to_string());
+    }
+    FetchResponse {
+        url: url.to_owned(),
+        status: 416,
+        status_text: String::new(),
+        headers,
+        body: Vec::new(),
+        protocol: NegotiatedProtocol::Http11,
+        from_cache,
+        redirected: false,
+        redirect_chain: Vec::new(),
+    }
+}
+
+/// Applies a caller Range request to a stored complete response, or returns the
+/// unchanged cached response when the Range field is absent/ignored.
+///
+/// Spec: RFC 9111 §4 (constructing responses from caches) and RFC 9110 §14
+/// (serving byte ranges from a complete selected representation).
+fn cached_entry_response(
+    url: &str,
+    entry: &CacheEntry,
+    requested: &RequestedRange,
+    now_unix: u64,
+    from_cache: bool,
+) -> FetchResponse {
+    if entry.status == 200
+        && let RequestedRange::Bytes(range_request) = requested
+        && let Ok(complete_length) = u64::try_from(entry.body.len())
+    {
+        match resolve_byte_ranges(range_request, complete_length) {
+            ByteRangeResolution::Satisfiable(ranges) => {
+                let parts: Option<Vec<Vec<u8>>> = ranges
+                    .iter()
+                    .map(|range| slice_bytes(&entry.body, *range))
+                    .collect();
+                if let Some(parts) = parts {
+                    return build_range_response(
+                        url,
+                        &entry.headers,
+                        complete_length,
+                        &ranges,
+                        parts,
+                        Some(entry.current_age(now_unix)),
+                        from_cache,
+                    );
+                }
+            }
+            ByteRangeResolution::Unsatisfiable => {
+                return range_not_satisfiable_response(
+                    url,
+                    &entry.headers,
+                    complete_length,
+                    Some(entry.current_age(now_unix)),
+                    from_cache,
+                );
+            }
+            ByteRangeResolution::UnsupportedUnit => {}
+        }
+    }
+    let mut response = cached_response(url, entry, now_unix);
+    response.from_cache = from_cache;
+    response
+}
+
+/// Serves a caller Range request wholly within stored incomplete (206)
+/// content.
+///
+/// Spec: RFC 9111 §3.3 — a cache MUST NOT use an incomplete response to answer
+/// requests unless the request is partial and specifies a range wholly within
+/// the incomplete response; the response MUST be marked 206.
+fn cached_partial_range_response(
+    url: &str,
+    view: &PartialCacheView,
+    requested: &RequestedRange,
+    now_unix: u64,
+) -> Option<FetchResponse> {
+    let RequestedRange::Bytes(range_request) = requested else {
+        return None;
+    };
+    let complete_length = view.complete_length;
+    let age = Some(view.meta.current_age(now_unix));
+    match resolve_byte_ranges(range_request, complete_length) {
+        ByteRangeResolution::Unsatisfiable => Some(range_not_satisfiable_response(
+            url,
+            &view.meta.headers,
+            complete_length,
+            age,
+            true,
+        )),
+        ByteRangeResolution::Satisfiable(ranges) => {
+            let mut parts = Vec::with_capacity(ranges.len());
+            for range in &ranges {
+                parts.push(view.slice(*range)?);
+            }
+            Some(build_range_response(
+                url,
+                &view.meta.headers,
+                complete_length,
+                &ranges,
+                parts,
+                age,
+                true,
+            ))
+        }
+        ByteRangeResolution::UnsupportedUnit => None,
+    }
+}
+
+fn combined_request_cache_control(headers: &Headers) -> Option<String> {
+    let values: Vec<&str> = headers
+        .get_all("cache-control")
+        .into_iter()
+        .filter_map(crate::headers::HeaderValue::as_str)
+        .collect();
+    if values.is_empty() {
+        None
+    } else {
+        Some(values.join(", "))
+    }
+}
+
+fn is_multipart_byteranges(headers: &Headers) -> bool {
+    headers
+        .get("content-type")
+        .and_then(crate::headers::HeaderValue::as_str)
+        .and_then(crate::mime::MimeType::parse)
+        .is_some_and(|mime| {
+            mime.type_name == "multipart"
+                && matches!(mime.subtype.as_str(), "byteranges" | "x-byteranges")
+        })
 }
 
 /// Fields HTTP/2 forbids on the wire because they are connection-specific.
@@ -699,21 +1041,30 @@ impl HttpClient {
             target.push_str(query);
         }
 
-        // 3. Cache lookup (GET/HEAD only).
+        // 3. Cache lookup (GET/HEAD only), including stored partial content for
+        // Range requests (RFC 9111 §3.3/§4).
         let now = now_unix();
+        let uri = url.serialize(true);
+        let requested_range = parse_request_range(request);
         let mut cached_for_revalidation: Option<CacheEntry> = None;
         if matches!(request.method.as_str(), "GET" | "HEAD") {
             let (decision, entry) = self.cache.lookup(
                 &request.partition,
                 &request.method,
-                &url.serialize(true),
+                &uri,
                 &request.headers,
                 now,
             );
             match decision {
                 CacheDecision::Fresh => {
                     if let Some(entry) = entry {
-                        return Ok(cached_response(&url.serialize(true), entry, now));
+                        return Ok(cached_entry_response(
+                            &uri,
+                            entry,
+                            &requested_range,
+                            now,
+                            true,
+                        ));
                     }
                 }
                 // This synchronous client cannot overlap a background refresh
@@ -724,6 +1075,24 @@ impl HttpClient {
                 }
                 CacheDecision::Miss | CacheDecision::Uncacheable => {}
             }
+            // RFC 9111 §3.3: incomplete (206) content may answer only a partial
+            // request whose range lies wholly inside the stored ranges.
+            if cached_for_revalidation.is_none() && request.method == "GET" {
+                let (pdecision, partial) = self.cache.partial_lookup(
+                    &request.partition,
+                    "GET",
+                    &uri,
+                    &request.headers,
+                    now,
+                );
+                if pdecision == CacheDecision::Fresh
+                    && let Some(view) = partial
+                    && let Some(response) =
+                        cached_partial_range_response(&uri, &view, &requested_range, now)
+                {
+                    return Ok(response);
+                }
+            }
         }
 
         // 4. Attach cookies + UA. RFC 9111 §4.3.1: add stored validators to
@@ -731,8 +1100,22 @@ impl HttpClient {
         let secure = scheme == "https";
         let cookie_headers = self.attach_cookies(request, &host, &target, secure);
         let mut network_request = request.clone();
+        let mut suppressed_range_for_revalidation = false;
         if let Some(entry) = &cached_for_revalidation {
+            if matches!(&requested_range, RequestedRange::Bytes(_)) {
+                // Revalidate the complete stored representation without
+                // forwarding the subrange; a 304 then serves the range from
+                // the freshened stored body (RFC 9111 §4.3.1/§4.3.4).
+                remove_wire_header(&mut network_request.headers, "range");
+                remove_wire_header(&mut network_request.headers, "if-range");
+                suppressed_range_for_revalidation = true;
+            }
             for (name, value) in entry.revalidation_headers() {
+                if suppressed_range_for_revalidation && name == "if-modified-since" {
+                    // RFC 9111 §4.3.1: SHOULD NOT send If-Modified-Since when
+                    // validating a subrange request.
+                    continue;
+                }
                 if network_request.headers.contains(&name) {
                     continue;
                 }
@@ -758,6 +1141,7 @@ impl HttpClient {
             cookie_headers,
             deadline,
         )?;
+        let response_had_content_encoding = has_non_identity_content_encoding(&response.headers);
         decode_content_encoding(&request.method, &mut response)?;
 
         // 6. Response processing: cookies, HSTS, cache.
@@ -783,7 +1167,13 @@ impl HttpClient {
             if let Some(conn) = pooled {
                 self.pool.put(key, conn);
             }
-            return Ok(cached_response(&url.serialize(true), &updated, now));
+            return Ok(cached_entry_response(
+                &uri,
+                &updated,
+                &requested_range,
+                now,
+                true,
+            ));
         }
         // RFC 5861 §4: an error (500/502/503/504) may be answered with a stale
         // stored response while within the stale-if-error window.
@@ -794,56 +1184,21 @@ impl HttpClient {
             if let Some(conn) = pooled {
                 self.pool.put(key, conn);
             }
-            return Ok(cached_response(&url.serialize(true), stored, now));
+            return Ok(cached_entry_response(
+                &uri,
+                stored,
+                &requested_range,
+                now,
+                true,
+            ));
         }
-        let request_cc_combined: Option<String> = {
-            let vals: Vec<&str> = request
-                .headers
-                .get_all("cache-control")
-                .into_iter()
-                .filter_map(|v| v.as_str())
-                .collect();
-            if vals.is_empty() {
-                None
-            } else {
-                Some(vals.join(", "))
-            }
-        };
-        if is_storable(
-            &request.method,
-            response.status,
-            request_cc_combined.as_deref(),
-            &response.headers,
-        ) {
-            let lifetime = freshness_lifetime(&response.headers, response.status, now);
-            if lifetime > 0 {
-                // RFC 9111 §4.1: the secondary cache key is the request's values
-                // for the response's Vary-named headers — never an empty stub, or
-                // variants collapse onto each other and the wrong representation
-                // is served.
-                let vary_key =
-                    crate::cache::HttpCache::vary_key_for(&response.headers, &request.headers);
-                self.cache.store(
-                    &request.partition,
-                    CacheEntry {
-                        status: response.status,
-                        headers: response.headers.clone(),
-                        body: response.body.clone(),
-                        stored_at_unix: now,
-                        freshness_lifetime_secs: lifetime,
-                        method: request.method.clone(),
-                        uri: url.serialize(true),
-                        vary_key,
-                        date_unix: response
-                            .headers
-                            .get("date")
-                            .and_then(|v| v.as_str())
-                            .and_then(crate::cache::parse_http_date),
-                        age_secs: crate::cache::age_value(&response.headers),
-                    },
-                );
-            }
-        }
+        self.store_response_if_cacheable(
+            request,
+            &uri,
+            &response,
+            now,
+            response_had_content_encoding,
+        );
         // RFC 9111 §4.4: a non-error response to an unsafe method invalidates the
         // target URI (and Location/Content-Location when same-origin — simplified
         // here to the target, which is the mandatory half).
@@ -852,16 +1207,211 @@ impl HttpClient {
             "GET" | "HEAD" | "OPTIONS" | "TRACE"
         ) && response.status < 400
         {
-            self.cache
-                .invalidate(&request.partition, &url.serialize(true));
+            self.cache.invalidate(&request.partition, &uri);
         }
-        response.url = url.serialize(true);
+        if suppressed_range_for_revalidation
+            && response.status == 200
+            && let RequestedRange::Bytes(range_request) = &requested_range
+            && let Ok(complete_length) = u64::try_from(response.body.len())
+        {
+            // We suppressed Range to revalidate a stale complete entry and the
+            // origin sent a new full representation; satisfy the caller's Range
+            // from it (RFC 9111 §4 / RFC 9110 §14).
+            match resolve_byte_ranges(range_request, complete_length) {
+                ByteRangeResolution::Satisfiable(ranges) => {
+                    let parts: Option<Vec<Vec<u8>>> = ranges
+                        .iter()
+                        .map(|range| slice_bytes(&response.body, *range))
+                        .collect();
+                    if let Some(parts) = parts {
+                        if let Some(conn) = pooled {
+                            self.pool.put(key, conn);
+                        }
+                        return Ok(build_range_response(
+                            &uri,
+                            &response.headers,
+                            complete_length,
+                            &ranges,
+                            parts,
+                            None,
+                            false,
+                        ));
+                    }
+                }
+                ByteRangeResolution::Unsatisfiable => {
+                    if let Some(conn) = pooled {
+                        self.pool.put(key, conn);
+                    }
+                    return Ok(range_not_satisfiable_response(
+                        &uri,
+                        &response.headers,
+                        complete_length,
+                        None,
+                        false,
+                    ));
+                }
+                ByteRangeResolution::UnsupportedUnit => {}
+            }
+        }
+        response.url = uri;
         response.protocol = protocol;
         response.from_cache = false;
         if let Some(conn) = pooled {
             self.pool.put(key, conn);
         }
         Ok(response)
+    }
+
+    /// Stores a received response into the partitioned cache when RFC 9111
+    /// storage rules allow it. 206 responses go through partial storage and
+    /// combining; complete responses use the ordinary complete-entry path.
+    fn store_response_if_cacheable(
+        &mut self,
+        request: &FetchRequest,
+        uri: &str,
+        response: &FetchResponse,
+        received_at: u64,
+        response_had_content_encoding: bool,
+    ) {
+        let request_cc = combined_request_cache_control(&request.headers);
+        let vary_key = crate::cache::HttpCache::vary_key_for(&response.headers, &request.headers);
+        if response.status == 206 {
+            if response_had_content_encoding
+                || !partial_response_store_allowed(
+                    &request.method,
+                    206,
+                    request_cc.as_deref(),
+                    &response.headers,
+                )
+            {
+                return;
+            }
+            if is_multipart_byteranges(&response.headers) {
+                let Some(content_type) = response
+                    .headers
+                    .get("content-type")
+                    .and_then(crate::headers::HeaderValue::as_str)
+                else {
+                    return;
+                };
+                let Some(parts) = parse_multipart_byteranges(content_type, &response.body) else {
+                    return;
+                };
+                let Some(first) = parts.first() else {
+                    return;
+                };
+                let Some(complete_length) = first.complete_length else {
+                    return;
+                };
+                if parts
+                    .iter()
+                    .any(|part| part.complete_length != Some(complete_length))
+                {
+                    return;
+                }
+                let top_headers = &response.headers;
+                for part in parts {
+                    if part.complete_length.is_none()
+                        || complete_length <= part.range.last
+                        || u64::try_from(part.body.len()).ok() != Some(part.range.len())
+                    {
+                        return;
+                    }
+                    let mut headers = top_headers.clone();
+                    remove_wire_header(&mut headers, "content-range");
+                    remove_wire_header(&mut headers, "content-length");
+                    remove_wire_header(&mut headers, "content-type");
+                    if let Some(part_type) = &part.content_type {
+                        set_wire_header(&mut headers, "content-type", part_type);
+                    }
+                    set_wire_header(
+                        &mut headers,
+                        "content-range",
+                        &format_content_range(part.range, complete_length),
+                    );
+                    let lifetime = freshness_lifetime(&headers, 206, received_at);
+                    let entry = CacheEntry {
+                        status: 206,
+                        headers,
+                        body: part.body,
+                        stored_at_unix: received_at,
+                        freshness_lifetime_secs: lifetime,
+                        method: "GET".to_owned(),
+                        uri: uri.to_owned(),
+                        vary_key: vary_key.clone(),
+                        date_unix: response
+                            .headers
+                            .get("date")
+                            .and_then(|v| v.as_str())
+                            .and_then(crate::cache::parse_http_date),
+                        age_secs: crate::cache::age_value(&response.headers),
+                    };
+                    let _ = self.cache.store_partial(&request.partition, entry);
+                }
+                return;
+            }
+            if !is_partial_storable(
+                &request.method,
+                206,
+                request_cc.as_deref(),
+                &response.headers,
+            ) {
+                return;
+            }
+            let lifetime = freshness_lifetime(&response.headers, 206, received_at);
+            let entry = CacheEntry {
+                status: 206,
+                headers: response.headers.clone(),
+                body: response.body.clone(),
+                stored_at_unix: received_at,
+                freshness_lifetime_secs: lifetime,
+                method: "GET".to_owned(),
+                uri: uri.to_owned(),
+                vary_key,
+                date_unix: response
+                    .headers
+                    .get("date")
+                    .and_then(|v| v.as_str())
+                    .and_then(crate::cache::parse_http_date),
+                age_secs: crate::cache::age_value(&response.headers),
+            };
+            let _ = self.cache.store_partial(&request.partition, entry);
+            return;
+        }
+        if !is_storable(
+            &request.method,
+            response.status,
+            request_cc.as_deref(),
+            &response.headers,
+        ) {
+            return;
+        }
+        let lifetime = freshness_lifetime(&response.headers, response.status, received_at);
+        if lifetime == 0 {
+            return;
+        }
+        // RFC 9111 §4.1: the secondary cache key is the request's values for the
+        // response's Vary-named headers — never an empty stub, or variants
+        // collapse onto each other and the wrong representation is served.
+        self.cache.store(
+            &request.partition,
+            CacheEntry {
+                status: response.status,
+                headers: response.headers.clone(),
+                body: response.body.clone(),
+                stored_at_unix: received_at,
+                freshness_lifetime_secs: lifetime,
+                method: request.method.clone(),
+                uri: uri.to_owned(),
+                vary_key,
+                date_unix: response
+                    .headers
+                    .get("date")
+                    .and_then(|v| v.as_str())
+                    .and_then(crate::cache::parse_http_date),
+                age_secs: crate::cache::age_value(&response.headers),
+            },
+        );
     }
 
     fn attach_cookies(
@@ -2781,6 +3331,359 @@ mod fetch_client_tests {
         assert_eq!(second.body, b"good-body");
         assert!(second.from_cache);
         assert!(second.headers.contains("age"));
+        assert_eq!(server.request_count(), 2);
+        Ok(())
+    }
+
+    fn range_request(url: &str, range: &str) -> TestResult<FetchRequest> {
+        let mut request = FetchRequest::get(url, partition()?);
+        request.headers.append_str("range", range)?;
+        Ok(request)
+    }
+
+    #[test]
+    fn serves_byte_ranges_from_cached_complete_response() -> TestResult<()> {
+        let server = ScriptedServer::start(vec![
+            ScriptedResponse::ok(b"0123456789".to_vec())
+                .header("cache-control", "max-age=300")
+                .header("content-type", "text/plain"),
+        ])?;
+        let mut http = client()?;
+        let url = server.url("/range-complete");
+        let first = http.fetch(&FetchRequest::get(&url, partition()?))?;
+        assert_eq!(first.status, 200);
+        assert_eq!(first.body, b"0123456789");
+
+        let single = http.fetch(&range_request(&url, "bytes=2-5")?)?;
+        assert_eq!(single.status, 206);
+        assert_eq!(single.body, b"2345");
+        assert!(single.from_cache);
+        assert_eq!(
+            single.headers.get("content-range").and_then(|v| v.as_str()),
+            Some("bytes 2-5/10")
+        );
+        assert_eq!(
+            single
+                .headers
+                .get("content-length")
+                .and_then(|v| v.as_str()),
+            Some("4")
+        );
+        assert!(single.headers.contains("age"));
+
+        let suffix = http.fetch(&range_request(&url, "bytes=-3")?)?;
+        assert_eq!(suffix.status, 206);
+        assert_eq!(suffix.body, b"789");
+        assert_eq!(
+            suffix.headers.get("content-range").and_then(|v| v.as_str()),
+            Some("bytes 7-9/10")
+        );
+
+        let open = http.fetch(&range_request(&url, "bytes=8-")?)?;
+        assert_eq!(open.status, 206);
+        assert_eq!(open.body, b"89");
+        assert_eq!(
+            open.headers.get("content-range").and_then(|v| v.as_str()),
+            Some("bytes 8-9/10")
+        );
+
+        let unsatisfiable = http.fetch(&range_request(&url, "bytes=50-60")?)?;
+        assert_eq!(unsatisfiable.status, 416);
+        assert_eq!(unsatisfiable.body, Vec::<u8>::new());
+        assert!(unsatisfiable.from_cache);
+        assert_eq!(
+            unsatisfiable
+                .headers
+                .get("content-range")
+                .and_then(|v| v.as_str()),
+            Some("bytes */10")
+        );
+        assert_eq!(
+            unsatisfiable
+                .headers
+                .get("content-length")
+                .and_then(|v| v.as_str()),
+            Some("0")
+        );
+
+        // Unsupported units and malformed specs are ignored, serving the cached 200.
+        for ignored in ["items=0-1", "bytes=5-1", "bytes=a-b"] {
+            let response = http.fetch(&range_request(&url, ignored)?)?;
+            assert_eq!(response.status, 200, "{ignored}");
+            assert_eq!(response.body, b"0123456789", "{ignored}");
+            assert!(response.from_cache);
+            assert!(response.headers.get("content-range").is_none());
+        }
+
+        let multipart = http.fetch(&range_request(&url, "bytes=0-1, 8-9")?)?;
+        assert_eq!(multipart.status, 206);
+        assert!(multipart.from_cache);
+        assert!(multipart.headers.get("content-range").is_none());
+        let content_type = multipart
+            .headers
+            .get("content-type")
+            .and_then(|v| v.as_str())
+            .ok_or("missing multipart content-type")?;
+        assert!(content_type.starts_with("multipart/byteranges; boundary="));
+        let parts = crate::range::parse_multipart_byteranges(content_type, &multipart.body)
+            .ok_or("multipart body parses")?;
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].range.first, 0);
+        assert_eq!(parts[0].range.last, 1);
+        assert_eq!(parts[0].complete_length, Some(10));
+        assert_eq!(parts[0].body, b"01");
+        assert_eq!(parts[1].range.first, 8);
+        assert_eq!(parts[1].range.last, 9);
+        assert_eq!(parts[1].body, b"89");
+        assert_eq!(server.request_count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn combines_two_partial_range_fetches_into_complete_cache_entry() -> TestResult<()> {
+        let server = ScriptedServer::start(vec![
+            ScriptedResponse::with_status(206, b"Hello".to_vec())
+                .header("cache-control", "max-age=300")
+                .header("etag", "\"v1\"")
+                .header("content-range", "bytes 0-4/10")
+                .header("content-type", "text/plain"),
+            ScriptedResponse::with_status(206, b"World".to_vec())
+                .header("cache-control", "max-age=300")
+                .header("etag", "\"v1\"")
+                .header("content-range", "bytes 5-9/10")
+                .header("content-type", "text/plain"),
+        ])?;
+        let mut http = client()?;
+        let url = server.url("/combine");
+        let first = http.fetch(&range_request(&url, "bytes=0-4")?)?;
+        assert_eq!(first.status, 206);
+        assert_eq!(first.body, b"Hello");
+        assert!(!first.from_cache);
+        // A Range request defaults to identity so offsets match bytes we store.
+        let recorded = server.requests();
+        assert_eq!(recorded[0].header("accept-encoding"), Some("identity"));
+        assert_eq!(http.cache.partial_count(), 1);
+        // The incomplete response must not satisfy a full GET lookup.
+        let full_headers = super::Headers::new();
+        assert_eq!(
+            http.cache
+                .lookup(
+                    &partition()?,
+                    "GET",
+                    &url,
+                    &full_headers,
+                    crate::cache::now_unix()
+                )
+                .0,
+            super::CacheDecision::Miss
+        );
+
+        let second = http.fetch(&range_request(&url, "bytes=5-9")?)?;
+        assert_eq!(second.status, 206);
+        assert_eq!(second.body, b"World");
+        assert_eq!(server.request_count(), 2);
+        assert_eq!(http.cache.partial_count(), 0);
+        let (decision, stored) = http.cache.lookup(
+            &partition()?,
+            "GET",
+            &url,
+            &full_headers,
+            crate::cache::now_unix(),
+        );
+        assert_eq!(decision, super::CacheDecision::Fresh);
+        assert_eq!(
+            stored.map(|e| e.body.as_slice()),
+            Some(b"HelloWorld".as_slice())
+        );
+
+        let full = http.fetch(&FetchRequest::get(&url, partition()?))?;
+        assert_eq!(full.status, 200);
+        assert_eq!(full.body, b"HelloWorld");
+        assert!(full.from_cache);
+        assert_eq!(server.request_count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn cached_partial_serves_covered_range_but_never_full_get() -> TestResult<()> {
+        let server = ScriptedServer::start(vec![
+            ScriptedResponse::with_status(206, b"Hello".to_vec())
+                .header("cache-control", "max-age=300")
+                .header("etag", "\"v1\"")
+                .header("content-range", "bytes 0-4/10"),
+            ScriptedResponse::ok(b"FullBody!!".to_vec())
+                .header("cache-control", "max-age=300")
+                .header("content-type", "text/plain"),
+        ])?;
+        let mut http = client()?;
+        let url = server.url("/partial-serve");
+        let first = http.fetch(&range_request(&url, "bytes=0-4")?)?;
+        assert_eq!(first.status, 206);
+
+        let covered = http.fetch(&range_request(&url, "bytes=2-4")?)?;
+        assert_eq!(covered.status, 206);
+        assert_eq!(covered.body, b"llo");
+        assert!(covered.from_cache);
+        assert_eq!(
+            covered
+                .headers
+                .get("content-range")
+                .and_then(|v| v.as_str()),
+            Some("bytes 2-4/10")
+        );
+        assert_eq!(server.request_count(), 1);
+
+        // A full GET must go to the network, not replay the partial as complete.
+        let full = http.fetch(&FetchRequest::get(&url, partition()?))?;
+        assert_eq!(full.status, 200);
+        assert_eq!(full.body, b"FullBody!!");
+        assert!(!full.from_cache);
+        assert_eq!(server.request_count(), 2);
+
+        // The complete entry now serves ranges locally as well.
+        let after = http.fetch(&range_request(&url, "bytes=3-5")?)?;
+        assert_eq!(after.status, 206);
+        assert_eq!(after.body, b"lBo");
+        assert!(after.from_cache);
+        assert_eq!(server.request_count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn stores_multipart_206_parts_and_combines_them_to_complete() -> TestResult<()> {
+        let body = crate::range::serialize_multipart_byteranges(
+            "b",
+            10,
+            &[
+                crate::range::ByteRangePart {
+                    range: crate::range::ByteRange::new(0, 4).ok_or("range")?,
+                    content_type: Some("text/plain"),
+                    body: b"Hello",
+                },
+                crate::range::ByteRangePart {
+                    range: crate::range::ByteRange::new(5, 9).ok_or("range")?,
+                    content_type: Some("text/plain"),
+                    body: b"World",
+                },
+            ],
+        );
+        let server = ScriptedServer::start(vec![
+            ScriptedResponse::with_status(206, body)
+                .header("cache-control", "max-age=300")
+                .header("etag", "\"v1\"")
+                .header("content-type", "multipart/byteranges; boundary=b"),
+        ])?;
+        let mut http = client()?;
+        let url = server.url("/multipart");
+        let first = http.fetch(&range_request(&url, "bytes=0-4,5-9")?)?;
+        assert_eq!(first.status, 206);
+        assert!(first.headers.get("content-range").is_none());
+        assert_eq!(http.cache.partial_count(), 0);
+
+        let full = http.fetch(&FetchRequest::get(&url, partition()?))?;
+        assert_eq!(full.status, 200);
+        assert_eq!(full.body, b"HelloWorld");
+        assert!(full.from_cache);
+        assert_eq!(
+            full.headers.get("content-type").and_then(|v| v.as_str()),
+            Some("text/plain")
+        );
+        assert_eq!(server.request_count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn revalidation_with_range_304_serves_range_from_freshened_entry() -> TestResult<()> {
+        let server = ScriptedServer::start(vec![
+            ScriptedResponse::ok(b"0123456789".to_vec())
+                .header("cache-control", "max-age=60")
+                .header("etag", "\"v1\"")
+                .header("age", "120"),
+            ScriptedResponse::with_status(304, Vec::new())
+                .header("cache-control", "max-age=300")
+                .header("etag", "\"v1\""),
+        ])?;
+        let mut http = client()?;
+        let url = server.url("/reval-range");
+        let _ = http.fetch(&FetchRequest::get(&url, partition()?))?;
+        let ranged = http.fetch(&range_request(&url, "bytes=2-4")?)?;
+        assert_eq!(ranged.status, 206);
+        assert_eq!(ranged.body, b"234");
+        assert_eq!(
+            ranged.headers.get("content-range").and_then(|v| v.as_str()),
+            Some("bytes 2-4/10")
+        );
+        assert!(ranged.from_cache);
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].header("if-none-match"), Some("\"v1\""));
+        assert_eq!(
+            requests[1].header("range"),
+            None,
+            "subrange validation must not forward Range"
+        );
+        // The freshened entry now answers ranges without contacting origin.
+        let cached = http.fetch(&range_request(&url, "bytes=0-1")?)?;
+        assert_eq!(cached.status, 206);
+        assert_eq!(cached.body, b"01");
+        assert_eq!(server.request_count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn revalidation_with_range_200_slices_the_new_representation() -> TestResult<()> {
+        let server = ScriptedServer::start(vec![
+            ScriptedResponse::ok(b"0123456789".to_vec())
+                .header("cache-control", "max-age=60")
+                .header("etag", "\"v1\"")
+                .header("age", "120"),
+            ScriptedResponse::ok(b"abcdefghij".to_vec())
+                .header("cache-control", "max-age=300")
+                .header("etag", "\"v2\""),
+        ])?;
+        let mut http = client()?;
+        let url = server.url("/reval-range-200");
+        let _ = http.fetch(&FetchRequest::get(&url, partition()?))?;
+        let ranged = http.fetch(&range_request(&url, "bytes=1-3")?)?;
+        assert_eq!(ranged.status, 206);
+        assert_eq!(ranged.body, b"bcd");
+        assert!(!ranged.from_cache);
+        assert_eq!(
+            ranged.headers.get("content-range").and_then(|v| v.as_str()),
+            Some("bytes 1-3/10")
+        );
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].header("if-none-match"), Some("\"v1\""));
+        assert_eq!(requests[1].header("range"), None);
+
+        let full = http.fetch(&FetchRequest::get(&url, partition()?))?;
+        assert_eq!(full.status, 200);
+        assert_eq!(full.body, b"abcdefghij");
+        assert!(full.from_cache);
+        assert_eq!(server.request_count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn partial_with_unknown_length_is_not_cached_or_replayed() -> TestResult<()> {
+        let server = ScriptedServer::start(vec![
+            ScriptedResponse::with_status(206, b"Hello".to_vec())
+                .header("cache-control", "max-age=300")
+                .header("etag", "\"v1\"")
+                .header("content-range", "bytes 0-4/*"),
+            ScriptedResponse::ok(b"0123456789".to_vec()).header("cache-control", "max-age=300"),
+        ])?;
+        let mut http = client()?;
+        let url = server.url("/unknown-length");
+        let first = http.fetch(&range_request(&url, "bytes=0-4")?)?;
+        assert_eq!(first.status, 206);
+        assert_eq!(first.body, b"Hello");
+        assert!(http.cache.is_empty());
+        let full = http.fetch(&FetchRequest::get(&url, partition()?))?;
+        assert_eq!(full.status, 200);
+        assert_eq!(full.body, b"0123456789");
+        assert!(!full.from_cache);
         assert_eq!(server.request_count(), 2);
         Ok(())
     }

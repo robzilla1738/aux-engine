@@ -200,6 +200,53 @@ fn unquote_hsts_value(raw: &str) -> Option<String> {
     }
 }
 
+/// Whether `host` is an IPv4 address or bracketed IP-literal.
+///
+/// Spec: RFC 6797 §8.3 step 3 and §8.1.1 — HSTS never applies to IP-literal
+/// or IPv4address host substrings.
+fn is_ip_literal_host(host: &str) -> bool {
+    let unbracketed = host
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(host);
+    unbracketed.parse::<std::net::IpAddr>().is_ok()
+}
+
+/// Canonicalizes a host for HSTS storage/matching per RFC 6797 §10:
+/// IDNA label conversion (UTS #46/IDNA via the shared URL implementation),
+/// lowercase ASCII, and removal of a single root-dot (`example.com.` is the
+/// same domain name as `example.com` for label matching). Returns `None` for
+/// IP literals or syntactically invalid domain names.
+fn canonical_hsts_host(host: &str) -> Option<String> {
+    if host.is_empty() || is_ip_literal_host(host) {
+        return None;
+    }
+    let without_root = host.strip_suffix('.').unwrap_or(host);
+    if without_root.is_empty() || without_root.ends_with('.') || without_root.starts_with('.') {
+        return None;
+    }
+    if without_root.split('.').any(str::is_empty) {
+        return None;
+    }
+    let ascii = ae_url::domain_to_ascii(without_root, false).ok()?;
+    if ascii.is_empty() { None } else { Some(ascii) }
+}
+
+/// Compares two canonicalized domain names label-by-label from the rightmost
+/// label. Spec: RFC 6797 §8.2.
+fn hsts_labels_match(host: &str, known: &str) -> bool {
+    let host_labels: Vec<&str> = host.split('.').collect();
+    let known_labels: Vec<&str> = known.split('.').collect();
+    if host_labels.len() < known_labels.len() {
+        return false;
+    }
+    let offset = host_labels.len() - known_labels.len();
+    host_labels[offset..]
+        .iter()
+        .zip(known_labels.iter())
+        .all(|(a, b)| a.eq_ignore_ascii_case(b))
+}
+
 impl HstsStore {
     /// Parses `Strict-Transport-Security` per RFC 6797 §6.1 and records it.
     ///
@@ -258,8 +305,16 @@ impl HstsStore {
             }
         }
         let max_age = max_age.ok_or(HstsError)?;
-        let host = host.to_ascii_lowercase();
-        self.entries.retain(|e| e.host != host);
+        // RFC 6797 §8.1.1: a host matching IP-literal/IPv4address productions
+        // MUST NOT be noted as a Known HSTS Host.
+        if is_ip_literal_host(host) {
+            return Ok(());
+        }
+        let host = canonical_hsts_host(host).ok_or(HstsError)?;
+        // RFC 6797 §8.1.1: evict expired Known HSTS Hosts; an update replaces
+        // the exact host's policy (superdomains are untouched).
+        self.entries
+            .retain(|e| e.expires_unix > now_unix && e.host != host);
         if max_age > 0 {
             self.entries.push(HstsEntry {
                 host,
@@ -271,14 +326,22 @@ impl HstsStore {
     }
 
     /// Whether HSTS requires HTTP→HTTPS upgrade for `host` at `now_unix`.
-    /// Spec: RFC 6797 §8.3 — known HSTS host matching incl. superdomain rules.
+    /// Spec: RFC 6797 §8.3 — IP-literal hosts never match; domain names are
+    /// IDNA-canonicalized and matched label-by-label (§8.2/§10) including
+    /// superdomain `includeSubDomains` rules and trailing root-dot equivalence.
     #[must_use]
     pub fn is_hsts_host(&self, host: &str, now_unix: u64) -> bool {
-        let host = host.to_ascii_lowercase();
+        let Some(host) = canonical_hsts_host(host) else {
+            return false;
+        };
         self.entries.iter().any(|e| {
-            e.expires_unix > now_unix
-                && (e.host == host
-                    || (e.include_subdomains && host.ends_with(&format!(".{}", e.host))))
+            if e.expires_unix <= now_unix {
+                return false;
+            }
+            let known_labels = e.host.split('.').count();
+            let host_labels = host.split('.').count();
+            let congruent = host_labels == known_labels;
+            (congruent || e.include_subdomains) && hsts_labels_match(&host, &e.host)
         })
     }
 
@@ -1768,6 +1831,50 @@ mod tests {
         assert!(!is_cors_safelisted_header("Range", "bytes=0-1,3-4"));
         assert!(!is_cors_safelisted_header("Range", "bytes=5-1"));
         assert!(!is_cors_safelisted_header("X-Other", "1"));
+    }
+
+    #[test]
+    fn hsts_canonicalizes_idna_trailing_dot_and_rejects_ip_literals() -> Result<(), HstsError> {
+        let mut hsts = HstsStore::default();
+        // IDNA U-label with uppercase and trailing root dot is canonicalized.
+        hsts.process_header("Bücher.Example.", "max-age=3600; includeSubDomains", 1000)?;
+        assert!(hsts.is_hsts_host("xn--bcher-kva.example", 1001));
+        assert!(hsts.is_hsts_host("SUB.xn--bcher-kva.example.", 1001));
+        assert!(hsts.is_hsts_host("bücher.example", 1001));
+        assert_eq!(
+            hsts.upgrade_url("http://bücher.example/a", 1001).as_deref(),
+            Some("https://bücher.example/a")
+        );
+        assert_eq!(
+            hsts.upgrade_url("http://xn--bcher-kva.example:80/a", 1001)
+                .as_deref(),
+            Some("https://xn--bcher-kva.example/a")
+        );
+
+        let mut hsts = HstsStore::default();
+        hsts.process_header("Example.COM", "max-age=3600", 1000)?;
+        // Trailing-dot FQDN matches the same label sequence.
+        assert!(hsts.is_hsts_host("example.com.", 1001));
+        assert!(!hsts.is_hsts_host("sub.example.com.", 1001));
+        assert_eq!(
+            hsts.upgrade_url("http://example.com./x", 1001).as_deref(),
+            Some("https://example.com./x")
+        );
+
+        // IPv4 and IPv6 literals are never noted and never match (§8.1.1/§8.3).
+        let mut hsts = HstsStore::default();
+        hsts.process_header("127.0.0.1", "max-age=3600", 1000)?;
+        hsts.process_header("[::1]", "max-age=3600", 1000)?;
+        assert!(!hsts.is_hsts_host("127.0.0.1", 1001));
+        assert!(!hsts.is_hsts_host("[::1]", 1001));
+        assert_eq!(hsts.upgrade_url("http://127.0.0.1/x", 1001), None);
+        assert_eq!(hsts.upgrade_url("http://[::1]/x", 1001), None);
+        // Invalid domain names are rejected, not stored as opaque strings.
+        assert!(
+            hsts.process_header("bad..host", "max-age=3600", 1000)
+                .is_err()
+        );
+        Ok(())
     }
 
     #[test]

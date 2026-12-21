@@ -120,6 +120,7 @@ use ae_raster::{
     RasterError,
 };
 use ae_render_tree::{RenderTree, ScopedBuildOptions, StyleMap};
+use ae_runtime::ScriptTier;
 use ae_runtime::dom::layout_tree::{LayoutArena, LayoutTreeError};
 use ae_runtime::dom::stylesheets::{
     NoLoader, collect_stylesheets, collect_stylesheets_with_overrides,
@@ -245,6 +246,11 @@ pub struct RenderOptions {
     pub device_scale: f64,
     /// Run a non-destructive interaction probe (scroll, focus, click, links, forms) after layout/render.
     pub probe_interactions: bool,
+    /// Forced page-script execution tier. Defaults to [`ScriptTier::Tier0Interpreter`]
+    /// (the interpreter reference); higher tiers run real `ae-jit` loop OSR
+    /// and guarded regions on eligible page scripts and are reflected in the
+    /// phase trace's native-script counters.
+    pub script_tier: ScriptTier,
 }
 
 impl RenderOptions {
@@ -267,6 +273,7 @@ impl RenderOptions {
             non_blocking_subresources: false,
             device_scale: 1.0,
             probe_interactions: false,
+            script_tier: ScriptTier::default(),
         }
     }
 
@@ -293,6 +300,7 @@ impl RenderOptions {
             non_blocking_subresources: false,
             device_scale: 1.0,
             probe_interactions: false,
+            script_tier: ScriptTier::default(),
         }
     }
 }
@@ -2006,6 +2014,7 @@ fn prepare_document_loop(
     depth: usize,
 ) -> Result<(ae_runtime::EventLoop, ae_runtime::ClassicScriptReport), RenderError> {
     let mut event_loop = ae_runtime::EventLoop::for_document().map_err(RenderError::Script)?;
+    event_loop.window().set_script_tier(base.script_tier);
     event_loop
         .window()
         .install_dom_with_view(view.clone())
@@ -2231,6 +2240,7 @@ fn prepare_xhtml_document_loop(
 ) -> Result<(ae_runtime::EventLoop, ae_runtime::ClassicScriptReport), RenderError> {
     let document = Document::new().map_err(RenderError::Html)?;
     let mut event_loop = ae_runtime::EventLoop::for_document().map_err(RenderError::Script)?;
+    event_loop.window().set_script_tier(base.script_tier);
     event_loop
         .window()
         .install_xml_document_with_view(document, "application/xhtml+xml", view.clone())

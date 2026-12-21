@@ -12,6 +12,7 @@ ae-codec = { workspace = true }
 ae-css = { workspace = true }
 ae-dom = { workspace = true }
 ae-gc = { workspace = true }
+ae-jit = { workspace = true }
 ae-js-vm = { workspace = true }
 ae-layout = { workspace = true }
 ae-render-tree = { workspace = true }

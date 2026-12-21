@@ -27,7 +27,7 @@ use std::fmt;
 use ae_codegen::{PeakStats, SmtProof};
 use ae_js_bytecode::{Op, Program};
 use ae_js_vm::Realm;
-use ae_js_vm::jit::{Guard, Tier1Executor, Tier1Options, Tier1Region};
+use ae_js_vm::jit::{Engine, Guard, Tier1Executor, Tier1Options, Tier1Region};
 
 use crate::{BaselineError, Leaf, region};
 
@@ -222,7 +222,7 @@ impl Tier3Program {
         options: Tier1Options,
     ) -> Result<ae_js_vm::jit::Tier1Execution, BaselineError> {
         realm
-            .eval_tier1(source, &self.plan, crate::install(self.code), options)
+            .eval_tier1(source, &self.plan, crate::install(&self.code), options)
             .map_err(BaselineError::Interpreter)
     }
 
@@ -235,13 +235,17 @@ impl Tier3Program {
         source: &str,
         options: Tier1Options,
     ) -> ae_js_vm::jit::Tier1Execution<Result<ae_js_vm::EvalOutcome, ae_js_vm::VmError>> {
-        realm.eval_tier1_report(source, &self.plan, crate::install(self.code), options)
+        realm.eval_tier1_report(source, &self.plan, crate::install(&self.code), options)
     }
 }
 
 impl Tier1Executor for Tier3Program {
     fn execute(&mut self, args: &[u64]) -> Result<u64, String> {
         ae_codegen::execute(&self.code, args).map_err(|error| error.to_string())
+    }
+
+    fn engine(&self) -> Engine {
+        Engine::Machine
     }
 }
 
@@ -380,7 +384,7 @@ pub fn eval_tier3_programs_report(
 ) -> ae_js_vm::jit::Tier1Execution<Result<ae_js_vm::EvalOutcome, ae_js_vm::VmError>> {
     let installed = programs
         .into_iter()
-        .map(|program| (program.plan, crate::install(program.code)))
+        .map(|program| (program.plan, crate::install(&program.code)))
         .collect();
     realm.eval_tier1_regions_report(source, installed, options)
 }

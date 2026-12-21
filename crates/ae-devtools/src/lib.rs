@@ -105,6 +105,8 @@ pub struct Session {
     next_bidi_id: u64,
     bidi_history: Vec<String>,
     bidi_history_index: usize,
+    /// Forced JavaScript execution tier for this session's realm.
+    script_tier: ae_jit::ScriptTier,
 }
 
 /// One runtime node as CDP `DOM.getDocument` needs it.
@@ -258,11 +260,15 @@ impl Session {
     /// # Errors
     /// The heap configuration was invalid or the realm could not be constructed.
     pub fn with_gc_config(snapshot: Snapshot, config: GcConfig) -> Result<Self, SessionError> {
-        let realm = Realm::with_config(config).map_err(SessionError::Realm)?;
+        let tier = ae_jit::ScriptTier::default();
+        let mut realm = Realm::with_config(config).map_err(SessionError::Realm)?;
+        ae_jit::configure_script_tier(&mut realm, tier);
+        ae_base::phase_trace::record_script_tier(tier.label());
         let context_id = "aux-context-1".to_owned();
         Ok(Self {
             snapshot,
             realm,
+            script_tier: tier,
             document: None,
             events: Rc::new(RefCell::new(Vec::new())),
             bidi_events: Vec::new(),
@@ -385,7 +391,23 @@ impl Session {
     /// Returns [`SessionError`] for a syntax error, a thrown exception, or a
     /// host failure.
     pub fn run_script(&mut self, source: &str) -> Result<EvalOutcome, SessionError> {
-        self.realm.eval(source).map_err(SessionError::Realm)
+        ae_base::phase_trace::record_script_tier(self.script_tier.label());
+        ae_jit::eval_script(&mut self.realm, source, self.script_tier).map_err(SessionError::Realm)
+    }
+
+    /// Forced JavaScript execution tier for this session.
+    #[must_use]
+    pub const fn script_tier(&self) -> ae_jit::ScriptTier {
+        self.script_tier
+    }
+
+    /// Forces the JavaScript execution tier for later evaluations in this
+    /// session's realm. Tier 0 is the bytecode interpreter reference; higher
+    /// tiers install the real `ae-jit` loop compiler and guarded regions.
+    pub fn set_script_tier(&mut self, tier: ae_jit::ScriptTier) {
+        self.script_tier = tier;
+        ae_jit::configure_script_tier(&mut self.realm, tier);
+        ae_base::phase_trace::record_script_tier(tier.label());
     }
 
     /// Sets the document base URL used by `window.location`, `document.URL`,
@@ -1962,7 +1984,8 @@ impl Session {
     }
 
     fn evaluate(&mut self, expression: &str) -> Result<ScriptValue, String> {
-        match self.realm.eval(expression) {
+        ae_base::phase_trace::record_script_tier(self.script_tier.label());
+        match ae_jit::eval_script(&mut self.realm, expression, self.script_tier) {
             Ok(outcome) => Ok(script_value(&outcome)),
             Err(error) => Err(error.to_string()),
         }
@@ -1977,8 +2000,8 @@ impl Session {
     /// # Errors
     /// Returns the interpreter error text when evaluation throws or is rejected.
     pub fn evaluate_value(&mut self, expression: &str) -> Result<String, String> {
-        self.realm
-            .eval(expression)
+        ae_base::phase_trace::record_script_tier(self.script_tier.label());
+        ae_jit::eval_script(&mut self.realm, expression, self.script_tier)
             .map(|outcome| outcome.value)
             .map_err(|error| error.to_string())
     }

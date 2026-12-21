@@ -34,6 +34,7 @@ pub use ae_devtools::{
 };
 use ae_dom::{Document, DomError};
 use ae_js_vm::{DomHost, DomHostError, HostMouseEvent};
+pub use ae_runtime::ScriptTier;
 pub use ae_runtime::dom::DocumentView;
 use ae_runtime::dom::{DocumentRef, RuntimeDomHost, dom_host_error, node_handle, node_slot};
 
@@ -183,6 +184,20 @@ impl Embed {
             module_index: 0,
             script_loader: ScriptLoaderSlot(None),
         })
+    }
+
+    /// Forced JavaScript execution tier for page scripts and evaluations in
+    /// this embedder session. Defaults to the Tier 0 interpreter reference.
+    #[must_use]
+    pub fn script_tier(&self) -> ScriptTier {
+        self.session.script_tier()
+    }
+
+    /// Forces the JavaScript execution tier for later page scripts and
+    /// evaluations. Tier 0 is the interpreter reference; higher tiers configure
+    /// the realm's real `ae-jit` loop compiler and guarded regions.
+    pub fn set_script_tier(&mut self, tier: ScriptTier) {
+        self.session.set_script_tier(tier);
     }
 
     /// Session over an empty snapshot and a fresh document. Useful for
@@ -1482,8 +1497,9 @@ fn collect_unloaded_links(
 #[cfg(test)]
 mod tests {
     use super::json::Json;
-    use super::{ABI_VERSION, Embed, EmbedError, GcConfig, evaluated_value};
+    use super::{ABI_VERSION, Embed, EmbedError, GcConfig, ScriptTier, evaluated_value};
     use ae_a11y::{Attribute, Snapshot, SnapshotNode};
+    use ae_runtime::host_can_publish_native;
 
     fn button_snapshot(label: &str) -> Result<Embed, EmbedError> {
         let nodes = vec![
@@ -2487,6 +2503,37 @@ mod tests {
                 .map_err(|e| e.to_string())?,
             "loading|complete"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn forced_script_tiers_run_real_jit_and_agree_through_embed() -> Result<(), String> {
+        let source = "function sum(n) { var i = 0, s = 0; while (i < n) { s = s + i; i = i + 1; } return s; } sum(600);";
+        let mut values = Vec::new();
+        for tier in ScriptTier::ALL {
+            let mut embed = Embed::empty().map_err(|error| error.to_string())?;
+            assert_eq!(embed.script_tier(), ScriptTier::Tier0Interpreter);
+            embed.set_script_tier(tier);
+            assert_eq!(embed.script_tier(), tier);
+            let (result, trace) = ae_base::phase_trace::collect_page(|| embed.eval_js(source));
+            let value = result.map_err(|error| error.to_string())?;
+            assert_eq!(trace.script_tier.as_deref(), Some(tier.label()));
+            values.push((tier, value));
+            if tier == ScriptTier::Tier0Interpreter || !host_can_publish_native() {
+                assert_eq!(trace.script_native_calls, 0, "{tier}");
+                assert_eq!(trace.script_native_ns, 0, "{tier}");
+            } else {
+                assert!(
+                    trace.script_native_loop_calls > 0,
+                    "{tier}: eval_js hot loop did not reach native OSR: {trace:?}"
+                );
+                assert!(trace.script_native_ns > 0, "{tier}");
+            }
+            assert!(trace.script_interpreted_steps > 0, "{tier}");
+        }
+        for (tier, value) in &values {
+            assert_eq!(value, "179700", "{tier}");
+        }
         Ok(())
     }
 }

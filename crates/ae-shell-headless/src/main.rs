@@ -16,13 +16,14 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use ae_embed::Embed;
+use ae_runtime::ScriptTier;
 use ae_shell_headless::render::{
     InteractionProbe, RenderOptions, RenderedPage, render_html, render_url,
 };
 use ae_url::Url;
 
 const USAGE: &str = "usage: ae-shell-headless <expression> | \
-                     ae-shell-headless render <file.html|http-url> <out.png> [--width <css-px>] [--height <css-px>] [--report <path.json>] [--trace <path.json>] [--builtin-fonts] [--probe-interactions] | \
+                     ae-shell-headless render <file.html|http-url> <out.png> [--width <css-px>] [--height <css-px>] [--report <path.json>] [--trace <path.json>] [--js-tier <0..3|label>] [--builtin-fonts] [--probe-interactions] | \
                      ae-shell-headless serve";
 
 fn main() -> ExitCode {
@@ -73,6 +74,7 @@ fn render_command(args: impl IntoIterator<Item = OsString>) -> Result<String, St
     let mut height = None;
     let mut report = None;
     let mut trace = None;
+    let mut script_tier = None;
     let mut system_fonts = true;
     let mut probe_interactions = false;
     let mut args = args.into_iter();
@@ -83,7 +85,10 @@ fn render_command(args: impl IntoIterator<Item = OsString>) -> Result<String, St
         let (flag, inline) = text
             .split_once('=')
             .map_or((text.as_str(), None), |(flag, value)| (flag, Some(value)));
-        if matches!(flag, "--width" | "--height" | "--report" | "--trace") {
+        if matches!(
+            flag,
+            "--width" | "--height" | "--report" | "--trace" | "--js-tier"
+        ) {
             let value = inline
                 .map(OsString::from)
                 .or_else(|| args.next())
@@ -100,6 +105,13 @@ fn render_command(args: impl IntoIterator<Item = OsString>) -> Result<String, St
             let value = value
                 .into_string()
                 .map_err(|_| "argument is not utf-8".to_owned())?;
+            if flag == "--js-tier" {
+                script_tier = Some(
+                    ScriptTier::parse(&value)
+                        .ok_or_else(|| format!("invalid --js-tier value {value}\n{USAGE}"))?,
+                );
+                continue;
+            }
             let size = parse_size(flag, &value)?;
             if flag == "--width" {
                 width = Some(size);
@@ -134,6 +146,9 @@ fn render_command(args: impl IntoIterator<Item = OsString>) -> Result<String, St
     };
     if let Some(width) = width {
         options.viewport_width = width;
+    }
+    if let Some(tier) = script_tier {
+        options.script_tier = tier;
     }
     // An explicit height requests a viewport screenshot, including blank space
     // below short documents and clipping content below the fold.
@@ -229,9 +244,21 @@ fn render_report(result: Result<&RenderedPage, &String>, elapsed_us: u128) -> St
         .as_ref()
         .map_or_else(|| "null".to_owned(), format_interaction_probe);
     let phase_trace = page.phase_trace.to_json().trim_end().to_owned();
+    let script_tier = match &page.phase_trace.script_tier {
+        Some(tier) => json_string(tier),
+        None => "null".to_owned(),
+    };
+    let script_native_pct_hundredths = page.phase_trace.script_native_pct_hundredths();
+    let script_native_pct_whole = script_native_pct_hundredths / 100;
+    let script_native_pct_frac = script_native_pct_hundredths % 100;
+    let script_native_ns = page.phase_trace.script_native_ns;
+    let script_interp_ns = page.phase_trace.script_interp_ns;
+    let script_native_calls = page.phase_trace.script_native_calls;
+    let script_interpreted_steps = page.phase_trace.script_interpreted_steps;
     format!(
         r#"{{
-  "schema":1,"elapsed_us":{elapsed_us},"width":{},"height":{},"png_bytes":{},
+  "schema":1,"elapsed_us":{elapsed_us},"script_tier":{script_tier},"script_native_pct":{script_native_pct_whole}.{script_native_pct_frac:02},"script_native_ns":{script_native_ns},"script_interp_ns":{script_interp_ns},"script_native_calls":{script_native_calls},"script_interpreted_steps":{script_interpreted_steps},
+  "width":{},"height":{},"png_bytes":{},
   "scripts_executed":{},"script_errors":{},"script_error_messages":{script_error_messages},"console_messages":{console_messages},"reftest_wait":{},
   "resource_failures":{},"resource_timeouts":{},"resource_error_messages":{resource_error_messages},
   "stylesheets":{},"inert_stylesheets":{},"resolved_elements":{},

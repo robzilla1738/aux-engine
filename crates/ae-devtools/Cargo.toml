@@ -8,7 +8,9 @@ publish.workspace = true
 
 [dependencies]
 ae-a11y = { workspace = true }
+ae-base = { workspace = true }
 ae-gc = { workspace = true }
+ae-jit = { workspace = true }
 ae-js-vm = { workspace = true }
 
 [lints]

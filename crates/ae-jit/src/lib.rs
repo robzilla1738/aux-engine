@@ -97,6 +97,7 @@ mod inline;
 mod loop_osr;
 mod region;
 mod safepoint;
+mod script_tier;
 pub mod tier3;
 
 #[cfg(test)]
@@ -107,6 +108,7 @@ pub use region::UnsupportedReason;
 pub use safepoint::{
     CompiledFrame, DeoptFrame, LiveRoot, Publication, SafepointError, SafepointTable, StackMap,
 };
+pub use script_tier::{ScriptTier, configure_script_tier, eval_script, host_can_publish_native};
 
 use ae_codegen::{
     CodegenError, CompileOptions, Function, Opcode, Value, number_remainder, random_blinding_key,
@@ -119,7 +121,7 @@ use ae_js_bytecode::{
     UN_PLUS, compile_script,
 };
 use ae_js_syntax::parse_script;
-use ae_js_vm::jit::Tier1Executor;
+use ae_js_vm::jit::{Engine, Tier1Executor};
 
 pub use ae_js_vm::jit::{
     Bailout, BailoutReason, PropertyCacheReport, PropertyCacheState, PropertySiteKind,
@@ -367,30 +369,34 @@ pub fn eval(source: &str) -> Result<Outcome, BaselineError> {
 }
 
 /// Publish on the first successful entry and reuse the immutable W^X
-/// mapping across callbacks and string words. The installed region owns
-/// the mapping, so dropping the region releases its executable page.
+/// mapping across callbacks and string words. The mapping is published when
+/// the region is installed, outside the script-execution timing window, so
+/// page telemetry measures only the native leaf call itself.
 struct InstalledLeaf {
-    code: ae_codegen::CompiledCode,
-    mapping: std::cell::OnceCell<Result<ae_codegen::PublishedLeaves, CodegenError>>,
+    leaves: Result<ae_codegen::PublishedLeaves, String>,
 }
 
-fn install(code: ae_codegen::CompiledCode) -> Box<dyn Tier1Executor> {
-    Box::new(InstalledLeaf {
-        code,
-        mapping: std::cell::OnceCell::new(),
-    })
+fn install(code: &ae_codegen::CompiledCode) -> Box<dyn Tier1Executor> {
+    let leaves = ae_codegen::PublishedLeaves::publish(std::slice::from_ref(code))
+        .map_err(|error| error.to_string());
+    Box::new(InstalledLeaf { leaves })
 }
 
 impl Tier1Executor for InstalledLeaf {
     fn execute(&mut self, args: &[u64]) -> Result<u64, String> {
-        let leaves = self
-            .mapping
-            .get_or_init(|| ae_codegen::PublishedLeaves::publish(std::slice::from_ref(&self.code)))
+        self.leaves
             .as_ref()
-            .map_err(ToString::to_string)?;
-        leaves
+            .map_err(Clone::clone)?
             .execute_first(args)
             .map_err(|error| error.to_string())
+    }
+
+    fn engine(&self) -> Engine {
+        if self.leaves.is_ok() {
+            Engine::Machine
+        } else {
+            Engine::Emulated
+        }
     }
 }
 
@@ -449,7 +455,7 @@ impl Tier1Program {
         options: Tier1Options,
     ) -> Result<Tier1Execution, BaselineError> {
         realm
-            .eval_tier1(source, &self.plan, install(self.code), options)
+            .eval_tier1(source, &self.plan, install(&self.code), options)
             .map_err(BaselineError::Interpreter)
     }
 
@@ -462,13 +468,17 @@ impl Tier1Program {
         source: &str,
         options: Tier1Options,
     ) -> ae_js_vm::jit::Tier1Execution<Result<ae_js_vm::EvalOutcome, ae_js_vm::VmError>> {
-        realm.eval_tier1_report(source, &self.plan, install(self.code), options)
+        realm.eval_tier1_report(source, &self.plan, install(&self.code), options)
     }
 }
 
 impl Tier1Executor for Tier1Program {
     fn execute(&mut self, args: &[u64]) -> Result<u64, String> {
         ae_codegen::execute(&self.code, args).map_err(|error| error.to_string())
+    }
+
+    fn engine(&self) -> Engine {
+        Engine::Machine
     }
 }
 
@@ -771,7 +781,7 @@ pub fn eval_tier1_programs_report(
 ) -> Tier1Execution<Result<EvalOutcome, VmError>> {
     let installed = programs
         .into_iter()
-        .map(|program| (program.plan, install(program.code)))
+        .map(|program| (program.plan, install(&program.code)))
         .collect();
     realm.eval_tier1_regions_report(source, installed, options)
 }

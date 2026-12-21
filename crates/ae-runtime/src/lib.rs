@@ -64,6 +64,7 @@ mod event_loop;
 mod scripts;
 mod storage;
 
+pub use ae_jit::{ScriptTier, host_can_publish_native};
 pub use ae_js_vm::{FetchHost, HostFetchRequest, HostFetchResponse, PendingLocationNavigation};
 pub use event_loop::{PumpReport, PumpTurn};
 
@@ -196,6 +197,10 @@ pub struct WindowProxy {
     animation_clock_ms: f64,
     /// Adaptive live-cell threshold for [`Self::maybe_collect_major`].
     next_major_gc_cells: usize,
+    /// Forced page-script execution tier. Tier 0 is the interpreter reference;
+    /// higher tiers configure the realm's loop compiler and evaluate page
+    /// scripts through `ae-jit`'s guarded regions.
+    script_tier: ScriptTier,
 }
 
 /// Captured `console` output for one [`WindowProxy`].
@@ -315,7 +320,10 @@ impl WindowProxy {
     /// # Errors
     /// Returns [`RuntimeError`] when the realm cannot be constructed.
     pub fn with_config(config: GcConfig) -> Result<Self, RuntimeError> {
-        let realm = Realm::with_config(config).map_err(RuntimeError::Realm)?;
+        let tier = ScriptTier::default();
+        let mut realm = Realm::with_config(config).map_err(RuntimeError::Realm)?;
+        ae_jit::configure_script_tier(&mut realm, tier);
+        ae_base::phase_trace::record_script_tier(tier.label());
         let console = ConsoleBuffer::default();
         let mut window = Self {
             realm,
@@ -333,6 +341,7 @@ impl WindowProxy {
             implicit_scripts: ClassicScriptReport::default(),
             animation_clock_ms: 0.0,
             next_major_gc_cells: MAJOR_GC_INITIAL_CELLS,
+            script_tier: tier,
         };
         // Every window captures its own console output; nothing is printed.
         window
@@ -700,6 +709,12 @@ impl WindowProxy {
 
     /// Evaluates `source` in this realm.
     ///
+    /// The selected [`ScriptTier`] controls whether page scripts run in the
+    /// Tier 0 interpreter or through `ae-jit`'s real loop OSR and guarded
+    /// regions. Tier 0 is the reference interpreter; scripting results are
+    /// identical across tiers because unsupported shapes fall back to Tier 0
+    /// and guard failures deopt with exact frame reconstruction.
+    ///
     /// Script elements the evaluation connected through the host are prepared
     /// after it returns. Inline elements run; an external source waits for a
     /// caller with a loader ([`WindowProxy::run_pending_scripts_with`]).
@@ -709,8 +724,27 @@ impl WindowProxy {
     /// dynamic-script preparation failure is reported as
     /// [`VmError::Host`] only when the evaluated source itself succeeded.
     pub fn eval(&mut self, source: &str) -> Result<EvalOutcome, VmError> {
-        let outcome = self.realm.eval(source);
+        ae_base::phase_trace::record_script_tier(self.script_tier.label());
+        let outcome = ae_jit::eval_script(&mut self.realm, source, self.script_tier);
         reconcile_script_drain(outcome, self.drain_inline_pending_scripts())
+    }
+
+    /// Forced page-script execution tier for this window.
+    #[must_use]
+    pub const fn script_tier(&self) -> ScriptTier {
+        self.script_tier
+    }
+
+    /// Forces the page-script execution tier for later script evaluations.
+    ///
+    /// Installs or clears the persistent loop-OSR compiler immediately and
+    /// records the selected tier on the active page trace. Guarded regions are
+    /// planned for each later classic script evaluation. Use [`ScriptTier`]
+    /// `Tier0Interpreter` as the interpreter reference.
+    pub fn set_script_tier(&mut self, tier: ScriptTier) {
+        self.script_tier = tier;
+        ae_jit::configure_script_tier(&mut self.realm, tier);
+        ae_base::phase_trace::record_script_tier(tier.label());
     }
 
     /// Runs every `setTimeout`/`setInterval` callback due at or before
@@ -1381,7 +1415,7 @@ mod tests {
     use ae_storage::{StorageError, WebStorageKind, WebStorageSet};
 
     use super::{
-        ANIMATION_FRAME_INTERVAL_MS, EventLoop, RuntimeError, Task, TaskSource, Turn,
+        ANIMATION_FRAME_INTERVAL_MS, EventLoop, RuntimeError, ScriptTier, Task, TaskSource, Turn,
         WebStorageError, WebStorageRuntime, WindowProxy,
     };
 
@@ -2395,6 +2429,61 @@ mod tests {
             out,
             "flex|flex|rgb(1, 2, 3)|true|false|function|true|true|true"
         );
+        Ok(())
+    }
+
+    /// Guard: the four forced page-script tiers evaluate the same deterministic
+    /// document identically. The fixture exercises a hot numeric loop (loop
+    /// OSR), a helper function called from a refused call loop (guarded function
+    /// regions), and a string operand that must deopt the helper guard and
+    /// resume in Tier 0 exactly once.
+    #[test]
+    fn forced_page_script_tiers_agree_on_deterministic_document() -> TestResult {
+        let html = r#"<!doctype html>
+            <html><body><div id="out">pending</div>
+            <script>
+              function sum(n) {
+                var i = 0;
+                var s = 0;
+                while (i < n) {
+                  s = s + i;
+                  i = i + 1;
+                }
+                return s;
+              }
+              function addOne(x) { return x + 1; }
+              var total = sum(1200);
+              var acc = 0;
+              for (var k = 0; k < 120; k = k + 1) {
+                acc = acc + addOne(k);
+              }
+              var fallback = addOne('a') + addOne(40);
+              document.getElementById('out').textContent =
+                'result=' + total + ':' + acc + ':' + fallback;
+            </script></body></html>"#;
+        let mut values = Vec::new();
+        for tier in ScriptTier::ALL {
+            let mut loop_driver = EventLoop::for_document()?;
+            assert_eq!(
+                loop_driver.window().script_tier(),
+                ScriptTier::Tier0Interpreter
+            );
+            loop_driver.window().set_script_tier(tier);
+            assert_eq!(loop_driver.window().script_tier(), tier);
+            loop_driver.window().install_dom()?;
+            loop_driver.window().set_document_html(html)?;
+            let report = loop_driver.window().run_classic_scripts()?;
+            assert_eq!(report.executed, 1, "{tier}: {report:?}");
+            assert!(report.errors.is_empty(), "{tier}: {:?}", report.errors);
+            let text = loop_driver
+                .window()
+                .eval("document.getElementById('out').textContent")?
+                .value;
+            values.push((tier, text));
+        }
+        for (tier, value) in &values {
+            assert_eq!(value, "result=719400:7260:a141", "{tier}");
+        }
         Ok(())
     }
 }

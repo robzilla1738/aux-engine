@@ -122,7 +122,6 @@ struct TabProgressiveState {
     started: Instant,
     last_spinner_tick: Instant,
     late_pending_urls: Vec<String>,
-    late_poll_deadline: Option<Instant>,
 }
 
 impl TabProgressiveState {
@@ -142,7 +141,6 @@ impl TabProgressiveState {
             started: now,
             last_spinner_tick: now,
             late_pending_urls: Vec::new(),
-            late_poll_deadline: None,
         }
     }
 
@@ -152,16 +150,10 @@ impl TabProgressiveState {
         }
         match self.phase {
             ProgressivePhase::CriticalPending | ProgressivePhase::SubresourcesPending => true,
-            ProgressivePhase::Settled => {
-                !self.late_pending_urls.is_empty()
-                    && self
-                        .late_poll_deadline
-                        .is_some_and(|deadline| Instant::now() < deadline)
-                    && self
-                        .late_pending_urls
-                        .iter()
-                        .any(|url| !cache.contains(url))
-            }
+            ProgressivePhase::Settled => self
+                .late_pending_urls
+                .iter()
+                .any(|url| !cache.contains(url)),
         }
     }
 
@@ -176,10 +168,10 @@ impl TabProgressiveState {
         if fresh.is_empty() {
             return;
         }
-        self.nav
+        let accepted = self
+            .nav
             .enqueue_missing(ProgressiveResourceKind::Other, &fresh);
-        self.late_pending_urls.extend(fresh);
-        self.late_poll_deadline = Some(Instant::now() + Duration::from_secs(8));
+        self.late_pending_urls.extend(accepted);
     }
 
     fn note_urls_ready(&mut self, resolved_urls: &[String]) {
@@ -188,9 +180,6 @@ impl TabProgressiveState {
         }
         self.late_pending_urls
             .retain(|url| !resolved_urls.iter().any(|ready| ready == url));
-        if self.late_pending_urls.is_empty() {
-            self.late_poll_deadline = None;
-        }
     }
 }
 

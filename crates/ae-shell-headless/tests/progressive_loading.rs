@@ -510,6 +510,191 @@ fn run_preloaded_scripts_and_eval(
 }
 
 #[test]
+fn deep_static_module_graph_is_preloaded_without_fallback() -> Result<(), TestError> {
+    let depth = 10usize;
+    let server = ScriptedServer::start(move |path| match path {
+        "/page" => (
+            Duration::ZERO,
+            http_reply(
+                200,
+                "text/html; charset=utf-8",
+                b"<!doctype html><script type=\"module\" src=\"/m0.js\"></script>",
+            ),
+        ),
+        other => {
+            let Ok(index) = other
+                .trim_start_matches("/m")
+                .trim_end_matches(".js")
+                .parse::<usize>()
+            else {
+                return (Duration::ZERO, http_reply(404, "text/plain", b"404"));
+            };
+            let body = if index < depth {
+                format!("import './m{}.js';", index + 1)
+            } else {
+                "export const done = true;".to_owned()
+            };
+            (
+                Duration::ZERO,
+                http_reply(200, "text/javascript", body.as_bytes()),
+            )
+        }
+    })?;
+    let token = NavigationToken {
+        tab_id: 6,
+        navigation_generation: 1,
+        request_id: 1,
+    };
+    let nav = ProgressiveNavigation::start_with_wake(
+        token,
+        ProgressiveRequest::Get {
+            url: server.url("/page"),
+        },
+        SharedSubresourceCache::new(),
+        NetworkPolicy::default(),
+        None,
+    );
+    let critical = wait_critical(&nav)?;
+    for index in 0..=depth {
+        let url = server.url(&format!("/m{index}.js"));
+        assert!(
+            critical.preloaded_scripts.contains_key(&url),
+            "deep module edge {url} must be preloaded before CriticalReady"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn critical_stylesheet_and_script_fetch_concurrently() -> Result<(), TestError> {
+    let server = ScriptedServer::start(|path| match path {
+        "/page" => (
+            Duration::ZERO,
+            http_reply(
+                200,
+                "text/html; charset=utf-8",
+                b"<!doctype html><head>\
+                  <link rel=\"stylesheet\" href=\"/slow.css\">\
+                  <script src=\"/slow.js\"></script>\
+                  </head><body>ok</body>",
+            ),
+        ),
+        "/slow.css" => (
+            Duration::from_millis(200),
+            http_reply(200, "text/css", b"body{margin:0}"),
+        ),
+        "/slow.js" => (
+            Duration::from_millis(200),
+            http_reply(200, "text/javascript", b"window.__slow = 1;"),
+        ),
+        _ => (Duration::ZERO, http_reply(404, "text/plain", b"404")),
+    })?;
+    let token = NavigationToken {
+        tab_id: 7,
+        navigation_generation: 1,
+        request_id: 1,
+    };
+    let cache = SharedSubresourceCache::new();
+    let started = Instant::now();
+    let nav = ProgressiveNavigation::start_with_wake(
+        token,
+        ProgressiveRequest::Get {
+            url: server.url("/page"),
+        },
+        cache.clone(),
+        NetworkPolicy::default(),
+        None,
+    );
+    let critical = wait_critical(&nav)?;
+    let elapsed = started.elapsed();
+    assert!(
+        critical
+            .preloaded_scripts
+            .contains_key(&server.url("/slow.js")),
+        "critical script must be preloaded"
+    );
+    assert!(
+        cache.contains(&server.url("/slow.css")),
+        "critical stylesheet must be cached"
+    );
+    assert!(
+        elapsed < Duration::from_millis(360),
+        "independent critical CSS and JS must fetch concurrently, took {elapsed:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn late_enqueued_subresources_fetch_concurrently_and_settle_failures() -> Result<(), TestError> {
+    let server = ScriptedServer::start(|path| match path {
+        "/page" => (
+            Duration::ZERO,
+            http_reply(
+                200,
+                "text/html; charset=utf-8",
+                b"<!doctype html><body>ok</body>",
+            ),
+        ),
+        "/late-a.png" | "/late-b.png" => (
+            Duration::from_millis(200),
+            http_reply(200, "image/png", BLUE_PNG),
+        ),
+        _ => (Duration::ZERO, http_reply(404, "text/plain", b"404")),
+    })?;
+    let token = NavigationToken {
+        tab_id: 8,
+        navigation_generation: 1,
+        request_id: 1,
+    };
+    let cache = SharedSubresourceCache::new();
+    let nav = ProgressiveNavigation::start_with_wake(
+        token,
+        ProgressiveRequest::Get {
+            url: server.url("/page"),
+        },
+        cache.clone(),
+        NetworkPolicy::default(),
+        None,
+    );
+    let critical = wait_critical(&nav)?;
+    assert_eq!(critical.pending_subresource_count, 0);
+    let _ = wait_for_event(&nav, Duration::from_secs(3), |ev| {
+        matches!(ev, ProgressiveEvent::AllComplete { .. })
+    })?;
+    let urls = vec![
+        server.url("/late-a.png"),
+        server.url("/late-b.png"),
+        server.url("/missing.png"),
+    ];
+    let started = Instant::now();
+    let accepted = nav.enqueue_missing(ProgressiveResourceKind::Image, &urls);
+    assert_eq!(accepted.len(), 3);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while urls.iter().any(|url| !cache.contains(url)) {
+        if Instant::now() >= deadline {
+            return Err("late subresources did not settle".into());
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        started.elapsed() < Duration::from_millis(360),
+        "late subresources must fetch concurrently, took {:?}",
+        started.elapsed()
+    );
+    assert!(
+        cache
+            .get_decoded_image(&server.url("/late-a.png"))
+            .is_some()
+    );
+    assert!(
+        cache
+            .get_decoded_image(&server.url("/late-b.png"))
+            .is_some()
+    );
+    Ok(())
+}
+
+#[test]
 fn concurrent_cancel_replace_and_deduplication_reject_stale_work() -> Result<(), TestError> {
     let dup_hits = Arc::new(AtomicUsize::new(0));
     let dup_hits_srv = Arc::clone(&dup_hits);

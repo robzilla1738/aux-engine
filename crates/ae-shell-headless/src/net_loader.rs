@@ -19,8 +19,8 @@
 //! Stylesheet-relative bases are not a second root.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ae_base::StoragePartitionId;
@@ -334,6 +334,21 @@ impl SharedSubresourceCache {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.contains_key(key)
+    }
+
+    /// Returns a cached ready subresource body without network I/O.
+    ///
+    /// `key` is the canonical resolved URL used by [`Self::contains`].
+    #[must_use]
+    pub fn cached_body(&self, key: &str) -> Option<Vec<u8>> {
+        let guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match guard.get(key) {
+            Some(Slot::Ready { body, .. }) => Some(body.clone()),
+            Some(Slot::Failed(_)) | None => None,
+        }
     }
 
     /// Returns a pre-decoded image if a background progressive worker already
@@ -814,26 +829,26 @@ impl NetLoader {
         }
         let count = self.policy.workers().min(keys.len());
         let mut clients = self.take_worker_clients(count);
-        let buckets = split_buckets(keys, count);
+        let queue = Mutex::new(VecDeque::from(keys));
         let partition = self.partition.clone();
         let policy = self.policy;
         let deadline = self.deadline.get();
         let mut fetched = Vec::new();
         std::thread::scope(|scope| {
-            let handles: Vec<_> = buckets
-                .into_iter()
-                .zip(clients.drain(..))
-                .map(|(bucket, client)| {
+            let handles: Vec<_> = clients
+                .drain(..)
+                .map(|client| {
                     let partition = partition.clone();
-                    scope.spawn(move || fetch_bucket(bucket, client, &partition, policy, deadline))
+                    let queue = &queue;
+                    scope.spawn(move || fetch_worker(queue, client, &partition, policy, deadline))
                 })
                 .collect();
             for handle in handles {
                 let Ok((client, slots)) = handle.join() else {
-                    // A worker panic leaves its bucket uncached; the ordered
-                    // read still attempts each reference synchronously and
-                    // records a typed result rather than dropping it. The other
-                    // workers' completed fetches are kept.
+                    // A worker panic leaves its remaining keys uncached; the
+                    // ordered read still attempts each reference synchronously
+                    // and records a typed result rather than dropping it. The
+                    // other workers' completed fetches are kept.
                     continue;
                 };
                 if let Some(client) = client
@@ -973,31 +988,37 @@ impl NetLoader {
     }
 }
 
-/// Fetches one worker's bucket in order with its own connection pool and
+/// Fetches keys from a shared work queue with its own connection pool and
 /// cookie jar.
 ///
-/// Returns the client so its pooled connections can be reused by the next
-/// prefetch phase, plus one slot per attempted key. Remaining keys are left
-/// uncached when the page budget expires; the ordered read records their
-/// [`ResourceFailureReason::Deadline`] at the use site. The page cache is the
-/// authority for later reads; per-worker transport state never decides which
-/// bytes a use site sees.
-fn fetch_bucket(
-    keys: Vec<String>,
+/// Workers pull the next key as soon as their current fetch completes, so a
+/// slow resource never stalls later keys assigned behind it. Returns the client
+/// for connection-pool reuse by the next prefetch phase plus one slot per
+/// attempted key. Remaining keys are left uncached when the page budget
+/// expires; the ordered read records their [`ResourceFailureReason::Deadline`]
+/// at the use site. The page cache is the authority for later reads;
+/// per-worker transport state never decides which bytes a use site sees.
+fn fetch_worker(
+    queue: &Mutex<VecDeque<String>>,
     client: Option<HttpClient>,
     partition: &NetworkPartitionKey,
     policy: NetworkPolicy,
     deadline: Instant,
 ) -> (Option<HttpClient>, Vec<(String, Slot)>) {
-    let mut slots = Vec::with_capacity(keys.len());
+    let mut slots = Vec::new();
     let mut client = match client {
         Some(client) => client,
         None => match new_client(policy.resource_timeout) {
             Ok(client) => client,
             Err(error) => {
                 // The pool could not open a transport; keep a typed failure per
-                // key instead of leaving the bucket to a silent re-fetch.
-                for key in keys {
+                // remaining key instead of leaving them to a silent re-fetch.
+                let remaining: Vec<String> = queue
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .drain(..)
+                    .collect();
+                for key in remaining {
                     slots.push((
                         key.clone(),
                         Slot::Failed(ResourceFailure::new(
@@ -1011,11 +1032,18 @@ fn fetch_bucket(
             }
         },
     };
-    for key in keys {
+    loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             break;
         }
+        let next = queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop_front();
+        let Some(key) = next else {
+            break;
+        };
         let budget = policy.resource_timeout.min(remaining);
         let slot = match fetch_body(&mut client, partition, &key, &key, budget) {
             Ok(body) => Slot::Ready {
@@ -1028,18 +1056,6 @@ fn fetch_bucket(
         slots.push((key, slot));
     }
     (Some(client), slots)
-}
-
-/// Splits `keys` round-robin into at most `count` buckets.
-fn split_buckets(keys: Vec<String>, count: usize) -> Vec<Vec<String>> {
-    let mut buckets: Vec<Vec<String>> = (0..count).map(|_| Vec::new()).collect();
-    for (index, key) in keys.into_iter().enumerate() {
-        if let Some(bucket) = buckets.get_mut(index % count) {
-            bucket.push(key);
-        }
-    }
-    buckets.retain(|bucket| !bucket.is_empty());
-    buckets
 }
 
 pub(crate) struct ReadyBody {
@@ -1869,7 +1885,6 @@ fn binary_mime(mime: &MimeType) -> bool {
 mod tests {
     use super::{
         NetworkError, NetworkPolicy, ResourceFailureReason, fetch_document, resolve_reference,
-        split_buckets,
     };
     use ae_url::Url;
     use std::time::Duration;
@@ -1970,13 +1985,90 @@ mod tests {
     }
 
     #[test]
-    fn split_buckets_assigns_each_key_once() {
-        let keys = ["a", "b", "c", "d", "e"].map(str::to_owned).to_vec();
-        let buckets = split_buckets(keys.clone(), 3);
-        assert_eq!(buckets.len(), 3);
-        let mut seen: Vec<String> = buckets.into_iter().flatten().collect();
-        seen.sort_unstable();
-        assert_eq!(seen, keys);
+    fn prefetch_work_queue_does_not_serialize_behind_slow_resources() -> TestResult {
+        use std::collections::HashMap as StdHashMap;
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        let delays: Arc<StdHashMap<String, Duration>> = Arc::new(
+            [
+                ("/zero", Duration::from_millis(250)),
+                ("/one", Duration::ZERO),
+                ("/two", Duration::ZERO),
+                ("/three", Duration::ZERO),
+                ("/four", Duration::ZERO),
+                ("/five", Duration::ZERO),
+                ("/six", Duration::ZERO),
+                ("/zero-slow", Duration::from_millis(250)),
+            ]
+            .into_iter()
+            .map(|(path, delay)| (path.to_owned(), delay))
+            .collect(),
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let address = listener.local_addr()?;
+        listener.set_nonblocking(true)?;
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let delays_srv = Arc::clone(&delays);
+        let handle = std::thread::spawn(move || {
+            while !stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut socket, _)) => {
+                        let _ = socket.set_nonblocking(false);
+                        let _ = socket.set_read_timeout(Some(Duration::from_secs(2)));
+                        let delays = Arc::clone(&delays_srv);
+                        std::thread::spawn(move || {
+                            let target = read_target(&mut socket);
+                            let delay = delays.get(&target).copied().unwrap_or(Duration::ZERO);
+                            if !delay.is_zero() {
+                                std::thread::sleep(delay);
+                            }
+                            let _ = write_response(&mut socket, 200, "text/css", "", b"ok");
+                        });
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let base = format!("http://{address}");
+        let policy = NetworkPolicy {
+            prefetch_workers: 6,
+            ..NetworkPolicy::default()
+        };
+        let loader = super::NetLoader::open(&base, policy)?;
+        let hrefs: Vec<String> = [
+            "/zero",
+            "/one",
+            "/two",
+            "/three",
+            "/four",
+            "/five",
+            "/zero-slow",
+            "/six",
+        ]
+        .into_iter()
+        .map(|path| format!("{base}{path}"))
+        .collect();
+        let started = Instant::now();
+        super::PageLoader::prefetch(&loader, &hrefs);
+        let elapsed = started.elapsed();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = handle.join();
+        assert!(
+            elapsed < Duration::from_millis(420),
+            "prefetch serialized two slow keys behind one fixed bucket: {elapsed:?}"
+        );
+        for href in &hrefs {
+            assert!(
+                super::PageLoader::read_bytes(&loader, href).is_some(),
+                "prefetched key missing: {href}"
+            );
+        }
+        Ok(())
     }
 
     #[test]

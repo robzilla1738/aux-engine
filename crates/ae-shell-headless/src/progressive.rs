@@ -45,11 +45,12 @@ use crate::net_loader::{
     fetch_document_navigation, fetch_document_post_navigation, parse_http_url, resolve_reference,
     script_mime, session_for,
 };
+use crate::page_loader::{ResourceFailure, ResourceFailureReason};
 
 const MAX_CRITICAL_STYLESHEETS: usize = 32;
 const MAX_IMPORT_DEPTH: usize = 4;
 const MAX_CRITICAL_SCRIPTS: usize = 160;
-const MAX_MODULE_DEPTH: usize = 6;
+const MAX_MODULE_DEPTH: usize = 16;
 const MAX_PROGRESSIVE_SUBRESOURCES: usize = 256;
 const HIGH_PRIORITY_IMAGE_COUNT: usize = 6;
 /// Upper bound on Phase-1 critical stylesheet + script prefetching before
@@ -362,20 +363,30 @@ impl ProgressiveNavigation {
     /// Enqueues late-discovered subresources (e.g. JS-inserted `<img>` or
     /// `SharedSubresourceCache::drain_pending_misses()`) for deduplicated
     /// background fetching under the same `token` and cancellation guard.
-    pub fn enqueue_missing(&self, kind: ProgressiveResourceKind, resolved_urls: &[String]) {
+    ///
+    /// Returns the canonical resolved URLs this call accepted (either newly
+    /// queued or already queued by an earlier phase), so the caller can track
+    /// completion by cache arrival without a wall-clock poll deadline. Every
+    /// accepted URL is guaranteed to end in either a ready or failed cache
+    /// entry, including resolution and transport failures.
+    #[must_use]
+    #[allow(clippy::too_many_lines)]
+    pub fn enqueue_missing(
+        &self,
+        kind: ProgressiveResourceKind,
+        resolved_urls: &[String],
+    ) -> Vec<String> {
         if self.is_cancelled() || resolved_urls.is_empty() {
-            return;
+            return Vec::new();
         }
-        let (to_fetch, partition) = {
+        let (to_fetch, accepted, partition) = {
             let mut guard = self
                 .dynamic_queue
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut batch = Vec::new();
+            let mut accepted = Vec::new();
             for raw in resolved_urls {
-                if guard.total_enqueued >= MAX_PROGRESSIVE_SUBRESOURCES {
-                    break;
-                }
                 let resolved = if let Some(base) = &guard.base_url {
                     resolve_reference(base, raw).ok()
                 } else {
@@ -384,78 +395,131 @@ impl ProgressiveNavigation {
                 let Some(url) = resolved else {
                     continue;
                 };
-                if url.starts_with("data:")
-                    || self.shared_cache.contains(&url)
-                    || !guard.seen.insert(url.clone())
-                {
+                if url.starts_with("data:") || self.shared_cache.contains(&url) {
                     continue;
                 }
+                if guard.seen.contains(&url) {
+                    accepted.push(url);
+                    continue;
+                }
+                if guard.total_enqueued >= MAX_PROGRESSIVE_SUBRESOURCES {
+                    break;
+                }
                 guard.total_enqueued += 1;
+                guard.seen.insert(url.clone());
+                accepted.push(url.clone());
                 batch.push(QueuedResource {
                     priority: ResourcePriority::High,
                     kind,
                     url,
                 });
             }
-            (batch, guard.partition.clone())
+            (batch, accepted, guard.partition.clone())
         };
-        if to_fetch.is_empty() {
-            return;
-        }
         let Some(partition) = partition else {
             // Still in Phase 1; push into `pending` so Phase 2 picks them up.
-            let mut guard = self
-                .dynamic_queue
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for item in to_fetch {
-                guard.pending.push_front(item);
+            if !to_fetch.is_empty() {
+                let mut guard = self
+                    .dynamic_queue
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for item in to_fetch {
+                    guard.pending.push_front(item);
+                }
             }
-            return;
+            return accepted;
         };
+        if to_fetch.is_empty() {
+            return accepted;
+        }
 
-        // Phase 2 already started or finished: spawn a bounded background fetch
-        // for this late batch under the same token + cancel flag.
+        // Phase 2 already started or finished: fetch this late batch with a
+        // bounded worker pool so one slow late asset cannot serialize the rest.
         let token = self.token;
         let cache = self.shared_cache.clone();
         let policy = self.policy;
         let cancelled = Arc::clone(&self.cancelled);
         let tx = self.tx.clone();
         let wake = self.wake.clone();
-        thread::spawn(move || {
-            let deadline = Instant::now() + policy.page_deadline;
-            let Ok(first_url) = parse_http_url(&to_fetch[0].url) else {
-                return;
-            };
-            let Ok((mut client, _)) = session_for(&first_url, policy.resource_timeout) else {
-                return;
-            };
-            for item in to_fetch {
-                if cancelled.load(Ordering::Acquire) {
-                    return;
+        let workers = policy.workers().min(to_fetch.len()).clamp(1, 6);
+        let queue = Arc::new(Mutex::new(VecDeque::from(to_fetch)));
+        for _ in 0..workers {
+            let queue = Arc::clone(&queue);
+            let cache = cache.clone();
+            let partition = partition.clone();
+            let cancelled = Arc::clone(&cancelled);
+            let tx = tx.clone();
+            let wake = wake.clone();
+            thread::spawn(move || {
+                let deadline = Instant::now() + policy.page_deadline;
+                let mut client: Option<ae_net::client::HttpClient> = None;
+                loop {
+                    if cancelled.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let next = queue
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .pop_front();
+                    let Some(item) = next else {
+                        break;
+                    };
+                    if client.is_none() {
+                        let Ok(first_url) = parse_http_url(&item.url) else {
+                            cache.insert_failed(
+                                item.url.clone(),
+                                ResourceFailure::new(
+                                    item.url.clone(),
+                                    Some(item.url.clone()),
+                                    ResourceFailureReason::Unresolvable(
+                                        "invalid subresource URL".to_owned(),
+                                    ),
+                                ),
+                            );
+                            continue;
+                        };
+                        match session_for(&first_url, policy.resource_timeout) {
+                            Ok((session_client, _)) => client = Some(session_client),
+                            Err(error) => {
+                                cache.insert_failed(
+                                    item.url.clone(),
+                                    ResourceFailure::new(
+                                        item.url.clone(),
+                                        Some(item.url.clone()),
+                                        ResourceFailureReason::Transport(error.to_string()),
+                                    ),
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                    let Some(client) = client.as_mut() else {
+                        continue;
+                    };
+                    if fetch_one_noncritical(
+                        client,
+                        &partition,
+                        &item,
+                        &cache,
+                        policy.resource_timeout,
+                        deadline,
+                    ) {
+                        emit_event(
+                            &tx,
+                            &cancelled,
+                            wake.as_ref(),
+                            ProgressiveEvent::ResourceReady(ResourceReadyUpdate {
+                                token,
+                                kind: item.kind,
+                                resolved_urls: vec![item.url],
+                                invalidation: item.kind.invalidation(),
+                            }),
+                        );
+                    }
                 }
-                if fetch_one_noncritical(
-                    &mut client,
-                    &partition,
-                    &item,
-                    &cache,
-                    policy.resource_timeout,
-                    deadline,
-                ) {
-                    emit_event(
-                        &tx,
-                        &cancelled,
-                        wake.as_ref(),
-                        ProgressiveEvent::ResourceReady(ResourceReadyUpdate {
-                            token,
-                            kind: item.kind,
-                            resolved_urls: vec![item.url],
-                            invalidation: item.kind.invalidation(),
-                        }),
-                    );
-                }
-            }
-        });
+            });
+        }
+        accepted
     }
 }
 
@@ -539,25 +603,13 @@ fn run_progressive_navigation(ctx: &ProgressiveWorkerCtx, request: &ProgressiveR
     let critical_deadline = now + ctx.policy.page_deadline.min(CRITICAL_PHASE_BUDGET);
     let mut critical_policy = ctx.policy;
     critical_policy.resource_timeout = ctx.policy.resource_timeout.min(CRITICAL_RESOURCE_BUDGET);
-    let fetched_sheets = fetch_critical_stylesheets(
+    let (fetched_sheets, preloaded_scripts) = fetch_critical_resources(
         &discovered.stylesheets,
-        &base_url,
-        &partition,
-        &ctx.shared_cache,
-        critical_policy,
-        critical_deadline,
-        &ctx.cancelled,
-    );
-    if ctx.is_cancelled() {
-        ctx.mark_complete();
-        return;
-    }
-
-    let preloaded_scripts = fetch_critical_scripts(
         &discovered.scripts,
         &discovered.inline_module_imports,
         &base_url,
         &partition,
+        &ctx.shared_cache,
         critical_policy,
         critical_deadline,
         &ctx.cancelled,
@@ -693,7 +745,7 @@ fn run_background_subresource_pool(
     partition: &NetworkPartitionKey,
     page_deadline: Instant,
 ) {
-    let worker_count = ctx.policy.workers().min(pending_count).clamp(1, 4);
+    let worker_count = ctx.policy.workers().min(pending_count).clamp(1, 16);
     let loaded_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let failed_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     thread::scope(|scope| {
@@ -1022,132 +1074,78 @@ fn collect_image_element(
         .push((priority, ProgressiveResourceKind::Image, resolved));
 }
 
-fn fetch_critical_stylesheets(
-    initial_urls: &[String],
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CriticalKind {
+    Stylesheet,
+    Script,
+}
+
+struct CriticalQueueItem {
+    kind: CriticalKind,
+    url: String,
+    depth: usize,
+}
+
+struct CriticalResult {
+    kind: CriticalKind,
+    url: String,
+    base: Url,
+    text: String,
+    depth: usize,
+}
+
+/// Fetches the critical stylesheet and script/module graph in one shared
+/// bounded worker pool. Independent initial stylesheets and scripts start
+/// together instead of waiting for the whole stylesheet phase to finish, and
+/// each dependency round merges newly discovered `@import` and module edges
+/// into the next parallel batch.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn fetch_critical_resources(
+    initial_stylesheets: &[String],
+    initial_scripts: &[String],
+    inline_module_imports: &[String],
     base_url: &Url,
     partition: &NetworkPartitionKey,
     shared_cache: &SharedSubresourceCache,
     policy: NetworkPolicy,
     page_deadline: Instant,
     cancelled: &AtomicBool,
-) -> Vec<(Url, String)> {
-    let mut fetched_texts = Vec::new();
-    let mut seen = HashSet::new();
-    let mut frontier: Vec<String> = initial_urls
-        .iter()
-        .filter(|u| !u.starts_with("data:") && seen.insert((*u).clone()))
-        .take(MAX_CRITICAL_STYLESHEETS)
-        .cloned()
-        .collect();
-
-    for _depth in 0..=MAX_IMPORT_DEPTH {
-        if frontier.is_empty() || cancelled.load(Ordering::Acquire) {
-            break;
-        }
-        let batch = std::mem::take(&mut frontier);
-        let worker_count = policy.workers().min(batch.len()).clamp(1, 6);
-        let queue = Mutex::new(VecDeque::from(batch));
-        let results: Mutex<Vec<(Url, String)>> = Mutex::new(Vec::new());
-
-        thread::scope(|scope| {
-            for _ in 0..worker_count {
-                let q = &queue;
-                let res_out = &results;
-                scope.spawn(move || {
-                    let Ok((mut client, _)) = session_for(base_url, policy.resource_timeout) else {
-                        return;
-                    };
-                    loop {
-                        if cancelled.load(Ordering::Acquire) {
-                            return;
-                        }
-                        let next = q
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .pop_front();
-                        let Some(url) = next else {
-                            break;
-                        };
-                        let remaining = page_deadline.saturating_duration_since(Instant::now());
-                        if remaining.is_zero() {
-                            return;
-                        }
-                        let budget = policy.resource_timeout.min(remaining);
-                        match fetch_body(&mut client, partition, &url, &url, budget) {
-                            Ok(ready) => {
-                                let text =
-                                    decode_subresource(&ready.body, ready.content_type.as_deref());
-                                let sheet_base = Url::parse(&ready.final_url)
-                                    .unwrap_or_else(|_| base_url.clone());
-                                shared_cache.insert_ready(
-                                    url,
-                                    ready.content_type,
-                                    ready.body,
-                                    ready.final_url,
-                                );
-                                res_out
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .push((sheet_base, text));
-                            }
-                            Err(failure) => {
-                                shared_cache.insert_failed(url, failure);
-                            }
-                        }
-                    }
-                });
-            }
-        });
-
-        let round_sheets = results
-            .into_inner()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for (sheet_base, text) in round_sheets {
-            let parsed = Stylesheet::parse(&text);
-            for imp in &parsed.imports {
-                if seen.len() >= MAX_CRITICAL_STYLESHEETS {
-                    break;
-                }
-                if let Ok(resolved) = resolve_reference(&sheet_base, &imp.url)
-                    && !resolved.starts_with("data:")
-                    && seen.insert(resolved.clone())
-                {
-                    frontier.push(resolved);
-                }
-            }
-            fetched_texts.push((sheet_base, text));
-        }
-    }
-    fetched_texts
-}
-
-fn fetch_critical_scripts(
-    initial_urls: &[String],
-    inline_module_imports: &[String],
-    base_url: &Url,
-    partition: &NetworkPartitionKey,
-    policy: NetworkPolicy,
-    page_deadline: Instant,
-    cancelled: &AtomicBool,
-) -> HashMap<String, String> {
+) -> (Vec<(Url, String)>, HashMap<String, String>) {
+    let mut fetched_sheets = Vec::new();
     let mut preloaded = HashMap::new();
-    let mut seen = HashSet::new();
-    let mut frontier: Vec<String> = initial_urls
+    let mut seen_sheets = HashSet::new();
+    let mut seen_scripts = HashSet::new();
+    let mut sheet_frontier: VecDeque<CriticalQueueItem> = initial_stylesheets
+        .iter()
+        .filter(|url| !url.starts_with("data:") && seen_sheets.insert((*url).clone()))
+        .take(MAX_CRITICAL_STYLESHEETS)
+        .map(|url| CriticalQueueItem {
+            kind: CriticalKind::Stylesheet,
+            url: url.clone(),
+            depth: 0,
+        })
+        .collect();
+    let mut script_frontier: VecDeque<CriticalQueueItem> = initial_scripts
         .iter()
         .chain(inline_module_imports.iter())
-        .filter(|u| !u.starts_with("data:") && seen.insert((*u).clone()))
+        .filter(|url| !url.starts_with("data:") && seen_scripts.insert((*url).clone()))
         .take(MAX_CRITICAL_SCRIPTS)
-        .cloned()
+        .map(|url| CriticalQueueItem {
+            kind: CriticalKind::Script,
+            url: url.clone(),
+            depth: 0,
+        })
         .collect();
 
-    for _depth in 0..=MAX_MODULE_DEPTH {
-        if frontier.is_empty() || cancelled.load(Ordering::Acquire) {
-            break;
-        }
-        let batch = std::mem::take(&mut frontier);
+    while (!sheet_frontier.is_empty() || !script_frontier.is_empty())
+        && !cancelled.load(Ordering::Acquire)
+    {
+        let mut batch: Vec<CriticalQueueItem> = Vec::new();
+        batch.extend(sheet_frontier.drain(..));
+        batch.extend(script_frontier.drain(..));
         let worker_count = policy.workers().min(batch.len()).clamp(1, 6);
         let queue = Mutex::new(VecDeque::from(batch));
-        let results: Mutex<Vec<(String, Url, String)>> = Mutex::new(Vec::new());
+        let results: Mutex<Vec<CriticalResult>> = Mutex::new(Vec::new());
 
         thread::scope(|scope| {
             for _ in 0..worker_count {
@@ -1165,7 +1163,7 @@ fn fetch_critical_scripts(
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .pop_front();
-                        let Some(url) = next else {
+                        let Some(item) = next else {
                             break;
                         };
                         let remaining = page_deadline.saturating_duration_since(Instant::now());
@@ -1173,21 +1171,67 @@ fn fetch_critical_scripts(
                             return;
                         }
                         let budget = policy.resource_timeout.min(remaining);
-                        if let Ok(ready) = fetch_body(&mut client, partition, &url, &url, budget) {
-                            let is_js = ready
-                                .content_type
-                                .as_deref()
-                                .and_then(MimeType::parse)
-                                .is_some_and(|m| script_mime(&m));
-                            if is_js {
-                                let source =
-                                    decode_subresource(&ready.body, ready.content_type.as_deref());
-                                let mod_base = Url::parse(&ready.final_url)
-                                    .unwrap_or_else(|_| base_url.clone());
-                                res_out
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .push((url, mod_base, source));
+                        match fetch_body(&mut client, partition, &item.url, &item.url, budget) {
+                            Ok(ready) => {
+                                let content_type = ready.content_type.clone();
+                                let final_url = ready.final_url.clone();
+                                let base =
+                                    Url::parse(&final_url).unwrap_or_else(|_| base_url.clone());
+                                match item.kind {
+                                    CriticalKind::Stylesheet => {
+                                        let text = decode_subresource(
+                                            &ready.body,
+                                            content_type.as_deref(),
+                                        );
+                                        shared_cache.insert_ready(
+                                            item.url.clone(),
+                                            content_type,
+                                            ready.body,
+                                            final_url,
+                                        );
+                                        res_out
+                                            .lock()
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                            .push(CriticalResult {
+                                                kind: item.kind,
+                                                url: item.url,
+                                                base,
+                                                text,
+                                                depth: item.depth,
+                                            });
+                                    }
+                                    CriticalKind::Script => {
+                                        let is_js = content_type
+                                            .as_deref()
+                                            .and_then(MimeType::parse)
+                                            .is_some_and(|m| script_mime(&m));
+                                        if is_js {
+                                            let text = decode_subresource(
+                                                &ready.body,
+                                                content_type.as_deref(),
+                                            );
+                                            shared_cache.insert_ready(
+                                                item.url.clone(),
+                                                content_type,
+                                                ready.body,
+                                                final_url,
+                                            );
+                                            res_out
+                                                .lock()
+                                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                                .push(CriticalResult {
+                                                    kind: item.kind,
+                                                    url: item.url,
+                                                    base,
+                                                    text,
+                                                    depth: item.depth,
+                                                });
+                                        }
+                                    }
+                                }
+                            }
+                            Err(failure) => {
+                                shared_cache.insert_failed(item.url, failure);
                             }
                         }
                     }
@@ -1195,30 +1239,61 @@ fn fetch_critical_scripts(
             }
         });
 
-        let round_scripts = results
+        let round_results = results
             .into_inner()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for (url, mod_base, source) in round_scripts {
-            for spec in extract_static_module_specifiers(&source) {
-                if seen.len() >= MAX_CRITICAL_SCRIPTS {
-                    break;
+        for result in round_results {
+            match result.kind {
+                CriticalKind::Stylesheet => {
+                    if result.depth < MAX_IMPORT_DEPTH {
+                        let parsed = Stylesheet::parse(&result.text);
+                        for imp in &parsed.imports {
+                            if seen_sheets.len() >= MAX_CRITICAL_STYLESHEETS {
+                                break;
+                            }
+                            if let Ok(resolved) = resolve_reference(&result.base, &imp.url)
+                                && !resolved.starts_with("data:")
+                                && seen_sheets.insert(resolved.clone())
+                            {
+                                sheet_frontier.push_back(CriticalQueueItem {
+                                    kind: CriticalKind::Stylesheet,
+                                    url: resolved,
+                                    depth: result.depth + 1,
+                                });
+                            }
+                        }
+                    }
+                    fetched_sheets.push((result.base, result.text));
                 }
-                if (spec.starts_with("./")
-                    || spec.starts_with("../")
-                    || spec.starts_with('/')
-                    || spec.starts_with("http://")
-                    || spec.starts_with("https://"))
-                    && let Ok(resolved) = resolve_reference(&mod_base, &spec)
-                    && !resolved.starts_with("data:")
-                    && seen.insert(resolved.clone())
-                {
-                    frontier.push(resolved);
+                CriticalKind::Script => {
+                    if result.depth < MAX_MODULE_DEPTH {
+                        for spec in extract_static_module_specifiers(&result.text) {
+                            if seen_scripts.len() >= MAX_CRITICAL_SCRIPTS {
+                                break;
+                            }
+                            if (spec.starts_with("./")
+                                || spec.starts_with("../")
+                                || spec.starts_with('/')
+                                || spec.starts_with("http://")
+                                || spec.starts_with("https://"))
+                                && let Ok(resolved) = resolve_reference(&result.base, &spec)
+                                && !resolved.starts_with("data:")
+                                && seen_scripts.insert(resolved.clone())
+                            {
+                                script_frontier.push_back(CriticalQueueItem {
+                                    kind: CriticalKind::Script,
+                                    url: resolved,
+                                    depth: result.depth + 1,
+                                });
+                            }
+                        }
+                    }
+                    preloaded.insert(result.url, result.text);
                 }
             }
-            preloaded.insert(url, source);
         }
     }
-    preloaded
+    (fetched_sheets, preloaded)
 }
 
 fn registrable_site(host: &str) -> Option<(&str, &str)> {

@@ -8840,14 +8840,24 @@ mod language_edge_tests {
             missing.to_string().contains("1 argument required"),
             "unexpected error: {missing}"
         );
-        let Err(not_callable) = realm.eval("setTimeout('alert(1)', 0)") else {
-            return Err(VmError::Host("a string handler was accepted".to_owned()));
+        assert_eq!(realm.next_timer_deadline()?, None);
+        // WHATWG HTML §8.6.2 defines TimerHandler as `(DOMString or Function)`:
+        // an object whose ToString throws must reject before storing a timer.
+        let Err(not_convertible) = realm.eval(
+            "setTimeout({ toString: function () { throw new TypeError('bad handler'); } }, 0)",
+        ) else {
+            return Err(VmError::Host(
+                "a throwing handler stringification was accepted".to_owned(),
+            ));
         };
         assert!(
-            not_callable.to_string().contains("not of type 'Function'"),
-            "unexpected error: {not_callable}"
+            not_convertible.to_string().contains("bad handler"),
+            "unexpected error: {not_convertible}"
         );
         assert_eq!(realm.next_timer_deadline()?, None);
+        // A DOMString handler is a valid TimerHandler and schedules a task.
+        assert_eq!(eval(&mut realm, "typeof setTimeout('1', 0)")?, "number");
+        assert_eq!(realm.next_timer_deadline()?, Some(0));
         assert_eq!(eval(&mut realm, "typeof setTimeout")?, "function");
         assert_eq!(eval(&mut realm, "setTimeout.length")?, "1");
         assert_eq!(eval(&mut realm, "setInterval.length")?, "1");
@@ -11850,9 +11860,10 @@ mod dom_tests {
             "innerHtml.configurable === true",
             "innerHtml.get.length === 0",
             "innerHtml.set.length === 1",
-            // The setter is not installed in this lane; a readonly attribute.
+            // WHATWG HTML §4.5: `outerHTML` is a get/set accessor.
             "typeof outerHtml.get === 'function'",
-            "outerHtml.set === undefined",
+            "typeof outerHtml.set === 'function'",
+            "outerHtml.set.length === 1",
             // WHATWG DOM §4.4: `nodeValue` is a Node member with both halves.
             "typeof Object.getOwnPropertyDescriptor(nodeProto, 'nodeValue').get === 'function'",
             "typeof Object.getOwnPropertyDescriptor(nodeProto, 'nodeValue').set === 'function'",

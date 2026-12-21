@@ -3365,7 +3365,8 @@ impl InteractiveBrowser {
     fn push_control_value(&mut self, frame_id: FrameId, value: &str) {
         let script = format!(
             "(function(){{var e=document.activeElement;if(!e||typeof e.value!=='string')return '';\
-             e.value={value:?};if(e.setSelectionRange){{e.setSelectionRange(e.value.length,e.value.length);}}\
+             e.value={value:?};\
+             if(e.setSelectionRange&&typeof e.selectionStart==='number'){{e.setSelectionRange(e.value.length,e.value.length);}}\
              e.dispatchEvent(new Event('input',{{bubbles:true}}));return e.value;}})()"
         );
         let _ = self.evaluate_child(frame_id, &script);
@@ -3375,7 +3376,7 @@ impl InteractiveBrowser {
     fn push_control_selection(&mut self, frame_id: FrameId, start: usize, end: usize) {
         let script = format!(
             "(function(){{var e=document.activeElement;\
-             if(e&&e.setSelectionRange)e.setSelectionRange({start},{end});}})()"
+             if(e&&e.setSelectionRange&&typeof e.selectionStart==='number')e.setSelectionRange({start},{end});}})()"
         );
         let _ = self.evaluate_child(frame_id, &script);
     }

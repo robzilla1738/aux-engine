@@ -684,7 +684,7 @@ impl Page {
     ) -> Result<PointerReport, PageError> {
         let action = match pointer {
             PointerKind::Down => "if(e.focus)e.focus();var v=e.value;\
-                 if(e.setSelectionRange&&typeof v==='string'){{e.setSelectionRange(v.length,v.length);}}\
+                 if(e.setSelectionRange&&typeof e.selectionStart==='number'&&typeof v==='string'){{e.setSelectionRange(v.length,v.length);}}\
                  f('pointerdown');ok=f('mousedown');"
                 .to_owned(),
             PointerKind::Up => {

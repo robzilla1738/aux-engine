@@ -13,13 +13,12 @@ use super::{CallMode, Fail, Interp, PKey, Val, host};
 use crate::buffer::EL_UINT8;
 use crate::cell::{
     JsCell, KIND_ARRAY_BUFFER, KIND_DATA_VIEW, KIND_FUNCTION, KIND_ORDINARY,
-    KIND_SHARED_ARRAY_BUFFER, KIND_STRING, KIND_TYPED_ARRAY, Key, Prop,
+    KIND_SHARED_ARRAY_BUFFER, KIND_STRING, KIND_TYPED_ARRAY, Key,
 };
 use crate::native::{
     DOM_CACHE_ROOT, SYM_ASYNC_ITERATOR, SYM_TO_STRING_TAG, URL_BASE_ROOT, apply_new_target,
     def_accessor_pair, def_gc, def_gc_key, make_fn,
 };
-use crate::value;
 
 // Native IDs reserved in the 3963..=4035 range (between N_FILE_READER_CTOR = 3962
 // and temporal::N_TEMPORAL_BASE = 4096).
@@ -148,20 +147,6 @@ pub(super) fn proto_with_tag<'gc>(
         true,
     )?;
     Ok(proto)
-}
-
-fn alloc_str_cell<'gc>(
-    scope: &mut GcScope<'gc>,
-    string_proto: Gc<'gc, JsCell>,
-    text: &str,
-) -> Result<Gc<'gc, JsCell>, GcError> {
-    scope.alloc_with(|token| {
-        let mut cell = JsCell::blank(KIND_STRING);
-        cell.extensible = false;
-        text.clone_into(&mut cell.text);
-        cell.proto = token.field(string_proto);
-        cell
-    })
 }
 
 /// Installs `Blob`, `File`, `URL.createObjectURL`/`revokeObjectURL`,
@@ -489,16 +474,6 @@ pub(crate) fn install<'gc>(
 
     // 8. Navigator & window.navigator
     let nav_proto = proto_with_tag(scope, object_proto, string_proto, "Navigator")?;
-    for (name, id) in [
-        ("onLine", N_NAVIGATOR_ONLINE),
-        ("cookieEnabled", N_NAVIGATOR_COOKIE_ENABLED),
-        ("webdriver", N_NAVIGATOR_WEBDRIVER),
-        ("hardwareConcurrency", N_NAVIGATOR_HW_CONCURRENCY),
-        ("maxTouchPoints", N_NAVIGATOR_MAX_TOUCH_POINTS),
-    ] {
-        let getter = make_fn(scope, &format!("get {name}"), 0, id, function_proto, false)?;
-        def_accessor_pair(scope, nav_proto, name, Some(getter), None)?;
-    }
     let beacon_fn = make_fn(
         scope,
         "sendBeacon",
@@ -517,62 +492,6 @@ pub(crate) fn install<'gc>(
         let mut cell = JsCell::blank(KIND_ORDINARY);
         cell.proto = token.field(nav_proto);
         cell
-    })?;
-    let ua_str = alloc_str_cell(
-        scope,
-        string_proto,
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) AuxEngine/0.1 Chrome/131.0.0.0 Safari/537.36",
-    )?;
-    let app_version_str = alloc_str_cell(
-        scope,
-        string_proto,
-        "5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) AuxEngine/0.1 Chrome/131.0.0.0 Safari/537.36",
-    )?;
-    let app_code_name_str = alloc_str_cell(scope, string_proto, "Mozilla")?;
-    let app_name_str = alloc_str_cell(scope, string_proto, "Netscape")?;
-    let product_sub_str = alloc_str_cell(scope, string_proto, "20030107")?;
-    let lang_us = alloc_str_cell(scope, string_proto, "en-US")?;
-    let lang_en = alloc_str_cell(scope, string_proto, "en")?;
-    let platform_str = alloc_str_cell(scope, string_proto, "MacIntel")?;
-    let empty_str = alloc_str_cell(scope, string_proto, "")?;
-    let gecko_str = alloc_str_cell(scope, string_proto, "Gecko")?;
-    let langs_arr = scope.alloc_with(|token| {
-        let mut cell = JsCell::blank(crate::cell::KIND_ARRAY);
-        cell.proto = token.field(array_proto);
-        cell.length = 2.0;
-        cell
-    })?;
-    def_gc(scope, langs_arr, "0", lang_us, false, true, false)?;
-    def_gc(scope, langs_arr, "1", lang_en, false, true, false)?;
-    // Spec: WHATWG HTML §8.8.1.1 (NavigatorID), §8.8.1.2 (NavigatorLanguage),
-    // §8.8.1.3 (NavigatorOnLine), §8.8.1.6 (NavigatorCookies), §8.8.1.7
-    // (NavigatorConcurrentHardware).
-    for (k, v) in [
-        ("userAgent", ua_str),
-        ("appVersion", app_version_str),
-        ("appCodeName", app_code_name_str),
-        ("appName", app_name_str),
-        ("productSub", product_sub_str),
-        ("language", lang_us),
-        ("languages", langs_arr),
-        ("platform", platform_str),
-        ("vendor", empty_str),
-        ("product", gecko_str),
-    ] {
-        def_gc(scope, nav_obj, k, v, false, true, true)?;
-    }
-    scope.mutate_cell(nav_obj, |cell, _| {
-        for (k, v) in [
-            ("cookieEnabled", value::bool_bits(true)),
-            ("onLine", value::bool_bits(true)),
-            ("webdriver", value::bool_bits(false)),
-            ("hardwareConcurrency", value::float_bits(4.0)),
-            ("maxTouchPoints", value::float_bits(0.0)),
-        ] {
-            let mut prop = Prop::data(Key::Str(k.to_owned()), v);
-            prop.writable = false;
-            cell.push_prop(prop);
-        }
     })?;
     let clipboard_obj = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_ORDINARY);
@@ -623,7 +542,17 @@ pub(crate) fn install<'gc>(
         true,
     )?;
 
-    def_gc(scope, global, "navigator", nav_obj, false, true, true)?;
+    crate::exec::navigator_extra::install(
+        scope,
+        global,
+        cache,
+        nav_proto,
+        nav_obj,
+        object_proto,
+        array_proto,
+        string_proto,
+        function_proto,
+    )?;
     super::streams_writable::install(
         scope,
         global,

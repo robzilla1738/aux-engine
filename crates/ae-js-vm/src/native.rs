@@ -5453,7 +5453,15 @@ fn webidl_required_args(id: u32) -> Option<usize> {
         | crate::exec::collections_extra::N_COLL_OPTIONS_REMOVE
         | crate::exec::collections_extra::N_COLL_ALL_NAMED_ITEM
         | crate::exec::collections_extra::N_COLL_STRING_ITEM
-        | crate::exec::collections_extra::N_COLL_STRING_CONTAINS => Some(1),
+        | crate::exec::collections_extra::N_COLL_STRING_CONTAINS
+        | crate::exec::navigator_extra::N_PLUGIN_ARRAY_ITEM
+        | crate::exec::navigator_extra::N_PLUGIN_ARRAY_NAMED_ITEM
+        | crate::exec::navigator_extra::N_PLUGIN_ITEM
+        | crate::exec::navigator_extra::N_PLUGIN_NAMED_ITEM
+        | crate::exec::navigator_extra::N_MIME_TYPE_ARRAY_ITEM
+        | crate::exec::navigator_extra::N_MIME_TYPE_ARRAY_NAMED_ITEM => Some(1),
+        crate::exec::navigator_extra::N_NAV_REGISTER_PROTOCOL
+        | crate::exec::navigator_extra::N_NAV_UNREGISTER_PROTOCOL => Some(2),
         crate::exec::events::N_FORMDATA_EVENT_CTOR
         | crate::exec::canvas2d::N_OFFSCREEN_CANVAS_CTOR
         | crate::exec::canvas2d::N_CANVAS_CREATE_PATTERN
@@ -5550,6 +5558,9 @@ pub(crate) fn call<'gc>(
         }
         id if crate::exec::collections_extra::owns(id) => {
             crate::exec::collections_extra::call(vm, id, this, args)
+        }
+        id if crate::exec::navigator_extra::owns(id) => {
+            crate::exec::navigator_extra::call(vm, id, this, args)
         }
         id if crate::exec::dialog::owns(id) => crate::exec::dialog::call(vm, id, this, args),
         id if crate::exec::origin::owns(id) => {

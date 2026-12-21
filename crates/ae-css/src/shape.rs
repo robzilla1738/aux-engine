@@ -5,9 +5,10 @@
 //! `<shape-box>`, and `shape-margin`.
 //!
 //! Spec: CSS Shapes Module Level 1 §§3–6 (basic shapes, shape boxes,
-//! `shape-outside`, `shape-margin`). Shape images (`url()`, gradients) are
-//! accepted structurally and resolved by the layout engine; unsupported
-//! basic-shape syntax is rejected instead of being approximated.
+//! `shape-outside`, `shape-margin`). Shape images (`url()`, linear and
+//! repeating-linear gradients) are accepted structurally and resolved by the
+//! layout engine; unimplemented image functions and basic-shape syntax are
+//! rejected instead of being approximated.
 
 use crate::parser::ComponentValue;
 use crate::tokenizer::Token;
@@ -1234,8 +1235,8 @@ fn parse_shape_function(args: &[&ComponentValue]) -> Option<BasicShape> {
 /// Structural `<image>` matcher for shape-outside values.
 ///
 /// Spec: CSS Shapes 1 §6.1 and CSS Images 3 §2. The layout engine resolves
-/// URL bitmaps and linear gradients; other valid `<image>` functions stay
-/// valid at parse time so the declaration is not dropped.
+/// URL bitmaps and linear/repeating-linear gradients; unimplemented image
+/// functions are rejected so they never silently degrade to `none`.
 fn parse_shape_image(item: &ComponentValue) -> Option<ShapeOutside> {
     match item {
         ComponentValue::PreservedToken(Token::Url(_)) => Some(ShapeOutside::Image),
@@ -1245,12 +1246,7 @@ fn parse_shape_image(item: &ComponentValue) -> Option<ShapeOutside> {
                 "url" => value
                     .iter()
                     .any(|part| matches!(part, ComponentValue::PreservedToken(Token::String(_)))),
-                "linear-gradient"
-                | "repeating-linear-gradient"
-                | "radial-gradient"
-                | "repeating-radial-gradient"
-                | "conic-gradient"
-                | "repeating-conic-gradient" => {
+                "linear-gradient" | "repeating-linear-gradient" => {
                     crate::parser::split_top_level_commas(value).len() >= 2
                 }
                 _ => false,
@@ -1900,6 +1896,8 @@ mod tests {
             Some(ShapeOutside::Image)
         );
         assert!(outside("linear-gradient()").is_none());
+        assert!(outside("radial-gradient(black, transparent)").is_none());
+        assert!(outside("conic-gradient(black, transparent)").is_none());
         assert!(outside("polygon(round 10px, 0 0, 10px 0, 10px 10px)").is_none());
         // path(), shape(), and the tentative half-border-box box.
         assert!(outside("path('M 0 0 L 10 0 L 10 10 Z')").is_some());

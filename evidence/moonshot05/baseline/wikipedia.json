@@ -1,0 +1,9 @@
+{
+  "schema":1,"elapsed_us":4982339,"width":1280,"height":768,"png_bytes":238766,
+  "scripts_executed":10,"script_errors":0,"script_error_messages":[],"console_messages":[],"reftest_wait":false,
+  "resource_failures":0,"resource_timeouts":0,"resource_error_messages":[],
+  "stylesheets":15,"inert_stylesheets":0,"resolved_elements":4108,
+  "fragments":5202,"dropped_out_of_flow":0,"missing_element_styles":0,
+  "display_items":3071,"glyph_runs":2716,"scene_commands":2569,"unsupported_svg_elements":0,
+  "interaction_probe":null
+}

@@ -1,0 +1,9 @@
+{
+  "schema":1,"elapsed_us":4208468,"width":1280,"height":3196,"png_bytes":775413,
+  "scripts_executed":6,"script_errors":0,"script_error_messages":[],"console_messages":["Info: (Glean.core.Upload.PingUploadManager) Ping 3e170a84-86d3-4379-a55a-78e7240865db successfully sent 200.","Info: (Glean.core.Upload.PingUploadManager) Ping 82d87293-478d-4f99-99f3-60c3dc761e67 successfully sent 200.","Info: (Glean.core.Upload.PingUploadManager) Ping 7660e21c-ce5d-4ffe-b8a4-df8d95258ab8 successfully sent 200.","Info: (Glean.core.Upload.PingUploadManager) Ping 2fbe275e-714b-40a1-a8ae-09bf26c378c7 successfully sent 200.","Info: (Glean.core.Upload.PingUploadManager) Ping f31c9148-5090-4095-bd4b-b6aff781a323 successfully sent 200.","Info: (Glean.core.Upload.PingUploadManager) Ping ce4caf99-1dc3-4933-9974-7befb958d434 successfully sent 200."],"reftest_wait":false,
+  "resource_failures":0,"resource_timeouts":0,"resource_error_messages":[],
+  "stylesheets":48,"inert_stylesheets":0,"resolved_elements":880,
+  "fragments":700,"dropped_out_of_flow":0,"missing_element_styles":0,
+  "display_items":835,"glyph_runs":748,"scene_commands":872,"unsupported_svg_elements":0,
+  "interaction_probe":null
+}

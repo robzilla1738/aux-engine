@@ -1,8 +1,10 @@
 # Moonshot 04 follow-up wave — integrator log (2026-12-21)
 
 Starting point: `5732505e423503dc46c4a145705ee12a276bb239` (Moonshot 04 wave 1).
-Local `main`, not pushed. All workers commit on `m04b/*` branches in isolated
-worktrees; the integrator cherry-picks and verifies on `main`.
+Work is integrated on local `main` and pushed to
+`github.com/robzilla1738/aux-engine` as verified. All workers commit on
+`m04b/*`/`m04c/*` branches in isolated worktrees; the integrator cherry-picks
+and verifies on `main`.
 
 ## Integrated on main before this follow-up wave
 
@@ -157,16 +159,61 @@ changed. Reproduced 9/9 three times on Linux x86-64.
   remain and the appendChild/createElement src hooks stay. This fixed all four
   `cpu_waste_regression` failures exposed by child-authoritative state.
 
+## HTML surface conformance lane m04c/html (integrated)
+
+`evidence/moonshot04/idl-4-2026-12-21.md`; 18 implementation commits from
+`m04c/html` (lane base `1894fccd9`, lane implementation HEAD `fadee86b0`)
+cherry-picked onto `main` as `dc62daa06..4f8e497ae`, with evidence/report
+commit `78b6ebfe7` and spec-current test update `501eff60f`:
+
+- Tables (implicit `tbody`, live `rows`/`cells`/`tBodies` collections, section/
+  caption/row/cell APIs), dialog state/methods, `Origin`/`Origin.from`, HTML
+  event interfaces and `MessageEvent`/`StorageEvent` members, Canvas 2D +
+  TextMetrics/OffscreenCanvas/ImageBitmap/PNG, HTML form labels/selection/
+  choice/meter/progress/named constructors, media tracks/cues, option/all/
+  radio collections and `DOMStringList`, Web Storage surfaces, Navigator/
+  plugins/UserActivation/External, replaceable `external`, Document metadata/
+  collections/markup/streaming insertion, Element/ShadowRoot/HTMLElement
+  APIs, Window globals/BarProp/operations/receiver checks, `DataTransfer`/
+  `DragEvent`, and marquee state.
+- Fresh WPT `html/dom/idlharness.any.js`: **1,691/1,196/1 →
+  2,519/368/1** (+828 pass, **0 PASS→FAIL regressions, 0 errors**; missing
+  interfaces unchanged: `PerformanceEntry`, `PerformanceObserverEntryList`,
+  `Touch`, `TouchList`). Fresh 14-file selection: **1,969/147/39 →
+  1,977/139/39** (+8, all `FileAPI.idlharness.any.js`; 0 regressions).
+- Lane focused tests: `ae-dom` 184 lib, `ae-runtime` 137 lib + 59 new
+  integration tests across 15 binaries, `ae-js-vm`/`ae-runtime`/`ae-dom`
+  Clippy and fmt clean. Honest remaining gaps are listed in the lane receipt
+  (368 HTML/DOM failures, 4 missing interfaces, buffered streaming parser,
+  conservative sanitizer, solid-color Canvas gradients/patterns, in-memory
+  media state, no Navigation/Workers/EventSource/BroadcastChannel, etc.).
+
+## Integrator fixes after HTML lane integration
+
+- `501eff60f`: updated `ae-js-vm` unit tests to current specs after HTML wave
+  exposed an `outerHTML` setter and DOMString `TimerHandler`; `ae-js-vm` lib
+  504/504.
+- `7b0dda764`: `MessageChannel.prototype.port1`/`port2` expanded messaging
+  native IDs to 4080..4089 and collided with `N_DOM_COOKIE`/`N_DOM_COOKIE_SET`
+  (4088/4089), routing `document.cookie` to the MessageChannel brand check and
+  throwing `Illegal invocation`. Moved the messaging block to the free
+  5100..5110 gap between XSLT and HTML table natives and added compile-time
+  bounds assertions. `dom_bridge` 61/61 including the cookie/font test.
+- `1b9b64926`: HTML lane made `setSelectionRange` throw `InvalidStateError` on
+  selection-unsupported input types per HTML; renderer pointer-down and shell
+  host edit mirroring previously called it on any element with string `value`.
+  Both now require `typeof selectionStart === 'number'`. Live checkbox click
+  passes and `interactive_input` is 23/23.
+
 ## Latest integrated Linux x86-64 verification
 
-On current `main` through `13043eb0f` (all of net, API, CSS, XSLT, host,
-broker and test-fixture integration), `cargo xtask verify` on Boat VM
-`bx_uuv9a5qv`: **EXIT 0**; all gates green; workspace tests **4,971 passed,
-0 failed, 13 ignored** across 194 test binaries and 53 doc-test groups (247
-result groups). Log stored as
-`evidence/moonshot04/verify-linux-x86_64-2026-12-21.log` (412,807 bytes,
-6,621 lines, sha256
-`0c48697eb3d227710897346857d7729eb6bb877135859a9e59bbbcb6155291fb`).
+On current `main` through `1b9b64926` (all of net, API, CSS, XSLT, host, HTML
+and integrator fixes), `cargo xtask verify` on Boat VM `bx_uuv9a5qv`: **EXIT
+0**; all gates green; workspace tests **5,035 passed, 0 failed, 13 ignored**
+across 209 test binaries and 53 doc-test groups (262 result groups). Log
+stored as `evidence/moonshot04/verify-linux-x86_64-2026-12-21.log` (420,176
+bytes, 6,783 lines, sha256
+`c816aafa6f0789de8428820df91febd869e8c344724a19ddea14929d0494c889`).
 
 ## GitHub Actions CI (native three-platform + Miri)
 
@@ -176,21 +223,28 @@ Pushed to `origin/main` (robzilla1738/aux-engine) and monitored via API:
   `const MAP_FAILED: *mut c_void = usize::MAX as *mut c_void` in
   `crates/ae-ipc/src/shm.rs` under `-D implicit-provenance-casts`. Fixed with
   `std::ptr::without_provenance_mut::<c_void>(usize::MAX)` (`8b3e7b0a5`);
-  Miri job `156929344869` now **SUCCESS**.
-- `Verify (Linux x86-64)` job `156929345255` and `Verify (Linux arm64)` job
-  `156929345385` both **SUCCESS** on native GitHub runners (run `50845656805`,
-  commit `f0f675bd7`).
-- Before those fixes, Linux x86-64 failed only
+  Miri job `156929344869` (run `50845656805`) and `156981168076` (run
+  `50860558887`) both **SUCCESS**.
+- `Verify (Linux x86-64)` healthy jobs `156929345255` and `156981168478`,
+  `Verify (Linux arm64)` jobs `156929345385` and `156981168744`, and
+  `Verify (macOS arm64)` job `156981168689` are all **SUCCESS** on native
+  GitHub runners (run `50860558887` at `1b9b64926` includes HTML integration
+  and fixes; both oracle jobs `156981168662` and `156981168374` also passed).
+- Before the stabilization fixes, Linux x86-64 failed only
   `progressive_shell` commit <600ms under nine-test parallel contention, and
   Linux arm64 failed only `h2::tests::live_loopback_h2_get_round_trip` with
   RST-before-read. `f0f675bd7` serializes progressive_shell tests within their
   binary (thresholds unchanged) and makes the h2 loopback server half-close
   and drain while the client drops before joining.
-- `Verify (macOS arm64)` job `156929345595` was cancelled by Actions with no
-  steps on run `50845656805`; a fresh run is needed. Local macOS remains
-  blocked on host launchd/MTLCompilerService as above.
+- Local macOS remains blocked on host launchd/MTLCompilerService as above;
+  native macOS arm64 is now measured green by GitHub CI.
 
-## Active lane
+## Lane status
 
-`m04c/html` (HTML surface conformance) is still running; results will be
-cherry-picked and verified in the next pass.
+All declared follow-up lanes for Moonshot 04 (networking, API/IDL, CSS shapes,
+XSLT, host child-authority, and HTML wave 3) are integrated and verified on
+current `main`. No implementation lane remains active; the open items are the
+unmeasured gates and honest gaps listed in the status dashboard and lane
+receipts. GitHub Actions CI run `50860558887` at `1b9b64926` completed
+all-success: Miri, both oracle jobs, and native Linux x86-64, Linux arm64, and
+macOS arm64 Verify jobs.

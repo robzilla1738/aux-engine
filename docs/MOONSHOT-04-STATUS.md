@@ -27,10 +27,10 @@ cannot run is a failure in the denominator.
 
 | Gate | Result | Note |
 | --- | --- | --- |
-| Linux x86-64 `cargo xtask verify` | **EXIT 0 — all gates passed** | Latest run on Boat VM `bx_uuv9a5qv` (Ubuntu 24.04 x86-64, 8 vCPU, 15 GiB, rustc 1.99.0): **4,971 passed, 0 failed, 13 ignored** across 194 test binaries + 53 doc-test groups (247 result groups). Log sha256 `0c48697eb3d227710897346857d7729eb6bb877135859a9e59bbbcb6155291fb` (`evidence/moonshot04/verify-linux-x86_64-2026-12-21.log`). |
-| Linux arm64 `cargo xtask verify` | **CI Verify (Linux arm64) SUCCESS** | GitHub Actions native `ubuntu-24.04-arm` run `50845656805`, job `156929345385` on commit `f0f675bd7` passed. Local cross-check evidence also: `cargo check`/Clippy `--target aarch64-unknown-linux-gnu` exit 0 and QEMU `ae-ipc` 7/7 + `ae-ipc-schema` 8/8. |
-| Linux x86-64 CI | **CI Verify (Linux x86-64) SUCCESS** | GitHub Actions native `ubuntu-24.04` run `50845656805`, job `156929345255` on `f0f675bd7` passed; `Miri Strict Provenance` job `156929344869` passed after the strict-provenance `MAP_FAILED` fix. |
-| macOS arm64 `cargo xtask verify` | **local host blocked; GitHub macOS job cancelled without steps** | Local build/workspace Clippy pass; workspace tests blocked by unreachable `MTLCompilerService` (host launchd/XPC error 141; log `evidence/moonshot04/verify-macos-arm64-host-blocked-2026-12-20.log`). GitHub CI macOS Verify job `156929345595` was cancelled with no steps on run `50845656805`; a fresh run is required to measure native macOS. |
+| Linux x86-64 `cargo xtask verify` | **EXIT 0 — all gates passed** | Latest run on Boat VM `bx_uuv9a5qv` (Ubuntu 24.04 x86-64, 8 vCPU, 15 GiB, rustc 1.99.0) through `1b9b64926`: **5,035 passed, 0 failed, 13 ignored** across 209 test binaries + 53 doc-test groups (262 result groups). Log sha256 `c816aafa6f0789de8428820df91febd869e8c344724a19ddea14929d0494c889` (`evidence/moonshot04/verify-linux-x86_64-2026-12-21.log`). |
+| Linux arm64 `cargo xtask verify` | **CI Verify (Linux arm64) SUCCESS** | GitHub Actions native `ubuntu-24.04-arm` run `50860558887`, job `156981168744` on commit `1b9b64926` passed; earlier run `50845656805` job `156929345385` on `f0f675bd7` passed. Local cross-check evidence also: `cargo check`/Clippy `--target aarch64-unknown-linux-gnu` exit 0 and QEMU `ae-ipc` 7/7 + `ae-ipc-schema` 8/8. |
+| Linux x86-64 CI | **CI Verify (Linux x86-64) SUCCESS** | GitHub Actions native `ubuntu-24.04` run `50860558887`, job `156981168478` on `1b9b64926` passed; `Miri Strict Provenance` job `156981168076` passed, as did Linux/macOS oracle jobs (`156981168662`, `156981168374`). Earlier run `50845656805` on `f0f675bd7` also passed. |
+| macOS arm64 `cargo xtask verify` | **CI Verify (macOS arm64) SUCCESS** | GitHub Actions native macOS arm64 run `50860558887`, job `156981168689` on commit `1b9b64926` passed (all verify steps including workspace tests and WPT rendering). Local host remains blocked by unreachable `MTLCompilerService` (host launchd/XPC error 141; log `evidence/moonshot04/verify-macos-arm64-host-blocked-2026-12-20.log`), so the native macOS measurement is from GitHub CI. |
 | Full WPT (all standard directories, wptserve + testdriver) | **unmeasured** | Targeted CSS shapes/ratchets, IDL harness slices, a11y corpus and DOM runner slices exist; full harness remains open. |
 | Full Test262 all four tiers | **not completed** | Existing tier-0 52,336/52,336 and tier-2 42,481/52,218 (stale flag) receipts remain. A new all-tier release run on VM was terminated as too slow after `built-ins/RegExp` unit-cost check (~4.3 s per heavy regex test; no claim made). |
 | 10,000-site corpus / 300 app journeys | **unmeasured** | No new site corpus run. |
@@ -77,13 +77,36 @@ own commits. Detailed receipts are in `evidence/moonshot04/`.
   document/fragment transforms). Fresh 14-file selection
   **1,955/161/39 → 1,969/147/39** (+14; 0 PASS→FAIL regressions);
   `dom.idlharness` **1,243/18/0 → 1,257/4/0**. 7 new integration tests.
-- Focused: `ae-js-vm` 503 lib, `ae-runtime` 137 lib, `ae-dom` 180 lib,
-  `dom_bridge` 61/61, xpath 6, validation 2, html_surface 1, html_reflection 2,
-  xslt 7.
-- Still open: HTML surface gaps (OffscreenCanvas/TextMetrics/EventSource/
-  Navigation/Sanitizer/media tracks/workers/DataTransfer/ElementInternals/
-  table/dialog/collections), XPath variables/namespace axes, XSLT external
-  document loading and output-method edge behavior.
+- **HTML wave 3 (`m04c/html`, cherry-picked `dc62daa06..4f8e497ae` +
+  evidence `78b6ebfe7`)**: 18 implementation commits add real tables (implicit
+  `tbody`, live row/cell collections, section/caption APIs), dialog state and
+  methods, `Origin`/`Origin.from`, HTML event interfaces and `MessageEvent`/
+  `StorageEvent` members, Canvas 2D/TextMetrics/OffscreenCanvas/ImageBitmap/PNG,
+  form labels/selection/choice/meter/progress APIs and named constructors,
+  media/tracks/cues, option/all/radio collections and `DOMStringList`, Web
+  Storage surfaces, Navigator/plugins/UserActivation/External, replaceable
+  `external`, Document metadata/collections/markup/insertion/streaming HTML,
+  Element/ShadowRoot/HTMLElement members, Window globals/BarProp/operations/
+  receiver checks, `DataTransfer`/`DragEvent`, and marquee state. Fresh WPT:
+  - `html/dom/idlharness.any.js` **1,691/1,196/1 → 2,519/368/1**
+    (+828 pass, **0 PASS→FAIL regressions, 0 errors**; missing interfaces
+    unchanged at 4: `PerformanceEntry`, `PerformanceObserverEntryList`,
+    `Touch`, `TouchList`);
+  - 14-file selection **1,969/147/39 → 1,977/139/39** (+8, all in
+    `FileAPI.idlharness.any.js`; 0 regressions).
+  - Focused lane: `ae-js-vm`+`ae-runtime`+`ae-dom` Clippy/fmt clean,
+    `ae-dom` 184 lib, `ae-runtime` 137 lib + 59 new integration tests,
+    `html/dom` receipts in `evidence/moonshot04/idl-4-2026-12-21.md`.
+- Focused: `ae-js-vm` 504 lib (after spec-current reflection/TimerHandler test
+  updates `501eff60f`), `ae-runtime` 137 lib, `ae-dom` 184 lib, `dom_bridge`
+  61/61, xpath 6, validation 2, html_surface 1, html_reflection 2, xslt 7,
+  `interactive_input` 23/23.
+- Still open: remaining HTML/DOM idlharness failures (**368**, concentrated in
+  EventSource, Navigation/Workers/BroadcastChannel/VisibilityState, Sanitizer,
+  ElementInternals/CustomStateSet/CloseWatcher, plus partial Window/Canvas/
+  media/forms edges; see `evidence/moonshot04/idl-4-2026-12-21.md`), XPath
+  variables/namespace axes, XSLT external document loading and output-method
+  edge behavior.
 
 ### Networking
 
@@ -129,7 +152,17 @@ own commits. Detailed receipts are in `evidence/moonshot04/`.
 - `f0f675bd7`: h2 loopback test drains/half-closes to avoid RST-before-read,
   and progressive-shell tests are serialized in their binary to remove
   scheduler contention; engine thresholds unchanged; GitHub native Linux
-  x86-64 and Linux arm64 `Verify` jobs pass.
+  x86-64 and Linux arm64 `Verify` jobs pass on that commit.
+- `501eff60f`: updated reflection/TimerHandler unit tests to current specs after
+  HTML wave added `outerHTML` setter and DOMString `TimerHandler`.
+- `7b0dda764`: moved `MessageChannel` native IDs into the free 5100..5110 gap
+  with compile-time bounds assertions after HTML lane's `port1`/`port2` IDs
+  collided with `Document.cookie` (4088/4089); restored `document.cookie` and
+  `dom_bridge` 61/61.
+- `1b9b64926`: guarded renderer pointer-down and host edit mirroring with
+  `typeof selectionStart === 'number'` so selection-capable-only
+  `setSelectionRange` never throws on checkboxes/radios/buttons; restored
+  live-document checkbox clicking (`interactive_input` 23/23).
 - `0d6462e1f` / `d8f6e8a1b`: progressive-shell delayed image/font fixture now
   uses an explicit latch instead of racing a fixed 380 ms server delay; engine
   thresholds unchanged; Linux `progressive_shell` 9/9 repeated.
@@ -138,15 +171,17 @@ own commits. Detailed receipts are in `evidence/moonshot04/`.
   8/8.
 - All `src` unsafe budgets unchanged; ledger 0 violations.
 
-### Active follow-up lane
+### Follow-up lanes integrated
 
-- `m04c/html` — HTML surface conformance wave (in progress; not merged at the
-  time of this status update).
+All declared Moonshot 04 follow-up lanes (networking, API/IDL, CSS shapes,
+XSLT, host child-authority, and HTML wave 3) are integrated on `main`. No
+implementation lane remains active; the remaining work queue below is
+unmeasured or unimplemented scope.
 
 ## Remaining work queue (honest)
 
-- Native Linux arm64 and Wayland gate; macOS full verify on a healthy login/XPC
-  session or CI.
+- Native Linux arm64 and Wayland gate; macOS full verify is green on GitHub
+  native arm64 CI; local macOS host remains blocked by launchd/XPC.
 - Full WPT with wptserve/testdriver across all standard directories, with
   Chrome/Firefox/Safari differential oracles; full Test262 all four tiers;
   10,000-site corpus and 300 app journeys; pinned perf lab

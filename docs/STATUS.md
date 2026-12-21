@@ -80,19 +80,23 @@ and [integrator-2026-12-21.md](../evidence/moonshot04/integrator-2026-12-21.md).
 - **Linux x86-64 `cargo xtask verify`**: EXIT 0, all gates passed (provision,
   fmt, build, workspace Clippy, workspace tests, specgen, corpus smokes, parse
   audits, oracle smoke, fuzz compile, cargo-deny, unsafe ledger 0 violations,
-  Oxlint 0/0, WPT exclusions, binding parity): **4,971 passed, 0 failed, 13
-  ignored** across 194 test binaries and 53 doc-test groups (247 result
-  groups); log sha256
-  `0c48697eb3d227710897346857d7729eb6bb877135859a9e59bbbcb6155291fb`.
-  GitHub Actions native **Verify (Linux x86-64)** and **Verify (Linux arm64)**
-  both passed on run `50845656805` (`f0f675bd7`), and **Miri Strict Provenance**
-  passed after the strict-provenance `MAP_FAILED` fix (`8b3e7b0a5`).
+  Oxlint 0/0, WPT exclusions, binding parity) through HTML lane integration:
+  **5,035 passed, 0 failed, 13 ignored** across 209 test binaries and 53
+  doc-test groups (262 result groups); log
+  `evidence/moonshot04/verify-linux-x86_64-2026-12-21.log`, sha256
+  `c816aafa6f0789de8428820df91febd869e8c344724a19ddea14929d0494c889`.
+  GitHub Actions native **Verify (Linux x86-64)**, **Verify (Linux arm64)**,
+  **Verify (macOS arm64)**, **Miri Strict Provenance**, and both **Pinned
+  corpora & reference oracles** jobs all passed on run `50860558887` at
+  `1b9b64926` (Linux x86 job `156981168478`, Linux arm64 `156981168744`,
+  macOS arm64 `156981168689`, Miri `156981168076`). Earlier run `50851689238`
+  on `df96f60cb` also completed all-success, and Miri passed after the
+  strict-provenance `MAP_FAILED` fix (`8b3e7b0a5`).
   On macOS arm64 locally, build and workspace Clippy passed, then workspace
   tests stopped at `ae-compositor`'s `metal_offscreen_frame_matches_the_gpu_hal_triangle`
   because this host's user launchd domain is unreachable
-  (`MTLCompilerService` XPC lookup error 141 `Reentrancy avoided`); the GitHub
-  macOS Verify job was cancelled without steps on run `50845656805` and needs
-  a fresh run. Full macOS verify is not claimed green on this host.
+  (`MTLCompilerService` XPC lookup error 141 `Reentrancy avoided`); full macOS
+  verify is not claimed green on this host.
 - **CSS Shapes + ratchets**: WPT `css-shapes` **30/245 → 164/245 → 245/245
   pass, 0 fail/error/skip** with real `path()`/`shape()` flattening,
   shape-image `url()`/linear-gradient alpha masks + `shape-image-threshold`,
@@ -102,12 +106,25 @@ and [integrator-2026-12-21.md](../evidence/moonshot04/integrator-2026-12-21.md).
   **677/678 recursive pairs, 676 pixel-identical, 0 fail, 1 skip** (`css-color`
   320/321, `css-display` 226/226, `css-nesting` 17/17, `css-shadow` 114/114).
 - **WPT IDL/DOM/XSLT**: 14-file idlharness **1,496/620/39 → 1,895/221/39 →
-  1,955/161/39 → 1,969/147/39** (+473 pass over baseline);
-  `html/dom/idlharness` **1,102/1,785/1 → 1,501/1,386/1 → 1,691/1,196/1**;
-  URL 77/0, uievents 146/0, geometry 158/0/39, selection-api 65/14. Added
-  XPath 1.0 evaluator/DOM XPath interfaces, constraint validation/
-  ValidityState, event-handler attributes/interface enumerability, token-list
-  and reflected attribute surfaces, and real `XSLTProcessor` over `ae-xslt`.
+  1,955/161/39 → 1,969/147/39 → 1,977/139/39** (+481 pass over baseline);
+  `html/dom/idlharness` **1,102/1,785/1 → 1,501/1,386/1 → 1,691/1,196/1 →
+  2,519/368/1** (+1,417 pass over baseline; 0 PASS→FAIL regressions in the
+  HTML wave); URL 77/0, uievents 146/0, geometry 158/0/39, selection-api 65/14.
+  Added XPath 1.0 evaluator/DOM XPath interfaces, constraint validation/
+  ValidityState, event-handler attributes/interface enumerability, token-list/
+  reflected attributes, and real `XSLTProcessor` over `ae-xslt`.
+- **HTML surface wave**: 18 implementation commits from `m04c/html` add real
+  HTML tables (implicit `tbody`, live row/cell collections, section APIs),
+  dialog state, `Origin`/`Origin.from`, HTML event interfaces, Canvas 2D/
+  TextMetrics/OffscreenCanvas/ImageBitmap/PNG, form labels/selection/choice/
+  meter/progress, media tracks/cues, option/all/radio collections,
+  `DOMStringList`, Web Storage surfaces, Navigator/plugins/UserActivation/
+  External, Document metadata/collections/markup/streaming insertion,
+  Element/ShadowRoot/HTMLElement insertion APIs, Window globals/BarProp/
+  operations, `DataTransfer`/`DragEvent`, and marquee state. Fresh
+  `html/dom/idlharness` **1,691/1,196/1 → 2,519/368/1** (+828 pass, 0
+  PASS→FAIL regressions, 0 errors); `ae-dom` 184 lib, `ae-runtime` 137 lib + 59
+  new integration tests; receipt `evidence/moonshot04/idl-4-2026-12-21.md`.
 - **A11y**: static WPT accessibility runnable assertions **1,088/1,088 →
   1,188/1,188** (+100; 7 skipped, 18 unsupported documented).
 - **Networking**: `ae-net` lib **179 → 206 → 230**; fresh URL 4,338/4,338,
@@ -126,13 +143,17 @@ and [integrator-2026-12-21.md](../evidence/moonshot04/integrator-2026-12-21.md).
   `ae-audio`, WPT-prelude Oxlint (0/0), declared corpus-patch provisioning for
   CI, glyph-snap goldens, a latched deterministic progressive-shell fixture
   (serialized within its binary to remove CI scheduler contention), the
-  broker's stray `setTimeout(sweep, 0)` timer, and a race-safe h2 loopback
-  test.
+  broker's stray `setTimeout(sweep, 0)` timer, a race-safe h2 loopback test,
+  the `MessageChannel`/`Document.cookie` native-ID collision fix (`7b0dda764`),
+  and a selection-capable guard for renderer/host `setSelectionRange` calls
+  (`1b9b64926`).
 - Open: native Linux arm64/Wayland, macOS gate on a healthy login session/CI,
   full WPT/testdriver harness with browser oracles, full Test262 four tiers,
-  10,000-site/300-app corpus, pinned perf lab, remaining HTML API/IDL gaps,
-  non-`with_root_document` shadow mirrors, and documented networking/a11y
-  edge gaps.
+  10,000-site/300-app corpus, pinned perf lab, remaining HTML/DOM API/IDL
+  gaps (368 idlharness failures, mainly EventSource/Navigation/Workers/
+  Sanitizer/ElementInternals/CloseWatcher plus partial Canvas/media/forms
+  edges), non-`with_root_document` shadow mirrors, and documented networking/
+  a11y edge gaps.
 
 ### December 17 Moonshot 03 M1 slice (`2b35a9270`)
 

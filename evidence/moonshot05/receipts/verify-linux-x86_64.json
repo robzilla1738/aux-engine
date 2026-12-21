@@ -1,9 +1,9 @@
 {
   "schema": "aux-engine/verify-receipt/1",
   "platform": "linux-x86_64",
-  "title": "cargo xtask verify (Linux x86-64, final Moonshot 05 tree plus scoreboard truth follow-up)",
-  "engineSha": "e25d6b224b0363ab71c10b2d42e364a7dba1ab90",
-  "recordedAt": "2026-12-21T22:32:10Z",
+  "title": "cargo xtask verify (Linux x86-64, final Moonshot 05 code tree)",
+  "engineSha": "01799826dc081584cacfadc7fa2530bd4a7247aa",
+  "recordedAt": "2026-12-21T23:05:07Z",
   "exit": 0,
   "passed": 5078,
   "failed": 0,

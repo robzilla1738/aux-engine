@@ -6585,43 +6585,19 @@ pub(crate) fn call<'gc>(
         N_DOM_GET_BY_TAG_NAME_NS => vm.dom_get_elements_by_tag_name_ns(this, arg(0), arg(1)),
         N_DOM_GET_BY_CLASS_NAME => vm.dom_get_elements_by_class_name(this, arg(0)),
         N_DOM_GET_BY_NAME => vm.dom_get_elements_by_name(this, arg(0)),
-        N_DOM_APPEND_CHILD => {
-            let value = vm.dom_append_child(this, arg(0))?;
-            vm.ce_after_mutation(value)
-        }
-        N_DOM_INSERT_BEFORE => {
-            let value = vm.dom_insert_before(this, arg(0), arg(1), args.len())?;
-            vm.ce_after_mutation(value)
-        }
-        N_DOM_REPLACE_CHILD => {
-            let value = vm.dom_replace_child(this, arg(0), arg(1), args.len())?;
-            vm.ce_after_mutation(value)
-        }
-        N_DOM_REMOVE_CHILD => {
-            let value = vm.dom_remove_child(this, arg(0))?;
-            vm.ce_after_mutation(value)
-        }
+        N_DOM_APPEND_CHILD => vm.dom_append_child(this, arg(0)),
+        N_DOM_INSERT_BEFORE => vm.dom_insert_before(this, arg(0), arg(1), args.len()),
+        N_DOM_REPLACE_CHILD => vm.dom_replace_child(this, arg(0), arg(1), args.len()),
+        N_DOM_REMOVE_CHILD => vm.dom_remove_child(this, arg(0)),
         N_DOM_CLONE_NODE => vm.dom_clone_node(this, arg(0)),
         N_DOM_TEMPLATE_CONTENT => vm.dom_template_content(this),
         N_DOM_CONTAINS => vm.dom_contains(this, arg(0)),
         N_DOM_COMPARE_DOCUMENT_POSITION => vm.dom_compare_document_position(this, arg(0)),
-        N_DOM_REMOVE => {
-            let value = vm.dom_remove(this)?;
-            vm.ce_after_mutation(value)
-        }
+        N_DOM_REMOVE => vm.dom_remove(this),
         N_DOM_HAS_CHILD_NODES => vm.dom_has_child_nodes(this),
-        N_DOM_APPEND => {
-            let value = vm.dom_append(this, args)?;
-            vm.ce_after_mutation(value)
-        }
-        N_DOM_PREPEND => {
-            let value = vm.dom_prepend(this, args)?;
-            vm.ce_after_mutation(value)
-        }
-        N_DOM_REPLACE_CHILDREN => {
-            let value = vm.dom_replace_children(this, args)?;
-            vm.ce_after_mutation(value)
-        }
+        N_DOM_APPEND => vm.dom_append(this, args),
+        N_DOM_PREPEND => vm.dom_prepend(this, args),
+        N_DOM_REPLACE_CHILDREN => vm.dom_replace_children(this, args),
         N_DOM_SET_ATTRIBUTE => vm.dom_set_attribute_observed(this, arg(0), arg(1)),
         N_DOM_SET_ATTRIBUTE_NS => vm.dom_set_attribute_ns_observed(this, arg(0), arg(1), arg(2)),
         N_DOM_GET_ATTRIBUTE_NS => vm.dom_get_attribute_ns(this, arg(0), arg(1)),
@@ -6733,10 +6709,7 @@ pub(crate) fn call<'gc>(
         N_DOM_ID_SET => vm.dom_set_id_observed(this, arg(0)),
         N_DOM_DATA => vm.dom_data(this),
         N_DOM_TEXT_CONTENT => vm.dom_text_content(this),
-        N_DOM_TEXT_CONTENT_SET => {
-            let value = vm.dom_set_text_content(this, arg(0))?;
-            vm.ce_after_mutation(value)
-        }
+        N_DOM_TEXT_CONTENT_SET => vm.dom_set_text_content(this, arg(0)),
         N_DOM_NODE_TYPE => vm.dom_node_type(this),
         N_DOM_NODE_NAME => vm.dom_node_name(this),
         N_DOM_PARENT => vm.dom_parent(this),
@@ -6817,10 +6790,7 @@ pub(crate) fn call<'gc>(
         N_DOM_COOKIE_SET => vm.dom_document_set_cookie(this, arg(0)),
         N_DOM_READY_STATE => vm.dom_document_ready_state(this),
         N_DOM_INNER_HTML => vm.dom_inner_html(this),
-        N_DOM_INNER_HTML_SET => {
-            let value = vm.dom_set_inner_html(this, arg(0))?;
-            vm.ce_after_mutation(value)
-        }
+        N_DOM_INNER_HTML_SET => vm.dom_set_inner_html(this, arg(0)),
         N_DOM_OUTER_HTML => vm.dom_outer_html(this),
         N_DOM_TAG_NAME => vm.dom_tag_name(this),
         N_DOM_LOCAL_NAME => vm.dom_local_name(this),
@@ -6847,10 +6817,7 @@ pub(crate) fn call<'gc>(
         N_DOM_SHADOW_SERIALIZABLE => vm.dom_shadow_serializable(this),
         N_DOM_SHADOW_CLONABLE => vm.dom_shadow_clonable(this),
         N_DOM_SHADOW_INNER_HTML => vm.dom_shadow_inner_html(this),
-        N_DOM_SHADOW_INNER_HTML_SET => {
-            let value = vm.dom_set_shadow_inner_html(this, arg(0))?;
-            vm.ce_after_mutation(value)
-        }
+        N_DOM_SHADOW_INNER_HTML_SET => vm.dom_set_shadow_inner_html(this, arg(0)),
         N_DOM_SLOT => vm.dom_slot(this),
         N_DOM_SLOT_SET => vm.dom_set_slot(this, arg(0)),
         N_DOM_STYLE_SHEETS => vm.dom_style_sheets(this),
@@ -6908,18 +6875,9 @@ pub(crate) fn call<'gc>(
         N_DOM_SUBSTRING_DATA => vm.dom_substring_data(this, arg(0), arg(1), args.len()),
         N_DOM_SPLIT_TEXT => vm.dom_split_text(this, arg(0), args.len()),
         N_DOM_NORMALIZE => vm.dom_normalize(this),
-        N_DOM_BEFORE => {
-            let value = vm.dom_before(this, args)?;
-            vm.ce_after_mutation(value)
-        }
-        N_DOM_AFTER => {
-            let value = vm.dom_after(this, args)?;
-            vm.ce_after_mutation(value)
-        }
-        N_DOM_REPLACE_WITH => {
-            let value = vm.dom_replace_with(this, args)?;
-            vm.ce_after_mutation(value)
-        }
+        N_DOM_BEFORE => vm.dom_before(this, args),
+        N_DOM_AFTER => vm.dom_after(this, args),
+        N_DOM_REPLACE_WITH => vm.dom_replace_with(this, args),
         N_DOM_CLASS_LIST => vm.dom_class_list(this),
         N_DOM_CLASS_LIST_SET => vm.dom_set_class_list(this, arg(0)),
         N_DOM_TOKEN_LIST_LENGTH => vm.dom_token_list_length(this),
@@ -7035,18 +6993,9 @@ pub(crate) fn call<'gc>(
             vm.xml_serializer_serialize_to_string(this, arg(0), args.len())
         }
         N_DOM_HAS_ATTRIBUTES => vm.dom_has_attributes(this),
-        N_DOM_INSERT_ADJACENT_ELEMENT => {
-            let value = vm.dom_insert_adjacent_element(this, arg(0), arg(1))?;
-            vm.ce_after_mutation(value)
-        }
-        N_DOM_INSERT_ADJACENT_TEXT => {
-            let value = vm.dom_insert_adjacent_text(this, arg(0), arg(1))?;
-            vm.ce_after_mutation(value)
-        }
-        N_DOM_INSERT_ADJACENT_HTML => {
-            let value = vm.dom_insert_adjacent_html(this, arg(0), arg(1))?;
-            vm.ce_after_mutation(value)
-        }
+        N_DOM_INSERT_ADJACENT_ELEMENT => vm.dom_insert_adjacent_element(this, arg(0), arg(1)),
+        N_DOM_INSERT_ADJACENT_TEXT => vm.dom_insert_adjacent_text(this, arg(0), arg(1)),
+        N_DOM_INSERT_ADJACENT_HTML => vm.dom_insert_adjacent_html(this, arg(0), arg(1)),
         N_DOM_COLLECTION_LENGTH => vm.dom_collection_length(this),
         N_DOM_COLLECTION_ITEM => vm.dom_collection_item(this, arg(0)),
         N_DOM_COLLECTION_NAMED_ITEM => vm.dom_collection_named_item(this, arg(0)),

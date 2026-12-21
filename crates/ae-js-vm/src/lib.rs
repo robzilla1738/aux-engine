@@ -12278,7 +12278,7 @@ mod dom_tests {
 
     /// Moving-GC safety regression: `appendChild` returns the appended node
     /// wrapper even when `connectedCallback` triggers minor collections inside
-    /// `ce_after_mutation`.
+    /// `ce_after_tree_mutation`.
     #[test]
     fn custom_element_append_child_roots_result_across_gc_in_connected_callback()
     -> Result<(), VmError> {

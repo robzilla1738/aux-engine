@@ -635,6 +635,7 @@ impl<'gc> Interp<'gc> {
             console_host: None,
             dom_host: None,
             dom_active_traversers: Vec::new(),
+            ce_pending_roots: Vec::new(),
             module_loader: None,
             module_byte_loader: None,
             script_referrer: String::new(),

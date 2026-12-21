@@ -2715,11 +2715,8 @@ impl<'gc> Interp<'gc> {
         // Convert CR / CRLF / LF per HTML §3.2.7; inside `<style>`/`<script>` raw text
         // elements or single-line text, normalizing `\r\n` -> `\n` preserves CSS/script lines.
         let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-        let res = {
-            let s = self.new_string(&normalized)?;
-            self.dom_set_text_content(this, s)?
-        };
-        self.ce_after_mutation(res)
+        let s = self.new_string(&normalized)?;
+        self.dom_set_text_content(this, s)
     }
 
     fn require_html_element_handle(&mut self, this: Val<'gc>) -> Result<u64, Fail<'gc>> {

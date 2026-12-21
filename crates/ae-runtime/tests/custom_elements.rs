@@ -465,3 +465,27 @@ fn upgrade_failure_is_reported_and_not_retried() -> TestResult {
     assert_eq!(window.eval("attempts")?.value, "1");
     Ok(())
 }
+
+#[test]
+fn nested_mutations_from_callbacks_queue_reactions_in_the_same_pass() -> TestResult {
+    let mut window = window()?;
+    window.eval(
+        "var nestedLog = [];
+         class OuterNested extends HTMLElement {
+           connectedCallback() {
+             nestedLog.push('outer');
+             var inner = document.createElement('x-inner-nested');
+             document.body.appendChild(inner);
+           }
+         }
+         class InnerNested extends HTMLElement {
+           connectedCallback() { nestedLog.push('inner'); }
+         }
+         customElements.define('x-outer-nested', OuterNested);
+         customElements.define('x-inner-nested', InnerNested);
+         var outer = document.createElement('x-outer-nested');
+         document.body.appendChild(outer);",
+    )?;
+    assert_eq!(window.eval("nestedLog.join(',')")?.value, "outer,inner");
+    Ok(())
+}

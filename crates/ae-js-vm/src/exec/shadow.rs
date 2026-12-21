@@ -329,8 +329,10 @@ impl<'gc> Interp<'gc> {
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let (root, _) = self.dom_shadow_receiver(this)?;
         let html = self.to_string(value)?;
+        let mut roots = self.dom_host_call(|host| host.child_nodes(root))?;
         self.dom_host_call(|host| host.set_shadow_inner_html(root, &html))?;
-        Ok(Val::undef())
+        roots.push(root);
+        self.ce_after_tree_mutation(Val::undef(), &roots)
     }
 
     fn dom_slot_element(&mut self, this: Val<'gc>) -> Result<u64, Fail<'gc>> {

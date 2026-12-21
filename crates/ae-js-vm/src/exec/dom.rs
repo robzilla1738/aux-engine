@@ -387,6 +387,16 @@ impl<'gc> Interp<'gc> {
         Ok(fragment)
     }
 
+    /// Roots of the elements a node insertion adds to the tree: the node
+    /// itself, or the children of a DocumentFragment that are moved out of it.
+    fn dom_mutation_inserted_roots(&mut self, node: u64) -> Result<Vec<u64>, Fail<'gc>> {
+        if self.dom_host_call(|host| host.node_type(node))? == NODE_TYPE_FRAGMENT {
+            self.dom_host_call(|host| host.child_nodes(node))
+        } else {
+            Ok(vec![node])
+        }
+    }
+
     /// Converts an absent or explicitly `undefined` Web IDL optional string to
     /// its default; any other value goes through `ToString`.
     fn dom_optional_string(&mut self, value: Val<'gc>) -> Result<String, Fail<'gc>> {
@@ -1384,8 +1394,10 @@ impl<'gc> Interp<'gc> {
             self.dom_pre_remove_node(child)?;
         }
         child = self.dom_adopt_into_parent(parent, child)?;
+        let roots = self.dom_mutation_inserted_roots(child)?;
         self.dom_host_call(|host| host.append_child(parent, child))?;
-        self.dom_wrap(child)
+        let result = self.dom_wrap(child)?;
+        self.ce_after_tree_mutation(result, &roots)
     }
 
     pub(crate) fn dom_remove_child(
@@ -1397,7 +1409,8 @@ impl<'gc> Interp<'gc> {
         let child = self.dom_node_argument(child)?;
         self.dom_pre_remove_child_of(parent, child)?;
         self.dom_host_call(|host| host.remove_child(parent, child))?;
-        self.dom_wrap(child)
+        let result = self.dom_wrap(child)?;
+        self.ce_after_tree_mutation(result, &[child])
     }
 
     pub(crate) fn dom_insert_before(
@@ -1420,8 +1433,10 @@ impl<'gc> Interp<'gc> {
             self.dom_pre_remove_node(node)?;
         }
         node = self.dom_adopt_into_parent(parent, node)?;
+        let roots = self.dom_mutation_inserted_roots(node)?;
         let inserted = self.dom_host_call(|host| host.insert_before(parent, node, child))?;
-        self.dom_wrap(inserted)
+        let result = self.dom_wrap(inserted)?;
+        self.ce_after_tree_mutation(result, &roots)
     }
 
     pub(crate) fn dom_replace_child(
@@ -1447,8 +1462,11 @@ impl<'gc> Interp<'gc> {
             self.dom_pre_remove_node(node)?;
         }
         node = self.dom_adopt_into_parent(parent, node)?;
+        let mut roots = vec![child];
+        roots.extend(self.dom_mutation_inserted_roots(node)?);
         self.dom_host_call(|host| host.replace_child(parent, node, child))?;
-        self.dom_wrap(child)
+        let result = self.dom_wrap(child)?;
+        self.ce_after_tree_mutation(result, &roots)
     }
 
     /// Spec: WHATWG HTML §4.12.3, HTMLTemplateElement.content [SameObject].
@@ -1598,6 +1616,7 @@ impl<'gc> Interp<'gc> {
         if let Some(parent) = self.dom_host_call(|host| host.parent(handle))? {
             self.dom_pre_remove_node(handle)?;
             self.dom_host_call(|host| host.remove_child(parent, handle))?;
+            return self.ce_after_tree_mutation(Val::undef(), &[handle]);
         }
         Ok(Val::undef())
     }
@@ -1682,8 +1701,9 @@ impl<'gc> Interp<'gc> {
         let parent = self.dom_handle(this)?;
         let document = self.dom_document_of(parent)?;
         let fragment = self.dom_build_fragment(args, document)?;
+        let roots = self.dom_host_call(|host| host.child_nodes(fragment))?;
         self.dom_host_call(|host| host.append_child(parent, fragment))?;
-        Ok(Val::undef())
+        self.ce_after_tree_mutation(Val::undef(), &roots)
     }
 
     pub(crate) fn dom_prepend(
@@ -1694,9 +1714,10 @@ impl<'gc> Interp<'gc> {
         let parent = self.dom_handle(this)?;
         let document = self.dom_document_of(parent)?;
         let fragment = self.dom_build_fragment(args, document)?;
+        let roots = self.dom_host_call(|host| host.child_nodes(fragment))?;
         let first = self.dom_host_call(|host| host.first_child(parent))?;
         self.dom_host_call(|host| host.insert_before(parent, fragment, first))?;
-        Ok(Val::undef())
+        self.ce_after_tree_mutation(Val::undef(), &roots)
     }
 
     pub(crate) fn dom_replace_children(
@@ -1707,13 +1728,17 @@ impl<'gc> Interp<'gc> {
         let parent = self.dom_handle(this)?;
         let document = self.dom_document_of(parent)?;
         let fragment = self.dom_build_fragment(args, document)?;
+        let inserted_roots = self.dom_host_call(|host| host.child_nodes(fragment))?;
         // Spec: WHATWG DOM §4.2.3, replace all — the host suppresses both halves
         // and queues one tree mutation record for the whole operation.
-        for child in self.dom_host_call(|host| host.child_nodes(parent))? {
+        let removed_roots = self.dom_host_call(|host| host.child_nodes(parent))?;
+        for &child in &removed_roots {
             self.dom_pre_remove_node(child)?;
         }
         self.dom_host_call(|host| host.replace_all(parent, Some(fragment)))?;
-        Ok(Val::undef())
+        let mut roots = removed_roots;
+        roots.extend(inserted_roots);
+        self.ce_after_tree_mutation(Val::undef(), &roots)
     }
 
     pub(crate) fn dom_set_attribute(
@@ -1888,9 +1913,10 @@ impl<'gc> Interp<'gc> {
             return Ok(Val::undef());
         }
         let text = self.to_string(value)?;
+        let removed_roots = self.dom_host_call(|host| host.child_nodes(handle))?;
         self.dom_pre_remove_children(handle)?;
         self.dom_host_call(|host| host.set_text_content(handle, &text))?;
-        Ok(Val::undef())
+        self.ce_after_tree_mutation(Val::undef(), &removed_roots)
     }
 
     pub(crate) fn dom_node_type(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
@@ -1922,9 +1948,11 @@ impl<'gc> Interp<'gc> {
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let element = self.dom_element_handle(this)?;
         let html = self.to_string(value)?;
+        let mut roots = self.dom_host_call(|host| host.child_nodes(element))?;
         self.dom_pre_remove_children(element)?;
         self.dom_host_call(|host| host.set_inner_html(element, &html))?;
-        Ok(Val::undef())
+        roots.push(element);
+        self.ce_after_tree_mutation(Val::undef(), &roots)
     }
 
     /// `Element.outerHTML` getter.
@@ -3093,8 +3121,9 @@ impl<'gc> Interp<'gc> {
             Some(sibling) => self.dom_host_call(|host| host.next_sibling(sibling))?,
             None => self.dom_host_call(|host| host.first_child(parent))?,
         };
+        let roots = self.dom_mutation_inserted_roots(node)?;
         self.dom_host_call(|host| host.insert_before(parent, node, reference))?;
-        Ok(Val::undef())
+        self.ce_after_tree_mutation(Val::undef(), &roots)
     }
 
     /// `ChildNode.after(...nodes)`, WHATWG DOM §4.2.4.
@@ -3111,8 +3140,9 @@ impl<'gc> Interp<'gc> {
         let viable = self.dom_viable_next_sibling(handle, &excluded)?;
         let document = self.dom_document_of(parent)?;
         let node = self.dom_convert_nodes(args, document)?;
+        let roots = self.dom_mutation_inserted_roots(node)?;
         self.dom_host_call(|host| host.insert_before(parent, node, viable))?;
-        Ok(Val::undef())
+        self.ce_after_tree_mutation(Val::undef(), &roots)
     }
 
     /// `ChildNode.replaceWith(...nodes)`, WHATWG DOM §4.2.4.
@@ -3133,13 +3163,15 @@ impl<'gc> Interp<'gc> {
         let viable = self.dom_viable_next_sibling(handle, &excluded)?;
         let document = self.dom_document_of(parent)?;
         let node = self.dom_convert_nodes(args, document)?;
+        let mut roots = self.dom_mutation_inserted_roots(node)?;
         if self.dom_host_call(|host| host.parent(handle))? == Some(parent) {
             self.dom_pre_remove_node(handle)?;
             self.dom_host_call(|host| host.replace_child(parent, node, handle))?;
+            roots.push(handle);
         } else {
             self.dom_host_call(|host| host.insert_before(parent, node, viable))?;
         }
-        Ok(Val::undef())
+        self.ce_after_tree_mutation(Val::undef(), &roots)
     }
 
     /// `HTMLDialogElement.open` getter (WHATWG HTML §4.11): whether the
@@ -4704,8 +4736,10 @@ impl<'gc> Interp<'gc> {
             self.dom_pre_remove_node(inserted)?;
         }
         let inserted = self.dom_adopt_into_parent(parent, inserted)?;
+        let roots = vec![inserted];
         self.dom_host_call(|host| host.insert_before(parent, inserted, reference))?;
-        self.dom_wrap(inserted)
+        let result = self.dom_wrap(inserted)?;
+        self.ce_after_tree_mutation(result, &roots)
     }
 
     /// `Element.insertAdjacentText(position, data)`.
@@ -4768,8 +4802,9 @@ impl<'gc> Interp<'gc> {
         for child in self.dom_host_call(|host| host.child_nodes(scratch))? {
             self.dom_host_call(|host| host.append_child(fragment, child))?;
         }
+        let roots = self.dom_host_call(|host| host.child_nodes(fragment))?;
         self.dom_host_call(|host| host.insert_before(parent, fragment, reference))?;
-        Ok(Val::undef())
+        self.ce_after_tree_mutation(Val::undef(), &roots)
     }
 
     pub(crate) fn dom_host_call<T>(

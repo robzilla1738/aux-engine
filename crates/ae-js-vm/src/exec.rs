@@ -2496,6 +2496,10 @@ pub(crate) struct Interp<'gc> {
     /// last. A DOM removal performed by that callback runs the spec's
     /// `NodeIterator` pre-remove steps against every entry (WHATWG DOM §6.1).
     pub(crate) dom_active_traversers: Vec<Gc<'gc, JsCell>>,
+    /// Root node handles of tree mutations awaiting the custom element
+    /// reaction pass. Nested lifecycle-callback mutations append here and the
+    /// outer pass drains them on its next round.
+    pub(crate) ce_pending_roots: Vec<u64>,
     pub(crate) module_loader: Option<ModuleSourceLoader>,
     pub(crate) module_byte_loader: Option<crate::module_rec::ModuleBytesLoader>,
     pub(crate) script_referrer: String,

@@ -751,15 +751,30 @@ impl<'gc> Interp<'gc> {
         Ok(if text.is_empty() { None } else { Some(text) })
     }
 
-    /// Delivers the reactions a tree mutation may have caused, then returns the
-    /// mutation's result unchanged.
+    /// Queues the roots of a tree mutation and delivers the reactions it may
+    /// have caused, then returns the mutation's result unchanged.
+    ///
+    /// A tree mutation only changes connectivity and upgrade candidacy inside
+    /// the inserted and removed subtrees, so the reaction pass visits those
+    /// subtrees instead of scanning the whole document for every append,
+    /// remove, or markup write. Mutations performed by a lifecycle callback
+    /// while the reaction pass is busy append their roots to the pending queue
+    /// and set the dirty flag; the outer pass drains them on its next round.
     ///
     /// Moving-GC safety: `result` must be rooted across `ce_process()`, because
     /// lifecycle callbacks (`connectedCallback`/`disconnectedCallback`/upgrades)
     /// can allocate and relocate the nursery before `result` is returned.
-    pub(crate) fn ce_after_mutation(&mut self, result: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+    pub(crate) fn ce_after_tree_mutation(
+        &mut self,
+        result: Val<'gc>,
+        roots: &[u64],
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if roots.is_empty() {
+            return Ok(result);
+        }
         self.with_native_roots(|vm| {
             let result = vm.root_native(result);
+            vm.ce_pending_roots.extend_from_slice(roots);
             vm.ce_process()?;
             Ok(result.get(vm))
         })
@@ -771,10 +786,11 @@ impl<'gc> Interp<'gc> {
         Ok(value::to_uint32(self.length_of(store.defs)?) != 0)
     }
 
-    /// Runs the custom element reaction pass for the current tree.
+    /// Runs the custom element reaction pass for the queued mutation roots.
     fn ce_process(&mut self) -> Result<(), Fail<'gc>> {
         let store = self.ce_store()?;
         if !self.ce_has_definitions(&store)? {
+            self.ce_pending_roots.clear();
             return Ok(());
         }
         let busy = self.get_str(store.state, "busy")?;
@@ -784,6 +800,9 @@ impl<'gc> Interp<'gc> {
         }
         self.set_str(store.state, "busy", Val::bool(true), true)?;
         let outcome = self.ce_process_loop();
+        if outcome.is_err() {
+            self.ce_pending_roots.clear();
+        }
         let store = self.ce_store()?;
         let cleared = self.set_str(store.state, "busy", Val::bool(false), true);
         match (outcome, cleared) {
@@ -793,8 +812,8 @@ impl<'gc> Interp<'gc> {
         }
     }
 
-    /// Repeats the transition/upgrade pass until a callback stops mutating the
-    /// tree.
+    /// Repeats the transition/upgrade pass for mutation roots queued by the
+    /// page and by its lifecycle callbacks until the tree stops changing.
     ///
     /// A callback that removes and re-inserts itself on every pass would keep
     /// the queue non-empty forever, so the pass count is bounded: the reaction
@@ -804,34 +823,63 @@ impl<'gc> Interp<'gc> {
         for _ in 0..100 {
             let store = self.ce_store()?;
             self.set_str(store.state, "dirty", Val::bool(false), true)?;
-            self.ce_fire_connection_transitions()?;
-            self.ce_upgrade_connected()?;
+            let roots = std::mem::take(&mut self.ce_pending_roots);
+            if !roots.is_empty() {
+                let elements = self.ce_scope_elements(&roots)?;
+                self.ce_fire_connection_transitions_scoped(&elements)?;
+                self.ce_upgrade_connected_scoped(&elements)?;
+            }
             let store = self.ce_store()?;
             let dirty = self.get_str(store.state, "dirty")?;
-            if !self.to_boolean(dirty)? {
+            if !self.to_boolean(dirty)? && self.ce_pending_roots.is_empty() {
                 return Ok(());
+            }
+            if self.ce_pending_roots.is_empty() {
+                // Defensive: a dirty flag without roots scans the document.
+                let document = self.dom_host_call(|host| Ok(host.handle_of_document()))?;
+                self.ce_pending_roots.push(document);
             }
         }
         Ok(())
     }
 
+    /// Collects the hyphenated element candidates inside the queued mutation
+    /// subtrees, in traversal order and without duplicates. Only a custom
+    /// element name can contain a hyphen (§4.13.3), so ordinary elements pay
+    /// one host local-name read and no JS property lookups at all.
+    fn ce_scope_elements(&mut self, roots: &[u64]) -> Result<Vec<(u64, String)>, Fail<'gc>> {
+        let mut seen = std::collections::HashSet::new();
+        let mut elements = Vec::new();
+        for &root in roots {
+            let candidates = self.dom_host_call(|host| host.shadow_including_elements(root))?;
+            for handle in candidates {
+                if !seen.insert(handle) {
+                    continue;
+                }
+                let local_name = self.ce_local_name(handle)?;
+                if local_name.contains('-') {
+                    elements.push((handle, local_name));
+                }
+            }
+        }
+        Ok(elements)
+    }
+
     /// Fires `connectedCallback`/`disconnectedCallback` for every upgraded
-    /// element whose connectivity changed (§4.13.7).
-    fn ce_fire_connection_transitions(&mut self) -> Result<(), Fail<'gc>> {
+    /// element in the affected subtrees whose connectivity changed (§4.13.7).
+    fn ce_fire_connection_transitions_scoped(
+        &mut self,
+        elements: &[(u64, String)],
+    ) -> Result<(), Fail<'gc>> {
         let store = self.ce_store()?;
-        let keys = self.own_keys(store.elements, false)?;
-        for key in keys {
-            let Some(handle) = key
-                .strip_prefix('n')
-                .and_then(|raw| raw.parse::<u64>().ok())
-            else {
+        if !self.ce_has_definitions(&store)? {
+            return Ok(());
+        }
+        for &(handle, _) in elements {
+            let store = self.ce_store()?;
+            let Some(record) = self.ce_record(&store, handle)? else {
                 continue;
             };
-            let store = self.ce_store()?;
-            let record = self.get_str(store.elements, &key)?;
-            if self.is_undefined(record) {
-                continue;
-            }
             if !self.ce_record_flag(record, ELEMENT_UPGRADED)? {
                 continue;
             }
@@ -841,7 +889,9 @@ impl<'gc> Interp<'gc> {
                 continue;
             }
             let store = self.ce_store()?;
-            let record = self.get_str(store.elements, &key)?;
+            let Some(record) = self.ce_record(&store, handle)? else {
+                continue;
+            };
             self.ce_set_record(record, ELEMENT_CONNECTED, Val::bool(now))?;
             let Some(wrapper) = self.ce_cached_wrapper(handle)? else {
                 continue;
@@ -855,24 +905,35 @@ impl<'gc> Interp<'gc> {
         Ok(())
     }
 
-    /// Upgrades every connected element in the document whose definition now
-    /// exists and whose state is still undefined (§4.13.5 step *try to upgrade*).
-    fn ce_upgrade_connected(&mut self) -> Result<(), Fail<'gc>> {
-        let document = self.dom_host_call(|host| Ok(host.handle_of_document()))?;
-        let candidates = self.dom_host_call(|host| host.shadow_including_elements(document))?;
-        for handle in candidates {
-            self.ce_try_upgrade(handle)?;
+    /// Upgrades every connected element in the affected subtrees whose
+    /// definition exists and whose state is still undefined (§4.13.5).
+    fn ce_upgrade_connected_scoped(&mut self, elements: &[(u64, String)]) -> Result<(), Fail<'gc>> {
+        for &(handle, ref local_name) in elements {
+            let store = self.ce_store()?;
+            if self.ce_record(&store, handle)?.is_some() {
+                continue;
+            }
+            let Some(definition) = self.ce_definition_by_name(&store, local_name)? else {
+                continue;
+            };
+            if !self.ce_is_connected(handle)? {
+                continue;
+            }
+            self.ce_upgrade_element(handle, definition, local_name)?;
         }
         Ok(())
     }
 
     /// Upgrades `handle` when it has a definition and no element state yet.
     fn ce_try_upgrade(&mut self, handle: u64) -> Result<(), Fail<'gc>> {
+        let local_name = self.ce_local_name(handle)?;
+        if !local_name.contains('-') {
+            return Ok(());
+        }
         let store = self.ce_store()?;
         if self.ce_record(&store, handle)?.is_some() {
             return Ok(());
         }
-        let local_name = self.ce_local_name(handle)?;
         let Some(definition) = self.ce_definition_by_name(&store, &local_name)? else {
             return Ok(());
         };
@@ -1132,9 +1193,11 @@ impl<'gc> Interp<'gc> {
             vm.array_push_val(store.defs, definition.get(vm))?;
             let store = vm.ce_store()?;
             vm.ce_resolve_when_defined(&store, &name, ctor_root.get(vm))?;
-            // §4.13.4: upgrade all elements in the document. The regular reaction
-            // pass is exactly that algorithm, and it also applies the reentrancy
-            // guard a constructor can re-enter.
+            // §4.13.4: upgrade all elements in the document. Enqueue the document
+            // as the mutation root: the scoped pass visits every document element
+            // once and applies the reentrancy guard a constructor can re-enter.
+            let document = vm.dom_host_call(|host| Ok(host.handle_of_document()))?;
+            vm.ce_pending_roots.push(document);
             vm.ce_process()?;
             Ok(Val::undef())
         })

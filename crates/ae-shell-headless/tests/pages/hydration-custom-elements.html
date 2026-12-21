@@ -1,0 +1,52 @@
+<!doctype html>
+<html>
+<head>
+<style>
+html, body { margin: 0; padding: 0; background: #fff; }
+#rows .skeleton { width: 100%; height: 20px; background: #d00000; }
+#rows .loaded { width: 100%; height: 20px; background: #00c000; }
+.ballast { display: none; }
+</style>
+</head>
+<body>
+<div id="rows"></div>
+<script>
+// Ordinary document elements and registered (but unused) custom element
+// definitions reproduce the per-mutation reaction-pass workload: a hydration
+// task that mutates a small element must not rescan the whole document.
+var ballast = document.createElement('div');
+ballast.className = 'ballast';
+for (var i = 0; i < 2500; i++) {
+  var item = document.createElement('div');
+  item.className = 'item-' + i;
+  ballast.appendChild(item);
+}
+document.body.appendChild(ballast);
+for (var j = 0; j < 16; j++) {
+  customElements.define('x-def-' + j, class extends HTMLElement {});
+}
+var rows = document.getElementById('rows');
+for (var k = 0; k < 40; k++) {
+  var row = document.createElement('div');
+  row.className = 'skeleton';
+  rows.appendChild(row);
+}
+// MessageChannel delivery occupies the same post-load task slot as React's
+// scheduler; the budgeted animation pump must let this task finish.
+var channel = new MessageChannel();
+channel.port1.onmessage = function () {
+  var target = document.createElement('div');
+  document.body.appendChild(target);
+  for (var m = 0; m < 1000; m++) {
+    target.textContent = 'row ' + m;
+  }
+  var skeleton = rows.querySelectorAll('.skeleton');
+  for (var n = 0; n < skeleton.length; n++) {
+    skeleton[n].className = 'loaded';
+  }
+  console.log('HYDRATED');
+};
+channel.port2.postMessage(null);
+</script>
+</body>
+</html>

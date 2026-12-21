@@ -2244,6 +2244,13 @@ fn drive_document_loop(
     let media = media_environment(base);
     let mut scripts = run_scripts(&mut event_loop, &view.opened, &media, &mut early_errors)?;
     settle_if_needed(event_loop.window(), base, &mut view.opened.borrow_mut())?;
+    let mut loaded_preload_links = HashSet::new();
+    fire_preload_link_loads(
+        &mut event_loop,
+        &view.opened,
+        &mut scripts.errors,
+        &mut loaded_preload_links,
+    );
     let script_frames = sync_nested_frames(event_loop.window(), base, view, depth)?;
     fire_frame_loads(&mut event_loop, initial_frames, &mut scripts.errors);
     fire_frame_loads(&mut event_loop, script_frames, &mut scripts.errors);
@@ -2251,6 +2258,12 @@ fn drive_document_loop(
     fire_frame_loads(&mut event_loop, post_load_frames, &mut scripts.errors);
     publish_window_named_elements(event_loop.window(), &mut scripts.errors);
     run_dynamic_scripts(&mut event_loop, &view.opened, &mut scripts)?;
+    fire_preload_link_loads(
+        &mut event_loop,
+        &view.opened,
+        &mut scripts.errors,
+        &mut loaded_preload_links,
+    );
     // Spec: WHATWG HTML §8.1.7.2 & §13.2.7 — forward `<body onload="...">` to
     // `window.onload` when unset, then run the standard document readiness
     // sequence (`readystatechange("interactive")` -> `DOMContentLoaded` ->
@@ -2266,6 +2279,12 @@ fn drive_document_loop(
     }
     publish_window_named_elements(event_loop.window(), &mut scripts.errors);
     run_dynamic_scripts(&mut event_loop, &view.opened, &mut scripts)?;
+    fire_preload_link_loads(
+        &mut event_loop,
+        &view.opened,
+        &mut scripts.errors,
+        &mut loaded_preload_links,
+    );
     let _ = pump_animation_frames(
         &mut event_loop,
         base.animation_pump_budget,
@@ -2274,6 +2293,12 @@ fn drive_document_loop(
     let settled_frames = sync_nested_frames(event_loop.window(), base, view, depth)?;
     fire_frame_loads(&mut event_loop, settled_frames, &mut scripts.errors);
     run_dynamic_scripts(&mut event_loop, &view.opened, &mut scripts)?;
+    fire_preload_link_loads(
+        &mut event_loop,
+        &view.opened,
+        &mut scripts.errors,
+        &mut loaded_preload_links,
+    );
     settle_if_needed(event_loop.window(), base, &mut view.opened.borrow_mut())?;
     Ok((event_loop, scripts))
 }
@@ -2396,6 +2421,115 @@ fn run_dynamic_scripts(
     scripts.skipped += dynamic.skipped;
     scripts.errors.extend(dynamic.errors);
     Ok(())
+}
+
+/// What a `<link rel="preload">` destination needs from the page loader.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PreloadKind {
+    Script,
+    Style,
+    Bytes,
+}
+
+/// Fires `load` on connected `<link rel="preload|modulepreload">` elements
+/// once their destination resource has been fetched successfully.
+///
+/// Spec: WHATWG HTML §4.6.7.12 (`rel=preload`) and §4.6.7.9
+/// (`rel=modulepreload`): when the linked resource finishes loading, queue a
+/// task to fire the element's `load` event. Pages use that event to release a
+/// `reftest-wait` class or begin work that depends on the asset.
+fn fire_preload_link_loads(
+    event_loop: &mut ae_runtime::EventLoop,
+    opened: &RefCell<OpenedLoader>,
+    errors: &mut Vec<String>,
+    seen: &mut HashSet<NodeSlot>,
+) {
+    let mut candidates = Vec::new();
+    {
+        let Some(document) = event_loop.window().document() else {
+            return;
+        };
+        let collected = document.visit_shadow_including_elements(|slot, _| {
+            if !document
+                .element_local_name(slot)?
+                .eq_ignore_ascii_case("link")
+                || document.element_namespace_uri(slot)? != Some(XHTML_NAMESPACE)
+            {
+                return Ok(());
+            }
+            let Some(rel) = document.attribute(slot, "rel")? else {
+                return Ok(());
+            };
+            let mut is_preload = false;
+            let mut is_modulepreload = false;
+            let mut is_stylesheet = false;
+            for token in rel.split_ascii_whitespace() {
+                if token.eq_ignore_ascii_case("stylesheet") {
+                    is_stylesheet = true;
+                } else if token.eq_ignore_ascii_case("modulepreload") {
+                    is_preload = true;
+                    is_modulepreload = true;
+                } else if token.eq_ignore_ascii_case("preload") {
+                    is_preload = true;
+                }
+            }
+            if !is_preload || is_stylesheet || seen.contains(&slot) {
+                return Ok(());
+            }
+            let Some(href) = document
+                .attribute(slot, "href")?
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+            else {
+                return Ok(());
+            };
+            let destination = document
+                .attribute(slot, "as")?
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            let kind = if is_modulepreload || destination == "script" {
+                PreloadKind::Script
+            } else if destination == "style" {
+                PreloadKind::Style
+            } else {
+                PreloadKind::Bytes
+            };
+            candidates.push((slot, href, kind));
+            Ok(())
+        });
+        if let Err(error) = collected {
+            errors.push(error.to_string());
+            return;
+        }
+    }
+    for (slot, href, kind) in candidates {
+        if !seen.insert(slot) {
+            continue;
+        }
+        let loaded = opened
+            .borrow()
+            .as_page_ref()
+            .is_some_and(|loader| match kind {
+                PreloadKind::Script => loader.read_script(&href).is_some(),
+                PreloadKind::Style => loader.read_text(&href).is_some(),
+                PreloadKind::Bytes => loader.read_bytes(&href).is_some(),
+            });
+        if !loaded {
+            continue;
+        }
+        let connected = event_loop
+            .window()
+            .document()
+            .is_some_and(|document| document.is_connected(slot).unwrap_or(false));
+        if !connected {
+            continue;
+        }
+        publish_window_named_elements(event_loop.window(), errors);
+        if let Err(error) = event_loop.window().fire_element_load(slot) {
+            errors.push(error.to_string());
+        }
+    }
 }
 
 fn fire_frame_loads(
@@ -6012,6 +6146,27 @@ mod tests {
             &options(80.0),
         )?;
         assert!(!released.diagnostics.reftest_wait);
+        Ok(())
+    }
+
+    #[test]
+    fn preload_link_load_fires_and_can_release_reftest_wait() -> TestResult {
+        // Spec: WHATWG HTML §4.6.7.12 — a successful preload resource queues
+        // the link element's load event.
+        let dir = ScopedTempDir::new("preload-link")?;
+        let html = r#"<!doctype html><html class="reftest-wait"><head>
+            <link rel="preload" as="image" href="data:image/png;base64,AA=="
+                  onload="document.documentElement.classList.remove('reftest-wait')">
+            </head><body></body></html>"#;
+        let mut opts = options(80.0);
+        opts.document_dir = Some(dir.0.clone());
+        let page = render_html(html, &opts)?;
+        assert_eq!(
+            page.diagnostics.script_errors, 0,
+            "{:?}",
+            page.script_error_messages
+        );
+        assert!(!page.diagnostics.reftest_wait);
         Ok(())
     }
 

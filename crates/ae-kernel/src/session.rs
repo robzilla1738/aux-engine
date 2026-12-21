@@ -1916,32 +1916,107 @@ impl IsolatedSession {
         handle.read_following_frame(view, nav, self.request_deadline)
     }
 
-    /// Waits for one request to settle, polling without a blocking read.
+    /// Waits for one request to settle, blocking on the owning renderer's
+    /// socket until its reply arrives or the deadline expires.
+    ///
+    /// Replies for other requests on the same process are handled and kept in
+    /// [`Self::settled`] for a later poll, exactly like [`Self::try_poll`].
     ///
     /// # Errors
     /// Returns the request's own error, or [`KernelError::Timeout`].
     pub fn wait_for(&mut self, id: RequestId, trace: &mut Trace) -> Result<Outcome, KernelError> {
+        use ae_ipc_schema::RendererToKernel as M;
         let started = Instant::now();
         loop {
             if let Some(settled) = self.settled.remove(&id) {
                 return settled.result;
             }
-            // Other requests may settle on the same tick; keep theirs for a
-            // later poll instead of dropping them.
-            for settled in self.try_poll(trace)? {
-                if settled.id == id {
-                    return settled.result;
-                }
-                self.settled.insert(settled.id, settled);
-            }
-            if started.elapsed() >= self.request_deadline {
-                let _ = self.poll_deadline(Instant::now(), trace);
+            let now = Instant::now();
+            if now.saturating_duration_since(started) >= self.request_deadline {
+                let _ = self.poll_deadline(now, trace);
                 if let Some(settled) = self.settled.remove(&id) {
                     return settled.result;
                 }
                 return Err(KernelError::Timeout);
             }
-            std::thread::sleep(Duration::from_micros(150));
+            let Some((view, frame)) = self.pending.get(&id).map(|entry| (entry.view, entry.frame))
+            else {
+                // The request was settled/cancelled elsewhere; drain anything
+                // already queued before reporting the miss.
+                for settled in self.try_poll(trace)? {
+                    if settled.id == id {
+                        return settled.result;
+                    }
+                    self.settled.insert(settled.id, settled);
+                }
+                if let Some(settled) = self.settled.remove(&id) {
+                    return settled.result;
+                }
+                return Err(KernelError::Timeout);
+            };
+            let process_id = self.frame_process(frame)?;
+            let remaining = (started + self.request_deadline).saturating_duration_since(now);
+            if remaining.is_zero() {
+                continue;
+            }
+            let message = match self.processes.handle(process_id)?.take_within(remaining) {
+                Ok(Some(message)) => message,
+                Ok(None) => continue,
+                Err(_) => {
+                    let ids: Vec<RequestId> = self
+                        .pending
+                        .values()
+                        .filter(|entry| entry.view == view)
+                        .map(|entry| entry.id)
+                        .collect();
+                    for pending_id in ids {
+                        if let Some(entry) = self.pending.remove(&pending_id) {
+                            let settled = Settled {
+                                id: pending_id,
+                                frame: entry.frame,
+                                result: Err(KernelError::Timeout),
+                            };
+                            if pending_id == id {
+                                return settled.result;
+                            }
+                            self.settled.insert(pending_id, settled);
+                        }
+                    }
+                    continue;
+                }
+            };
+            let message_view = match &message {
+                M::DocLoaded { view, .. }
+                | M::FrameHeader { view, .. }
+                | M::FrameChunk { view, .. }
+                | M::TickDone { view, .. }
+                | M::EvalDone { view, .. }
+                | M::AccessibilityDone { view, .. }
+                | M::HitTestDone { view, .. }
+                | M::FocusablesDone { view, .. }
+                | M::VisibleTextDone { view, .. }
+                | M::RingAttached { view, .. }
+                | M::RingFailed { view, .. }
+                | M::FrameReady { view, .. }
+                | M::InputDone { view, .. }
+                | M::DomDone { view, .. } => Some(*view),
+                M::Cancelled { request, .. } | M::Error { request, .. } if *request != 0 => self
+                    .pending
+                    .get(&RequestId(*request))
+                    .map(|entry| entry.view),
+                _ => None,
+            };
+            let Some(message_view) = message_view else {
+                continue;
+            };
+            let mut out = Vec::new();
+            self.handle_message(message_view, message, trace, &mut out)?;
+            for settled in out {
+                if settled.id == id {
+                    return settled.result;
+                }
+                self.settled.insert(settled.id, settled);
+            }
         }
     }
 
@@ -2529,6 +2604,43 @@ mod tests {
             &mut trace,
         )?;
         assert!(input.changed);
+        session.shutdown()?;
+        Ok(())
+    }
+
+    #[test]
+    fn blocking_wait_preserves_other_pending_request_outcomes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut session = stub_session()?;
+        let mut trace = trace("wait-for-preserves")?;
+        let frame = session.root_frame();
+        session.load_in_frame(frame, "https://app.example.com/", "<p>x", &mut trace)?;
+        let first = session.submit_dom(
+            frame,
+            ae_ipc_schema::DomOp::State { now_ms: 7 },
+            &mut trace,
+            std::time::Instant::now(),
+        )?;
+        let second = session.submit_dom(
+            frame,
+            ae_ipc_schema::DomOp::State { now_ms: 9 },
+            &mut trace,
+            std::time::Instant::now(),
+        )?;
+        // The first reply arrives while waiting for the second; it must be
+        // retained for a later wait/poll rather than dropped.
+        match session.wait_for(second, &mut trace)? {
+            crate::Outcome::Dom(ae_ipc_schema::DomResult::State(state)) => {
+                assert_eq!(state.next_wake_deadline_ms, Some(9));
+            }
+            other => return Err(format!("unexpected second outcome {other:?}").into()),
+        }
+        match session.wait_for(first, &mut trace)? {
+            crate::Outcome::Dom(ae_ipc_schema::DomResult::State(state)) => {
+                assert_eq!(state.next_wake_deadline_ms, Some(7));
+            }
+            other => return Err(format!("unexpected first outcome {other:?}").into()),
+        }
         session.shutdown()?;
         Ok(())
     }

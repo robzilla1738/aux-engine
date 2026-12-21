@@ -425,6 +425,23 @@ impl RendererHandle {
         }
     }
 
+    /// Blocks until the child produces one reply or `deadline` expires.
+    ///
+    /// Event-driven counterpart to [`Self::try_take`]: the kernel sleeps in the
+    /// socket read instead of polling with fixed sleeps, while still retaining
+    /// any partial frame across a deadline expiry.
+    ///
+    /// # Errors
+    /// Returns [`KernelError`] on a transport failure.
+    fn take_within(&mut self, deadline: Duration) -> Result<Option<RendererToKernel>, KernelError> {
+        let deadline = deadline.max(ae_ipc::PROBE_DEADLINE);
+        match self.channel.recv_within(deadline) {
+            Ok(message) => Ok(Some(message)),
+            Err(IpcError::Timeout) => Ok(None),
+            Err(err) => Err(KernelError::from(err)),
+        }
+    }
+
     /// Reads one message with a deadline, for the lifecycle handshakes.
     fn read_any(&mut self, deadline: Duration) -> Result<RendererToKernel, KernelError> {
         match self.channel.recv_within(deadline) {

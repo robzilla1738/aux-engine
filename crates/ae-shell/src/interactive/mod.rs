@@ -1793,18 +1793,56 @@ impl InteractiveBrowser {
         id: ae_kernel::RequestId,
     ) -> Result<ae_kernel::Outcome, InteractionError> {
         let deadline = Instant::now() + Duration::from_secs(10);
+        let mut current = id;
         loop {
+            // Drain anything already settled without blocking.
             for outcome in self.poll_requests(Instant::now()) {
-                if outcome.id == id {
+                if outcome.id == id || outcome.id == current {
                     return outcome.result.map_err(InteractionError::InvalidState);
                 }
             }
+            let Some(frame) = self.pending.get(&current).map(|pending| pending.frame) else {
+                return Err(InteractionError::InvalidState(
+                    "child request is no longer pending".to_owned(),
+                ));
+            };
             if Instant::now() >= deadline {
                 return Err(InteractionError::InvalidState(
                     "child request deadline passed".to_owned(),
                 ));
             }
-            std::thread::sleep(Duration::from_micros(200));
+            let before: Vec<ae_kernel::RequestId> = self.pending.keys().copied().collect();
+            // Block in the child reply read instead of polling the socket with
+            // fixed sleeps (event-driven completion).
+            let result = self.kernel.wait_for(current, &mut self.trace);
+            let mut outcomes = Vec::new();
+            self.settle(
+                ae_kernel::Settled {
+                    id: current,
+                    frame,
+                    result,
+                },
+                &mut outcomes,
+            );
+            if let Some(outcome) = outcomes
+                .into_iter()
+                .find(|outcome| outcome.id == id || outcome.id == current)
+            {
+                return outcome.result.map_err(InteractionError::InvalidState);
+            }
+            // A stale refusal resubmitted a replacement request; wait for it.
+            if let Some(next) = self
+                .pending
+                .keys()
+                .copied()
+                .find(|pending| !before.contains(pending))
+            {
+                current = next;
+                continue;
+            }
+            return Err(InteractionError::InvalidState(
+                "child request produced no outcome".to_owned(),
+            ));
         }
     }
 

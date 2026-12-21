@@ -757,6 +757,67 @@ fn preloaded_commit_loads_minified_module_imports_and_dcl_scripts_while_skipping
 }
 
 #[test]
+fn preloaded_commit_reuses_progressive_stylesheet_without_refetching() -> TestResult {
+    let _serial = serial();
+    let style_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let style_hits_srv = Arc::clone(&style_hits);
+    let server = ScriptedServer::start(move |path| match path {
+        "/app.html" => (
+            Duration::ZERO,
+            http_reply(
+                200,
+                "text/html; charset=utf-8",
+                b"<!doctype html><html><head>\
+                  <link rel=\"stylesheet\" href=\"/style.css\">\
+                  <script src=\"/app.js\"></script>\
+                  </head><body><div id=\"out\">Styled</div></body></html>",
+            ),
+        ),
+        "/style.css" => {
+            style_hits_srv.fetch_add(1, Ordering::SeqCst);
+            (
+                Duration::ZERO,
+                http_reply(200, "text/css", b"body{margin:0}#out{color:#123456}"),
+            )
+        }
+        "/app.js" => (
+            Duration::ZERO,
+            http_reply(200, "application/javascript", b"window.__appReady = 'yes';"),
+        ),
+        _ => (Duration::ZERO, http_reply(404, "text/plain", b"not found")),
+    })?;
+    let mut browser = open_test_browser()?;
+    let cache = SharedSubresourceCache::new();
+    browser.set_subresource_cache(cache.clone());
+    let mut coord = NavigationCoordinator::new(12);
+    let url = server.url("/app.html");
+    let token = coord.begin(&url, NavigationMethod::Get)?;
+    let prog = ProgressiveNavigation::start_with_wake(
+        token,
+        ProgressiveRequest::Get { url: url.clone() },
+        cache.clone(),
+        NetworkPolicy::default(),
+        None,
+    );
+    let ready = wait_critical(&prog, Duration::from_secs(10))?;
+    assert_eq!(style_hits.load(Ordering::SeqCst), 1);
+    let _ =
+        browser.navigate_root_preloaded(&ready.final_url, &ready.html, &ready.preloaded_scripts)?;
+    let _ = coord.commit(token, &ready.final_url, ready.status, NavigationMethod::Get)?;
+    assert_eq!(
+        style_hits.load(Ordering::SeqCst),
+        1,
+        "broker commit must reuse the progressive stylesheet cache instead of refetching it"
+    );
+    assert_eq!(
+        browser.evaluate_in_frame(browser.root_frame(), "window.__appReady")?,
+        "yes"
+    );
+    browser.shutdown()?;
+    Ok(())
+}
+
+#[test]
 fn progressive_shell_document_view_exposes_real_viewport_and_prefetched_external_css() -> TestResult
 {
     let _serial = serial();

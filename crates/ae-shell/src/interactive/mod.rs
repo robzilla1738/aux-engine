@@ -860,7 +860,7 @@ impl InteractiveBrowser {
         // paints, and its first frame is what the window shows.
         let root_frame = kernel.root_frame();
         let initial_markup =
-            broker::broker_document(initial_url, initial_html, base_dir.as_deref(), None);
+            broker::broker_document(initial_url, initial_html, base_dir.as_deref(), None, None);
         let isolated =
             kernel.load_in_frame(root_frame, initial_url, &initial_markup, &mut trace)?;
         kernel.note_presented(&isolated, &mut trace)?;
@@ -2062,8 +2062,13 @@ impl InteractiveBrowser {
         if std::env::var_os("AE_NO_BROKER").is_some() {
             return html.to_owned();
         }
-        let brokered =
-            broker::broker_document(url, html, self.base_dir.as_deref(), Some(&self.scripts));
+        let brokered = broker::broker_document(
+            url,
+            html,
+            self.base_dir.as_deref(),
+            Some(&self.scripts),
+            self.subresource_cache.as_ref(),
+        );
         // The message carries at most `MAX_HTML_BYTES` of markup; a page whose
         // inlined resources exceed it keeps the original document instead.
         if brokered.len() > 250_000 {

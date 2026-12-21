@@ -2,24 +2,18 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::Arc;
 
 use ae_a11y::Role;
-use ae_base::{FrameId, NodeSlot, ProcessId, StoragePartitionId};
+use ae_base::{FrameId, NodeSlot, ProcessId};
 use ae_css::media::MediaEnvironment;
 use ae_dom::{Document, DomError};
 use ae_layout::{ConstraintSpace, Fragment, FragmentKind, FragmentTree, PhysicalRect};
-use ae_net::client::{FetchRequest, HttpClient, Timeouts};
-use ae_net::partition::NetworkPartitionKey;
-use ae_net::ua::{Platform, UserAgent};
 use ae_paint::{DisplayListBuilder, HitTestScene, PaintPropertyTrees, fragment_slot};
 use ae_raster::Point;
 use ae_render_tree::{RenderTree, ScopedBuildOptions, StyleMap};
 use ae_runtime::dom::layout_tree::{LayoutArena, viewport_overflow_source};
-use ae_runtime::dom::stylesheets::{
-    FileLoader, LinkRequest, NoLoader, StylesheetLoader, collect_stylesheets,
-};
+use ae_runtime::dom::stylesheets::{FileLoader, NoLoader, collect_stylesheets};
 use ae_shell_headless::render::{RenderOptions, render_live_document_view};
 use ae_style::PropertyValue;
 use ae_text::FontSet;
@@ -203,14 +197,9 @@ pub struct FrameRenderReceipt {
 }
 
 #[allow(dead_code)]
-pub(super) type StylesheetCache = Arc<Mutex<HashMap<String, Option<String>>>>;
-
-#[allow(dead_code)]
 pub(super) struct LayoutContext<'a> {
-    pub document_url: Option<&'a str>,
     pub base_dir: Option<&'a Path>,
     pub system_fonts: bool,
-    pub stylesheets: Option<&'a StylesheetCache>,
 }
 
 #[allow(dead_code)]
@@ -226,106 +215,18 @@ fn build_font_set(system_fonts: bool) -> Result<Arc<FontSet>, InteractionError> 
 }
 
 #[allow(dead_code)]
-struct ShellStylesheetLoader<'a> {
-    base: Url,
-    cache: &'a StylesheetCache,
-    client: Option<HttpClient>,
-}
-
-#[allow(dead_code)]
-impl<'a> ShellStylesheetLoader<'a> {
-    fn new(base: Url, cache: &'a StylesheetCache) -> Self {
-        let platform = if cfg!(target_os = "macos") {
-            Platform::MacOs
-        } else if cfg!(target_os = "windows") {
-            Platform::Windows
-        } else {
-            Platform::Linux
-        };
-        let client = HttpClient::new(UserAgent::chromium_compatible(platform, 131))
-            .ok()
-            .map(|mut c| {
-                c.timeouts = Timeouts {
-                    connect: Duration::from_secs(6),
-                    read: Duration::from_secs(6),
-                    write: Duration::from_secs(6),
-                    total: Some(Duration::from_secs(8)),
-                };
-                c
-            });
-        Self {
-            base,
-            cache,
-            client,
-        }
-    }
-
-    fn resolve(&self, parent: Option<&str>, href: &str) -> Option<String> {
-        let base = match parent {
-            Some(url) => Url::parse_with_base(url, Some(&self.base)).ok()?,
-            None => self.base.clone(),
-        };
-        let resolved = Url::parse_with_base(href.trim(), Some(&base)).ok()?;
-        matches!(resolved.protocol().as_str(), "http:" | "https:").then(|| resolved.serialize(true))
-    }
-}
-
-impl StylesheetLoader for ShellStylesheetLoader<'_> {
-    fn resolve_import(&self, parent: Option<&str>, href: &str) -> Option<String> {
-        self.resolve(parent, href)
-    }
-
-    fn load(&mut self, request: &LinkRequest) -> Option<String> {
-        let resolved = self.resolve(None, &request.href)?;
-        if let Ok(guard) = self.cache.lock()
-            && let Some(cached) = guard.get(&resolved)
-        {
-            return cached.clone();
-        }
-        let target_url = Url::parse(&resolved).ok()?;
-        let partition =
-            NetworkPartitionKey::from_urls(StoragePartitionId::new(1), &self.base, &target_url)?;
-        let fetched = self.client.as_mut().and_then(|client| {
-            let mut req = FetchRequest::get(&resolved, partition);
-            let _ = req.headers.set_str("accept", "text/css,*/*;q=0.1");
-            let resp = client.fetch(&req).ok()?;
-            if !(200..300).contains(&resp.status) {
-                return None;
-            }
-            Some(String::from_utf8_lossy(&resp.body).into_owned())
-        });
-        if let Ok(mut guard) = self.cache.lock()
-            && guard.len() < 256
-        {
-            guard.insert(resolved, fetched.clone());
-        }
-        fetched
-    }
-}
-
-#[allow(dead_code)]
 pub(super) fn layout_live_document(
     document: &Document,
     viewport_width: f64,
     viewport_height: f64,
     context: &LayoutContext<'_>,
 ) -> Result<LaidDocument, InteractionError> {
-    let collected = match (
-        context.document_url.and_then(|u| Url::parse(u).ok()),
-        context.stylesheets,
-    ) {
-        (Some(base), Some(cache)) if matches!(base.protocol().as_str(), "http:" | "https:") => {
-            let mut loader = ShellStylesheetLoader::new(base, cache);
-            collect_stylesheets(document, &mut loader)
-        }
-        _ if context.base_dir.is_some() => {
-            let mut loader = FileLoader::new(context.base_dir.map(Path::to_path_buf), None);
-            collect_stylesheets(document, &mut loader)
-        }
-        _ => {
-            let mut loader = NoLoader;
-            collect_stylesheets(document, &mut loader)
-        }
+    let collected = if context.base_dir.is_some() {
+        let mut loader = FileLoader::new(context.base_dir.map(Path::to_path_buf), None);
+        collect_stylesheets(document, &mut loader)
+    } else {
+        let mut loader = NoLoader;
+        collect_stylesheets(document, &mut loader)
     }
     .map_err(|err| InteractionError::Render(err.to_string()))?;
     let media = MediaEnvironment {
@@ -1506,9 +1407,7 @@ mod tests {
         let mut doc = Document::new()?;
         doc.set_document_html(html)?;
         let ctx = LayoutContext {
-            document_url: Some("https://example.test/"),
             base_dir: None,
-            stylesheets: None,
             system_fonts: false,
         };
         let laid = layout_live_document(&doc, 320.0, 200.0, &ctx)?;
@@ -1566,9 +1465,7 @@ mod tests {
         let mut doc = Document::new()?;
         doc.set_document_html(html)?;
         let ctx = LayoutContext {
-            document_url: Some("https://example.test/"),
             base_dir: None,
-            stylesheets: None,
             system_fonts: false,
         };
         let laid = layout_live_document(&doc, 360.0, 240.0, &ctx)?;
@@ -1619,9 +1516,7 @@ mod tests {
         let mut doc = Document::new()?;
         doc.set_document_html(html)?;
         let ctx = LayoutContext {
-            document_url: Some("https://en.example.test/wiki/Web_browser"),
             base_dir: None,
-            stylesheets: None,
             system_fonts: false,
         };
         let laid = layout_live_document(&doc, 360.0, 240.0, &ctx)?;
@@ -1654,9 +1549,7 @@ mod tests {
         let mut doc = Document::new()?;
         doc.set_document_html(html)?;
         let ctx = LayoutContext {
-            document_url: Some("https://example.test/"),
             base_dir: None,
-            stylesheets: None,
             system_fonts: false,
         };
         let laid = layout_live_document(&doc, 360.0, 240.0, &ctx)?;
@@ -1692,9 +1585,7 @@ mod tests {
         let mut doc = Document::new()?;
         doc.set_document_html(html)?;
         let ctx = LayoutContext {
-            document_url: Some("https://example.test/book/"),
             base_dir: None,
-            stylesheets: None,
             system_fonts: false,
         };
         let laid = layout_live_document(&doc, 360.0, 240.0, &ctx)?;

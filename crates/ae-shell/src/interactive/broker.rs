@@ -12,8 +12,9 @@
 //! Only the document's own directory (filesystem) or its origin (network) is
 //! read, and only for references the document itself names.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 /// Largest resource the broker inlines, keeping one document comfortably under
 /// the IPC message cap.
@@ -35,15 +36,17 @@ pub(crate) fn broker_document(
     html: &str,
     base_dir: Option<&Path>,
     scripts: Option<&crate::interactive::ScriptCache>,
+    cache: Option<&ae_shell_headless::net_loader::SharedSubresourceCache>,
 ) -> String {
     let mut modules: HashMap<String, String> = HashMap::new();
     let mut runtime: HashMap<String, (String, String)> = HashMap::new();
-    let mut fetcher = Fetcher::new();
+    let mut fetcher = Fetcher::new(cache.cloned());
     let mut out = String::with_capacity(html.len());
     // One parallel round for everything the markup names, so several delayed
     // resources cost the slowest rather than their sum.
     let wanted = discover(html, url, base_dir);
     fetcher.prefetch(&wanted);
+    prefetch_css_assets(html, url, base_dir, &mut fetcher);
 
     // Stylesheets and scripts first: they are ordered content, so they are
     // replaced in place rather than appended.
@@ -96,7 +99,7 @@ pub(crate) fn broker_document(
         &mut runtime,
         scripts,
     );
-    inline_images(&mut out, url, base_dir, &mut runtime);
+    inline_images(&mut out, url, base_dir, &mut fetcher, &mut runtime);
 
     let mut map = String::from("<script>");
     map.push_str("(function(){window.__aeShim=1;var R=");
@@ -167,6 +170,35 @@ pub(crate) fn broker_document(
         out
     } else {
         format!("{map}{out}")
+    }
+}
+
+/// Prefetches CSS `url()` assets for every stylesheet link in one bounded
+/// round, so several stylesheets share a single wait instead of paying the
+/// per-stylesheet budget serially.
+fn prefetch_css_assets(html: &str, url: &str, base_dir: Option<&Path>, fetcher: &mut Fetcher) {
+    let mut wanted = Vec::new();
+    let mut rest = html;
+    while let Some((start, _open_end, href, close_end)) = find_tag(rest, "link") {
+        let tag = &rest[start..close_end];
+        let stylesheet = attr(tag, "rel").is_some_and(|rel| {
+            rel.split_ascii_whitespace()
+                .any(|token| token.eq_ignore_ascii_case("stylesheet"))
+        });
+        if stylesheet
+            && let Some(source) = href.and_then(|href| resolve(url, href, base_dir))
+            && let Some(text) = fetcher.text(&source)
+        {
+            for raw in css_urls(&text) {
+                if let Some(resolved) = resolve(&source, raw, base_dir) {
+                    wanted.push(resolved);
+                }
+            }
+        }
+        rest = &rest[close_end..];
+    }
+    if !wanted.is_empty() {
+        fetcher.prefetch_within(&wanted, Duration::from_millis(120));
     }
 }
 
@@ -281,8 +313,10 @@ fn inline_images(
     html: &mut String,
     url: &str,
     base_dir: Option<&Path>,
+    fetcher: &mut Fetcher,
     runtime: &mut HashMap<String, (String, String)>,
 ) {
+    let mut candidates = Vec::new();
     let mut cursor = 0;
     while let Some(at) = html[cursor..].find("<img") {
         let start = cursor + at;
@@ -290,25 +324,32 @@ fn inline_images(
             break;
         };
         let tag = html[start..end].to_owned();
-        let Some(raw) = attr(&tag, "src") else {
-            cursor = end;
-            continue;
-        };
-        let Some(source) = resolve(url, raw, base_dir) else {
-            cursor = end;
-            continue;
-        };
-        // Images stay out of the commit path: only a quick answer is inlined,
-        // otherwise the reference is left for the host-side phase-2 paint.
-        let quick = fetch_bytes_within(&source, std::time::Duration::from_millis(10));
-        let Some(data) = quick.map(|bytes| data_url(mime_of(&source), &bytes)) else {
-            cursor = end;
+        if let Some(raw) = attr(&tag, "src")
+            && let Some(source) = resolve(url, raw, base_dir)
+        {
+            candidates.push((start, end, tag, source));
+        }
+        cursor = end;
+    }
+    // Images stay out of the commit path: one bounded quick round fetches all
+    // of them in parallel and only answers already cached/in time are inlined.
+    let sources: Vec<String> = candidates
+        .iter()
+        .map(|(_, _, _, source)| source.clone())
+        .collect();
+    if !sources.is_empty() {
+        fetcher.prefetch_within(&sources, Duration::from_millis(10));
+    }
+    for (start, end, tag, source) in candidates.into_iter().rev() {
+        let Some(data) = fetcher
+            .cached(&source)
+            .map(|bytes| data_url(mime_of(&source), &bytes))
+        else {
             continue;
         };
         let replaced = replace_attr(&tag, "src", &data);
         html.replace_range(start..end, &replaced);
-        runtime.insert(source, (String::new(), data.clone()));
-        cursor = start + replaced.len();
+        runtime.insert(source, (String::new(), data));
     }
 }
 
@@ -745,43 +786,79 @@ fn resolve(document_url: &str, raw: &str, base_dir: Option<&Path>) -> Option<Str
 /// Parallel prefetch cache over the document's subresources.
 struct Fetcher {
     bytes: HashMap<String, Option<Vec<u8>>>,
+    cache: Option<ae_shell_headless::net_loader::SharedSubresourceCache>,
+}
+
+/// Canonical cache key for a resolved subresource URL.
+fn cache_key(source: &str) -> String {
+    ae_url::Url::parse(source).map_or_else(|_| source.to_owned(), |url| url.serialize(true))
 }
 
 impl Fetcher {
-    fn new() -> Self {
+    fn new(cache: Option<ae_shell_headless::net_loader::SharedSubresourceCache>) -> Self {
         Self {
             bytes: HashMap::new(),
+            cache,
         }
     }
 
     /// Fetches every not-yet-known URL at once, so N delayed resources cost the
     /// slowest one rather than their sum.
     fn prefetch(&mut self, urls: &[String]) {
-        self.prefetch_within(urls, std::time::Duration::from_millis(2500));
+        self.prefetch_within(urls, Duration::from_millis(2500));
     }
 
     /// [`Self::prefetch`] with an explicit per-resource deadline for
     /// non-blocking resources (fonts/images in a stylesheet).
-    fn prefetch_within(&mut self, urls: &[String], budget: std::time::Duration) {
-        let missing: Vec<String> = urls
-            .iter()
-            .filter(|url| !self.bytes.contains_key(*url))
-            .cloned()
-            .collect();
+    fn prefetch_within(&mut self, urls: &[String], budget: Duration) {
+        let mut missing = Vec::new();
+        let mut seen = HashSet::new();
+        for url in urls {
+            if self.bytes.contains_key(url) || !seen.insert(url.clone()) {
+                continue;
+            }
+            if let Some(bytes) = self
+                .cache
+                .as_ref()
+                .and_then(|cache| cache.cached_body(&cache_key(url)))
+            {
+                self.bytes.insert(url.clone(), Some(bytes));
+                continue;
+            }
+            missing.push(url.clone());
+        }
         if missing.is_empty() {
             return;
         }
-        let results = std::thread::scope(|scope| {
-            let handles: Vec<_> = missing
-                .iter()
-                .map(|url| (url, scope.spawn(move || fetch_bytes_within(url, budget))))
-                .collect();
-            handles
-                .into_iter()
-                .map(|(url, handle)| (url.clone(), handle.join().unwrap_or(None)))
-                .collect::<Vec<_>>()
-        });
-        self.bytes.extend(results);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        for url in &missing {
+            let sender = sender.clone();
+            let url = url.clone();
+            std::thread::spawn(move || {
+                let _ = sender.send((url.clone(), fetch_bytes_now(&url)));
+            });
+        }
+        drop(sender);
+        let deadline = Instant::now() + budget;
+        let mut remaining = missing.len();
+        while remaining > 0 {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            match receiver.recv_timeout(left) {
+                Ok((url, bytes)) => {
+                    self.bytes.insert(url, bytes);
+                    remaining -= 1;
+                }
+                Err(_) => break,
+            }
+        }
+        // Record unresolved quick misses as unavailable so a later stylesheet
+        // or image pass does not pay the same bounded wait again.
+        for url in &missing {
+            self.bytes.entry(url.clone()).or_insert(None);
+        }
     }
 
     /// Bytes of `source`, fetching it alone if it was not prefetched.
@@ -829,20 +906,6 @@ fn mime_of(source: &str) -> &'static str {
     } else {
         "application/octet-stream"
     }
-}
-
-/// One resource's bytes, giving up after `budget`.
-fn fetch_bytes_within(source: &str, budget: std::time::Duration) -> Option<Vec<u8>> {
-    // Local files are immediate and must not race a thread budget under load.
-    if source.starts_with("file://") {
-        return fetch_bytes_now(source);
-    }
-    let (sender, receiver) = std::sync::mpsc::channel();
-    let target = source.to_owned();
-    std::thread::spawn(move || {
-        let _ = sender.send(fetch_bytes_now(&target));
-    });
-    receiver.recv_timeout(budget).ok().flatten()
 }
 
 fn fetch_bytes_now(source: &str) -> Option<Vec<u8>> {
@@ -960,7 +1023,7 @@ mod tests {
                     <script src=\"a.js\"></script><script type=\"module\">import {g} from './d.js';</script>\
                     </head><body><img src=\"b.png\"></body></html>";
         let url = format!("file://{}/a.html", dir.display());
-        let out = broker_document(&url, html, Some(&dir), None);
+        let out = broker_document(&url, html, Some(&dir), None, None);
         assert!(
             out.contains("<style>#x{background:url(data:image/png;base64,")
                 || out.contains("<style>"),

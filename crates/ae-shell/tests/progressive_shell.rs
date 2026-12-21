@@ -270,9 +270,9 @@ fn commit_get(
     Ok(token)
 }
 
-fn start_delayed_media_server()
--> Result<(ScriptedServer, ScriptedServer, Arc<(Mutex<bool>, Condvar)>), Box<dyn std::error::Error>>
-{
+type DelayedMediaFixture = (ScriptedServer, ScriptedServer, Arc<(Mutex<bool>, Condvar)>);
+
+fn start_delayed_media_server() -> Result<DelayedMediaFixture, Box<dyn std::error::Error>> {
     // Phase-2 image and font responses wait for an explicit release instead of
     // racing the first-paint assertions on a fixed wall-clock delay. If the
     // engine wrongly blocks on them the commit/first-paint assertions fail;

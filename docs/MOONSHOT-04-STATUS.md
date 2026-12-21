@@ -28,8 +28,9 @@ cannot run is a failure in the denominator.
 | Gate | Result | Note |
 | --- | --- | --- |
 | Linux x86-64 `cargo xtask verify` | **EXIT 0 — all gates passed** | Latest run on Boat VM `bx_uuv9a5qv` (Ubuntu 24.04 x86-64, 8 vCPU, 15 GiB, rustc 1.99.0): **4,971 passed, 0 failed, 13 ignored** across 194 test binaries + 53 doc-test groups (247 result groups). Log sha256 `0c48697eb3d227710897346857d7729eb6bb877135859a9e59bbbcb6155291fb` (`evidence/moonshot04/verify-linux-x86_64-2026-12-21.log`). |
-| Linux arm64 `cargo xtask verify` | **unmeasured** | No arm64 host. Cross-compilation + emulation evidence: `cargo check --workspace --all-targets --target aarch64-unknown-linux-gnu` and Clippy `-D warnings` both exit 0; `qemu-aarch64` runs `ae-ipc` 7/7 and `ae-ipc-schema` 8/8 (including SCM_RIGHTS/shm). Not a substitute for native CI. |
-| macOS arm64 `cargo xtask verify` | **FAILED (exit 101) at workspace tests — host GPU compiler unavailable** | Build and workspace Clippy passed; `ae-compositor` Metal test fails because this host's user launchd/XPC domain is unreachable (`MTLCompilerService` error 141 `Reentrancy avoided`; `launchctl`/`dscl` fail). Local log: `evidence/moonshot04/verify-macos-arm64-host-blocked-2026-12-20.log`. Local targeted `ae-ipc` 7/7 and `ae-renderer` 3/3 pass; Oxlint, WPT exclusions, binding parity, provision check pass. Full macOS verify is not claimed green on this host. |
+| Linux arm64 `cargo xtask verify` | **CI Verify (Linux arm64) SUCCESS** | GitHub Actions native `ubuntu-24.04-arm` run `50845656805`, job `156929345385` on commit `f0f675bd7` passed. Local cross-check evidence also: `cargo check`/Clippy `--target aarch64-unknown-linux-gnu` exit 0 and QEMU `ae-ipc` 7/7 + `ae-ipc-schema` 8/8. |
+| Linux x86-64 CI | **CI Verify (Linux x86-64) SUCCESS** | GitHub Actions native `ubuntu-24.04` run `50845656805`, job `156929345255` on `f0f675bd7` passed; `Miri Strict Provenance` job `156929344869` passed after the strict-provenance `MAP_FAILED` fix. |
+| macOS arm64 `cargo xtask verify` | **local host blocked; GitHub macOS job cancelled without steps** | Local build/workspace Clippy pass; workspace tests blocked by unreachable `MTLCompilerService` (host launchd/XPC error 141; log `evidence/moonshot04/verify-macos-arm64-host-blocked-2026-12-20.log`). GitHub CI macOS Verify job `156929345595` was cancelled with no steps on run `50845656805`; a fresh run is required to measure native macOS. |
 | Full WPT (all standard directories, wptserve + testdriver) | **unmeasured** | Targeted CSS shapes/ratchets, IDL harness slices, a11y corpus and DOM runner slices exist; full harness remains open. |
 | Full Test262 all four tiers | **not completed** | Existing tier-0 52,336/52,336 and tier-2 42,481/52,218 (stale flag) receipts remain. A new all-tier release run on VM was terminated as too slow after `built-ins/RegExp` unit-cost check (~4.3 s per heavy regex test; no claim made). |
 | 10,000-site corpus / 300 app journeys | **unmeasured** | No new site corpus run. |
@@ -123,6 +124,12 @@ own commits. Detailed receipts are in `evidence/moonshot04/`.
 - `71f3d1762`: corpus provisioning now applies declared local patches from
   `tools/ci/corpus-patches/` to clean checkouts; verify-only stays read-only;
   payload digests checked; 24 `tools/ci` tests pass.
+- `8b3e7b0a5`: strict-provenance `MAP_FAILED` construction via
+  `std::ptr::without_provenance_mut`; GitHub `Miri Strict Provenance` passes.
+- `f0f675bd7`: h2 loopback test drains/half-closes to avoid RST-before-read,
+  and progressive-shell tests are serialized in their binary to remove
+  scheduler contention; engine thresholds unchanged; GitHub native Linux
+  x86-64 and Linux arm64 `Verify` jobs pass.
 - `0d6462e1f` / `d8f6e8a1b`: progressive-shell delayed image/font fixture now
   uses an explicit latch instead of racing a fixed 380 ms server delay; engine
   thresholds unchanged; Linux `progressive_shell` 9/9 repeated.

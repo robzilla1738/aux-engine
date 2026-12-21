@@ -84,13 +84,15 @@ and [integrator-2026-12-21.md](../evidence/moonshot04/integrator-2026-12-21.md).
   ignored** across 194 test binaries and 53 doc-test groups (247 result
   groups); log sha256
   `0c48697eb3d227710897346857d7729eb6bb877135859a9e59bbbcb6155291fb`.
+  GitHub Actions native **Verify (Linux x86-64)** and **Verify (Linux arm64)**
+  both passed on run `50845656805` (`f0f675bd7`), and **Miri Strict Provenance**
+  passed after the strict-provenance `MAP_FAILED` fix (`8b3e7b0a5`).
   On macOS arm64 locally, build and workspace Clippy passed, then workspace
   tests stopped at `ae-compositor`'s `metal_offscreen_frame_matches_the_gpu_hal_triangle`
   because this host's user launchd domain is unreachable
-  (`MTLCompilerService` XPC lookup error 141 `Reentrancy avoided`); full
-  macOS verify is not claimed green on this host. Linux arm64 cross-check
-  (`cargo check`/Clippy `aarch64-unknown-linux-gnu` exit 0, QEMU `ae-ipc`
-  7/7 and `ae-ipc-schema` 8/8) is not a native gate.
+  (`MTLCompilerService` XPC lookup error 141 `Reentrancy avoided`); the GitHub
+  macOS Verify job was cancelled without steps on run `50845656805` and needs
+  a fresh run. Full macOS verify is not claimed green on this host.
 - **CSS Shapes + ratchets**: WPT `css-shapes` **30/245 → 164/245 → 245/245
   pass, 0 fail/error/skip** with real `path()`/`shape()` flattening,
   shape-image `url()`/linear-gradient alpha masks + `shape-image-threshold`,
@@ -122,8 +124,10 @@ and [integrator-2026-12-21.md](../evidence/moonshot04/integrator-2026-12-21.md).
   `dom_bridge`), Linux IPC ABI (`SCM_RIGHTS` 6/6 Linux, 7/7 macOS), SATB p99
   515.67 µs → 31.8 µs, renderer HTTP layout network isolation, Tier 0
   `ae-audio`, WPT-prelude Oxlint (0/0), declared corpus-patch provisioning for
-  CI, glyph-snap goldens, a latched deterministic progressive-shell fixture,
-  and the broker's stray `setTimeout(sweep, 0)` timer.
+  CI, glyph-snap goldens, a latched deterministic progressive-shell fixture
+  (serialized within its binary to remove CI scheduler contention), the
+  broker's stray `setTimeout(sweep, 0)` timer, and a race-safe h2 loopback
+  test.
 - Open: native Linux arm64/Wayland, macOS gate on a healthy login session/CI,
   full WPT/testdriver harness with browser oracles, full Test262 four tiers,
   10,000-site/300-app corpus, pinned perf lab, remaining HTML API/IDL gaps,

@@ -168,9 +168,29 @@ result groups). Log stored as
 6,621 lines, sha256
 `0c48697eb3d227710897346857d7729eb6bb877135859a9e59bbbcb6155291fb`).
 
+## GitHub Actions CI (native three-platform + Miri)
+
+Pushed to `origin/main` (robzilla1738/aux-engine) and monitored via API:
+
+- `Miri Strict Provenance`: initially failed on baseline
+  `const MAP_FAILED: *mut c_void = usize::MAX as *mut c_void` in
+  `crates/ae-ipc/src/shm.rs` under `-D implicit-provenance-casts`. Fixed with
+  `std::ptr::without_provenance_mut::<c_void>(usize::MAX)` (`8b3e7b0a5`);
+  Miri job `156929344869` now **SUCCESS**.
+- `Verify (Linux x86-64)` job `156929345255` and `Verify (Linux arm64)` job
+  `156929345385` both **SUCCESS** on native GitHub runners (run `50845656805`,
+  commit `f0f675bd7`).
+- Before those fixes, Linux x86-64 failed only
+  `progressive_shell` commit <600ms under nine-test parallel contention, and
+  Linux arm64 failed only `h2::tests::live_loopback_h2_get_round_trip` with
+  RST-before-read. `f0f675bd7` serializes progressive_shell tests within their
+  binary (thresholds unchanged) and makes the h2 loopback server half-close
+  and drain while the client drops before joining.
+- `Verify (macOS arm64)` job `156929345595` was cancelled by Actions with no
+  steps on run `50845656805`; a fresh run is needed. Local macOS remains
+  blocked on host launchd/MTLCompilerService as above.
+
 ## Active lane
 
 `m04c/html` (HTML surface conformance) is still running; results will be
-cherry-picked and verified in the next pass. macOS arm64 full verify remains
-blocked on this host's unreachable launchd/MTLCompilerService; Linux arm64
-native verify remains unmeasured (cross-check/QEMU evidence above).
+cherry-picked and verified in the next pass.

@@ -177,18 +177,26 @@ const LCP_OBSERVER_SCRIPT = `(() => {
 })();`;
 
 const READ_TIMING_SCRIPT = `new Promise((resolve) => {
-  setTimeout(() => {
+  const deadline = performance.now() + 500;
+  const read = () => {
     const paints = performance.getEntriesByType("paint");
     const first = paints.find((entry) => entry.name === "first-paint")
       || paints.find((entry) => entry.name === "first-contentful-paint");
+    const lcp = typeof window.__aeLcpMs === "number" ? window.__aeLcpMs : null;
     const nav = performance.getEntriesByType("navigation")[0];
-    resolve(JSON.stringify({
+    const result = {
       firstPaintMs: first ? first.startTime : null,
-      lcpMs: typeof window.__aeLcpMs === "number" ? window.__aeLcpMs : null,
+      lcpMs: lcp,
       lcpSizePx2: typeof window.__aeLcpSize === "number" ? window.__aeLcpSize : null,
       loadMs: nav && nav.loadEventEnd > 0 ? nav.loadEventEnd : null
-    }));
-  }, 25);
+    };
+    if ((result.firstPaintMs !== null && result.lcpMs !== null) || performance.now() >= deadline) {
+      resolve(JSON.stringify(result));
+      return;
+    }
+    setTimeout(read, 10);
+  };
+  setTimeout(read, 25);
 })`;
 
 export function resolveChromeBinary(repoRoot: string): ChromeLocation | null {
@@ -333,6 +341,9 @@ export class ReplayChrome {
     await this.page.call("Page.addScriptToEvaluateOnNewDocument", {
       source: LCP_OBSERVER_SCRIPT,
     });
+    // A background headless target suppresses paint-timing entries; activate
+    // the measured tab before any navigation.
+    await this.page.call("Page.bringToFront", {});
   }
 
   async measure(url: string, timeoutMs: number): Promise<ChromePageTiming> {
@@ -341,6 +352,7 @@ export class ReplayChrome {
       return { ok: false, error: "Chrome page session is not connected", firstPaintMs: null, lcpMs: null, lcpSizePx2: null, loadMs: null };
     }
     try {
+      await page.call("Page.bringToFront", {});
       let loadResolve: ((loaded: boolean) => void) | null = null;
       const load = new Promise<boolean>((resolveLoadPromise) => {
         loadResolve = resolveLoadPromise;

@@ -412,11 +412,70 @@ impl State {
                     }
                 }
             }
-            KernelToRenderer::Tick { view, task, now_ms } => {
+            KernelToRenderer::Tick {
+                view,
+                nav,
+                task,
+                request,
+                now_ms,
+                advance_clock_only,
+            } => {
+                if self.running.is_some() {
+                    return Self::fail_view(channel, wire, ErrorCode::UnexpectedMessage, view);
+                }
                 let Some(page) = self.views.get_mut(&view) else {
                     return Self::fail_view(channel, wire, ErrorCode::UnknownView, view);
                 };
-                self.running = Some((task, 0));
+                if page.nav() != nav {
+                    send(
+                        channel,
+                        wire,
+                        &RendererToKernel::Error {
+                            code: ErrorCode::StaleGeneration,
+                            request,
+                            detail: format!(
+                                "view {} at nav {}, asked {}",
+                                view.raw(),
+                                page.nav().raw(),
+                                nav.raw()
+                            ),
+                        },
+                    )?;
+                    return Ok(None);
+                }
+                if advance_clock_only {
+                    match page.advance_animation_clock(now_ms) {
+                        Ok(active_dom_animations) => {
+                            send(
+                                channel,
+                                wire,
+                                &RendererToKernel::TickDone {
+                                    view,
+                                    nav,
+                                    task,
+                                    request,
+                                    dom_mutations: 0,
+                                    painted: false,
+                                    callbacks_ran: false,
+                                    active_dom_animations,
+                                },
+                            )?;
+                        }
+                        Err(err) => {
+                            send(
+                                channel,
+                                wire,
+                                &RendererToKernel::Error {
+                                    code: err.code,
+                                    request,
+                                    detail: err.detail,
+                                },
+                            )?;
+                        }
+                    }
+                    return Ok(None);
+                }
+                self.running = Some((task, request));
                 let mut pump = Pump::new(channel, queue, wire, task);
                 let result = page.tick(now_ms);
                 let cancelled = pump.settle()?;
@@ -428,27 +487,28 @@ impl State {
                     send(
                         channel,
                         wire,
-                        &RendererToKernel::Cancelled {
-                            task,
-                            request: self.running.map_or(0, |(_, request)| request),
-                        },
+                        &RendererToKernel::Cancelled { task, request },
                     )?;
                     return Ok(None);
                 }
                 match result {
-                    Ok((mutations, image)) => {
-                        let painted = image.is_some();
+                    Ok(report) => {
+                        let painted = report.image.is_some();
                         send(
                             channel,
                             wire,
                             &RendererToKernel::TickDone {
                                 view,
+                                nav,
                                 task,
-                                dom_mutations: mutations,
+                                request,
+                                dom_mutations: report.dom_mutations,
                                 painted,
+                                callbacks_ran: report.callbacks_ran,
+                                active_dom_animations: report.active_dom_animations,
                             },
                         )?;
-                        if let Some(image) = image {
+                        if let Some(image) = report.image {
                             let seq = page.take_frame_seq();
                             send_frame(channel, wire, page, seq.raw(), &image)?;
                         }
@@ -459,7 +519,7 @@ impl State {
                             wire,
                             &RendererToKernel::Error {
                                 code: err.code,
-                                request: 0,
+                                request,
                                 detail: err.detail,
                             },
                         )?;
@@ -588,11 +648,12 @@ impl State {
                 };
                 match page.hit_test(x, y) {
                     Ok(hit) => {
-                        let (found, tag, dom_id, href, hx, hy, hw, hh) = match &hit {
+                        let (found, tag, dom_id, handle, href, hx, hy, hw, hh) = match &hit {
                             Some(hit) => (
                                 true,
                                 hit.tag.clone(),
                                 hit.dom_id.clone(),
+                                hit.handle,
                                 hit.href.clone(),
                                 hit.x,
                                 hit.y,
@@ -603,6 +664,7 @@ impl State {
                                 false,
                                 String::new(),
                                 String::new(),
+                                0,
                                 String::new(),
                                 0.0,
                                 0.0,
@@ -620,6 +682,7 @@ impl State {
                                 found,
                                 tag,
                                 dom_id,
+                                handle,
                                 href,
                                 x: hx,
                                 y: hy,
@@ -719,7 +782,8 @@ impl State {
                     return Ok(None);
                 };
                 match page.pointer(pointer, x, y, dx, dy, button, click_count) {
-                    Ok(changed) => {
+                    Ok(report) => {
+                        let painted = report.changed > 0 || report.hover_changed;
                         send(
                             channel,
                             wire,
@@ -727,12 +791,19 @@ impl State {
                                 view,
                                 nav,
                                 request,
-                                changed: changed > 0,
-                                painted: changed > 0,
+                                changed: report.changed > 0,
+                                painted,
+                                allowed: report.allowed,
+                                hover_changed: report.hover_changed,
                             },
                         )?;
-                        if changed > 0 {
-                            repaint(channel, wire, page, changed)?;
+                        if painted {
+                            repaint(
+                                channel,
+                                wire,
+                                page,
+                                report.changed.max(u32::from(report.hover_changed)),
+                            )?;
                         }
                     }
                     Err(err) => {
@@ -763,7 +834,7 @@ impl State {
                     return Ok(None);
                 };
                 match page.key(key, &name, &code, &text, modifiers, repeat) {
-                    Ok(changed) => {
+                    Ok(report) => {
                         send(
                             channel,
                             wire,
@@ -771,12 +842,14 @@ impl State {
                                 view,
                                 nav,
                                 request,
-                                changed: changed > 0,
-                                painted: changed > 0,
+                                changed: report.changed > 0,
+                                painted: report.changed > 0,
+                                allowed: report.allowed,
+                                hover_changed: false,
                             },
                         )?;
-                        if changed > 0 {
-                            repaint(channel, wire, page, changed)?;
+                        if report.changed > 0 {
+                            repaint(channel, wire, page, report.changed)?;
                         }
                     }
                     Err(err) => {
@@ -813,6 +886,8 @@ impl State {
                                 request,
                                 changed: changed > 0,
                                 painted: changed > 0,
+                                allowed: true,
+                                hover_changed: false,
                             },
                         )?;
                         if changed > 0 {
@@ -846,6 +921,41 @@ impl State {
                                 nav,
                                 request,
                                 nodes,
+                            },
+                        )?;
+                    }
+                    Err(err) => {
+                        send(
+                            channel,
+                            wire,
+                            &RendererToKernel::Error {
+                                code: err.code,
+                                request,
+                                detail: err.detail,
+                            },
+                        )?;
+                    }
+                }
+            }
+            KernelToRenderer::Dom {
+                view,
+                nav,
+                request,
+                op,
+            } => {
+                let Some(page) = self.page_at(channel, wire, view, nav, request)? else {
+                    return Ok(None);
+                };
+                match page.dom(op) {
+                    Ok(result) => {
+                        send(
+                            channel,
+                            wire,
+                            &RendererToKernel::DomDone {
+                                view,
+                                nav,
+                                request,
+                                result,
                             },
                         )?;
                     }

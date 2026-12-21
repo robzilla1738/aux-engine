@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 
 use ae_base::{FrameId, ProcessId, StoragePartitionId};
 use ae_ipc_schema::{
-    ErrorCode, ImeKind, KernelToRenderer, KeyKind, NavId, PointerKind, TaskId, ViewId,
+    DomOp, DomResult, ErrorCode, FocusStop, ImeKind, KernelToRenderer, KeyKind, NavId, PointerKind,
+    TaskId, ViewId,
 };
 use ae_url::Url;
 
@@ -87,11 +88,13 @@ impl RequestId {
 enum Kind {
     Load,
     Scroll,
+    Tick,
     Eval,
     HitTest,
     Focusables,
     Text,
     Accessibility,
+    Dom,
     Pointer,
     Key,
     Ime,
@@ -101,7 +104,13 @@ impl Kind {
     const fn paints(self) -> bool {
         matches!(
             self,
-            Self::Load | Self::Scroll | Self::Eval | Self::Pointer | Self::Key | Self::Ime
+            Self::Load
+                | Self::Scroll
+                | Self::Tick
+                | Self::Eval
+                | Self::Pointer
+                | Self::Key
+                | Self::Ime
         )
     }
 }
@@ -134,7 +143,7 @@ pub enum Outcome {
     /// A document finished loading.
     Load(NavigationOutcome),
     /// A tick ran; the frame, if any.
-    Tick(Option<NavigationOutcome>),
+    Tick(TickOutcome),
     /// A scroll or pointer frame.
     Scroll(NavigationOutcome),
     /// An expression evaluated.
@@ -142,11 +151,13 @@ pub enum Outcome {
     /// A hit test answered.
     Hit(HitTargetInfo),
     /// Focus stops.
-    Focusables(Vec<(u32, String)>),
+    Focusables(Vec<FocusStop>),
     /// Rendered text.
     Text(String),
     /// Flattened accessible nodes with bounds.
     A11y(Vec<ae_ipc_schema::A11yNode>),
+    /// A typed child document operation answered.
+    Dom(DomResult),
     /// An input was handled.
     Input(InputOutcome),
     /// The host cancelled it.
@@ -162,10 +173,25 @@ pub struct HitTargetInfo {
     pub tag: String,
     /// Element id, when it has one.
     pub dom_id: String,
+    /// Child-owned element handle, zero when no element was resolved.
+    pub handle: u64,
     /// Nearest `href`, when the hit is inside a link.
     pub href: String,
     /// Border box in CSS pixels: left, top, width, height.
     pub bounds: (f32, f32, f32, f32),
+}
+
+/// Result of a child tick.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TickOutcome {
+    /// DOM mutations the tick's callbacks performed.
+    pub dom_mutations: u32,
+    /// Frame produced because the document changed, if any.
+    pub frame: Option<NavigationOutcome>,
+    /// Whether any JavaScript timer or animation-frame callback ran.
+    pub callbacks_ran: bool,
+    /// Whether DOM-tracked transitions or pending animation events remain.
+    pub active_dom_animations: bool,
 }
 
 /// Result of an expression evaluated inside a child.
@@ -184,6 +210,10 @@ pub struct EvalOutcome {
 pub struct InputOutcome {
     /// Whether observable document state changed.
     pub changed: bool,
+    /// Whether the event's default action may proceed.
+    pub allowed: bool,
+    /// Whether the hovered element changed.
+    pub hover_changed: bool,
     /// Frame the child produced because the document changed.
     pub frame: Option<NavigationOutcome>,
 }
@@ -987,6 +1017,62 @@ impl IsolatedSession {
         Ok(id)
     }
 
+    /// Submits a tick or animation-clock-only advance.
+    ///
+    /// # Errors
+    /// See [`Self::submit_eval`].
+    pub fn submit_tick(
+        &mut self,
+        frame: FrameId,
+        now_ms: u64,
+        advance_clock_only: bool,
+        trace: &mut Trace,
+        now: Instant,
+    ) -> Result<RequestId, KernelError> {
+        let (view, nav) = self.frame_view(frame).ok_or(KernelError::MissingView)?;
+        self.live(frame, view, nav, trace)?;
+        let process_id = self.frame_process(frame)?;
+        let task = self.alloc_task()?;
+        let id = self.alloc_request()?;
+        let handle = self.processes.handle(process_id)?;
+        handle.send(&KernelToRenderer::Tick {
+            view,
+            nav,
+            task,
+            request: id.raw(),
+            now_ms,
+            advance_clock_only,
+        })?;
+        self.record(id, frame, view, nav, Kind::Tick, now);
+        Ok(id)
+    }
+
+    /// Submits one typed DOM operation.
+    ///
+    /// # Errors
+    /// See [`Self::submit_eval`].
+    pub fn submit_dom(
+        &mut self,
+        frame: FrameId,
+        op: DomOp,
+        trace: &mut Trace,
+        now: Instant,
+    ) -> Result<RequestId, KernelError> {
+        let (view, nav) = self.frame_view(frame).ok_or(KernelError::MissingView)?;
+        self.live(frame, view, nav, trace)?;
+        let process_id = self.frame_process(frame)?;
+        let id = self.alloc_request()?;
+        let handle = self.processes.handle(process_id)?;
+        handle.send(&KernelToRenderer::Dom {
+            view,
+            nav,
+            request: id.raw(),
+            op,
+        })?;
+        self.record(id, frame, view, nav, Kind::Dom, now);
+        Ok(id)
+    }
+
     /// Submits a pointer event.
     ///
     /// # Errors
@@ -1164,7 +1250,7 @@ impl IsolatedSession {
         view: ViewId,
         nav: NavId,
         trace: &mut Trace,
-    ) -> Result<Vec<(u32, String)>, KernelError> {
+    ) -> Result<Vec<FocusStop>, KernelError> {
         self.live(frame, view, nav, trace)?;
         let id = self.submit_focusables(frame, trace, Instant::now())?;
         match self.wait_for(id, trace)? {
@@ -1320,19 +1406,30 @@ impl IsolatedSession {
         &mut self,
         frame: FrameId,
         now_ms: u64,
-        _trace: &mut Trace,
-    ) -> Result<Option<NavigationOutcome>, KernelError> {
-        let Some((view, nav)) = self.frame_view(frame) else {
-            return Ok(None);
-        };
-        let process_id = self.frame_process(frame)?;
-        let task = self.alloc_task()?;
-        {
-            let handle = self.processes.handle(process_id)?;
-            handle.send(&KernelToRenderer::Tick { view, task, now_ms })?;
+        trace: &mut Trace,
+    ) -> Result<TickOutcome, KernelError> {
+        let id = self.submit_tick(frame, now_ms, false, trace, Instant::now())?;
+        match self.wait_for(id, trace)? {
+            Outcome::Tick(outcome) => Ok(outcome),
+            _ => Err(KernelError::ProtocolViolation("unexpected tick outcome")),
         }
-        let _ = nav;
-        Ok(None)
+    }
+
+    /// Advances only the child animation clock on `frame`.
+    ///
+    /// # Errors
+    /// See [`Self::submit_tick`].
+    pub fn advance_animation_clock_frame(
+        &mut self,
+        frame: FrameId,
+        now_ms: u64,
+        trace: &mut Trace,
+    ) -> Result<TickOutcome, KernelError> {
+        let id = self.submit_tick(frame, now_ms, true, trace, Instant::now())?;
+        match self.wait_for(id, trace)? {
+            Outcome::Tick(outcome) => Ok(outcome),
+            _ => Err(KernelError::ProtocolViolation("unexpected tick outcome")),
+        }
     }
 
     fn record(
@@ -1533,19 +1630,17 @@ impl IsolatedSession {
         let request = match &message {
             M::DocLoaded { request, .. }
             | M::EvalDone { request, .. }
+            | M::TickDone { request, .. }
             | M::HitTestDone { request, .. }
             | M::FocusablesDone { request, .. }
             | M::VisibleTextDone { request, .. }
             | M::InputDone { request, .. }
             | M::AccessibilityDone { request, .. }
+            | M::DomDone { request, .. }
             | M::Cancelled { request, .. }
             | M::Error { request, .. } => *request,
             _ => 0,
         };
-        // Ticks are fire-and-forget: their reply carries no request id.
-        if matches!(message, ae_ipc_schema::RendererToKernel::TickDone { .. }) {
-            return Ok(());
-        }
         // A frame arriving before any reply is a scroll, which answers with the
         // frame itself. Frames trailing a reply we already settled are noise.
         if matches!(
@@ -1698,10 +1793,45 @@ impl IsolatedSession {
                     frame: frame_out,
                 }))
             }
+            M::TickDone {
+                nav,
+                dom_mutations,
+                painted,
+                callbacks_ran,
+                active_dom_animations,
+                ..
+            } => {
+                let frame = if painted {
+                    match self.read_following(entry.frame, view, nav) {
+                        Ok(pixels) => self
+                            .finish_frame(
+                                entry.frame,
+                                view,
+                                nav,
+                                dom_mutations,
+                                0,
+                                0,
+                                pixels,
+                                trace,
+                            )
+                            .ok(),
+                        Err(_) => None,
+                    }
+                } else {
+                    None
+                };
+                Ok(Outcome::Tick(TickOutcome {
+                    dom_mutations,
+                    frame,
+                    callbacks_ran,
+                    active_dom_animations,
+                }))
+            }
             M::HitTestDone {
                 found,
                 tag,
                 dom_id,
+                handle,
                 href,
                 x,
                 y,
@@ -1712,16 +1842,20 @@ impl IsolatedSession {
                 found,
                 tag,
                 dom_id,
+                handle,
                 href,
                 bounds: (x, y, width, height),
             })),
             M::FocusablesDone { stops, .. } => Ok(Outcome::Focusables(stops)),
             M::VisibleTextDone { text, .. } => Ok(Outcome::Text(text)),
             M::AccessibilityDone { nodes, .. } => Ok(Outcome::A11y(nodes)),
+            M::DomDone { result, .. } => Ok(Outcome::Dom(result)),
             M::InputDone {
                 nav,
                 changed,
                 painted,
+                allowed,
+                hover_changed,
                 ..
             } => {
                 let produced = if painted {
@@ -1736,6 +1870,8 @@ impl IsolatedSession {
                 };
                 Ok(Outcome::Input(InputOutcome {
                     changed,
+                    allowed,
+                    hover_changed,
                     frame: produced,
                 }))
             }
@@ -2362,6 +2498,18 @@ mod tests {
             session.visible_text_in_frame(frame, view, nav, &mut trace)?,
             "stub text"
         );
+        let dom_id = session.submit_dom(
+            frame,
+            ae_ipc_schema::DomOp::State { now_ms: 25 },
+            &mut trace,
+            std::time::Instant::now(),
+        )?;
+        match session.wait_for(dom_id, &mut trace)? {
+            crate::Outcome::Dom(ae_ipc_schema::DomResult::State(state)) => {
+                assert_eq!(state.next_wake_deadline_ms, Some(25));
+            }
+            other => return Err(format!("unexpected dom outcome {other:?}").into()),
+        }
         let a11y = session.accessibility_in_frame(frame, view, nav, &mut trace)?;
         assert_eq!(a11y.len(), 1);
         assert_eq!(a11y[0].name, "stub button");

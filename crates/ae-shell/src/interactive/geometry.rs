@@ -202,8 +202,10 @@ pub struct FrameRenderReceipt {
     pub render_us: u64,
 }
 
+#[allow(dead_code)]
 pub(super) type StylesheetCache = Arc<Mutex<HashMap<String, Option<String>>>>;
 
+#[allow(dead_code)]
 pub(super) struct LayoutContext<'a> {
     pub document_url: Option<&'a str>,
     pub base_dir: Option<&'a Path>,
@@ -211,22 +213,26 @@ pub(super) struct LayoutContext<'a> {
     pub stylesheets: Option<&'a StylesheetCache>,
 }
 
+#[allow(dead_code)]
 pub(super) struct LaidDocument {
     pub styles: StyleMap,
     pub tree: FragmentTree,
     pub hit_test: HitTestScene,
 }
 
+#[allow(dead_code)]
 fn build_font_set(system_fonts: bool) -> Result<Arc<FontSet>, InteractionError> {
     crate::viewport_renderer::shared_font_set(system_fonts).map_err(InteractionError::Render)
 }
 
+#[allow(dead_code)]
 struct ShellStylesheetLoader<'a> {
     base: Url,
     cache: &'a StylesheetCache,
     client: Option<HttpClient>,
 }
 
+#[allow(dead_code)]
 impl<'a> ShellStylesheetLoader<'a> {
     fn new(base: Url, cache: &'a StylesheetCache) -> Self {
         let platform = if cfg!(target_os = "macos") {
@@ -297,6 +303,7 @@ impl StylesheetLoader for ShellStylesheetLoader<'_> {
     }
 }
 
+#[allow(dead_code)]
 pub(super) fn layout_live_document(
     document: &Document,
     viewport_width: f64,
@@ -403,6 +410,7 @@ pub(super) fn layout_live_document(
     })
 }
 
+#[allow(dead_code)]
 fn restore_fixed_fragments(fragment: &mut Fragment, styles: &StyleMap, dx: f64, dy: f64) {
     let fixed = fragment
         .node
@@ -422,6 +430,7 @@ fn restore_fixed_fragments(fragment: &mut Fragment, styles: &StyleMap, dx: f64, 
     }
 }
 
+#[allow(dead_code)]
 fn shift_fragment(fragment: &mut Fragment, dx: f64, dy: f64) {
     fragment.rect.x += dx;
     fragment.rect.y += dy;
@@ -434,6 +443,7 @@ fn shift_fragment(fragment: &mut Fragment, dx: f64, dy: f64) {
     }
 }
 
+#[allow(dead_code)]
 fn build_hit_test_scene(
     document: &Document,
     tree: &FragmentTree,
@@ -454,6 +464,7 @@ fn build_hit_test_scene(
     Ok(builder.hit_test_scene())
 }
 
+#[allow(dead_code)]
 fn document_tree_order(
     document: &Document,
     styles: &StyleMap,
@@ -480,6 +491,7 @@ fn document_tree_order(
     Ok(order)
 }
 
+#[allow(dead_code)]
 fn resolve_container_slot(root: &ae_layout::ElementNode<'_>, path: &[usize]) -> Option<NodeSlot> {
     let mut current = root;
     for &idx in path {
@@ -491,6 +503,7 @@ fn resolve_container_slot(root: &ae_layout::ElementNode<'_>, path: &[usize]) -> 
     current.node
 }
 
+#[allow(dead_code)]
 #[allow(dead_code)]
 pub(super) fn hit_test_element(
     laid: &LaidDocument,
@@ -513,6 +526,7 @@ pub(super) fn hit_test_element(
 /// actual flat-tree hit element (including elements inside Shadow DOM so user
 /// clicks focus/activate shadow controls while DOM event dispatch handles
 /// listener retargeting per WHATWG DOM §2.9).
+#[allow(dead_code)]
 pub(super) fn hit_test_element_with_scene(
     scene: &HitTestScene,
     properties: &PaintPropertyTrees,
@@ -526,6 +540,7 @@ pub(super) fn hit_test_element_with_scene(
         .map(|region| region.dom_node))
 }
 
+#[allow(dead_code)]
 pub(super) fn node_bounds_in_frame(
     root: &Fragment,
     document: &Document,
@@ -576,6 +591,7 @@ fn is_ancestor_or_self(
     Ok(false)
 }
 
+#[allow(dead_code)]
 fn collect_inline_descendant_boxes(
     fragment: &Fragment,
     document: &Document,
@@ -595,6 +611,7 @@ fn collect_inline_descendant_boxes(
     Ok(())
 }
 
+#[allow(dead_code)]
 pub(super) struct LivePaintMetrics {
     pub width: u32,
     pub height: u32,
@@ -604,6 +621,7 @@ pub(super) struct LivePaintMetrics {
     pub selected_fragments: usize,
 }
 
+#[allow(dead_code)]
 pub(super) fn paint_live_document(
     document: &Document,
     laid: &LaidDocument,
@@ -614,6 +632,7 @@ pub(super) fn paint_live_document(
 }
 
 /// [`paint_live_document`] keeping the rasterized pixels.
+#[allow(dead_code)]
 pub(super) fn paint_live_document_raster(
     document: &Document,
     laid: &LaidDocument,
@@ -649,6 +668,7 @@ pub(super) fn paint_live_document_raster(
     ))
 }
 
+#[allow(dead_code)]
 pub(super) fn serialize_live_html(document: &Document) -> Result<String, DomError> {
     let mut child = document.first_child(document.root())?;
     while let Some(slot) = child {
@@ -662,6 +682,7 @@ pub(super) fn serialize_live_html(document: &Document) -> Result<String, DomErro
     Ok("<!doctype html><html><body></body></html>".to_owned())
 }
 
+#[allow(dead_code)]
 fn count_non_white_pixels(rgba: &[u8]) -> usize {
     rgba.as_chunks::<4>()
         .0
@@ -670,6 +691,7 @@ fn count_non_white_pixels(rgba: &[u8]) -> usize {
         .count()
 }
 
+#[allow(dead_code)]
 fn build_paint_styles(tree: &FragmentTree, cascade: &StyleMap) -> ae_paint::StyleMap {
     let mut out = ae_paint::StyleMap::new();
     let mut index = 0_u32;
@@ -677,6 +699,7 @@ fn build_paint_styles(tree: &FragmentTree, cascade: &StyleMap) -> ae_paint::Styl
     out
 }
 
+#[allow(dead_code)]
 fn build_paint_styles_for_document(
     tree: &FragmentTree,
     cascade: &StyleMap,
@@ -696,6 +719,7 @@ fn build_paint_styles_for_document(
     out
 }
 
+#[allow(dead_code)]
 fn key_paint_fragment(
     fragment: &Fragment,
     inherited: Option<NodeSlot>,
@@ -725,6 +749,7 @@ fn key_paint_fragment(
     }
 }
 
+#[allow(dead_code)]
 fn collect_selected_slots(
     root: &Fragment,
     document: &Document,
@@ -735,6 +760,7 @@ fn collect_selected_slots(
     Ok(selected)
 }
 
+#[allow(dead_code)]
 fn walk_selected(
     fragment: &Fragment,
     document: &Document,
@@ -755,6 +781,7 @@ fn walk_selected(
     Ok(())
 }
 
+#[allow(dead_code)]
 fn text_owner_overlaps_selection(document: &Document, owner: NodeSlot) -> Result<bool, DomError> {
     let Some(range) = document.selection().range() else {
         return Ok(false);
@@ -774,6 +801,7 @@ fn text_owner_overlaps_selection(document: &Document, owner: NodeSlot) -> Result
 
 /// Returns the DOM element that owns `fragment` for legacy fragment-tree bounds
 /// lookup (`node_bounds_in_frame`).
+#[allow(dead_code)]
 fn hit_target_node(fragment: &Fragment) -> Option<NodeSlot> {
     if fragment.box_pseudo.is_some() {
         return None;
@@ -784,6 +812,7 @@ fn hit_target_node(fragment: &Fragment) -> Option<NodeSlot> {
     element_border_box(fragment)
 }
 
+#[allow(dead_code)]
 fn collect_border_boxes(fragment: &Fragment, target: NodeSlot, out: &mut Vec<PhysicalRect>) {
     if element_border_box(fragment) == Some(target) {
         out.push(fragment.rect);
@@ -793,6 +822,7 @@ fn collect_border_boxes(fragment: &Fragment, target: NodeSlot, out: &mut Vec<Phy
     }
 }
 
+#[allow(dead_code)]
 fn collect_text_boxes(fragment: &Fragment, owner: NodeSlot, out: &mut Vec<PhysicalRect>) {
     if matches!(fragment.kind, FragmentKind::Text) && fragment.node == Some(owner) {
         out.push(fragment.rect);
@@ -802,6 +832,7 @@ fn collect_text_boxes(fragment: &Fragment, owner: NodeSlot, out: &mut Vec<Physic
     }
 }
 
+#[allow(dead_code)]
 fn element_border_box(fragment: &Fragment) -> Option<NodeSlot> {
     if fragment.box_pseudo.is_none()
         && matches!(
@@ -824,6 +855,7 @@ fn element_border_box(fragment: &Fragment) -> Option<NodeSlot> {
 }
 
 #[allow(clippy::cast_possible_truncation)]
+#[allow(dead_code)]
 fn union_rects(rects: &[PhysicalRect]) -> Option<A11yBounds> {
     let first = rects.first()?;
     let mut x0 = first.x;

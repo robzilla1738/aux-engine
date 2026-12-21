@@ -932,7 +932,11 @@ impl Session {
             .surface_generation()
             .map_or(0, ae_embed::host::SurfaceGeneration::raw);
         let root = self.active().browser.root_frame();
-        let scroll = self.active().browser.frame_scroll(root).unwrap_or((0, 0));
+        let scroll = self
+            .active_mut()
+            .browser
+            .frame_scroll(root)
+            .unwrap_or((0, 0));
         {
             let browser = &mut self.active_mut().browser;
             browser.set_presentation_target(document, generation);
@@ -1220,7 +1224,7 @@ impl Session {
             Err(err) => return Err(err),
         };
         let root = self.active().browser.root_frame();
-        if let Ok(cur_scroll) = self.active().browser.frame_scroll(root)
+        if let Ok(cur_scroll) = self.active_mut().browser.frame_scroll(root)
             && cur_scroll != meta.scroll
         {
             let _ = self
@@ -2867,9 +2871,9 @@ impl Session {
             return;
         }
         let hits = self
-            .active()
+            .active_mut()
             .browser
-            .with_root_document(|doc| collect_text_matches(doc, &query))
+            .find_text_matches(&query)
             .unwrap_or_default();
         if hits.is_empty() {
             self.find_matches = FindMatches::default();
@@ -2891,10 +2895,14 @@ impl Session {
         let target = hits.get(next_idx).copied();
         let _ = self.active_mut().browser.set_root_selection(target);
         if let Some((slot, _, _)) = target
-            && let Ok(Some(bounds)) = self.active().browser.node_bounds_in_root(slot)
+            && let Ok(Some(bounds)) = self.active_mut().browser.node_bounds_in_root(slot)
         {
-            let root = self.active().browser.root_frame();
-            let (sx, sy) = self.active().browser.frame_scroll(root).unwrap_or((0, 0));
+            let root = self.active_mut().browser.root_frame();
+            let (sx, sy) = self
+                .active_mut()
+                .browser
+                .frame_scroll(root)
+                .unwrap_or((0, 0));
             let page_h = f64::from(self.page_height_pts());
             let top = f64::from(bounds.y);
             let bottom = top + f64::from(bounds.height);
@@ -3361,6 +3369,8 @@ impl Session {
         modifiers: Modifiers,
         window: &mut Window,
     ) -> Result<bool, String> {
+        let focused_text_entry =
+            self.focus == InputFocus::Page && self.active_mut().browser.is_focused_text_entry();
         match (self.focus, key_code) {
             (InputFocus::Omnibox, KeyCode::Left) => {
                 self.omnibox.move_home(modifiers.shift());
@@ -3383,7 +3393,7 @@ impl Session {
                 self.present(window)?;
                 Ok(true)
             }
-            (InputFocus::Page, KeyCode::Left) if self.active().browser.is_focused_text_entry() => {
+            (InputFocus::Page, KeyCode::Left) if focused_text_entry => {
                 let _ = self
                     .active_mut()
                     .browser
@@ -3391,7 +3401,7 @@ impl Session {
                 self.present(window)?;
                 Ok(true)
             }
-            (InputFocus::Page, KeyCode::Right) if self.active().browser.is_focused_text_entry() => {
+            (InputFocus::Page, KeyCode::Right) if focused_text_entry => {
                 let _ = self
                     .active_mut()
                     .browser
@@ -3637,7 +3647,7 @@ impl Session {
             return Ok(());
         }
         let is_secure =
-            self.focus == InputFocus::Page && self.active().browser.is_focused_secure_field();
+            self.focus == InputFocus::Page && self.active_mut().browser.is_focused_secure_field();
         self.record_clipboard_trace("paste", &clean, is_secure);
         match self.focus {
             InputFocus::Omnibox => {
@@ -3666,7 +3676,7 @@ impl Session {
         window: &mut Window,
     ) -> Result<(), String> {
         let is_secure =
-            self.focus == InputFocus::Page && self.active().browser.is_focused_secure_field();
+            self.focus == InputFocus::Page && self.active_mut().browser.is_focused_secure_field();
         if self.trace.is_some() {
             let ids = self.active_trace_ids();
             let focus = self.focus_trace_label();
@@ -3710,7 +3720,7 @@ impl Session {
 
     fn handle_ime_commit(&mut self, text: &str, window: &mut Window) -> Result<(), String> {
         let is_secure =
-            self.focus == InputFocus::Page && self.active().browser.is_focused_secure_field();
+            self.focus == InputFocus::Page && self.active_mut().browser.is_focused_secure_field();
         if self.trace.is_some() {
             let ids = self.active_trace_ids();
             let focus = self.focus_trace_label();
@@ -3751,7 +3761,7 @@ impl Session {
 
     fn handle_ime_cancel(&mut self, window: &mut Window) -> Result<(), String> {
         let is_secure =
-            self.focus == InputFocus::Page && self.active().browser.is_focused_secure_field();
+            self.focus == InputFocus::Page && self.active_mut().browser.is_focused_secure_field();
         if self.trace.is_some() {
             let ids = self.active_trace_ids();
             let focus = self.focus_trace_label();
@@ -3946,7 +3956,7 @@ impl Session {
     }
 
     fn handle_page_escape(&mut self, window: &mut Window) -> Result<(), String> {
-        if self.active().browser.has_marked_text() {
+        if self.active_mut().browser.has_marked_text() {
             return self.handle_ime_cancel(window);
         }
         if self.context_menu.is_some() {
@@ -3983,6 +3993,8 @@ impl Session {
         modifiers: Modifiers,
         window: &mut Window,
     ) -> Result<(), String> {
+        let focused_text_entry = self.active_mut().browser.is_focused_text_entry();
+        let marked_text = self.active_mut().browser.has_marked_text();
         match key_code {
             KeyCode::Escape => return self.handle_page_escape(window),
             KeyCode::Tab => {
@@ -4016,9 +4028,7 @@ impl Session {
                 }
                 return Ok(());
             }
-            KeyCode::Left | KeyCode::Right | KeyCode::Home | KeyCode::End
-                if self.active().browser.is_focused_text_entry() =>
-            {
+            KeyCode::Left | KeyCode::Right | KeyCode::Home | KeyCode::End if focused_text_entry => {
                 let dir = match key_code {
                     KeyCode::Left => CaretMove::Left,
                     KeyCode::Right => CaretMove::Right,
@@ -4031,7 +4041,7 @@ impl Session {
                     .move_caret_in_focused(dir, modifiers.shift());
                 return self.present(window);
             }
-            KeyCode::Enter if self.active().browser.has_marked_text() => {
+            KeyCode::Enter if marked_text => {
                 if self
                     .active_mut()
                     .browser
@@ -4052,7 +4062,7 @@ impl Session {
                     .flatten();
                 return self.finish_activation_navigation(nav, modifiers, window);
             }
-            KeyCode::Space if !self.active().browser.is_focused_text_entry() => {
+            KeyCode::Space if !focused_text_entry => {
                 if let Ok(nav) = self.active_mut().browser.activate_focused_with_key(false)
                     && nav.is_some()
                 {
@@ -5094,6 +5104,7 @@ fn f32_to_u32(val: f32) -> u32 {
     }
 }
 
+#[cfg(test)]
 fn collect_text_matches(
     document: &ae_dom::Document,
     query_lower: &str,
@@ -5876,7 +5887,7 @@ impl JourneyRunner {
     ) -> Result<(), String> {
         let root = session.active().browser.root_frame();
         let (_, sy) = session
-            .active()
+            .active_mut()
             .browser
             .frame_scroll(root)
             .map_err(|err| err.to_string())?;
@@ -6181,7 +6192,7 @@ fn find_same_origin_link_with_scroll(
     // updates and any click lands at genuine visible viewport coordinates.
     let root = session.active().browser.root_frame();
     let initial_scroll = session
-        .active()
+        .active_mut()
         .browser
         .frame_scroll(root)
         .unwrap_or((0, 0));
@@ -6194,7 +6205,7 @@ fn find_same_origin_link_with_scroll(
             .browser
             .scroll_to(initial_scroll.0, next_y);
         let actual_y = session
-            .active()
+            .active_mut()
             .browser
             .frame_scroll(root)
             .map_or(prev_y, |(_, y)| y);
@@ -7133,8 +7144,8 @@ fn schedule_next_visual_wakes(
         return;
     }
     let anim_settled = session.active().schedule.settled_anim_frames >= 2;
-    let still_animating = !anim_settled
-        && (session.animated.get() || session.active().browser.has_active_dom_animations());
+    let dom_animating = session.active_mut().browser.has_active_dom_animations();
+    let still_animating = !anim_settled && (session.animated.get() || dom_animating);
     if still_animating {
         let next_interval = animation_interval_for(session, is_network);
         let pacer_delay = session
@@ -7303,9 +7314,14 @@ fn idle_tick(
         && session.animated.get()
         && session.active().schedule.settled_anim_frames < 2
         && session.last_anim_present.elapsed() >= anim_interval;
-    let has_dom_anim = !session.active().loading
-        && session.active().schedule.settled_anim_frames < 2
-        && session.active().browser.has_active_dom_animations();
+    let loading = session.active().loading;
+    let settled_anim = session.active().schedule.settled_anim_frames < 2;
+    let dom_animating = if !loading && settled_anim {
+        session.active_mut().browser.has_active_dom_animations()
+    } else {
+        false
+    };
+    let has_dom_anim = !loading && settled_anim && dom_animating;
     let settling = session.active().schedule.post_commit_settle_ticks > 0
         && session.active().schedule.post_commit_settle_ticks <= MAX_POST_COMMIT_SETTLE_TICKS
         && session
@@ -7489,9 +7505,13 @@ fn format_receipt(
         .browser
         .visible_text()
         .map_or(0, |text| text.split_whitespace().count());
+    let root = session.active().browser.root_frame();
+    let scroll_y = session
+        .active_mut()
+        .browser
+        .frame_scroll(root)
+        .map_or(0, |(_, y)| y);
     let active = session.active();
-    let root = active.browser.root_frame();
-    let scroll_y = active.browser.frame_scroll(root).map_or(0, |(_, y)| y);
     let mut lines = vec![
         format!(
             "window=created {}x{} title={title} chrome={CHROME_HEIGHT}",

@@ -140,27 +140,21 @@ fn click_prevent_default_suppresses_activation() -> TestResult {
 #[test]
 fn click_toggles_a_checkbox_in_the_live_document() -> TestResult {
     let mut browser = open()?;
-    let checked = |browser: &InteractiveBrowser| -> Result<bool, String> {
+    let checked = |browser: &mut InteractiveBrowser| -> Result<bool, String> {
+        let root = browser.root_frame();
         browser
-            .with_root_document(|document| {
-                let slot = document
-                    .get_element_by_id("check")
-                    .map_err(|error| error.to_string())?
-                    .ok_or_else(|| "checkbox missing".to_owned())?;
-                document
-                    .checkedness(slot)
-                    .map_err(|error| error.to_string())
-            })
-            .map_err(|error| error.to_string())?
+            .evaluate_in_frame(root, "document.getElementById('check').checked")
+            .map(|value| value == "true")
+            .map_err(|error| error.to_string())
     };
-    assert!(!checked(&browser)?, "a fresh checkbox is unchecked");
+    assert!(!checked(&mut browser)?, "a fresh checkbox is unchecked");
     let outcome = browser.click_at(5.0, 95.0)?;
     assert_eq!(outcome.hit.element_id.as_deref(), Some("check"));
     assert!(outcome.activated);
-    assert!(checked(&browser)?, "the click checked the box");
+    assert!(checked(&mut browser)?, "the click checked the box");
     let outcome = browser.click_at(5.0, 95.0)?;
     assert_eq!(outcome.hit.element_id.as_deref(), Some("check"));
-    assert!(!checked(&browser)?, "a second click unchecked it");
+    assert!(!checked(&mut browser)?, "a second click unchecked it");
     browser.shutdown()?;
     Ok(())
 }
@@ -459,16 +453,10 @@ fn tick_runs_timers_and_animation_frames_once_each() -> TestResult {
         "11"
     );
     let visible = browser
-        .with_root_document(|document| {
-            let slot = document
-                .get_element_by_id("out")
-                .map_err(|error| error.to_string())?
-                .ok_or_else(|| "output element missing".to_owned())?;
-            document
-                .text_content(slot)
-                .map_err(|error| error.to_string())
-        })
-        .map_err(failure)?
+        .evaluate_in_frame(
+            browser.root_frame(),
+            "document.getElementById('out').textContent",
+        )
         .map_err(failure)?;
     assert_eq!(visible, "later");
     browser.shutdown()?;

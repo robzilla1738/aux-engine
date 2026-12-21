@@ -42,10 +42,10 @@ use ae_base::{CapabilityToken, ProcessId, SiteKey, StoragePartitionId};
 pub const PROTOCOL_LEGACY_VERSION: u16 = 1;
 
 /// Lowest protocol version this revision can speak.
-pub const PROTOCOL_MIN_VERSION: u16 = 4;
+pub const PROTOCOL_MIN_VERSION: u16 = 5;
 
 /// Highest protocol version this revision can speak.
-pub const PROTOCOL_MAX_VERSION: u16 = 4;
+pub const PROTOCOL_MAX_VERSION: u16 = 5;
 
 /// Version written into every outbound frame header.
 pub const PROTOCOL_VERSION: u16 = PROTOCOL_MAX_VERSION;
@@ -76,6 +76,12 @@ pub const MAX_A11Y_NODES: usize = 1024;
 
 /// Maximum UTF-8 bytes carried per accessibility name or description.
 pub const MAX_A11Y_TEXT_BYTES: usize = 256;
+
+/// Maximum text matches one find query may report.
+pub const MAX_FIND_MATCHES: usize = 1024;
+
+/// Maximum encoded form body carried by an activation answer (64 KiB).
+pub const MAX_FORM_BODY_BYTES: usize = 64 * 1024;
 
 /// Maximum damage rectangles one ringed frame may report.
 pub const MAX_RING_DAMAGE: usize = 8;
@@ -387,6 +393,8 @@ pub struct A11yNode {
     pub description: String,
     /// Element `id` attribute, empty when absent.
     pub dom_id: String,
+    /// Child-owned element handle, zero when the node has no live DOM slot.
+    pub handle: u64,
     /// Whether this node is the active keyboard focus target.
     pub focused: bool,
     /// Border box left edge in frame CSS pixels.
@@ -397,6 +405,286 @@ pub struct A11yNode {
     pub width: f32,
     /// Border box height in frame CSS pixels.
     pub height: f32,
+}
+
+/// One sequential focus stop reported by a child.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FocusStop {
+    /// Opaque local stop id used by the kernel focus ring.
+    pub id: u32,
+    /// Child-owned element handle for the focusable element.
+    pub handle: u64,
+    /// Focus label (`tag#id`) for receipts and host addressing.
+    pub label: String,
+}
+
+/// One frame's child-authored document state.
+///
+/// Every field is read from the live document inside the sandboxed child; the
+/// host never answers these queries from its shadow copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocumentState {
+    /// Viewport scroll offset x in CSS pixels.
+    pub scroll_x: i32,
+    /// Viewport scroll offset y in CSS pixels.
+    pub scroll_y: i32,
+    /// Focused element handle, when focus is on an element.
+    pub focused_handle: Option<u64>,
+    /// Focused element `id`, empty when absent.
+    pub focused_id: String,
+    /// Lowercase local name of the focused element, empty when none.
+    pub focused_tag: String,
+    /// Lowercase `type` for an `<input>`, otherwise empty.
+    pub focused_input_type: String,
+    /// Whether the focused element is inside a link with an `href`.
+    pub focused_has_link: bool,
+    /// Whether the focused element is a password input.
+    pub focused_is_password: bool,
+    /// Whether the focused element accepts text entry.
+    pub focused_is_text_entry: bool,
+    /// Whether the focused element is editable.
+    pub focused_is_editable: bool,
+    /// Focused control value or text.
+    pub focused_value: String,
+    /// Extracted document selection text.
+    pub selected_text: String,
+    /// Text fragments overlapped by the selection.
+    pub selected_fragments: u16,
+    /// Hovered element handle, when any.
+    pub hovered_handle: Option<u64>,
+    /// Whether any DOM-tracked transitions are active.
+    pub active_transitions: bool,
+    /// Whether CSS transition or animation events are pending.
+    pub pending_animation_events: bool,
+    /// Earliest wake deadline for timers/animations relative to the query clock.
+    pub next_wake_deadline_ms: Option<i64>,
+    /// Document title text, empty when absent.
+    pub title: String,
+}
+
+/// Focus operation sent to the child document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FocusAction {
+    /// Clear focus in this frame.
+    None,
+    /// Focus the element named by a child handle.
+    Handle(u64),
+    /// Focus the first element with this `id`.
+    ElementId(String),
+    /// Record keyboard-vs-pointer focus modality.
+    SetVisible(bool),
+}
+
+/// Selection operation executed inside the child document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SelectionOp {
+    /// Clear the document selection.
+    Clear,
+    /// Select all visible text in the document.
+    SelectAllText,
+    /// Select a UTF-16 range in the first text child of `#element_id` and copy it.
+    SelectTextById {
+        /// Element id.
+        element_id: String,
+        /// Range start in UTF-16 code units.
+        start: u32,
+        /// Range end in UTF-16 code units.
+        end: u32,
+    },
+    /// Set the selection to a UTF-16 range inside one text node handle.
+    SetRange {
+        /// Child text node handle.
+        handle: u64,
+        /// Range start in UTF-16 code units.
+        start: u32,
+        /// Range end in UTF-16 code units.
+        end: u32,
+    },
+    /// Select from the first text descendant of `start_handle` to the last
+    /// filled text descendant of `end_handle`.
+    DragRange {
+        /// Anchor element handle.
+        start_handle: u64,
+        /// Focus element handle.
+        end_handle: u64,
+    },
+    /// Select all text under one element handle.
+    SelectElementText {
+        /// Element handle.
+        handle: u64,
+    },
+    /// Extract the current selection text without changing it.
+    Extract,
+}
+
+/// Selection operation answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectionReport {
+    /// Whether the selection changed (or a copy succeeded for copy ops).
+    pub changed: bool,
+    /// Current extracted selection text.
+    pub selected_text: String,
+    /// Copied text, empty except for copy operations.
+    pub copied_text: String,
+    /// Layout text fragments overlapped by the selection.
+    pub highlighted_fragments: u16,
+}
+
+/// Geometry query evaluated against the child's live layout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GeometryQuery {
+    /// Look up by child element/node handle.
+    Handle(u64),
+    /// Look up the first element with this `id`.
+    ElementId(String),
+    /// Resolve a `#fragment` target (`id` then `<a name>`).
+    FragmentTarget(String),
+}
+
+/// Bounding box answer in frame CSS pixels.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GeometryReport {
+    /// Whether the queried node exists and has a box.
+    pub found: bool,
+    /// Resolved child handle, zero when not found.
+    pub handle: u64,
+    /// Box left.
+    pub x: f32,
+    /// Box top.
+    pub y: f32,
+    /// Box width.
+    pub width: f32,
+    /// Box height.
+    pub height: f32,
+}
+
+/// Target of an activation request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActivationTarget {
+    /// Run click activation behavior for one child element handle.
+    Handle(u64),
+    /// Run implicit form submission for the focused element.
+    FocusedForm,
+}
+
+/// What activating a target produced inside the child.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActivationResult {
+    /// Nothing navigable happened.
+    None,
+    /// A checkbox/radio control toggled.
+    Toggled,
+    /// A link asked to navigate.
+    Link {
+        /// Raw `href` attribute value.
+        href: String,
+        /// Optional `target` attribute value.
+        target: Option<String>,
+    },
+    /// A form submission was produced.
+    Form {
+        /// Resolved action URL.
+        action: String,
+        /// 0 = GET, 1 = POST.
+        method: u8,
+        /// 0 = urlencoded, 1 = text/plain, 2 = multipart unsupported.
+        encoding: u8,
+        /// Encoded request body for POST forms.
+        body: Option<Vec<u8>>,
+    },
+}
+
+/// A script-requested navigation drained from the child realm.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingNavigation {
+    /// Target URL (or current URL for reload).
+    pub url: String,
+    /// Whether `location.replace` requested replacing the current entry.
+    pub replace: bool,
+    /// Whether `location.reload` requested a reload.
+    pub reload: bool,
+}
+
+/// One contenteditable edit command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditableOp {
+    /// Insert text at the focused editable element's selection.
+    InsertText(String),
+    /// Delete one scalar before the caret in the focused editable element.
+    Backspace,
+}
+
+/// One child-authoritative DOM query or command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DomOp {
+    /// Read the child's current document state.
+    State {
+        /// Host clock for wake-deadline calculation.
+        now_ms: i64,
+    },
+    /// Move or clear focus inside the child.
+    Focus(FocusAction),
+    /// Measure a node using the child's live layout.
+    Geometry(GeometryQuery),
+    /// Change or read the document selection.
+    Selection(SelectionOp),
+    /// Find case-insensitive matches in rendered text nodes.
+    FindText {
+        /// Lowercase ASCII query.
+        query: String,
+    },
+    /// Run activation behavior in the child.
+    Activate(ActivationTarget),
+    /// Write the focused or addressed control value.
+    ControlWrite {
+        /// Target control handle, or `None` for the focused control.
+        handle: Option<u64>,
+        /// New value.
+        value: String,
+        /// Whether to reflect the value into the `value` attribute.
+        reflect_attribute: bool,
+    },
+    /// Edit the focused contenteditable element.
+    Editable(EditableOp),
+    /// Drain a script-requested location navigation from the child realm.
+    TakeNavigation,
+}
+
+/// Answer to one [`DomOp`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum DomResult {
+    /// Document state snapshot.
+    State(DocumentState),
+    /// Focus result.
+    Focus {
+        /// Focused element handle after the operation.
+        focused: Option<u64>,
+        /// Focused element `id` after the operation.
+        focused_id: String,
+    },
+    /// Geometry result.
+    Geometry(GeometryReport),
+    /// Selection result.
+    Selection(SelectionReport),
+    /// Text-match result: `(text node handle, start UTF-16, end UTF-16)`.
+    Find(Vec<(u64, u32, u32)>),
+    /// Activation result.
+    Activation(ActivationResult),
+    /// Simple mutation acknowledgement.
+    Ack {
+        /// Whether observable document state changed.
+        changed: bool,
+    },
+    /// Resulting element text after a contenteditable edit.
+    Text {
+        /// Element text content.
+        text: String,
+    },
+    /// A drained script navigation request, when one was pending.
+    Navigation {
+        /// Pending navigation details.
+        pending: Option<PendingNavigation>,
+    },
 }
 
 /// Messages sent from the trusted browser kernel to a sandboxed renderer.
@@ -473,10 +761,16 @@ pub enum KernelToRenderer {
     Tick {
         /// Target view.
         view: ViewId,
+        /// Generation of the document the caller believes is current.
+        nav: NavId,
         /// Cancellable task id.
         task: TaskId,
+        /// Request this answer will name.
+        request: u64,
         /// Host monotonic clock, milliseconds.
         now_ms: u64,
+        /// Only advance the animation timeline; do not run timers or callbacks.
+        advance_clock_only: bool,
     },
     /// Scrolls a view and returns the resulting frame.
     Scroll {
@@ -643,6 +937,17 @@ pub enum KernelToRenderer {
         /// Request this answer will name.
         request: u64,
     },
+    /// Runs one typed document operation against the child's live document.
+    Dom {
+        /// Target view.
+        view: ViewId,
+        /// Generation of the document the caller believes is current.
+        nav: NavId,
+        /// Request this answer will name.
+        request: u64,
+        /// Operation to perform.
+        op: DomOp,
+    },
 }
 
 /// Messages sent from a sandboxed renderer to the browser kernel.
@@ -729,12 +1034,20 @@ pub enum RendererToKernel {
     TickDone {
         /// View generation.
         view: ViewId,
+        /// Navigation the tick answers.
+        nav: NavId,
         /// Task id.
         task: TaskId,
+        /// Request being answered.
+        request: u64,
         /// DOM mutations the tick's callbacks performed.
         dom_mutations: u32,
         /// Whether a frame follows.
         painted: bool,
+        /// Whether any JavaScript timer or animation-frame callback ran.
+        callbacks_ran: bool,
+        /// Whether DOM-tracked transitions or pending animation events remain.
+        active_dom_animations: bool,
     },
     /// A task acknowledged cancellation.
     Cancelled {
@@ -804,6 +1117,8 @@ pub enum RendererToKernel {
         tag: String,
         /// Element `id`, when it has one.
         dom_id: String,
+        /// Child-owned element handle, zero when no element was resolved.
+        handle: u64,
         /// Element `href`, when it has one.
         href: String,
         /// Border box left, in CSS pixels.
@@ -823,8 +1138,8 @@ pub enum RendererToKernel {
         nav: NavId,
         /// Request being answered.
         request: u64,
-        /// Focus stops in tree order: opaque local id plus element description.
-        stops: Vec<(u32, String)>,
+        /// Focus stops in tab order, each with its child element handle.
+        stops: Vec<FocusStop>,
     },
     /// A `VisibleText` scan finished.
     VisibleTextDone {
@@ -878,6 +1193,21 @@ pub enum RendererToKernel {
         changed: bool,
         /// Whether a frame follows.
         painted: bool,
+        /// Whether the event's default action may proceed.
+        allowed: bool,
+        /// Whether the hovered element changed.
+        hover_changed: bool,
+    },
+    /// A typed document operation finished.
+    DomDone {
+        /// View generation.
+        view: ViewId,
+        /// Navigation.
+        nav: NavId,
+        /// Request being answered.
+        request: u64,
+        /// Operation result.
+        result: DomResult,
     },
 }
 
@@ -1034,11 +1364,21 @@ pub fn encode_kernel_message(msg: &KernelToRenderer) -> Result<Vec<u8>, WireErro
             out.extend_from_slice(&scroll_y.to_le_bytes());
             out.extend_from_slice(&first_frame.to_le_bytes());
         }
-        KernelToRenderer::Tick { view, task, now_ms } => {
+        KernelToRenderer::Tick {
+            view,
+            nav,
+            task,
+            request,
+            now_ms,
+            advance_clock_only,
+        } => {
             out.push(6);
             out.extend_from_slice(&view.raw().to_le_bytes());
+            out.extend_from_slice(&nav.raw().to_le_bytes());
             out.extend_from_slice(&task.raw().to_le_bytes());
+            out.extend_from_slice(&request.to_le_bytes());
             out.extend_from_slice(&now_ms.to_le_bytes());
+            out.push(u8::from(*advance_clock_only));
         }
         KernelToRenderer::Scroll {
             view,
@@ -1194,6 +1534,18 @@ pub fn encode_kernel_message(msg: &KernelToRenderer) -> Result<Vec<u8>, WireErro
             out.extend_from_slice(&nav.raw().to_le_bytes());
             out.extend_from_slice(&request.to_le_bytes());
         }
+        KernelToRenderer::Dom {
+            view,
+            nav,
+            request,
+            op,
+        } => {
+            out.push(23);
+            out.extend_from_slice(&view.raw().to_le_bytes());
+            out.extend_from_slice(&nav.raw().to_le_bytes());
+            out.extend_from_slice(&request.to_le_bytes());
+            encode_dom_op(&mut out, op)?;
+        }
     }
 
     if out.len() > MAX_MESSAGE_BYTES {
@@ -1250,8 +1602,11 @@ pub fn decode_kernel_message(bytes: &[u8]) -> Result<KernelToRenderer, WireError
         },
         6 => KernelToRenderer::Tick {
             view: decode_view(reader.read_u64()?)?,
+            nav: NavId::new(reader.read_u64()?),
             task: decode_task(reader.read_u64()?)?,
+            request: decode_request(reader.read_u64()?)?,
             now_ms: reader.read_u64()?,
+            advance_clock_only: reader.read_bool()?,
         },
         7 => KernelToRenderer::Scroll {
             view: decode_view(reader.read_u64()?)?,
@@ -1345,6 +1700,12 @@ pub fn decode_kernel_message(bytes: &[u8]) -> Result<KernelToRenderer, WireError
             view: decode_view(reader.read_u64()?)?,
             nav: NavId::new(reader.read_u64()?),
             request: decode_request(reader.read_u64()?)?,
+        },
+        23 => KernelToRenderer::Dom {
+            view: decode_view(reader.read_u64()?)?,
+            nav: NavId::new(reader.read_u64()?),
+            request: decode_request(reader.read_u64()?)?,
+            op: decode_dom_op(&mut reader)?,
         },
         other => return Err(WireError::UnknownTag(other)),
     };
@@ -1456,15 +1817,23 @@ pub fn encode_renderer_message(msg: &RendererToKernel) -> Result<Vec<u8>, WireEr
         }
         RendererToKernel::TickDone {
             view,
+            nav,
             task,
+            request,
             dom_mutations,
             painted,
+            callbacks_ran,
+            active_dom_animations,
         } => {
             out.push(8);
             out.extend_from_slice(&view.raw().to_le_bytes());
+            out.extend_from_slice(&nav.raw().to_le_bytes());
             out.extend_from_slice(&task.raw().to_le_bytes());
+            out.extend_from_slice(&request.to_le_bytes());
             out.extend_from_slice(&dom_mutations.to_le_bytes());
             out.push(u8::from(*painted));
+            out.push(u8::from(*callbacks_ran));
+            out.push(u8::from(*active_dom_animations));
         }
         RendererToKernel::Cancelled { task, request } => {
             out.push(9);
@@ -1514,6 +1883,7 @@ pub fn encode_renderer_message(msg: &RendererToKernel) -> Result<Vec<u8>, WireEr
             found,
             tag,
             dom_id,
+            handle,
             href,
             x,
             y,
@@ -1527,6 +1897,7 @@ pub fn encode_renderer_message(msg: &RendererToKernel) -> Result<Vec<u8>, WireEr
             out.push(u8::from(*found));
             write_str(&mut out, tag)?;
             write_str(&mut out, dom_id)?;
+            out.extend_from_slice(&handle.to_le_bytes());
             write_str(&mut out, href)?;
             write_f32(&mut out, *x);
             write_f32(&mut out, *y);
@@ -1544,10 +1915,14 @@ pub fn encode_renderer_message(msg: &RendererToKernel) -> Result<Vec<u8>, WireEr
             out.extend_from_slice(&nav.raw().to_le_bytes());
             out.extend_from_slice(&request.to_le_bytes());
             let count = u16::try_from(stops.len()).map_err(|_| WireError::BlobTooLong)?;
+            if usize::from(count) > MAX_FOCUS_STOPS {
+                return Err(WireError::BlobTooLong);
+            }
             out.extend_from_slice(&count.to_le_bytes());
-            for (local, description) in stops {
-                out.extend_from_slice(&local.to_le_bytes());
-                write_str(&mut out, description)?;
+            for stop in stops {
+                out.extend_from_slice(&stop.id.to_le_bytes());
+                out.extend_from_slice(&stop.handle.to_le_bytes());
+                write_str(&mut out, &stop.label)?;
             }
         }
         RendererToKernel::VisibleTextDone {
@@ -1599,6 +1974,8 @@ pub fn encode_renderer_message(msg: &RendererToKernel) -> Result<Vec<u8>, WireEr
             request,
             changed,
             painted,
+            allowed,
+            hover_changed,
         } => {
             out.push(17);
             out.extend_from_slice(&view.raw().to_le_bytes());
@@ -1606,6 +1983,8 @@ pub fn encode_renderer_message(msg: &RendererToKernel) -> Result<Vec<u8>, WireEr
             out.extend_from_slice(&request.to_le_bytes());
             out.push(u8::from(*changed));
             out.push(u8::from(*painted));
+            out.push(u8::from(*allowed));
+            out.push(u8::from(*hover_changed));
         }
         RendererToKernel::AccessibilityDone {
             view,
@@ -1629,12 +2008,25 @@ pub fn encode_renderer_message(msg: &RendererToKernel) -> Result<Vec<u8>, WireEr
                 write_blob(&mut out, node.name.as_bytes(), MAX_A11Y_TEXT_BYTES)?;
                 write_blob(&mut out, node.description.as_bytes(), MAX_A11Y_TEXT_BYTES)?;
                 write_str(&mut out, &node.dom_id)?;
+                out.extend_from_slice(&node.handle.to_le_bytes());
                 out.push(u8::from(node.focused));
                 write_f32(&mut out, node.x);
                 write_f32(&mut out, node.y);
                 write_f32(&mut out, node.width);
                 write_f32(&mut out, node.height);
             }
+        }
+        RendererToKernel::DomDone {
+            view,
+            nav,
+            request,
+            result,
+        } => {
+            out.push(22);
+            out.extend_from_slice(&view.raw().to_le_bytes());
+            out.extend_from_slice(&nav.raw().to_le_bytes());
+            out.extend_from_slice(&request.to_le_bytes());
+            encode_dom_result(&mut out, result)?;
         }
     }
 
@@ -1704,9 +2096,13 @@ pub fn decode_renderer_message(bytes: &[u8]) -> Result<RendererToKernel, WireErr
         },
         8 => RendererToKernel::TickDone {
             view: decode_view(reader.read_u64()?)?,
+            nav: NavId::new(reader.read_u64()?),
             task: decode_task(reader.read_u64()?)?,
+            request: decode_request(reader.read_u64()?)?,
             dom_mutations: reader.read_u32()?,
             painted: reader.read_bool()?,
+            callbacks_ran: reader.read_bool()?,
+            active_dom_animations: reader.read_bool()?,
         },
         9 => RendererToKernel::Cancelled {
             task: decode_task(reader.read_u64()?)?,
@@ -1739,6 +2135,7 @@ pub fn decode_renderer_message(bytes: &[u8]) -> Result<RendererToKernel, WireErr
             found: reader.read_bool()?,
             tag: reader.read_str()?.to_owned(),
             dom_id: reader.read_str()?.to_owned(),
+            handle: reader.read_u64()?,
             href: reader.read_str()?.to_owned(),
             x: reader.read_f32()?,
             y: reader.read_f32()?,
@@ -1750,9 +2147,16 @@ pub fn decode_renderer_message(bytes: &[u8]) -> Result<RendererToKernel, WireErr
             let nav = NavId::new(reader.read_u64()?);
             let request = decode_request(reader.read_u64()?)?;
             let count = usize::from(reader.read_u16()?);
+            if count > MAX_FOCUS_STOPS {
+                return Err(WireError::BlobTooLong);
+            }
             let mut stops = Vec::with_capacity(count);
             for _ in 0..count {
-                stops.push((reader.read_u32()?, reader.read_str()?.to_owned()));
+                stops.push(FocusStop {
+                    id: reader.read_u32()?,
+                    handle: reader.read_u64()?,
+                    label: reader.read_str()?.to_owned(),
+                });
             }
             RendererToKernel::FocusablesDone {
                 view,
@@ -1808,6 +2212,8 @@ pub fn decode_renderer_message(bytes: &[u8]) -> Result<RendererToKernel, WireErr
             request: decode_request(reader.read_u64()?)?,
             changed: reader.read_bool()?,
             painted: reader.read_bool()?,
+            allowed: reader.read_bool()?,
+            hover_changed: reader.read_bool()?,
         },
         21 => {
             let view = decode_view(reader.read_u64()?)?;
@@ -1826,6 +2232,7 @@ pub fn decode_renderer_message(bytes: &[u8]) -> Result<RendererToKernel, WireErr
                     name: reader.read_blob_str(MAX_A11Y_TEXT_BYTES)?.to_owned(),
                     description: reader.read_blob_str(MAX_A11Y_TEXT_BYTES)?.to_owned(),
                     dom_id: reader.read_str()?.to_owned(),
+                    handle: reader.read_u64()?,
                     focused: reader.read_bool()?,
                     x: reader.read_f32()?,
                     y: reader.read_f32()?,
@@ -1840,6 +2247,12 @@ pub fn decode_renderer_message(bytes: &[u8]) -> Result<RendererToKernel, WireErr
                 nodes,
             }
         }
+        22 => RendererToKernel::DomDone {
+            view: decode_view(reader.read_u64()?)?,
+            nav: NavId::new(reader.read_u64()?),
+            request: decode_request(reader.read_u64()?)?,
+            result: decode_dom_result(&mut reader)?,
+        },
         other => return Err(WireError::UnknownTag(other)),
     };
     reader.finish()?;
@@ -1875,6 +2288,485 @@ fn decode_ime_kind(byte: u8) -> Result<ImeKind, WireError> {
         0 => Ok(ImeKind::Preedit),
         1 => Ok(ImeKind::Commit),
         2 => Ok(ImeKind::Cancel),
+        other => Err(WireError::UnknownVariant(other)),
+    }
+}
+
+fn encode_dom_op(out: &mut Vec<u8>, op: &DomOp) -> Result<(), WireError> {
+    match op {
+        DomOp::State { now_ms } => {
+            out.push(0);
+            out.extend_from_slice(&now_ms.to_le_bytes());
+        }
+        DomOp::Focus(action) => {
+            out.push(1);
+            match action {
+                FocusAction::None => out.push(0),
+                FocusAction::Handle(handle) => {
+                    out.push(1);
+                    out.extend_from_slice(&handle.to_le_bytes());
+                }
+                FocusAction::ElementId(id) => {
+                    out.push(2);
+                    write_str(out, id)?;
+                }
+                FocusAction::SetVisible(visible) => {
+                    out.push(3);
+                    out.push(u8::from(*visible));
+                }
+            }
+        }
+        DomOp::Geometry(query) => {
+            out.push(2);
+            match query {
+                GeometryQuery::Handle(handle) => {
+                    out.push(0);
+                    out.extend_from_slice(&handle.to_le_bytes());
+                }
+                GeometryQuery::ElementId(id) => {
+                    out.push(1);
+                    write_str(out, id)?;
+                }
+                GeometryQuery::FragmentTarget(fragment) => {
+                    out.push(2);
+                    write_str(out, fragment)?;
+                }
+            }
+        }
+        DomOp::Selection(selection) => {
+            out.push(3);
+            encode_selection_op(out, selection)?;
+        }
+        DomOp::FindText { query } => {
+            out.push(4);
+            write_str(out, query)?;
+        }
+        DomOp::Activate(target) => {
+            out.push(5);
+            match target {
+                ActivationTarget::Handle(handle) => {
+                    out.push(0);
+                    out.extend_from_slice(&handle.to_le_bytes());
+                }
+                ActivationTarget::FocusedForm => out.push(1),
+            }
+        }
+        DomOp::ControlWrite {
+            handle,
+            value,
+            reflect_attribute,
+        } => {
+            out.push(6);
+            write_option_u64(out, *handle);
+            write_blob(out, value.as_bytes(), MAX_EXPR_BYTES)?;
+            out.push(u8::from(*reflect_attribute));
+        }
+        DomOp::Editable(edit) => {
+            out.push(7);
+            match edit {
+                EditableOp::InsertText(text) => {
+                    out.push(0);
+                    write_blob(out, text.as_bytes(), MAX_EXPR_BYTES)?;
+                }
+                EditableOp::Backspace => out.push(1),
+            }
+        }
+        DomOp::TakeNavigation => out.push(8),
+    }
+    Ok(())
+}
+
+fn decode_dom_op(reader: &mut Reader<'_>) -> Result<DomOp, WireError> {
+    match reader.read_u8()? {
+        0 => Ok(DomOp::State {
+            now_ms: reader.read_i64()?,
+        }),
+        1 => {
+            let action = match reader.read_u8()? {
+                0 => FocusAction::None,
+                1 => FocusAction::Handle(reader.read_u64()?),
+                2 => FocusAction::ElementId(reader.read_str()?.to_owned()),
+                3 => FocusAction::SetVisible(reader.read_bool()?),
+                other => return Err(WireError::UnknownVariant(other)),
+            };
+            Ok(DomOp::Focus(action))
+        }
+        2 => {
+            let query = match reader.read_u8()? {
+                0 => GeometryQuery::Handle(reader.read_u64()?),
+                1 => GeometryQuery::ElementId(reader.read_str()?.to_owned()),
+                2 => GeometryQuery::FragmentTarget(reader.read_str()?.to_owned()),
+                other => return Err(WireError::UnknownVariant(other)),
+            };
+            Ok(DomOp::Geometry(query))
+        }
+        3 => Ok(DomOp::Selection(decode_selection_op(reader)?)),
+        4 => Ok(DomOp::FindText {
+            query: reader.read_str()?.to_owned(),
+        }),
+        5 => {
+            let target = match reader.read_u8()? {
+                0 => ActivationTarget::Handle(reader.read_u64()?),
+                1 => ActivationTarget::FocusedForm,
+                other => return Err(WireError::UnknownVariant(other)),
+            };
+            Ok(DomOp::Activate(target))
+        }
+        6 => Ok(DomOp::ControlWrite {
+            handle: read_option_u64(reader)?,
+            value: reader.read_blob_str(MAX_EXPR_BYTES)?.to_owned(),
+            reflect_attribute: reader.read_bool()?,
+        }),
+        7 => {
+            let edit = match reader.read_u8()? {
+                0 => EditableOp::InsertText(reader.read_blob_str(MAX_EXPR_BYTES)?.to_owned()),
+                1 => EditableOp::Backspace,
+                other => return Err(WireError::UnknownVariant(other)),
+            };
+            Ok(DomOp::Editable(edit))
+        }
+        8 => Ok(DomOp::TakeNavigation),
+        other => Err(WireError::UnknownVariant(other)),
+    }
+}
+
+fn encode_selection_op(out: &mut Vec<u8>, op: &SelectionOp) -> Result<(), WireError> {
+    match op {
+        SelectionOp::Clear => out.push(0),
+        SelectionOp::SelectAllText => out.push(1),
+        SelectionOp::SelectTextById {
+            element_id,
+            start,
+            end,
+        } => {
+            out.push(2);
+            write_str(out, element_id)?;
+            out.extend_from_slice(&start.to_le_bytes());
+            out.extend_from_slice(&end.to_le_bytes());
+        }
+        SelectionOp::SetRange { handle, start, end } => {
+            out.push(3);
+            out.extend_from_slice(&handle.to_le_bytes());
+            out.extend_from_slice(&start.to_le_bytes());
+            out.extend_from_slice(&end.to_le_bytes());
+        }
+        SelectionOp::DragRange {
+            start_handle,
+            end_handle,
+        } => {
+            out.push(4);
+            out.extend_from_slice(&start_handle.to_le_bytes());
+            out.extend_from_slice(&end_handle.to_le_bytes());
+        }
+        SelectionOp::SelectElementText { handle } => {
+            out.push(5);
+            out.extend_from_slice(&handle.to_le_bytes());
+        }
+        SelectionOp::Extract => out.push(6),
+    }
+    Ok(())
+}
+
+fn decode_selection_op(reader: &mut Reader<'_>) -> Result<SelectionOp, WireError> {
+    match reader.read_u8()? {
+        0 => Ok(SelectionOp::Clear),
+        1 => Ok(SelectionOp::SelectAllText),
+        2 => Ok(SelectionOp::SelectTextById {
+            element_id: reader.read_str()?.to_owned(),
+            start: reader.read_u32()?,
+            end: reader.read_u32()?,
+        }),
+        3 => Ok(SelectionOp::SetRange {
+            handle: reader.read_u64()?,
+            start: reader.read_u32()?,
+            end: reader.read_u32()?,
+        }),
+        4 => Ok(SelectionOp::DragRange {
+            start_handle: reader.read_u64()?,
+            end_handle: reader.read_u64()?,
+        }),
+        5 => Ok(SelectionOp::SelectElementText {
+            handle: reader.read_u64()?,
+        }),
+        6 => Ok(SelectionOp::Extract),
+        other => Err(WireError::UnknownVariant(other)),
+    }
+}
+
+fn encode_dom_result(out: &mut Vec<u8>, result: &DomResult) -> Result<(), WireError> {
+    match result {
+        DomResult::State(state) => {
+            out.push(0);
+            out.extend_from_slice(&state.scroll_x.to_le_bytes());
+            out.extend_from_slice(&state.scroll_y.to_le_bytes());
+            write_option_u64(out, state.focused_handle);
+            write_str(out, &state.focused_id)?;
+            write_str(out, &state.focused_tag)?;
+            write_str(out, &state.focused_input_type)?;
+            out.push(u8::from(state.focused_has_link));
+            out.push(u8::from(state.focused_is_password));
+            out.push(u8::from(state.focused_is_text_entry));
+            out.push(u8::from(state.focused_is_editable));
+            write_blob(out, state.focused_value.as_bytes(), MAX_EXPR_BYTES)?;
+            write_blob(out, state.selected_text.as_bytes(), MAX_EXPR_BYTES)?;
+            out.extend_from_slice(&state.selected_fragments.to_le_bytes());
+            write_option_u64(out, state.hovered_handle);
+            out.push(u8::from(state.active_transitions));
+            out.push(u8::from(state.pending_animation_events));
+            write_option_i64(out, state.next_wake_deadline_ms);
+            write_str(out, &state.title)?;
+        }
+        DomResult::Focus {
+            focused,
+            focused_id,
+        } => {
+            out.push(1);
+            write_option_u64(out, *focused);
+            write_str(out, focused_id)?;
+        }
+        DomResult::Geometry(report) => {
+            out.push(2);
+            out.push(u8::from(report.found));
+            out.extend_from_slice(&report.handle.to_le_bytes());
+            write_f32(out, report.x);
+            write_f32(out, report.y);
+            write_f32(out, report.width);
+            write_f32(out, report.height);
+        }
+        DomResult::Selection(report) => {
+            out.push(3);
+            out.push(u8::from(report.changed));
+            write_blob(out, report.selected_text.as_bytes(), MAX_EXPR_BYTES)?;
+            write_blob(out, report.copied_text.as_bytes(), MAX_EXPR_BYTES)?;
+            out.extend_from_slice(&report.highlighted_fragments.to_le_bytes());
+        }
+        DomResult::Find(matches) => {
+            out.push(4);
+            let count = u16::try_from(matches.len()).map_err(|_| WireError::BlobTooLong)?;
+            if usize::from(count) > MAX_FIND_MATCHES {
+                return Err(WireError::BlobTooLong);
+            }
+            out.extend_from_slice(&count.to_le_bytes());
+            for (handle, start, end) in matches {
+                out.extend_from_slice(&handle.to_le_bytes());
+                out.extend_from_slice(&start.to_le_bytes());
+                out.extend_from_slice(&end.to_le_bytes());
+            }
+        }
+        DomResult::Activation(activation) => {
+            out.push(5);
+            match activation {
+                ActivationResult::None => out.push(0),
+                ActivationResult::Toggled => out.push(1),
+                ActivationResult::Link { href, target } => {
+                    out.push(2);
+                    write_str(out, href)?;
+                    match target {
+                        Some(target) => {
+                            out.push(1);
+                            write_str(out, target)?;
+                        }
+                        None => out.push(0),
+                    }
+                }
+                ActivationResult::Form {
+                    action,
+                    method,
+                    encoding,
+                    body,
+                } => {
+                    out.push(3);
+                    write_str(out, action)?;
+                    out.push(*method);
+                    out.push(*encoding);
+                    match body {
+                        Some(body) => {
+                            out.push(1);
+                            write_blob(out, body, MAX_FORM_BODY_BYTES)?;
+                        }
+                        None => out.push(0),
+                    }
+                }
+            }
+        }
+        DomResult::Ack { changed } => {
+            out.push(6);
+            out.push(u8::from(*changed));
+        }
+        DomResult::Text { text } => {
+            out.push(7);
+            write_blob(out, text.as_bytes(), MAX_EXPR_BYTES)?;
+        }
+        DomResult::Navigation { pending } => {
+            out.push(8);
+            match pending {
+                Some(pending) => {
+                    out.push(1);
+                    write_str(out, &pending.url)?;
+                    out.push(u8::from(pending.replace));
+                    out.push(u8::from(pending.reload));
+                }
+                None => out.push(0),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn decode_dom_result(reader: &mut Reader<'_>) -> Result<DomResult, WireError> {
+    match reader.read_u8()? {
+        0 => {
+            let scroll_x = reader.read_i32()?;
+            let scroll_y = reader.read_i32()?;
+            let focused_handle = read_option_u64(reader)?;
+            let focused_id = reader.read_str()?.to_owned();
+            let focused_tag = reader.read_str()?.to_owned();
+            let focused_input_type = reader.read_str()?.to_owned();
+            let focused_has_link = reader.read_bool()?;
+            let focused_is_password = reader.read_bool()?;
+            let focused_is_text_entry = reader.read_bool()?;
+            let focused_is_editable = reader.read_bool()?;
+            let focused_value = reader.read_blob_str(MAX_EXPR_BYTES)?.to_owned();
+            let selected_text = reader.read_blob_str(MAX_EXPR_BYTES)?.to_owned();
+            let selected_fragments = reader.read_u16()?;
+            let hovered_handle = read_option_u64(reader)?;
+            let active_transitions = reader.read_bool()?;
+            let pending_animation_events = reader.read_bool()?;
+            let next_wake_deadline_ms = read_option_i64(reader)?;
+            let title = reader.read_str()?.to_owned();
+            Ok(DomResult::State(DocumentState {
+                scroll_x,
+                scroll_y,
+                focused_handle,
+                focused_id,
+                focused_tag,
+                focused_input_type,
+                focused_has_link,
+                focused_is_password,
+                focused_is_text_entry,
+                focused_is_editable,
+                focused_value,
+                selected_text,
+                selected_fragments,
+                hovered_handle,
+                active_transitions,
+                pending_animation_events,
+                next_wake_deadline_ms,
+                title,
+            }))
+        }
+        1 => Ok(DomResult::Focus {
+            focused: read_option_u64(reader)?,
+            focused_id: reader.read_str()?.to_owned(),
+        }),
+        2 => Ok(DomResult::Geometry(GeometryReport {
+            found: reader.read_bool()?,
+            handle: reader.read_u64()?,
+            x: reader.read_f32()?,
+            y: reader.read_f32()?,
+            width: reader.read_f32()?,
+            height: reader.read_f32()?,
+        })),
+        3 => Ok(DomResult::Selection(SelectionReport {
+            changed: reader.read_bool()?,
+            selected_text: reader.read_blob_str(MAX_EXPR_BYTES)?.to_owned(),
+            copied_text: reader.read_blob_str(MAX_EXPR_BYTES)?.to_owned(),
+            highlighted_fragments: reader.read_u16()?,
+        })),
+        4 => {
+            let count = usize::from(reader.read_u16()?);
+            if count > MAX_FIND_MATCHES {
+                return Err(WireError::BlobTooLong);
+            }
+            let mut matches = Vec::with_capacity(count);
+            for _ in 0..count {
+                matches.push((reader.read_u64()?, reader.read_u32()?, reader.read_u32()?));
+            }
+            Ok(DomResult::Find(matches))
+        }
+        5 => match reader.read_u8()? {
+            0 => Ok(DomResult::Activation(ActivationResult::None)),
+            1 => Ok(DomResult::Activation(ActivationResult::Toggled)),
+            2 => Ok(DomResult::Activation(ActivationResult::Link {
+                href: reader.read_str()?.to_owned(),
+                target: match reader.read_u8()? {
+                    0 => None,
+                    1 => Some(reader.read_str()?.to_owned()),
+                    other => return Err(WireError::UnknownVariant(other)),
+                },
+            })),
+            3 => {
+                let action = reader.read_str()?.to_owned();
+                let method = reader.read_u8()?;
+                let encoding = reader.read_u8()?;
+                let body = match reader.read_u8()? {
+                    0 => None,
+                    1 => Some(reader.read_blob(MAX_FORM_BODY_BYTES)?.to_vec()),
+                    other => return Err(WireError::UnknownVariant(other)),
+                };
+                Ok(DomResult::Activation(ActivationResult::Form {
+                    action,
+                    method,
+                    encoding,
+                    body,
+                }))
+            }
+            other => Err(WireError::UnknownVariant(other)),
+        },
+        6 => Ok(DomResult::Ack {
+            changed: reader.read_bool()?,
+        }),
+        7 => Ok(DomResult::Text {
+            text: reader.read_blob_str(MAX_EXPR_BYTES)?.to_owned(),
+        }),
+        8 => {
+            let pending = match reader.read_u8()? {
+                0 => None,
+                1 => Some(PendingNavigation {
+                    url: reader.read_str()?.to_owned(),
+                    replace: reader.read_bool()?,
+                    reload: reader.read_bool()?,
+                }),
+                other => return Err(WireError::UnknownVariant(other)),
+            };
+            Ok(DomResult::Navigation { pending })
+        }
+        other => Err(WireError::UnknownVariant(other)),
+    }
+}
+
+fn write_option_u64(out: &mut Vec<u8>, value: Option<u64>) {
+    match value {
+        Some(value) => {
+            out.push(1);
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        None => out.push(0),
+    }
+}
+
+fn read_option_u64(reader: &mut Reader<'_>) -> Result<Option<u64>, WireError> {
+    match reader.read_u8()? {
+        0 => Ok(None),
+        1 => Ok(Some(reader.read_u64()?)),
+        other => Err(WireError::UnknownVariant(other)),
+    }
+}
+
+fn write_option_i64(out: &mut Vec<u8>, value: Option<i64>) {
+    match value {
+        Some(value) => {
+            out.push(1);
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        None => out.push(0),
+    }
+}
+
+fn read_option_i64(reader: &mut Reader<'_>) -> Result<Option<i64>, WireError> {
+    match reader.read_u8()? {
+        0 => Ok(None),
+        1 => Ok(Some(reader.read_i64()?)),
         other => Err(WireError::UnknownVariant(other)),
     }
 }
@@ -2058,6 +2950,10 @@ impl<'a> Reader<'a> {
         Ok(u64::from_le_bytes([
             s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
         ]))
+    }
+
+    fn read_i64(&mut self) -> Result<i64, WireError> {
+        Ok(self.read_u64()?.cast_signed())
     }
 
     fn read_str(&mut self) -> Result<&'a str, WireError> {
@@ -2344,8 +3240,11 @@ mod tests {
             },
             KernelToRenderer::Tick {
                 view: view()?,
+                nav: NavId::new(3),
                 task: task()?,
+                request: 7,
                 now_ms: 99,
+                advance_clock_only: false,
             },
             KernelToRenderer::Scroll {
                 view: view()?,
@@ -2434,6 +3333,69 @@ mod tests {
                 nav: NavId::new(3),
                 request: 7,
             },
+            KernelToRenderer::Dom {
+                view: view()?,
+                nav: NavId::new(3),
+                request: 7,
+                op: DomOp::State { now_ms: 500 },
+            },
+            KernelToRenderer::Dom {
+                view: view()?,
+                nav: NavId::new(3),
+                request: 7,
+                op: DomOp::Focus(FocusAction::SetVisible(true)),
+            },
+            KernelToRenderer::Dom {
+                view: view()?,
+                nav: NavId::new(3),
+                request: 7,
+                op: DomOp::Geometry(GeometryQuery::FragmentTarget("top".to_owned())),
+            },
+            KernelToRenderer::Dom {
+                view: view()?,
+                nav: NavId::new(3),
+                request: 7,
+                op: DomOp::Selection(SelectionOp::DragRange {
+                    start_handle: 0x1_0000_0002,
+                    end_handle: 0x1_0000_0004,
+                }),
+            },
+            KernelToRenderer::Dom {
+                view: view()?,
+                nav: NavId::new(3),
+                request: 7,
+                op: DomOp::FindText {
+                    query: "needle".to_owned(),
+                },
+            },
+            KernelToRenderer::Dom {
+                view: view()?,
+                nav: NavId::new(3),
+                request: 7,
+                op: DomOp::Activate(ActivationTarget::FocusedForm),
+            },
+            KernelToRenderer::Dom {
+                view: view()?,
+                nav: NavId::new(3),
+                request: 7,
+                op: DomOp::ControlWrite {
+                    handle: Some(0x1_0000_0002),
+                    value: "typed".to_owned(),
+                    reflect_attribute: true,
+                },
+            },
+            KernelToRenderer::Dom {
+                view: view()?,
+                nav: NavId::new(3),
+                request: 7,
+                op: DomOp::Editable(EditableOp::InsertText("hello".to_owned())),
+            },
+            KernelToRenderer::Dom {
+                view: view()?,
+                nav: NavId::new(3),
+                request: 7,
+                op: DomOp::TakeNavigation,
+            },
         ];
 
         for msg in samples {
@@ -2491,9 +3453,13 @@ mod tests {
             },
             RendererToKernel::TickDone {
                 view: view()?,
+                nav: NavId::new(1),
                 task: task()?,
+                request: 7,
                 dom_mutations: 0,
                 painted: true,
+                callbacks_ran: true,
+                active_dom_animations: false,
             },
             RendererToKernel::Cancelled {
                 task: task()?,
@@ -2524,6 +3490,7 @@ mod tests {
                 found: true,
                 tag: "a".to_owned(),
                 dom_id: "next".to_owned(),
+                handle: 0x1_0000_0002,
                 href: "https://example.org/".to_owned(),
                 x: 1.0,
                 y: 2.0,
@@ -2534,7 +3501,18 @@ mod tests {
                 view: view()?,
                 nav: NavId::new(1),
                 request: 7,
-                stops: vec![(1, "a#next".to_owned()), (2, "input#q".to_owned())],
+                stops: vec![
+                    FocusStop {
+                        id: 1,
+                        handle: 0x1_0000_0002,
+                        label: "a#next".to_owned(),
+                    },
+                    FocusStop {
+                        id: 2,
+                        handle: 0x1_0000_0005,
+                        label: "input#q".to_owned(),
+                    },
+                ],
             },
             RendererToKernel::VisibleTextDone {
                 view: view()?,
@@ -2548,6 +3526,8 @@ mod tests {
                 request: 7,
                 changed: true,
                 painted: false,
+                allowed: true,
+                hover_changed: false,
             },
             RendererToKernel::RingAttached {
                 view: view()?,
@@ -2576,12 +3556,114 @@ mod tests {
                     name: "Title".to_owned(),
                     description: "desc".to_owned(),
                     dom_id: "title".to_owned(),
+                    handle: 0x1_0000_0003,
                     focused: true,
                     x: 1.0,
                     y: 2.0,
                     width: 30.0,
                     height: 12.0,
                 }],
+            },
+            RendererToKernel::DomDone {
+                view: view()?,
+                nav: NavId::new(1),
+                request: 7,
+                result: DomResult::State(DocumentState {
+                    scroll_x: 0,
+                    scroll_y: 24,
+                    focused_handle: Some(0x1_0000_0002),
+                    focused_id: "q".to_owned(),
+                    focused_tag: "input".to_owned(),
+                    focused_input_type: "text".to_owned(),
+                    focused_has_link: false,
+                    focused_is_password: false,
+                    focused_is_text_entry: true,
+                    focused_is_editable: false,
+                    focused_value: "hello".to_owned(),
+                    selected_text: String::new(),
+                    selected_fragments: 0,
+                    hovered_handle: None,
+                    active_transitions: false,
+                    pending_animation_events: false,
+                    next_wake_deadline_ms: Some(100),
+                    title: "Example".to_owned(),
+                }),
+            },
+            RendererToKernel::DomDone {
+                view: view()?,
+                nav: NavId::new(1),
+                request: 7,
+                result: DomResult::Selection(SelectionReport {
+                    changed: true,
+                    selected_text: "hello".to_owned(),
+                    copied_text: "hello".to_owned(),
+                    highlighted_fragments: 1,
+                }),
+            },
+            RendererToKernel::DomDone {
+                view: view()?,
+                nav: NavId::new(1),
+                request: 7,
+                result: DomResult::Find(vec![(0x1_0000_0002, 1, 4)]),
+            },
+            RendererToKernel::DomDone {
+                view: view()?,
+                nav: NavId::new(1),
+                request: 7,
+                result: DomResult::Activation(ActivationResult::Form {
+                    action: "https://example.org/submit".to_owned(),
+                    method: 1,
+                    encoding: 0,
+                    body: Some(b"q=x".to_vec()),
+                }),
+            },
+            RendererToKernel::DomDone {
+                view: view()?,
+                nav: NavId::new(1),
+                request: 7,
+                result: DomResult::Geometry(GeometryReport {
+                    found: true,
+                    handle: 0x1_0000_0002,
+                    x: 1.0,
+                    y: 2.0,
+                    width: 30.0,
+                    height: 12.0,
+                }),
+            },
+            RendererToKernel::DomDone {
+                view: view()?,
+                nav: NavId::new(1),
+                request: 7,
+                result: DomResult::Focus {
+                    focused: Some(0x1_0000_0002),
+                    focused_id: "q".to_owned(),
+                },
+            },
+            RendererToKernel::DomDone {
+                view: view()?,
+                nav: NavId::new(1),
+                request: 7,
+                result: DomResult::Ack { changed: true },
+            },
+            RendererToKernel::DomDone {
+                view: view()?,
+                nav: NavId::new(1),
+                request: 7,
+                result: DomResult::Text {
+                    text: "edited".to_owned(),
+                },
+            },
+            RendererToKernel::DomDone {
+                view: view()?,
+                nav: NavId::new(1),
+                request: 7,
+                result: DomResult::Navigation {
+                    pending: Some(PendingNavigation {
+                        url: "https://example.org/next".to_owned(),
+                        replace: false,
+                        reload: true,
+                    }),
+                },
             },
         ];
 
@@ -2603,11 +3685,11 @@ mod tests {
         // Current header with an unknown tag. A v1 header decodes only through
         // `decode_kernel_message_any`, which is the entry point peers use.
         assert_eq!(
-            decode_kernel_message(&[4, 0, 250]),
+            decode_kernel_message(&[5, 0, 250]),
             Err(WireError::UnknownTag(250))
         );
         assert_eq!(
-            decode_kernel_message_any(&[4, 0, 250]),
+            decode_kernel_message_any(&[5, 0, 250]),
             Err(WireError::UnknownTag(250))
         );
         assert_eq!(
@@ -2615,24 +3697,24 @@ mod tests {
             Err(WireError::UnsupportedVersion(7))
         );
         assert_eq!(
-            decode_kernel_message(&[4, 0, 11, 0, 0xFF]),
+            decode_kernel_message(&[5, 0, 11, 0, 0xFF]),
             Err(WireError::TrailingBytes)
         );
         // Non-boolean byte for sandbox_enforced.
         assert_eq!(
-            decode_renderer_message(&[4, 0, 3, 1, 0, 0, 0, 0, 0, 0, 0, 2]),
+            decode_renderer_message(&[5, 0, 3, 1, 0, 0, 0, 0, 0, 0, 0, 2]),
             Err(WireError::UnknownVariant(2))
         );
         // Zero view id.
         assert_eq!(
             decode_kernel_message(&[
-                4, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0
+                5, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0
             ]),
             Err(WireError::InvalidDomainValue)
         );
         // An accessibility scan larger than the wire bound is refused before
         // any node is read.
-        let mut oversized = vec![4, 0, 21];
+        let mut oversized = vec![5, 0, 21];
         oversized.extend_from_slice(&9_u64.to_le_bytes());
         oversized.extend_from_slice(&1_u64.to_le_bytes());
         oversized.extend_from_slice(&7_u64.to_le_bytes());

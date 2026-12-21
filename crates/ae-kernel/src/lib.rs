@@ -34,7 +34,11 @@ mod session;
 mod trace;
 mod view;
 
-pub use ae_ipc_schema::{A11yNode, ImeKind, KeyKind, PointerKind};
+pub use ae_ipc_schema::{
+    A11yNode, ActivationResult, ActivationTarget, DocumentState, DomOp, DomResult, EditableOp,
+    FocusAction, FocusStop, GeometryQuery, GeometryReport, ImeKind, KeyKind, PendingNavigation,
+    PointerKind, SelectionOp, SelectionReport,
+};
 pub use assign::{AgentClusterKey, IsolationError, IsolationMode};
 pub use frame::{FocusTarget, FrameBox, FrameError, FramePoint, FrameTree, HitTarget};
 pub use history::{
@@ -45,7 +49,7 @@ pub use inbound::{Assembly, InboundFrame};
 pub use partition::{PartitionError, PartitionRegistry, StoragePartition, StoragePartitionKey};
 pub use session::{
     ChildExit, ChildFrame, EvalOutcome, HitTargetInfo, InputOutcome, IsolatedSession,
-    NavigationOutcome, Outcome, RequestId, Settled, error_code_name,
+    NavigationOutcome, Outcome, RequestId, Settled, TickOutcome, error_code_name,
 };
 pub use trace::{CounterKind, Counters, SCHEMA, Trace, Val, redact_url};
 pub use view::{StaleReason, ViewBook};
@@ -1353,6 +1357,7 @@ fn run_socket_renderer_worker(mut channel: RendererChannel) -> bool {
                         found: true,
                         tag: "a".to_owned(),
                         dom_id: "stub".to_owned(),
+                        handle: 1,
                         href: String::new(),
                         x,
                         y,
@@ -1373,7 +1378,11 @@ fn run_socket_renderer_worker(mut channel: RendererChannel) -> bool {
                         view,
                         nav,
                         request,
-                        stops: vec![(1, "a#stub".to_owned())],
+                        stops: vec![ae_ipc_schema::FocusStop {
+                            id: 1,
+                            handle: 1,
+                            label: "a#stub".to_owned(),
+                        }],
                     })
                     .is_err()
                 {
@@ -1412,6 +1421,7 @@ fn run_socket_renderer_worker(mut channel: RendererChannel) -> bool {
                             name: "stub button".to_owned(),
                             description: String::new(),
                             dom_id: "stub".to_owned(),
+                            handle: 1,
                             focused: true,
                             x: 0.0,
                             y: 0.0,
@@ -1445,6 +1455,8 @@ fn run_socket_renderer_worker(mut channel: RendererChannel) -> bool {
                         request,
                         changed: true,
                         painted: false,
+                        allowed: true,
+                        hover_changed: false,
                     })
                     .is_err()
                 {
@@ -1459,13 +1471,48 @@ fn run_socket_renderer_worker(mut channel: RendererChannel) -> bool {
                     return false;
                 }
             }
-            Ok(KernelToRenderer::Tick { view, task, .. }) => {
+            Ok(KernelToRenderer::Tick {
+                view,
+                nav,
+                task,
+                request,
+                ..
+            }) => {
+                if !stub_matches(current.as_ref(), view, nav, &mut channel) {
+                    return false;
+                }
                 if channel
                     .send(&RendererToKernel::TickDone {
                         view,
+                        nav,
                         task,
+                        request,
                         dom_mutations: 0,
                         painted: false,
+                        callbacks_ran: false,
+                        active_dom_animations: false,
+                    })
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+            Ok(KernelToRenderer::Dom {
+                view,
+                nav,
+                request,
+                op,
+            }) => {
+                if !stub_matches(current.as_ref(), view, nav, &mut channel) {
+                    return false;
+                }
+                let result = stub_dom_result(&op);
+                if channel
+                    .send(&RendererToKernel::DomDone {
+                        view,
+                        nav,
+                        request,
+                        result,
                     })
                     .is_err()
                 {
@@ -1475,6 +1522,57 @@ fn run_socket_renderer_worker(mut channel: RendererChannel) -> bool {
             Ok(_) => {}
             Err(_) => return false,
         };
+    }
+}
+
+fn stub_dom_result(op: &ae_ipc_schema::DomOp) -> ae_ipc_schema::DomResult {
+    use ae_ipc_schema::{DocumentState, DomOp, DomResult};
+    match op {
+        DomOp::State { now_ms } => DomResult::State(DocumentState {
+            scroll_x: 0,
+            scroll_y: 0,
+            focused_handle: None,
+            focused_id: String::new(),
+            focused_tag: String::new(),
+            focused_input_type: String::new(),
+            focused_has_link: false,
+            focused_is_password: false,
+            focused_is_text_entry: false,
+            focused_is_editable: false,
+            focused_value: String::new(),
+            selected_text: String::new(),
+            selected_fragments: 0,
+            hovered_handle: None,
+            active_transitions: false,
+            pending_animation_events: false,
+            next_wake_deadline_ms: Some(*now_ms),
+            title: String::new(),
+        }),
+        DomOp::Selection(_) => DomResult::Selection(ae_ipc_schema::SelectionReport {
+            changed: true,
+            selected_text: "stub".to_owned(),
+            copied_text: "stub".to_owned(),
+            highlighted_fragments: 1,
+        }),
+        DomOp::FindText { .. } => DomResult::Find(Vec::new()),
+        DomOp::Geometry(_) => DomResult::Geometry(ae_ipc_schema::GeometryReport {
+            found: true,
+            handle: 1,
+            x: 0.0,
+            y: 0.0,
+            width: 10.0,
+            height: 10.0,
+        }),
+        DomOp::Activate(_) => DomResult::Activation(ae_ipc_schema::ActivationResult::None),
+        DomOp::Focus(_) => DomResult::Focus {
+            focused: None,
+            focused_id: String::new(),
+        },
+        DomOp::Editable(_) => DomResult::Text {
+            text: "stub".to_owned(),
+        },
+        DomOp::ControlWrite { .. } => DomResult::Ack { changed: true },
+        DomOp::TakeNavigation => DomResult::Navigation { pending: None },
     }
 }
 

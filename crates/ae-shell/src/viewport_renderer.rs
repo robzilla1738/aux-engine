@@ -67,6 +67,7 @@ pub const DEFAULT_LIVE_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 /// Shared process-wide font set used by `ae-shell` hit-testing, chrome UI,
 /// internal pages, and incremental viewport rendering.
+#[allow(dead_code)]
 pub(crate) fn shared_font_set(system_fonts: bool) -> Result<Arc<FontSet>, String> {
     static SYS_SET: OnceLock<Option<Arc<FontSet>>> = OnceLock::new();
     static BUILTIN_SET: OnceLock<Option<Arc<FontSet>>> = OnceLock::new();

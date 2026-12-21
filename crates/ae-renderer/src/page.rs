@@ -13,17 +13,20 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use ae_base::NodeSlot;
-use ae_dom::{Document, DomError};
+use ae_dom::{Document, DomError, SubmitEncoding, SubmitMethod};
 use ae_embed::DocumentView;
 use ae_embed::Embed;
 use ae_ipc_schema::{
-    A11yNode, DamageRect, ErrorCode, FrameSeq, ImeKind, KeyKind, MAX_A11Y_NODES,
-    MAX_A11Y_TEXT_BYTES, NavId, PixelFormat, PointerKind, ViewId,
+    A11yNode, ActivationResult, ActivationTarget, DamageRect, DocumentState, DomOp, DomResult,
+    EditableOp, ErrorCode, FocusAction, FocusStop, FrameSeq, GeometryQuery, GeometryReport,
+    ImeKind, KeyKind, MAX_A11Y_NODES, MAX_A11Y_TEXT_BYTES, MAX_EXPR_BYTES, MAX_FIND_MATCHES,
+    MAX_FOCUS_STOPS, MAX_FORM_BODY_BYTES, MAX_STRING_BYTES, NavId, PendingNavigation, PixelFormat,
+    PointerKind, SelectionOp, SelectionReport, ViewId,
 };
 use ae_js_vm::DomHostError;
 use ae_raster::LinearColor;
 use ae_render_tree::StyleMap;
-use ae_runtime::dom::AdoptedSheetMap;
+use ae_runtime::dom::{AdoptedSheetMap, node_handle, node_slot};
 use ae_shell_headless::render::{
     LiveRenderCache, RenderOptions, layout_live_document, render_live_document_view,
     resolve_live_document_styles,
@@ -448,21 +451,47 @@ impl Page {
     ///
     /// # Errors
     /// Returns [`PageError`] when the tick or the subsequent paint fails.
-    pub(crate) fn tick(&mut self, now_ms: u64) -> Result<(u32, Option<Image>), PageError> {
+    pub(crate) fn tick(&mut self, now_ms: u64) -> Result<TickReport, PageError> {
         let before = fingerprint(&self.embed)?;
         let now = i64::try_from(now_ms).unwrap_or(i64::MAX);
-        let callbacks = self
+        let callbacks_ran = self
             .embed
             .tick(now)
             .map_err(|err| PageError::new(err.to_string()))?;
         let after = fingerprint(&self.embed)?;
-        let mutations = before.delta(after);
-        let frame = if mutations > 0 || callbacks {
+        let dom_mutations = before.delta(after);
+        let image = if dom_mutations > 0 || callbacks_ran {
             Some(self.render()?)
         } else {
             None
         };
-        Ok((mutations, frame))
+        Ok(TickReport {
+            dom_mutations,
+            image,
+            callbacks_ran,
+            active_dom_animations: self.active_dom_animations(),
+        })
+    }
+
+    /// Advances only the animation timeline and reports whether DOM-tracked
+    /// transitions or pending animation events remain.
+    ///
+    /// # Errors
+    /// Returns [`PageError`] when the document cannot be updated.
+    pub(crate) fn advance_animation_clock(&mut self, now_ms: u64) -> Result<bool, PageError> {
+        #[allow(clippy::cast_precision_loss)]
+        let now = now_ms as f64;
+        self.embed
+            .set_transition_time_ms(now)
+            .map_err(|err| PageError::new(err.to_string()))?;
+        Ok(self.active_dom_animations())
+    }
+
+    fn active_dom_animations(&self) -> bool {
+        self.embed.document().is_some_and(|document| {
+            document.has_active_transitions()
+                || document.has_pending_transition_or_animation_events()
+        })
     }
 
     /// Runs an expression and returns its string value.
@@ -524,15 +553,31 @@ impl Page {
              for(var i=0;i<ls.length;i++){{var q=ls[i].getBoundingClientRect();\
              if({vx}>=q.left&&{vx}<=q.right&&{vy}>=q.top&&{vy}<=q.bottom){{a=ls[i];break;}}}}}}\
              var t=a||e;var r=t.getBoundingClientRect();\
+             var all=document.querySelectorAll('*'),idx=-1;\
+             for(var ii=0;ii<all.length;ii++){{if(all[ii]===t){{idx=ii;break;}}}}\
              return JSON.stringify({{tag:t.tagName.toLowerCase(),id:t.id||'',href:(a&&a.href)||'',\
-             x:r.left,y:r.top,w:r.width,h:r.height}});}})()"
+             idx:idx,x:r.left,y:r.top,w:r.width,h:r.height}});}})()"
         ))?;
         if json.is_empty() {
             return Ok(None);
         }
+        let idx = json_number(&json, "idx");
+        let handle = if idx >= 0.0 && idx.fract() == 0.0 {
+            let index = usize::try_from(idx as i64).unwrap_or(usize::MAX);
+            let doc = self
+                .embed
+                .document()
+                .ok_or_else(|| PageError::new("page has no live document"))?;
+            element_slot_at_index(&doc, index)
+                .map_err(|err| PageError::new(err.to_string()))?
+                .map_or(0, node_handle)
+        } else {
+            0
+        };
         Ok(Some(HitDescriptor {
             tag: json_field(&json, "tag"),
             dom_id: json_field(&json, "id"),
+            handle,
             href: json_field(&json, "href"),
             x: json_number(&json, "x"),
             y: json_number(&json, "y"),
@@ -548,24 +593,52 @@ impl Page {
     ///
     /// # Errors
     /// Returns [`PageError`] when the expression fails.
-    pub(crate) fn focusables(&mut self) -> Result<Vec<(u32, String)>, PageError> {
+    pub(crate) fn focusables(&mut self) -> Result<Vec<FocusStop>, PageError> {
         let listed = self.evaluate(
             "(function(){var out=[];var pos=[];var nodes=document.querySelectorAll(\
              'a[href],button,input,select,textarea,[tabindex]');\
+             var all=document.querySelectorAll('*');\
              for(var i=0;i<nodes.length;i++){var n=nodes[i];\
              if(n.disabled||n.hidden)continue;var ti=parseInt(n.getAttribute('tabindex'),10);\
              if(ti<0)continue;var r=n.getBoundingClientRect();\
              if(r.width<=0&&r.height<=0)continue;\
              var d=n.tagName.toLowerCase()+'#'+(n.id||'');\
-             if(ti>0){pos.push([ti,i,d]);}else{out.push(d);}}\
+             var idx=-1;for(var ii=0;ii<all.length;ii++){if(all[ii]===n){idx=ii;break;}}\
+             if(ti>0){pos.push([ti,i,d,idx]);}else{out.push([d,idx]);}}\
              pos.sort(function(a,b){return a[0]-b[0]||a[1]-b[1];});\
-             return pos.map(function(x){return x[2];}).concat(out).join('\\n');})()",
+             var lines=pos.map(function(x){return x[2]+'\\t'+x[3];}).concat(\
+             out.map(function(x){return x[0]+'\\t'+x[1];}));\
+             return lines.join('\\n');})()",
         )?;
         let mut stops = Vec::new();
-        for description in listed.lines().filter(|line| !line.is_empty()) {
+        let doc = self
+            .embed
+            .document()
+            .ok_or_else(|| PageError::new("page has no live document"))?;
+        for line in listed.lines().filter(|line| !line.is_empty()) {
+            if stops.len() >= MAX_FOCUS_STOPS {
+                break;
+            }
+            let mut fields = line.split('\t');
+            let description = fields.next().unwrap_or("");
+            let idx = fields
+                .next()
+                .and_then(|raw| raw.parse::<i64>().ok())
+                .unwrap_or(-1);
+            let handle = if idx >= 0 {
+                element_slot_at_index(&doc, usize::try_from(idx).unwrap_or(usize::MAX))
+                    .map_err(|err| PageError::new(err.to_string()))?
+                    .map_or(0, node_handle)
+            } else {
+                0
+            };
             let local =
                 u32::try_from(stops.len()).map_err(|_| PageError::new("focus stop overflow"))?;
-            stops.push((local.saturating_add(1), description.to_owned()));
+            stops.push(FocusStop {
+                id: local.saturating_add(1),
+                handle,
+                label: description.to_owned(),
+            });
         }
         Ok(stops)
     }
@@ -586,7 +659,7 @@ impl Page {
         )
     }
 
-    /// Dispatches a pointer event and reports whether the DOM changed.
+    /// Dispatches a pointer event and reports the child's observable result.
     ///
     /// `Down` focuses the hit element (and places the caret at the end of a text
     /// control), `Up` with `click_count == 1` also fires `click`. Events are
@@ -605,17 +678,17 @@ impl Page {
         dy: f32,
         button: u8,
         click_count: u8,
-    ) -> Result<u32, PageError> {
+    ) -> Result<PointerReport, PageError> {
         let action = match pointer {
             PointerKind::Down => "if(e.focus)e.focus();var v=e.value;\
                  if(e.setSelectionRange&&typeof v==='string'){{e.setSelectionRange(v.length,v.length);}}\
-                 f('pointerdown');f('mousedown');"
+                 f('pointerdown');ok=f('mousedown');"
                 .to_owned(),
             PointerKind::Up => {
                 if click_count >= 1 {
-                    "f('pointerup');f('mouseup');f('click');".to_owned()
+                    "f('pointerup');f('mouseup');ok=f('click');".to_owned()
                 } else {
-                    "f('pointerup');f('mouseup');".to_owned()
+                    "f('pointerup');f('mouseup');ok=true;".to_owned()
                 }
             }
             PointerKind::Move => "f('pointermove');f('mousemove');".to_owned(),
@@ -623,23 +696,60 @@ impl Page {
         };
         let ((cx, cy), _client) = self.content_point(x, y);
         let script = format!(
-            "(function(){{var before=document.activeElement;\
+            "(function(){{var before=document.activeElement;var ok=true;\
              function p(a,b){{var e=document.elementFromPoint(a,b);\
              if(!e||e===document.documentElement||e===document.body){{var v=document.elementFromPoint({x},{y});if(v)e=v;}}\
-             return e;}}\n             var e=p({cx},{cy});if(!e)return 0;\
-             function f(t){{e.dispatchEvent(new MouseEvent(t,{{clientX:{x},clientY:{y},\
+             return e;}}\n             var e=p({cx},{cy});if(!e)return '0\\t1\\t-1';\
+             function f(t){{return e.dispatchEvent(new MouseEvent(t,{{clientX:{x},clientY:{y},\
              button:{button},bubbles:true,cancelable:true}}));}}\
-             {action}return document.activeElement!==before?2:1;}})()"
+             {action}var all=document.querySelectorAll('*'),idx=-1;\
+             for(var ii=0;ii<all.length;ii++){{if(all[ii]===e){{idx=ii;break;}}}}\
+             return (document.activeElement!==before?'2':'1')+'\\t'+(ok?1:0)+'\\t'+idx;}})()"
         );
         let (value, mutations) = self.mutate(&script)?;
-        // `value` is 2 when focus moved, which is a visible state change even
-        // when no node or attribute changed.
-        let mut changed = mutations.saturating_add(u32::from(value == "2"));
+        let mut fields = value.split('\t');
+        let focus_moved = fields.next() == Some("2");
+        let allowed = fields.next() != Some("0");
+        let idx = fields
+            .next()
+            .and_then(|raw| raw.parse::<i64>().ok())
+            .unwrap_or(-1);
+        // `value` starts with 2 when focus moved, which is a visible state
+        // change even when no node or attribute changed.
+        let mut changed = mutations.saturating_add(u32::from(focus_moved));
         if pointer == PointerKind::Wheel && (dx != 0.0 || dy != 0.0) {
             changed = changed.saturating_add(self.scroll_by(dx, dy)?);
         }
-        let _ = value;
-        Ok(changed)
+        let mut hover_changed = false;
+        if matches!(pointer, PointerKind::Move | PointerKind::Down) {
+            let target = if idx >= 0 {
+                let doc = self
+                    .embed
+                    .document()
+                    .ok_or_else(|| PageError::new("page has no live document"))?;
+                element_slot_at_index(&doc, usize::try_from(idx).unwrap_or(usize::MAX))
+                    .map_err(|err| PageError::new(err.to_string()))?
+            } else {
+                None
+            };
+            let mut moved = false;
+            self.embed
+                .with_document_mut(|document| {
+                    let previous = document.hovered_element();
+                    if previous != target {
+                        document.set_hovered_element(target);
+                        moved = true;
+                    }
+                    Ok(())
+                })
+                .map_err(|err| PageError::new(err.to_string()))?;
+            hover_changed = moved;
+        }
+        Ok(PointerReport {
+            changed,
+            allowed,
+            hover_changed,
+        })
     }
 
     /// Scrolls by a delta, clamped by the runtime.
@@ -669,7 +779,7 @@ impl Page {
         text: &str,
         modifiers: u8,
         repeat: bool,
-    ) -> Result<u32, PageError> {
+    ) -> Result<KeyReport, PageError> {
         let event = if kind == KeyKind::Down {
             "keydown"
         } else {
@@ -691,10 +801,16 @@ impl Page {
              var ev=new KeyboardEvent({event:?},{{key:{name:?},code:{code:?},\
              modifiers:{modifiers},repeat:{repeat},bubbles:true,cancelable:true}});\
              (e||document).dispatchEvent(ev);{insert}\
-             if({down}&&e&&e.click&&({space}||{enter})){{e.click();}}return 1;}})()"
+             var allowed=true;\
+             if({down}&&e&&e.click&&({space}||{enter})){{\
+             allowed=e.dispatchEvent(new MouseEvent('click',{{bubbles:true,cancelable:true}}));}}\
+             return allowed?1:0;}})()"
         );
-        let (_, mutations) = self.mutate(&script)?;
-        Ok(mutations)
+        let (value, mutations) = self.mutate(&script)?;
+        Ok(KeyReport {
+            changed: mutations,
+            allowed: value == "1",
+        })
     }
 
     /// Advances an IME composition on the focused text control.
@@ -769,6 +885,7 @@ impl Page {
                 name: truncate_wire(&node.name, MAX_A11Y_TEXT_BYTES),
                 description: truncate_wire(&node.description, MAX_A11Y_TEXT_BYTES),
                 dom_id,
+                handle: slot.map_or(0, node_handle),
                 focused: slot.is_some() && slot == focused_slot,
                 x: bounds.0,
                 y: bounds.1,
@@ -780,6 +897,471 @@ impl Page {
             }
         }
         Ok(out)
+    }
+
+    /// Executes one typed child-authoritative document operation.
+    ///
+    /// All reads and writes run against the sandboxed child's live document and
+    /// layout; the host shadow document is never consulted.
+    ///
+    /// # Errors
+    /// Returns [`PageError`] when the document, layout, or operation fails.
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn dom(&mut self, op: DomOp) -> Result<DomResult, PageError> {
+        match op {
+            DomOp::State { now_ms } => {
+                let mut state = DocumentState {
+                    scroll_x: 0,
+                    scroll_y: 0,
+                    focused_handle: None,
+                    focused_id: String::new(),
+                    focused_tag: String::new(),
+                    focused_input_type: String::new(),
+                    focused_has_link: false,
+                    focused_is_password: false,
+                    focused_is_text_entry: false,
+                    focused_is_editable: false,
+                    focused_value: String::new(),
+                    selected_text: String::new(),
+                    selected_fragments: 0,
+                    hovered_handle: None,
+                    active_transitions: false,
+                    pending_animation_events: false,
+                    next_wake_deadline_ms: None,
+                    title: String::new(),
+                };
+                self.embed
+                    .with_document_mut(|document| -> Result<(), DomError> {
+                        let (sx, sy) = document.scroll_offset();
+                        state.scroll_x = sx;
+                        state.scroll_y = sy;
+                        if let Some(slot) = document.focused_element() {
+                            state.focused_handle = Some(node_handle(slot));
+                            state.focused_id = document
+                                .attribute(slot, "id")?
+                                .map_or_else(String::new, |id| truncate_wire(id, MAX_STRING_BYTES));
+                            let tag = document.element_local_name(slot)?.to_ascii_lowercase();
+                            let input_type = if tag == "input" {
+                                document
+                                    .attribute(slot, "type")?
+                                    .map_or_else(|| "text".to_owned(), str::to_ascii_lowercase)
+                            } else {
+                                String::new()
+                            };
+                            state.focused_tag = tag.clone();
+                            state.focused_input_type = truncate_wire(&input_type, MAX_STRING_BYTES);
+                            state.focused_has_link = link_target_at(document, slot)?.is_some();
+                            state.focused_is_password =
+                                is_password_input(document, slot).unwrap_or(false);
+                            state.focused_is_text_entry =
+                                is_text_entry_control(document, slot).unwrap_or(false);
+                            state.focused_is_editable = document.is_editable(slot).unwrap_or(false);
+                            let value = if matches!(tag.as_str(), "input" | "textarea" | "select") {
+                                document.control_value(slot).unwrap_or_else(|_| {
+                                    document.text_content(slot).unwrap_or_default()
+                                })
+                            } else {
+                                document.text_content(slot).unwrap_or_default()
+                            };
+                            state.focused_value = truncate_wire(&value, MAX_EXPR_BYTES).to_owned();
+                        }
+                        state.selected_text = truncate_wire(
+                            &document.extract_selection().unwrap_or_default(),
+                            MAX_EXPR_BYTES,
+                        )
+                        .to_owned();
+                        state.hovered_handle = document.hovered_element().map(node_handle);
+                        state.active_transitions = document.has_active_transitions();
+                        state.pending_animation_events =
+                            document.has_pending_transition_or_animation_events();
+                        state.title = document_title(document).map_or_else(String::new, |title| {
+                            truncate_wire(&title, MAX_STRING_BYTES).to_owned()
+                        });
+                        Ok(())
+                    })
+                    .map_err(|err| PageError::new(err.to_string()))?;
+                state.selected_fragments = self.selection_highlight_count()?;
+                state.next_wake_deadline_ms = self.embed.next_wake_deadline_ms(now_ms);
+                Ok(DomResult::State(state))
+            }
+            DomOp::Focus(action) => {
+                self.embed
+                    .with_document_mut(|document| -> Result<(), DomError> {
+                        match action {
+                            FocusAction::None => document.set_focused_element(None),
+                            FocusAction::Handle(handle) => {
+                                let slot = node_slot(handle);
+                                if document.is_connected(slot).unwrap_or(false) {
+                                    document.focus_element(slot)?;
+                                }
+                            }
+                            FocusAction::ElementId(id) => {
+                                if let Some(slot) = find_element_by_id(document, &id)? {
+                                    document.focus_element(slot)?;
+                                } else {
+                                    document.set_focused_element(None);
+                                }
+                            }
+                            FocusAction::SetVisible(visible) => {
+                                document.set_focus_visible(visible);
+                            }
+                        }
+                        Ok(())
+                    })
+                    .map_err(|err| PageError::new(err.to_string()))?;
+                let (focused, focused_id) = match self.embed.document() {
+                    Some(document) => {
+                        let focused = document.focused_element();
+                        let focused_id = focused
+                            .and_then(|slot| document.attribute(slot, "id").ok().flatten())
+                            .map_or_else(String::new, |id| {
+                                truncate_wire(id, MAX_STRING_BYTES).to_owned()
+                            });
+                        (focused.map(node_handle), focused_id)
+                    }
+                    None => (None, String::new()),
+                };
+                Ok(DomResult::Focus {
+                    focused,
+                    focused_id,
+                })
+            }
+            DomOp::Geometry(query) => {
+                let document = self
+                    .embed
+                    .document()
+                    .ok_or_else(|| PageError::new("page has no live document"))?;
+                let slot = match query {
+                    GeometryQuery::Handle(handle) => {
+                        let slot = node_slot(handle);
+                        document.node_type(slot).ok().map(|_| slot)
+                    }
+                    GeometryQuery::ElementId(id) => find_element_by_id(&document, &id)
+                        .map_err(|err| PageError::new(err.to_string()))?,
+                    GeometryQuery::FragmentTarget(fragment) => {
+                        find_fragment_target(&document, &fragment)
+                            .map_err(|err| PageError::new(err.to_string()))?
+                    }
+                };
+                let Some(slot) = slot else {
+                    return Ok(DomResult::Geometry(GeometryReport {
+                        found: false,
+                        handle: 0,
+                        x: 0.0,
+                        y: 0.0,
+                        width: 0.0,
+                        height: 0.0,
+                    }));
+                };
+                let options = render_options(self.width, self.height, self.scale_milli);
+                let mut cache = LiveRenderCache::new();
+                let (_styles, fragment) = layout_live_document(&document, &options, &mut cache)
+                    .map_err(|err| PageError::new(err.to_string()))?;
+                let bounds = slot_bounds(&fragment, &document, slot)
+                    .map_err(|err| PageError::new(err.to_string()))?;
+                Ok(DomResult::Geometry(match bounds {
+                    Some((x, y, width, height)) => GeometryReport {
+                        found: true,
+                        handle: node_handle(slot),
+                        x,
+                        y,
+                        width,
+                        height,
+                    },
+                    None => GeometryReport {
+                        found: false,
+                        handle: 0,
+                        x: 0.0,
+                        y: 0.0,
+                        width: 0.0,
+                        height: 0.0,
+                    },
+                }))
+            }
+            DomOp::Selection(op) => {
+                let (changed, copied_text) = self
+                    .embed
+                    .with_document_mut(|document| -> Result<(bool, String), DomError> {
+                        match op {
+                            SelectionOp::Clear => {
+                                let had = document.selection().range().is_some();
+                                document.clear_selection();
+                                Ok((had, String::new()))
+                            }
+                            SelectionOp::SelectAllText => {
+                                let Some((first, last, last_len)) =
+                                    visible_text_endpoints(document)?
+                                else {
+                                    return Ok((false, String::new()));
+                                };
+                                document.set_selection(first, 0, last, last_len)?;
+                                Ok((true, String::new()))
+                            }
+                            SelectionOp::SelectTextById {
+                                element_id,
+                                start,
+                                end,
+                            } => {
+                                let element = find_element_by_id(document, &element_id)?
+                                    .ok_or(DomError::NotFound)?;
+                                let text_node = first_text_child(document, element)?
+                                    .ok_or(DomError::NotFound)?;
+                                document.set_selection(text_node, start, text_node, end)?;
+                                document.set_user_activation(true);
+                                let copied = document.copy_selection()?;
+                                Ok((true, copied))
+                            }
+                            SelectionOp::SetRange { handle, start, end } => {
+                                let slot = node_slot(handle);
+                                document.set_selection(slot, start, slot, end)?;
+                                Ok((true, String::new()))
+                            }
+                            SelectionOp::DragRange {
+                                start_handle,
+                                end_handle,
+                            } => {
+                                let start_slot = node_slot(start_handle);
+                                let end_slot = node_slot(end_handle);
+                                let start_node = first_descendant_text_node(document, start_slot)?;
+                                let end = last_filled_text_node(document, end_slot)?;
+                                match (start_node, end) {
+                                    (Some(first), Some((last, last_len))) => {
+                                        document.set_selection(first, 0, last, last_len)?;
+                                        Ok((true, String::new()))
+                                    }
+                                    _ => Ok((false, String::new())),
+                                }
+                            }
+                            SelectionOp::SelectElementText { handle } => {
+                                let slot = node_slot(handle);
+                                let start_node = first_descendant_text_node(document, slot)?;
+                                let end = last_filled_text_node(document, slot)?;
+                                match (start_node, end) {
+                                    (Some(first), Some((last, last_len))) => {
+                                        document.set_selection(first, 0, last, last_len)?;
+                                        Ok((true, String::new()))
+                                    }
+                                    _ => Ok((false, String::new())),
+                                }
+                            }
+                            SelectionOp::Extract => {
+                                let text = document.extract_selection()?;
+                                Ok((!text.is_empty(), String::new()))
+                            }
+                        }
+                    })
+                    .map_err(|err| PageError::new(err.to_string()))?;
+                let selected_text = self
+                    .embed
+                    .document()
+                    .and_then(|document| document.extract_selection().ok())
+                    .unwrap_or_default();
+                let highlighted_fragments = self.selection_highlight_count()?;
+                Ok(DomResult::Selection(SelectionReport {
+                    changed,
+                    selected_text: truncate_wire(&selected_text, MAX_EXPR_BYTES).to_owned(),
+                    copied_text: truncate_wire(&copied_text, MAX_EXPR_BYTES).to_owned(),
+                    highlighted_fragments,
+                }))
+            }
+            DomOp::FindText { query } => {
+                let document = self
+                    .embed
+                    .document()
+                    .ok_or_else(|| PageError::new("page has no live document"))?;
+                let query_lower = query.to_ascii_lowercase();
+                let matches = find_text_matches(&document, &query_lower)
+                    .map_err(|err| PageError::new(err.to_string()))?;
+                Ok(DomResult::Find(matches))
+            }
+            DomOp::Activate(target) => {
+                let to_activation =
+                    |submission: ae_dom::FormSubmission| -> Result<ActivationResult, DomError> {
+                        if submission.action.len() > MAX_STRING_BYTES {
+                            return Err(DomError::InvalidState);
+                        }
+                        let method = match submission.method {
+                            SubmitMethod::Get => 0,
+                            SubmitMethod::Post => 1,
+                        };
+                        let encoding = match submission.encoding {
+                            SubmitEncoding::UrlEncoded => 0,
+                            SubmitEncoding::TextPlain => 1,
+                            SubmitEncoding::MultipartUnsupported => 2,
+                        };
+                        let body = match submission.body {
+                            Some(body) if body.len() > MAX_FORM_BODY_BYTES => {
+                                return Err(DomError::InvalidState);
+                            }
+                            other => other,
+                        };
+                        Ok(ActivationResult::Form {
+                            action: submission.action,
+                            method,
+                            encoding,
+                            body,
+                        })
+                    };
+                let result = self
+                    .embed
+                    .with_document_mut(|document| -> Result<ActivationResult, DomError> {
+                        match target {
+                            ActivationTarget::Handle(handle) => {
+                                let slot = node_slot(handle);
+                                if !document.is_connected(slot).unwrap_or(false) {
+                                    return Ok(ActivationResult::None);
+                                }
+                                let tag = document.element_local_name(slot)?.to_ascii_lowercase();
+                                let input_type = if tag == "input" {
+                                    document
+                                        .attribute(slot, "type")?
+                                        .map_or_else(|| "text".to_owned(), str::to_ascii_lowercase)
+                                } else {
+                                    String::new()
+                                };
+                                let checkable = tag == "input"
+                                    && matches!(input_type.as_str(), "checkbox" | "radio");
+                                // The preceding trusted-dispatch click already ran the
+                                // DOM single-activation-target behavior (checkbox/radio
+                                // checkedness, form submit event, summary toggle).
+                                if document.is_submitter(slot)? {
+                                    return match document.form_submission(slot)? {
+                                        Some(submission) => to_activation(submission),
+                                        None => Ok(ActivationResult::None),
+                                    };
+                                }
+                                if let Some((href, target)) = link_target_at(document, slot)? {
+                                    if href.len() > MAX_STRING_BYTES
+                                        || target
+                                            .as_ref()
+                                            .is_some_and(|value| value.len() > MAX_STRING_BYTES)
+                                    {
+                                        return Err(DomError::InvalidState);
+                                    }
+                                    return Ok(ActivationResult::Link { href, target });
+                                }
+                                if checkable {
+                                    Ok(ActivationResult::Toggled)
+                                } else {
+                                    Ok(ActivationResult::None)
+                                }
+                            }
+                            ActivationTarget::FocusedForm => {
+                                let Some(focused) = document.focused_element() else {
+                                    return Err(DomError::InvalidState);
+                                };
+                                let Some(form) = document.form_owner(focused)? else {
+                                    return Ok(ActivationResult::None);
+                                };
+                                let submitter = document.implicit_submission(form)?;
+                                match document.form_submission_for(form, submitter)? {
+                                    Some(submission) => to_activation(submission),
+                                    None => Ok(ActivationResult::None),
+                                }
+                            }
+                        }
+                    })
+                    .map_err(|err| PageError::new(err.to_string()))?;
+                if matches!(
+                    &result,
+                    ActivationResult::Link { .. } | ActivationResult::Form { .. }
+                ) {
+                    // The click dispatch also queued the realm's default
+                    // location navigation; the host already receives the typed
+                    // link/form answer, so drain it instead of leaking a stale
+                    // pending navigation into a later click.
+                    let _ = self.embed.take_pending_navigation();
+                }
+                Ok(DomResult::Activation(result))
+            }
+            DomOp::ControlWrite {
+                handle,
+                value,
+                reflect_attribute,
+            } => {
+                let changed = self
+                    .embed
+                    .with_document_mut(|document| -> Result<bool, DomError> {
+                        let slot = match handle {
+                            Some(handle) => Some(node_slot(handle)),
+                            None => document.focused_element(),
+                        };
+                        let Some(slot) = slot else {
+                            return Ok(false);
+                        };
+                        document.set_control_value_from_user(slot, &value)?;
+                        if reflect_attribute {
+                            document.set_attribute(slot, "value", &value)?;
+                        }
+                        Ok(true)
+                    })
+                    .map_err(|err| PageError::new(err.to_string()))?;
+                Ok(DomResult::Ack { changed })
+            }
+            DomOp::Editable(edit) => {
+                let text = self
+                    .embed
+                    .with_document_mut(|document| -> Result<String, DomError> {
+                        let Some(slot) = document.focused_element() else {
+                            return Err(DomError::InvalidState);
+                        };
+                        if !document.is_editable(slot)? {
+                            return Err(DomError::InvalidState);
+                        }
+                        match edit {
+                            EditableOp::InsertText(text) => {
+                                let end = document.node_length(slot)?;
+                                document.set_selection(slot, end, slot, end)?;
+                                document.set_user_activation(true);
+                                document.insert_text(&text)?;
+                            }
+                            EditableOp::Backspace => {
+                                if let Some((node, length)) = last_filled_text_node(document, slot)?
+                                    && length > 0
+                                {
+                                    document.delete_data(node, length.saturating_sub(1), 1)?;
+                                }
+                            }
+                        }
+                        collect_element_text(document, slot)
+                    })
+                    .map_err(|err| PageError::new(err.to_string()))?;
+                Ok(DomResult::Text {
+                    text: truncate_wire(&text, MAX_EXPR_BYTES).to_owned(),
+                })
+            }
+            DomOp::TakeNavigation => {
+                let pending =
+                    self.embed
+                        .take_pending_navigation()
+                        .map(|pending| PendingNavigation {
+                            url: truncate_wire(&pending.url, MAX_STRING_BYTES).to_owned(),
+                            replace: pending.replace,
+                            reload: pending.reload,
+                        });
+                Ok(DomResult::Navigation { pending })
+            }
+        }
+    }
+
+    fn selection_highlight_count(&self) -> Result<u16, PageError> {
+        let Some(document) = self.embed.document() else {
+            return Ok(0);
+        };
+        let Some(range) = document.selection().range() else {
+            return Ok(0);
+        };
+        if range.is_collapsed() {
+            return Ok(0);
+        }
+        let options = render_options(self.width, self.height, self.scale_milli);
+        let mut cache = LiveRenderCache::new();
+        let (_styles, fragment) = layout_live_document(&document, &options, &mut cache)
+            .map_err(|err| PageError::new(err.to_string()))?;
+        let mut count = 0_u16;
+        count_selection_fragments(&fragment, &document, &mut count)
+            .map_err(|err| PageError::new(err.to_string()))?;
+        Ok(count)
     }
 
     /// Re-renders and returns the frame (used by input and eval paths).
@@ -807,6 +1389,390 @@ impl Page {
             damage: DamageRect::full(live.image.width, live.image.height),
         })
     }
+}
+
+/// Result of one child pointer dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PointerReport {
+    pub(crate) changed: u32,
+    pub(crate) allowed: bool,
+    pub(crate) hover_changed: bool,
+}
+
+/// Result of one child key dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct KeyReport {
+    pub(crate) changed: u32,
+    pub(crate) allowed: bool,
+}
+
+/// Result of one child tick.
+#[derive(Debug)]
+pub(crate) struct TickReport {
+    pub(crate) dom_mutations: u32,
+    pub(crate) image: Option<Image>,
+    pub(crate) callbacks_ran: bool,
+    pub(crate) active_dom_animations: bool,
+}
+
+fn element_slot_at_index(document: &Document, target: usize) -> Result<Option<NodeSlot>, DomError> {
+    let mut seen = 0_usize;
+    let mut stack = vec![document.root()];
+    while let Some(slot) = stack.pop() {
+        if document.node_type(slot)? == 1 {
+            if seen == target {
+                return Ok(Some(slot));
+            }
+            seen = seen.saturating_add(1);
+        }
+        let mut children = Vec::new();
+        let mut child = document.first_child(slot)?;
+        while let Some(node) = child {
+            children.push(node);
+            child = document.next_sibling(node)?;
+        }
+        for node in children.into_iter().rev() {
+            stack.push(node);
+        }
+    }
+    Ok(None)
+}
+
+fn find_element_by_id(document: &Document, target_id: &str) -> Result<Option<NodeSlot>, DomError> {
+    let mut stack = vec![document.root()];
+    while let Some(slot) = stack.pop() {
+        if document.node_type(slot)? == 1 && document.attribute(slot, "id")? == Some(target_id) {
+            return Ok(Some(slot));
+        }
+        let mut children = Vec::new();
+        let mut child = document.first_child(slot)?;
+        while let Some(node) = child {
+            children.push(node);
+            child = document.next_sibling(node)?;
+        }
+        for node in children.into_iter().rev() {
+            stack.push(node);
+        }
+    }
+    Ok(None)
+}
+
+fn find_fragment_target(
+    document: &Document,
+    decoded_fragment: &str,
+) -> Result<Option<NodeSlot>, DomError> {
+    if let Some(by_id) = find_element_by_id(document, decoded_fragment)? {
+        return Ok(Some(by_id));
+    }
+    let mut stack = vec![document.root()];
+    while let Some(slot) = stack.pop() {
+        if document.node_type(slot)? == 1
+            && document.element_local_name(slot)? == "a"
+            && document.attribute(slot, "name")? == Some(decoded_fragment)
+        {
+            return Ok(Some(slot));
+        }
+        let mut children = Vec::new();
+        let mut child = document.first_child(slot)?;
+        while let Some(node) = child {
+            children.push(node);
+            child = document.next_sibling(node)?;
+        }
+        for node in children.into_iter().rev() {
+            stack.push(node);
+        }
+    }
+    Ok(None)
+}
+
+fn first_text_child(document: &Document, element: NodeSlot) -> Result<Option<NodeSlot>, DomError> {
+    let mut child = document.first_child(element)?;
+    while let Some(node) = child {
+        if document.node_type(node)? == 3 {
+            return Ok(Some(node));
+        }
+        child = document.next_sibling(node)?;
+    }
+    Ok(None)
+}
+
+fn first_descendant_text_node(
+    document: &Document,
+    root: NodeSlot,
+) -> Result<Option<NodeSlot>, DomError> {
+    let mut stack = vec![root];
+    while let Some(slot) = stack.pop() {
+        if document.node_type(slot)? == 3 && document.node_length(slot)? > 0 {
+            return Ok(Some(slot));
+        }
+        let mut children = Vec::new();
+        let mut child = document.first_child(slot)?;
+        while let Some(node) = child {
+            children.push(node);
+            child = document.next_sibling(node)?;
+        }
+        for node in children.into_iter().rev() {
+            stack.push(node);
+        }
+    }
+    Ok(None)
+}
+
+fn last_filled_text_node(
+    document: &Document,
+    root: NodeSlot,
+) -> Result<Option<(NodeSlot, u32)>, DomError> {
+    let mut stack = vec![root];
+    while let Some(slot) = stack.pop() {
+        if document.node_type(slot)? == 3 {
+            let length = document.node_length(slot)?;
+            if length > 0 {
+                return Ok(Some((slot, length)));
+            }
+            continue;
+        }
+        let mut children = Vec::new();
+        let mut child = document.first_child(slot)?;
+        while let Some(node) = child {
+            children.push(node);
+            child = document.next_sibling(node)?;
+        }
+        stack.extend(children);
+    }
+    Ok(None)
+}
+
+fn visible_text_endpoints(
+    document: &Document,
+) -> Result<Option<(NodeSlot, NodeSlot, u32)>, DomError> {
+    let mut first: Option<NodeSlot> = None;
+    let mut last: Option<(NodeSlot, u32)> = None;
+    let mut stack = vec![document.root()];
+    while let Some(slot) = stack.pop() {
+        if document.node_type(slot)? == 1 {
+            if document.attribute(slot, "hidden")?.is_some() {
+                continue;
+            }
+            if matches!(
+                document
+                    .element_local_name(slot)?
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "head" | "title" | "script" | "style" | "noscript" | "template"
+            ) {
+                continue;
+            }
+        }
+        if document.node_type(slot)? == 3 {
+            let len = document.node_length(slot)?;
+            if len > 0 && !document.character_data(slot)?.trim().is_empty() {
+                if first.is_none() {
+                    first = Some(slot);
+                }
+                last = Some((slot, len));
+            }
+            continue;
+        }
+        let mut children = Vec::new();
+        let mut child = document.first_child(slot)?;
+        while let Some(node) = child {
+            children.push(node);
+            child = document.next_sibling(node)?;
+        }
+        for node in children.into_iter().rev() {
+            stack.push(node);
+        }
+    }
+    Ok(first.zip(last).map(|(f, (l, len))| (f, l, len)))
+}
+
+fn collect_element_text(document: &Document, root: NodeSlot) -> Result<String, DomError> {
+    let mut text = String::new();
+    let mut stack = vec![root];
+    while let Some(slot) = stack.pop() {
+        if document.node_type(slot)? == 3 {
+            text.push_str(document.character_data(slot)?);
+            continue;
+        }
+        let mut children = Vec::new();
+        let mut child = document.first_child(slot)?;
+        while let Some(node) = child {
+            children.push(node);
+            child = document.next_sibling(node)?;
+        }
+        for node in children.into_iter().rev() {
+            stack.push(node);
+        }
+    }
+    Ok(text)
+}
+
+fn is_password_input(document: &Document, element: NodeSlot) -> Result<bool, DomError> {
+    if document.element_local_name(element)? != "input" {
+        return Ok(false);
+    }
+    Ok(document
+        .attribute(element, "type")?
+        .is_some_and(|kind| kind.eq_ignore_ascii_case("password")))
+}
+
+fn is_text_entry_control(document: &Document, element: NodeSlot) -> Result<bool, DomError> {
+    let tag = document.element_local_name(element)?;
+    if tag == "textarea" {
+        return Ok(true);
+    }
+    if tag != "input" {
+        return Ok(false);
+    }
+    let input_type = document
+        .attribute(element, "type")?
+        .map_or_else(|| "text".to_owned(), str::to_ascii_lowercase);
+    Ok(matches!(
+        input_type.as_str(),
+        "" | "text" | "search" | "url" | "tel" | "email" | "password" | "number"
+    ))
+}
+
+fn link_target_at(
+    document: &Document,
+    element: NodeSlot,
+) -> Result<Option<(String, Option<String>)>, DomError> {
+    let mut current = Some(element);
+    let mut steps = 0_usize;
+    while let Some(node) = current {
+        steps = steps.saturating_add(1);
+        if document.node_type(node)? == 1 {
+            let name = document.element_local_name(node)?;
+            if matches!(name, "a" | "area")
+                && let Some(href) = document.attribute(node, "href")?
+            {
+                let target = document.attribute(node, "target")?.map(str::to_owned);
+                return Ok(Some((href.to_owned(), target)));
+            }
+        }
+        current = document.parent(node)?;
+        if steps > 16_384 {
+            return Err(DomError::InvalidState);
+        }
+    }
+    Ok(None)
+}
+
+fn find_text_matches(
+    document: &Document,
+    query_lower: &str,
+) -> Result<Vec<(u64, u32, u32)>, DomError> {
+    if query_lower.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut matches = Vec::new();
+    let mut stack = vec![document.root()];
+    while let Some(slot) = stack.pop() {
+        if matches.len() >= MAX_FIND_MATCHES {
+            break;
+        }
+        if document.node_type(slot)? == 1 {
+            if document.attribute(slot, "hidden")?.is_some() {
+                continue;
+            }
+            if matches!(
+                document
+                    .element_local_name(slot)?
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "head" | "title" | "script" | "style" | "noscript" | "template"
+            ) {
+                continue;
+            }
+        }
+        if document.node_type(slot)? == 3 {
+            let raw = document.character_data(slot)?;
+            let lower = raw.to_ascii_lowercase();
+            let mut offset = 0_usize;
+            while let Some(found) = lower[offset..].find(query_lower) {
+                if matches.len() >= MAX_FIND_MATCHES {
+                    break;
+                }
+                let start_byte = offset + found;
+                let end_byte = start_byte + query_lower.len();
+                let start_u16 =
+                    u32::try_from(raw[..start_byte].encode_utf16().count()).unwrap_or(u32::MAX);
+                let end_u16 =
+                    u32::try_from(raw[..end_byte].encode_utf16().count()).unwrap_or(u32::MAX);
+                matches.push((node_handle(slot), start_u16, end_u16));
+                offset = end_byte.max(offset + 1);
+            }
+        }
+        let mut children = Vec::new();
+        let mut child = document.first_child(slot)?;
+        while let Some(node) = child {
+            children.push(node);
+            child = document.next_sibling(node)?;
+        }
+        for node in children.into_iter().rev() {
+            stack.push(node);
+        }
+    }
+    Ok(matches)
+}
+
+fn document_title(document: &Document) -> Option<String> {
+    let mut stack = vec![document.root()];
+    while let Some(slot) = stack.pop() {
+        if document.node_type(slot).ok()? == 1 {
+            let name = document.element_local_name(slot).ok()?;
+            if name.eq_ignore_ascii_case("title") {
+                return document.text_content(slot).ok();
+            }
+            if name.eq_ignore_ascii_case("svg") {
+                continue;
+            }
+        }
+        let mut children = Vec::new();
+        let mut child = document.first_child(slot).ok()?;
+        while let Some(node) = child {
+            children.push(node);
+            child = document.next_sibling(node).ok()?;
+        }
+        for node in children.into_iter().rev() {
+            stack.push(node);
+        }
+    }
+    None
+}
+
+fn count_selection_fragments(
+    fragment: &ae_layout::Fragment,
+    document: &Document,
+    count: &mut u16,
+) -> Result<(), DomError> {
+    if matches!(fragment.kind, ae_layout::FragmentKind::Text)
+        && let Some(node) = fragment.node
+        && text_owner_overlaps_selection(document, node)?
+    {
+        *count = count.saturating_add(1);
+    }
+    for child in &fragment.children {
+        count_selection_fragments(child, document, count)?;
+    }
+    Ok(())
+}
+
+fn text_owner_overlaps_selection(document: &Document, owner: NodeSlot) -> Result<bool, DomError> {
+    let Some(range) = document.selection().range() else {
+        return Ok(false);
+    };
+    if range.is_collapsed() {
+        return Ok(false);
+    }
+    match document.selection_contains_node(owner) {
+        Ok(true) => return Ok(true),
+        Ok(false) | Err(DomError::WrongDocument) => {}
+        Err(other) => return Err(other),
+    }
+    let start_parent = document.parent(range.start().node)?;
+    let end_parent = document.parent(range.end().node)?;
+    Ok(start_parent == Some(owner) || end_parent == Some(owner))
 }
 
 /// Truncates a wire string to `max` bytes on a UTF-8 boundary.
@@ -1099,6 +2065,26 @@ fn fingerprint(embed: &Embed) -> Result<Fingerprint, PageError> {
             .map_err(|err| PageError::new(err.to_string()))?;
         if node_type == 1 {
             print.elements = print.elements.saturating_add(1);
+            if let Ok(name) = document.element_local_name(slot) {
+                for byte in name.as_bytes() {
+                    hash ^= u64::from(*byte);
+                    hash = hash.wrapping_mul(0x0100_0000_01b3);
+                }
+            }
+            if let Ok(names) = document.get_attribute_names(slot) {
+                for name in names {
+                    for byte in name.as_bytes() {
+                        hash ^= u64::from(*byte);
+                        hash = hash.wrapping_mul(0x0100_0000_01b3);
+                    }
+                    if let Ok(Some(value)) = document.attribute(slot, &name) {
+                        for byte in value.as_bytes() {
+                            hash ^= u64::from(*byte);
+                            hash = hash.wrapping_mul(0x0100_0000_01b3);
+                        }
+                    }
+                }
+            }
         } else if node_type == 3
             && let Ok(text) = document.text_content(slot)
         {
@@ -1216,7 +2202,7 @@ mod tests {
         let stops = stops?;
         assert_eq!(stops.len(), 1);
         assert_eq!(
-            stops.first().map(|(_, name)| name.as_str()),
+            stops.first().map(|stop| stop.label.as_str()),
             Some("input#search")
         );
         Ok(())
@@ -1228,6 +2214,7 @@ mod tests {
 pub(crate) struct HitDescriptor {
     pub(crate) tag: String,
     pub(crate) dom_id: String,
+    pub(crate) handle: u64,
     pub(crate) href: String,
     pub(crate) x: f32,
     pub(crate) y: f32,

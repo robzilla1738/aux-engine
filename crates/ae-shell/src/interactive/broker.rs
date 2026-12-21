@@ -152,9 +152,17 @@ pub(crate) fn broker_document(
     if let Some(head) = out.find("<head>") {
         out.insert_str(head + 6, &map);
         out
-    } else if out.contains("<html") {
-        out = out.replacen("<html", "<html><head></head>", 1);
-        let head = out.find("<head>").map_or(0, |head| head + 6);
+    } else if let Some(html_start) = out.find("<html") {
+        // Insert a real <head> right after the opening <html> tag without
+        // leaving the old closing `>` behind as a body text node (which would
+        // add a stray anonymous line box before the first body child).
+        let insert_at = out[html_start..]
+            .find('>')
+            .map_or(out.len(), |end| html_start + end + 1);
+        out.insert_str(insert_at, "<head></head>");
+        let head = out[html_start..]
+            .find("<head>")
+            .map_or(0, |head| html_start + head + 6);
         out.insert_str(head, &map);
         out
     } else {

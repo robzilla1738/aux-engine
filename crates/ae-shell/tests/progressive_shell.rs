@@ -16,8 +16,8 @@
 
 use std::io::{Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -271,7 +271,16 @@ fn commit_get(
 }
 
 fn start_delayed_media_server()
--> Result<(ScriptedServer, ScriptedServer), Box<dyn std::error::Error>> {
+-> Result<(ScriptedServer, ScriptedServer, Arc<(Mutex<bool>, Condvar)>), Box<dyn std::error::Error>>
+{
+    // Phase-2 image and font responses wait for an explicit release instead of
+    // racing the first-paint assertions on a fixed wall-clock delay. If the
+    // engine wrongly blocks on them the commit/first-paint assertions fail;
+    // once the test has observed the early white pixel it releases both so the
+    // normal background arrival and cache invalidation path runs.
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let release_hero = Arc::clone(&release);
+    let release_font = Arc::clone(&release);
     let tracker = ScriptedServer::start(move |path| match path {
         "/slow-tracker.js" => (
             Duration::from_millis(2500),
@@ -308,23 +317,45 @@ html, body { margin: 0; padding: 0; background: #ffffff; font-family: "DelayedFa
             Duration::ZERO,
             http_reply(200, "application/javascript", app_js),
         ),
-        "/hero.png" => (
-            Duration::from_millis(380),
-            http_reply(200, "image/png", BLUE_PNG),
-        ),
-        "/delayed.ttf" => (
-            Duration::from_millis(380),
-            http_reply(200, "font/ttf", b"not-a-real-ttf"),
-        ),
+        "/hero.png" => {
+            wait_for_release(&release_hero);
+            (Duration::ZERO, http_reply(200, "image/png", BLUE_PNG))
+        }
+        "/delayed.ttf" => {
+            wait_for_release(&release_font);
+            (
+                Duration::ZERO,
+                http_reply(200, "font/ttf", b"not-a-real-ttf"),
+            )
+        }
         _ => (Duration::ZERO, http_reply(404, "text/plain", b"not found")),
     })?;
-    Ok((app, tracker))
+    Ok((app, tracker, release))
+}
+
+fn wait_for_release(release: &Arc<(Mutex<bool>, Condvar)>) {
+    let (lock, ready) = &**release;
+    let guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (_guard, _timeout) = ready
+        .wait_timeout_while(guard, Duration::from_secs(5), |released| !*released)
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+}
+
+fn release_delayed_media(release: &Arc<(Mutex<bool>, Condvar)>) {
+    let (lock, ready) = &**release;
+    let mut released = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *released = true;
+    ready.notify_all();
 }
 
 #[test]
 fn progressive_shell_paints_early_stays_interactive_and_swaps_delayed_image_and_font() -> TestResult
 {
-    let (server, _tracker) = start_delayed_media_server()?;
+    let (server, _tracker, release) = start_delayed_media_server()?;
     let mut browser = open_test_browser()?;
     let mut renderer = ViewportRenderer::new();
     let cache = SharedSubresourceCache::new();
@@ -341,7 +372,7 @@ fn progressive_shell_paints_early_stays_interactive_and_swaps_delayed_image_and_
         None,
     );
 
-    // 1. CriticalReady arrives BEFORE the 380ms image/font and 2500ms async script.
+    // 1. CriticalReady arrives BEFORE the latched image/font and 2500ms async script.
     let critical = wait_critical(&prog, Duration::from_secs(10))?;
     assert!(
         started.elapsed() < Duration::from_millis(350),
@@ -377,6 +408,7 @@ fn progressive_shell_paints_early_stays_interactive_and_swaps_delayed_image_and_
         (40, 60),
     )?;
     assert_eq!(before_px, [255, 255, 255, 255]);
+    release_delayed_media(&release);
 
     // 3. Interactive omnibox typing, page typing, scroll, and resize work while Phase 2 runs.
     let mut omnibox = OmniboxEditState::new(&url);

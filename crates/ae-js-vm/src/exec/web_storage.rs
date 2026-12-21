@@ -260,7 +260,11 @@ impl<'gc> Interp<'gc> {
     ) -> Result<T, Fail<'gc>> {
         let _ = area;
         let Some(host) = self.web_storage_host.as_mut() else {
-            return Err(host("web storage host is not installed"));
+            // WHATWG HTML §12.2.1: access without an installed storage backend
+            // (opaque origin or denied policy) throws `SecurityError`.
+            return Err(self.storage_host_fail(WebStorageHostError::Security(
+                "The operation is insecure.".to_owned(),
+            )));
         };
         match call(host.as_mut()) {
             Ok(value) => Ok(value),

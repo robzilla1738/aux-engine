@@ -15041,6 +15041,9 @@ pub(crate) struct InstalledDom {
     pub html_button_proto: Root<JsCell>,
     pub html_fieldset_proto: Root<JsCell>,
     pub form_data_proto: Root<JsCell>,
+    /// Hidden Web Storage objects installed with the document (WHATWG HTML §12.2).
+    pub web_storage_local: Root<JsCell>,
+    pub web_storage_session: Root<JsCell>,
     pub attr_proto: Root<JsCell>,
     pub named_node_map_proto: Root<JsCell>,
     pub string_map_proto: Root<JsCell>,
@@ -21468,6 +21471,7 @@ pub(crate) fn install_dom<'gc>(
         )?;
     }
 
+    let installed_storage = install_web_storage(scope)?;
     Ok(InstalledDom {
         document: scope.root(document)?,
         cache: scope.root(cache)?,
@@ -21517,6 +21521,8 @@ pub(crate) fn install_dom<'gc>(
         html_button_proto: scope.root(html_button_proto)?,
         html_fieldset_proto: scope.root(html_fieldset_proto)?,
         form_data_proto: scope.root(form_data_proto)?,
+        web_storage_local: installed_storage.local,
+        web_storage_session: installed_storage.session,
         attr_proto: scope.root(attr_proto)?,
         named_node_map_proto: scope.root(named_node_map_proto)?,
         string_map_proto: scope.root(string_map_proto)?,
@@ -21811,7 +21817,9 @@ fn def_window_storage_getter<'gc>(
         false,
     )?;
     mutate(scope, getter, |cell, _| cell.primitive_id = area)?;
-    def_getter(scope, global, key, getter)
+    // Spec: WHATWG Web IDL §3.7.3: a Window attribute is an enumerable own
+    // accessor on the global object.
+    def_accessor_pair(scope, global, key, Some(getter), None)
 }
 
 /// Spec: ECMA-262 §27.2.3, §27.2.4.1–10, and §27.2.5.1/§27.2.5.3–4. The

@@ -838,6 +838,15 @@ impl Realm {
                 .map_err(host_gc)?;
         }
         self.heap
+            .register_named_root(native::WEB_STORAGE_LOCAL_ROOT, &installed.web_storage_local)
+            .map_err(host_gc)?;
+        self.heap
+            .register_named_root(
+                native::WEB_STORAGE_SESSION_ROOT,
+                &installed.web_storage_session,
+            )
+            .map_err(host_gc)?;
+        self.heap
             .register_named_root(
                 native::DOM_TREE_WALKER_PROTO_ROOT,
                 &installed.tree_walker_proto,

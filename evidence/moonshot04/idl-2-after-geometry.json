@@ -1,0 +1,1036 @@
+{
+  "files": [
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 158,
+        "UNSUPPORTED": 39
+      },
+      "interfaces": [
+        "geometry"
+      ],
+      "path": "geometry.idlharness.any.js",
+      "subtests": [
+        {
+          "message": "",
+          "name": "idl_test setup",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "idl_test validation",
+          "status": "PASS"
+        },
+        {
+          "message": "interface object 'DOMPointReadOnly' is not implemented: assert_own_property: self does not have own property \"DOMPointReadOnly\": expected property \"DOMPointReadOnly\" missing",
+          "name": "DOMPointReadOnly interface: existence and properties of interface object",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "message": "interface object 'DOMPointReadOnly' is not implemented: assert_own_property: self does not have own property \"DOMPointReadOnly\": expected property \"DOMPointReadOnly\" missing",
+          "name": "DOMPointReadOnly interface object length",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "message": "interface object 'DOMPointReadOnly' is not implemented: assert_own_property: self does not have own property \"DOMPointReadOnly\": expected property \"DOMPointReadOnly\" missing",
+          "name": "DOMPointReadOnly interface object name",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "message": "interface object 'DOMPointReadOnly' is not implemented: assert_own_property: self does not have own property \"DOMPointReadOnly\": expected property \"DOMPointReadOnly\" missing",
+          "name": "DOMPointReadOnly interface: existence and properties of interface prototype object",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "message": "interface object 'DOMPointReadOnly' is not implemented: assert_own_property: self does not have own property \"DOMPointReadOnly\": expected property \"DOMPointReadOnly\" missing",
+          "name": "DOMPointReadOnly interface: existence and properties of interface prototype object's \"constructor\" property",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "message": "interface object 'DOMPointReadOnly' is not implemented: assert_own_property: self does not have own property \"DOMPointReadOnly\": expected property \"DOMPointReadOnly\" missing",
+          "name": "DOMPointReadOnly interface: existence and properties of interface prototype object's @@unscopables property",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "message": "interface object 'DOMPointReadOnly' is not implemented: assert_own_property: self does not have own property \"DOMPointReadOnly\": expected property \"DOMPointReadOnly\" missing",
+          "name": "DOMPointReadOnly interface: operation fromPoint(optional DOMPointInit)",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "message": "interface object 'DOMPointReadOnly' is not implemented: assert_own_property: self does not have own property \"DOMPointReadOnly\": expected property \"DOMPointReadOnly\" missing",
+          "name": "DOMPointReadOnly interface: attribute x",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "message": "interface object 'DOMPointReadOnly' is not implemented: assert_own_property: self does not have own property \"DOMPointReadOnly\": expected property \"DOMPointReadOnly\" missing",
+          "name": "DOMPointReadOnly interface: attribute y",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "message": "interface object 'DOMPointReadOnly' is not implemented: assert_own_property: self does not have own property \"DOMPointReadOnly\": expected property \"DOMPointReadOnly\" missing",
+          "name": "DOMPointReadOnly interface: attribute z",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "message": "interface object 'DOMPointReadOnly' is not implemented: assert_own_property: self does not have own property \"DOMPointReadOnly\": expected property \"DOMPointReadOnly\" missing",
+          "name": "DOMPointReadOnly interface: attribute w",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "message": "interface object 'DOMPointReadOnly' is not implemented: assert_own_property: self does not have own property \"DOMPointReadOnly\": expected property \"DOMPointReadOnly\" missing",
+          "name": "DOMPointReadOnly interface: operation matrixTransform(optional DOMMatrixInit)",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "message": "interface object 'DOMPointReadOnly' is not implemented: assert_own_property: self does not have own property \"DOMPointReadOnly\": expected property \"DOMPointReadOnly\" missing",
+          "name": "DOMPointReadOnly interface: operation toJSON()",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "message": "interface object 'DOMPoint' is not implemented: assert_own_property: self does not have own property \"DOMPoint\": expected property \"DOMPoint\" missing",
+          "name": "DOMPoint interface: existence and properties of interface object",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "message": "interface object 'DOMPoint' is not implemented: assert_own_property: self does not have own property \"DOMPoint\": expected property \"DOMPoint\" missing",
+          "name": "DOMPoint interface object length",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "message": "interface object 'DOMPoint' is not implemented: assert_own_property: self does not have own property \"DOMPoint\": expected property \"DOMPoint\" missing",
+          "name": "DOMPoint interface object name",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "message": "interface object 'DOMPoint' is not implemented: assert_true: SVGPoint should exist: expected true got false",
+          "name": "DOMPoint interface: legacy window alias",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "message": "interface object 'DOMPoint' is not implemented: assert_own_property: self does not have own property \"DOMPoint\": expected property \"DOMPoint\" missing",
+          "name": "DOMPoint interface: existence and properties of interface prototype object",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "message": "interface object 'DOMPoint' is not implemented: assert_own_property: self does not have own property \"DOMPoint\": expected property \"DOMPoint\" missing",
+          "name": "DOMPoint interface: existence and properties of interface prototype object's \"constructor\" property",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "message": "interface object 'DOMPoint' is not implemented: assert_own_property: self does not have own property \"DOMPoint\": expected property \"DOMPoint\" missing",
+          "name": "DOMPoint interface: existence and properties of interface prototype object's @@unscopables property",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "message": "interface object 'DOMPoint' is not implemented: assert_own_property: self does not have own property \"DOMPoint\": expected property \"DOMPoint\" missing",
+          "name": "DOMPoint interface: operation fromPoint(optional DOMPointInit)",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "message": "interface object 'DOMPoint' is not implemented: assert_own_property: self does not have own property \"DOMPoint\": expected property \"DOMPoint\" missing",
+          "name": "DOMPoint interface: attribute x",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "message": "interface object 'DOMPoint' is not implemented: assert_own_property: self does not have own property \"DOMPoint\": expected property \"DOMPoint\" missing",
+          "name": "DOMPoint interface: attribute y",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "message": "interface object 'DOMPoint' is not implemented: assert_own_property: self does not have own property \"DOMPoint\": expected property \"DOMPoint\" missing",
+          "name": "DOMPoint interface: attribute z",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "message": "interface object 'DOMPoint' is not implemented: assert_own_property: self does not have own property \"DOMPoint\": expected property \"DOMPoint\" missing",
+          "name": "DOMPoint interface: attribute w",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "message": "",
+          "name": "DOMRectReadOnly interface: existence and properties of interface object",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMRectReadOnly interface object length",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMRectReadOnly interface object name",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMRectReadOnly interface: existence and properties of interface prototype object",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMRectReadOnly interface: existence and properties of interface prototype object's \"constructor\" property",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMRectReadOnly interface: existence and properties of interface prototype object's @@unscopables property",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMRectReadOnly interface: operation fromRect(optional DOMRectInit)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMRectReadOnly interface: attribute x",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMRectReadOnly interface: attribute y",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMRectReadOnly interface: attribute width",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMRectReadOnly interface: attribute height",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMRectReadOnly interface: attribute top",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMRectReadOnly interface: attribute right",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMRectReadOnly interface: attribute bottom",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMRectReadOnly interface: attribute left",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMRectReadOnly interface: operation toJSON()",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMRect interface: existence and properties of interface object",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMRect interface object length",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMRect interface object name",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMRect interface: legacy window alias",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMRect interface: existence and properties of interface prototype object",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMRect interface: existence and properties of interface prototype object's \"constructor\" property",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMRect interface: existence and properties of interface prototype object's @@unscopables property",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMRect interface: operation fromRect(optional DOMRectInit)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMRect interface: attribute x",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMRect interface: attribute y",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMRect interface: attribute width",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMRect interface: attribute height",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMRect must be primary interface of new DOMRect(0, 0, 1, 1)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Stringification of new DOMRect(0, 0, 1, 1)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMRect interface: new DOMRect(0, 0, 1, 1) must inherit property \"fromRect(optional DOMRectInit)\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMRect interface: calling fromRect(optional DOMRectInit) on new DOMRect(0, 0, 1, 1) with too few arguments must throw TypeError",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMRect interface: new DOMRect(0, 0, 1, 1) must inherit property \"x\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMRect interface: new DOMRect(0, 0, 1, 1) must inherit property \"y\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMRect interface: new DOMRect(0, 0, 1, 1) must inherit property \"width\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMRect interface: new DOMRect(0, 0, 1, 1) must inherit property \"height\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMRectReadOnly interface: new DOMRect(0, 0, 1, 1) must inherit property \"fromRect(optional DOMRectInit)\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMRectReadOnly interface: calling fromRect(optional DOMRectInit) on new DOMRect(0, 0, 1, 1) with too few arguments must throw TypeError",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMRectReadOnly interface: new DOMRect(0, 0, 1, 1) must inherit property \"x\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMRectReadOnly interface: new DOMRect(0, 0, 1, 1) must inherit property \"y\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMRectReadOnly interface: new DOMRect(0, 0, 1, 1) must inherit property \"width\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMRectReadOnly interface: new DOMRect(0, 0, 1, 1) must inherit property \"height\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMRectReadOnly interface: new DOMRect(0, 0, 1, 1) must inherit property \"top\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMRectReadOnly interface: new DOMRect(0, 0, 1, 1) must inherit property \"right\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMRectReadOnly interface: new DOMRect(0, 0, 1, 1) must inherit property \"bottom\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMRectReadOnly interface: new DOMRect(0, 0, 1, 1) must inherit property \"left\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMRectReadOnly interface: new DOMRect(0, 0, 1, 1) must inherit property \"toJSON()\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMRectReadOnly interface: default toJSON operation on new DOMRect(0, 0, 1, 1)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMRectList interface: existence and properties of interface object",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMRectList interface object length",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMRectList interface object name",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMRectList interface: existence and properties of interface prototype object",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMRectList interface: existence and properties of interface prototype object's \"constructor\" property",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMRectList interface: existence and properties of interface prototype object's @@unscopables property",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMRectList interface: attribute length",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMRectList interface: operation item(unsigned long)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMRectList must be primary interface of document.documentElement.getClientRects()",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Stringification of document.documentElement.getClientRects()",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMRectList interface: document.documentElement.getClientRects() must inherit property \"length\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMRectList interface: document.documentElement.getClientRects() must inherit property \"item(unsigned long)\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMRectList interface: calling item(unsigned long) on document.documentElement.getClientRects() with too few arguments must throw TypeError",
+          "status": "PASS"
+        },
+        {
+          "message": "interface object 'DOMQuad' is not implemented: assert_own_property: self does not have own property \"DOMQuad\": expected property \"DOMQuad\" missing",
+          "name": "DOMQuad interface: existence and properties of interface object",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "message": "interface object 'DOMQuad' is not implemented: assert_own_property: self does not have own property \"DOMQuad\": expected property \"DOMQuad\" missing",
+          "name": "DOMQuad interface object length",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "message": "interface object 'DOMQuad' is not implemented: assert_own_property: self does not have own property \"DOMQuad\": expected property \"DOMQuad\" missing",
+          "name": "DOMQuad interface object name",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "message": "interface object 'DOMQuad' is not implemented: assert_own_property: self does not have own property \"DOMQuad\": expected property \"DOMQuad\" missing",
+          "name": "DOMQuad interface: existence and properties of interface prototype object",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "message": "interface object 'DOMQuad' is not implemented: assert_own_property: self does not have own property \"DOMQuad\": expected property \"DOMQuad\" missing",
+          "name": "DOMQuad interface: existence and properties of interface prototype object's \"constructor\" property",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "message": "interface object 'DOMQuad' is not implemented: assert_own_property: self does not have own property \"DOMQuad\": expected property \"DOMQuad\" missing",
+          "name": "DOMQuad interface: existence and properties of interface prototype object's @@unscopables property",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "message": "interface object 'DOMQuad' is not implemented: assert_own_property: self does not have own property \"DOMQuad\": expected property \"DOMQuad\" missing",
+          "name": "DOMQuad interface: operation fromRect(optional DOMRectInit)",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "message": "interface object 'DOMQuad' is not implemented: assert_own_property: self does not have own property \"DOMQuad\": expected property \"DOMQuad\" missing",
+          "name": "DOMQuad interface: operation fromQuad(optional DOMQuadInit)",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "message": "interface object 'DOMQuad' is not implemented: assert_own_property: self does not have own property \"DOMQuad\": expected property \"DOMQuad\" missing",
+          "name": "DOMQuad interface: attribute p1",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "message": "interface object 'DOMQuad' is not implemented: assert_own_property: self does not have own property \"DOMQuad\": expected property \"DOMQuad\" missing",
+          "name": "DOMQuad interface: attribute p2",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "message": "interface object 'DOMQuad' is not implemented: assert_own_property: self does not have own property \"DOMQuad\": expected property \"DOMQuad\" missing",
+          "name": "DOMQuad interface: attribute p3",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "message": "interface object 'DOMQuad' is not implemented: assert_own_property: self does not have own property \"DOMQuad\": expected property \"DOMQuad\" missing",
+          "name": "DOMQuad interface: attribute p4",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "message": "interface object 'DOMQuad' is not implemented: assert_own_property: self does not have own property \"DOMQuad\": expected property \"DOMQuad\" missing",
+          "name": "DOMQuad interface: operation getBounds()",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "message": "interface object 'DOMQuad' is not implemented: assert_own_property: self does not have own property \"DOMQuad\": expected property \"DOMQuad\" missing",
+          "name": "DOMQuad interface: operation toJSON()",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrixReadOnly interface: existence and properties of interface object",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrixReadOnly interface object length",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrixReadOnly interface object name",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrixReadOnly interface: existence and properties of interface prototype object",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrixReadOnly interface: existence and properties of interface prototype object's \"constructor\" property",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrixReadOnly interface: existence and properties of interface prototype object's @@unscopables property",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrixReadOnly interface: operation fromMatrix(optional DOMMatrixInit)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrixReadOnly interface: operation fromFloat32Array(Float32Array)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrixReadOnly interface: operation fromFloat64Array(Float64Array)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrixReadOnly interface: attribute a",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrixReadOnly interface: attribute b",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrixReadOnly interface: attribute c",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrixReadOnly interface: attribute d",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrixReadOnly interface: attribute e",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrixReadOnly interface: attribute f",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrixReadOnly interface: attribute m11",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrixReadOnly interface: attribute m12",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrixReadOnly interface: attribute m13",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrixReadOnly interface: attribute m14",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrixReadOnly interface: attribute m21",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrixReadOnly interface: attribute m22",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrixReadOnly interface: attribute m23",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrixReadOnly interface: attribute m24",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrixReadOnly interface: attribute m31",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrixReadOnly interface: attribute m32",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrixReadOnly interface: attribute m33",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrixReadOnly interface: attribute m34",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrixReadOnly interface: attribute m41",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrixReadOnly interface: attribute m42",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrixReadOnly interface: attribute m43",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrixReadOnly interface: attribute m44",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrixReadOnly interface: attribute is2D",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrixReadOnly interface: attribute isIdentity",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrixReadOnly interface: operation translate(optional unrestricted double, optional unrestricted double, optional unrestricted double)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrixReadOnly interface: operation scale(optional unrestricted double, optional unrestricted double, optional unrestricted double, optional unrestricted double, optional unrestricted double, optional unrestricted double)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrixReadOnly interface: operation scaleNonUniform(optional unrestricted double, optional unrestricted double)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrixReadOnly interface: operation scale3d(optional unrestricted double, optional unrestricted double, optional unrestricted double, optional unrestricted double)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrixReadOnly interface: operation rotate(optional unrestricted double, optional unrestricted double, optional unrestricted double)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrixReadOnly interface: operation rotateFromVector(optional unrestricted double, optional unrestricted double)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrixReadOnly interface: operation rotateAxisAngle(optional unrestricted double, optional unrestricted double, optional unrestricted double, optional unrestricted double)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrixReadOnly interface: operation skewX(optional unrestricted double)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrixReadOnly interface: operation skewY(optional unrestricted double)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrixReadOnly interface: operation multiply(optional DOMMatrixInit)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrixReadOnly interface: operation flipX()",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrixReadOnly interface: operation flipY()",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrixReadOnly interface: operation inverse()",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrixReadOnly interface: operation transformPoint(optional DOMPointInit)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrixReadOnly interface: operation toFloat32Array()",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrixReadOnly interface: operation toFloat64Array()",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrixReadOnly interface: stringifier",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrixReadOnly interface: operation toJSON()",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrix interface: existence and properties of interface object",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrix interface object length",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrix interface object name",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrix interface: legacy window alias",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrix interface: existence and properties of interface prototype object",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrix interface: existence and properties of interface prototype object's \"constructor\" property",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrix interface: existence and properties of interface prototype object's @@unscopables property",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrix interface: operation fromMatrix(optional DOMMatrixInit)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrix interface: operation fromFloat32Array(Float32Array)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrix interface: operation fromFloat64Array(Float64Array)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrix interface: attribute a",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrix interface: attribute b",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrix interface: attribute c",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrix interface: attribute d",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrix interface: attribute e",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrix interface: attribute f",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrix interface: attribute m11",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrix interface: attribute m12",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrix interface: attribute m13",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrix interface: attribute m14",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrix interface: attribute m21",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrix interface: attribute m22",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrix interface: attribute m23",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrix interface: attribute m24",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrix interface: attribute m31",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrix interface: attribute m32",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrix interface: attribute m33",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrix interface: attribute m34",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrix interface: attribute m41",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrix interface: attribute m42",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrix interface: attribute m43",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrix interface: attribute m44",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrix interface: operation multiplySelf(optional DOMMatrixInit)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrix interface: operation preMultiplySelf(optional DOMMatrixInit)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrix interface: operation translateSelf(optional unrestricted double, optional unrestricted double, optional unrestricted double)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrix interface: operation scaleSelf(optional unrestricted double, optional unrestricted double, optional unrestricted double, optional unrestricted double, optional unrestricted double, optional unrestricted double)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrix interface: operation scale3dSelf(optional unrestricted double, optional unrestricted double, optional unrestricted double, optional unrestricted double)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrix interface: operation rotateSelf(optional unrestricted double, optional unrestricted double, optional unrestricted double)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrix interface: operation rotateFromVectorSelf(optional unrestricted double, optional unrestricted double)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrix interface: operation rotateAxisAngleSelf(optional unrestricted double, optional unrestricted double, optional unrestricted double, optional unrestricted double)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrix interface: operation skewXSelf(optional unrestricted double)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrix interface: operation skewYSelf(optional unrestricted double)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrix interface: operation invertSelf()",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "DOMMatrix interface: operation setMatrixValue(DOMString)",
+          "status": "PASS"
+        }
+      ],
+      "unavailable": [
+        {
+          "name": "DOMPoint",
+          "reason": "interface object absent"
+        },
+        {
+          "name": "DOMPointReadOnly",
+          "reason": "interface object absent"
+        },
+        {
+          "name": "DOMQuad",
+          "reason": "interface object absent"
+        }
+      ]
+    }
+  ],
+  "filter": null,
+  "fuel": 4000000000,
+  "limit": null,
+  "missing_interfaces": [
+    "DOMPoint",
+    "DOMPointReadOnly",
+    "DOMQuad"
+  ],
+  "schema": "aux-engine/wpt-idlharness/2",
+  "tests": "crates/ae-testing/idlharness/geometry.idlharness.any.js",
+  "totals": {
+    "error": 0,
+    "fail": 0,
+    "files_executed": 1,
+    "files_selected": 1,
+    "pass": 158,
+    "subtests": 197,
+    "unsupported": 39
+  }
+}

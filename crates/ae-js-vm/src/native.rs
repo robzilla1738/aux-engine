@@ -5409,6 +5409,8 @@ fn webidl_required_args(id: u32) -> Option<usize> {
         | crate::exec::xpath::N_DOM_XPATH_CREATE_NS_RESOLVER
         | crate::exec::xpath::N_DOM_XPATH_EXPRESSION_EVALUATE
         | crate::exec::xpath::N_DOM_XPATH_RESULT_SNAPSHOT_ITEM
+        | crate::exec::xslt::N_DOM_XSLT_PROCESSOR_IMPORT_STYLESHEET
+        | crate::exec::xslt::N_DOM_XSLT_PROCESSOR_TRANSFORM_TO_DOCUMENT
         | crate::exec::validation::N_DOM_CONTROL_SET_CUSTOM_VALIDITY => Some(1),
         // Two required arguments.
         N_DOM_INSERT_BEFORE
@@ -5441,12 +5443,16 @@ fn webidl_required_args(id: u32) -> Option<usize> {
         | N_URL_PARAMS_APPEND
         | N_URL_PARAMS_SET
         | N_STORAGE_SET
-        | crate::exec::xpath::N_DOM_XPATH_EVALUATE => Some(2),
+        | crate::exec::xpath::N_DOM_XPATH_EVALUATE
+        | crate::exec::xslt::N_DOM_XSLT_PROCESSOR_TRANSFORM_TO_FRAGMENT
+        | crate::exec::xslt::N_DOM_XSLT_PROCESSOR_GET_PARAMETER
+        | crate::exec::xslt::N_DOM_XSLT_PROCESSOR_REMOVE_PARAMETER => Some(2),
         // Three required arguments.
         N_DOM_SET_ATTRIBUTE_NS
         | N_DOM_REPLACE_DATA
         | N_DOM_CREATE_DOCUMENT_TYPE
-        | N_DOM_IMPL_CREATE_DOCTYPE => Some(3),
+        | N_DOM_IMPL_CREATE_DOCTYPE
+        | crate::exec::xslt::N_DOM_XSLT_PROCESSOR_SET_PARAMETER => Some(3),
         _ => None,
     }
 }
@@ -5474,6 +5480,9 @@ pub(crate) fn call<'gc>(
     match id {
         id if crate::exec::xpath::owns(id) => {
             crate::exec::xpath::call(vm, id, this, args, new_target, construct)
+        }
+        id if crate::exec::xslt::owns(id) => {
+            crate::exec::xslt::call(vm, id, this, args, new_target, construct)
         }
         id if crate::exec::validation::owns(id) => {
             crate::exec::validation::call(vm, id, this, args)
@@ -19684,6 +19693,14 @@ pub(crate) fn install_dom<'gc>(
         global,
         cache,
         document_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+    )?;
+    crate::exec::xslt::install(
+        scope,
+        global,
+        cache,
         object_proto,
         string_proto,
         function_proto,

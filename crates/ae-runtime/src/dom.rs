@@ -1787,6 +1787,100 @@ fn import_xml(
     Ok(())
 }
 
+/// Strips an XML declaration and the prolog whitespace that follows it.
+///
+/// `ae-xslt` emits `<?xml version="1.0" encoding="UTF-8"?>` before XML-method
+/// output. A fragment parse wraps the body in an element, where a declaration
+/// is forbidden and the post-declaration newline would otherwise become a text
+/// node in the fragment.
+fn strip_xml_declaration(xml: &str) -> &str {
+    let xml = xml.strip_prefix('\u{feff}').unwrap_or(xml);
+    if let Some(rest) = xml.strip_prefix("<?xml")
+        && let Some(end) = rest.find("?>")
+    {
+        return rest[end + 2..].trim_start_matches(|c: char| c.is_ascii_whitespace());
+    }
+    xml
+}
+
+/// Imports the children of `tree_node` from an XML parser tree into `parent`.
+///
+/// Spec: WHATWG DOM Parsing and Serialization §3, XML parsing. The traversal
+/// is iterative so deeply nested result trees cannot exhaust the native stack.
+/// Namespace declarations survive as `xmlns` attributes, matching
+/// [`import_xml`]. XSLT result trees have no document type nodes; one in the
+/// input is skipped rather than inserted inside a fragment.
+fn import_xml_tree_children(
+    document: &mut Document,
+    parent: ae_base::NodeSlot,
+    tree: &XmlDocument,
+    tree_node: usize,
+) -> Result<(), DomError> {
+    let mut pending: Vec<(usize, ae_base::NodeSlot)> = tree
+        .children(tree_node)
+        .iter()
+        .rev()
+        .map(|&child| (child, parent))
+        .collect();
+    while let Some((node, parent)) = pending.pop() {
+        match tree.node_kind(node) {
+            Some(XmlNodeKind::Document) => {
+                for &child in tree.children(node).iter().rev() {
+                    pending.push((child, parent));
+                }
+            }
+            Some(XmlNodeKind::Element) => {
+                let source = tree.element(node).ok_or(DomError::InvalidState)?;
+                let element = document.create_element_ns_uri(
+                    source.name.namespace.as_deref(),
+                    &qualified_name(&source.name),
+                )?;
+                for attribute in &source.attributes {
+                    document.set_attribute_ns(
+                        element,
+                        attribute.name.namespace.as_deref(),
+                        &qualified_name(&attribute.name),
+                        &attribute.value,
+                    )?;
+                }
+                for (prefix, namespace) in &source.namespace_declarations {
+                    let name = match prefix {
+                        Some(prefix) => format!("xmlns:{prefix}"),
+                        None => "xmlns".to_owned(),
+                    };
+                    document.set_attribute_ns(
+                        element,
+                        Some(XMLNS_NAMESPACE),
+                        &name,
+                        namespace.as_deref().unwrap_or(""),
+                    )?;
+                }
+                document.append_child(parent, element)?;
+                for &child in tree.children(node).iter().rev() {
+                    pending.push((child, element));
+                }
+            }
+            Some(XmlNodeKind::Text) => {
+                append_text(document, parent, tree.text(node).unwrap_or(""))?;
+            }
+            Some(XmlNodeKind::Comment) => {
+                let comment = document.create_comment(tree.comment(node).unwrap_or(""))?;
+                document.append_child(parent, comment)?;
+            }
+            Some(XmlNodeKind::ProcessingInstruction) => {
+                if let Some((target, data)) = tree.processing_instruction(node)
+                    && target != "xml"
+                {
+                    let pi = document.create_processing_instruction(target, data)?;
+                    document.append_child(parent, pi)?;
+                }
+            }
+            Some(XmlNodeKind::Doctype) | None => {}
+        }
+    }
+    Ok(())
+}
+
 impl RuntimeDomHost {
     /// Copies the live selection range into the primary document's legacy
     /// selection value (or clears it when the selection moved elsewhere).
@@ -2826,6 +2920,51 @@ impl DomHost for RuntimeDomHost {
     fn serialize_xml(&mut self, handle: u64) -> Result<String, DomHostError> {
         let (index, slot) = unpack(handle);
         self.read_at(index, |document| document.serialize_xml(slot))
+    }
+
+    fn xslt_document_from_xml(&mut self, xml: &str) -> Result<Option<u64>, DomHostError> {
+        let Ok(tree) = XmlParser::parse_document(xml) else {
+            return Ok(None);
+        };
+        let mut document = Document::new().map_err(dom_host_error)?;
+        let root = document.root();
+        if import_xml_tree_children(&mut document, root, &tree, tree.document_node()).is_err() {
+            return Ok(None);
+        }
+        let handle = self.push(document, DocumentMeta::xml("text/xml"))?;
+        Ok(Some(handle))
+    }
+
+    fn xslt_fragment_from_xml(
+        &mut self,
+        document: u64,
+        xml: &str,
+    ) -> Result<Option<u64>, DomHostError> {
+        let (index, slot) = unpack(document);
+        if self.read_at(index, |tree| tree.node_type(slot))? != 9 {
+            return Err(DomHostError::TypeMismatch(
+                "parameter 2 is not of type 'Document'".to_owned(),
+            ));
+        }
+        let is_html = self.meta_at(index)?.is_html;
+        let body = strip_xml_declaration(xml);
+        let wrapped = format!("<ae-xslt-fragment>{body}</ae-xslt-fragment>");
+        if let Ok(tree) = XmlParser::parse_document(&wrapped) {
+            let fragment = self.with_at_no_layout(index, |target| {
+                let fragment = target.create_document_fragment()?;
+                let result_root = tree.root_element().ok_or(DomError::InvalidState)?;
+                import_xml_tree_children(target, fragment, &tree, result_root)?;
+                Ok(fragment)
+            })?;
+            return Ok(Some(pack_in(index, fragment)));
+        }
+        if is_html {
+            let fragment = self.with_at_no_layout(index, |target| {
+                target.create_contextual_fragment(None, true, xml)
+            })?;
+            return Ok(Some(pack_in(index, fragment)));
+        }
+        Ok(None)
     }
 
     fn text_content(&mut self, handle: u64) -> Result<String, DomHostError> {

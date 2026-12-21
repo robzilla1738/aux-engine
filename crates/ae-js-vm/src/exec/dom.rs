@@ -4404,7 +4404,7 @@ impl<'gc> Interp<'gc> {
     /// The wrapper shares the node cache with [`Self::dom_wrap`]: the first
     /// wrap of a handle wins, so `document === node.ownerDocument` keeps
     /// holding inside documents created by `createDocument`.
-    fn dom_wrap_xml_document(&mut self, handle: u64) -> Result<Val<'gc>, Fail<'gc>> {
+    pub(crate) fn dom_wrap_xml_document(&mut self, handle: u64) -> Result<Val<'gc>, Fail<'gc>> {
         let cache_cell = self
             .scope
             .handle_from_named_root::<JsCell>(DOM_CACHE_ROOT)

@@ -919,6 +919,36 @@ pub trait DomHost {
         ))
     }
 
+    /// Parses the serialized result of an `XSLTProcessor` transformation as a
+    /// new XML document, returning `None` when the text is not well-formed XML.
+    ///
+    /// Spec: WHATWG DOM §9.1 (`XSLTProcessor.transformToDocument`). Unlike
+    /// [`DomHost::parse_xml_document`], a parse failure is reported as `None`
+    /// so the binding can answer `null` for a failed transformation instead of
+    /// returning a `parsererror` document.
+    fn xslt_document_from_xml(&mut self, _xml: &str) -> Result<Option<u64>, DomHostError> {
+        Err(DomHostError::NotSupported(
+            "this host cannot create an XSLT result document".to_owned(),
+        ))
+    }
+
+    /// Parses the serialized result of an `XSLTProcessor` transformation as a
+    /// `DocumentFragment` owned by `document`, returning `None` when the output
+    /// cannot be parsed.
+    ///
+    /// Spec: WHATWG DOM §9.1 (`XSLTProcessor.transformToFragment`). The host
+    /// parses XML first and may fall back to its HTML fragment parser for an
+    /// HTML output document.
+    fn xslt_fragment_from_xml(
+        &mut self,
+        _document: u64,
+        _xml: &str,
+    ) -> Result<Option<u64>, DomHostError> {
+        Err(DomHostError::NotSupported(
+            "this host cannot create an XSLT result fragment".to_owned(),
+        ))
+    }
+
     /// `document.implementation.createHTMLDocument(title)`; returns the new
     /// document node's handle.
     ///

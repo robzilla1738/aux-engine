@@ -262,6 +262,11 @@ pub(crate) const KIND_DOM_XPATH_EVALUATOR: u8 = 79;
 /// `text` stores the owning form control's node handle as decimal; each
 /// attribute getter re-reads the host's live validation flags.
 pub(crate) const KIND_DOM_VALIDITY_STATE: u8 = 80;
+/// Host-backed `XSLTProcessor` (WHATWG DOM §9.1). `text` stores the imported
+/// stylesheet node handle as decimal, `iter_done` records whether a stylesheet
+/// is imported, `target` owns the hidden parameter Map, and `keys` holds the
+/// parameter `(namespace, localName)` pairs in insertion order.
+pub(crate) const KIND_DOM_XSLT_PROCESSOR: u8 = 81;
 
 /// FNV-1a 64-bit offset basis for [`JsCell::layout_id`].
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;

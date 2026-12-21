@@ -208,6 +208,7 @@ dependencies = [
  "ae-storage",
  "ae-url",
  "ae-wasm",
+ "ae-xslt",
  "fixed_decimal",
  "icu_calendar",
  "icu_casemap",

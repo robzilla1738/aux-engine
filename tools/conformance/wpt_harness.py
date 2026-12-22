@@ -9,7 +9,7 @@ The harness:
    (including `.any.js` global variants and HTTPS/worker/module variants) with
    `wpt_inventory.py`, without editing `wpt-exclusions.toml`.
 2. Runs the available Aux in-process runners for the test shapes they really
-   support: `wpt_dom_runner` (testharness HTML and window `.any.js`),
+   support: `wpt_dom_runner` (testharness HTML, window `.any.js`, and `.window.js`),
    `wpt_idlharness_runner` (window `.idlharness.*.js`), `wpt_wasm_runner`
    (`wasm/jsapi` window `.any.js`), `wpt_reftest_runner` (reftests) and the
    `ae-shell-headless` crashtest adapter.
@@ -73,7 +73,6 @@ STATIC_LIMITATIONS = {
     "shadowrealm-runtime": "no ShadowRealm test runner",
     "module-script-runner": "in-process HTML runner skips type=module scripts",
     "jsshell-runner": "no jsshell Test262 runner",
-    "window-js-runner": "DOM runner executes .html and .any.js, not .window.js",
     "extension-runner": "no WebExtension test runner",
     "https-server": "offline in-process runners do not serve HTTPS/wptserve",
     "wptserve-substitution": "offline runners do not implement .sub server substitution",
@@ -620,7 +619,9 @@ def plan_item(
         if info["kind"] == "window-js":
             if _is_idlharness_source(info["filename"]):
                 return run("idlharness")
-            return unrun(_static_reason("window-js-runner"))
+            # The DOM runner executes `.window.js` files as window-scope
+            # testharness scripts, the only scope a window test has.
+            return run("dom")
         if info["kind"] not in ("window", "markup"):
             return unrun("unsupported-variant")
         if info["has_variant"]:

@@ -22,8 +22,8 @@ evidence = ["Miri/fd validation check", "cross-process integration test", "shm p
 [[crate]]
 name = "ae-sandbox"
 tier = 1
-max_unsafe_blocks = 10
-justification = "Applies OS kernel sandbox syscalls (per-role macOS Seatbelt `sandbox_init`, Linux `prctl(PR_SET_NO_NEW_PRIVS)`), POSIX `pre_exec` fd `dup2`/`fcntl`, and active self-test probes (`fork`, macOS `bootstrap_look_up`, and `shm_open`)."
+max_unsafe_blocks = 12
+justification = "Applies OS kernel sandbox syscalls (per-role macOS Seatbelt `sandbox_init`, Linux `prctl(PR_SET_NO_NEW_PRIVS)`), POSIX `pre_exec` fd `dup2`/`fcntl`, and active self-test probes (`fork`, macOS `ptrace`, `mmap` JIT-denial probe for Decoder, `bootstrap_look_up`, and `shm_open`). Scoped +2 macOS probes approved in HOST-04."
 evidence = ["Seatbelt deny-by-default integration test", "compile-time Seatbelt profile policy check", "runtime self-test", "verifier audit"]
 
 [[crate]]

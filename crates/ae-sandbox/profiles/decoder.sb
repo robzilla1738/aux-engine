@@ -1,6 +1,7 @@
-; Deny-by-default Seatbelt profile for decoder child processes.
-; Permits sysctl-read only; filesystem, network, process exec, POSIX shared
-; memory, and Mach service lookup stay denied.
+; Deny-by-default Seatbelt profile for decoder child processes (SPEC §4, roadmap §4.6).
+; Permits sysctl-read only; filesystem, network, process exec/fork, POSIX shared
+; memory, Mach service lookup, and dynamic code generation (JIT) stay denied.
 (version 1)
 (deny default)
 (allow sysctl-read)
+(deny dynamic-code-generation)

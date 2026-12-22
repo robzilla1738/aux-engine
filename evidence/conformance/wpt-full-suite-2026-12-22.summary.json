@@ -1,0 +1,2797 @@
+{
+  "by_type": {
+    "aamtest": {
+      "unmeasured": 301
+    },
+    "crashtest": {
+      "fail": 123,
+      "pass": 1912,
+      "unmeasured": 168
+    },
+    "manual": {
+      "unmeasured": 3047
+    },
+    "print-reftest": {
+      "unmeasured": 460
+    },
+    "reftest": {
+      "error": 3568,
+      "fail": 11831,
+      "pass": 13083,
+      "unmeasured": 1448
+    },
+    "test262": {
+      "unmeasured": 53891
+    },
+    "testharness": {
+      "fail": 20207,
+      "pass": 4239,
+      "unmeasured": 16580
+    },
+    "visual": {
+      "unmeasured": 2714
+    },
+    "wdspec": {
+      "unmeasured": 703
+    }
+  },
+  "corpus": {
+    "classifier": "wpt-manifest",
+    "denominator": {
+      "classification_errors": [],
+      "classifier": "wpt-manifest",
+      "corpus_revision": "791182be1d23ddd7e5d05b14d07fd53fe6c76c7f",
+      "corpus_root": ".corpora/wpt",
+      "exclusion_notes": [
+        {
+          "directory": "attribution-reporting",
+          "reason": "Vendor-specific ad-tech proposal outside standard web platform."
+        },
+        {
+          "directory": "fledge",
+          "reason": "Vendor-specific Protected Audience ad-tech proposal outside standard web platform."
+        },
+        {
+          "directory": "topics",
+          "reason": "Vendor-specific ad-tech proposal outside standard web platform."
+        },
+        {
+          "directory": "websql",
+          "reason": "Deprecated and removed from all modern web standards."
+        }
+      ],
+      "exclusions": {
+        "excluded_by_type": {},
+        "excluded_directories": [
+          "attribution-reporting",
+          "fledge",
+          "topics",
+          "websql"
+        ],
+        "excluded_items": 0,
+        "manifest_sha256": "2c1c9f9acf72a178ee57df9da9e416d88fe154cdef8f2bb8073d2889a34677a9"
+      },
+      "included": {
+        "by_type": {
+          "aamtest": 301,
+          "crashtest": 2203,
+          "manual": 3047,
+          "print-reftest": 460,
+          "reftest": 29930,
+          "test262": 53891,
+          "testharness": 41026,
+          "visual": 2714,
+          "wdspec": 703
+        },
+        "directories": [
+          "FileAPI",
+          "IndexedDB",
+          "WebCryptoAPI",
+          "accelerometer",
+          "accessibility",
+          "accname",
+          "acid",
+          "ai",
+          "ambient-light",
+          "animation-worklet",
+          "annotation-model",
+          "annotation-protocol",
+          "annotation-vocab",
+          "apng",
+          "appmanifest",
+          "aria",
+          "audio-output",
+          "audio-session",
+          "autoplay-policy-detection",
+          "avif",
+          "background-fetch",
+          "background-sync",
+          "badging",
+          "battery-status",
+          "beacon",
+          "bluetooth",
+          "captured-mouse-events",
+          "clear-site-data",
+          "client-hints",
+          "clipboard-apis",
+          "close-watcher",
+          "compat",
+          "compression",
+          "compute-pressure",
+          "connection-allowlist",
+          "console",
+          "contacts",
+          "container-timing",
+          "content-dpr",
+          "content-index",
+          "content-security-policy",
+          "contenteditable",
+          "cookies",
+          "cookiestore",
+          "core-aam",
+          "cors",
+          "cpu-performance",
+          "credential-management",
+          "css",
+          "cssom",
+          "custom-elements",
+          "delegated-ink",
+          "density-size-correction",
+          "deprecation-reporting",
+          "device-bound-session-credentials",
+          "device-memory",
+          "device-posture",
+          "digital-credentials",
+          "direct-sockets",
+          "document-picture-in-picture",
+          "document-policy",
+          "dom",
+          "domparsing",
+          "domxpath",
+          "dpub-aam",
+          "dpub-aria",
+          "ecmascript",
+          "editing",
+          "element-timing",
+          "encoding",
+          "encoding-detection",
+          "encrypted-media",
+          "entries-api",
+          "event-timing",
+          "eventsource",
+          "eyedropper",
+          "fedcm",
+          "fenced-frame",
+          "fetch",
+          "file-system-access",
+          "focus",
+          "font-access",
+          "forced-colors-mode",
+          "fs",
+          "fullscreen",
+          "gamepad",
+          "generic-sensor",
+          "geolocation",
+          "geolocation-sensor",
+          "gif",
+          "gpc",
+          "graphics-aam",
+          "graphics-aria",
+          "gyroscope",
+          "hr-time",
+          "hsts",
+          "html",
+          "html-aam",
+          "html-longdesc",
+          "html-media-capture",
+          "html-ruby-extensions",
+          "https-upgrades",
+          "idle-detection",
+          "imagebitmap-renderingcontext",
+          "import-maps",
+          "inert",
+          "infrastructure",
+          "input-device-capabilities",
+          "input-events",
+          "installedapp",
+          "intersection-observer",
+          "intervention-reporting",
+          "is-input-pending",
+          "jpegxl",
+          "js",
+          "js-self-profiling",
+          "keyboard-lock",
+          "keyboard-map",
+          "largest-contentful-paint",
+          "layout-instability",
+          "loading",
+          "long-animation-frame",
+          "longtask-timing",
+          "magnetometer",
+          "managed",
+          "mathml",
+          "mathml-aam",
+          "measure-memory",
+          "media-capabilities",
+          "media-playback-quality",
+          "media-source",
+          "mediacapture-extensions",
+          "mediacapture-fromelement",
+          "mediacapture-handle",
+          "mediacapture-image",
+          "mediacapture-insertable-streams",
+          "mediacapture-record",
+          "mediacapture-region",
+          "mediacapture-streams",
+          "mediasession",
+          "merchant-validation",
+          "mimesniff",
+          "mixed-content",
+          "mst-content-hint",
+          "nav-tracking-mitigations",
+          "navigation-api",
+          "navigation-timing",
+          "netinfo",
+          "network-error-logging",
+          "notifications",
+          "old-tests",
+          "orientation-event",
+          "orientation-sensor",
+          "page-lifecycle",
+          "page-visibility",
+          "paint-timing",
+          "payment-method-basic-card",
+          "payment-method-id",
+          "payment-method-manifest",
+          "payment-request",
+          "performance-timeline",
+          "periodic-background-sync",
+          "permissions",
+          "permissions-policy",
+          "permissions-request",
+          "permissions-revoke",
+          "picture-in-picture",
+          "png",
+          "pointerevents",
+          "pointerlock",
+          "preload",
+          "presentation-api",
+          "print",
+          "private-click-measurement",
+          "proximity",
+          "push-api",
+          "quirks",
+          "referrer-policy",
+          "remote-playback",
+          "reporting",
+          "requestidlecallback",
+          "resize-observer",
+          "resource-timing",
+          "sanitizer-api",
+          "savedata",
+          "scheduler",
+          "screen-capture",
+          "screen-details",
+          "screen-orientation",
+          "screen-wake-lock",
+          "scroll-animations",
+          "scroll-performance-timing",
+          "scroll-to-text-fragment",
+          "secure-contexts",
+          "secure-payment-confirmation",
+          "selection",
+          "serial",
+          "server-timing",
+          "service-workers",
+          "shadow-dom",
+          "shape-detection",
+          "signed-exchange",
+          "soft-navigation-heuristics",
+          "speculation-rules",
+          "speech-api",
+          "storage",
+          "storage-access-api",
+          "streams",
+          "subapps",
+          "subresource-integrity",
+          "svg",
+          "svg-aam",
+          "third_party",
+          "timing-entrytypes-registry",
+          "touch-events",
+          "trust-tokens",
+          "trusted-types",
+          "ua-client-hints",
+          "uievents",
+          "upgrade-insecure-requests",
+          "url",
+          "urlpattern",
+          "user-timing",
+          "vibration",
+          "video-rvfc",
+          "viewport",
+          "viewport-segments",
+          "virtual-keyboard",
+          "visual-viewport",
+          "wai-aria",
+          "wasm",
+          "web-animations",
+          "web-based-payment-handler",
+          "web-bundle",
+          "web-extensions",
+          "web-install",
+          "web-locks",
+          "web-monetization",
+          "web-nfc",
+          "web-otp",
+          "web-share",
+          "webaudio",
+          "webauthn",
+          "webcodecs",
+          "webdriver",
+          "webgl",
+          "webhid",
+          "webidl",
+          "webmcp",
+          "webmessaging",
+          "webmidi",
+          "webnn",
+          "webrtc",
+          "webrtc-encoded-transform",
+          "webrtc-extensions",
+          "webrtc-ice",
+          "webrtc-identity",
+          "webrtc-priority",
+          "webrtc-stats",
+          "webrtc-svc",
+          "websockets",
+          "webstorage",
+          "webtransport",
+          "webusb",
+          "webvtt",
+          "webxr",
+          "window-management",
+          "workers",
+          "worklets",
+          "x-frame-options",
+          "xhr",
+          "xml"
+        ],
+        "test_items": 134275
+      },
+      "items_digest": "9d756a506c9287c57c8b61d71e6f1d2dc9a9bd9ea1ca2ed746c484c828700a95",
+      "missing_exclusion_directories": [
+        "attribution-reporting",
+        "fledge",
+        "topics",
+        "websql"
+      ],
+      "per_directory": {
+        "FileAPI": {
+          "excluded": false,
+          "total": 128,
+          "types": {
+            "crashtest": 2,
+            "manual": 12,
+            "reftest": 1,
+            "testharness": 113
+          }
+        },
+        "IndexedDB": {
+          "excluded": false,
+          "total": 820,
+          "types": {
+            "testharness": 820
+          }
+        },
+        "WebCryptoAPI": {
+          "excluded": false,
+          "total": 340,
+          "types": {
+            "testharness": 340
+          }
+        },
+        "accelerometer": {
+          "excluded": false,
+          "total": 13,
+          "types": {
+            "manual": 1,
+            "testharness": 12
+          }
+        },
+        "accessibility": {
+          "excluded": false,
+          "total": 60,
+          "types": {
+            "crashtest": 59,
+            "testharness": 1
+          }
+        },
+        "accname": {
+          "excluded": false,
+          "total": 181,
+          "types": {
+            "manual": 159,
+            "testharness": 22
+          }
+        },
+        "acid": {
+          "excluded": false,
+          "total": 3,
+          "types": {
+            "reftest": 2,
+            "testharness": 1
+          }
+        },
+        "ai": {
+          "excluded": false,
+          "total": 200,
+          "types": {
+            "crashtest": 1,
+            "testharness": 199
+          }
+        },
+        "ambient-light": {
+          "excluded": false,
+          "total": 10,
+          "types": {
+            "testharness": 10
+          }
+        },
+        "animation-worklet": {
+          "excluded": false,
+          "total": 39,
+          "types": {
+            "reftest": 15,
+            "testharness": 24
+          }
+        },
+        "annotation-model": {
+          "excluded": false,
+          "total": 7,
+          "types": {
+            "manual": 7
+          }
+        },
+        "annotation-protocol": {
+          "excluded": false,
+          "total": 1,
+          "types": {
+            "manual": 1
+          }
+        },
+        "annotation-vocab": {
+          "excluded": false,
+          "total": 6,
+          "types": {
+            "manual": 6
+          }
+        },
+        "apng": {
+          "excluded": false,
+          "total": 2,
+          "types": {
+            "reftest": 1,
+            "testharness": 1
+          }
+        },
+        "appmanifest": {
+          "excluded": false,
+          "total": 60,
+          "types": {
+            "manual": 60
+          }
+        },
+        "aria": {
+          "excluded": false,
+          "total": 2,
+          "types": {
+            "aamtest": 2
+          }
+        },
+        "audio-output": {
+          "excluded": false,
+          "total": 11,
+          "types": {
+            "manual": 1,
+            "testharness": 10
+          }
+        },
+        "audio-session": {
+          "excluded": false,
+          "total": 3,
+          "types": {
+            "testharness": 3
+          }
+        },
+        "autoplay-policy-detection": {
+          "excluded": false,
+          "total": 3,
+          "types": {
+            "testharness": 3
+          }
+        },
+        "avif": {
+          "excluded": false,
+          "total": 2,
+          "types": {
+            "reftest": 2
+          }
+        },
+        "background-fetch": {
+          "excluded": false,
+          "total": 16,
+          "types": {
+            "testharness": 16
+          }
+        },
+        "background-sync": {
+          "excluded": false,
+          "total": 3,
+          "types": {
+            "crashtest": 1,
+            "testharness": 2
+          }
+        },
+        "badging": {
+          "excluded": false,
+          "total": 8,
+          "types": {
+            "testharness": 8
+          }
+        },
+        "battery-status": {
+          "excluded": false,
+          "total": 22,
+          "types": {
+            "manual": 5,
+            "testharness": 17
+          }
+        },
+        "beacon": {
+          "excluded": false,
+          "total": 17,
+          "types": {
+            "testharness": 17
+          }
+        },
+        "bluetooth": {
+          "excluded": false,
+          "total": 158,
+          "types": {
+            "testharness": 158
+          }
+        },
+        "captured-mouse-events": {
+          "excluded": false,
+          "total": 5,
+          "types": {
+            "manual": 1,
+            "testharness": 4
+          }
+        },
+        "clear-site-data": {
+          "excluded": false,
+          "total": 15,
+          "types": {
+            "testharness": 15
+          }
+        },
+        "client-hints": {
+          "excluded": false,
+          "total": 132,
+          "types": {
+            "testharness": 132
+          }
+        },
+        "clipboard-apis": {
+          "excluded": false,
+          "total": 65,
+          "types": {
+            "manual": 3,
+            "testharness": 62
+          }
+        },
+        "close-watcher": {
+          "excluded": false,
+          "total": 70,
+          "types": {
+            "testharness": 70
+          }
+        },
+        "compat": {
+          "excluded": false,
+          "total": 48,
+          "types": {
+            "reftest": 34,
+            "testharness": 14
+          }
+        },
+        "compression": {
+          "excluded": false,
+          "total": 78,
+          "types": {
+            "testharness": 78
+          }
+        },
+        "compute-pressure": {
+          "excluded": false,
+          "total": 45,
+          "types": {
+            "testharness": 45
+          }
+        },
+        "connection-allowlist": {
+          "excluded": false,
+          "total": 91,
+          "types": {
+            "testharness": 91
+          }
+        },
+        "console": {
+          "excluded": false,
+          "total": 20,
+          "types": {
+            "manual": 1,
+            "testharness": 19
+          }
+        },
+        "contacts": {
+          "excluded": false,
+          "total": 1,
+          "types": {
+            "testharness": 1
+          }
+        },
+        "container-timing": {
+          "excluded": false,
+          "total": 51,
+          "types": {
+            "testharness": 51
+          }
+        },
+        "content-dpr": {
+          "excluded": false,
+          "total": 6,
+          "types": {
+            "reftest": 5,
+            "testharness": 1
+          }
+        },
+        "content-index": {
+          "excluded": false,
+          "total": 5,
+          "types": {
+            "testharness": 5
+          }
+        },
+        "content-security-policy": {
+          "excluded": false,
+          "total": 980,
+          "types": {
+            "reftest": 8,
+            "testharness": 972
+          }
+        },
+        "contenteditable": {
+          "excluded": false,
+          "total": 6,
+          "types": {
+            "crashtest": 1,
+            "reftest": 1,
+            "testharness": 4
+          }
+        },
+        "cookies": {
+          "excluded": false,
+          "total": 89,
+          "types": {
+            "testharness": 89
+          }
+        },
+        "cookiestore": {
+          "excluded": false,
+          "total": 76,
+          "types": {
+            "testharness": 76
+          }
+        },
+        "core-aam": {
+          "excluded": false,
+          "total": 361,
+          "types": {
+            "aamtest": 182,
+            "manual": 178,
+            "testharness": 1
+          }
+        },
+        "cors": {
+          "excluded": false,
+          "total": 27,
+          "types": {
+            "testharness": 27
+          }
+        },
+        "cpu-performance": {
+          "excluded": false,
+          "total": 1,
+          "types": {
+            "testharness": 1
+          }
+        },
+        "credential-management": {
+          "excluded": false,
+          "total": 16,
+          "types": {
+            "testharness": 16
+          }
+        },
+        "css": {
+          "excluded": false,
+          "total": 40494,
+          "types": {
+            "crashtest": 1265,
+            "manual": 1150,
+            "print-reftest": 420,
+            "reftest": 26539,
+            "testharness": 8410,
+            "visual": 2710
+          }
+        },
+        "cssom": {
+          "excluded": false,
+          "total": 2,
+          "types": {
+            "crashtest": 2
+          }
+        },
+        "custom-elements": {
+          "excluded": false,
+          "total": 235,
+          "types": {
+            "crashtest": 9,
+            "print-reftest": 2,
+            "reftest": 2,
+            "testharness": 222
+          }
+        },
+        "delegated-ink": {
+          "excluded": false,
+          "total": 5,
+          "types": {
+            "testharness": 5
+          }
+        },
+        "density-size-correction": {
+          "excluded": false,
+          "total": 22,
+          "types": {
+            "reftest": 20,
+            "testharness": 2
+          }
+        },
+        "deprecation-reporting": {
+          "excluded": false,
+          "total": 2,
+          "types": {
+            "testharness": 2
+          }
+        },
+        "device-bound-session-credentials": {
+          "excluded": false,
+          "total": 34,
+          "types": {
+            "testharness": 34
+          }
+        },
+        "device-memory": {
+          "excluded": false,
+          "total": 4,
+          "types": {
+            "testharness": 4
+          }
+        },
+        "device-posture": {
+          "excluded": false,
+          "total": 5,
+          "types": {
+            "testharness": 5
+          }
+        },
+        "digital-credentials": {
+          "excluded": false,
+          "total": 35,
+          "types": {
+            "testharness": 35
+          }
+        },
+        "direct-sockets": {
+          "excluded": false,
+          "total": 5,
+          "types": {
+            "testharness": 5
+          }
+        },
+        "document-picture-in-picture": {
+          "excluded": false,
+          "total": 24,
+          "types": {
+            "manual": 2,
+            "testharness": 22
+          }
+        },
+        "document-policy": {
+          "excluded": false,
+          "total": 10,
+          "types": {
+            "testharness": 10
+          }
+        },
+        "dom": {
+          "excluded": false,
+          "total": 871,
+          "types": {
+            "crashtest": 49,
+            "reftest": 5,
+            "testharness": 817
+          }
+        },
+        "domparsing": {
+          "excluded": false,
+          "total": 101,
+          "types": {
+            "crashtest": 3,
+            "testharness": 98
+          }
+        },
+        "domxpath": {
+          "excluded": false,
+          "total": 37,
+          "types": {
+            "crashtest": 2,
+            "testharness": 35
+          }
+        },
+        "dpub-aam": {
+          "excluded": false,
+          "total": 40,
+          "types": {
+            "manual": 39,
+            "testharness": 1
+          }
+        },
+        "dpub-aria": {
+          "excluded": false,
+          "total": 1,
+          "types": {
+            "manual": 1
+          }
+        },
+        "ecmascript": {
+          "excluded": false,
+          "total": 2,
+          "types": {
+            "testharness": 2
+          }
+        },
+        "editing": {
+          "excluded": false,
+          "total": 904,
+          "types": {
+            "crashtest": 157,
+            "manual": 9,
+            "reftest": 2,
+            "testharness": 736
+          }
+        },
+        "element-timing": {
+          "excluded": false,
+          "total": 53,
+          "types": {
+            "testharness": 53
+          }
+        },
+        "encoding": {
+          "excluded": false,
+          "total": 1349,
+          "types": {
+            "crashtest": 2,
+            "reftest": 4,
+            "testharness": 1343
+          }
+        },
+        "encoding-detection": {
+          "excluded": false,
+          "total": 75,
+          "types": {
+            "testharness": 75
+          }
+        },
+        "encrypted-media": {
+          "excluded": false,
+          "total": 100,
+          "types": {
+            "testharness": 100
+          }
+        },
+        "entries-api": {
+          "excluded": false,
+          "total": 21,
+          "types": {
+            "manual": 15,
+            "testharness": 6
+          }
+        },
+        "event-timing": {
+          "excluded": false,
+          "total": 78,
+          "types": {
+            "manual": 1,
+            "testharness": 77
+          }
+        },
+        "eventsource": {
+          "excluded": false,
+          "total": 109,
+          "types": {
+            "testharness": 109
+          }
+        },
+        "eyedropper": {
+          "excluded": false,
+          "total": 2,
+          "types": {
+            "testharness": 2
+          }
+        },
+        "fedcm": {
+          "excluded": false,
+          "total": 82,
+          "types": {
+            "testharness": 82
+          }
+        },
+        "fenced-frame": {
+          "excluded": false,
+          "total": 9,
+          "types": {
+            "testharness": 9
+          }
+        },
+        "fetch": {
+          "excluded": false,
+          "total": 969,
+          "types": {
+            "crashtest": 4,
+            "reftest": 11,
+            "testharness": 954
+          }
+        },
+        "file-system-access": {
+          "excluded": false,
+          "total": 39,
+          "types": {
+            "manual": 29,
+            "testharness": 10
+          }
+        },
+        "focus": {
+          "excluded": false,
+          "total": 43,
+          "types": {
+            "crashtest": 2,
+            "reftest": 2,
+            "testharness": 39
+          }
+        },
+        "font-access": {
+          "excluded": false,
+          "total": 12,
+          "types": {
+            "testharness": 12
+          }
+        },
+        "forced-colors-mode": {
+          "excluded": false,
+          "total": 64,
+          "types": {
+            "reftest": 49,
+            "testharness": 15
+          }
+        },
+        "fs": {
+          "excluded": false,
+          "total": 103,
+          "types": {
+            "testharness": 103
+          }
+        },
+        "fullscreen": {
+          "excluded": false,
+          "total": 103,
+          "types": {
+            "crashtest": 6,
+            "reftest": 6,
+            "testharness": 91
+          }
+        },
+        "gamepad": {
+          "excluded": false,
+          "total": 13,
+          "types": {
+            "manual": 7,
+            "testharness": 6
+          }
+        },
+        "generic-sensor": {
+          "excluded": false,
+          "total": 3,
+          "types": {
+            "testharness": 3
+          }
+        },
+        "geolocation": {
+          "excluded": false,
+          "total": 24,
+          "types": {
+            "testharness": 24
+          }
+        },
+        "geolocation-sensor": {
+          "excluded": false,
+          "total": 1,
+          "types": {
+            "testharness": 1
+          }
+        },
+        "gif": {
+          "excluded": false,
+          "total": 1,
+          "types": {
+            "reftest": 1
+          }
+        },
+        "gpc": {
+          "excluded": false,
+          "total": 7,
+          "types": {
+            "testharness": 7
+          }
+        },
+        "graphics-aam": {
+          "excluded": false,
+          "total": 6,
+          "types": {
+            "manual": 6
+          }
+        },
+        "graphics-aria": {
+          "excluded": false,
+          "total": 1,
+          "types": {
+            "testharness": 1
+          }
+        },
+        "gyroscope": {
+          "excluded": false,
+          "total": 10,
+          "types": {
+            "testharness": 10
+          }
+        },
+        "hr-time": {
+          "excluded": false,
+          "total": 23,
+          "types": {
+            "manual": 1,
+            "testharness": 22
+          }
+        },
+        "hsts": {
+          "excluded": false,
+          "total": 1,
+          "types": {
+            "testharness": 1
+          }
+        },
+        "html": {
+          "excluded": false,
+          "total": 11437,
+          "types": {
+            "crashtest": 220,
+            "manual": 358,
+            "print-reftest": 17,
+            "reftest": 1559,
+            "testharness": 9283
+          }
+        },
+        "html-aam": {
+          "excluded": false,
+          "total": 150,
+          "types": {
+            "aamtest": 113,
+            "testharness": 37
+          }
+        },
+        "html-longdesc": {
+          "excluded": false,
+          "total": 23,
+          "types": {
+            "manual": 23
+          }
+        },
+        "html-media-capture": {
+          "excluded": false,
+          "total": 15,
+          "types": {
+            "manual": 13,
+            "testharness": 2
+          }
+        },
+        "html-ruby-extensions": {
+          "excluded": false,
+          "total": 84,
+          "types": {
+            "reftest": 84
+          }
+        },
+        "https-upgrades": {
+          "excluded": false,
+          "total": 6,
+          "types": {
+            "testharness": 6
+          }
+        },
+        "idle-detection": {
+          "excluded": false,
+          "total": 12,
+          "types": {
+            "testharness": 12
+          }
+        },
+        "imagebitmap-renderingcontext": {
+          "excluded": false,
+          "total": 14,
+          "types": {
+            "testharness": 14
+          }
+        },
+        "import-maps": {
+          "excluded": false,
+          "total": 59,
+          "types": {
+            "testharness": 59
+          }
+        },
+        "inert": {
+          "excluded": false,
+          "total": 29,
+          "types": {
+            "testharness": 29
+          }
+        },
+        "infrastructure": {
+          "excluded": false,
+          "total": 220,
+          "types": {
+            "crashtest": 4,
+            "print-reftest": 8,
+            "reftest": 53,
+            "test262": 20,
+            "testharness": 134,
+            "wdspec": 1
+          }
+        },
+        "input-device-capabilities": {
+          "excluded": false,
+          "total": 3,
+          "types": {
+            "testharness": 3
+          }
+        },
+        "input-events": {
+          "excluded": false,
+          "total": 35,
+          "types": {
+            "crashtest": 1,
+            "testharness": 34
+          }
+        },
+        "installedapp": {
+          "excluded": false,
+          "total": 2,
+          "types": {
+            "testharness": 2
+          }
+        },
+        "intersection-observer": {
+          "excluded": false,
+          "total": 168,
+          "types": {
+            "crashtest": 3,
+            "reftest": 1,
+            "testharness": 164
+          }
+        },
+        "intervention-reporting": {
+          "excluded": false,
+          "total": 2,
+          "types": {
+            "testharness": 2
+          }
+        },
+        "is-input-pending": {
+          "excluded": false,
+          "total": 12,
+          "types": {
+            "testharness": 12
+          }
+        },
+        "jpegxl": {
+          "excluded": false,
+          "total": 68,
+          "types": {
+            "crashtest": 2,
+            "reftest": 51,
+            "testharness": 12,
+            "visual": 3
+          }
+        },
+        "js": {
+          "excluded": false,
+          "total": 35,
+          "types": {
+            "testharness": 35
+          }
+        },
+        "js-self-profiling": {
+          "excluded": false,
+          "total": 28,
+          "types": {
+            "testharness": 28
+          }
+        },
+        "keyboard-lock": {
+          "excluded": false,
+          "total": 7,
+          "types": {
+            "testharness": 7
+          }
+        },
+        "keyboard-map": {
+          "excluded": false,
+          "total": 8,
+          "types": {
+            "testharness": 8
+          }
+        },
+        "largest-contentful-paint": {
+          "excluded": false,
+          "total": 75,
+          "types": {
+            "testharness": 75
+          }
+        },
+        "layout-instability": {
+          "excluded": false,
+          "total": 83,
+          "types": {
+            "testharness": 83
+          }
+        },
+        "loading": {
+          "excluded": false,
+          "total": 53,
+          "types": {
+            "testharness": 53
+          }
+        },
+        "long-animation-frame": {
+          "excluded": false,
+          "total": 55,
+          "types": {
+            "testharness": 55
+          }
+        },
+        "longtask-timing": {
+          "excluded": false,
+          "total": 22,
+          "types": {
+            "testharness": 22
+          }
+        },
+        "magnetometer": {
+          "excluded": false,
+          "total": 10,
+          "types": {
+            "testharness": 10
+          }
+        },
+        "managed": {
+          "excluded": false,
+          "total": 2,
+          "types": {
+            "testharness": 2
+          }
+        },
+        "mathml": {
+          "excluded": false,
+          "total": 635,
+          "types": {
+            "crashtest": 126,
+            "reftest": 285,
+            "testharness": 224
+          }
+        },
+        "mathml-aam": {
+          "excluded": false,
+          "total": 4,
+          "types": {
+            "aamtest": 4
+          }
+        },
+        "measure-memory": {
+          "excluded": false,
+          "total": 16,
+          "types": {
+            "testharness": 16
+          }
+        },
+        "media-capabilities": {
+          "excluded": false,
+          "total": 12,
+          "types": {
+            "testharness": 12
+          }
+        },
+        "media-playback-quality": {
+          "excluded": false,
+          "total": 1,
+          "types": {
+            "testharness": 1
+          }
+        },
+        "media-source": {
+          "excluded": false,
+          "total": 99,
+          "types": {
+            "reftest": 1,
+            "testharness": 98
+          }
+        },
+        "mediacapture-extensions": {
+          "excluded": false,
+          "total": 13,
+          "types": {
+            "testharness": 13
+          }
+        },
+        "mediacapture-fromelement": {
+          "excluded": false,
+          "total": 12,
+          "types": {
+            "testharness": 12
+          }
+        },
+        "mediacapture-handle": {
+          "excluded": false,
+          "total": 1,
+          "types": {
+            "testharness": 1
+          }
+        },
+        "mediacapture-image": {
+          "excluded": false,
+          "total": 24,
+          "types": {
+            "crashtest": 1,
+            "testharness": 23
+          }
+        },
+        "mediacapture-insertable-streams": {
+          "excluded": false,
+          "total": 20,
+          "types": {
+            "testharness": 20
+          }
+        },
+        "mediacapture-record": {
+          "excluded": false,
+          "total": 120,
+          "types": {
+            "testharness": 120
+          }
+        },
+        "mediacapture-region": {
+          "excluded": false,
+          "total": 1,
+          "types": {
+            "testharness": 1
+          }
+        },
+        "mediacapture-streams": {
+          "excluded": false,
+          "total": 62,
+          "types": {
+            "crashtest": 1,
+            "manual": 1,
+            "testharness": 60
+          }
+        },
+        "mediasession": {
+          "excluded": false,
+          "total": 9,
+          "types": {
+            "testharness": 9
+          }
+        },
+        "merchant-validation": {
+          "excluded": false,
+          "total": 4,
+          "types": {
+            "testharness": 4
+          }
+        },
+        "mimesniff": {
+          "excluded": false,
+          "total": 7,
+          "types": {
+            "testharness": 7
+          }
+        },
+        "mixed-content": {
+          "excluded": false,
+          "total": 389,
+          "types": {
+            "testharness": 389
+          }
+        },
+        "mst-content-hint": {
+          "excluded": false,
+          "total": 4,
+          "types": {
+            "testharness": 4
+          }
+        },
+        "nav-tracking-mitigations": {
+          "excluded": false,
+          "total": 2,
+          "types": {
+            "testharness": 2
+          }
+        },
+        "navigation-api": {
+          "excluded": false,
+          "total": 538,
+          "types": {
+            "crashtest": 3,
+            "manual": 1,
+            "testharness": 534
+          }
+        },
+        "navigation-timing": {
+          "excluded": false,
+          "total": 62,
+          "types": {
+            "testharness": 62
+          }
+        },
+        "netinfo": {
+          "excluded": false,
+          "total": 3,
+          "types": {
+            "testharness": 3
+          }
+        },
+        "network-error-logging": {
+          "excluded": false,
+          "total": 12,
+          "types": {
+            "testharness": 12
+          }
+        },
+        "notifications": {
+          "excluded": false,
+          "total": 42,
+          "types": {
+            "crashtest": 2,
+            "manual": 11,
+            "testharness": 29
+          }
+        },
+        "old-tests": {
+          "excluded": false,
+          "total": 15,
+          "types": {
+            "testharness": 15
+          }
+        },
+        "orientation-event": {
+          "excluded": false,
+          "total": 39,
+          "types": {
+            "manual": 10,
+            "testharness": 29
+          }
+        },
+        "orientation-sensor": {
+          "excluded": false,
+          "total": 16,
+          "types": {
+            "testharness": 16
+          }
+        },
+        "page-lifecycle": {
+          "excluded": false,
+          "total": 6,
+          "types": {
+            "reftest": 1,
+            "testharness": 5
+          }
+        },
+        "page-visibility": {
+          "excluded": false,
+          "total": 13,
+          "types": {
+            "manual": 2,
+            "testharness": 11
+          }
+        },
+        "paint-timing": {
+          "excluded": false,
+          "total": 59,
+          "types": {
+            "testharness": 59
+          }
+        },
+        "payment-method-basic-card": {
+          "excluded": false,
+          "total": 6,
+          "types": {
+            "manual": 2,
+            "testharness": 4
+          }
+        },
+        "payment-method-id": {
+          "excluded": false,
+          "total": 1,
+          "types": {
+            "testharness": 1
+          }
+        },
+        "payment-method-manifest": {
+          "excluded": false,
+          "total": 11,
+          "types": {
+            "testharness": 11
+          }
+        },
+        "payment-request": {
+          "excluded": false,
+          "total": 68,
+          "types": {
+            "manual": 35,
+            "testharness": 33
+          }
+        },
+        "performance-timeline": {
+          "excluded": false,
+          "total": 76,
+          "types": {
+            "testharness": 76
+          }
+        },
+        "periodic-background-sync": {
+          "excluded": false,
+          "total": 3,
+          "types": {
+            "testharness": 3
+          }
+        },
+        "permissions": {
+          "excluded": false,
+          "total": 19,
+          "types": {
+            "testharness": 19
+          }
+        },
+        "permissions-policy": {
+          "excluded": false,
+          "total": 131,
+          "types": {
+            "manual": 5,
+            "reftest": 1,
+            "testharness": 125
+          }
+        },
+        "permissions-request": {
+          "excluded": false,
+          "total": 2,
+          "types": {
+            "testharness": 2
+          }
+        },
+        "permissions-revoke": {
+          "excluded": false,
+          "total": 2,
+          "types": {
+            "testharness": 2
+          }
+        },
+        "picture-in-picture": {
+          "excluded": false,
+          "total": 18,
+          "types": {
+            "testharness": 18
+          }
+        },
+        "png": {
+          "excluded": false,
+          "total": 73,
+          "types": {
+            "manual": 8,
+            "reftest": 61,
+            "testharness": 4
+          }
+        },
+        "pointerevents": {
+          "excluded": false,
+          "total": 271,
+          "types": {
+            "crashtest": 1,
+            "manual": 8,
+            "testharness": 262
+          }
+        },
+        "pointerlock": {
+          "excluded": false,
+          "total": 27,
+          "types": {
+            "manual": 7,
+            "testharness": 20
+          }
+        },
+        "preload": {
+          "excluded": false,
+          "total": 90,
+          "types": {
+            "crashtest": 1,
+            "reftest": 1,
+            "testharness": 88
+          }
+        },
+        "presentation-api": {
+          "excluded": false,
+          "total": 37,
+          "types": {
+            "manual": 24,
+            "testharness": 13
+          }
+        },
+        "print": {
+          "excluded": false,
+          "total": 1,
+          "types": {
+            "crashtest": 1
+          }
+        },
+        "private-click-measurement": {
+          "excluded": false,
+          "total": 1,
+          "types": {
+            "testharness": 1
+          }
+        },
+        "proximity": {
+          "excluded": false,
+          "total": 4,
+          "types": {
+            "testharness": 4
+          }
+        },
+        "push-api": {
+          "excluded": false,
+          "total": 18,
+          "types": {
+            "testharness": 18
+          }
+        },
+        "quirks": {
+          "excluded": false,
+          "total": 59,
+          "types": {
+            "crashtest": 3,
+            "manual": 1,
+            "reftest": 36,
+            "testharness": 19
+          }
+        },
+        "referrer-policy": {
+          "excluded": false,
+          "total": 1483,
+          "types": {
+            "reftest": 1,
+            "testharness": 1482
+          }
+        },
+        "remote-playback": {
+          "excluded": false,
+          "total": 18,
+          "types": {
+            "manual": 9,
+            "testharness": 9
+          }
+        },
+        "reporting": {
+          "excluded": false,
+          "total": 34,
+          "types": {
+            "testharness": 34
+          }
+        },
+        "requestidlecallback": {
+          "excluded": false,
+          "total": 21,
+          "types": {
+            "testharness": 21
+          }
+        },
+        "resize-observer": {
+          "excluded": false,
+          "total": 41,
+          "types": {
+            "crashtest": 1,
+            "reftest": 3,
+            "testharness": 37
+          }
+        },
+        "resource-timing": {
+          "excluded": false,
+          "total": 176,
+          "types": {
+            "testharness": 176
+          }
+        },
+        "sanitizer-api": {
+          "excluded": false,
+          "total": 51,
+          "types": {
+            "testharness": 51
+          }
+        },
+        "savedata": {
+          "excluded": false,
+          "total": 2,
+          "types": {
+            "testharness": 2
+          }
+        },
+        "scheduler": {
+          "excluded": false,
+          "total": 118,
+          "types": {
+            "testharness": 118
+          }
+        },
+        "screen-capture": {
+          "excluded": false,
+          "total": 15,
+          "types": {
+            "testharness": 15
+          }
+        },
+        "screen-details": {
+          "excluded": false,
+          "total": 3,
+          "types": {
+            "testharness": 3
+          }
+        },
+        "screen-orientation": {
+          "excluded": false,
+          "total": 16,
+          "types": {
+            "manual": 1,
+            "testharness": 15
+          }
+        },
+        "screen-wake-lock": {
+          "excluded": false,
+          "total": 19,
+          "types": {
+            "testharness": 19
+          }
+        },
+        "scroll-animations": {
+          "excluded": false,
+          "total": 293,
+          "types": {
+            "crashtest": 23,
+            "print-reftest": 4,
+            "reftest": 33,
+            "testharness": 233
+          }
+        },
+        "scroll-performance-timing": {
+          "excluded": false,
+          "total": 1,
+          "types": {
+            "testharness": 1
+          }
+        },
+        "scroll-to-text-fragment": {
+          "excluded": false,
+          "total": 39,
+          "types": {
+            "reftest": 1,
+            "testharness": 38
+          }
+        },
+        "secure-contexts": {
+          "excluded": false,
+          "total": 13,
+          "types": {
+            "testharness": 13
+          }
+        },
+        "secure-payment-confirmation": {
+          "excluded": false,
+          "total": 20,
+          "types": {
+            "testharness": 20
+          }
+        },
+        "selection": {
+          "excluded": false,
+          "total": 242,
+          "types": {
+            "crashtest": 39,
+            "manual": 1,
+            "print-reftest": 1,
+            "reftest": 24,
+            "testharness": 177
+          }
+        },
+        "serial": {
+          "excluded": false,
+          "total": 15,
+          "types": {
+            "manual": 6,
+            "testharness": 9
+          }
+        },
+        "server-timing": {
+          "excluded": false,
+          "total": 10,
+          "types": {
+            "testharness": 10
+          }
+        },
+        "service-workers": {
+          "excluded": false,
+          "total": 342,
+          "types": {
+            "crashtest": 3,
+            "manual": 5,
+            "reftest": 1,
+            "testharness": 333
+          }
+        },
+        "shadow-dom": {
+          "excluded": false,
+          "total": 424,
+          "types": {
+            "crashtest": 45,
+            "reftest": 28,
+            "testharness": 351
+          }
+        },
+        "shape-detection": {
+          "excluded": false,
+          "total": 28,
+          "types": {
+            "testharness": 28
+          }
+        },
+        "signed-exchange": {
+          "excluded": false,
+          "total": 60,
+          "types": {
+            "testharness": 60
+          }
+        },
+        "soft-navigation-heuristics": {
+          "excluded": false,
+          "total": 96,
+          "types": {
+            "testharness": 96
+          }
+        },
+        "speculation-rules": {
+          "excluded": false,
+          "total": 551,
+          "types": {
+            "testharness": 551
+          }
+        },
+        "speech-api": {
+          "excluded": false,
+          "total": 26,
+          "types": {
+            "manual": 8,
+            "testharness": 18
+          }
+        },
+        "storage": {
+          "excluded": false,
+          "total": 57,
+          "types": {
+            "manual": 1,
+            "testharness": 56
+          }
+        },
+        "storage-access-api": {
+          "excluded": false,
+          "total": 42,
+          "types": {
+            "testharness": 42
+          }
+        },
+        "streams": {
+          "excluded": false,
+          "total": 319,
+          "types": {
+            "crashtest": 11,
+            "testharness": 308
+          }
+        },
+        "subapps": {
+          "excluded": false,
+          "total": 8,
+          "types": {
+            "testharness": 8
+          }
+        },
+        "subresource-integrity": {
+          "excluded": false,
+          "total": 39,
+          "types": {
+            "testharness": 39
+          }
+        },
+        "svg": {
+          "excluded": false,
+          "total": 2124,
+          "types": {
+            "crashtest": 57,
+            "manual": 514,
+            "print-reftest": 8,
+            "reftest": 717,
+            "testharness": 827,
+            "visual": 1
+          }
+        },
+        "svg-aam": {
+          "excluded": false,
+          "total": 7,
+          "types": {
+            "testharness": 7
+          }
+        },
+        "third_party": {
+          "excluded": false,
+          "total": 53871,
+          "types": {
+            "test262": 53871
+          }
+        },
+        "timing-entrytypes-registry": {
+          "excluded": false,
+          "total": 3,
+          "types": {
+            "testharness": 3
+          }
+        },
+        "touch-events": {
+          "excluded": false,
+          "total": 16,
+          "types": {
+            "crashtest": 1,
+            "manual": 1,
+            "testharness": 14
+          }
+        },
+        "trust-tokens": {
+          "excluded": false,
+          "total": 3,
+          "types": {
+            "testharness": 3
+          }
+        },
+        "trusted-types": {
+          "excluded": false,
+          "total": 251,
+          "types": {
+            "crashtest": 1,
+            "reftest": 1,
+            "testharness": 249
+          }
+        },
+        "ua-client-hints": {
+          "excluded": false,
+          "total": 4,
+          "types": {
+            "testharness": 4
+          }
+        },
+        "uievents": {
+          "excluded": false,
+          "total": 82,
+          "types": {
+            "crashtest": 1,
+            "manual": 6,
+            "testharness": 75
+          }
+        },
+        "upgrade-insecure-requests": {
+          "excluded": false,
+          "total": 195,
+          "types": {
+            "testharness": 195
+          }
+        },
+        "url": {
+          "excluded": false,
+          "total": 79,
+          "types": {
+            "testharness": 79
+          }
+        },
+        "urlpattern": {
+          "excluded": false,
+          "total": 30,
+          "types": {
+            "testharness": 30
+          }
+        },
+        "user-timing": {
+          "excluded": false,
+          "total": 61,
+          "types": {
+            "testharness": 61
+          }
+        },
+        "vibration": {
+          "excluded": false,
+          "total": 14,
+          "types": {
+            "manual": 10,
+            "testharness": 4
+          }
+        },
+        "video-rvfc": {
+          "excluded": false,
+          "total": 8,
+          "types": {
+            "testharness": 8
+          }
+        },
+        "viewport": {
+          "excluded": false,
+          "total": 1,
+          "types": {
+            "testharness": 1
+          }
+        },
+        "viewport-segments": {
+          "excluded": false,
+          "total": 3,
+          "types": {
+            "testharness": 3
+          }
+        },
+        "virtual-keyboard": {
+          "excluded": false,
+          "total": 5,
+          "types": {
+            "manual": 2,
+            "testharness": 3
+          }
+        },
+        "visual-viewport": {
+          "excluded": false,
+          "total": 31,
+          "types": {
+            "manual": 10,
+            "testharness": 21
+          }
+        },
+        "wai-aria": {
+          "excluded": false,
+          "total": 268,
+          "types": {
+            "manual": 233,
+            "testharness": 35
+          }
+        },
+        "wasm": {
+          "excluded": false,
+          "total": 628,
+          "types": {
+            "testharness": 628
+          }
+        },
+        "web-animations": {
+          "excluded": false,
+          "total": 208,
+          "types": {
+            "crashtest": 46,
+            "reftest": 18,
+            "testharness": 144
+          }
+        },
+        "web-based-payment-handler": {
+          "excluded": false,
+          "total": 19,
+          "types": {
+            "manual": 6,
+            "testharness": 13
+          }
+        },
+        "web-bundle": {
+          "excluded": false,
+          "total": 29,
+          "types": {
+            "testharness": 29
+          }
+        },
+        "web-extensions": {
+          "excluded": false,
+          "total": 7,
+          "types": {
+            "testharness": 7
+          }
+        },
+        "web-install": {
+          "excluded": false,
+          "total": 5,
+          "types": {
+            "testharness": 5
+          }
+        },
+        "web-locks": {
+          "excluded": false,
+          "total": 91,
+          "types": {
+            "crashtest": 5,
+            "testharness": 86
+          }
+        },
+        "web-monetization": {
+          "excluded": false,
+          "total": 1,
+          "types": {
+            "testharness": 1
+          }
+        },
+        "web-nfc": {
+          "excluded": false,
+          "total": 15,
+          "types": {
+            "manual": 4,
+            "testharness": 11
+          }
+        },
+        "web-otp": {
+          "excluded": false,
+          "total": 1,
+          "types": {
+            "testharness": 1
+          }
+        },
+        "web-share": {
+          "excluded": false,
+          "total": 30,
+          "types": {
+            "manual": 15,
+            "testharness": 15
+          }
+        },
+        "webaudio": {
+          "excluded": false,
+          "total": 360,
+          "types": {
+            "crashtest": 9,
+            "testharness": 351
+          }
+        },
+        "webauthn": {
+          "excluded": false,
+          "total": 57,
+          "types": {
+            "manual": 1,
+            "testharness": 56
+          }
+        },
+        "webcodecs": {
+          "excluded": false,
+          "total": 365,
+          "types": {
+            "crashtest": 4,
+            "testharness": 361
+          }
+        },
+        "webdriver": {
+          "excluded": false,
+          "total": 703,
+          "types": {
+            "testharness": 1,
+            "wdspec": 702
+          }
+        },
+        "webgl": {
+          "excluded": false,
+          "total": 29,
+          "types": {
+            "crashtest": 1,
+            "reftest": 2,
+            "testharness": 26
+          }
+        },
+        "webhid": {
+          "excluded": false,
+          "total": 6,
+          "types": {
+            "testharness": 6
+          }
+        },
+        "webidl": {
+          "excluded": false,
+          "total": 63,
+          "types": {
+            "testharness": 63
+          }
+        },
+        "webmcp": {
+          "excluded": false,
+          "total": 89,
+          "types": {
+            "crashtest": 5,
+            "testharness": 84
+          }
+        },
+        "webmessaging": {
+          "excluded": false,
+          "total": 170,
+          "types": {
+            "testharness": 170
+          }
+        },
+        "webmidi": {
+          "excluded": false,
+          "total": 1,
+          "types": {
+            "testharness": 1
+          }
+        },
+        "webnn": {
+          "excluded": false,
+          "total": 622,
+          "types": {
+            "testharness": 622
+          }
+        },
+        "webrtc": {
+          "excluded": false,
+          "total": 271,
+          "types": {
+            "testharness": 271
+          }
+        },
+        "webrtc-encoded-transform": {
+          "excluded": false,
+          "total": 42,
+          "types": {
+            "testharness": 42
+          }
+        },
+        "webrtc-extensions": {
+          "excluded": false,
+          "total": 14,
+          "types": {
+            "testharness": 14
+          }
+        },
+        "webrtc-ice": {
+          "excluded": false,
+          "total": 1,
+          "types": {
+            "testharness": 1
+          }
+        },
+        "webrtc-identity": {
+          "excluded": false,
+          "total": 4,
+          "types": {
+            "testharness": 4
+          }
+        },
+        "webrtc-priority": {
+          "excluded": false,
+          "total": 2,
+          "types": {
+            "testharness": 2
+          }
+        },
+        "webrtc-stats": {
+          "excluded": false,
+          "total": 11,
+          "types": {
+            "testharness": 11
+          }
+        },
+        "webrtc-svc": {
+          "excluded": false,
+          "total": 5,
+          "types": {
+            "testharness": 5
+          }
+        },
+        "websockets": {
+          "excluded": false,
+          "total": 800,
+          "types": {
+            "testharness": 800
+          }
+        },
+        "webstorage": {
+          "excluded": false,
+          "total": 56,
+          "types": {
+            "manual": 2,
+            "testharness": 54
+          }
+        },
+        "webtransport": {
+          "excluded": false,
+          "total": 155,
+          "types": {
+            "crashtest": 1,
+            "testharness": 154
+          }
+        },
+        "webusb": {
+          "excluded": false,
+          "total": 54,
+          "types": {
+            "manual": 5,
+            "testharness": 49
+          }
+        },
+        "webvtt": {
+          "excluded": false,
+          "total": 329,
+          "types": {
+            "reftest": 254,
+            "testharness": 75
+          }
+        },
+        "webxr": {
+          "excluded": false,
+          "total": 184,
+          "types": {
+            "testharness": 184
+          }
+        },
+        "window-management": {
+          "excluded": false,
+          "total": 6,
+          "types": {
+            "testharness": 6
+          }
+        },
+        "workers": {
+          "excluded": false,
+          "total": 340,
+          "types": {
+            "testharness": 340
+          }
+        },
+        "worklets": {
+          "excluded": false,
+          "total": 22,
+          "types": {
+            "testharness": 22
+          }
+        },
+        "x-frame-options": {
+          "excluded": false,
+          "total": 6,
+          "types": {
+            "testharness": 6
+          }
+        },
+        "xhr": {
+          "excluded": false,
+          "total": 450,
+          "types": {
+            "manual": 3,
+            "testharness": 447
+          }
+        },
+        "xml": {
+          "excluded": false,
+          "total": 34,
+          "types": {
+            "crashtest": 16,
+            "reftest": 3,
+            "testharness": 15
+          }
+        }
+      },
+      "schema": "aux-engine/conformance/wpt-denominator/1",
+      "spec_items_classified": 0,
+      "support_files_classified": 22148,
+      "whole_corpus": {
+        "all_top_level_directories": 282,
+        "by_type": {
+          "aamtest": 301,
+          "crashtest": 2203,
+          "manual": 3047,
+          "print-reftest": 460,
+          "reftest": 29930,
+          "test262": 53891,
+          "testharness": 41026,
+          "visual": 2714,
+          "wdspec": 703
+        },
+        "non_test_directories": [
+          "common",
+          "conformance-checkers",
+          "docs",
+          "fonts",
+          "images",
+          "interfaces",
+          "media",
+          "resources",
+          "tools",
+          "webgpu"
+        ],
+        "standard_directories": [
+          "FileAPI",
+          "IndexedDB",
+          "WebCryptoAPI",
+          "accelerometer",
+          "accessibility",
+          "accname",
+          "acid",
+          "ai",
+          "ambient-light",
+          "animation-worklet",
+          "annotation-model",
+          "annotation-protocol",
+          "annotation-vocab",
+          "apng",
+          "appmanifest",
+          "aria",
+          "audio-output",
+          "audio-session",
+          "autoplay-policy-detection",
+          "avif",
+          "background-fetch",
+          "background-sync",
+          "badging",
+          "battery-status",
+          "beacon",
+          "bluetooth",
+          "captured-mouse-events",
+          "clear-site-data",
+          "client-hints",
+          "clipboard-apis",
+          "close-watcher",
+          "compat",
+          "compression",
+          "compute-pressure",
+          "connection-allowlist",
+          "console",
+          "contacts",
+          "container-timing",
+          "content-dpr",
+          "content-index",
+          "content-security-policy",
+          "contenteditable",
+          "cookies",
+          "cookiestore",
+          "core-aam",
+          "cors",
+          "cpu-performance",
+          "credential-management",
+          "css",
+          "cssom",
+          "custom-elements",
+          "delegated-ink",
+          "density-size-correction",
+          "deprecation-reporting",
+          "device-bound-session-credentials",
+          "device-memory",
+          "device-posture",
+          "digital-credentials",
+          "direct-sockets",
+          "document-picture-in-picture",
+          "document-policy",
+          "dom",
+          "domparsing",
+          "domxpath",
+          "dpub-aam",
+          "dpub-aria",
+          "ecmascript",
+          "editing",
+          "element-timing",
+          "encoding",
+          "encoding-detection",
+          "encrypted-media",
+          "entries-api",
+          "event-timing",
+          "eventsource",
+          "eyedropper",
+          "fedcm",
+          "fenced-frame",
+          "fetch",
+          "file-system-access",
+          "focus",
+          "font-access",
+          "forced-colors-mode",
+          "fs",
+          "fullscreen",
+          "gamepad",
+          "generic-sensor",
+          "geolocation",
+          "geolocation-sensor",
+          "gif",
+          "gpc",
+          "graphics-aam",
+          "graphics-aria",
+          "gyroscope",
+          "hr-time",
+          "hsts",
+          "html",
+          "html-aam",
+          "html-longdesc",
+          "html-media-capture",
+          "html-ruby-extensions",
+          "https-upgrades",
+          "idle-detection",
+          "imagebitmap-renderingcontext",
+          "import-maps",
+          "inert",
+          "infrastructure",
+          "input-device-capabilities",
+          "input-events",
+          "installedapp",
+          "intersection-observer",
+          "intervention-reporting",
+          "is-input-pending",
+          "jpegxl",
+          "js",
+          "js-self-profiling",
+          "keyboard-lock",
+          "keyboard-map",
+          "largest-contentful-paint",
+          "layout-instability",
+          "loading",
+          "long-animation-frame",
+          "longtask-timing",
+          "magnetometer",
+          "managed",
+          "mathml",
+          "mathml-aam",
+          "measure-memory",
+          "media-capabilities",
+          "media-playback-quality",
+          "media-source",
+          "mediacapture-extensions",
+          "mediacapture-fromelement",
+          "mediacapture-handle",
+          "mediacapture-image",
+          "mediacapture-insertable-streams",
+          "mediacapture-record",
+          "mediacapture-region",
+          "mediacapture-streams",
+          "mediasession",
+          "merchant-validation",
+          "mimesniff",
+          "mixed-content",
+          "mst-content-hint",
+          "nav-tracking-mitigations",
+          "navigation-api",
+          "navigation-timing",
+          "netinfo",
+          "network-error-logging",
+          "notifications",
+          "old-tests",
+          "orientation-event",
+          "orientation-sensor",
+          "page-lifecycle",
+          "page-visibility",
+          "paint-timing",
+          "payment-method-basic-card",
+          "payment-method-id",
+          "payment-method-manifest",
+          "payment-request",
+          "performance-timeline",
+          "periodic-background-sync",
+          "permissions",
+          "permissions-policy",
+          "permissions-request",
+          "permissions-revoke",
+          "picture-in-picture",
+          "png",
+          "pointerevents",
+          "pointerlock",
+          "preload",
+          "presentation-api",
+          "print",
+          "private-click-measurement",
+          "proximity",
+          "push-api",
+          "quirks",
+          "referrer-policy",
+          "remote-playback",
+          "reporting",
+          "requestidlecallback",
+          "resize-observer",
+          "resource-timing",
+          "sanitizer-api",
+          "savedata",
+          "scheduler",
+          "screen-capture",
+          "screen-details",
+          "screen-orientation",
+          "screen-wake-lock",
+          "scroll-animations",
+          "scroll-performance-timing",
+          "scroll-to-text-fragment",
+          "secure-contexts",
+          "secure-payment-confirmation",
+          "selection",
+          "serial",
+          "server-timing",
+          "service-workers",
+          "shadow-dom",
+          "shape-detection",
+          "signed-exchange",
+          "soft-navigation-heuristics",
+          "speculation-rules",
+          "speech-api",
+          "storage",
+          "storage-access-api",
+          "streams",
+          "subapps",
+          "subresource-integrity",
+          "svg",
+          "svg-aam",
+          "third_party",
+          "timing-entrytypes-registry",
+          "touch-events",
+          "trust-tokens",
+          "trusted-types",
+          "ua-client-hints",
+          "uievents",
+          "upgrade-insecure-requests",
+          "url",
+          "urlpattern",
+          "user-timing",
+          "vibration",
+          "video-rvfc",
+          "viewport",
+          "viewport-segments",
+          "virtual-keyboard",
+          "visual-viewport",
+          "wai-aria",
+          "wasm",
+          "web-animations",
+          "web-based-payment-handler",
+          "web-bundle",
+          "web-extensions",
+          "web-install",
+          "web-locks",
+          "web-monetization",
+          "web-nfc",
+          "web-otp",
+          "web-share",
+          "webaudio",
+          "webauthn",
+          "webcodecs",
+          "webdriver",
+          "webgl",
+          "webhid",
+          "webidl",
+          "webmcp",
+          "webmessaging",
+          "webmidi",
+          "webnn",
+          "webrtc",
+          "webrtc-encoded-transform",
+          "webrtc-extensions",
+          "webrtc-ice",
+          "webrtc-identity",
+          "webrtc-priority",
+          "webrtc-stats",
+          "webrtc-svc",
+          "websockets",
+          "webstorage",
+          "webtransport",
+          "webusb",
+          "webvtt",
+          "webxr",
+          "window-management",
+          "workers",
+          "worklets",
+          "x-frame-options",
+          "xhr",
+          "xml"
+        ],
+        "standard_top_level_directories": 272,
+        "test_items": 134275
+      }
+    },
+    "exclusion_manifest_sha256": "2c1c9f9acf72a178ee57df9da9e416d88fe154cdef8f2bb8073d2889a34677a9",
+    "items_digest": "9d756a506c9287c57c8b61d71e6f1d2dc9a9bd9ea1ca2ed746c484c828700a95",
+    "revision": "791182be1d23ddd7e5d05b14d07fd53fe6c76c7f",
+    "root": ".corpora/wpt"
+  },
+  "counts": {
+    "crash": 1,
+    "error": 3568,
+    "executed": 54963,
+    "fail": 32012,
+    "manual": 3047,
+    "pass": 19234,
+    "skip": 0,
+    "timeout": 148,
+    "total": 134275,
+    "unrun": 76265
+  },
+  "denominator": {
+    "excluded_items": 0,
+    "included_items": 134275,
+    "whole_corpus_items": 134275
+  },
+  "directory_count": 272,
+  "engineSha": "7018f83b12bfc6687f89bc48e3c1047c53cbfeed",
+  "host": {
+    "cpu": "AMD EPYC",
+    "governor": null,
+    "gpu": null,
+    "kernel": "6.8.0-117-generic",
+    "os": "linux",
+    "ramBytes": 16768798720,
+    "virtualized": true
+  },
+  "original_raw_artifact": "wpt-full-suite-2026-12-22.json",
+  "pass_rate": {
+    "denominator": 134275,
+    "passed": 19234,
+    "permille": 143
+  },
+  "raw_gzip_bytes": 5308573,
+  "raw_gzip_sha256": "6e96575fbeaed96d27bbc98002db04569bc7ca0ddd4f03fffa4a71b50ff691ad",
+  "raw_uncompressed_bytes": 126217761,
+  "raw_uncompressed_sha256": "29d848937376c98412c90a6bda51df53506508b245212619344886fe098632dd",
+  "results_digest": "f207d1ddbceb68d4d0f37062c8a821d5a2d291e06e26a25fe094db724b6936ec",
+  "schema": "aux-engine/conformance/wpt-full-suite/1",
+  "status_counts": {
+    "included": {
+      "error": 3568,
+      "fail": 32161,
+      "pass": 19234,
+      "unmeasured": 79312
+    },
+    "whole_corpus": {
+      "error": 3568,
+      "fail": 32161,
+      "pass": 19234,
+      "unmeasured": 79312
+    }
+  }
+}

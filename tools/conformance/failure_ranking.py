@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 SCHEMA = "aux-engine/conformance/failure-ranking/1"
+WPT_FULL_SUITE_SCHEMA = "aux-engine/conformance/wpt-full-suite/1"
 DEFAULT_COMPAT_LAB = "evidence/compat-lab/moonshot02-rc2-100-2026-12-17.json"
 DEFAULT_IDL_RECEIPTS = (
     "evidence/moonshot04/idl-4-after-selection.json",
@@ -368,10 +369,124 @@ def _rows_for_compat_lab(path: Path, repo: Path) -> list[dict[str, Any]]:
     return rows
 
 
-def build_ranking(repo: Path) -> dict[str, Any]:
+def _display_path(path: Path, repo: Path) -> str:
+    try:
+        return path.resolve().relative_to(repo.resolve()).as_posix()
+    except ValueError:
+        return f"<external>/{path.name}"
+
+
+def _wpt_full_suite_input(repo: Path, override: Path | None) -> Path | None:
+    if override is not None:
+        if not override.is_file():
+            raise RankingError(f"WPT full-suite report not found: {override.name}")
+        return override
+    candidates = sorted(
+        path
+        for path in (repo / "evidence").glob("wpt-full-suite-*.json")
+        if not path.name.endswith(".receipt.json")
+    )
+    return candidates[-1] if candidates else None
+
+
+def _rows_for_wpt_full_suite(path: Path, repo: Path) -> list[dict[str, Any]]:
+    document = _read_json(path)
+    if document.get("schema") != WPT_FULL_SUITE_SCHEMA:
+        raise RankingError(
+            f"{path.name}: expected schema {WPT_FULL_SUITE_SCHEMA!r}, got {document.get('schema')!r}"
+        )
+    run = document.get("run")
+    if not isinstance(run, dict):
+        raise RankingError(f"{path.name}: missing run object")
+    by_directory = run.get("by_directory")
+    if not isinstance(by_directory, dict):
+        raise RankingError(f"{path.name}: missing run.by_directory object")
+    rel_path = _display_path(path, repo)
+    rows: list[dict[str, Any]] = []
+    included_sum = 0
+    for directory in sorted(by_directory):
+        record = by_directory[directory]
+        if not isinstance(record, dict):
+            raise RankingError(f"{path.name}.run.by_directory.{directory}: expected object")
+        total = _non_negative_int(
+            record.get("total"), f"{path.name}.run.by_directory.{directory}.total"
+        )
+        statuses = record.get("statuses")
+        if not isinstance(statuses, dict):
+            raise RankingError(f"{path.name}.run.by_directory.{directory}.statuses: expected object")
+        parsed_statuses: dict[str, int] = {}
+        for key, value in statuses.items():
+            parsed_statuses[str(key)] = _non_negative_int(
+                value, f"{path.name}.run.by_directory.{directory}.statuses.{key}"
+            )
+        if sum(parsed_statuses.values()) != total:
+            raise RankingError(
+                f"{path.name}.run.by_directory.{directory}: statuses sum "
+                f"{sum(parsed_statuses.values())} != total {total}"
+            )
+        if record.get("excluded") is True:
+            continue
+        included_total = total - parsed_statuses.get("excluded", 0)
+        included_sum += included_total
+        passed = parsed_statuses.get("pass", 0)
+        blocked = included_total - passed
+        if blocked <= 0:
+            continue
+        failing = (
+            parsed_statuses.get("fail", 0)
+            + parsed_statuses.get("error", 0)
+            + parsed_statuses.get("timeout", 0)
+            + parsed_statuses.get("crash", 0)
+        )
+        unsupported = parsed_statuses.get("unmeasured", 0)
+        reasons = record.get("unmeasured_reasons")
+        parsed_reasons = (
+            {str(k): _non_negative_int(v, f"{directory}.unmeasured_reasons.{k}") for k, v in sorted(reasons.items())}
+            if isinstance(reasons, dict)
+            else {}
+        )
+        rows.append(
+            {
+                "id": f"wpt-full-suite:{directory}",
+                "area": "wpt-full-suite",
+                "bucket": directory,
+                "owner_hint": "wpt-conformance",
+                "tests_total": included_total,
+                "tests_passed": passed,
+                "tests_blocked": blocked,
+                "tests_failing": failing,
+                "tests_unsupported": unsupported,
+                "sites_blocked": 0,
+                "priority_sites_blocked": 0,
+                "evidence": [rel_path],
+                "detail": {
+                    "statuses": dict(sorted(parsed_statuses.items())),
+                    "unmeasured_reasons": parsed_reasons,
+                },
+            }
+        )
+    denominator = run.get("denominator")
+    if isinstance(denominator, dict) and "included_items" in denominator:
+        expected_included = _non_negative_int(
+            denominator["included_items"], f"{path.name}.run.denominator.included_items"
+        )
+        if included_sum != expected_included:
+            raise RankingError(
+                f"{path.name}: non-excluded directory totals sum {included_sum} "
+                f"!= denominator.included_items {expected_included}"
+            )
+    return rows
+
+
+def build_ranking(repo: Path, *, wpt_report: Path | None = None) -> dict[str, Any]:
     repo = Path(repo)
     rows: list[dict[str, Any]] = []
     input_paths: set[Path] = set()
+
+    wpt_full_path = _wpt_full_suite_input(repo, wpt_report)
+    if wpt_full_path is not None:
+        input_paths.add(wpt_full_path)
+        rows.extend(_rows_for_wpt_full_suite(wpt_full_path, repo))
 
     compat_path = _compat_lab_input(repo)
     if compat_path is not None:
@@ -432,8 +547,8 @@ def build_ranking(repo: Path) -> dict[str, Any]:
         row["rank"] = index
 
     inputs = [
-        {"path": path.relative_to(repo).as_posix(), "sha256": sha256_file(path)}
-        for path in sorted(input_paths, key=lambda item: item.relative_to(repo).as_posix())
+        {"path": _display_path(path, repo), "sha256": sha256_file(path)}
+        for path in sorted(input_paths, key=lambda item: _display_path(item, repo))
     ]
     return {
         "schema": SCHEMA,
@@ -453,11 +568,15 @@ def build_ranking(repo: Path) -> dict[str, Any]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo-root", default=".")
+    parser.add_argument("--wpt-report", default="")
     parser.add_argument("--out", required=True)
     args = parser.parse_args(argv)
     repo = Path(args.repo_root).resolve()
+    wpt_report = Path(args.wpt_report) if args.wpt_report else None
+    if wpt_report is not None and not wpt_report.is_absolute():
+        wpt_report = Path.cwd() / wpt_report
     try:
-        ranking = build_ranking(repo)
+        ranking = build_ranking(repo, wpt_report=wpt_report)
     except (RankingError, OSError, ValueError, json.JSONDecodeError) as error:
         print(f"failure-ranking: {error}", file=sys.stderr)
         return 2

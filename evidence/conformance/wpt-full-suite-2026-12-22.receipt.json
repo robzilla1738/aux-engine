@@ -1,0 +1,75 @@
+{
+  "aa": null,
+  "argv": [
+    "tools/conformance/wpt_harness.py",
+    "--corpus-root",
+    "/home/user/aux-engine/.corpora/wpt",
+    "--runner-dir",
+    "/home/user/aux-engine/target/release",
+    "--out",
+    "/tmp/truth-05/wpt-full-suite-2026-12-22.json",
+    "--work-dir",
+    "/tmp/truth-05/wpt-work",
+    "--jobs",
+    "8",
+    "--timeout-ms",
+    "10000",
+    "--resume",
+    "--include-results"
+  ],
+  "binarySha256": "710f5a49b5870af038d7c40fa445e4e5b494a0d7612b67234a60b0dca71b3fbc",
+  "buildProfile": "release",
+  "corpus": {
+    "digest": "9d756a506c9287c57c8b61d71e6f1d2dc9a9bd9ea1ca2ed746c484c828700a95",
+    "name": "wpt",
+    "patchDigest": null,
+    "revision": "791182be1d23ddd7e5d05b14d07fd53fe6c76c7f"
+  },
+  "counts": {
+    "crash": 1,
+    "error": 3568,
+    "executed": 54963,
+    "fail": 32012,
+    "manual": 3047,
+    "pass": 19234,
+    "skip": 0,
+    "timeout": 148,
+    "total": 134275,
+    "unrun": 76265
+  },
+  "design": null,
+  "dirty": false,
+  "endedAt": "2026-12-22T18:14:17Z",
+  "engineSha": "7018f83b12bfc6687f89bc48e3c1047c53cbfeed",
+  "estimate": null,
+  "gate": "conformance/wpt-full-suite",
+  "host": {
+    "cpu": "AMD EPYC",
+    "governor": null,
+    "gpu": null,
+    "kernel": "6.8.0-117-generic",
+    "os": "linux",
+    "ramBytes": 16768798720,
+    "virtualized": true
+  },
+  "processModel": "subprocess-per-file",
+  "rawSamples": {
+    "path": "wpt-full-suite-2026-12-22.json.gz",
+    "sha256": "6e96575fbeaed96d27bbc98002db04569bc7ca0ddd4f03fffa4a71b50ff691ad"
+  },
+  "reference": null,
+  "runId": "2026-12-22T17:14:42Z-7018f83b",
+  "rustc": "rustc 1.99.0 (b940084d7 2026-09-28)",
+  "rustflags": null,
+  "schema": "aux-engine/receipt/2",
+  "selection": {
+    "expression": null,
+    "inventoryCount": 134275,
+    "kind": "full"
+  },
+  "startedAt": "2026-12-22T17:14:42Z",
+  "timeoutMs": 10000,
+  "tolerance": null,
+  "toolSha": "7018f83b12bfc6687f89bc48e3c1047c53cbfeed",
+  "treeHash": "1d45b0b6a69537fe5b4bfb2ae5cfd61a48d03de8"
+}

@@ -1161,11 +1161,7 @@ mod tests {
         assert!(super::unpack_font_bundle(b"bad").is_err());
         assert!(super::unpack_font_bundle(b"XXXX\x01\0\0\0\0\0\0\0\0\0\0\0").is_err());
         let empty = super::encode_font_bundle(&[], &[]);
-        assert!(
-            super::unpack_font_bundle(&empty)
-                .ok()
-                .is_some_and(|set| set.is_empty())
-        );
+        assert!(super::unpack_font_bundle(&empty).is_ok_and(|set| set.is_empty()));
         let mut bad_idx = super::encode_font_bundle(&[(&desc, 0)], &[]);
         assert!(super::unpack_font_bundle(&bad_idx).is_err());
         bad_idx[4] = 99;
@@ -1174,7 +1170,7 @@ mod tests {
         #[cfg(target_vendor = "apple")]
         if let Ok(system) = super::discover_system_fonts() {
             let packed = super::pack_font_bundle(&system);
-            assert!(!packed.is_empty());
+            assert_ne!(packed.len(), 0);
             let unpacked = super::unpack_font_bundle(&packed).ok();
             assert!(
                 unpacked.as_ref().is_some_and(|set| !set.is_empty()),

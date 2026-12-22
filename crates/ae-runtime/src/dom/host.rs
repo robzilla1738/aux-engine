@@ -116,6 +116,86 @@ impl RuntimeDomHost {
             .ok_or_else(|| dom_host_error(DomError::NotFound))
     }
 
+    /// Updates live-range endpoints referencing nodes adopted from `src_doc`
+    /// into `dest_doc` (WHATWG DOM §4.5 adopt / §5.6 live ranges).
+    pub(super) fn remap_adopted_ranges(
+        &mut self,
+        src_doc: usize,
+        dest_doc: usize,
+        slot_pairs: &[(ae_base::NodeSlot, ae_base::NodeSlot)],
+    ) -> Result<(), DomHostError> {
+        if slot_pairs.is_empty() || self.ranges.is_empty() {
+            return Ok(());
+        }
+        let map: std::collections::HashMap<ae_base::NodeSlot, ae_base::NodeSlot> =
+            slot_pairs.iter().copied().collect();
+        let handles: Vec<u64> = self.ranges.keys().copied().collect();
+        for handle in handles {
+            let Some(&(owner_doc, live_id, start_doc, end_doc)) = self.ranges.get(&handle) else {
+                continue;
+            };
+            if start_doc != src_doc && end_doc != src_doc {
+                continue;
+            }
+            let current = self.read_at(owner_doc, |tree| tree.range(live_id))?;
+            let old_start = current.start();
+            let old_end = current.end();
+            let new_start = (start_doc == src_doc)
+                .then(|| map.get(&old_start.node).copied())
+                .flatten();
+            let new_end = (end_doc == src_doc)
+                .then(|| map.get(&old_end.node).copied())
+                .flatten();
+            if new_start.is_none() && new_end.is_none() {
+                continue;
+            }
+            let next_start_doc = if new_start.is_some() {
+                dest_doc
+            } else {
+                start_doc
+            };
+            let next_end_doc = if new_end.is_some() { dest_doc } else { end_doc };
+            let next_start = ae_dom::BoundaryPoint {
+                node: new_start.unwrap_or(old_start.node),
+                offset: old_start.offset,
+            };
+            let next_end = ae_dom::BoundaryPoint {
+                node: new_end.unwrap_or(old_end.node),
+                offset: old_end.offset,
+            };
+            if next_start_doc == next_end_doc && next_start_doc != owner_doc {
+                let new_id = self.with_at_no_layout(next_start_doc, |tree| {
+                    tree.create_range(
+                        next_start.node,
+                        next_start.offset,
+                        next_end.node,
+                        next_end.offset,
+                    )
+                })?;
+                let _ = self.with_at_no_layout(owner_doc, |tree| tree.release_range(live_id));
+                self.ranges.insert(
+                    handle,
+                    (next_start_doc, new_id, next_start_doc, next_end_doc),
+                );
+            } else {
+                self.with_at_no_layout(owner_doc, |tree| {
+                    if new_start.is_some() {
+                        tree.range_set_start_collapsing(live_id, next_start, false)?;
+                    }
+                    if new_end.is_some() {
+                        tree.range_set_end_collapsing(live_id, next_end, false)?;
+                    }
+                    Ok(())
+                })?;
+                if let Some(entry) = self.ranges.get_mut(&handle) {
+                    entry.2 = next_start_doc;
+                    entry.3 = next_end_doc;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Executes a range boundary-setting operation against `node`, atomically
     /// re-rooting the live range into `node`'s document when it targets a
     /// different document tree (WHATWG DOM §5.6).

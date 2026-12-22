@@ -670,17 +670,9 @@ pub fn extract_html_scripts(source: &str) -> ExtractedScripts {
     extracted
 }
 
-/// Returns the test file's markup with every script element the harness owns
-/// removed, so the markup can be loaded as the runtime document.
-///
-/// Removed: inline classic scripts (they are evaluated afterwards from
-/// [`ExtractedScripts`], and their source must not survive as document text) and
-/// `<script src>` elements (they are evaluated separately by the external
-/// loader, and an inert element for an include that was refused would only add
-/// noise). Kept: module and non-JavaScript `type` scripts, which the harness
-/// never executes and which tests sometimes use as data, and every other node
-/// byte-for-byte, so the document parse sees the file's real attributes,
-/// comments, doctype, and text.
+/// Returns the test file's markup with every harness-owned script body emptied
+/// while keeping the `<script>` elements in place so DOM child indices match
+/// HTML parsing (e.g. `document.body.childNodes` in range tests).
 #[must_use]
 pub fn document_markup(source: &str) -> String {
     let mut markup = String::with_capacity(source.len());
@@ -692,8 +684,8 @@ pub fn document_markup(source: &str) -> String {
         ) {
             continue;
         }
-        markup.push_str(&source[cursor..element.start]);
-        cursor = element.end;
+        markup.push_str(&source[cursor..element.content_start]);
+        cursor = element.content_end;
     }
     markup.push_str(&source[cursor..]);
     markup
@@ -3465,10 +3457,12 @@ test(function () { assert_true(true); }, "upper case tag");
     #[test]
     fn document_markup_drops_harness_scripts_and_keeps_the_rest() {
         let markup = document_markup(PAGE);
-        assert!(!markup.contains("testharness.js"));
         assert!(!markup.contains("assert_true(true)"));
-        assert!(!markup.contains("<SCRIPT"));
-        assert!(!markup.contains("type=\"text/javascript\""));
+        // Placeholder `<script>` elements stay in place so `childNodes` indices
+        // match the parsed HTML document; only classic script bodies are emptied.
+        assert!(markup.contains("<script src=\"/resources/testharness.js\"></script>"));
+        assert!(markup.contains("<SCRIPT"));
+        assert!(markup.contains("type=\"text/javascript\""));
         assert!(markup.starts_with("<!doctype html>"));
         assert!(markup.contains("<title>fixture</title>"));
         assert!(markup.contains("<div id=\"log\"></div>"));

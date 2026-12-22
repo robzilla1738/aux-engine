@@ -878,6 +878,14 @@ impl<'gc> Interp<'gc> {
                 "Failed to construct 'StaticRange': Failed to read the '{name}' property from 'StaticRangeInit': The provided value is not of type 'Node'."
             )));
         }
+        // Spec: WHATWG DOM §5.7: an `Attr` node is rejected with
+        // `InvalidNodeTypeError`, just like `DocumentType`.
+        if self.dom_range_attr_cell(value)?.is_some() {
+            return Err(self.dom_exception(
+                "InvalidNodeTypeError",
+                &format!("The {name} provided is an Attr"),
+            ));
+        }
         let handle = self.dom_node_argument(value)?;
         if self.dom_host_call(|host| host.node_type(handle))? == NODE_TYPE_DOCUMENT_TYPE {
             return Err(self.dom_exception(

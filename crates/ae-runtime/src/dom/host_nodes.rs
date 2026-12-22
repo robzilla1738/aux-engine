@@ -471,6 +471,7 @@ impl DomHost for RuntimeDomHost {
             }
         }
         let new_handle = pack_in(doc_index, new_root);
+        self.remap_adopted_ranges(src_index, doc_index, &slot_pairs)?;
         let pairs = slot_pairs
             .into_iter()
             .map(|(old_s, new_s)| (pack_in(src_index, old_s), pack_in(doc_index, new_s)))

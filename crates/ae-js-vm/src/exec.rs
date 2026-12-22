@@ -2649,9 +2649,11 @@ pub(crate) struct Interp<'gc> {
     /// globals are not installed.
     pub(crate) dom_host: Option<Box<dyn DomHost>>,
     /// `NodeIterator`s whose filter callback is currently running, innermost
-    /// last. A DOM removal performed by that callback runs the spec's
-    /// `NodeIterator` pre-remove steps against every entry (WHATWG DOM §6.1).
+    /// last. Pinned strongly so GC cannot collect an in-flight iterator.
     pub(crate) dom_active_traversers: Vec<Gc<'gc, JsCell>>,
+    /// Every live `NodeIterator` created in this realm, held weakly so ordinary
+    /// DOM removals outside `acceptNode()` also run the §6.1 pre-remove steps.
+    pub(crate) dom_live_node_iterators: Vec<ae_gc::weak::WeakRef<JsCell>>,
     /// Root node handles of tree mutations awaiting the custom element
     /// reaction pass. Nested lifecycle-callback mutations append here and the
     /// outer pass drains them on its next round.

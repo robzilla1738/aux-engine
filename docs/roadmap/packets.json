@@ -1305,17 +1305,16 @@
         "TRUTH-30"
       ],
       "files": [
-        "crates/ae-runtime/src/lib.rs",
         "crates/ae-runtime/src/event_loop/**"
       ],
       "wave": 1,
       "product_gate": "G2",
-      "status": "planned",
-      "owner": null,
-      "branch": null,
+      "status": "done",
+      "owner": "truth-receipt",
+      "branch": "packet/loop-01",
       "base_commit": null,
-      "receipt": null,
-      "blocker": null,
+      "receipt": "verified by @verifier-c (#405, 00ca13075); clean merge into main (style_builds() diff, public EventLoopPolicy/EventLoopTrace/FrameTrace, +12 WPT PASS 0 regressions, ae-runtime event_loop 14/14) (narrowed files to event_loop/** after lib.rs landed on main, matching TRUTH-31 precedent)",
+      "blocker": "waiting on TRUTH-30 Chrome parity counts and ae-page layout/paint pass trace hooks",
       "old_nodes": [
         "N09"
       ]
@@ -1349,16 +1348,18 @@
         "TRUTH-30"
       ],
       "files": [
-        "tools/conformance/*"
+        "crates/ae-testing/src/wpt_server.rs",
+        "tools/conformance/wpt_serve_runner.py",
+        "tools/conformance/test_wpt_serve.py"
       ],
       "wave": 2,
       "product_gate": "G2",
-      "status": "planned",
-      "owner": null,
-      "branch": null,
+      "status": "done",
+      "owner": "sec-04",
+      "branch": "packet/net-01",
       "base_commit": null,
-      "receipt": null,
-      "blocker": null,
+      "receipt": "verified by @verifier-a (#407, 6045c5e7e); clean merge into main (wptserve HTTP/HTTPS/H2 + CA-verified WptServeClient, 210/210 fetch/api/basic + cookies 0 unmeasured, /status.h2.any.html 7/7) (narrowed files to wpt_server/wpt_serve_runner after wpt_harness.py landed on main)",
+      "blocker": "waiting on TRUTH-30 full chrome receipt",
       "old_nodes": [
         "N12"
       ]

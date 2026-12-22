@@ -14,6 +14,7 @@ import {
   probeGit,
   sha256File,
   writeReceiptForFile,
+  type ReceiptCounts,
 } from "../evidence/receipt.ts";
 import { resolveAuxHeadlessBinary, runAuxRender } from "./aux-runner.ts";
 import { ChromeOracle, resolveChromeForTestingBinary } from "./cdp-oracle.ts";
@@ -285,6 +286,22 @@ function buildCompactEvidence(
   };
 }
 
+export function countSiteResults(results: SiteEvaluation[]): ReceiptCounts {
+  let pass = 0;
+  let fail = 0;
+  let crash = 0;
+  let timeout = 0;
+  let skip = 0;
+  for (const r of results) {
+    if (r.desktop.aux.crashed || r.narrow.aux.crashed) crash++;
+    else if (r.desktop.aux.timedOut || r.narrow.aux.timedOut) timeout++;
+    else if (r.overallStatus === "challenge-blocked") skip++;
+    else if (r.overallStatus === "recognizably-correct") pass++;
+    else fail++;
+  }
+  return makeCounts({ pass, fail, crash, timeout, skip });
+}
+
 async function main(): Promise<void> {
   const repoRoot = resolve(import.meta.dirname, "../..");
   const gitState = probeGit(repoRoot);
@@ -397,11 +414,7 @@ async function main(): Promise<void> {
       isSubset ? opts.runLabel : null,
       corpus.sites.length,
     ),
-    counts: makeCounts({
-      pass: Math.max(0, metrics.totalSites - metrics.crashes - metrics.timeouts),
-      crash: metrics.crashes,
-      timeout: metrics.timeouts,
-    }),
+    counts: countSiteResults(results),
     timeoutMs: opts.timeoutMs,
     processModel: "multi-process-sandboxed",
     reference: {
@@ -449,4 +462,7 @@ async function main(): Promise<void> {
   console.log(`Summary JSON: ${fullRunSummaryPath}`);
 }
 
-await main();
+const isMain = process.argv[1] && resolve(process.argv[1]) === resolve(import.meta.filename);
+if (isMain) {
+  await main();
+}

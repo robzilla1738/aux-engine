@@ -8,6 +8,8 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 
 import { parseJsonValue } from "../compat/json-schema.ts";
+import { countSiteResults } from "../compat/live-lab.ts";
+import type { SiteEvaluation } from "../compat/scoring.ts";
 import {
   makeCorpus,
   makeCounts,
@@ -94,4 +96,104 @@ test("refuses to emit a receipt from a dirty git tree", () => {
       }),
     /dirty/u,
   );
+});
+
+function makeSite(
+  overallStatus: SiteEvaluation["overallStatus"],
+  desktopCrashed: boolean,
+  desktopTimedOut: boolean,
+  narrowCrashed = false,
+  narrowTimedOut = false,
+): SiteEvaluation {
+  const emptyViewport = (crashed: boolean, timedOut: boolean): SiteEvaluation["desktop"] => ({
+    viewport: { name: "desktop", width: 1280, height: 800, dpr: 1 },
+    chrome: {
+      url: "https://example.com",
+      finalUrl: "https://example.com",
+      httpStatus: 200,
+      title: "",
+      wordCount: 0,
+      textSnippet: "",
+      domNodes: 0,
+      bodyBytes: 0,
+      jsExceptions: [],
+      failedResources: [],
+      screenshotPath: "",
+      elapsedMs: 0,
+      challengeDetected: false,
+      authWallDetected: false,
+      networkError: "",
+      interactiveLinksCount: 0,
+      interactiveControlsCount: 0,
+      chromeScrollWorked: false,
+      chromeFocusWorked: false,
+    },
+    aux: {
+      ok: !crashed && !timedOut,
+      exitCode: 0,
+      signal: null,
+      timedOut,
+      crashed,
+      screenshotPath: "",
+      reportPath: "",
+      elapsedMs: 0,
+      stderr: "",
+      failureCategory: "",
+      failureSignature: "",
+      telemetry: null,
+    },
+    comparison: null,
+    heatmapPath: "",
+    networkAvailable: true,
+    botChallengeOrAuthWall: overallStatus === "challenge-blocked",
+    auxPngProduced: false,
+    meaningfulRender: false,
+    meaningfulRejectReason: "",
+    recognizablyCorrect: overallStatus === "recognizably-correct",
+    visualFidelityScore: 0,
+    interactiveUsability: "blocked",
+    rootCauseBucket: "",
+    rootCauseDetail: "",
+  });
+  return {
+    site: {
+      rank: 1,
+      id: "s",
+      url: "https://example.com",
+      priority: false,
+      category: "test",
+      tags: [],
+      interactiveProbe: "none",
+    },
+    desktop: emptyViewport(desktopCrashed, desktopTimedOut),
+    narrow: emptyViewport(narrowCrashed, narrowTimedOut),
+    overallStatus,
+    primaryRootCauseBucket: "",
+    primaryRootCauseDetail: "",
+    combinedVisualFidelity: 0,
+  };
+}
+
+test("countSiteResults buckets every site exclusively without false passes or double counts", () => {
+  const counts = countSiteResults([
+    makeSite("recognizably-correct", false, false),
+    makeSite("meaningful-degraded", false, false),
+    makeSite("non-meaningful-png", false, false),
+    makeSite("failed", false, false),
+    makeSite("challenge-blocked", false, false),
+    makeSite("failed", true, false, false, true),
+    makeSite("failed", false, true),
+  ]);
+  assert.deepEqual(counts, {
+    total: 7,
+    executed: 6,
+    pass: 1,
+    fail: 3,
+    error: 0,
+    timeout: 1,
+    crash: 1,
+    skip: 1,
+    unrun: 0,
+    manual: 0,
+  });
 });

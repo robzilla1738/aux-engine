@@ -80,6 +80,27 @@ class ReportTest(unittest.TestCase):
         self.assertIn("spawns_sandbox", text)
         self.assertIn("All green: **True**", text)
 
+    def test_receipt_counts_track_ipc_cases_and_specgen(self) -> None:
+        base = {
+            "gates": [{"name": "fmt", "status": "pass"}],
+            "ipc": {"status": "pass"},
+            "cases": [{"suite": "reftest:css-color", "status": "pass"}],
+            "specgen": [{"path": "a"}],
+        }
+        self.assertEqual(verify_evidence.receipt_counts(base), (4, 0, 0))
+        self.assertEqual(
+            verify_evidence.receipt_counts({**base, "ipc": {"status": "fail"}}),
+            (3, 1, 0),
+        )
+        self.assertEqual(
+            verify_evidence.receipt_counts(
+                {**base, "cases": [{"suite": "reftest:css-color", "status": "fail"}]}
+            ),
+            (3, 1, 0),
+        )
+        self.assertEqual(verify_evidence.receipt_counts({**base, "cases": []}), (3, 1, 0))
+        self.assertEqual(verify_evidence.receipt_counts({**base, "specgen": []}), (3, 1, 0))
+
 
 if __name__ == "__main__":
     unittest.main()

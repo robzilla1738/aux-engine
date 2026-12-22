@@ -1517,10 +1517,11 @@ fn parse_rfc3339_key(text: &str) -> Result<i128, ReceiptError> {
     let minute = parse_digits(&text[14..16], text)?;
     let second = parse_digits(&text[17..19], text)?;
     if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
+        || day < 1
+        || day > days_in_month(year, month)
         || hour > 23
         || minute > 59
-        || second > 60
+        || second > 59
     {
         return Err(err(format!("invalid RFC-3339 timestamp '{text}'")));
     }
@@ -1574,6 +1575,18 @@ fn parse_digits(slice: &str, whole: &str) -> Result<u32, ReceiptError> {
     slice
         .parse::<u32>()
         .map_err(|_| err(format!("invalid RFC-3339 timestamp '{whole}'")))
+}
+
+fn days_in_month(year: u32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400) => {
+            29
+        }
+        2 => 28,
+        _ => 0,
+    }
 }
 
 fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
@@ -1712,5 +1725,14 @@ mod tests {
     fn utc_formatting_handles_known_epoch_dates() {
         assert_eq!(format_unix_utc(0), "1970-01-01T00:00:00Z");
         assert_eq!(format_unix_utc(1_766_415_600), "2025-12-22T15:00:00Z");
+    }
+
+    #[test]
+    fn rfc3339_rejects_impossible_calendar_dates_and_leap_second() {
+        assert!(parse_rfc3339_key("2026-02-31T00:00:00Z").is_err());
+        assert!(parse_rfc3339_key("2026-02-29T00:00:00Z").is_err());
+        assert!(parse_rfc3339_key("2024-02-29T00:00:00Z").is_ok());
+        assert!(parse_rfc3339_key("2026-04-31T00:00:00Z").is_err());
+        assert!(parse_rfc3339_key("2026-12-22T23:59:60Z").is_err());
     }
 }

@@ -591,6 +591,40 @@ def run_lab(
     return receipt, exit_code
 
 
+def count_evidence_sites(document: dict[str, Any], receipt_v2: Any) -> dict[str, int]:
+    """Bucket each site exclusively using per-site status; never fabricate passes."""
+    sites = document.get("sites")
+    if not isinstance(sites, list) or not sites:
+        metrics = document.get("metrics") or {}
+        total = int(metrics.get("totalSites", 100))
+        crashes = min(total, max(0, int(metrics.get("crashes", 0))))
+        timeouts = min(total - crashes, max(0, int(metrics.get("timeouts", 0))))
+        unrun = max(0, total - crashes - timeouts)
+        return receipt_v2.make_counts(crash=crashes, timeout=timeouts, unrun=unrun)
+    passed = failed = crashes = timeouts = skipped = 0
+    for site in sites:
+        desktop = site.get("desktop") or {}
+        narrow = site.get("narrow") or {}
+        cats = (desktop.get("auxFailureCategory"), narrow.get("auxFailureCategory"))
+        if "engine-crash" in cats or "spawn-error" in cats:
+            crashes += 1
+        elif "engine-timeout" in cats:
+            timeouts += 1
+        elif site.get("overallStatus") == "challenge-blocked":
+            skipped += 1
+        elif site.get("overallStatus") == "recognizably-correct":
+            passed += 1
+        else:
+            failed += 1
+    return receipt_v2.make_counts(
+        passed=passed,
+        failed=failed,
+        crash=crashes,
+        timeout=timeouts,
+        skip=skipped,
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo-root", default=str(REPO_ROOT))
@@ -650,20 +684,24 @@ def main(argv: list[str] | None = None) -> int:
         print(f"100-site-lab: {git_error}", file=sys.stderr)
         return 1
     live = receipt.get("live_lab")
-    if isinstance(live, dict) and isinstance(live.get("evidence"), dict):
-        metrics = live["evidence"].get("metrics") or {}
-        total_sites = int(metrics.get("totalSites", 100))
-        crashes = int(metrics.get("crashes", 0))
-        timeouts = int(metrics.get("timeouts", 0))
-        passed = max(0, total_sites - crashes - timeouts)
-        counts = receipt_v2.make_counts(passed=passed, crash=crashes, timeout=timeouts)
+    if isinstance(live, dict) and out_evidence.is_file():
+        try:
+            evidence_doc = json.loads(out_evidence.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as error:
+            print(f"100-site-lab: invalid evidence JSON for receipt: {error}", file=sys.stderr)
+            return 1
+        counts = count_evidence_sites(evidence_doc, receipt_v2)
     else:
         counts = receipt_v2.make_counts(unrun=100)
     aux_bin = repo_root / "target" / "release" / "ae-shell-headless"
     if not aux_bin.is_file():
         aux_bin = repo_root / "target" / "debug" / "ae-shell-headless"
     if not aux_bin.is_file():
-        aux_bin = Path(__file__).resolve()
+        if receipt["status"] == "blocked":
+            aux_bin = Path(__file__).resolve()
+        else:
+            print("100-site-lab: ae-shell-headless binary not found for binarySha256", file=sys.stderr)
+            return 1
     try:
         receipt_v2.write_receipt_for_file(
             out_receipt,

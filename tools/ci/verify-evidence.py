@@ -316,6 +316,41 @@ def write(out: Path, name: str, document: dict) -> None:
     (out / name).write_text(json.dumps(document, indent=2, sort_keys=True) + "\n")
 
 
+def receipt_counts(summary: dict) -> tuple[int, int, int]:
+    """Count every condition checked by `summary["all_green"]` as (pass, fail, unrun)."""
+    passed = 0
+    failed = 0
+    unrun = 0
+    for row in summary["gates"]:
+        if row["status"] == "pass":
+            passed += 1
+        elif row["status"] == "fail":
+            failed += 1
+        else:
+            unrun += 1
+    ipc_status = summary["ipc"]["status"]
+    if ipc_status == "pass":
+        passed += 1
+    elif ipc_status == "fail":
+        failed += 1
+    else:
+        unrun += 1
+    if summary["specgen"]:
+        passed += 1
+    else:
+        failed += 1
+    if not summary["cases"]:
+        failed += 1
+    for row in summary["cases"]:
+        if row["status"] == "pass":
+            passed += 1
+        elif row["status"] == "fail":
+            failed += 1
+        else:
+            unrun += 1
+    return passed, failed, unrun
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--out", required=True, type=Path)
@@ -356,9 +391,7 @@ def main(argv: list[str]) -> int:
 
     write(out, "summary.json", summary)
     (out / "report.md").write_text(report(summary))
-    passed = sum(1 for row in summary["gates"] if row["status"] == "pass")
-    failed = sum(1 for row in summary["gates"] if row["status"] == "fail")
-    unrun = len(summary["gates"]) - passed - failed
+    passed, failed, unrun = receipt_counts(summary)
     try:
         receipt_v2.write_receipt_for_file(
             out / "summary.json",

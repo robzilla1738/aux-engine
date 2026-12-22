@@ -279,6 +279,41 @@ class LabRunnerTest(unittest.TestCase):
         self.assertIn("corpus-missing", codes)
         self.assertIn("chrome-pin-missing", codes)
 
+    def test_count_evidence_sites_never_counts_broken_or_unattributed_sites_as_pass(self) -> None:
+        sys.path.insert(0, str(HERE.parent / "evidence"))
+        import receipt as receipt_v2
+
+        doc = {
+            "metrics": {"totalSites": 6, "crashes": 1, "timeouts": 1},
+            "sites": [
+                {"overallStatus": "recognizably-correct", "desktop": {}, "narrow": {}},
+                {"overallStatus": "meaningful-degraded", "desktop": {}, "narrow": {}},
+                {"overallStatus": "non-meaningful-png", "desktop": {}, "narrow": {}},
+                {"overallStatus": "failed", "desktop": {}, "narrow": {}},
+                {"overallStatus": "challenge-blocked", "desktop": {}, "narrow": {}},
+                {
+                    "overallStatus": "failed",
+                    "desktop": {"auxFailureCategory": "engine-crash"},
+                    "narrow": {"auxFailureCategory": "engine-timeout"},
+                },
+            ],
+        }
+        counts = lab.count_evidence_sites(doc, receipt_v2)
+        self.assertEqual(counts["pass"], 1)
+        self.assertEqual(counts["fail"], 3)
+        self.assertEqual(counts["skip"], 1)
+        self.assertEqual(counts["crash"], 1)
+        self.assertEqual(counts["timeout"], 0)
+        self.assertEqual(counts["total"], 6)
+
+        no_sites = {"metrics": {"totalSites": 100, "crashes": 2, "timeouts": 3}}
+        fallback = lab.count_evidence_sites(no_sites, receipt_v2)
+        self.assertEqual(fallback["pass"], 0)
+        self.assertEqual(fallback["crash"], 2)
+        self.assertEqual(fallback["timeout"], 3)
+        self.assertEqual(fallback["unrun"], 95)
+        self.assertEqual(fallback["total"], 100)
+
 
 if __name__ == "__main__":
     unittest.main()

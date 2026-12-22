@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 
 import {
   makeCorpus,
@@ -253,6 +253,20 @@ function writeReport(config: CliConfig, rows: ComparisonRow[]): void {
   writeFileSync(config.outputPath, `${JSON.stringify(report, null, 2)}\n`);
 }
 
+function resolveExecutablePath(command: string): string {
+  const token = command.split(/\s+/u)[0] ?? command;
+  if (token.length === 0) throw new Error("aux adapter command is empty");
+  const candidate = resolve(token);
+  if (existsSync(candidate)) return candidate;
+  const pathEnv = process.env.PATH ?? "";
+  for (const dir of pathEnv.split(delimiter)) {
+    if (dir.length === 0) continue;
+    const resolved = join(dir, token);
+    if (existsSync(resolved)) return resolved;
+  }
+  throw new Error(`cannot resolve aux adapter binary '${token}' for binarySha256`);
+}
+
 function main(): void {
   const repoRoot = resolve(import.meta.dirname, "../..");
   const gitState = probeGit(repoRoot);
@@ -270,8 +284,7 @@ function main(): void {
   }
   const endedAt = nowRfc3339Utc();
   writeReport(config, rows);
-  const auxExe = config.auxCommand.split(/\s+/u)[0] ?? config.auxCommand;
-  const binaryPath = existsSync(auxExe) ? resolve(auxExe) : resolve(import.meta.filename);
+  const binaryPath = resolveExecutablePath(config.auxCommand);
   const agreements = rows.filter((row) => row.agreement).length;
   const discrepancies = rows.length - agreements;
   writeReceiptForFile(config.outputPath, {

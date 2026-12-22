@@ -1,533 +1,1357 @@
-//! Durable MVCC store with a checksummed write-ahead log and compaction.
+//! Durable MVCC store v2 backed by a paged copy-on-write B+tree, bounded
+//! Clock page cache, checksummed segmented WAL, external blob files, per-store
+//! OS locking, group commit, and incremental checkpointing.
 //!
 //! Spec: Aux Engine SPEC §17 (pure-Rust MVCC storage with durable revisions);
-//! W3C `IndexedDB` 3.0 §3.3.1 (`durability` transaction hint: a `"strict"`
-//! transaction does not complete until its changes are flushed to the backing
-//! store). Every commit appends one checksummed frame and `fsync`s the log
-//! before returning. A truncated or checksum-mismatched tail frame belongs to
-//! an interrupted transaction: recovery discards it and stops at the last
-//! complete frame. Compaction writes a new checksummed snapshot, atomically
-//! renames it into place, and only then truncates the log. Because frames
-//! carry their revision, replay skips frames already covered by a snapshot, so
-//! a crash between the snapshot rename and the log truncation is harmless.
+//! W3C `IndexedDB` 3.0 §3.3.1 (`durability` transaction hint: `"relaxed"` is
+//! the default matching Chromium; `"strict"` flushes WAL and new blobs with
+//! `sync_data` before returning).
 
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::{KeyRange, KvError, Snapshot, Store, Transaction};
+use crate::blob::{self, BLOB_THRESHOLD};
+use crate::btree_file::{self, BatchOp, PagedCursor, StoredValue};
+use crate::pager::{MAX_USER_META, Meta, PAGE_SIZE, PageAllocator, Pager};
+use crate::wal::{self, WalOp, WalWriter};
+use crate::{Bound, KeyRange, KvError, Snapshot, Transaction, WriteOp};
 
-const SNAPSHOT_MAGIC: &[u8] = b"AEKS";
-const FRAME_MAGIC: &[u8] = b"AEKW";
-const VERSION: u8 = 1;
-const SNAPSHOT_PATH: &str = "snapshot";
-const WAL_PATH: &str = "wal";
+const DATA_FILE: &str = "data.db";
+const LOCK_FILE: &str = "store.lock";
+const DEFAULT_CACHE_BYTES: usize = 8 * 1024 * 1024;
+const DEFAULT_CHECKPOINT_THRESHOLD: usize = 4 * 1024 * 1024;
+const DEFAULT_WAL_SEGMENT_BYTES: u64 = 4 * 1024 * 1024;
 
-const OP_DELETE: u8 = 0;
-const OP_PUT: u8 = 1;
+static NEXT_STORE_NONCE: AtomicU64 = AtomicU64::new(1);
 
-type Pair = (Vec<u8>, Vec<u8>);
-type Pairs = Vec<Pair>;
-
-enum Op {
-    Delete(Vec<u8>),
-    Put(Vec<u8>, Vec<u8>),
+/// Durability guarantee applied when committing a transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Durability {
+    /// Writes WAL frames to the OS page cache immediately and syncs lazily on
+    /// checkpoint, [`DurableStore::sync`], or [`DurableStore::compact`].
+    /// Matches Chromium's default `IndexedDB` durability and SQLite
+    /// `PRAGMA synchronous=NORMAL`.
+    #[default]
+    Relaxed,
+    /// Flushes WAL frames and newly written blobs with `sync_data()` before
+    /// returning, matching SQLite `PRAGMA synchronous=FULL` and `IndexedDB`
+    /// `"strict"` transactions.
+    Strict,
 }
 
-/// A [`Store`] whose committed revisions live in a directory.
+/// Configuration for creating or opening a [`DurableStore`].
+#[derive(Debug, Clone)]
+pub struct DurableOptions {
+    /// Default commit durability when the caller does not override it.
+    pub durability: Durability,
+    /// Maximum memory budget for the B+tree page cache, in bytes.
+    pub cache_bytes: usize,
+    /// WAL overlay size that triggers an automatic checkpoint flush.
+    pub checkpoint_threshold_bytes: usize,
+    /// Target byte size at which the active WAL segment rotates.
+    pub wal_segment_bytes: u64,
+    /// Optional opaque header bytes (at most 256 bytes) persisted atomically
+    /// in the double-buffered meta pages on `create`.
+    pub user_meta: Vec<u8>,
+}
+
+impl Default for DurableOptions {
+    fn default() -> Self {
+        Self {
+            durability: Durability::Relaxed,
+            cache_bytes: DEFAULT_CACHE_BYTES,
+            checkpoint_threshold_bytes: DEFAULT_CHECKPOINT_THRESHOLD,
+            wal_segment_bytes: DEFAULT_WAL_SEGMENT_BYTES,
+            user_meta: Vec::new(),
+        }
+    }
+}
+
+impl DurableOptions {
+    fn effective_cache_bytes(&self) -> usize {
+        self.cache_bytes.max(PAGE_SIZE * 4)
+    }
+
+    fn effective_checkpoint_bytes(&self) -> usize {
+        let half_cache = self.effective_cache_bytes() / 2;
+        self.checkpoint_threshold_bytes
+            .min(half_cache)
+            .max(64 * 1024)
+    }
+}
+
+/// Runtime accounting for a [`DurableStore`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoreStats {
+    /// Number of pages currently resident in the bounded page cache.
+    pub cached_pages: usize,
+    /// Maximum number of pages the cache may hold.
+    pub cache_capacity: usize,
+    /// Cumulative page cache hits.
+    pub cache_hits: u64,
+    /// Cumulative page cache misses.
+    pub cache_misses: u64,
+    /// Total allocated pages in `data.db` (including meta pages 0 and 1).
+    pub page_count: u64,
+    /// Total bytes across all active WAL segment files.
+    pub wal_bytes: u64,
+    /// Approximate bytes held in the in-memory uncheckpointed WAL overlay.
+    pub wal_overlay_bytes: usize,
+    /// Number of checkpoints completed in this handle's lifetime.
+    pub checkpoints: u64,
+    /// Highest revision durably flushed into `data.db`.
+    pub checkpoint_rev: u64,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum OverlayValue {
+    Put(StoredValue),
+    Delete,
+}
+
+pub(crate) type OverlayMap = BTreeMap<Vec<u8>, OverlayValue>;
+type BatchList = Vec<(Vec<u8>, BatchOp)>;
+type OverlayLayers = Vec<Arc<OverlayMap>>;
+
+/// Immutable MVCC view pinned to one committed revision of a [`DurableStore`].
+pub(crate) struct PagedView {
+    pub pager: Arc<Pager>,
+    pub dir: PathBuf,
+    pub revision: u64,
+    pub root_page: u64,
+    pub tx_id: u64,
+    pub logical_bytes: Option<u64>,
+    pub base_logical_bytes: u64,
+    /// Newer-to-older overlay layers above `root_page`.
+    pub layers: Vec<Arc<OverlayMap>>,
+}
+
+impl std::fmt::Debug for PagedView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PagedView")
+            .field("revision", &self.revision)
+            .field("root_page", &self.root_page)
+            .field("tx_id", &self.tx_id)
+            .field("layers", &self.layers.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PagedView {
+    pub(crate) fn compute_bytes(&self) -> u64 {
+        if let Some(known) = self.logical_bytes {
+            return known;
+        }
+        compute_overlay_bytes(
+            &self.pager,
+            &self.dir,
+            self.root_page,
+            self.base_logical_bytes,
+            &self.layers,
+        )
+        .unwrap_or(self.base_logical_bytes)
+    }
+
+    pub(crate) fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, KvError> {
+        for layer in &self.layers {
+            if let Some(entry) = layer.get(key) {
+                return match entry {
+                    OverlayValue::Delete => Ok(None),
+                    OverlayValue::Put(val) => val.materialize(&self.dir).map(Some),
+                };
+            }
+        }
+        btree_file::get(&self.pager, &self.dir, self.root_page, key)
+    }
+
+    pub(crate) fn value_len(&self, key: &[u8]) -> Result<Option<u64>, KvError> {
+        for layer in &self.layers {
+            if let Some(entry) = layer.get(key) {
+                return match entry {
+                    OverlayValue::Delete => Ok(None),
+                    OverlayValue::Put(val) => Ok(Some(val.len_u64())),
+                };
+            }
+        }
+        btree_file::get_value_len(&self.pager, &self.dir, self.root_page, key)
+    }
+
+    pub(crate) fn scan(&self, range: &KeyRange) -> PagedScan {
+        let base = PagedCursor::new(
+            Arc::clone(&self.pager),
+            self.dir.clone(),
+            self.root_page,
+            &range.lower,
+            range.upper.clone(),
+        );
+        if self.layers.iter().all(|layer| layer.is_empty()) {
+            return PagedScan::Direct(base);
+        }
+        let mut merged = BTreeMap::new();
+        for layer in self.layers.iter().rev() {
+            for (k, v) in layer.iter() {
+                if key_in_range(k, range) {
+                    merged.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        PagedScan::Merged {
+            dir: self.dir.clone(),
+            base,
+            base_peek: None,
+            overlay: Box::new(merged.into_iter().peekable()),
+            base_error: None,
+        }
+    }
+}
+
+impl Drop for PagedView {
+    fn drop(&mut self) {
+        self.pager.pinned.unpin(self.tx_id);
+    }
+}
+
+pub(crate) enum PagedScan {
+    Direct(PagedCursor),
+    Merged {
+        dir: PathBuf,
+        base: PagedCursor,
+        base_peek: Option<(Vec<u8>, Vec<u8>)>,
+        overlay:
+            Box<std::iter::Peekable<std::collections::btree_map::IntoIter<Vec<u8>, OverlayValue>>>,
+        base_error: Option<KvError>,
+    },
+}
+
+impl PagedScan {
+    pub(crate) fn error(&self) -> Option<&KvError> {
+        match self {
+            Self::Direct(cursor) => cursor.error(),
+            Self::Merged {
+                base, base_error, ..
+            } => base_error.as_ref().or_else(|| base.error()),
+        }
+    }
+}
+
+impl Iterator for PagedScan {
+    type Item = (Vec<u8>, Vec<u8>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Direct(cursor) => cursor.next(),
+            Self::Merged {
+                dir,
+                base,
+                base_peek,
+                overlay,
+                base_error,
+            } => loop {
+                if base_peek.is_none() {
+                    *base_peek = base.next();
+                }
+                match (base_peek.as_ref(), overlay.peek()) {
+                    (None, None) => return None,
+                    (Some(_), None) => return base_peek.take(),
+                    (None, Some(_)) => {
+                        let (k, v) = overlay.next()?;
+                        if let OverlayValue::Put(val) = v {
+                            match val.materialize(dir) {
+                                Ok(bytes) => return Some((k, bytes)),
+                                Err(err) => {
+                                    *base_error = Some(err);
+                                    return None;
+                                }
+                            }
+                        }
+                    }
+                    (Some((bk, _)), Some((ok, _))) => match bk.cmp(ok) {
+                        std::cmp::Ordering::Less => return base_peek.take(),
+                        std::cmp::Ordering::Greater => {
+                            let (k, v) = overlay.next()?;
+                            if let OverlayValue::Put(val) = v {
+                                match val.materialize(dir) {
+                                    Ok(bytes) => return Some((k, bytes)),
+                                    Err(err) => {
+                                        *base_error = Some(err);
+                                        return None;
+                                    }
+                                }
+                            }
+                        }
+                        std::cmp::Ordering::Equal => {
+                            let _ = base_peek.take();
+                            let (k, v) = overlay.next()?;
+                            if let OverlayValue::Put(val) = v {
+                                match val.materialize(dir) {
+                                    Ok(bytes) => return Some((k, bytes)),
+                                    Err(err) => {
+                                        *base_error = Some(err);
+                                        return None;
+                                    }
+                                }
+                            }
+                        }
+                    },
+                }
+            },
+        }
+    }
+}
+
+#[derive(Debug)]
+struct IncrementalCheckpoint {
+    staging_tx_id: u64,
+    staging_rev: u64,
+    staging_root: u64,
+    alloc_page_count: u64,
+    alloc_free_head: u64,
+    entry_delta: i64,
+    byte_delta: i64,
+    freed_blobs: Vec<u64>,
+    /// Overlay layers captured when this checkpoint began (newest-to-oldest).
+    /// Stay readable until `finish_checkpoint` flips `meta.root_page`.
+    captured_layers: Vec<Arc<OverlayMap>>,
+    remaining: Vec<(Vec<u8>, BatchOp)>,
+}
+
+/// A durable MVCC key-value store owning an exclusive lock on its directory.
 #[derive(Debug)]
 pub struct DurableStore {
-    directory: PathBuf,
-    store: Store,
+    dir: PathBuf,
+    _lock: File,
+    pager: Arc<Pager>,
+    meta: Meta,
+    wal: WalWriter,
+    options: DurableOptions,
+    revision: u64,
+    head_overlay: Arc<OverlayMap>,
+    frozen_overlays: Vec<Arc<OverlayMap>>,
+    overlay_bytes: usize,
+    overlay_dirty_bytes_cache: bool,
+    cached_logical_bytes: u64,
+    unsynced_blobs: Vec<u64>,
+    dead_blobs: VecDeque<(u64, u64)>,
+    checkpoints: u64,
+    pending_checkpoint: Option<IncrementalCheckpoint>,
+    /// True during `open_with_options` replay so checkpoints never truncate or
+    /// delete segments while `wal::replay_segments` is still reading them.
+    replaying: bool,
 }
 
 impl DurableStore {
-    /// Creates an empty durable store in `directory`.
+    /// Creates an empty durable store in `directory` with default options
+    /// (relaxed durability matching Chromium, 8 MiB bounded page cache).
     ///
     /// # Errors
-    /// Returns [`KvError::AlreadyExists`] when the directory already holds a
-    /// snapshot or log, and [`KvError::Io`] when the directory or files cannot
-    /// be created.
+    /// Returns [`KvError::AlreadyExists`], [`KvError::Locked`], or [`KvError::Io`].
     pub fn create(directory: &Path) -> Result<Self, KvError> {
-        fs::create_dir_all(directory).map_err(|error| io_error(&error))?;
-        let snapshot = directory.join(SNAPSHOT_PATH);
-        let wal = directory.join(WAL_PATH);
-        if snapshot.exists() || wal.exists() {
-            return Err(KvError::AlreadyExists);
-        }
-        let durable = Self {
-            directory: directory.to_path_buf(),
-            store: Store::new(),
-        };
-        durable.write_snapshot(0, &[])?;
-        write_new_file(&wal, &[])?;
-        sync_directory(directory)?;
-        Ok(durable)
+        Self::create_with_options(directory, DurableOptions::default())
     }
 
-    /// Opens a durable store and recovers the last complete committed revision.
-    ///
-    /// An incomplete or checksum-mismatched tail frame is an interrupted
-    /// transaction. It is truncated and not applied. Any complete frame after
-    /// the recovered point is not replayed.
+    /// Creates an empty durable store in `directory` with explicit options.
     ///
     /// # Errors
-    /// Returns [`KvError::NotFound`] when the snapshot is absent,
-    /// [`KvError::Corrupt`] when the snapshot, a committed frame, or the
-    /// revision sequence is damaged, and [`KvError::Io`] when the files cannot
-    /// be read or truncated.
-    pub fn open(directory: &Path) -> Result<Self, KvError> {
-        let snapshot_path = directory.join(SNAPSHOT_PATH);
-        if !snapshot_path.exists() {
-            return Err(KvError::NotFound);
+    /// Returns [`KvError::AlreadyExists`], [`KvError::Locked`],
+    /// [`KvError::LengthOverflow`], or [`KvError::Io`].
+    pub fn create_with_options(directory: &Path, options: DurableOptions) -> Result<Self, KvError> {
+        if options.user_meta.len() > MAX_USER_META {
+            return Err(KvError::LengthOverflow);
         }
-        let (revision, pairs) = read_snapshot(&snapshot_path)?;
-        let mut store = Store::restore(revision, pairs)?;
-        let wal_path = directory.join(WAL_PATH);
-        let bytes = if wal_path.exists() {
-            fs::read(&wal_path).map_err(|error| io_error(&error))?
-        } else {
-            Vec::new()
-        };
-        let recovered = replay(&mut store, &bytes)?;
-        if recovered < bytes.len() {
-            truncate_file(&wal_path, recovered)?;
+        fs::create_dir_all(directory).map_err(|error| io_error(&error))?;
+        let lock = acquire_store_lock(directory)?;
+        let data_path = directory.join(DATA_FILE);
+        if data_path.exists() {
+            return Err(KvError::AlreadyExists);
         }
-        if !wal_path.exists() {
-            write_new_file(&wal_path, &[])?;
-        }
+        let store_id = generate_store_id();
+        let meta = Meta::new(store_id, options.user_meta.clone())?;
+        let pager = Arc::new(Pager::create(
+            &data_path,
+            &meta,
+            options.effective_cache_bytes(),
+        )?);
+        let wal = WalWriter::open_segment(directory, store_id, 1, options.wal_segment_bytes)?;
+        sync_dir(directory)?;
+
+        let logical_bytes = meta.logical_bytes;
         Ok(Self {
-            directory: directory.to_path_buf(),
-            store,
+            dir: directory.to_path_buf(),
+            _lock: lock,
+            pager,
+            meta,
+            wal,
+            options,
+            revision: 0,
+            head_overlay: Arc::new(BTreeMap::new()),
+            frozen_overlays: Vec::new(),
+            overlay_bytes: 0,
+            overlay_dirty_bytes_cache: false,
+            cached_logical_bytes: logical_bytes,
+            unsynced_blobs: Vec::new(),
+            dead_blobs: VecDeque::new(),
+            checkpoints: 0,
+            pending_checkpoint: None,
+            replaying: false,
         })
     }
 
-    /// Committed in-memory revision.
+    /// Opens an existing durable store and recovers the last valid committed
+    /// prefix with default options.
+    ///
+    /// # Errors
+    /// Returns [`KvError::NotFound`], [`KvError::Locked`], [`KvError::Corrupt`],
+    /// or [`KvError::Io`].
+    pub fn open(directory: &Path) -> Result<Self, KvError> {
+        Self::open_with_options(directory, DurableOptions::default())
+    }
+
+    /// Opens an existing durable store with explicit options.
+    ///
+    /// # Errors
+    /// Returns [`KvError::NotFound`], [`KvError::Locked`], [`KvError::Corrupt`],
+    /// or [`KvError::Io`].
+    pub fn open_with_options(directory: &Path, options: DurableOptions) -> Result<Self, KvError> {
+        if !directory.exists() {
+            return Err(KvError::NotFound);
+        }
+        let lock = acquire_store_lock(directory)?;
+        let data_path = directory.join(DATA_FILE);
+        if !data_path.exists() {
+            return Err(KvError::NotFound);
+        }
+        blob::cleanup_temp_blobs(directory)?;
+        let (pager, meta) = Pager::open(&data_path, options.effective_cache_bytes())?;
+        let pager = Arc::new(pager);
+        let store_id = meta.store_id;
+        let checkpoint_rev = meta.wal_checkpoint_rev;
+        let min_segment = meta.wal_min_segment;
+        let logical_bytes = meta.logical_bytes;
+        let ckpt_threshold = options.effective_checkpoint_bytes();
+
+        let mut store = Self {
+            dir: directory.to_path_buf(),
+            _lock: lock,
+            pager,
+            meta,
+            wal: WalWriter::open_segment(
+                directory,
+                store_id,
+                min_segment.max(1),
+                options.wal_segment_bytes,
+            )?,
+            options,
+            revision: checkpoint_rev,
+            head_overlay: Arc::new(BTreeMap::new()),
+            frozen_overlays: Vec::new(),
+            overlay_bytes: 0,
+            overlay_dirty_bytes_cache: false,
+            cached_logical_bytes: logical_bytes,
+            unsynced_blobs: Vec::new(),
+            dead_blobs: VecDeque::new(),
+            checkpoints: 0,
+            pending_checkpoint: None,
+            replaying: true,
+        };
+
+        let strict = matches!(store.options.durability, Durability::Strict);
+        let (active_segment, recovered_rev) = wal::replay_segments(
+            directory,
+            store_id,
+            checkpoint_rev,
+            min_segment,
+            strict,
+            |frame| store.apply_replayed_frame(frame, ckpt_threshold),
+        )?;
+        store.replaying = false;
+        store.revision = recovered_rev;
+        if store.overlay_bytes >= ckpt_threshold {
+            store.flush_checkpoint_full()?;
+        }
+        store.wal = WalWriter::open_segment(
+            directory,
+            store_id,
+            active_segment.max(1),
+            store.options.wal_segment_bytes,
+        )?;
+        if store.meta.wal_checkpoint_rev >= store.revision && store.overlay_is_empty() {
+            wal::remove_segments_before(directory, active_segment.max(1))?;
+            store.wal.reset_empty()?;
+            if store.meta.wal_min_segment != active_segment.max(1) {
+                store.meta.wal_min_segment = active_segment.max(1);
+                store.pager.write_meta(&store.meta)?;
+            }
+        }
+        Ok(store)
+    }
+
+    /// Committed revision.
     #[must_use]
     pub const fn revision(&self) -> u64 {
-        self.store.revision()
+        self.revision
     }
 
-    /// Encoded bytes in the committed tree.
+    /// Sum of key and value lengths in the committed revision.
+    ///
+    /// Computes the exact delta across any uncheckpointed blind writes lazily
+    /// on demand so hot blind `insert`/`commit` paths perform zero disk reads.
     #[must_use]
-    pub const fn bytes(&self) -> u64 {
-        self.store.bytes()
+    pub fn bytes(&self) -> u64 {
+        if !self.overlay_dirty_bytes_cache {
+            return self.cached_logical_bytes;
+        }
+        self.compute_exact_logical_bytes()
+            .unwrap_or(self.cached_logical_bytes)
     }
 
-    /// Read-only view of the committed revision.
+    /// Opaque header bytes persisted on creation.
+    #[must_use]
+    pub fn user_meta(&self) -> &[u8] {
+        &self.meta.user_meta
+    }
+
+    /// Active default durability setting.
+    #[must_use]
+    pub const fn durability(&self) -> Durability {
+        self.options.durability
+    }
+
+    /// Updates the default durability setting for subsequent commits.
+    pub const fn set_durability(&mut self, durability: Durability) {
+        self.options.durability = durability;
+    }
+
+    /// Read-only MVCC view pinned to the current committed revision.
     #[must_use]
     pub fn snapshot(&self) -> Snapshot {
-        self.store.snapshot()
+        self.pager.pinned.pin(self.meta.tx_id);
+        let layers = self.current_layers();
+        let view = Arc::new(PagedView {
+            pager: Arc::clone(&self.pager),
+            dir: self.dir.clone(),
+            revision: self.revision,
+            root_page: self.meta.root_page,
+            tx_id: self.meta.tx_id,
+            logical_bytes: if self.overlay_dirty_bytes_cache {
+                None
+            } else {
+                Some(self.cached_logical_bytes)
+            },
+            base_logical_bytes: self.meta.logical_bytes,
+            layers,
+        });
+        Snapshot::from_paged(view)
     }
 
-    /// Overlay of the committed revision.
+    /// Write overlay based on the current committed revision.
     #[must_use]
     pub fn transaction(&self) -> Transaction {
-        self.store.snapshot().transaction()
+        self.snapshot().transaction()
     }
 
-    /// Publishes `transaction` and appends its log frame.
+    /// Publishes `transaction` using the store's default durability.
     ///
-    /// A clean transaction returns the current revision and writes nothing.
-    /// A stale dirty transaction returns [`KvError::Conflict`] and writes
-    /// nothing. If the log append fails, the in-memory store is restored to
-    /// the previous revision so the commit is atomic on both sides.
+    /// Appends ONLY the transaction's write set to the WAL — never scans the
+    /// database or previous snapshot.
     ///
     /// # Errors
-    /// Returns the same commit errors as [`Store::commit`] or
-    /// [`KvError::Io`] when the frame cannot be written or flushed.
+    /// Returns [`KvError::Conflict`], [`KvError::LengthOverflow`], or [`KvError::Io`].
     pub fn commit(&mut self, transaction: Transaction) -> Result<u64, KvError> {
+        self.commit_with_durability(transaction, self.options.durability)
+    }
+
+    /// Publishes `transaction` with an explicit durability override.
+    ///
+    /// # Errors
+    /// Returns [`KvError::Conflict`], [`KvError::LengthOverflow`], or [`KvError::Io`].
+    pub fn commit_with_durability(
+        &mut self,
+        transaction: Transaction,
+        durability: Durability,
+    ) -> Result<u64, KvError> {
         if !transaction.is_dirty() {
-            return self.store.commit(transaction);
+            return Ok(self.revision);
         }
-        let base = self.store.snapshot();
-        let ops = diff(&base, &transaction);
-        let previous = self.store.clone();
-        let revision = self.store.commit(transaction)?;
-        let frame = encode_frame(revision, &ops)?;
-        let wal_path = self.directory.join(WAL_PATH);
-        if let Err(error) = append_frame(&wal_path, &frame) {
-            self.store = previous;
+        if transaction.base_revision() != self.revision {
+            return Err(KvError::Conflict {
+                base: transaction.base_revision(),
+                current: self.revision,
+            });
+        }
+        let write_set = transaction.into_write_set();
+        let new_rev = self
+            .revision
+            .checked_add(1)
+            .ok_or(KvError::LengthOverflow)?;
+        let strict = matches!(durability, Durability::Strict);
+
+        let (wal_ops, new_blob_ids) = self.stage_write_set(write_set, strict)?;
+        self.wal.clear_batch();
+        self.wal.reserve_batch(estimate_wal_bytes(&wal_ops));
+        self.wal.encode_into_batch(new_rev, &wal_ops)?;
+        if let Err(error) = self.wal.flush_batch(strict) {
+            for id in new_blob_ids {
+                let _ = blob::remove_blob(&self.dir, id);
+            }
             return Err(error);
         }
-        Ok(revision)
+
+        if strict {
+            self.unsynced_blobs.clear();
+        } else {
+            self.unsynced_blobs.extend(new_blob_ids);
+        }
+
+        self.record_overlay_ops(wal_ops);
+        self.revision = new_rev;
+        self.wal.maybe_rotate(strict)?;
+
+        if self.overlay_bytes >= self.options.effective_checkpoint_bytes()
+            || self.frozen_overlays.len() >= 8
+        {
+            self.flush_checkpoint_full()?;
+        }
+        Ok(new_rev)
     }
 
-    /// Writes a complete snapshot and then truncates the log.
-    ///
-    /// The snapshot is written to a temporary file, `fsync`ed, renamed over the
-    /// previous snapshot, and the directory is `fsync`ed before the log is
-    /// truncated. A crash before the truncation leaves old frames in the log;
-    /// recovery skips frames at or below the snapshot revision.
+    /// Group-commits a batch of transactions with a single WAL write and at
+    /// most one `sync_data()` call.
     ///
     /// # Errors
-    /// Returns [`KvError::Io`] or [`KvError::LengthOverflow`] when the snapshot
-    /// cannot be written.
+    /// Returns [`KvError::Io`] or [`KvError::LengthOverflow`] when the WAL
+    /// batch itself cannot be written; per-transaction stale conflicts are
+    /// reported inside the returned vector without aborting valid siblings.
+    pub fn commit_batch(
+        &mut self,
+        transactions: Vec<Transaction>,
+        durability: Durability,
+    ) -> Result<Vec<Result<u64, KvError>>, KvError> {
+        let strict = matches!(durability, Durability::Strict);
+        let mut results = Vec::with_capacity(transactions.len());
+        let mut staged = Vec::new();
+        let mut pending_rev = self.revision;
+        let mut batch_blobs = Vec::new();
+        self.wal.clear_batch();
+
+        for tx in transactions {
+            if !tx.is_dirty() {
+                results.push(Ok(pending_rev));
+                continue;
+            }
+            if tx.base_revision() != pending_rev {
+                results.push(Err(KvError::Conflict {
+                    base: tx.base_revision(),
+                    current: pending_rev,
+                }));
+                continue;
+            }
+            let Some(next_rev) = pending_rev.checked_add(1) else {
+                results.push(Err(KvError::LengthOverflow));
+                continue;
+            };
+            let write_set = tx.into_write_set();
+            let (wal_ops, new_blobs) = self.stage_write_set(write_set, strict)?;
+            self.wal.reserve_batch(estimate_wal_bytes(&wal_ops));
+            self.wal.encode_into_batch(next_rev, &wal_ops)?;
+            batch_blobs.extend(new_blobs);
+            staged.push(wal_ops);
+            pending_rev = next_rev;
+            results.push(Ok(next_rev));
+        }
+
+        if let Err(error) = self.wal.flush_batch(strict) {
+            for id in batch_blobs {
+                let _ = blob::remove_blob(&self.dir, id);
+            }
+            return Err(error);
+        }
+
+        if strict {
+            self.unsynced_blobs.clear();
+        } else {
+            self.unsynced_blobs.extend(batch_blobs);
+        }
+        for wal_ops in staged {
+            self.record_overlay_ops(wal_ops);
+        }
+        self.revision = pending_rev;
+        self.wal.maybe_rotate(strict)?;
+        if self.overlay_bytes >= self.options.effective_checkpoint_bytes()
+            || self.frozen_overlays.len() >= 8
+        {
+            self.flush_checkpoint_full()?;
+        }
+        Ok(results)
+    }
+
+    /// Flushes any pending relaxed-durability WAL frames and blobs to disk.
+    ///
+    /// # Errors
+    /// Returns [`KvError::Io`].
+    pub fn sync(&mut self) -> Result<(), KvError> {
+        if !self.unsynced_blobs.is_empty() {
+            blob::sync_blob_files(&self.dir, &self.unsynced_blobs)?;
+            self.unsynced_blobs.clear();
+        }
+        self.wal.sync()
+    }
+
+    /// Advances an incremental checkpoint by at most `max_ops` keys, returning
+    /// the number of keys flushed in this step (0 when already clean).
+    ///
+    /// # Errors
+    /// Returns [`KvError::Corrupt`], [`KvError::LengthOverflow`], or [`KvError::Io`].
+    pub fn checkpoint_step(&mut self, max_ops: usize) -> Result<usize, KvError> {
+        if max_ops == 0 {
+            return Ok(0);
+        }
+        if self.pending_checkpoint.is_none() {
+            if self.overlay_is_empty() {
+                return Ok(0);
+            }
+            if !self.unsynced_blobs.is_empty() {
+                blob::sync_blob_files(&self.dir, &self.unsynced_blobs)?;
+                self.unsynced_blobs.clear();
+            }
+            let (ops, captured_layers) = self.take_overlay_ops(true);
+            let next_tx = self
+                .meta
+                .tx_id
+                .checked_add(1)
+                .ok_or(KvError::LengthOverflow)?;
+            self.pending_checkpoint = Some(IncrementalCheckpoint {
+                staging_tx_id: next_tx,
+                staging_rev: self.revision,
+                staging_root: self.meta.root_page,
+                alloc_page_count: self.meta.page_count,
+                alloc_free_head: self.meta.free_list_head,
+                entry_delta: 0,
+                byte_delta: 0,
+                freed_blobs: Vec::new(),
+                captured_layers,
+                remaining: ops,
+            });
+        }
+
+        let Some(mut state) = self.pending_checkpoint.take() else {
+            return Ok(0);
+        };
+        let take = max_ops.min(state.remaining.len());
+        let chunk: Vec<(Vec<u8>, BatchOp)> = state.remaining.drain(0..take).collect();
+
+        let mut temp_meta = self.meta.clone();
+        temp_meta.page_count = state.alloc_page_count;
+        temp_meta.free_list_head = state.alloc_free_head;
+        let mut alloc = PageAllocator::new(&self.pager, &temp_meta, state.staging_tx_id)?;
+        let res = btree_file::apply_batch(
+            &self.pager,
+            &self.dir,
+            &mut alloc,
+            state.staging_root,
+            state.staging_tx_id,
+            &mut self.meta.next_blob_id,
+            &chunk,
+        )?;
+        for page_id in &res.freed_pages {
+            alloc.free_later(*page_id);
+        }
+        let (new_page_count, new_free_head) = alloc.finish()?;
+        state.staging_root = res.root_page;
+        state.alloc_page_count = new_page_count;
+        state.alloc_free_head = new_free_head;
+        state.entry_delta += res.entry_delta;
+        state.byte_delta += res.byte_delta;
+        state.freed_blobs.extend(res.freed_blobs);
+
+        if state.remaining.is_empty() {
+            self.finish_checkpoint(state)?;
+        } else {
+            self.pending_checkpoint = Some(state);
+        }
+        Ok(take)
+    }
+
+    /// Checkpoints all pending WAL mutations into `data.db`, syncs metadata,
+    /// truncates/removes covered WAL segments, and reclaims dead blobs.
+    ///
+    /// # Errors
+    /// Returns [`KvError::Corrupt`], [`KvError::LengthOverflow`], or [`KvError::Io`].
     pub fn compact(&mut self) -> Result<(), KvError> {
-        let revision = self.store.revision();
-        let pairs: Vec<(Vec<u8>, Vec<u8>)> = self.store.snapshot().scan(&KeyRange::all()).collect();
-        self.write_snapshot(revision, &pairs)?;
-        let wal_path = self.directory.join(WAL_PATH);
-        truncate_file(&wal_path, 0)?;
-        sync_directory(&self.directory)?;
+        self.sync()?;
+        self.flush_checkpoint_full()?;
+        self.reclaim_dead_blobs();
         Ok(())
     }
 
-    /// Bytes currently held in the write-ahead log.
+    /// Bytes currently held across all active WAL segment files.
     ///
     /// # Errors
-    /// Returns [`KvError::Io`] when the log metadata cannot be read.
+    /// Returns [`KvError::Io`].
     pub fn wal_bytes(&self) -> Result<u64, KvError> {
-        let metadata =
-            fs::metadata(self.directory.join(WAL_PATH)).map_err(|error| io_error(&error))?;
-        Ok(metadata.len())
+        wal::total_wal_bytes(&self.dir)
     }
 
-    /// Bytes currently held in the snapshot file.
+    /// Bytes currently held in `data.db`.
     ///
     /// # Errors
-    /// Returns [`KvError::Io`] when the snapshot metadata cannot be read.
+    /// Returns [`KvError::Io`].
     pub fn snapshot_bytes(&self) -> Result<u64, KvError> {
-        let metadata =
-            fs::metadata(self.directory.join(SNAPSHOT_PATH)).map_err(|error| io_error(&error))?;
-        Ok(metadata.len())
+        self.pager.file_len()
     }
 
-    fn write_snapshot(&self, revision: u64, pairs: &[(Vec<u8>, Vec<u8>)]) -> Result<(), KvError> {
-        let pairs: Pairs = pairs.to_vec();
-        let bytes = encode_snapshot(revision, &pairs)?;
-        atomic_write(&self.directory, SNAPSHOT_PATH, &bytes)
+    /// Runtime statistics for cache bounds and checkpoint state.
+    ///
+    /// # Errors
+    /// Returns [`KvError::Io`].
+    pub fn stats(&self) -> Result<StoreStats, KvError> {
+        let (cached_pages, cache_capacity, cache_hits, cache_misses) = self.pager.cache_stats();
+        Ok(StoreStats {
+            cached_pages,
+            cache_capacity,
+            cache_hits,
+            cache_misses,
+            page_count: self.meta.page_count,
+            wal_bytes: self.wal_bytes()?,
+            wal_overlay_bytes: self.overlay_bytes,
+            checkpoints: self.checkpoints,
+            checkpoint_rev: self.meta.wal_checkpoint_rev,
+        })
     }
-}
 
-fn diff(base: &Snapshot, transaction: &Transaction) -> Vec<Op> {
-    let mut old = base.scan(&KeyRange::all());
-    let mut new = transaction.scan(&KeyRange::all());
-    let mut old_next = old.next();
-    let mut new_next = new.next();
-    let mut ops = Vec::new();
-    loop {
-        match (old_next.take(), new_next.take()) {
-            (None, None) => break,
-            (None, Some((key, value))) => {
-                ops.push(Op::Put(key, value));
-                new_next = new.next();
-            }
-            (Some((key, _)), None) => {
-                ops.push(Op::Delete(key));
-                old_next = old.next();
-            }
-            (Some((old_key, old_value)), Some((new_key, new_value))) => {
-                match old_key.cmp(&new_key) {
-                    std::cmp::Ordering::Less => {
-                        ops.push(Op::Delete(old_key));
-                        old_next = old.next();
-                        new_next = Some((new_key, new_value));
-                    }
-                    std::cmp::Ordering::Greater => {
-                        ops.push(Op::Put(new_key, new_value));
-                        new_next = new.next();
-                        old_next = Some((old_key, old_value));
-                    }
-                    std::cmp::Ordering::Equal => {
-                        if old_value != new_value {
-                            ops.push(Op::Put(new_key, new_value));
-                        }
-                        old_next = old.next();
-                        new_next = new.next();
-                    }
-                }
+    fn apply_replayed_frame(
+        &mut self,
+        frame: wal::WalFrame,
+        ckpt_threshold: usize,
+    ) -> Result<(), KvError> {
+        for op in &frame.ops {
+            if let WalOp::PutBlob(_, blob_ref) = op
+                && blob_ref.id >= self.meta.next_blob_id
+            {
+                self.meta.next_blob_id =
+                    blob_ref.id.checked_add(1).ok_or(KvError::LengthOverflow)?;
             }
         }
-    }
-    ops
-}
-
-fn encode_snapshot(revision: u64, pairs: &[Pair]) -> Result<Vec<u8>, KvError> {
-    let mut body = Vec::new();
-    body.extend_from_slice(SNAPSHOT_MAGIC);
-    body.push(VERSION);
-    body.extend_from_slice(&revision.to_be_bytes());
-    let count = u64::try_from(pairs.len()).map_err(|_| KvError::LengthOverflow)?;
-    body.extend_from_slice(&count.to_be_bytes());
-    for (key, value) in pairs {
-        write_blob(&mut body, key)?;
-        write_blob(&mut body, value)?;
-    }
-    Ok(seal(body))
-}
-
-fn read_snapshot(path: &Path) -> Result<(u64, Pairs), KvError> {
-    let bytes = fs::read(path).map_err(|error| io_error(&error))?;
-    let bytes = unseal(&bytes)?;
-    if bytes.get(..4) != Some(SNAPSHOT_MAGIC) || bytes.get(4) != Some(&VERSION) {
-        return Err(KvError::Corrupt);
-    }
-    let revision = read_u64(bytes.get(5..13).ok_or(KvError::Corrupt)?)?;
-    let count = read_u64(bytes.get(13..21).ok_or(KvError::Corrupt)?)?;
-    let mut rest = bytes.get(21..).ok_or(KvError::Corrupt)?;
-    let mut pairs = Vec::new();
-    for _ in 0..count {
-        let (key, next) = read_blob(rest).ok_or(KvError::Corrupt)?;
-        let (value, next) = read_blob(next).ok_or(KvError::Corrupt)?;
-        pairs.push((key, value));
-        rest = next;
-    }
-    if !rest.is_empty() {
-        return Err(KvError::Corrupt);
-    }
-    Ok((revision, pairs))
-}
-
-fn encode_frame(revision: u64, ops: &[Op]) -> Result<Vec<u8>, KvError> {
-    let mut payload = Vec::new();
-    let count = u32::try_from(ops.len()).map_err(|_| KvError::LengthOverflow)?;
-    payload.extend_from_slice(&count.to_be_bytes());
-    for op in ops {
-        match op {
-            Op::Delete(key) => {
-                payload.push(OP_DELETE);
-                write_blob(&mut payload, key)?;
-            }
-            Op::Put(key, value) => {
-                payload.push(OP_PUT);
-                write_blob(&mut payload, key)?;
-                write_blob(&mut payload, value)?;
-            }
+        self.record_overlay_ops(frame.ops);
+        self.revision = frame.revision;
+        if self.overlay_bytes >= ckpt_threshold && !self.overlay_has_large_key() {
+            self.flush_checkpoint_full()?;
         }
+        Ok(())
     }
-    let len = u32::try_from(payload.len()).map_err(|_| KvError::LengthOverflow)?;
-    let mut body = Vec::with_capacity(payload.len() + 17);
-    body.extend_from_slice(FRAME_MAGIC);
-    body.extend_from_slice(&revision.to_be_bytes());
-    body.extend_from_slice(&len.to_be_bytes());
-    body.extend_from_slice(&payload);
-    Ok(seal(body))
-}
 
-/// Replays frames from `bytes`, returning the offset up to which the log is
-/// valid. A torn or corrupt tail returns the offset before that frame.
-fn replay(store: &mut Store, bytes: &[u8]) -> Result<usize, KvError> {
-    let mut offset = 0usize;
-    while offset < bytes.len() {
-        let Some(rest) = bytes.get(offset..) else {
-            break;
-        };
-        let Some((frame, used)) = parse_frame(rest) else {
-            break;
-        };
-        let Some(next) = offset.checked_add(used) else {
-            return Err(KvError::Corrupt);
-        };
-        let base = store.revision();
-        if frame.revision <= store.revision() {
-            // Already covered by the snapshot; compaction crashed before
-            // truncating the log.
-            offset = next;
-            continue;
-        }
-        let expected = base.checked_add(1).ok_or(KvError::LengthOverflow)?;
-        if frame.revision != expected {
-            return Err(KvError::Corrupt);
-        }
-        let mut transaction = store.snapshot().transaction();
-        for op in frame.ops {
+    fn overlay_has_large_key(&self) -> bool {
+        let large = |m: &OverlayMap| m.keys().any(|k| k.len() > blob::MAX_INLINE_KEY_BYTES);
+        large(&self.head_overlay) || self.frozen_overlays.iter().any(|m| large(m))
+    }
+
+    fn stage_write_set(
+        &mut self,
+        write_set: BTreeMap<Vec<u8>, WriteOp>,
+        strict: bool,
+    ) -> Result<(Vec<WalOp>, Vec<u64>), KvError> {
+        let mut ops = Vec::with_capacity(write_set.len());
+        let mut blob_ids = Vec::new();
+        for (key, op) in write_set {
             match op {
-                Op::Put(key, value) => transaction.insert(&key, &value)?,
-                Op::Delete(key) => {
-                    transaction.remove(&key)?;
+                WriteOp::Delete => ops.push(WalOp::Delete(key)),
+                WriteOp::Put(value) => {
+                    if value.len() > BLOB_THRESHOLD {
+                        let id = self.meta.next_blob_id;
+                        self.meta.next_blob_id =
+                            id.checked_add(1).ok_or(KvError::LengthOverflow)?;
+                        let blob_ref = blob::write_blob(&self.dir, id, &value, strict)?;
+                        blob_ids.push(id);
+                        ops.push(WalOp::PutBlob(key, blob_ref));
+                    } else {
+                        ops.push(WalOp::PutInline(key, value));
+                    }
                 }
             }
         }
-        let revision = store.commit(transaction)?;
-        if revision != frame.revision {
-            return Err(KvError::Corrupt);
+        Ok((ops, blob_ids))
+    }
+
+    fn record_overlay_ops(&mut self, ops: Vec<WalOp>) {
+        if Arc::strong_count(&self.head_overlay) > 1 {
+            let previous = std::mem::take(&mut self.head_overlay);
+            self.frozen_overlays.push(previous);
         }
-        offset = next;
-    }
-    Ok(offset)
-}
-
-struct Frame {
-    revision: u64,
-    ops: Vec<Op>,
-}
-
-/// Returns the parsed frame and the bytes it occupies, or `None` for an
-/// incomplete or checksum-invalid tail frame.
-fn parse_frame(bytes: &[u8]) -> Option<(Frame, usize)> {
-    if bytes.len() < 4 + 8 + 4 + 4 {
-        return None;
-    }
-    if bytes.get(..4) != Some(FRAME_MAGIC) {
-        return None;
-    }
-    let revision = u64::from_be_bytes(bytes.get(4..12)?.try_into().ok()?);
-    let len = usize::try_from(u32::from_be_bytes(bytes.get(12..16)?.try_into().ok()?)).ok()?;
-    let body_len = 16usize.checked_add(len)?;
-    let total = body_len.checked_add(4)?;
-    if bytes.len() < total {
-        return None;
-    }
-    let body = bytes.get(..body_len)?;
-    let stored = u32::from_be_bytes(bytes.get(body_len..total)?.try_into().ok()?);
-    if stored != crc32(body) {
-        return None;
-    }
-    let payload = bytes.get(16..body_len)?;
-    let count = u32::from_be_bytes(payload.get(..4)?.try_into().ok()?);
-    let mut rest = payload.get(4..)?;
-    let mut ops = Vec::new();
-    for _ in 0..count {
-        let (&tag, next) = rest.split_first()?;
-        rest = next;
-        match tag {
-            OP_DELETE => {
-                let (key, next) = read_blob(rest)?;
-                ops.push(Op::Delete(key));
-                rest = next;
+        let head = Arc::make_mut(&mut self.head_overlay);
+        for op in ops {
+            match op {
+                WalOp::Delete(key) => {
+                    self.overlay_bytes = self.overlay_bytes.saturating_add(key.len() + 16);
+                    head.insert(key, OverlayValue::Delete);
+                }
+                WalOp::PutInline(key, value) => {
+                    self.overlay_bytes = self
+                        .overlay_bytes
+                        .saturating_add(key.len() + value.len() + 16);
+                    head.insert(key, OverlayValue::Put(StoredValue::Inline(value)));
+                }
+                WalOp::PutBlob(key, blob_ref) => {
+                    self.overlay_bytes = self.overlay_bytes.saturating_add(key.len() + 36);
+                    head.insert(key, OverlayValue::Put(StoredValue::Blob(blob_ref)));
+                }
             }
-            OP_PUT => {
-                let (key, next) = read_blob(rest)?;
-                let (value, next) = read_blob(next)?;
-                ops.push(Op::Put(key, value));
-                rest = next;
+        }
+        self.overlay_dirty_bytes_cache = true;
+    }
+
+    fn overlay_is_empty(&self) -> bool {
+        self.head_overlay.is_empty() && self.frozen_overlays.iter().all(|layer| layer.is_empty())
+    }
+
+    fn take_overlay_ops(&mut self, keep_captured_layers: bool) -> (BatchList, OverlayLayers) {
+        let head = std::mem::take(&mut self.head_overlay);
+        let frozen = std::mem::take(&mut self.frozen_overlays);
+        self.overlay_bytes = 0;
+
+        if !keep_captured_layers && frozen.is_empty() {
+            let map = Arc::unwrap_or_clone(head);
+            let ops = map
+                .into_iter()
+                .map(|(k, v)| (k, overlay_to_batch(v)))
+                .collect();
+            return (ops, Vec::new());
+        }
+
+        let mut merged = BTreeMap::new();
+        for layer in &frozen {
+            for (k, v) in layer.iter() {
+                merged.insert(k.clone(), v.clone());
             }
-            _ => return None,
+        }
+        for (k, v) in head.iter() {
+            merged.insert(k.clone(), v.clone());
+        }
+        let ops = merged
+            .into_iter()
+            .map(|(k, v)| (k, overlay_to_batch(v)))
+            .collect();
+        let captured = if keep_captured_layers {
+            let mut layers = Vec::with_capacity(1 + frozen.len());
+            layers.push(head);
+            for layer in frozen.into_iter().rev() {
+                layers.push(layer);
+            }
+            layers
+        } else {
+            Vec::new()
+        };
+        (ops, captured)
+    }
+
+    fn flush_checkpoint_full(&mut self) -> Result<(), KvError> {
+        while self.pending_checkpoint.is_some() || !self.overlay_is_empty() {
+            if self.pending_checkpoint.is_none() {
+                if !self.unsynced_blobs.is_empty() {
+                    blob::sync_blob_files(&self.dir, &self.unsynced_blobs)?;
+                    self.unsynced_blobs.clear();
+                }
+                let (ops, _) = self.take_overlay_ops(false);
+                let next_tx = self
+                    .meta
+                    .tx_id
+                    .checked_add(1)
+                    .ok_or(KvError::LengthOverflow)?;
+                self.pending_checkpoint = Some(IncrementalCheckpoint {
+                    staging_tx_id: next_tx,
+                    staging_rev: self.revision,
+                    staging_root: self.meta.root_page,
+                    alloc_page_count: self.meta.page_count,
+                    alloc_free_head: self.meta.free_list_head,
+                    entry_delta: 0,
+                    byte_delta: 0,
+                    freed_blobs: Vec::new(),
+                    captured_layers: Vec::new(),
+                    remaining: ops,
+                });
+            }
+            self.checkpoint_step(usize::MAX)?;
+        }
+        Ok(())
+    }
+
+    fn finish_checkpoint(&mut self, state: IncrementalCheckpoint) -> Result<(), KvError> {
+        self.pager.sync_data()?;
+        let new_entries = apply_delta(self.meta.entry_count, state.entry_delta)?;
+        let new_bytes = apply_delta(self.meta.logical_bytes, state.byte_delta)?;
+        let active_seg = self.wal.segment_id();
+
+        let mut next_meta = self.meta.clone();
+        next_meta.tx_id = state.staging_tx_id;
+        next_meta.root_page = state.staging_root;
+        next_meta.page_count = state.alloc_page_count;
+        next_meta.free_list_head = state.alloc_free_head;
+        next_meta.wal_checkpoint_rev = state.staging_rev;
+        if !self.replaying {
+            next_meta.wal_min_segment = active_seg;
+        }
+        next_meta.entry_count = new_entries;
+        next_meta.logical_bytes = new_bytes;
+
+        self.pager.write_meta(&next_meta)?;
+        self.meta = next_meta;
+        self.checkpoints = self.checkpoints.saturating_add(1);
+
+        for blob_id in state.freed_blobs {
+            self.dead_blobs.push_back((self.meta.tx_id, blob_id));
+        }
+
+        // Only `state.captured_layers` are dropped; any writes that arrived
+        // after this checkpoint began stay live in `head_overlay` /
+        // `frozen_overlays` and remain in the WAL until a subsequent pass.
+        if self.overlay_is_empty() {
+            self.overlay_bytes = 0;
+            self.overlay_dirty_bytes_cache = false;
+            self.cached_logical_bytes = self.meta.logical_bytes;
+        } else {
+            self.overlay_dirty_bytes_cache = true;
+        }
+
+        if !self.replaying && state.staging_rev >= self.revision {
+            wal::remove_segments_before(&self.dir, active_seg)?;
+            self.wal.reset_empty()?;
+        }
+        self.reclaim_dead_blobs();
+        Ok(())
+    }
+
+    fn reclaim_dead_blobs(&mut self) {
+        let safe_tx = self
+            .meta
+            .tx_id
+            .saturating_sub(1)
+            .min(self.pager.pinned.oldest());
+        while let Some(&(freed_at, blob_id)) = self.dead_blobs.front() {
+            if freed_at > safe_tx {
+                break;
+            }
+            self.dead_blobs.pop_front();
+            let _ = blob::remove_blob(&self.dir, blob_id);
         }
     }
-    if !rest.is_empty() {
-        return None;
+
+    fn current_layers(&self) -> Vec<Arc<OverlayMap>> {
+        let extra = self
+            .pending_checkpoint
+            .as_ref()
+            .map_or(0, |ckpt| ckpt.captured_layers.len());
+        let mut layers = Vec::with_capacity(1 + self.frozen_overlays.len() + extra);
+        layers.push(Arc::clone(&self.head_overlay));
+        for frozen in self.frozen_overlays.iter().rev() {
+            layers.push(Arc::clone(frozen));
+        }
+        if let Some(ckpt) = &self.pending_checkpoint {
+            for layer in &ckpt.captured_layers {
+                layers.push(Arc::clone(layer));
+            }
+        }
+        layers
     }
-    Some((Frame { revision, ops }, total))
+
+    fn compute_exact_logical_bytes(&self) -> Result<u64, KvError> {
+        let layers = self.current_layers();
+        compute_overlay_bytes(
+            &self.pager,
+            &self.dir,
+            self.meta.root_page,
+            self.meta.logical_bytes,
+            &layers,
+        )
+    }
 }
 
-fn append_frame(path: &Path, frame: &[u8]) -> Result<(), KvError> {
-    let mut file = OpenOptions::new()
-        .append(true)
-        .open(path)
-        .map_err(|error| io_error(&error))?;
-    file.write_all(frame).map_err(|error| io_error(&error))?;
-    file.sync_all().map_err(|error| io_error(&error))
+fn compute_overlay_bytes(
+    pager: &Pager,
+    dir: &Path,
+    root_page: u64,
+    base_logical_bytes: u64,
+    layers: &[Arc<OverlayMap>],
+) -> Result<u64, KvError> {
+    let mut total = i64::try_from(base_logical_bytes).map_err(|_| KvError::LengthOverflow)?;
+    let mut seen = BTreeMap::new();
+    for layer in layers.iter().rev() {
+        for (k, v) in layer.iter() {
+            seen.insert(k.as_slice(), v);
+        }
+    }
+    for (key, val) in seen {
+        let old = btree_file::get_value_len(pager, dir, root_page, key)?;
+        let key_len = i64::try_from(key.len()).map_err(|_| KvError::LengthOverflow)?;
+        match (old, val) {
+            (None, OverlayValue::Delete) => {}
+            (Some(old_len), OverlayValue::Delete) => {
+                total -= key_len + i64::try_from(old_len).map_err(|_| KvError::LengthOverflow)?;
+            }
+            (None, OverlayValue::Put(new_val)) => {
+                total += key_len
+                    + i64::try_from(new_val.len_u64()).map_err(|_| KvError::LengthOverflow)?;
+            }
+            (Some(old_len), OverlayValue::Put(new_val)) => {
+                total += i64::try_from(new_val.len_u64()).map_err(|_| KvError::LengthOverflow)?
+                    - i64::try_from(old_len).map_err(|_| KvError::LengthOverflow)?;
+            }
+        }
+    }
+    u64::try_from(total.max(0)).map_err(|_| KvError::Corrupt)
 }
 
-fn write_new_file(path: &Path, bytes: &[u8]) -> Result<(), KvError> {
-    let mut file = OpenOptions::new()
+/// Thread-safe handle sharing one [`DurableStore`] with leader-based group
+/// commit across concurrent writers.
+#[derive(Clone, Debug)]
+pub struct SharedDurableStore {
+    inner: Arc<GroupInner>,
+}
+
+struct GroupInner {
+    store: Mutex<DurableStore>,
+    queue: Mutex<GroupQueue>,
+    condvar: Condvar,
+}
+
+impl std::fmt::Debug for GroupInner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GroupInner").finish_non_exhaustive()
+    }
+}
+
+#[derive(Default)]
+struct GroupQueue {
+    flushing: bool,
+    pending: Vec<Arc<CommitTicket>>,
+}
+
+struct CommitTicket {
+    tx: Mutex<Option<Transaction>>,
+    durability: Durability,
+    done: Mutex<Option<Result<u64, KvError>>>,
+}
+
+impl SharedDurableStore {
+    /// Wraps a [`DurableStore`] for concurrent group-committed access.
+    #[must_use]
+    pub fn new(store: DurableStore) -> Self {
+        Self {
+            inner: Arc::new(GroupInner {
+                store: Mutex::new(store),
+                queue: Mutex::new(GroupQueue::default()),
+                condvar: Condvar::new(),
+            }),
+        }
+    }
+
+    /// Snapshots the current committed revision.
+    ///
+    /// # Errors
+    /// Returns [`KvError::Corrupt`] if the internal lock is unavailable.
+    pub fn snapshot(&self) -> Result<Snapshot, KvError> {
+        let store = self.inner.store.lock().map_err(|_| KvError::Corrupt)?;
+        Ok(store.snapshot())
+    }
+
+    /// Commits `tx` through the group-commit queue, coalescing concurrent
+    /// writers into a single WAL write and at most one `sync_data()`.
+    ///
+    /// # Errors
+    /// Returns the commit result from [`DurableStore::commit_batch`].
+    pub fn commit(&self, tx: Transaction, durability: Durability) -> Result<u64, KvError> {
+        let ticket = Arc::new(CommitTicket {
+            tx: Mutex::new(Some(tx)),
+            durability,
+            done: Mutex::new(None),
+        });
+
+        let is_leader = {
+            let mut queue = self.inner.queue.lock().map_err(|_| KvError::Corrupt)?;
+            queue.pending.push(Arc::clone(&ticket));
+            if queue.flushing {
+                false
+            } else {
+                queue.flushing = true;
+                true
+            }
+        };
+
+        if is_leader {
+            self.drain_queue();
+        }
+
+        let mut done = ticket.done.lock().map_err(|_| KvError::Corrupt)?;
+        while done.is_none() {
+            done = self
+                .inner
+                .condvar
+                .wait(done)
+                .map_err(|_| KvError::Corrupt)?;
+        }
+        done.take().ok_or(KvError::Corrupt)?
+    }
+
+    fn drain_queue(&self) {
+        loop {
+            let batch: Vec<Arc<CommitTicket>> = {
+                let Ok(mut queue) = self.inner.queue.lock() else {
+                    return;
+                };
+                if queue.pending.is_empty() {
+                    queue.flushing = false;
+                    self.inner.condvar.notify_all();
+                    return;
+                }
+                std::mem::take(&mut queue.pending)
+            };
+
+            let needs_strict = batch
+                .iter()
+                .any(|ticket| matches!(ticket.durability, Durability::Strict));
+            let mode = if needs_strict {
+                Durability::Strict
+            } else {
+                Durability::Relaxed
+            };
+            let mut valid_tickets = Vec::with_capacity(batch.len());
+            let mut txs = Vec::with_capacity(batch.len());
+            for ticket in batch {
+                let taken = ticket.tx.lock().ok().and_then(|mut slot| slot.take());
+                if let Some(tx) = taken {
+                    txs.push(tx);
+                    valid_tickets.push(ticket);
+                } else if let Ok(mut done) = ticket.done.lock() {
+                    *done = Some(Err(KvError::Corrupt));
+                }
+            }
+
+            let outcomes = match self.inner.store.lock() {
+                Ok(mut store) => store.commit_batch(txs, mode),
+                Err(_) => Err(KvError::Corrupt),
+            };
+
+            match outcomes {
+                Ok(per_tx) => {
+                    for (ticket, outcome) in valid_tickets.into_iter().zip(per_tx) {
+                        if let Ok(mut done) = ticket.done.lock() {
+                            *done = Some(outcome);
+                        }
+                    }
+                }
+                Err(err) => {
+                    for ticket in valid_tickets {
+                        if let Ok(mut done) = ticket.done.lock() {
+                            *done = Some(Err(err.clone()));
+                        }
+                    }
+                }
+            }
+            self.inner.condvar.notify_all();
+        }
+    }
+}
+
+fn acquire_store_lock(dir: &Path) -> Result<File, KvError> {
+    let lock_path = dir.join(LOCK_FILE);
+    let file = OpenOptions::new()
+        .read(true)
         .write(true)
         .create(true)
-        .truncate(true)
-        .open(path)
+        .truncate(false)
+        .open(&lock_path)
         .map_err(|error| io_error(&error))?;
-    file.write_all(bytes).map_err(|error| io_error(&error))?;
-    file.sync_all().map_err(|error| io_error(&error))
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(KvError::Locked),
+        Err(std::fs::TryLockError::Error(error)) => Err(io_error(&error)),
+    }
 }
 
-fn truncate_file(path: &Path, len: usize) -> Result<(), KvError> {
-    let file = OpenOptions::new()
-        .write(true)
-        .open(path)
-        .map_err(|error| io_error(&error))?;
-    file.set_len(u64::try_from(len).map_err(|_| KvError::LengthOverflow)?)
-        .map_err(|error| io_error(&error))?;
-    file.sync_all().map_err(|error| io_error(&error))
+fn generate_store_id() -> u64 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(1, |duration| {
+            u64::try_from(duration.as_nanos()).unwrap_or(1)
+        });
+    let nonce = NEXT_STORE_NONCE.fetch_add(1, Ordering::Relaxed);
+    let pid = u64::from(std::process::id());
+    (nanos ^ (pid << 32) ^ nonce.wrapping_mul(0x9e37_79b9_7f4a_7c15)).max(1)
 }
 
-fn atomic_write(directory: &Path, name: &str, bytes: &[u8]) -> Result<(), KvError> {
-    let temporary = directory.join(format!("{name}.tmp"));
-    let finished = directory.join(name);
-    write_new_file(&temporary, bytes)?;
-    fs::rename(&temporary, &finished).map_err(|error| io_error(&error))?;
-    sync_directory(directory)
+fn overlay_to_batch(value: OverlayValue) -> BatchOp {
+    match value {
+        OverlayValue::Delete => BatchOp::Delete,
+        OverlayValue::Put(val) => BatchOp::Put(val),
+    }
 }
 
-fn sync_directory(directory: &Path) -> Result<(), KvError> {
-    let file = File::open(directory).map_err(|error| io_error(&error))?;
-    file.sync_all().map_err(|error| io_error(&error))
+fn estimate_wal_bytes(ops: &[WalOp]) -> usize {
+    let mut total = 32usize;
+    for op in ops {
+        total = total.saturating_add(match op {
+            WalOp::Delete(k) => 5 + k.len(),
+            WalOp::PutInline(k, v) => 9 + k.len() + v.len(),
+            WalOp::PutBlob(k, _) => 25 + k.len(),
+        });
+    }
+    total
 }
 
-fn seal(mut body: Vec<u8>) -> Vec<u8> {
-    let checksum = crc32(&body);
-    body.extend_from_slice(&checksum.to_be_bytes());
-    body
-}
-
-fn unseal(bytes: &[u8]) -> Result<&[u8], KvError> {
-    let Some((body, tail)) = bytes.split_at_checked(bytes.len().saturating_sub(4)) else {
+fn apply_delta(base: u64, delta: i64) -> Result<u64, KvError> {
+    let wide = i128::from(base)
+        .checked_add(i128::from(delta))
+        .ok_or(KvError::Corrupt)?;
+    if wide < 0 {
         return Err(KvError::Corrupt);
+    }
+    u64::try_from(wide).map_err(|_| KvError::LengthOverflow)
+}
+
+fn key_in_range(key: &[u8], range: &KeyRange) -> bool {
+    let lower_ok = match &range.lower {
+        Bound::Unbounded => true,
+        Bound::Included(lo) => key >= lo.as_slice(),
+        Bound::Excluded(lo) => key > lo.as_slice(),
     };
-    if tail.len() != 4 || body.len() < 4 {
-        return Err(KvError::Corrupt);
-    }
-    let stored = u32::from_be_bytes(tail.try_into().map_err(|_| KvError::Corrupt)?);
-    if stored != crc32(body) {
-        return Err(KvError::Corrupt);
-    }
-    Ok(body)
+    let upper_ok = match &range.upper {
+        Bound::Unbounded => true,
+        Bound::Included(hi) => key <= hi.as_slice(),
+        Bound::Excluded(hi) => key < hi.as_slice(),
+    };
+    lower_ok && upper_ok
 }
 
-fn write_blob(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), KvError> {
-    let len = u32::try_from(bytes.len()).map_err(|_| KvError::LengthOverflow)?;
-    out.extend_from_slice(&len.to_be_bytes());
-    out.extend_from_slice(bytes);
-    Ok(())
+fn sync_dir(dir: &Path) -> Result<(), KvError> {
+    let file = File::open(dir).map_err(|error| io_error(&error))?;
+    file.sync_all().map_err(|error| io_error(&error))
 }
 
-fn read_blob(bytes: &[u8]) -> Option<(Vec<u8>, &[u8])> {
-    let len_bytes: [u8; 4] = bytes.get(..4)?.try_into().ok()?;
-    let len = usize::try_from(u32::from_be_bytes(len_bytes)).ok()?;
-    let rest = bytes.get(4..)?;
-    let (blob, tail) = rest.split_at_checked(len)?;
-    Some((blob.to_vec(), tail))
-}
-
-fn read_u64(bytes: &[u8]) -> Result<u64, KvError> {
-    let bytes: [u8; 8] = bytes.try_into().map_err(|_| KvError::Corrupt)?;
-    Ok(u64::from_be_bytes(bytes))
-}
-
-fn io_error(error: &std::io::Error) -> KvError {
+fn io_error(error: &io::Error) -> KvError {
     KvError::Io(error.to_string())
-}
-
-fn crc32(bytes: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffff_u32;
-    for &byte in bytes {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = 0u32.wrapping_sub(crc & 1);
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !crc
 }
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
-
     use super::*;
-
-    static NEXT: AtomicU64 = AtomicU64::new(1);
 
     struct TempDir {
         path: PathBuf,
     }
 
     impl TempDir {
-        fn new() -> Self {
+        fn new(label: &str) -> Self {
             let ticks = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |duration| duration.as_nanos());
-            let name = format!(
-                "ae-storage-kv-durable-{}-{}-{ticks}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            );
+            let nonce = NEXT_STORE_NONCE.fetch_add(1, Ordering::Relaxed);
             Self {
-                path: std::env::temp_dir().join(name),
+                path: std::env::temp_dir().join(format!(
+                    "ae-kv-v2-{label}-{}-{nonce}-{ticks}",
+                    std::process::id()
+                )),
             }
         }
     }
@@ -539,159 +1363,303 @@ mod tests {
     }
 
     fn put(store: &mut DurableStore, key: &[u8], value: &[u8]) -> Result<u64, KvError> {
-        let mut transaction = store.transaction();
-        transaction.insert(key, value)?;
-        store.commit(transaction)
+        let mut tx = store.transaction();
+        tx.insert(key, value)?;
+        store.commit(tx)
     }
 
     #[test]
-    fn commits_replay_in_order_and_interrupted_transactions_leave_no_frame() -> Result<(), KvError>
-    {
-        let directory = TempDir::new();
-        let mut store = DurableStore::create(&directory.path)?;
-        assert_eq!(
-            DurableStore::create(&directory.path).err(),
-            Some(KvError::AlreadyExists)
-        );
+    fn commits_replay_in_order_and_blobs_round_trip() -> Result<(), KvError> {
+        let dir = TempDir::new("replay");
+        let mut store = DurableStore::create(&dir.path)?;
+        assert_eq!(DurableStore::create(&dir.path).err(), Some(KvError::Locked));
         assert_eq!(put(&mut store, b"a", b"one")?, 1);
-        assert_eq!(put(&mut store, b"b", b"two")?, 2);
-        // An uncommitted overlay never reaches the log.
+        let big = vec![0x5Au8; 16_384];
+        assert_eq!(put(&mut store, b"big", &big)?, 2);
+
         let mut abandoned = store.transaction();
         abandoned.insert(b"c", b"never")?;
-        let mut remove = store.transaction();
-        remove.insert(b"a", b"updated")?;
-        remove.remove(b"b")?;
-        assert_eq!(store.commit(remove)?, 3);
+        let mut tx = store.transaction();
+        tx.insert(b"a", b"updated")?;
+        tx.remove(b"missing")?;
+        assert_eq!(store.commit(tx)?, 3);
         drop(abandoned);
         drop(store);
 
-        let mut reopened = DurableStore::open(&directory.path)?;
+        let mut reopened = DurableStore::open(&dir.path)?;
         assert_eq!(reopened.revision(), 3);
-        let snapshot = reopened.snapshot();
-        assert_eq!(snapshot.get(b"a").as_deref(), Some(b"updated".as_slice()));
-        assert_eq!(snapshot.get(b"b"), None);
-        assert_eq!(snapshot.get(b"c"), None);
+        assert_eq!(
+            reopened.snapshot().get(b"a").as_deref(),
+            Some(b"updated".as_slice())
+        );
+        assert_eq!(reopened.snapshot().get(b"big"), Some(big.clone()));
+        assert_eq!(reopened.snapshot().get(b"c"), None);
 
-        // A clean commit does not append a frame or advance the revision.
-        let wal = reopened.wal_bytes()?;
+        let wal_before = reopened.wal_bytes()?;
         let clean = reopened.transaction();
         assert_eq!(reopened.commit(clean)?, 3);
-        assert_eq!(reopened.wal_bytes()?, wal);
+        assert_eq!(reopened.wal_bytes()?, wal_before);
+
+        reopened.compact()?;
+        assert_eq!(reopened.wal_bytes()?, 0);
+        assert_eq!(reopened.snapshot().get(b"big"), Some(big));
         Ok(())
     }
 
     #[test]
-    fn torn_tail_frame_is_discarded_and_next_commit_continues() -> Result<(), KvError> {
-        let directory = TempDir::new();
-        let mut store = DurableStore::create(&directory.path)?;
+    fn per_store_lock_blocks_second_open_and_allows_other_store() -> Result<(), KvError> {
+        let dir_a = TempDir::new("lock-a");
+        let dir_b = TempDir::new("lock-b");
+        let store_a = DurableStore::create(&dir_a.path)?;
+        assert_eq!(DurableStore::open(&dir_a.path).err(), Some(KvError::Locked));
+        let store_b = DurableStore::create(&dir_b.path)?;
+        drop(store_a);
+        drop(store_b);
+        let _reopened = DurableStore::open(&dir_a.path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn torn_wal_and_corrupt_meta_behave_safely() -> Result<(), KvError> {
+        let dir = TempDir::new("torn");
+        let mut store = DurableStore::create(&dir.path)?;
         put(&mut store, b"a", b"one")?;
-        let first_frame = store.wal_bytes()?;
+        let first_len = store.wal_bytes()?;
         put(&mut store, b"b", b"two")?;
         drop(store);
 
-        let wal_path = directory.path.join(WAL_PATH);
-        let mut bytes = fs::read(&wal_path).map_err(|error| io_error(&error))?;
-        let complete = bytes.len();
-        // Cut the second frame to model a crash mid-append.
-        bytes.truncate(complete - 5);
-        fs::write(&wal_path, &bytes).map_err(|error| io_error(&error))?;
+        let wal_path = wal::segment_path(&dir.path, 1);
+        let mut bytes = fs::read(&wal_path).map_err(|e| io_error(&e))?;
+        bytes.truncate(bytes.len() - 5);
+        fs::write(&wal_path, &bytes).map_err(|e| io_error(&e))?;
 
-        let mut reopened = DurableStore::open(&directory.path)?;
+        let reopened = DurableStore::open(&dir.path)?;
         assert_eq!(reopened.revision(), 1);
+        assert_eq!(reopened.wal_bytes()?, first_len);
         assert_eq!(
             reopened.snapshot().get(b"a").as_deref(),
             Some(b"one".as_slice())
         );
         assert_eq!(reopened.snapshot().get(b"b"), None);
-        assert_eq!(reopened.wal_bytes()?, first_frame);
-        assert_eq!(put(&mut reopened, b"b", b"two")?, 2);
         drop(reopened);
-        let checked = DurableStore::open(&directory.path)?;
-        assert_eq!(checked.revision(), 2);
-        assert_eq!(
-            checked.snapshot().get(b"b").as_deref(),
-            Some(b"two".as_slice())
-        );
+
+        // Corrupting ONE meta slot falls back cleanly to the valid backup slot.
+        let data_path = dir.path.join(DATA_FILE);
+        let mut data = fs::read(&data_path).map_err(|e| io_error(&e))?;
+        data[0] ^= 0xff;
+        fs::write(&data_path, &data).map_err(|e| io_error(&e))?;
+        let still_ok = DurableStore::open(&dir.path)?;
+        assert_eq!(still_ok.revision(), 1);
+        drop(still_ok);
+
+        // Corrupting BOTH meta slots returns Corrupt.
+        data[PAGE_SIZE] ^= 0xff;
+        fs::write(&data_path, &data).map_err(|e| io_error(&e))?;
+        assert_eq!(DurableStore::open(&dir.path).err(), Some(KvError::Corrupt));
         Ok(())
     }
 
     #[test]
-    fn corrupt_frame_checksum_is_treated_as_torn_tail() -> Result<(), KvError> {
-        let directory = TempDir::new();
-        let mut store = DurableStore::create(&directory.path)?;
-        put(&mut store, b"a", b"one")?;
-        drop(store);
-        let wal_path = directory.path.join(WAL_PATH);
-        let mut bytes = fs::read(&wal_path).map_err(|error| io_error(&error))?;
-        let last = bytes.len().saturating_sub(1);
-        if let Some(byte) = bytes.get_mut(last) {
-            *byte ^= 0xff;
+    fn incremental_checkpoint_and_mvcc_snapshots_stay_isolated() -> Result<(), KvError> {
+        let dir = TempDir::new("ckpt");
+        let opts = DurableOptions {
+            cache_bytes: 128 * 1024,
+            checkpoint_threshold_bytes: 1024 * 1024,
+            ..DurableOptions::default()
+        };
+        let mut store = DurableStore::create_with_options(&dir.path, opts)?;
+        for i in 0..400u32 {
+            let mut tx = store.transaction();
+            tx.insert(&i.to_be_bytes(), &[u8::try_from(i & 0xff).unwrap_or(0); 80])?;
+            store.commit(tx)?;
         }
-        fs::write(&wal_path, bytes).map_err(|error| io_error(&error))?;
-        let reopened = DurableStore::open(&directory.path)?;
-        assert_eq!(reopened.revision(), 0);
-        assert_eq!(reopened.snapshot().get(b"a"), None);
-        Ok(())
-    }
-
-    #[test]
-    fn compaction_shrinks_the_log_and_is_idempotent_across_crash_windows() -> Result<(), KvError> {
-        let directory = TempDir::new();
-        let mut store = DurableStore::create(&directory.path)?;
-        for index in 0..20_u32 {
-            put(&mut store, &index.to_be_bytes(), b"value")?;
-        }
-        let before = store.wal_bytes()?;
-        assert!(before > 0);
-        let old_wal = fs::read(directory.path.join(WAL_PATH)).map_err(|error| io_error(&error))?;
+        let snap_before = store.snapshot();
+        assert_eq!(store.checkpoint_step(50)?, 50);
+        let mut tx = store.transaction();
+        tx.insert(&0u32.to_be_bytes(), b"mutated")?;
+        store.commit(tx)?;
         store.compact()?;
         assert_eq!(store.wal_bytes()?, 0);
-        assert!(store.snapshot_bytes()? > before / 4);
-        assert_eq!(put(&mut store, b"after", b"compact")?, 21);
-        drop(store);
-
-        // Model a crash after the snapshot rename but before the log
-        // truncation: restore the old frames ahead of the new frame. Frames at
-        // or below the snapshot revision must be skipped without re-applying.
-        let current_wal =
-            fs::read(directory.path.join(WAL_PATH)).map_err(|error| io_error(&error))?;
-        let mut stale = old_wal;
-        stale.extend_from_slice(&current_wal);
-        fs::write(directory.path.join(WAL_PATH), stale).map_err(|error| io_error(&error))?;
-        let reopened = DurableStore::open(&directory.path)?;
-        assert_eq!(reopened.revision(), 21);
         assert_eq!(
-            reopened.snapshot().get(&19_u32.to_be_bytes()).as_deref(),
-            Some(b"value".as_slice())
+            snap_before.get(&0u32.to_be_bytes()).as_deref(),
+            Some(vec![0u8; 80].as_slice())
         );
         assert_eq!(
-            reopened.snapshot().get(b"after").as_deref(),
-            Some(b"compact".as_slice())
+            store.snapshot().get(&0u32.to_be_bytes()).as_deref(),
+            Some(b"mutated".as_slice())
         );
+        assert_eq!(store.bytes(), 400 * 4 + 399 * 80 + 7);
         Ok(())
     }
 
     #[test]
-    fn damaged_snapshot_and_revision_gaps_are_corrupt() -> Result<(), KvError> {
-        let directory = TempDir::new();
-        let mut store = DurableStore::create(&directory.path)?;
-        put(&mut store, b"a", b"one")?;
-        drop(store);
-        let snapshot_path = directory.path.join(SNAPSHOT_PATH);
-        let mut bytes = fs::read(&snapshot_path).map_err(|error| io_error(&error))?;
-        let last = bytes.len().saturating_sub(1);
-        if let Some(byte) = bytes.get_mut(last) {
-            *byte ^= 0xff;
+    fn group_commit_coalesces_concurrent_writers() -> Result<(), KvError> {
+        let dir = TempDir::new("group");
+        let store = DurableStore::create(&dir.path)?;
+        let shared = SharedDurableStore::new(store);
+
+        let mut handles = Vec::new();
+        for tid in 0..4u32 {
+            let s = shared.clone();
+            handles.push(std::thread::spawn(move || -> Result<u64, KvError> {
+                let mut retries = 0u32;
+                loop {
+                    let mut tx = s.snapshot()?.transaction();
+                    tx.insert(format!("t/{tid}").as_bytes(), b"value")?;
+                    match s.commit(tx, Durability::Strict) {
+                        Ok(rev) => return Ok(rev),
+                        Err(KvError::Conflict { .. }) if retries < 64 => {
+                            retries += 1;
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            }));
         }
-        fs::write(&snapshot_path, bytes).map_err(|error| io_error(&error))?;
-        assert_eq!(
-            DurableStore::open(&directory.path).err(),
-            Some(KvError::Corrupt)
-        );
-        assert_eq!(
-            DurableStore::open(&directory.path.join("missing")).err(),
-            Some(KvError::NotFound)
-        );
+        for handle in handles {
+            let _ = handle.join().map_err(|_| KvError::Corrupt)??;
+        }
+        let snap = shared.snapshot()?;
+        for tid in 0..4u32 {
+            assert_eq!(
+                snap.get(format!("t/{tid}").as_bytes()).as_deref(),
+                Some(b"value".as_slice())
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn replay_past_checkpoint_threshold_preserves_all_commits() -> Result<(), KvError> {
+        // Case 1a: single large WAL segment past default 4 MiB threshold.
+        let dir_a = TempDir::new("replay-ckpt-1seg");
+        let opts_a = DurableOptions {
+            wal_segment_bytes: 16 * 1024 * 1024,
+            checkpoint_threshold_bytes: 16 * 1024 * 1024,
+            cache_bytes: 64 * 1024 * 1024,
+            ..DurableOptions::default()
+        };
+        let mut store = DurableStore::create_with_options(&dir_a.path, opts_a)?;
+        for rev in 0..4u32 {
+            let mut tx = store.transaction();
+            for i in 0..700u32 {
+                let key = format!("r{rev}/k{i:04}");
+                let val = vec![u8::try_from((rev * 31 + i) & 0xff).unwrap_or(0); 2_200];
+                tx.insert(key.as_bytes(), &val)?;
+            }
+            store.commit(tx)?;
+        }
+        drop(store);
+
+        let reopened = DurableStore::open(&dir_a.path)?;
+        assert_eq!(reopened.revision(), 4);
+        for rev in 0..4u32 {
+            assert!(
+                reopened
+                    .snapshot()
+                    .get(format!("r{rev}/k0699").as_bytes())
+                    .is_some()
+            );
+        }
+        drop(reopened);
+
+        // Case 1b: multi-segment WAL replayed with small 128 KiB cache.
+        let dir_b = TempDir::new("replay-ckpt-mseg");
+        let opts_b = DurableOptions {
+            wal_segment_bytes: 64 * 1024,
+            checkpoint_threshold_bytes: 16 * 1024 * 1024,
+            cache_bytes: 64 * 1024 * 1024,
+            ..DurableOptions::default()
+        };
+        let mut store = DurableStore::create_with_options(&dir_b.path, opts_b)?;
+        for rev in 0..4u32 {
+            let mut tx = store.transaction();
+            for i in 0..40u32 {
+                let key = format!("r{rev}/k{i:04}");
+                let val = vec![u8::try_from((rev + i) & 0xff).unwrap_or(0); 1_500];
+                tx.insert(key.as_bytes(), &val)?;
+            }
+            store.commit(tx)?;
+        }
+        drop(store);
+
+        let reopen_opts = DurableOptions {
+            cache_bytes: 128 * 1024,
+            wal_segment_bytes: 64 * 1024,
+            ..DurableOptions::default()
+        };
+        let reopened = DurableStore::open_with_options(&dir_b.path, reopen_opts)?;
+        assert_eq!(reopened.revision(), 4);
+        for rev in 0..4u32 {
+            assert!(
+                reopened
+                    .snapshot()
+                    .get(format!("r{rev}/k0000").as_bytes())
+                    .is_some()
+            );
+            assert!(
+                reopened
+                    .snapshot()
+                    .get(format!("r{rev}/k0039").as_bytes())
+                    .is_some()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn checkpoint_step_interleaved_with_value_and_key_blobs_never_collides() -> Result<(), KvError>
+    {
+        let dir = TempDir::new("blob-id-mono");
+        let mut store = DurableStore::create(&dir.path)?;
+        let v1 = vec![11u8; 6_000];
+        let v2 = vec![22u8; 6_000];
+        let v3 = vec![33u8; 6_000];
+        let v_big = vec![44u8; 6_000];
+        let big_key = vec![b'K'; 2_048];
+
+        put(&mut store, b"k1", &v1)?;
+        assert_eq!(store.checkpoint_step(1)?, 1);
+        let mut tx = store.transaction();
+        tx.insert(b"k2", &v2)?;
+        tx.insert(&big_key, &v_big)?;
+        store.commit(tx)?;
+        assert_eq!(store.checkpoint_step(10)?, 2);
+        put(&mut store, b"k3", &v3)?;
+        store.compact()?;
+
+        assert_eq!(store.snapshot().try_get(b"k1")?, Some(v1.clone()));
+        assert_eq!(store.snapshot().try_get(b"k2")?, Some(v2.clone()));
+        assert_eq!(store.snapshot().try_get(&big_key)?, Some(v_big.clone()));
+        assert_eq!(store.snapshot().try_get(b"k3")?, Some(v3.clone()));
+        drop(store);
+
+        let reopened = DurableStore::open(&dir.path)?;
+        assert_eq!(reopened.snapshot().try_get(b"k1")?, Some(v1));
+        assert_eq!(reopened.snapshot().try_get(b"k2")?, Some(v2));
+        assert_eq!(reopened.snapshot().try_get(&big_key)?, Some(v_big));
+        assert_eq!(reopened.snapshot().try_get(b"k3")?, Some(v3));
+        Ok(())
+    }
+
+    #[test]
+    fn try_get_surfaces_corrupt_blob_while_get_stays_none() -> Result<(), KvError> {
+        let dir = TempDir::new("try-get-corrupt");
+        let mut store = DurableStore::create(&dir.path)?;
+        let big = vec![0x77u8; 8_192];
+        put(&mut store, b"blob", &big)?;
+        store.compact()?;
+        drop(store);
+
+        let blob_path = blob::blob_path(&dir.path, 1);
+        let mut raw = fs::read(&blob_path).map_err(|e| io_error(&e))?;
+        raw[24] ^= 0xff;
+        fs::write(&blob_path, &raw).map_err(|e| io_error(&e))?;
+
+        let reopened = DurableStore::open(&dir.path)?;
+        let snap = reopened.snapshot();
+        assert_eq!(snap.try_get(b"blob").err(), Some(KvError::Corrupt));
+        assert_eq!(snap.get(b"blob"), None);
         Ok(())
     }
 }

@@ -93,7 +93,7 @@ enum Step {
 
 /// Owned scan of one immutable tree.
 #[must_use]
-pub struct Scan {
+pub(crate) struct Scan {
     stack: Vec<Frame>,
     upper: Bound,
 }

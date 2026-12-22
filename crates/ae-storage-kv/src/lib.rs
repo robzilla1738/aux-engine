@@ -1,28 +1,39 @@
 #![forbid(unsafe_code)]
 
-//! Pure-Rust MVCC B+ tree.
+//! Pure-Rust MVCC B+ tree and durable storage engine v2.
 //!
 //! Spec: Aux Engine SPEC §17 (transactional MVCC store with copy-on-write overlays).
 //!
 //! A [`Snapshot`] reads one committed revision. A [`Transaction`] started from
-//! that snapshot writes a copy-on-write overlay and commits only when it is
-//! clean or the store is still at that revision. Committed nodes are immutable
-//! `Arc` values. [`Snapshot::get`] and [`Transaction::get`] return owned bytes,
-//! so two snapshots of one revision do not alias mutable bytes. [`Transaction::fork`]
-//! clones the root `Arc` and does not clone untouched leaves.
-//!
-//! [`DurableStore`] appends a checksummed write-ahead-log frame and `fsync`s
-//! before a commit returns; recovery discards a torn tail frame, and compaction
-//! rewrites a checksummed snapshot before truncating the log. A failed append
-//! restores the previous in-memory revision so commit stays atomic.
+//! that snapshot writes a copy-on-write overlay and records an explicit write
+//! set so commits never scan untouched keys. [`DurableStore`] layers a paged
+//! copy-on-write B+ tree file (`data.db`) with a bounded Clock page cache and
+//! per-page CRC32C checksums, segmented write-ahead logging, external blob files
+//! for values over 4 KiB, per-store locking, group commit, relaxed durability
+//! by default (with a strict `sync_data` option), and incremental checkpointing.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
+mod blob;
+mod btree_file;
+mod checksum;
 mod durable;
+mod pager;
 mod tree;
+mod wal;
 
-pub use durable::DurableStore;
-pub use tree::{Bound, KeyRange, Scan};
+pub use durable::{Durability, DurableOptions, DurableStore, SharedDurableStore, StoreStats};
+pub use tree::{Bound, KeyRange};
+
+/// One mutation captured in a [`Transaction`] write set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WriteOp {
+    /// Insert or replace the key with the given value bytes.
+    Put(Vec<u8>),
+    /// Delete the key.
+    Delete,
+}
 
 /// Failure of a key-value operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,12 +47,14 @@ pub enum KvError {
     },
     /// A length could not be represented, or the byte counter overflowed.
     LengthOverflow,
-    /// A tree node broke an internal invariant.
+    /// A tree node or persisted image broke an internal invariant or checksum.
     Corrupt,
     /// A durable store directory or file does not exist.
     NotFound,
     /// A durable store already exists in the directory.
     AlreadyExists,
+    /// Another handle or process holds the store lock.
+    Locked,
     /// A durable file could not be read or written.
     Io(String),
 }
@@ -56,6 +69,7 @@ impl std::fmt::Display for KvError {
             Self::Corrupt => formatter.write_str("key-value tree is corrupt"),
             Self::NotFound => formatter.write_str("durable store was not found"),
             Self::AlreadyExists => formatter.write_str("durable store already exists"),
+            Self::Locked => formatter.write_str("durable store is locked"),
             Self::Io(message) => write!(formatter, "key-value durability: {message}"),
         }
     }
@@ -63,7 +77,87 @@ impl std::fmt::Display for KvError {
 
 impl std::error::Error for KvError {}
 
-/// Committed head of one store.
+/// Ordered scan over either an in-memory or paged MVCC tree.
+#[must_use]
+pub struct Scan {
+    inner: ScanInner,
+}
+
+enum ScanInner {
+    Memory(tree::Scan),
+    Paged(durable::PagedScan),
+    OverlayMerged {
+        base: Box<Scan>,
+        base_peek: Option<(Vec<u8>, Vec<u8>)>,
+        overlay: std::iter::Peekable<std::collections::btree_map::IntoIter<Vec<u8>, WriteOp>>,
+    },
+}
+
+impl std::fmt::Debug for Scan {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("Scan").finish_non_exhaustive()
+    }
+}
+
+impl Scan {
+    /// Returns any I/O or corruption error encountered during iteration.
+    #[must_use]
+    pub fn error(&self) -> Option<&KvError> {
+        match &self.inner {
+            ScanInner::Memory(_) => None,
+            ScanInner::Paged(scan) => scan.error(),
+            ScanInner::OverlayMerged { base, .. } => base.error(),
+        }
+    }
+}
+
+impl Iterator for Scan {
+    type Item = (Vec<u8>, Vec<u8>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match &mut self.inner {
+            ScanInner::Memory(scan) => scan.next(),
+            ScanInner::Paged(scan) => scan.next(),
+            ScanInner::OverlayMerged {
+                base,
+                base_peek,
+                overlay,
+            } => loop {
+                if base_peek.is_none() {
+                    *base_peek = base.next();
+                }
+                match (base_peek.as_ref(), overlay.peek()) {
+                    (None, None) => return None,
+                    (Some(_), None) => return base_peek.take(),
+                    (None, Some(_)) => {
+                        let (k, op) = overlay.next()?;
+                        if let WriteOp::Put(v) = op {
+                            return Some((k, v));
+                        }
+                    }
+                    (Some((bk, _)), Some((ok, _))) => match bk.cmp(ok) {
+                        std::cmp::Ordering::Less => return base_peek.take(),
+                        std::cmp::Ordering::Greater => {
+                            let (k, op) = overlay.next()?;
+                            if let WriteOp::Put(v) = op {
+                                return Some((k, v));
+                            }
+                        }
+                        std::cmp::Ordering::Equal => {
+                            let _ = base_peek.take();
+                            let (k, op) = overlay.next()?;
+                            if let WriteOp::Put(v) = op {
+                                return Some((k, v));
+                            }
+                        }
+                    },
+                }
+            },
+        }
+    }
+}
+
+/// Committed head of one in-memory store.
 #[derive(Clone)]
 pub struct Store {
     revision: u64,
@@ -114,24 +208,30 @@ impl Store {
     #[must_use]
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
-            revision: self.revision,
-            root: Arc::clone(&self.root),
-            bytes: self.bytes,
+            inner: SnapshotInner::Memory {
+                revision: self.revision,
+                root: Arc::clone(&self.root),
+                bytes: self.bytes,
+            },
         }
     }
 
     /// Publishes a transaction's overlay.
     ///
-    /// A clean transaction does not advance the revision. A dirty transaction
-    /// conflicts when the store has moved since the transaction started.
-    ///
     /// # Errors
-    /// Returns [`KvError::Conflict`] when a dirty transaction is stale, or
-    /// [`KvError::LengthOverflow`] when the next revision does not fit in `u64`.
+    /// Returns [`KvError::Conflict`] when a dirty transaction is stale or
+    /// belongs to a paged store, or [`KvError::LengthOverflow`] when the next
+    /// revision does not fit in `u64`.
     pub fn commit(&mut self, transaction: Transaction) -> Result<u64, KvError> {
         if !transaction.dirty {
             return Ok(self.revision);
         }
+        let TxInner::Memory { root, bytes } = transaction.inner else {
+            return Err(KvError::Conflict {
+                base: transaction.base_revision,
+                current: self.revision,
+            });
+        };
         if transaction.base_revision != self.revision {
             return Err(KvError::Conflict {
                 base: transaction.base_revision,
@@ -142,15 +242,12 @@ impl Store {
             .revision
             .checked_add(1)
             .ok_or(KvError::LengthOverflow)?;
-        self.root = transaction.root;
-        self.bytes = transaction.bytes;
+        self.root = root;
+        self.bytes = bytes;
         Ok(self.revision)
     }
 
     /// Rebuilds a committed revision from ordered pairs.
-    ///
-    /// `pairs` is the full key set. Revision 0 is empty. A non-empty revision 0,
-    /// or a key that appears twice, is corrupt.
     ///
     /// # Errors
     /// Returns [`KvError::Corrupt`] or [`KvError::LengthOverflow`].
@@ -178,73 +275,146 @@ impl Store {
 }
 
 /// Read-only view of one committed revision.
-///
-/// Cloning a snapshot clones the root `Arc`. It does not copy leaves, and the
-/// shared nodes have no interior mutability.
 #[derive(Clone)]
 pub struct Snapshot {
-    revision: u64,
-    root: Arc<tree::Node>,
-    bytes: u64,
+    inner: SnapshotInner,
+}
+
+#[derive(Clone)]
+enum SnapshotInner {
+    Memory {
+        revision: u64,
+        root: Arc<tree::Node>,
+        bytes: u64,
+    },
+    Paged(Arc<durable::PagedView>),
 }
 
 impl std::fmt::Debug for Snapshot {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("Snapshot")
-            .field("revision", &self.revision)
-            .field("bytes", &self.bytes)
+            .field("revision", &self.revision())
+            .field("bytes", &self.bytes())
             .finish_non_exhaustive()
     }
 }
 
 impl Snapshot {
+    pub(crate) fn from_paged(view: Arc<durable::PagedView>) -> Self {
+        Self {
+            inner: SnapshotInner::Paged(view),
+        }
+    }
+
     /// Revision this snapshot observes.
     #[must_use]
-    pub const fn revision(&self) -> u64 {
-        self.revision
+    pub fn revision(&self) -> u64 {
+        match &self.inner {
+            SnapshotInner::Memory { revision, .. } => *revision,
+            SnapshotInner::Paged(view) => view.revision,
+        }
     }
 
     /// Sum of key and value lengths at this revision.
     #[must_use]
-    pub const fn bytes(&self) -> u64 {
-        self.bytes
+    pub fn bytes(&self) -> u64 {
+        match &self.inner {
+            SnapshotInner::Memory { bytes, .. } => *bytes,
+            SnapshotInner::Paged(view) => view.compute_bytes(),
+        }
     }
 
     /// Owned copy of the value stored at `key`.
+    ///
+    /// Returns `None` when absent or if a backing read fails; call
+    /// [`Self::try_get`] to distinguish missing keys from corruption or I/O
+    /// errors.
     #[must_use]
     pub fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
-        tree::get(&self.root, key).map(<[u8]>::to_vec)
+        self.try_get(key).ok().flatten()
+    }
+
+    /// Owned copy of the value stored at `key`, surfacing corruption or I/O
+    /// errors on paged stores.
+    ///
+    /// # Errors
+    /// Returns [`KvError::Corrupt`] or [`KvError::Io`] when a backing page or
+    /// blob cannot be read or fails checksum verification.
+    pub fn try_get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, KvError> {
+        match &self.inner {
+            SnapshotInner::Memory { root, .. } => Ok(tree::get(root, key).map(<[u8]>::to_vec)),
+            SnapshotInner::Paged(view) => view.get(key),
+        }
     }
 
     /// Ordered scan of the keys inside `range`.
     pub fn scan(&self, range: &KeyRange) -> Scan {
-        tree::scan(&self.root, range)
+        match &self.inner {
+            SnapshotInner::Memory { root, .. } => Scan {
+                inner: ScanInner::Memory(tree::scan(root, range)),
+            },
+            SnapshotInner::Paged(view) => Scan {
+                inner: ScanInner::Paged(view.scan(range)),
+            },
+        }
     }
 
-    /// Write overlay that shares this snapshot's nodes until the first edit.
+    /// Write overlay sharing this snapshot until the first edit.
     #[must_use]
     pub fn transaction(&self) -> Transaction {
-        Transaction {
-            base_revision: self.revision,
-            root: Arc::clone(&self.root),
-            bytes: self.bytes,
-            dirty: false,
+        match &self.inner {
+            SnapshotInner::Memory {
+                revision,
+                root,
+                bytes,
+            } => Transaction {
+                base_revision: *revision,
+                dirty: false,
+                write_set: Arc::new(BTreeMap::new()),
+                inner: TxInner::Memory {
+                    root: Arc::clone(root),
+                    bytes: *bytes,
+                },
+            },
+            SnapshotInner::Paged(view) => Transaction {
+                base_revision: view.revision,
+                dirty: false,
+                write_set: Arc::new(BTreeMap::new()),
+                inner: TxInner::Paged {
+                    base: Arc::clone(view),
+                    cached_bytes: view.logical_bytes,
+                },
+            },
         }
     }
 
     #[cfg(test)]
-    pub(crate) fn testing_root(&self) -> &Arc<tree::Node> {
-        &self.root
+    pub(crate) fn testing_root(&self) -> Option<&Arc<tree::Node>> {
+        match &self.inner {
+            SnapshotInner::Memory { root, .. } => Some(root),
+            SnapshotInner::Paged(_) => None,
+        }
     }
 }
 
-/// Copy-on-write overlay of one snapshot.
+/// Copy-on-write overlay recording an explicit write set.
 pub struct Transaction {
     base_revision: u64,
-    root: Arc<tree::Node>,
-    bytes: u64,
     dirty: bool,
+    write_set: Arc<BTreeMap<Vec<u8>, WriteOp>>,
+    inner: TxInner,
+}
+
+enum TxInner {
+    Memory {
+        root: Arc<tree::Node>,
+        bytes: u64,
+    },
+    Paged {
+        base: Arc<durable::PagedView>,
+        cached_bytes: Option<u64>,
+    },
 }
 
 impl std::fmt::Debug for Transaction {
@@ -252,8 +422,8 @@ impl std::fmt::Debug for Transaction {
         formatter
             .debug_struct("Transaction")
             .field("base_revision", &self.base_revision)
-            .field("bytes", &self.bytes)
             .field("dirty", &self.dirty)
+            .field("write_set_len", &self.write_set.len())
             .finish_non_exhaustive()
     }
 }
@@ -267,8 +437,17 @@ impl Transaction {
 
     /// Sum of key and value lengths, including uncommitted writes.
     #[must_use]
-    pub const fn bytes(&self) -> u64 {
-        self.bytes
+    pub fn bytes(&self) -> u64 {
+        match &self.inner {
+            TxInner::Memory { bytes, .. } => *bytes,
+            TxInner::Paged { base, cached_bytes } => {
+                if let Some(cached) = cached_bytes {
+                    return *cached;
+                }
+                compute_paged_tx_bytes(base, &self.write_set)
+                    .unwrap_or_else(|_| base.compute_bytes())
+            }
+        }
     }
 
     /// Whether this overlay has written.
@@ -277,38 +456,101 @@ impl Transaction {
         self.dirty
     }
 
+    /// Recorded mutations in this transaction's write set.
+    #[must_use]
+    pub fn write_set(&self) -> &BTreeMap<Vec<u8>, WriteOp> {
+        &self.write_set
+    }
+
+    pub(crate) fn into_write_set(self) -> BTreeMap<Vec<u8>, WriteOp> {
+        Arc::unwrap_or_clone(self.write_set)
+    }
+
     /// Owned copy of the value, including this overlay's uncommitted writes.
     #[must_use]
     pub fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
-        tree::get(&self.root, key).map(<[u8]>::to_vec)
+        match &self.inner {
+            TxInner::Memory { root, .. } => tree::get(root, key).map(<[u8]>::to_vec),
+            TxInner::Paged { base, .. } => match self.write_set.get(key) {
+                Some(WriteOp::Put(val)) => Some(val.clone()),
+                Some(WriteOp::Delete) => None,
+                None => base.get(key).ok().flatten(),
+            },
+        }
     }
 
     /// Ordered scan, including this overlay's uncommitted writes.
     pub fn scan(&self, range: &KeyRange) -> Scan {
-        tree::scan(&self.root, range)
+        match &self.inner {
+            TxInner::Memory { root, .. } => Scan {
+                inner: ScanInner::Memory(tree::scan(root, range)),
+            },
+            TxInner::Paged { base, .. } => {
+                let base_scan = Scan {
+                    inner: ScanInner::Paged(base.scan(range)),
+                };
+                if self.write_set.is_empty() {
+                    return base_scan;
+                }
+                let mut filtered = BTreeMap::new();
+                for (k, op) in self.write_set.iter() {
+                    if key_in_range(k, range) {
+                        filtered.insert(k.clone(), op.clone());
+                    }
+                }
+                Scan {
+                    inner: ScanInner::OverlayMerged {
+                        base: Box::new(base_scan),
+                        base_peek: None,
+                        overlay: filtered.into_iter().peekable(),
+                    },
+                }
+            }
+        }
     }
 
-    /// Shares every node with `self` until either overlay writes.
+    /// Shares every node and write-set entry with `self` in O(1) until either
+    /// overlay writes.
     #[must_use]
     pub fn fork(&self) -> Self {
+        let inner = match &self.inner {
+            TxInner::Memory { root, bytes } => TxInner::Memory {
+                root: Arc::clone(root),
+                bytes: *bytes,
+            },
+            TxInner::Paged { base, cached_bytes } => TxInner::Paged {
+                base: Arc::clone(base),
+                cached_bytes: *cached_bytes,
+            },
+        };
         Self {
             base_revision: self.base_revision,
-            root: Arc::clone(&self.root),
-            bytes: self.bytes,
             dirty: self.dirty,
+            write_set: Arc::clone(&self.write_set),
+            inner,
         }
     }
 
     /// Inserts or replaces `key`.
     ///
+    /// On paged stores, this records into the write set with zero disk reads.
+    ///
     /// # Errors
     /// Returns [`KvError::LengthOverflow`] when the byte counter overflows, or
     /// [`KvError::Corrupt`] when a node invariant fails.
     pub fn insert(&mut self, key: &[u8], value: &[u8]) -> Result<(), KvError> {
-        let old_len = tree::value_len(&self.root, key);
-        let bytes = account_insert(self.bytes, key, old_len, value)?;
-        self.root = tree::insert(&self.root, key, value.to_vec())?;
-        self.bytes = bytes;
+        match &mut self.inner {
+            TxInner::Memory { root, bytes } => {
+                let old_len = tree::value_len(root, key);
+                let next_bytes = account_insert(*bytes, key, old_len, value)?;
+                *root = tree::insert(root, key, value.to_vec())?;
+                *bytes = next_bytes;
+            }
+            TxInner::Paged { cached_bytes, .. } => {
+                *cached_bytes = None;
+            }
+        }
+        Arc::make_mut(&mut self.write_set).insert(key.to_vec(), WriteOp::Put(value.to_vec()));
         self.dirty = true;
         Ok(())
     }
@@ -320,21 +562,79 @@ impl Transaction {
     /// byte counter or a node invariant fails. A missing key leaves the overlay
     /// unchanged.
     pub fn remove(&mut self, key: &[u8]) -> Result<bool, KvError> {
-        let Some(old_len) = tree::value_len(&self.root, key) else {
-            return Ok(false);
-        };
-        let total = len_sum(key, old_len)?;
-        let root = tree::delete(&self.root, key)?;
-        self.bytes = self.bytes.checked_sub(total).ok_or(KvError::Corrupt)?;
-        self.root = root;
+        match &mut self.inner {
+            TxInner::Memory { root, bytes } => {
+                let Some(old_len) = tree::value_len(root, key) else {
+                    return Ok(false);
+                };
+                let total = len_sum(key, old_len)?;
+                let next_root = tree::delete(root, key)?;
+                *bytes = bytes.checked_sub(total).ok_or(KvError::Corrupt)?;
+                *root = next_root;
+            }
+            TxInner::Paged { base, cached_bytes } => {
+                let exists = match self.write_set.get(key) {
+                    Some(WriteOp::Put(_)) => true,
+                    Some(WriteOp::Delete) => false,
+                    None => base.value_len(key)?.is_some(),
+                };
+                if !exists {
+                    return Ok(false);
+                }
+                *cached_bytes = None;
+            }
+        }
+        Arc::make_mut(&mut self.write_set).insert(key.to_vec(), WriteOp::Delete);
         self.dirty = true;
         Ok(true)
     }
 
     #[cfg(test)]
-    pub(crate) fn testing_root(&self) -> &Arc<tree::Node> {
-        &self.root
+    pub(crate) fn testing_root(&self) -> Option<&Arc<tree::Node>> {
+        match &self.inner {
+            TxInner::Memory { root, .. } => Some(root),
+            TxInner::Paged { .. } => None,
+        }
     }
+}
+
+fn compute_paged_tx_bytes(
+    base: &durable::PagedView,
+    write_set: &BTreeMap<Vec<u8>, WriteOp>,
+) -> Result<u64, KvError> {
+    let mut total = i64::try_from(base.compute_bytes()).map_err(|_| KvError::LengthOverflow)?;
+    for (key, op) in write_set {
+        let old = base.value_len(key)?;
+        let key_len = i64::try_from(key.len()).map_err(|_| KvError::LengthOverflow)?;
+        match (old, op) {
+            (None, WriteOp::Delete) => {}
+            (Some(old_len), WriteOp::Delete) => {
+                total -= key_len + i64::try_from(old_len).map_err(|_| KvError::LengthOverflow)?;
+            }
+            (None, WriteOp::Put(val)) => {
+                total += key_len + i64::try_from(val.len()).map_err(|_| KvError::LengthOverflow)?;
+            }
+            (Some(old_len), WriteOp::Put(val)) => {
+                total += i64::try_from(val.len()).map_err(|_| KvError::LengthOverflow)?
+                    - i64::try_from(old_len).map_err(|_| KvError::LengthOverflow)?;
+            }
+        }
+    }
+    u64::try_from(total.max(0)).map_err(|_| KvError::Corrupt)
+}
+
+fn key_in_range(key: &[u8], range: &KeyRange) -> bool {
+    let lower_ok = match &range.lower {
+        Bound::Unbounded => true,
+        Bound::Included(lo) => key >= lo.as_slice(),
+        Bound::Excluded(lo) => key > lo.as_slice(),
+    };
+    let upper_ok = match &range.upper {
+        Bound::Unbounded => true,
+        Bound::Included(hi) => key <= hi.as_slice(),
+        Bound::Excluded(hi) => key < hi.as_slice(),
+    };
+    lower_ok && upper_ok
 }
 
 fn account_insert(
@@ -381,6 +681,7 @@ mod tests {
         transaction.insert(b"a", b"one")?;
         transaction.insert(b"b", b"")?;
         transaction.insert(b"", b"empty-key")?;
+        assert_eq!(transaction.write_set().len(), 3);
         assert_eq!(transaction.get(b"a").as_deref(), Some(b"one".as_slice()));
         assert_eq!(snapshot.get(b"a"), None);
         store.commit(transaction)?;
@@ -404,8 +705,10 @@ mod tests {
         commit_insert(&mut store, b"k", b"alpha")?;
         let first = store.snapshot();
         let second = store.snapshot();
-        let first_leaf = tree::leaf_address(first.testing_root(), b"k");
-        let second_leaf = tree::leaf_address(second.testing_root(), b"k");
+        let first_root = first.testing_root().ok_or(KvError::Corrupt)?;
+        let second_root = second.testing_root().ok_or(KvError::Corrupt)?;
+        let first_leaf = tree::leaf_address(first_root, b"k");
+        let second_leaf = tree::leaf_address(second_root, b"k");
         assert_eq!(first_leaf, second_leaf);
 
         let mut owned = first.get(b"k").ok_or(KvError::Corrupt)?;
@@ -418,13 +721,11 @@ mod tests {
         store.commit(transaction)?;
         assert_eq!(first.get(b"k").as_deref(), Some(b"alpha".as_slice()));
         assert_eq!(second.get(b"k").as_deref(), Some(b"alpha".as_slice()));
-        assert_eq!(tree::leaf_address(first.testing_root(), b"k"), first_leaf);
+        assert_eq!(tree::leaf_address(first_root, b"k"), first_leaf);
         let published = store.snapshot();
+        let published_root = published.testing_root().ok_or(KvError::Corrupt)?;
         assert_eq!(published.get(b"k").as_deref(), Some(b"beta".as_slice()));
-        assert_ne!(
-            tree::leaf_address(published.testing_root(), b"k"),
-            first_leaf
-        );
+        assert_ne!(tree::leaf_address(published_root, b"k"), first_leaf);
         Ok(())
     }
 
@@ -437,25 +738,26 @@ mod tests {
         }
         store.commit(transaction)?;
         let snapshot = store.snapshot();
-        tree::assert_valid(snapshot.testing_root()).map_err(|_| KvError::Corrupt)?;
+        let snap_root = snapshot.testing_root().ok_or(KvError::Corrupt)?;
+        tree::assert_valid(snap_root).map_err(|_| KvError::Corrupt)?;
         let overlay = snapshot.transaction();
-        let before = tree::leaf_addresses(overlay.testing_root());
+        let overlay_root = overlay.testing_root().ok_or(KvError::Corrupt)?;
+        let before = tree::leaf_addresses(overlay_root);
         assert!(before.len() > 64, "tree did not grow enough leaves");
         let untouched = 2_500_u32.to_be_bytes();
-        let shared_before = tree::leaf_address(overlay.testing_root(), &untouched);
+        let shared_before = tree::leaf_address(overlay_root, &untouched);
 
         let mut fork = overlay.fork();
-        assert_eq!(tree::leaf_addresses(fork.testing_root()), before);
+        let fork_before_root = fork.testing_root().ok_or(KvError::Corrupt)?;
+        assert_eq!(tree::leaf_addresses(fork_before_root), before);
         fork.insert(&0_u32.to_be_bytes(), b"changed")?;
-        let after = tree::leaf_addresses(fork.testing_root());
+        let fork_root = fork.testing_root().ok_or(KvError::Corrupt)?;
+        let after = tree::leaf_addresses(fork_root);
         let fresh = after.iter().filter(|addr| !before.contains(addr)).count();
         assert!(fresh < before.len());
         assert!(fresh <= 4, "fork copied {fresh} leaves");
-        assert_eq!(tree::leaf_addresses(overlay.testing_root()), before);
-        assert_eq!(
-            tree::leaf_address(fork.testing_root(), &untouched),
-            shared_before
-        );
+        assert_eq!(tree::leaf_addresses(overlay_root), before);
+        assert_eq!(tree::leaf_address(fork_root, &untouched), shared_before);
         assert_eq!(
             overlay.get(&0_u32.to_be_bytes()).as_deref(),
             Some(0_u32.to_be_bytes().as_slice())
@@ -497,7 +799,8 @@ mod tests {
             transaction.insert(&index.to_be_bytes(), b"v")?;
         }
         transaction.insert(&20_u32.to_be_bytes(), b"replaced")?;
-        tree::assert_valid(transaction.testing_root()).map_err(|_| KvError::Corrupt)?;
+        let tx_root = transaction.testing_root().ok_or(KvError::Corrupt)?;
+        tree::assert_valid(tx_root).map_err(|_| KvError::Corrupt)?;
         let forward: Vec<_> = transaction
             .scan(&KeyRange::all())
             .map(|(key, _)| key)
@@ -521,7 +824,8 @@ mod tests {
                 present.push(key.to_vec());
             }
         }
-        tree::assert_valid(transaction.testing_root()).map_err(|_| KvError::Corrupt)?;
+        let tx_root = transaction.testing_root().ok_or(KvError::Corrupt)?;
+        tree::assert_valid(tx_root).map_err(|_| KvError::Corrupt)?;
         let left: Vec<_> = transaction
             .scan(&KeyRange::all())
             .map(|(key, _)| key)
@@ -548,10 +852,16 @@ mod tests {
         assert!(!transaction.is_dirty());
         transaction.insert(b"key", b"0123456789")?;
         assert_eq!(transaction.bytes(), 13);
-        let root = tree::leaf_address(transaction.testing_root(), b"missing");
+        let root = tree::leaf_address(
+            transaction.testing_root().ok_or(KvError::Corrupt)?,
+            b"missing",
+        );
         assert!(!transaction.remove(b"missing")?);
         assert_eq!(
-            tree::leaf_address(transaction.testing_root(), b"missing"),
+            tree::leaf_address(
+                transaction.testing_root().ok_or(KvError::Corrupt)?,
+                b"missing",
+            ),
             root
         );
         assert_eq!(transaction.bytes(), 13);

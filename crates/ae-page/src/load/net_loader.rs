@@ -1,19 +1,19 @@
-//! HTTP document and subresource loader for the headless renderer.
+//! HTTP document and subresource loader backed by [`ae_net::service::NetworkService`].
+//!
+//! One [`NetworkProfile`] wraps one OS-polled [`NetworkService`] reactor per
+//! browser profile so document navigations, form `POST`s, redirects,
+//! subresources, ES module graphs, `fetch()`, and iframes share one cookie jar,
+//! one HSTS cache, and one TLS/HTTP/2 connection pool with zero per-navigation
+//! `HttpClient` instances and zero extra prefetch worker threads.
 //!
 //! References resolve against the document's final URL with [`ae_url`]. Only
-//! `http` and `https` are fetched, through [`ae_net::client::HttpClient`],
-//! which follows redirects. A non-success status, a rejected content type, or
-//! a transport error becomes a [`ResourceFailure`]. The bytes are not replaced
-//! with an empty sheet, a blank image, or a fallback font.
+//! `http` and `https` are fetched. A non-success status, a rejected content
+//! type, or a transport error becomes a [`ResourceFailure`]. The bytes are not
+//! replaced with an empty sheet, a blank image, or a fallback font.
 //!
-//! Independent subresources (stylesheet links, images, background images, and
-//! `@font-face` sources) are fetched through a bounded worker pool before the
-//! ordered read loop asks for them. Scripts, `@import` chains, and every
-//! content-type decision stay ordered: the pool only fills the same
-//! resolved-URL cache a synchronous read uses. ES module graphs are fetched the
-//! same way, following static imports as sources arrive. Every fetch is bounded by a
-//! per-resource budget and a shared per-page budget; an expired budget records
-//! [`ResourceFailureReason::Deadline`] and the page still renders.
+//! Every fetch is bounded by a per-resource budget and a shared per-page
+//! budget; an expired budget cancels the load on the reactor, records
+//! [`ResourceFailureReason::Deadline`], and the page still renders.
 //!
 //! CSS `url()` values use the document URL, the same single base
 //! [`ae_runtime::dom::stylesheets::FileLoader`] uses for offline files.
@@ -21,25 +21,472 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use ae_base::StoragePartitionId;
 use ae_encoding::{decode_with_bom_sniffing, determine_character_encoding};
-use ae_net::client::{
-    ClientError, FetchRequest, FetchResponse, HttpClient, TimeoutStage, Timeouts,
-};
+use ae_net::client::{ClientError, RedirectMode, TimeoutStage, Timeouts};
+use ae_net::headers::Headers;
 use ae_net::mime::MimeType;
 use ae_net::partition::NetworkPartitionKey;
+use ae_net::service::{
+    LoadError, LoadEvent, LoadId, NetworkService, RequestDescriptor, ResponseHead,
+};
 use ae_net::ua::{Platform, UserAgent};
 use ae_paint::UrlResolver;
 use ae_runtime::dom::stylesheets::{LinkRequest, StylesheetLoader};
 use ae_url::Url;
 
-use super::fetch_pool::{
-    Fetched, Job, MAX_MODULE_DEPTH, MAX_WAVE_MODULES, Wave, module_imports, run_wave,
-};
 use super::page_loader::{PageLoader, ResourceFailure, ResourceFailureReason};
+
+/// Most modules one prefetch wave follows.
+pub(crate) const MAX_WAVE_MODULES: usize = 256;
+
+/// Longest static ES module import chain one wave follows.
+pub(crate) const MAX_MODULE_DEPTH: usize = 16;
+
+/// Profile-scoped handle to a single shared [`NetworkService`] reactor.
+///
+/// Cloning is cheap (`Arc` clone) and keeps cookies, HSTS policy, HTTP cache,
+/// and pooled TLS/HTTP/2 connections unified across navigations, subresources,
+/// `fetch()`, and iframes.
+#[derive(Clone)]
+pub struct NetworkProfile {
+    service: Arc<NetworkService>,
+    storage_partition: StoragePartitionId,
+}
+
+impl std::fmt::Debug for NetworkProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NetworkProfile")
+            .field("storage_partition", &self.storage_partition)
+            .field("reactor_thread_id", &self.service.reactor_thread_id())
+            .finish_non_exhaustive()
+    }
+}
+
+impl NetworkProfile {
+    /// Wraps an existing [`NetworkService`] (used by tests injecting custom TLS
+    /// configs or pool limits without adding `rustls` to `ae-page`).
+    #[must_use]
+    pub const fn from_service(
+        service: Arc<NetworkService>,
+        storage_partition: StoragePartitionId,
+    ) -> Self {
+        Self {
+            service,
+            storage_partition,
+        }
+    }
+
+    /// Creates a fresh isolated profile backed by one platform-TLS
+    /// [`NetworkService`] reactor.
+    ///
+    /// # Errors
+    /// Returns [`NetworkError::Transport`] if the reactor or TLS config fails to start.
+    pub fn new() -> Result<Self, NetworkError> {
+        let service = NetworkService::with_platform_tls(user_agent())
+            .map_err(|error| NetworkError::Transport(error.to_string()))?;
+        Ok(Self {
+            service: Arc::new(service),
+            storage_partition: StoragePartitionId::new(0),
+        })
+    }
+
+    /// Process-wide default profile used by free functions that do not take an
+    /// explicit [`NetworkProfile`].
+    ///
+    /// # Errors
+    /// Returns [`NetworkError::Transport`] if the default reactor cannot be created.
+    pub fn default_profile() -> Result<&'static Self, NetworkError> {
+        static DEFAULT_PROFILE: OnceLock<Result<NetworkProfile, String>> = OnceLock::new();
+        match DEFAULT_PROFILE.get_or_init(|| Self::new().map_err(|err| err.to_string())) {
+            Ok(profile) => Ok(profile),
+            Err(message) => Err(NetworkError::Transport(message.clone())),
+        }
+    }
+
+    /// Shared [`NetworkService`] driving all loads for this profile.
+    #[must_use]
+    pub fn service(&self) -> &NetworkService {
+        &self.service
+    }
+
+    /// Storage partition identifier associated with this profile.
+    #[must_use]
+    pub const fn storage_partition(&self) -> StoragePartitionId {
+        self.storage_partition
+    }
+
+    /// Executes one load on the shared reactor and collects its full response.
+    fn execute(
+        &self,
+        desc: RequestDescriptor,
+        same_origin_base: Option<&Url>,
+        deadline: Option<Instant>,
+    ) -> Result<ServiceResponse, ClientError> {
+        if let Some(base) = same_origin_base {
+            let parsed =
+                Url::parse(&desc.url).map_err(|e| ClientError::InvalidUrl(e.to_string()))?;
+            check_same_origin(base, &parsed)?;
+        }
+        let (id, rx) = self.service.start(desc)?;
+        let mut head: Option<ResponseHead> = None;
+        let mut body = Vec::new();
+        let mut redirect_chain = Vec::new();
+        loop {
+            let event = match deadline {
+                Some(limit) => {
+                    let remaining = limit.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        let _ = self.service.cancel(id);
+                        return Err(ClientError::Timeout(TimeoutStage::Total));
+                    }
+                    match rx.recv_timeout(remaining) {
+                        Ok(ev) => ev,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            let _ = self.service.cancel(id);
+                            return Err(ClientError::Timeout(TimeoutStage::Total));
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            return Err(ClientError::Transport(
+                                "network service stopped before response completed".to_owned(),
+                            ));
+                        }
+                    }
+                }
+                None => rx.recv().map_err(|_| {
+                    ClientError::Transport(
+                        "network service stopped before response completed".to_owned(),
+                    )
+                })?,
+            };
+            match event {
+                LoadEvent::Redirect { next_url, .. } => {
+                    if let Some(base) = same_origin_base {
+                        let next = Url::parse(&next_url)
+                            .map_err(|e| ClientError::InvalidUrl(e.to_string()))?;
+                        if let Err(err) = check_same_origin(base, &next) {
+                            let _ = self.service.cancel(id);
+                            return Err(err);
+                        }
+                    }
+                    redirect_chain.push(next_url);
+                }
+                LoadEvent::Head { head: h, .. } => {
+                    head = Some(h);
+                }
+                LoadEvent::Data { chunk, .. } => {
+                    body.extend_from_slice(&chunk);
+                }
+                LoadEvent::End { .. } => {
+                    let head = head.ok_or_else(|| {
+                        ClientError::Transport("response ended without headers".to_owned())
+                    })?;
+                    let redirected = !redirect_chain.is_empty();
+                    return Ok(ServiceResponse {
+                        url: head.url,
+                        status: head.status,
+                        status_text: head.status_text,
+                        headers: head.headers,
+                        body,
+                        redirected,
+                        redirect_chain,
+                    });
+                }
+                LoadEvent::Failed { error, .. } => {
+                    return Err(match error {
+                        LoadError::Cancelled => ClientError::Transport("load cancelled".to_owned()),
+                        LoadError::Client(err) => err,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Runs a bounded batch of concurrent loads directly on the single shared
+    /// [`NetworkService`] reactor (zero extra OS worker threads, zero
+    /// `HttpClient` instances). `on_complete` receives each settled outcome and
+    /// may return newly discovered follow-up jobs (e.g. ES module imports or
+    /// CSS `@import`s).
+    pub(crate) fn execute_batch<F>(
+        &self,
+        partition: &NetworkPartitionKey,
+        jobs: Vec<BatchJob>,
+        max_in_flight: usize,
+        resource_timeout: Duration,
+        page_deadline: Instant,
+        cancelled: Option<&AtomicBool>,
+        mut on_complete: F,
+    ) -> Vec<BatchResult>
+    where
+        F: FnMut(&BatchJob, &Result<ReadyBody, ResourceFailure>) -> Vec<BatchJob>,
+    {
+        let limit = max_in_flight.clamp(1, NetworkPolicy::MAX_PREFETCH_WORKERS);
+        let mut waiting = VecDeque::from(jobs);
+        let mut in_flight: Vec<InFlightLoad> = Vec::new();
+        let mut completed = Vec::new();
+
+        loop {
+            if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                for active in in_flight.drain(..) {
+                    let _ = self.service.cancel(active.id);
+                }
+                break;
+            }
+            while in_flight.len() < limit
+                && let Some(job) = waiting.pop_front()
+            {
+                let remaining = page_deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    let failure = ResourceFailure::new(
+                        job.key.clone(),
+                        Some(job.key.clone()),
+                        ResourceFailureReason::Deadline,
+                    );
+                    let outcome = Err(failure.clone());
+                    let _ = on_complete(&job, &outcome);
+                    completed.push(BatchResult {
+                        is_module: job.module_depth.is_some(),
+                        key: job.key,
+                        slot: Slot::Failed(failure),
+                    });
+                    continue;
+                }
+                let budget = resource_timeout.min(remaining);
+                let mut desc = RequestDescriptor::get(&job.key, partition.clone());
+                desc.client_origin = Some(partition.origin.clone());
+                desc.timeouts = bounded_timeouts(budget);
+                match self.service.start(desc) {
+                    Ok((id, rx)) => {
+                        in_flight.push(InFlightLoad {
+                            job,
+                            id,
+                            rx,
+                            head: None,
+                            body: Vec::new(),
+                            deadline: Instant::now() + budget,
+                        });
+                    }
+                    Err(error) => {
+                        let failure = transport_failure(&job.key, error);
+                        let outcome = Err(failure.clone());
+                        let _ = on_complete(&job, &outcome);
+                        completed.push(BatchResult {
+                            is_module: job.module_depth.is_some(),
+                            key: job.key,
+                            slot: Slot::Failed(failure),
+                        });
+                    }
+                }
+            }
+            if in_flight.is_empty() {
+                break;
+            }
+
+            let mut progressed = false;
+            let now = Instant::now();
+            let mut idx = 0;
+            while idx < in_flight.len() {
+                let outcome = drain_in_flight(&mut in_flight[idx], now, &self.service);
+                if let Some(outcome) = outcome {
+                    progressed = true;
+                    let finished = in_flight.swap_remove(idx);
+                    let follow_ups = on_complete(&finished.job, &outcome);
+                    waiting.extend(follow_ups);
+                    let slot = match outcome {
+                        Ok(body) => Slot::from(body),
+                        Err(failure) => Slot::Failed(failure),
+                    };
+                    completed.push(BatchResult {
+                        is_module: finished.job.module_depth.is_some(),
+                        key: finished.job.key,
+                        slot,
+                    });
+                } else {
+                    idx += 1;
+                }
+            }
+
+            if !progressed
+                && !in_flight.is_empty()
+                && !cancelled.is_some_and(|flag| flag.load(Ordering::Acquire))
+            {
+                let wait_slice = in_flight
+                    .iter()
+                    .map(|load| load.deadline.saturating_duration_since(Instant::now()))
+                    .min()
+                    .unwrap_or(Duration::from_millis(1))
+                    .min(Duration::from_millis(1));
+                if !wait_slice.is_zero() {
+                    if let Ok(event) = in_flight[0].rx.recv_timeout(wait_slice)
+                        && let Some(outcome) = apply_load_event(&mut in_flight[0], event)
+                    {
+                        let finished = in_flight.swap_remove(0);
+                        let follow_ups = on_complete(&finished.job, &outcome);
+                        waiting.extend(follow_ups);
+                        let slot = match outcome {
+                            Ok(body) => Slot::from(body),
+                            Err(failure) => Slot::Failed(failure),
+                        };
+                        completed.push(BatchResult {
+                            is_module: finished.job.module_depth.is_some(),
+                            key: finished.job.key,
+                            slot,
+                        });
+                    }
+                }
+            }
+        }
+        completed
+    }
+}
+
+pub(crate) struct BatchJob {
+    pub(crate) key: String,
+    pub(crate) module_depth: Option<usize>,
+}
+
+pub(crate) struct BatchResult {
+    pub(crate) key: String,
+    pub(crate) slot: Slot,
+    pub(crate) is_module: bool,
+}
+
+struct InFlightLoad {
+    job: BatchJob,
+    id: LoadId,
+    rx: mpsc::Receiver<LoadEvent>,
+    head: Option<ResponseHead>,
+    body: Vec<u8>,
+    deadline: Instant,
+}
+
+struct ServiceResponse {
+    url: String,
+    status: u16,
+    status_text: String,
+    headers: Headers,
+    body: Vec<u8>,
+    redirected: bool,
+    redirect_chain: Vec<String>,
+}
+
+fn check_same_origin(base: &Url, target: &Url) -> Result<(), ClientError> {
+    if target.origin() != base.origin()
+        || !target.username().is_empty()
+        || !target.password().is_empty()
+    {
+        return Err(ClientError::InvalidUrl(
+            "same-origin fetch policy".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn apply_load_event(
+    active: &mut InFlightLoad,
+    event: LoadEvent,
+) -> Option<Result<ReadyBody, ResourceFailure>> {
+    match event {
+        LoadEvent::Redirect { .. } => None,
+        LoadEvent::Head { head, .. } => {
+            active.head = Some(head);
+            None
+        }
+        LoadEvent::Data { chunk, .. } => {
+            active.body.extend_from_slice(&chunk);
+            None
+        }
+        LoadEvent::End { .. } => {
+            let Some(head) = active.head.take() else {
+                return Some(Err(ResourceFailure::new(
+                    active.job.key.clone(),
+                    Some(active.job.key.clone()),
+                    ResourceFailureReason::Transport("response ended without headers".to_owned()),
+                )));
+            };
+            if !(200..300).contains(&head.status) {
+                return Some(Err(ResourceFailure::new(
+                    active.job.key.clone(),
+                    Some(head.url),
+                    ResourceFailureReason::HttpStatus(head.status),
+                )));
+            }
+            Some(Ok(ReadyBody {
+                content_type: content_type_of_headers(&head.headers),
+                body: std::mem::take(&mut active.body),
+                final_url: head.url,
+            }))
+        }
+        LoadEvent::Failed { error, .. } => {
+            let err = match error {
+                LoadError::Cancelled => ClientError::Transport("load cancelled".to_owned()),
+                LoadError::Client(err) => err,
+            };
+            Some(Err(transport_failure(&active.job.key, err)))
+        }
+    }
+}
+
+fn drain_in_flight(
+    active: &mut InFlightLoad,
+    now: Instant,
+    service: &NetworkService,
+) -> Option<Result<ReadyBody, ResourceFailure>> {
+    loop {
+        match active.rx.try_recv() {
+            Ok(event) => {
+                if let Some(outcome) = apply_load_event(active, event) {
+                    return Some(outcome);
+                }
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                if now >= active.deadline {
+                    let _ = service.cancel(active.id);
+                    return Some(Err(ResourceFailure::new(
+                        active.job.key.clone(),
+                        Some(active.job.key.clone()),
+                        ResourceFailureReason::Deadline,
+                    )));
+                }
+                return None;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                return Some(Err(ResourceFailure::new(
+                    active.job.key.clone(),
+                    Some(active.job.key.clone()),
+                    ResourceFailureReason::Transport(
+                        "network service stopped before response completed".to_owned(),
+                    ),
+                )));
+            }
+        }
+    }
+}
+
+/// Cache keys of the modules that `body`, fetched as `key`, statically imports.
+pub(crate) fn module_imports(key: &str, body: &ReadyBody) -> Vec<String> {
+    let (Some(source), Ok(base)) = (module_source(body), Url::parse(key)) else {
+        return Vec::new();
+    };
+    super::progressive::extract_static_module_specifiers(&source)
+        .iter()
+        .filter(|specifier| names_a_url(specifier))
+        .filter_map(|specifier| resolve_reference(&base, specifier).ok())
+        .filter(|import| !import.starts_with("data:"))
+        .collect()
+}
+
+/// Whether a module specifier is a URL or a relative URL rather than a bare name
+/// (WHATWG HTML §8.1.6.3, "resolve a URL-like module specifier").
+pub(crate) fn names_a_url(specifier: &str) -> bool {
+    ["./", "../", "/", "http://", "https://"]
+        .iter()
+        .any(|prefix| specifier.starts_with(prefix))
+}
 
 /// A document fetched for [`crate::render::render_url`] or a headed navigation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -564,13 +1011,12 @@ pub(crate) struct NetLoader {
     policy: NetworkPolicy,
     /// Expiry of the shared per-page subresource budget.
     deadline: std::cell::Cell<Instant>,
-    client: RefCell<HttpClient>,
-    /// Worker clients kept between prefetch phases so their connection pools
-    /// survive; only prefetch threads ever borrow one.
-    workers: RefCell<Vec<HttpClient>>,
+    profile: NetworkProfile,
     /// Modules whose imports a prefetch has followed or is about to.
     followed_modules: RefCell<HashSet<String>>,
-    cache: RefCell<HashMap<String, Slot>>,
+    /// Per-render prefetched results dropped when this render ends. Cross-navigation
+    /// caching and connection pooling live in [`NetworkService`].
+    in_render: RefCell<HashMap<String, Slot>>,
     parsed_sheets: RefCell<HashMap<ParsedSheetCacheKey, ParsedSheetCacheEntry>>,
     shared_cache: Option<SharedSubresourceCache>,
     failures: RefCell<Vec<ResourceFailure>>,
@@ -623,100 +1069,36 @@ impl NetLoader {
         &self,
         input: &ae_runtime::HostFetchRequest,
     ) -> Result<ae_runtime::HostFetchResponse, String> {
-        let mut request = FetchRequest::get(&input.url, self.partition.clone());
-        request.client_origin = Some(self.base.origin());
-        request.method.clone_from(&input.method);
-        request.body.clone_from(&input.body);
-        request.include_credentials = input.credentials != "omit";
-        request.redirect_mode = match input.redirect.as_str() {
-            "error" => ae_net::client::RedirectMode::Error,
-            "manual" => ae_net::client::RedirectMode::Manual,
-            _ => ae_net::client::RedirectMode::Follow,
-        };
-        for (name, value) in &input.headers {
-            let lower = name.to_ascii_lowercase();
-            if script_header_allowed(&lower, value) {
-                request
-                    .headers
-                    .append_str(&lower, value)
-                    .map_err(|err| err.to_string())?;
-            }
-        }
-        let mut client = self
-            .client
-            .try_borrow_mut()
-            .map_err(|err| err.to_string())?;
-        client.timeouts.total = Some(self.next_budget().ok_or("Page fetch deadline exceeded")?);
-        let response = if input.mode == "same-origin" {
-            client.fetch_same_origin(&request, &self.base)
-        } else {
-            client.fetch(&request)
-        }
-        .map_err(|err| err.to_string())?;
-        let headers = response
-            .headers
-            .iter()
-            .filter(|(name, _)| !matches!(name.as_str(), "set-cookie" | "set-cookie2"))
-            .map(|(name, value)| {
-                (
-                    name.as_str().to_owned(),
-                    value.as_bytes().iter().copied().map(char::from).collect(),
-                )
-            })
-            .collect();
-        Ok(ae_runtime::HostFetchResponse {
-            redirected: response.redirected || response.url != input.url,
-            status: response.status,
-            status_text: response.status_text,
-            url: response.url,
-            headers,
-            body: response.body,
-        })
+        let budget = self.next_budget().ok_or("Page fetch deadline exceeded")?;
+        execute_script_fetch(&self.profile, &self.base, &self.partition, input, budget)
     }
 
-    /// Loader whose base is `document_url`.
+    /// Loader whose base is `document_url`, backed by the default profile's
+    /// [`NetworkService`].
     ///
     /// # Errors
     /// Returns [`NetworkError`] when the URL is not an `http` or `https` URL
-    /// with a tuple origin, or when the HTTP client cannot be built.
+    /// with a tuple origin, or when the network service cannot be built.
     #[allow(dead_code)]
     pub(crate) fn open(document_url: &str, policy: NetworkPolicy) -> Result<Self, NetworkError> {
-        Self::open_with(document_url, policy, None)
+        let profile = NetworkProfile::default_profile()?.clone();
+        Self::open_with_profile(document_url, policy, None, profile)
     }
 
-    /// Loader whose base is `document_url`, optionally backed by a shared
-    /// cross-repaint subresource cache.
+    /// Loader whose base is `document_url`, backed by `profile`'s shared
+    /// [`NetworkService`] and optional progressive [`SharedSubresourceCache`].
     ///
     /// # Errors
     /// Returns [`NetworkError`] when the URL is not an `http` or `https` URL
-    /// with a tuple origin, or when the HTTP client cannot be built.
-    pub(crate) fn open_with(
+    /// with a tuple origin.
+    pub(crate) fn open_with_profile(
         document_url: &str,
         policy: NetworkPolicy,
         shared_cache: Option<SharedSubresourceCache>,
-    ) -> Result<Self, NetworkError> {
-        Self::open_with_client(document_url, policy, shared_cache, None)
-    }
-
-    /// Loader whose base is `document_url`, optionally seeded with an already-warm
-    /// [`HttpClient`] from the main document fetch so subresources reuse its TLS/H2 pool.
-    ///
-    /// # Errors
-    /// Returns [`NetworkError`] when the URL is not an `http` or `https` URL
-    /// with a tuple origin, or when the HTTP client cannot be built.
-    pub(crate) fn open_with_client(
-        document_url: &str,
-        policy: NetworkPolicy,
-        shared_cache: Option<SharedSubresourceCache>,
-        initial_client: Option<HttpClient>,
+        profile: NetworkProfile,
     ) -> Result<Self, NetworkError> {
         let base = parse_http_url(document_url)?;
-        let (client, partition) = session_for(&base, policy.resource_timeout)?;
-        let mut workers = Vec::new();
-        if let Some(mut warm) = initial_client {
-            warm.timeouts = bounded_timeouts(policy.resource_timeout);
-            workers.push(warm);
-        }
+        let partition = partition_for(&profile, &base)?;
         let now = Instant::now();
         // An absurd policy (`Duration::MAX`) must not overflow `Instant`; it
         // becomes effectively unbounded rather than a panic.
@@ -728,10 +1110,9 @@ impl NetLoader {
             partition,
             policy,
             deadline: std::cell::Cell::new(deadline),
-            client: RefCell::new(client),
-            workers: RefCell::new(workers),
+            profile,
             followed_modules: RefCell::new(HashSet::new()),
-            cache: RefCell::new(HashMap::new()),
+            in_render: RefCell::new(HashMap::new()),
             parsed_sheets: RefCell::new(HashMap::new()),
             shared_cache,
             failures: RefCell::new(Vec::new()),
@@ -819,14 +1200,7 @@ impl NetLoader {
             self.record(failure.clone());
             return Err(failure);
         };
-        let outcome = match self.client.try_borrow_mut() {
-            Ok(mut client) => fetch_body(&mut client, &self.partition, href, &key, budget),
-            Err(_) => Err(ResourceFailure::new(
-                href,
-                Some(key.clone()),
-                ResourceFailureReason::Transport("loader is already fetching".to_owned()),
-            )),
-        };
+        let outcome = fetch_body(&self.profile, &self.partition, href, &key, budget);
         match outcome {
             Ok(body) => {
                 self.store_ready(&key, &body);
@@ -874,7 +1248,7 @@ impl NetLoader {
             self.uncached_keys(hrefs)
                 .into_iter()
                 .filter(|key| !module_keys.contains(key))
-                .map(|key| Job {
+                .map(|key| BatchJob {
                     key,
                     module_depth: None,
                 }),
@@ -882,9 +1256,9 @@ impl NetLoader {
         self.run_jobs(jobs);
     }
 
-    /// Follows the graphs of `roots` through the modules already cached and
-    /// returns the ones that have to be fetched. Each module is followed once.
-    fn module_jobs(&self, roots: &[String]) -> Vec<Job> {
+    /// Follows the graphs of `roots` through the resources already prefetched
+    /// and returns the ones that have to be fetched. Each module is followed once.
+    fn module_jobs(&self, roots: &[String]) -> Vec<BatchJob> {
         let Ok(mut followed) = self.followed_modules.try_borrow_mut() else {
             return Vec::new();
         };
@@ -910,7 +1284,7 @@ impl NetLoader {
                     frontier.extend(imports.into_iter().map(|import| (import, depth + 1)));
                 }
                 Some(_) => {}
-                None => jobs.push(Job {
+                None => jobs.push(BatchJob {
                     key,
                     module_depth: Some(depth),
                 }),
@@ -919,39 +1293,63 @@ impl NetLoader {
         jobs
     }
 
-    /// Runs one prefetch wave and merges what it fetched into the cache.
-    fn run_jobs(&self, jobs: Vec<Job>) {
+    /// Runs one prefetch wave directly on the profile's single [`NetworkService`]
+    /// reactor and records settled results for this render.
+    fn run_jobs(&self, jobs: Vec<BatchJob>) {
         if jobs.is_empty() {
             return;
         }
-        let Ok(mut clients) = self.workers.try_borrow_mut() else {
-            return;
-        };
-        let held = if jobs.iter().any(|job| job.module_depth.is_some())
-            && let Ok(cache) = self.cache.try_borrow()
+        let mut seen: HashSet<String> = if jobs.iter().any(|job| job.module_depth.is_some())
+            && let Ok(in_render) = self.in_render.try_borrow()
         {
-            cache.keys().cloned().collect()
+            in_render.keys().cloned().collect()
         } else {
             HashSet::new()
         };
-        let wave = Wave {
-            partition: &self.partition,
-            policy: self.policy,
-            deadline: self.deadline.get(),
-            held,
-            shared: self.shared_cache.as_ref(),
-        };
+        seen.extend(jobs.iter().map(|job| job.key.clone()));
+        let mut module_count = jobs.iter().filter(|job| job.module_depth.is_some()).count();
+        let shared = self.shared_cache.as_ref();
         let fetched = {
             let _wait_span = ae_base::phase_trace::span(ae_base::phase_trace::Phase::FetchWait);
-            run_wave(jobs, &mut clients, wave)
+            self.profile.execute_batch(
+                &self.partition,
+                jobs,
+                self.policy.workers(),
+                self.policy.resource_timeout,
+                self.deadline.get(),
+                None,
+                |job, outcome| {
+                    let Ok(body) = outcome else {
+                        return Vec::new();
+                    };
+                    let Some(depth) = job.module_depth.filter(|&d| d < MAX_MODULE_DEPTH) else {
+                        return Vec::new();
+                    };
+                    let mut next = Vec::new();
+                    for key in module_imports(&job.key, body) {
+                        if module_count >= MAX_WAVE_MODULES {
+                            break;
+                        }
+                        if shared.is_some_and(|s| s.holds(&key)) || !seen.insert(key.clone()) {
+                            continue;
+                        }
+                        module_count += 1;
+                        next.push(BatchJob {
+                            key,
+                            module_depth: Some(depth + 1),
+                        });
+                    }
+                    next
+                },
+            )
         };
-        let (Ok(mut cache), Ok(mut followed)) = (
-            self.cache.try_borrow_mut(),
+        let (Ok(mut in_render), Ok(mut followed)) = (
+            self.in_render.try_borrow_mut(),
             self.followed_modules.try_borrow_mut(),
         ) else {
             return;
         };
-        for Fetched {
+        for BatchResult {
             key,
             slot,
             is_module,
@@ -965,7 +1363,7 @@ impl NetLoader {
             if is_module {
                 followed.insert(key.clone());
             }
-            cache.entry(key).or_insert(slot);
+            in_render.entry(key).or_insert(slot);
         }
     }
 
@@ -979,9 +1377,9 @@ impl NetLoader {
         }
     }
 
-    /// Resolves `hrefs`, de-duplicates, and keeps only keys not already cached.
+    /// Resolves `hrefs`, de-duplicates, and keeps only keys not already prefetched.
     fn uncached_keys<'a>(&self, hrefs: impl IntoIterator<Item = &'a String>) -> Vec<String> {
-        let Ok(cache) = self.cache.try_borrow() else {
+        let Ok(in_render) = self.in_render.try_borrow() else {
             return Vec::new();
         };
         let mut seen = HashSet::new();
@@ -991,7 +1389,7 @@ impl NetLoader {
                 continue;
             };
             if key.starts_with("data:")
-                || cache.contains_key(&key)
+                || in_render.contains_key(&key)
                 || self
                     .shared_cache
                     .as_ref()
@@ -1006,8 +1404,8 @@ impl NetLoader {
     }
 
     fn cached(&self, key: &str) -> Option<Result<ReadyBody, ResourceFailure>> {
-        if let Ok(cache) = self.cache.try_borrow()
-            && let Some(slot) = cache.get(key)
+        if let Ok(in_render) = self.in_render.try_borrow()
+            && let Some(slot) = in_render.get(key)
         {
             return Some(match slot {
                 Slot::Ready {
@@ -1023,8 +1421,8 @@ impl NetLoader {
             });
         }
         let slot = self.shared_cache.as_ref()?.get(key)?;
-        if let Ok(mut cache) = self.cache.try_borrow_mut() {
-            cache.insert(key.to_owned(), slot.clone());
+        if let Ok(mut in_render) = self.in_render.try_borrow_mut() {
+            in_render.insert(key.to_owned(), slot.clone());
         }
         Some(match slot {
             Slot::Ready {
@@ -1045,10 +1443,10 @@ impl NetLoader {
         if let Some(shared) = &self.shared_cache {
             shared.insert(key.to_owned(), slot.clone());
         }
-        let Ok(mut cache) = self.cache.try_borrow_mut() else {
+        let Ok(mut in_render) = self.in_render.try_borrow_mut() else {
             return;
         };
-        cache.insert(key.to_owned(), slot);
+        in_render.insert(key.to_owned(), slot);
     }
 
     fn store_failed(&self, key: &str, failure: &ResourceFailure) {
@@ -1058,10 +1456,10 @@ impl NetLoader {
         {
             shared.insert(key.to_owned(), slot.clone());
         }
-        let Ok(mut cache) = self.cache.try_borrow_mut() else {
+        let Ok(mut in_render) = self.in_render.try_borrow_mut() else {
             return;
         };
-        cache.insert(key.to_owned(), slot);
+        in_render.insert(key.to_owned(), slot);
     }
 
     fn read_accepted(&self, href: &str, accept: fn(&MimeType) -> bool) -> Option<ReadyBody> {
@@ -1203,7 +1601,7 @@ impl PageLoader for NetLoader {
             return None;
         };
         let budget = self.policy.document_timeout.min(budget);
-        let fetched = match fetch_document_with(&resolved, budget) {
+        let fetched = match fetch_document_with_profile(&self.profile, &resolved, budget) {
             Ok(fetched) => fetched,
             Err(error) => {
                 self.record(ResourceFailure::new(
@@ -1284,34 +1682,34 @@ pub fn fetch_document(url: &str) -> Result<FetchedDocument, NetworkError> {
     fetch_document_with(url, NetworkPolicy::default().document_timeout)
 }
 
-/// Fetches the main resource under an explicit overall deadline.
-///
-/// The budget bounds DNS, connect, TLS, redirects, response headers, and the
-/// body. An expired budget is [`NetworkError::Timeout`] and is never retried.
+/// Fetches the main resource under an explicit overall deadline using the
+/// default profile's [`NetworkService`].
 ///
 /// # Errors
 /// Returns [`NetworkError`] for a bad URL or scheme, a non-success status, a
 /// non-HTML response, a transport failure, or an expired budget.
 pub fn fetch_document_with(url: &str, budget: Duration) -> Result<FetchedDocument, NetworkError> {
-    fetch_document_with_client(url, budget).map(|(doc, _)| doc)
+    fetch_document_with_profile(NetworkProfile::default_profile()?, url, budget)
 }
 
-/// Fetches the main resource under an explicit overall deadline and returns the
-/// warm [`HttpClient`] so subsequent subresource fetches can reuse its pool.
+/// Fetches the main resource under an explicit overall deadline using `profile`.
 ///
 /// # Errors
 /// Returns [`NetworkError`] for a bad URL or scheme, a non-success status, a
 /// non-HTML response, a transport failure, or an expired budget.
-pub(crate) fn fetch_document_with_client(
+pub fn fetch_document_with_profile(
+    profile: &NetworkProfile,
     url: &str,
     budget: Duration,
-) -> Result<(FetchedDocument, HttpClient), NetworkError> {
+) -> Result<FetchedDocument, NetworkError> {
     let parsed = parse_http_url(url)?;
-    let (mut client, partition) = session_for(&parsed, budget)?;
-    let mut nav_request = FetchRequest::get(&parsed.serialize(true), partition);
+    let partition = partition_for(profile, &parsed)?;
+    let mut nav_request = RequestDescriptor::get(&parsed.serialize(true), partition);
     nav_request.is_top_level_navigation = true;
-    let response = client
-        .fetch(&nav_request)
+    nav_request.timeouts = bounded_timeouts(budget);
+    let deadline = Some(Instant::now() + budget.min(MAX_FETCH_BUDGET));
+    let response = profile
+        .execute(nav_request, None, deadline)
         .map_err(|error| map_client(&parsed.href(), error))?;
     if !(200..300).contains(&response.status) {
         return Err(NetworkError::Status {
@@ -1321,40 +1719,52 @@ pub(crate) fn fetch_document_with_client(
     }
     let content_type = require_html(&response)?;
     let html = decode_document(&response.body, &content_type);
-    Ok((
-        FetchedDocument {
-            html,
-            final_url: response.url,
-            status: response.status,
-            content_type,
-            redirect_chain: response.redirect_chain,
-        },
-        client,
-    ))
+    Ok(FetchedDocument {
+        html,
+        final_url: response.url,
+        status: response.status,
+        content_type,
+        redirect_chain: response.redirect_chain,
+    })
 }
 
-/// Fetches a document for top-level navigation and returns a typed
-/// [`ae_embed::navigation::NavigationFailure`] on error (including any decoded
-/// HTML error page body on non-2xx HTTP statuses).
+/// Fetches a document for top-level navigation using the default profile.
 ///
 /// # Errors
-/// Returns a typed [`ae_embed::navigation::NavigationFailure`] constructed at
-/// the source (network, HTTP error status, or content decoding / MIME error).
+/// Returns a typed [`ae_embed::navigation::NavigationFailure`].
 pub fn fetch_document_navigation(
     url: &str,
     budget: Duration,
 ) -> Result<FetchedDocument, ae_embed::navigation::NavigationFailure> {
+    let profile = NetworkProfile::default_profile()
+        .map_err(|err| with_url(err.to_navigation_failure(), url))?;
+    fetch_document_navigation_with_profile(profile, url, budget)
+}
+
+/// Fetches a document for top-level navigation using `profile`.
+///
+/// # Errors
+/// Returns a typed [`ae_embed::navigation::NavigationFailure`].
+pub fn fetch_document_navigation_with_profile(
+    profile: &NetworkProfile,
+    url: &str,
+    budget: Duration,
+) -> Result<FetchedDocument, ae_embed::navigation::NavigationFailure> {
     let parsed = parse_http_url(url).map_err(|err| with_url(err.to_navigation_failure(), url))?;
-    let (mut client, partition) =
-        session_for(&parsed, budget).map_err(|err| with_url(err.to_navigation_failure(), url))?;
-    let mut nav_request = FetchRequest::get(&parsed.serialize(true), partition);
+    let partition = partition_for(profile, &parsed)
+        .map_err(|err| with_url(err.to_navigation_failure(), url))?;
+    let mut nav_request = RequestDescriptor::get(&parsed.serialize(true), partition);
     nav_request.is_top_level_navigation = true;
-    let response = client.fetch(&nav_request).map_err(|error| {
-        with_url(
-            map_client(&parsed.href(), error).to_navigation_failure(),
-            url,
-        )
-    })?;
+    nav_request.timeouts = bounded_timeouts(budget);
+    let deadline = Some(Instant::now() + budget.min(MAX_FETCH_BUDGET));
+    let response = profile
+        .execute(nav_request, None, deadline)
+        .map_err(|error| {
+            with_url(
+                map_client(&parsed.href(), error).to_navigation_failure(),
+                url,
+            )
+        })?;
     if !(200..300).contains(&response.status) {
         let content_type = content_type_of(&response);
         let error_body_html = content_type
@@ -1381,16 +1791,30 @@ pub fn fetch_document_navigation(
     })
 }
 
-/// Fetches a form `POST` document and returns a typed
-/// [`ae_embed::navigation::NavigationFailure`] on error.
+/// Fetches a form `POST` document using the default profile.
+///
+/// # Errors
+/// Returns a typed [`ae_embed::navigation::NavigationFailure`].
+pub fn fetch_document_post_navigation(
+    url: &str,
+    body: &[u8],
+    content_type: &str,
+    budget: Duration,
+) -> Result<FetchedDocument, ae_embed::navigation::NavigationFailure> {
+    let profile = NetworkProfile::default_profile()
+        .map_err(|err| with_url(err.to_navigation_failure(), url))?;
+    fetch_document_post_navigation_with_profile(profile, url, body, content_type, budget)
+}
+
+/// Fetches a form `POST` document using `profile`.
 ///
 /// Spec: WHATWG HTML §4.10.22.3 step 26 & RFC 9110 §9.2.2 — non-idempotent
 /// `POST` requests are never retried implicitly on transport or timeout errors.
 ///
 /// # Errors
-/// Returns a typed [`ae_embed::navigation::NavigationFailure`] on transport,
-/// HTTP error status, or content decoding / MIME failure.
-pub fn fetch_document_post_navigation(
+/// Returns a typed [`ae_embed::navigation::NavigationFailure`].
+pub fn fetch_document_post_navigation_with_profile(
+    profile: &NetworkProfile,
     url: &str,
     body: &[u8],
     content_type: &str,
@@ -1398,10 +1822,11 @@ pub fn fetch_document_post_navigation(
 ) -> Result<FetchedDocument, ae_embed::navigation::NavigationFailure> {
     use ae_net::headers::{HeaderName, HeaderValue};
     let parsed = parse_http_url(url).map_err(|err| with_url(err.to_navigation_failure(), url))?;
-    let (mut client, partition) =
-        session_for(&parsed, budget).map_err(|err| with_url(err.to_navigation_failure(), url))?;
-    let mut request = FetchRequest::get(&parsed.serialize(true), partition);
+    let partition = partition_for(profile, &parsed)
+        .map_err(|err| with_url(err.to_navigation_failure(), url))?;
+    let mut request = RequestDescriptor::get(&parsed.serialize(true), partition);
     request.is_top_level_navigation = true;
+    request.timeouts = bounded_timeouts(budget);
     "POST".clone_into(&mut request.method);
     request.body = body.to_vec();
     let name = HeaderName::new("content-type").map_err(|error| {
@@ -1419,7 +1844,8 @@ pub fn fetch_document_post_navigation(
         }
     })?;
     request.headers.set(name, value);
-    let response = client.fetch(&request).map_err(|error| {
+    let deadline = Some(Instant::now() + budget.min(MAX_FETCH_BUDGET));
+    let response = profile.execute(request, None, deadline).map_err(|error| {
         with_url(
             map_client(&parsed.href(), error).to_navigation_failure(),
             url,
@@ -1470,13 +1896,7 @@ fn with_url(
     failure
 }
 
-/// Fetches a document with a form `POST` body.
-///
-/// Spec: WHATWG HTML §4.10.22.3 step 26 (`Submit as entity body`). The body
-/// bytes and `Content-Type` come from the submission's encoding
-/// (`application/x-www-form-urlencoded` or `text/plain`); the response is
-/// required to be HTML exactly like a `GET` navigation, and redirects are
-/// followed by the client.
+/// Fetches a document with a form `POST` body using the default profile.
 ///
 /// # Errors
 /// Returns [`NetworkError`] for a bad URL or scheme, a non-success status, a
@@ -1486,11 +1906,27 @@ pub fn fetch_document_post(
     body: &[u8],
     content_type: &str,
 ) -> Result<FetchedDocument, NetworkError> {
+    fetch_document_post_with_profile(NetworkProfile::default_profile()?, url, body, content_type)
+}
+
+/// Fetches a document with a form `POST` body using `profile`.
+///
+/// # Errors
+/// Returns [`NetworkError`] for a bad URL or scheme, a non-success status, a
+/// non-HTML response, or a transport failure.
+pub fn fetch_document_post_with_profile(
+    profile: &NetworkProfile,
+    url: &str,
+    body: &[u8],
+    content_type: &str,
+) -> Result<FetchedDocument, NetworkError> {
     use ae_net::headers::{HeaderName, HeaderValue};
     let parsed = parse_http_url(url)?;
-    let (mut client, partition) = session_for(&parsed, NetworkPolicy::default().document_timeout)?;
-    let mut request = FetchRequest::get(&parsed.serialize(true), partition);
+    let partition = partition_for(profile, &parsed)?;
+    let budget = NetworkPolicy::default().document_timeout;
+    let mut request = RequestDescriptor::get(&parsed.serialize(true), partition);
     request.is_top_level_navigation = true;
+    request.timeouts = bounded_timeouts(budget);
     "POST".clone_into(&mut request.method);
     request.body = body.to_vec();
     let name = HeaderName::new("content-type")
@@ -1498,8 +1934,9 @@ pub fn fetch_document_post(
     let value = HeaderValue::from_str_value(content_type)
         .map_err(|error| NetworkError::Transport(error.to_string()))?;
     request.headers.set(name, value);
-    let response = client
-        .fetch(&request)
+    let deadline = Some(Instant::now() + budget.min(MAX_FETCH_BUDGET));
+    let response = profile
+        .execute(request, None, deadline)
         .map_err(|error| map_client(&parsed.href(), error))?;
     if !(200..300).contains(&response.status) {
         return Err(NetworkError::Status {
@@ -1518,53 +1955,33 @@ pub fn fetch_document_post(
     })
 }
 
-thread_local! {
-    /// Warm, SPEC §6-partitioned HTTP client reused across embedder script
-    /// `fetch()` and dynamic script loads on the same thread so repeated RSC /
-    /// chunk requests reuse pooled TLS/HTTP/2 connections and the platform
-    /// verifier instead of paying a cold handshake per request.
-    static SHARED_SCRIPT_HTTP_CLIENT: RefCell<Option<HttpClient>> = const { RefCell::new(None) };
-}
-
-fn with_shared_script_client<T>(
-    timeout: Duration,
-    f: impl FnOnce(&mut HttpClient) -> Result<T, NetworkError>,
-) -> Result<T, NetworkError> {
-    SHARED_SCRIPT_HTTP_CLIENT.with(|slot| {
-        let mut guard = slot.borrow_mut();
-        if guard.is_none() {
-            *guard = Some(new_client(timeout)?);
-        }
-        let Some(client) = guard.as_mut() else {
-            return Err(NetworkError::Transport(
-                "script HTTP client unavailable".to_owned(),
-            ));
-        };
-        client.timeouts = bounded_timeouts(timeout);
-        f(client)
-    })
-}
-
-/// Fetches a classic script's source over `http` or `https`.
-///
-/// Spec: WHATWG HTML §4.12.1 — a response whose `Content-Type` is not a
-/// JavaScript MIME type is refused rather than executed, exactly like the
-/// renderer's own script loads. The body is decoded with the BOM, the
-/// transport charset, then UTF-8.
+/// Fetches a classic script's source over `http` or `https` using the default profile.
 ///
 /// # Errors
 /// Returns [`NetworkError`] for a bad URL or scheme, a non-success status, a
 /// non-JavaScript type, or a transport failure.
 pub fn fetch_script(url: &str) -> Result<String, NetworkError> {
+    fetch_script_with_profile(NetworkProfile::default_profile()?, url)
+}
+
+/// Fetches a classic script's source over `http` or `https` using `profile`.
+///
+/// # Errors
+/// Returns [`NetworkError`] for a bad URL or scheme, a non-success status, a
+/// non-JavaScript type, or a transport failure.
+pub fn fetch_script_with_profile(
+    profile: &NetworkProfile,
+    url: &str,
+) -> Result<String, NetworkError> {
     let parsed = parse_http_url(url)?;
-    let partition = NetworkPartitionKey::from_urls(StoragePartitionId::new(0), &parsed, &parsed)
-        .ok_or_else(|| NetworkError::Partition(parsed.href()))?;
-    let response =
-        with_shared_script_client(NetworkPolicy::default().document_timeout, |client| {
-            client
-                .fetch(&FetchRequest::get(&parsed.serialize(true), partition))
-                .map_err(|error| map_client(&parsed.href(), error))
-        })?;
+    let partition = partition_for(profile, &parsed)?;
+    let budget = NetworkPolicy::default().document_timeout;
+    let mut desc = RequestDescriptor::get(&parsed.serialize(true), partition);
+    desc.timeouts = bounded_timeouts(budget);
+    let deadline = Some(Instant::now() + budget.min(MAX_FETCH_BUDGET));
+    let response = profile
+        .execute(desc, None, deadline)
+        .map_err(|error| map_client(&parsed.href(), error))?;
     if !(200..300).contains(&response.status) {
         return Err(NetworkError::Status {
             url: response.url,
@@ -1582,33 +1999,103 @@ pub fn fetch_script(url: &str) -> Result<String, NetworkError> {
     Ok(decode_subresource(&response.body, Some(&content_type)))
 }
 
-/// Executes one script-initiated `fetch()` / `XMLHttpRequest` against
-/// `document_url`'s origin policy (WHATWG Fetch §§4.1, 4.4, 4.6).
-///
-/// Shares a SPEC §6-partitioned warm [`HttpClient`] per thread so multi-request
-/// SPA navigations (such as Next.js RSC payloads and prefetches) reuse pooled
-/// TLS/HTTP/2 connections while keeping identical redirect, credential,
-/// header-filtering, and `Set-Cookie` stripping semantics with headless renders.
+/// Prefetches multiple external scripts concurrently on `profile`'s single
+/// [`NetworkService`] reactor (zero extra OS worker threads).
+#[must_use]
+pub fn fetch_scripts_batch(
+    profile: &NetworkProfile,
+    urls: &[String],
+    max_in_flight: usize,
+    deadline: Option<Instant>,
+) -> Vec<(String, Option<String>)> {
+    let Some(first) = urls.iter().find_map(|url| parse_http_url(url).ok()) else {
+        return Vec::new();
+    };
+    let Ok(partition) = partition_for(profile, &first) else {
+        return Vec::new();
+    };
+    let budget = NetworkPolicy::default().document_timeout;
+    let page_deadline = deadline.unwrap_or_else(|| Instant::now() + budget);
+    let jobs: Vec<BatchJob> = urls
+        .iter()
+        .map(|url| BatchJob {
+            key: url.clone(),
+            module_depth: None,
+        })
+        .collect();
+    profile
+        .execute_batch(
+            &partition,
+            jobs,
+            max_in_flight,
+            budget,
+            page_deadline,
+            None,
+            |_, _| Vec::new(),
+        )
+        .into_iter()
+        .map(|res| {
+            let body = match res.slot {
+                Slot::Ready {
+                    content_type, body, ..
+                } => {
+                    let is_js = content_type
+                        .as_deref()
+                        .and_then(MimeType::parse)
+                        .is_some_and(|mime| script_mime(&mime));
+                    is_js.then(|| decode_subresource(&body, content_type.as_deref()))
+                }
+                Slot::Failed(_) => None,
+            };
+            (res.key, body)
+        })
+        .collect()
+}
+
+/// Executes one script-initiated `fetch()` / `XMLHttpRequest` using the default profile.
 ///
 /// # Errors
-/// Returns a string error for invalid URLs, disallowed schemes, or transport
-/// failures (HTTP error statuses are returned as normal responses).
+/// Returns a string error for invalid URLs, disallowed schemes, or transport failures.
 pub fn fetch_for_script_url(
     document_url: &str,
     input: &ae_runtime::HostFetchRequest,
 ) -> Result<ae_runtime::HostFetchResponse, String> {
+    let profile = NetworkProfile::default_profile().map_err(|err| err.to_string())?;
+    fetch_for_script_url_with_profile(profile, document_url, input)
+}
+
+/// Executes one script-initiated `fetch()` / `XMLHttpRequest` using `profile`.
+///
+/// # Errors
+/// Returns a string error for invalid URLs, disallowed schemes, or transport failures.
+pub fn fetch_for_script_url_with_profile(
+    profile: &NetworkProfile,
+    document_url: &str,
+    input: &ae_runtime::HostFetchRequest,
+) -> Result<ae_runtime::HostFetchResponse, String> {
     let base = parse_http_url(document_url).map_err(|err| err.to_string())?;
-    let partition = NetworkPartitionKey::from_urls(StoragePartitionId::new(0), &base, &base)
-        .ok_or_else(|| NetworkError::Partition(base.href()).to_string())?;
-    let mut request = FetchRequest::get(&input.url, partition);
+    let partition = partition_for(profile, &base).map_err(|err| err.to_string())?;
+    let timeout = NetworkPolicy::default().resource_timeout;
+    execute_script_fetch(profile, &base, &partition, input, timeout)
+}
+
+fn execute_script_fetch(
+    profile: &NetworkProfile,
+    base: &Url,
+    partition: &NetworkPartitionKey,
+    input: &ae_runtime::HostFetchRequest,
+    budget: Duration,
+) -> Result<ae_runtime::HostFetchResponse, String> {
+    let mut request = RequestDescriptor::get(&input.url, partition.clone());
     request.client_origin = Some(base.origin());
     request.method.clone_from(&input.method);
     request.body.clone_from(&input.body);
     request.include_credentials = input.credentials != "omit";
+    request.timeouts = bounded_timeouts(budget);
     request.redirect_mode = match input.redirect.as_str() {
-        "error" => ae_net::client::RedirectMode::Error,
-        "manual" => ae_net::client::RedirectMode::Manual,
-        _ => ae_net::client::RedirectMode::Follow,
+        "error" => RedirectMode::Error,
+        "manual" => RedirectMode::Manual,
+        _ => RedirectMode::Follow,
     };
     for (name, value) in &input.headers {
         let lower = name.to_ascii_lowercase();
@@ -1619,16 +2106,11 @@ pub fn fetch_for_script_url(
                 .map_err(|err| err.to_string())?;
         }
     }
-    let timeout = NetworkPolicy::default().resource_timeout;
-    let response = with_shared_script_client(timeout, |client| {
-        let outcome = if input.mode == "same-origin" {
-            client.fetch_same_origin(&request, &base)
-        } else {
-            client.fetch(&request)
-        };
-        outcome.map_err(|err| map_client(&input.url, err))
-    })
-    .map_err(|err| err.to_string())?;
+    let same_origin_base = (input.mode == "same-origin").then_some(base);
+    let deadline = Some(Instant::now() + budget.min(MAX_FETCH_BUDGET));
+    let response = profile
+        .execute(request, same_origin_base, deadline)
+        .map_err(|err| map_client(&input.url, err).to_string())?;
     let headers = response
         .headers
         .iter()
@@ -1692,14 +2174,12 @@ pub(crate) fn parse_http_url(url: &str) -> Result<Url, NetworkError> {
     Ok(parsed)
 }
 
-pub(crate) fn session_for(
+pub(crate) fn partition_for(
+    profile: &NetworkProfile,
     url: &Url,
-    budget: Duration,
-) -> Result<(HttpClient, NetworkPartitionKey), NetworkError> {
-    let partition = NetworkPartitionKey::from_urls(StoragePartitionId::new(0), url, url)
-        .ok_or_else(|| NetworkError::Partition(url.href()))?;
-    let client = new_client(budget)?;
-    Ok((client, partition))
+) -> Result<NetworkPartitionKey, NetworkError> {
+    NetworkPartitionKey::from_urls(profile.storage_partition(), url, url)
+        .ok_or_else(|| NetworkError::Partition(url.href()))
 }
 
 fn bounded_timeouts(budget: Duration) -> Timeouts {
@@ -1710,14 +2190,6 @@ fn bounded_timeouts(budget: Duration) -> Timeouts {
         write: budget,
         total: Some(budget),
     }
-}
-
-/// Builds a client whose stage and total budgets cannot exceed `budget`.
-pub(crate) fn new_client(budget: Duration) -> Result<HttpClient, NetworkError> {
-    let mut client = HttpClient::new(user_agent())
-        .map_err(|error| NetworkError::Transport(error.to_string()))?;
-    client.timeouts = bounded_timeouts(budget);
-    Ok(client)
 }
 
 fn user_agent() -> UserAgent {
@@ -1731,19 +2203,20 @@ fn user_agent() -> UserAgent {
     UserAgent::chromium_compatible(platform, 131)
 }
 
-/// Fetches one subresource with `budget` bounding every stage and the total.
+/// Fetches one subresource through `profile` with `budget` bounding the load.
 pub(crate) fn fetch_body(
-    client: &mut HttpClient,
+    profile: &NetworkProfile,
     partition: &NetworkPartitionKey,
     reference: &str,
     url: &str,
     budget: Duration,
 ) -> Result<ReadyBody, ResourceFailure> {
-    client.timeouts.total = Some(budget);
-    let mut request = FetchRequest::get(url, partition.clone());
+    let mut request = RequestDescriptor::get(url, partition.clone());
     request.client_origin = Some(partition.origin.clone());
-    let response = client
-        .fetch(&request)
+    request.timeouts = bounded_timeouts(budget);
+    let deadline = Some(Instant::now() + budget.min(MAX_FETCH_BUDGET));
+    let response = profile
+        .execute(request, None, deadline)
         .map_err(|error| transport_failure(reference, error))?;
     if !(200..300).contains(&response.status) {
         return Err(ResourceFailure::new(
@@ -1819,15 +2292,18 @@ fn map_client(url: &str, error: ClientError) -> NetworkError {
     }
 }
 
-fn content_type_of(response: &FetchResponse) -> Option<String> {
-    response
-        .headers
+fn content_type_of_headers(headers: &Headers) -> Option<String> {
+    headers
         .get("content-type")
         .and_then(|value| value.as_str())
         .map(str::to_owned)
 }
 
-fn require_html(response: &FetchResponse) -> Result<String, NetworkError> {
+fn content_type_of(response: &ServiceResponse) -> Option<String> {
+    content_type_of_headers(&response.headers)
+}
+
+fn require_html(response: &ServiceResponse) -> Result<String, NetworkError> {
     let raw = content_type_of(response).unwrap_or_default();
     let html = MimeType::parse(&raw).is_some_and(|mime| is_html_document(&mime));
     if html {

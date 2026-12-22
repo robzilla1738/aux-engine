@@ -41,11 +41,12 @@ use ae_net::partition::NetworkPartitionKey;
 use ae_url::Url;
 
 use super::net_loader::{
-    FetchedDocument, NetworkPolicy, SharedSubresourceCache, decode_subresource, fetch_body,
-    fetch_document_navigation, fetch_document_post_navigation, parse_http_url, resolve_reference,
-    script_mime, session_for,
+    BatchJob, FetchedDocument, NetworkPolicy, NetworkProfile, SharedSubresourceCache,
+    decode_subresource, fetch_document_navigation_with_profile,
+    fetch_document_post_navigation_with_profile, names_a_url, parse_http_url, partition_for,
+    resolve_reference, script_mime,
 };
-use super::page_loader::{ResourceFailure, ResourceFailureReason};
+use super::page_loader::ResourceFailure;
 
 const MAX_CRITICAL_STYLESHEETS: usize = 32;
 const MAX_IMPORT_DEPTH: usize = 4;
@@ -245,6 +246,7 @@ pub struct ProgressiveNavigation {
     dynamic_queue: Arc<Mutex<DynamicQueueState>>,
     shared_cache: SharedSubresourceCache,
     policy: NetworkPolicy,
+    profile: Option<NetworkProfile>,
     wake: Option<WakeCallback>,
     tx: mpsc::Sender<ProgressiveEvent>,
 }
@@ -279,6 +281,62 @@ impl ProgressiveNavigation {
         policy: NetworkPolicy,
         wake: Option<WakeCallback>,
     ) -> Self {
+        match NetworkProfile::default_profile() {
+            Ok(profile) => Self::start_with_profile_and_wake(
+                token,
+                request,
+                shared_cache,
+                policy,
+                profile.clone(),
+                wake,
+            ),
+            Err(err) => {
+                let (tx, rx) = mpsc::channel();
+                let cancelled = Arc::new(AtomicBool::new(false));
+                let complete = Arc::new(AtomicBool::new(true));
+                let dynamic_queue = Arc::new(Mutex::new(DynamicQueueState {
+                    pending: VecDeque::new(),
+                    seen: HashSet::new(),
+                    total_enqueued: 0,
+                    base_url: None,
+                    partition: None,
+                }));
+                emit_event(
+                    &tx,
+                    &cancelled,
+                    wake.as_ref(),
+                    ProgressiveEvent::Failed {
+                        token,
+                        failure: err.to_navigation_failure(),
+                    },
+                );
+                Self {
+                    token,
+                    rx,
+                    cancelled,
+                    complete,
+                    dynamic_queue,
+                    shared_cache,
+                    policy,
+                    profile: None,
+                    wake,
+                    tx,
+                }
+            }
+        }
+    }
+
+    /// Starts a non-blocking two-phase navigation backed by `profile`'s shared
+    /// [`ae_net::service::NetworkService`].
+    #[must_use]
+    pub fn start_with_profile_and_wake(
+        token: NavigationToken,
+        request: ProgressiveRequest,
+        shared_cache: SharedSubresourceCache,
+        policy: NetworkPolicy,
+        profile: NetworkProfile,
+        wake: Option<WakeCallback>,
+    ) -> Self {
         let (tx, rx) = mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
         let complete = Arc::new(AtomicBool::new(false));
@@ -294,6 +352,7 @@ impl ProgressiveNavigation {
             token,
             shared_cache: shared_cache.clone(),
             policy,
+            profile: profile.clone(),
             cancelled: Arc::clone(&cancelled),
             complete: Arc::clone(&complete),
             dynamic_queue: Arc::clone(&dynamic_queue),
@@ -313,6 +372,7 @@ impl ProgressiveNavigation {
             dynamic_queue,
             shared_cache,
             policy,
+            profile: Some(profile),
             wake,
             tx,
         }
@@ -433,92 +493,59 @@ impl ProgressiveNavigation {
             return accepted;
         }
 
-        // Phase 2 already started or finished: fetch this late batch with a
-        // bounded worker pool so one slow late asset cannot serialize the rest.
+        let Some(profile) = self.profile.clone() else {
+            return accepted;
+        };
+        // Phase 2 already started or finished: fetch this late batch on the
+        // profile's single `NetworkService` reactor from one background thread.
         let token = self.token;
         let cache = self.shared_cache.clone();
         let policy = self.policy;
         let cancelled = Arc::clone(&self.cancelled);
         let tx = self.tx.clone();
         let wake = self.wake.clone();
-        let workers = policy.workers().min(to_fetch.len()).clamp(1, 6);
-        let queue = Arc::new(Mutex::new(VecDeque::from(to_fetch)));
-        for _ in 0..workers {
-            let queue = Arc::clone(&queue);
-            let cache = cache.clone();
-            let partition = partition.clone();
-            let cancelled = Arc::clone(&cancelled);
-            let tx = tx.clone();
-            let wake = wake.clone();
-            thread::spawn(move || {
-                let deadline = Instant::now() + policy.page_deadline;
-                let mut client: Option<ae_net::client::HttpClient> = None;
-                loop {
-                    if cancelled.load(Ordering::Acquire) {
-                        return;
-                    }
-                    let next = queue
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .pop_front();
-                    let Some(item) = next else {
-                        break;
-                    };
-                    if client.is_none() {
-                        let Ok(first_url) = parse_http_url(&item.url) else {
-                            cache.insert_failed(
-                                item.url.clone(),
-                                ResourceFailure::new(
-                                    item.url.clone(),
-                                    Some(item.url.clone()),
-                                    ResourceFailureReason::Unresolvable(
-                                        "invalid subresource URL".to_owned(),
-                                    ),
-                                ),
-                            );
-                            continue;
-                        };
-                        match session_for(&first_url, policy.resource_timeout) {
-                            Ok((session_client, _)) => client = Some(session_client),
-                            Err(error) => {
-                                cache.insert_failed(
-                                    item.url.clone(),
-                                    ResourceFailure::new(
-                                        item.url.clone(),
-                                        Some(item.url.clone()),
-                                        ResourceFailureReason::Transport(error.to_string()),
-                                    ),
-                                );
-                                continue;
-                            }
-                        }
-                    }
-                    let Some(client) = client.as_mut() else {
-                        continue;
-                    };
-                    if fetch_one_noncritical(
-                        client,
-                        &partition,
-                        &item,
-                        &cache,
-                        policy.resource_timeout,
-                        deadline,
-                    ) {
+        thread::spawn(move || {
+            let deadline = Instant::now() + policy.page_deadline;
+            let items_by_url: HashMap<String, ProgressiveResourceKind> = to_fetch
+                .iter()
+                .map(|item| (item.url.clone(), item.kind))
+                .collect();
+            let jobs: Vec<BatchJob> = to_fetch
+                .into_iter()
+                .map(|item| BatchJob {
+                    key: item.url,
+                    module_depth: None,
+                })
+                .collect();
+            let _ = profile.execute_batch(
+                &partition,
+                jobs,
+                policy.workers().min(6),
+                policy.resource_timeout,
+                deadline,
+                Some(&cancelled),
+                |job, outcome| {
+                    let kind = items_by_url
+                        .get(&job.key)
+                        .copied()
+                        .unwrap_or(ProgressiveResourceKind::Other);
+                    if record_noncritical_outcome(kind, &job.key, outcome, &cache) {
                         emit_event(
                             &tx,
                             &cancelled,
                             wake.as_ref(),
                             ProgressiveEvent::ResourceReady(ResourceReadyUpdate {
                                 token,
-                                kind: item.kind,
-                                resolved_urls: vec![item.url],
-                                invalidation: item.kind.invalidation(),
+                                kind,
+                                resolved_urls: vec![job.key.clone()],
+                                invalidation: kind.invalidation(),
                             }),
                         );
                     }
-                }
-            });
-        }
+                    Vec::new()
+                },
+            );
+        });
         accepted
     }
 }
@@ -543,6 +570,7 @@ struct ProgressiveWorkerCtx {
     token: NavigationToken,
     shared_cache: SharedSubresourceCache,
     policy: NetworkPolicy,
+    profile: NetworkProfile,
     cancelled: Arc<AtomicBool>,
     complete: Arc<AtomicBool>,
     dynamic_queue: Arc<Mutex<DynamicQueueState>>,
@@ -570,7 +598,7 @@ fn run_progressive_navigation(ctx: &ProgressiveWorkerCtx, request: &ProgressiveR
         return;
     }
 
-    let fetched = match fetch_main_document(request, ctx.policy.document_timeout) {
+    let fetched = match fetch_main_document(&ctx.profile, request, ctx.policy.document_timeout) {
         Ok(doc) => doc,
         Err(failure) => {
             ctx.emit(ProgressiveEvent::Failed {
@@ -588,11 +616,10 @@ fn run_progressive_navigation(ctx: &ProgressiveWorkerCtx, request: &ProgressiveR
 
     emit_navigation_stages(ctx, request.url(), &fetched);
 
-    let Some((base_url, partition)) = parse_http_url(&fetched.final_url).ok().and_then(|u| {
-        session_for(&u, ctx.policy.resource_timeout)
-            .ok()
-            .map(|(_, p)| (u, p))
-    }) else {
+    let Some((base_url, partition)) = parse_http_url(&fetched.final_url)
+        .ok()
+        .and_then(|u| partition_for(&ctx.profile, &u).ok().map(|p| (u, p)))
+    else {
         emit_critical_only(ctx, fetched, HashMap::new(), 0);
         return;
     };
@@ -604,6 +631,7 @@ fn run_progressive_navigation(ctx: &ProgressiveWorkerCtx, request: &ProgressiveR
     let mut critical_policy = ctx.policy;
     critical_policy.resource_timeout = ctx.policy.resource_timeout.min(CRITICAL_RESOURCE_BUDGET);
     let (fetched_sheets, preloaded_scripts) = fetch_critical_resources(
+        &ctx.profile,
         &discovered.stylesheets,
         &discovered.scripts,
         &discovered.inline_module_imports,
@@ -644,7 +672,7 @@ fn run_progressive_navigation(ctx: &ProgressiveWorkerCtx, request: &ProgressiveR
         pending_subresource_count: pending_count,
     }));
 
-    run_background_subresource_pool(ctx, pending_count, &base_url, &partition, page_deadline);
+    run_background_subresource_pool(ctx, &partition, page_deadline);
 }
 
 fn emit_navigation_stages(
@@ -740,67 +768,67 @@ fn seed_noncritical_queue(
 
 fn run_background_subresource_pool(
     ctx: &ProgressiveWorkerCtx,
-    pending_count: usize,
-    base_url: &Url,
     partition: &NetworkPartitionKey,
     page_deadline: Instant,
 ) {
-    let worker_count = ctx.policy.workers().min(pending_count).clamp(1, 16);
-    let loaded_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let failed_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    thread::scope(|scope| {
-        for _ in 0..worker_count {
-            let queue_ref = Arc::clone(&ctx.dynamic_queue);
-            let cache_ref = ctx.shared_cache.clone();
-            let partition_ref = partition.clone();
-            let base_ref = base_url.clone();
-            let loaded_ref = Arc::clone(&loaded_count);
-            let failed_ref = Arc::clone(&failed_count);
-            scope.spawn(move || {
-                let Ok((mut client, _)) = session_for(&base_ref, ctx.policy.resource_timeout)
-                else {
-                    return;
-                };
-                loop {
-                    if ctx.is_cancelled() {
-                        return;
-                    }
-                    let next = queue_ref
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .pending
-                        .pop_front();
-                    let Some(item) = next else {
-                        break;
-                    };
-                    if fetch_one_noncritical(
-                        &mut client,
-                        &partition_ref,
-                        &item,
-                        &cache_ref,
-                        ctx.policy.resource_timeout,
-                        page_deadline,
-                    ) {
-                        loaded_ref.fetch_add(1, Ordering::Relaxed);
-                        ctx.emit(ProgressiveEvent::ResourceReady(ResourceReadyUpdate {
-                            token: ctx.token,
-                            kind: item.kind,
-                            resolved_urls: vec![item.url],
-                            invalidation: item.kind.invalidation(),
-                        }));
-                    } else {
-                        failed_ref.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-            });
+    let mut loaded_count = 0usize;
+    let mut failed_count = 0usize;
+    let max_in_flight = ctx.policy.workers().clamp(1, 6);
+    while !ctx.is_cancelled() {
+        let batch: Vec<QueuedResource> = ctx
+            .dynamic_queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pending
+            .drain(..)
+            .collect();
+        if batch.is_empty() {
+            break;
         }
-    });
+        let kinds: HashMap<String, ProgressiveResourceKind> = batch
+            .iter()
+            .map(|item| (item.url.clone(), item.kind))
+            .collect();
+        let jobs: Vec<BatchJob> = batch
+            .into_iter()
+            .map(|item| BatchJob {
+                key: item.url,
+                module_depth: None,
+            })
+            .collect();
+        let _ = ctx.profile.execute_batch(
+            partition,
+            jobs,
+            max_in_flight,
+            ctx.policy.resource_timeout,
+            page_deadline,
+            Some(&ctx.cancelled),
+            |job, outcome| {
+                let kind = kinds
+                    .get(&job.key)
+                    .copied()
+                    .unwrap_or(ProgressiveResourceKind::Other);
+                if record_noncritical_outcome(kind, &job.key, outcome, &ctx.shared_cache) {
+                    loaded_count += 1;
+                    ctx.emit(ProgressiveEvent::ResourceReady(ResourceReadyUpdate {
+                        token: ctx.token,
+                        kind,
+                        resolved_urls: vec![job.key.clone()],
+                        invalidation: kind.invalidation(),
+                    }));
+                } else {
+                    failed_count += 1;
+                }
+                Vec::new()
+            },
+        );
+    }
 
     ctx.mark_complete();
     ctx.emit(ProgressiveEvent::AllComplete {
         token: ctx.token,
-        loaded_count: loaded_count.load(Ordering::Relaxed),
-        failed_count: failed_count.load(Ordering::Relaxed),
+        loaded_count,
+        failed_count,
     });
 }
 
@@ -829,58 +857,46 @@ fn emit_critical_only(
 }
 
 fn fetch_main_document(
+    profile: &NetworkProfile,
     request: &ProgressiveRequest,
     budget: Duration,
 ) -> Result<FetchedDocument, NavigationFailure> {
     match request {
-        ProgressiveRequest::Get { url } => fetch_document_navigation(url, budget),
+        ProgressiveRequest::Get { url } => {
+            fetch_document_navigation_with_profile(profile, url, budget)
+        }
         ProgressiveRequest::Post {
             url,
             body,
             content_type,
-        } => fetch_document_post_navigation(url, body, content_type, budget),
+        } => fetch_document_post_navigation_with_profile(profile, url, body, content_type, budget),
     }
 }
 
-fn fetch_one_noncritical(
-    client: &mut ae_net::client::HttpClient,
-    partition: &NetworkPartitionKey,
-    item: &QueuedResource,
+fn record_noncritical_outcome(
+    kind: ProgressiveResourceKind,
+    url: &str,
+    outcome: &Result<super::net_loader::ReadyBody, ResourceFailure>,
     cache: &SharedSubresourceCache,
-    resource_timeout: Duration,
-    page_deadline: Instant,
 ) -> bool {
-    let remaining = page_deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
-        cache.insert_failed(
-            item.url.clone(),
-            ResourceFailure::new(
-                item.url.clone(),
-                Some(item.url.clone()),
-                ResourceFailureReason::Deadline,
-            ),
-        );
-        return false;
-    }
-    let budget = resource_timeout.min(remaining);
-    match fetch_body(client, partition, &item.url, &item.url, budget) {
+    match outcome {
         Ok(ready) => {
-            if item.kind == ProgressiveResourceKind::Image
+            if kind == ProgressiveResourceKind::Image
                 && let Some((width, height, rgba)) = super::decode_image_bytes(&ready.body)
                 && let Ok(img) = ae_raster::scene::Image::new(width, height, rgba)
             {
-                cache.insert_decoded_image(item.url.clone(), Arc::new(img));
+                cache.insert_decoded_image(url.to_owned(), Arc::new(img));
             }
             cache.insert_ready(
-                item.url.clone(),
-                ready.content_type,
-                ready.body,
-                ready.final_url,
+                url.to_owned(),
+                ready.content_type.clone(),
+                ready.body.clone(),
+                ready.final_url.clone(),
             );
             true
         }
         Err(failure) => {
-            cache.insert_failed(item.url.clone(), failure);
+            cache.insert_failed(url.to_owned(), failure.clone());
             false
         }
     }
@@ -1088,27 +1104,13 @@ enum CriticalKind {
     Script,
 }
 
-struct CriticalQueueItem {
-    kind: CriticalKind,
-    url: String,
-    depth: usize,
-}
-
-struct CriticalResult {
-    kind: CriticalKind,
-    url: String,
-    base: Url,
-    text: String,
-    depth: usize,
-}
-
-/// Fetches the critical stylesheet and script/module graph in one shared
-/// bounded worker pool. Independent initial stylesheets and scripts start
-/// together instead of waiting for the whole stylesheet phase to finish, and
-/// each dependency round merges newly discovered `@import` and module edges
-/// into the next parallel batch.
+/// Fetches the critical stylesheet and script/module graph on the profile's
+/// single [`ae_net::service::NetworkService`] reactor. Independent initial
+/// stylesheets and scripts start together, and newly discovered `@import` and
+/// ES module edges enter the live wave as soon as their parent arrives.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn fetch_critical_resources(
+    profile: &NetworkProfile,
     initial_stylesheets: &[String],
     initial_scripts: &[String],
     inline_module_imports: &[String],
@@ -1123,180 +1125,130 @@ fn fetch_critical_resources(
     let mut preloaded = HashMap::new();
     let mut seen_sheets = HashSet::new();
     let mut seen_scripts = HashSet::new();
-    let mut sheet_frontier: VecDeque<CriticalQueueItem> = initial_stylesheets
+    let mut meta: HashMap<String, (CriticalKind, usize)> = HashMap::new();
+    let mut initial_jobs = Vec::new();
+    for url in initial_stylesheets
         .iter()
         .filter(|url| !url.starts_with("data:") && seen_sheets.insert((*url).clone()))
         .take(MAX_CRITICAL_STYLESHEETS)
-        .map(|url| CriticalQueueItem {
-            kind: CriticalKind::Stylesheet,
-            url: url.clone(),
-            depth: 0,
-        })
-        .collect();
-    let mut script_frontier: VecDeque<CriticalQueueItem> = initial_scripts
+    {
+        meta.insert(url.clone(), (CriticalKind::Stylesheet, 0));
+        initial_jobs.push(BatchJob {
+            key: url.clone(),
+            module_depth: None,
+        });
+    }
+    for url in initial_scripts
         .iter()
         .chain(inline_module_imports.iter())
         .filter(|url| !url.starts_with("data:") && seen_scripts.insert((*url).clone()))
         .take(MAX_CRITICAL_SCRIPTS)
-        .map(|url| CriticalQueueItem {
-            kind: CriticalKind::Script,
-            url: url.clone(),
-            depth: 0,
-        })
-        .collect();
-
-    while (!sheet_frontier.is_empty() || !script_frontier.is_empty())
-        && !cancelled.load(Ordering::Acquire)
     {
-        let mut batch: Vec<CriticalQueueItem> = Vec::new();
-        batch.extend(sheet_frontier.drain(..));
-        batch.extend(script_frontier.drain(..));
-        let worker_count = policy.workers().min(batch.len()).clamp(1, 6);
-        let queue = Mutex::new(VecDeque::from(batch));
-        let results: Mutex<Vec<CriticalResult>> = Mutex::new(Vec::new());
-
-        thread::scope(|scope| {
-            for _ in 0..worker_count {
-                let q = &queue;
-                let res_out = &results;
-                scope.spawn(move || {
-                    let Ok((mut client, _)) = session_for(base_url, policy.resource_timeout) else {
-                        return;
-                    };
-                    loop {
-                        if cancelled.load(Ordering::Acquire) {
-                            return;
-                        }
-                        let next = q
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .pop_front();
-                        let Some(item) = next else {
-                            break;
-                        };
-                        let remaining = page_deadline.saturating_duration_since(Instant::now());
-                        if remaining.is_zero() {
-                            return;
-                        }
-                        let budget = policy.resource_timeout.min(remaining);
-                        match fetch_body(&mut client, partition, &item.url, &item.url, budget) {
-                            Ok(ready) => {
-                                let content_type = ready.content_type.clone();
-                                let final_url = ready.final_url.clone();
-                                let base =
-                                    Url::parse(&final_url).unwrap_or_else(|_| base_url.clone());
-                                match item.kind {
-                                    CriticalKind::Stylesheet => {
-                                        let text = decode_subresource(
-                                            &ready.body,
-                                            content_type.as_deref(),
-                                        );
-                                        shared_cache.insert_ready(
-                                            item.url.clone(),
-                                            content_type,
-                                            ready.body,
-                                            final_url,
-                                        );
-                                        res_out
-                                            .lock()
-                                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                            .push(CriticalResult {
-                                                kind: item.kind,
-                                                url: item.url,
-                                                base,
-                                                text,
-                                                depth: item.depth,
-                                            });
-                                    }
-                                    CriticalKind::Script => {
-                                        let is_js = content_type
-                                            .as_deref()
-                                            .and_then(MimeType::parse)
-                                            .is_some_and(|m| script_mime(&m));
-                                        if is_js {
-                                            let text = decode_subresource(
-                                                &ready.body,
-                                                content_type.as_deref(),
-                                            );
-                                            shared_cache.insert_ready(
-                                                item.url.clone(),
-                                                content_type,
-                                                ready.body,
-                                                final_url,
-                                            );
-                                            res_out
-                                                .lock()
-                                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                                .push(CriticalResult {
-                                                    kind: item.kind,
-                                                    url: item.url,
-                                                    base,
-                                                    text,
-                                                    depth: item.depth,
-                                                });
-                                        }
-                                    }
-                                }
-                            }
-                            Err(failure) => {
-                                shared_cache.insert_failed(item.url, failure);
-                            }
-                        }
-                    }
-                });
-            }
+        meta.insert(url.clone(), (CriticalKind::Script, 0));
+        initial_jobs.push(BatchJob {
+            key: url.clone(),
+            module_depth: Some(0),
         });
+    }
+    if initial_jobs.is_empty() {
+        return (fetched_sheets, preloaded);
+    }
 
-        let round_results = results
-            .into_inner()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for result in round_results {
-            match result.kind {
+    let _ = profile.execute_batch(
+        partition,
+        initial_jobs,
+        policy.workers().clamp(1, 6),
+        policy.resource_timeout,
+        page_deadline,
+        Some(cancelled),
+        |job, outcome| {
+            let Some((kind, depth)) = meta.get(&job.key).copied() else {
+                return Vec::new();
+            };
+            let ready = match outcome {
+                Ok(ready) => ready,
+                Err(failure) => {
+                    shared_cache.insert_failed(job.key.clone(), failure.clone());
+                    return Vec::new();
+                }
+            };
+            let content_type = ready.content_type.clone();
+            let final_url = ready.final_url.clone();
+            let base = Url::parse(&final_url).unwrap_or_else(|_| base_url.clone());
+            let mut follow_ups = Vec::new();
+            match kind {
                 CriticalKind::Stylesheet => {
-                    if result.depth < MAX_IMPORT_DEPTH {
-                        let parsed = Stylesheet::parse(&result.text);
+                    let text = decode_subresource(&ready.body, content_type.as_deref());
+                    shared_cache.insert_ready(
+                        job.key.clone(),
+                        content_type,
+                        ready.body.clone(),
+                        final_url,
+                    );
+                    if depth < MAX_IMPORT_DEPTH {
+                        let parsed = Stylesheet::parse(&text);
                         for imp in &parsed.imports {
                             if seen_sheets.len() >= MAX_CRITICAL_STYLESHEETS {
                                 break;
                             }
-                            if let Ok(resolved) = resolve_reference(&result.base, &imp.url)
+                            if let Ok(resolved) = resolve_reference(&base, &imp.url)
                                 && !resolved.starts_with("data:")
                                 && seen_sheets.insert(resolved.clone())
                             {
-                                sheet_frontier.push_back(CriticalQueueItem {
-                                    kind: CriticalKind::Stylesheet,
-                                    url: resolved,
-                                    depth: result.depth + 1,
+                                meta.insert(
+                                    resolved.clone(),
+                                    (CriticalKind::Stylesheet, depth + 1),
+                                );
+                                follow_ups.push(BatchJob {
+                                    key: resolved,
+                                    module_depth: None,
                                 });
                             }
                         }
                     }
-                    fetched_sheets.push((result.base, result.text));
+                    fetched_sheets.push((base, text));
                 }
                 CriticalKind::Script => {
-                    if result.depth < MAX_MODULE_DEPTH {
-                        for spec in extract_static_module_specifiers(&result.text) {
-                            if seen_scripts.len() >= MAX_CRITICAL_SCRIPTS {
-                                break;
-                            }
-                            if super::fetch_pool::names_a_url(&spec)
-                                && let Ok(resolved) = resolve_reference(&result.base, &spec)
-                                && !resolved.starts_with("data:")
-                                && seen_scripts.insert(resolved.clone())
-                            {
-                                script_frontier.push_back(CriticalQueueItem {
-                                    kind: CriticalKind::Script,
-                                    url: resolved,
-                                    depth: result.depth + 1,
-                                });
+                    let is_js = content_type
+                        .as_deref()
+                        .and_then(MimeType::parse)
+                        .is_some_and(|m| script_mime(&m));
+                    if is_js {
+                        let text = decode_subresource(&ready.body, content_type.as_deref());
+                        shared_cache.insert_ready(
+                            job.key.clone(),
+                            content_type,
+                            ready.body.clone(),
+                            final_url,
+                        );
+                        if depth < MAX_MODULE_DEPTH {
+                            for spec in extract_static_module_specifiers(&text) {
+                                if seen_scripts.len() >= MAX_CRITICAL_SCRIPTS {
+                                    break;
+                                }
+                                if names_a_url(&spec)
+                                    && let Ok(resolved) = resolve_reference(&base, &spec)
+                                    && !resolved.starts_with("data:")
+                                    && seen_scripts.insert(resolved.clone())
+                                {
+                                    meta.insert(
+                                        resolved.clone(),
+                                        (CriticalKind::Script, depth + 1),
+                                    );
+                                    follow_ups.push(BatchJob {
+                                        key: resolved,
+                                        module_depth: Some(depth + 1),
+                                    });
+                                }
                             }
                         }
+                        preloaded.insert(job.key.clone(), text);
                     }
-                    preloaded.insert(result.url, result.text);
                 }
             }
-        }
-    }
+            follow_ups
+        },
+    );
     (fetched_sheets, preloaded)
 }
 

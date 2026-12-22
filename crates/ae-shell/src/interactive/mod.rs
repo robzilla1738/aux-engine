@@ -56,7 +56,7 @@ use ae_net::Headers;
 use ae_net::NetworkPartitionKey;
 use ae_net::cache::{CacheDecision, CacheEntry};
 use ae_net::cookies::{CookieRequest, parse_set_cookie};
-use ae_shell_headless::net_loader::SharedSubresourceCache;
+use ae_shell_headless::net_loader::{NetworkProfile, SharedSubresourceCache};
 use ae_shell_headless::render::{
     LiveRenderCache, RenderOptions, layout_live_document, resolve_live_document_styles,
 };
@@ -719,6 +719,8 @@ pub struct InteractiveBrowser {
     had_script_interaction: bool,
     /// Script failures so far, in load order.
     script_errors: Vec<String>,
+    /// Profile-scoped handle to the single shared `NetworkService` reactor.
+    network_profile: NetworkProfile,
     /// Per-tab bounded cache for prefetched external scripts and ES modules.
     scripts: ScriptCache,
     /// Shared progressive subresource cache backing live `DocumentView` CSS
@@ -879,8 +881,16 @@ impl InteractiveBrowser {
         // Isolated load first: the child parses, scripts, styles, lays out and
         // paints, and its first frame is what the window shows.
         let root_frame = kernel.root_frame();
-        let initial_markup =
-            broker::broker_document(initial_url, initial_html, base_dir.as_deref(), None, None);
+        let network_profile =
+            NetworkProfile::new().map_err(|error| InteractionError::Network(error.to_string()))?;
+        let initial_markup = broker::broker_document_with_profile(
+            initial_url,
+            initial_html,
+            base_dir.as_deref(),
+            None,
+            None,
+            Some(&network_profile),
+        );
         let isolated =
             kernel.load_in_frame(root_frame, initial_url, &initial_markup, &mut trace)?;
         kernel.note_presented(&isolated, &mut trace)?;
@@ -927,6 +937,7 @@ impl InteractiveBrowser {
             initial_html,
             base_dir.as_deref(),
             &scripts,
+            &network_profile,
         )?;
 
         let focus_map = child_focusables(&mut kernel, root_frame)?;
@@ -984,6 +995,7 @@ impl InteractiveBrowser {
             scripts_executed: script_report.executed,
             had_script_interaction: false,
             script_errors: script_report.errors,
+            network_profile,
             scripts,
             subresource_cache: None,
             viewport_cell,
@@ -1100,6 +1112,19 @@ impl InteractiveBrowser {
                 "unexpected eval outcome {other:?}"
             ))),
         }
+    }
+
+    /// Returns the profile-scoped [`NetworkProfile`] shared by navigations,
+    /// scripts, `fetch()`, iframes, and brokered subresources in this browser.
+    #[must_use]
+    pub const fn network_profile(&self) -> &NetworkProfile {
+        &self.network_profile
+    }
+
+    /// Replaces this browser's [`NetworkProfile`] (for example, to attach a
+    /// profile backed by a custom TLS config or pool limits in tests).
+    pub fn set_network_profile(&mut self, profile: NetworkProfile) {
+        self.network_profile = profile;
     }
 
     fn frame_ref(&self, frame_id: FrameId) -> Result<&FrameRuntime, InteractionError> {

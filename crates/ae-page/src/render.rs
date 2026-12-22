@@ -129,7 +129,7 @@ use crate::frames::{LoadedFrame, rasterize_nested_frames};
 use crate::layout::{
     Cascade, PageLayout, layout_page_with_frames, layout_with_clamped_scroll, resolve_styles,
 };
-use crate::load::{OpenedLoader, open_loader, open_loader_with_client};
+use crate::load::{OpenedLoader, open_loader, open_loader_with_profile};
 use crate::paint::{
     CachedFontSet, GlyphText, compute_resource_signature, encode_rgba_png,
     rasterize_document_image, rasterize_document_image_with_glyph_cache,
@@ -956,8 +956,25 @@ pub fn render_live_document_view(
 /// Returns [`RenderError::Network`] when the document itself cannot be fetched,
 /// and the same later-stage errors as [`render_html`].
 pub fn render_url(url: &str, options: &RenderOptions) -> Result<RenderedPage, RenderError> {
+    let profile = crate::load::net_loader::NetworkProfile::default_profile()?;
+    render_url_with_profile(url, options, profile)
+}
+
+/// Fetches `url` and renders it using `profile`'s shared
+/// [`ae_net::service::NetworkService`] so cookies, HSTS, and pooled TLS/H2
+/// connections persist across navigations, subresources, `fetch()`, and iframes.
+///
+/// # Errors
+/// Returns [`RenderError::Network`] when the document itself cannot be fetched,
+/// and the same later-stage errors as [`render_html`].
+pub fn render_url_with_profile(
+    url: &str,
+    options: &RenderOptions,
+    profile: &crate::load::net_loader::NetworkProfile,
+) -> Result<RenderedPage, RenderError> {
     let (result, trace) = phase_trace::collect_page(|| -> Result<RenderedPage, RenderError> {
-        let (document, client) = crate::load::net_loader::fetch_document_with_client(
+        let document = crate::load::net_loader::fetch_document_with_profile(
+            profile,
             url,
             options.network.document_timeout,
         )?;
@@ -968,7 +985,7 @@ pub fn render_url(url: &str, options: &RenderOptions) -> Result<RenderedPage, Re
         options.server_root = None;
         let view = Rc::new(PageView::new(
             options.clone(),
-            open_loader_with_client(&options, Some(client))?,
+            open_loader_with_profile(&options, Some(profile))?,
         ));
         render_html_with(&document.html, &options, &view)
     });

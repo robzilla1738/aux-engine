@@ -1,6 +1,5 @@
 //! Subresource loading, prefetching, image decoding, and srcset selection.
 
-pub(crate) mod fetch_pool;
 pub mod net_loader;
 pub(crate) mod page_loader;
 pub mod progressive;
@@ -751,19 +750,23 @@ impl OpenedLoader {
 }
 
 pub(crate) fn open_loader(base: &RenderOptions) -> Result<OpenedLoader, RenderError> {
-    open_loader_with_client(base, None)
+    open_loader_with_profile(base, None)
 }
 
-pub(crate) fn open_loader_with_client(
+pub(crate) fn open_loader_with_profile(
     base: &RenderOptions,
-    initial_client: Option<ae_net::client::HttpClient>,
+    profile: Option<&net_loader::NetworkProfile>,
 ) -> Result<OpenedLoader, RenderError> {
     if let Some(url) = &base.document_url {
-        let mut loader = NetLoader::open_with_client(
+        let profile = match profile {
+            Some(profile) => profile.clone(),
+            None => net_loader::NetworkProfile::default_profile()?.clone(),
+        };
+        let mut loader = NetLoader::open_with_profile(
             url,
             base.network,
             base.subresource_cache.clone(),
-            initial_client,
+            profile,
         )?;
         loader.set_non_blocking(base.non_blocking_subresources);
         return Ok(OpenedLoader::Net(Box::new(loader)));
@@ -842,7 +845,7 @@ fn collect_script_hrefs(
             modules.extend(
                 progressive::extract_static_module_specifiers(&source)
                     .into_iter()
-                    .filter(|specifier| fetch_pool::names_a_url(specifier)),
+                    .filter(|specifier| net_loader::names_a_url(specifier)),
             );
         }
         Ok(())

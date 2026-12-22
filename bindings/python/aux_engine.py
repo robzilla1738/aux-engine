@@ -16,7 +16,7 @@ import ctypes
 from dataclasses import dataclass
 
 ABI_VERSION = 3
-CONTRACT_VERSION = 2
+CONTRACT_VERSION = 3
 
 OK = 0
 NULL_POINTER = 1

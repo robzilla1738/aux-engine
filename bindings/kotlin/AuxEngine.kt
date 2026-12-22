@@ -53,7 +53,7 @@ object AuxEngine {
     const val ABI_VERSION: Int = 3
 
     /** Expected host contract version from `aux_engine_contract_version`. */
-    const val CONTRACT_VERSION: Int = 2
+    const val CONTRACT_VERSION: Int = 3
 
     private external fun nativeAbiVersion(): Int
     private external fun nativeContractVersion(): Int

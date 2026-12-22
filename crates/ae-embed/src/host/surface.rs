@@ -111,6 +111,88 @@ impl ColourSpace {
     }
 }
 
+/// Minimum swapchain buffers per view under surface contract 3.
+pub const MIN_SWAPCHAIN_BUFFERS: u8 = 3;
+/// Maximum swapchain buffers per view under surface contract 3.
+pub const MAX_SWAPCHAIN_BUFFERS: u8 = 4;
+
+/// Pure-data descriptor identifying a surface's cross-process backing handle.
+///
+/// The engine never dereferences OS handles inside `ae-embed`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SurfaceBacking {
+    /// CPU-accessible byte slice supplied by the caller.
+    CpuMemory,
+    /// macOS `IOSurfaceID` shared with the GPU process.
+    IoSurface {
+        /// Non-zero `IOSurfaceID`.
+        id: u32,
+    },
+    /// Linux `dmabuf` metadata referencing a descriptor owned by the IPC layer.
+    DmaBuf {
+        /// Borrowed descriptor number for validation/tracing only.
+        fd: i32,
+        /// DRM format modifier.
+        modifier: u64,
+        /// Plane byte offset.
+        offset: u32,
+    },
+    /// Windows Direct3D 12 NT shared texture handle metadata.
+    D3d12Shared {
+        /// Opaque handle value.
+        handle: u64,
+        /// Adapter `LUID` bytes.
+        luid: [u8; 8],
+    },
+}
+
+impl SurfaceBacking {
+    /// Returns whether this backing represents a zero-copy GPU/shared texture handle.
+    #[must_use]
+    pub const fn is_zero_copy_gpu(self) -> bool {
+        !matches!(self, Self::CpuMemory)
+    }
+}
+
+/// Monotonic timeline fence pair passed with contract-3 frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FenceToken {
+    /// Non-zero fence resource identifier.
+    pub id: u64,
+    /// Monotonic counter value.
+    pub value: u64,
+}
+
+/// Swapchain buffer ring configuration per view (`3..=4` buffers).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SwapchainSpec {
+    /// Ring depth (`3..=4`).
+    pub buffer_count: u8,
+}
+
+impl SwapchainSpec {
+    /// Builds a validated `3..=4`-buffer swapchain spec.
+    ///
+    /// # Errors
+    /// [`SurfaceReject::InvalidSwapchainCount`] when outside `3..=4`.
+    pub const fn new(buffer_count: u8) -> Result<Self, SurfaceReject> {
+        if buffer_count < MIN_SWAPCHAIN_BUFFERS || buffer_count > MAX_SWAPCHAIN_BUFFERS {
+            return Err(SurfaceReject::InvalidSwapchainCount {
+                supplied: buffer_count,
+            });
+        }
+        Ok(Self { buffer_count })
+    }
+}
+
+impl Default for SwapchainSpec {
+    fn default() -> Self {
+        Self {
+            buffer_count: MIN_SWAPCHAIN_BUFFERS,
+        }
+    }
+}
+
 /// Everything the engine needs to validate frames for one binding.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SurfaceDescriptor {
@@ -124,10 +206,14 @@ pub struct SurfaceDescriptor {
     pub colour_space: ColourSpace,
     /// Whether any part of the surface is on screen and receiving input.
     pub visible: bool,
+    /// Cross-process surface backing descriptor (contract 3).
+    pub backing: SurfaceBacking,
+    /// Swapchain buffer ring depth (`3..=4`, contract 3).
+    pub swapchain: SwapchainSpec,
 }
 
 impl SurfaceDescriptor {
-    /// Builds a descriptor.
+    /// Builds a descriptor with default CPU memory backing and 3 swapchain buffers.
     #[must_use]
     pub const fn new(
         device_scale: f64,
@@ -142,7 +228,25 @@ impl SurfaceDescriptor {
             pixel_extent,
             colour_space,
             visible,
+            backing: SurfaceBacking::CpuMemory,
+            swapchain: SwapchainSpec {
+                buffer_count: MIN_SWAPCHAIN_BUFFERS,
+            },
         }
+    }
+
+    /// Sets the cross-process GPU backing handle descriptor (contract 3).
+    #[must_use]
+    pub const fn with_backing(mut self, backing: SurfaceBacking) -> Self {
+        self.backing = backing;
+        self
+    }
+
+    /// Sets the swapchain ring depth (`3..=4`, contract 3).
+    #[must_use]
+    pub const fn with_swapchain(mut self, swapchain: SwapchainSpec) -> Self {
+        self.swapchain = swapchain;
+        self
     }
 
     /// Validates scale, extent, and the scale/extent agreement.
@@ -169,6 +273,13 @@ impl SurfaceDescriptor {
             return Err(SurfaceReject::ScaleMismatch {
                 expected: (want_w, want_h),
                 supplied: (self.pixel_extent.width, self.pixel_extent.height),
+            });
+        }
+        if self.swapchain.buffer_count < MIN_SWAPCHAIN_BUFFERS
+            || self.swapchain.buffer_count > MAX_SWAPCHAIN_BUFFERS
+        {
+            return Err(SurfaceReject::InvalidSwapchainCount {
+                supplied: self.swapchain.buffer_count,
             });
         }
         Ok(())

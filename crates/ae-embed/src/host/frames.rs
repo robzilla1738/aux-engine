@@ -20,7 +20,22 @@ use std::rc::Rc;
 
 use super::error::FrameReject;
 use super::ids::{FrameId, SurfaceGeneration, ViewHandle};
-use super::surface::{ColourSpace, PixelExtent, SurfaceDescriptor, SurfaceState};
+use super::surface::{
+    ColourSpace, FenceToken, PixelExtent, SurfaceBacking, SurfaceDescriptor, SurfaceState,
+};
+
+/// Cross-process GPU buffer and timeline-fence attachment for a contract-3 frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameBacking {
+    /// Exported backing handle descriptor (`IoSurface`, `DmaBuf`, or `D3d12Shared`).
+    pub handle: SurfaceBacking,
+    /// Swapchain buffer slot index (`0..swapchain.buffer_count`).
+    pub slot: u8,
+    /// Optional fence the GPU must wait on before sampling/overwriting this slot.
+    pub acquire_fence: Option<FenceToken>,
+    /// Optional monotonic fence signaled when this frame finishes rendering.
+    pub signal_fence: Option<FenceToken>,
+}
 
 /// Pixel format of a submitted frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,6 +187,7 @@ pub struct FrameDesc<'a> {
     damage: &'a [DamageRect],
     bytes: &'a [u8],
     replaceable: bool,
+    backing: Option<FrameBacking>,
 }
 
 impl<'a> FrameDesc<'a> {
@@ -193,7 +209,21 @@ impl<'a> FrameDesc<'a> {
             damage: &[],
             bytes,
             replaceable: true,
+            backing: None,
         }
+    }
+
+    /// Attaches a zero-copy GPU backing handle, swapchain slot, and timeline fences (contract 3).
+    #[must_use]
+    pub const fn backing(mut self, backing: FrameBacking) -> Self {
+        self.backing = Some(backing);
+        self
+    }
+
+    /// Backing descriptor, when backed by an exported GPU surface.
+    #[must_use]
+    pub const fn frame_backing(&self) -> Option<FrameBacking> {
+        self.backing
     }
 
     /// Sets the pixel extent and the row stride in bytes.
@@ -380,6 +410,14 @@ impl FrameLease {
         self.released.get()
     }
 
+    pub(crate) fn mark_released(&self) -> bool {
+        if self.released.get() {
+            return false;
+        }
+        self.released.set(true);
+        true
+    }
+
     /// Number of consumers still holding the frame.
     #[must_use]
     pub fn consumers(&self) -> u32 {
@@ -426,6 +464,7 @@ pub struct FrameRecord {
     bytes: usize,
     leases: Rc<Cell<u32>>,
     life: FrameLife,
+    slot: Option<u8>,
 }
 
 impl FrameRecord {
@@ -502,6 +541,11 @@ pub struct FrameTable {
     next_frame: u64,
     limit: u8,
     epoch: u32,
+    slots_in_use: [bool; 4],
+    last_signal_fence: u64,
+    released_count: u64,
+    double_release_rejected: u64,
+    zero_copy_frames: u64,
 }
 
 impl FrameTable {
@@ -515,7 +559,50 @@ impl FrameTable {
             next_frame: 0,
             limit,
             epoch: 1,
+            slots_in_use: [false; 4],
+            last_signal_fence: 0,
+            released_count: 0,
+            double_release_rejected: 0,
+            zero_copy_frames: 0,
         }
+    }
+
+    /// Number of frame records released exactly once after retirement.
+    #[must_use]
+    pub const fn released_count(&self) -> u64 {
+        self.released_count
+    }
+
+    /// Number of duplicate lease release attempts rejected.
+    #[must_use]
+    pub const fn double_release_rejected(&self) -> u64 {
+        self.double_release_rejected
+    }
+
+    /// Number of accepted frames backed by zero-copy GPU handles.
+    #[must_use]
+    pub const fn zero_copy_frames(&self) -> u64 {
+        self.zero_copy_frames
+    }
+
+    /// Records a rejected double release.
+    pub const fn note_double_release(&mut self) {
+        self.double_release_rejected = self.double_release_rejected.saturating_add(1);
+    }
+
+    /// Whether swapchain `slot` is currently held by a live frame.
+    #[must_use]
+    pub fn is_slot_in_use(&self, slot: u8) -> bool {
+        self.slots_in_use
+            .get(usize::from(slot))
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Highest accepted timeline signal fence value.
+    #[must_use]
+    pub const fn last_signal_fence(&self) -> u64 {
+        self.last_signal_fence
     }
 
     /// Epoch this table is in. Frame IDs restart when the epoch moves, so a lease
@@ -639,11 +726,33 @@ impl FrameTable {
             });
         }
         let required = desc.stride.saturating_mul(desc.extent.height as usize);
-        if desc.bytes.len() != required {
+        let zero_copy =
+            desc.backing.is_some_and(|b| b.handle.is_zero_copy_gpu()) && desc.bytes.is_empty();
+        if !zero_copy && desc.bytes.len() != required {
             return Err(FrameReject::LengthMismatch {
                 length: desc.bytes.len(),
                 required,
             });
+        }
+        if let Some(backing) = desc.backing {
+            let count = descriptor.swapchain.buffer_count;
+            if backing.slot >= count {
+                return Err(FrameReject::InvalidSlot {
+                    slot: backing.slot,
+                    count,
+                });
+            }
+            if self.is_slot_in_use(backing.slot) {
+                return Err(FrameReject::SlotBusy { slot: backing.slot });
+            }
+            if let Some(sig) = backing.signal_fence
+                && sig.value <= self.last_signal_fence
+            {
+                return Err(FrameReject::InvalidFence {
+                    previous: self.last_signal_fence,
+                    supplied: sig.value,
+                });
+            }
         }
         if desc.damage.is_empty() {
             return Err(FrameReject::EmptyDamage);
@@ -701,6 +810,20 @@ impl FrameTable {
         self.newest_sequence = desc.sequence;
         let leases = Rc::new(Cell::new(1_u32));
         let bytes = desc.bytes.len();
+        let slot = desc.backing.map(|b| b.slot);
+        if let Some(slot_idx) = slot
+            && let Some(busy) = self.slots_in_use.get_mut(usize::from(slot_idx))
+        {
+            *busy = true;
+        }
+        if let Some(backing) = desc.backing {
+            if backing.handle.is_zero_copy_gpu() {
+                self.zero_copy_frames = self.zero_copy_frames.saturating_add(1);
+            }
+            if let Some(sig) = backing.signal_fence {
+                self.last_signal_fence = sig.value;
+            }
+        }
         self.bytes_in_flight = self.bytes_in_flight.saturating_add(bytes);
         self.frames.push(FrameRecord {
             id,
@@ -714,6 +837,7 @@ impl FrameTable {
             bytes,
             leases: Rc::clone(&leases),
             life: FrameLife::InFlight,
+            slot,
         });
         Ok(SubmitOutcome::Accepted(FrameLease {
             frame: id,
@@ -755,6 +879,13 @@ impl FrameTable {
             return None;
         }
         let bytes = record.bytes;
+        let slot = record.slot;
+        if let Some(slot_idx) = slot
+            && let Some(busy) = self.slots_in_use.get_mut(usize::from(slot_idx))
+        {
+            *busy = false;
+        }
+        self.released_count = self.released_count.saturating_add(1);
         self.bytes_in_flight = self.bytes_in_flight.saturating_sub(bytes);
         self.frames.retain(|f| f.id != frame);
         Some(bytes)
@@ -788,13 +919,22 @@ impl FrameTable {
     /// Removes retired records with no consumers left.
     pub fn prune(&mut self) {
         let mut freed = 0;
+        let mut released = 0_u64;
+        let slots = &mut self.slots_in_use;
         self.frames.retain(|f| {
             let drop_now = f.life == FrameLife::Retired && f.leases.get() == 0;
             if drop_now {
                 freed += f.bytes;
+                released += 1;
+                if let Some(slot_idx) = f.slot
+                    && let Some(busy) = slots.get_mut(usize::from(slot_idx))
+                {
+                    *busy = false;
+                }
             }
             !drop_now
         });
+        self.released_count = self.released_count.saturating_add(released);
         self.bytes_in_flight = self.bytes_in_flight.saturating_sub(freed);
     }
 

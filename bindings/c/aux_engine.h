@@ -7,7 +7,7 @@
 /* ABI version returned by aux_engine_abi_version. */
 #define AUX_ENGINE_ABI_VERSION 3
 /* Host contract version returned by aux_engine_contract_version. */
-#define AUX_ENGINE_CONTRACT_VERSION 2
+#define AUX_ENGINE_CONTRACT_VERSION 3
 
 /* Status codes returned by aux_engine_eval. */
 #define AUX_ENGINE_OK 0

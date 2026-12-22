@@ -174,7 +174,7 @@ fn header_matches_the_abi() -> Result<(), String> {
         "#define AUX_ENGINE_TRUNCATED 3",
         "#define AUX_ENGINE_EVAL_ERROR 4",
         "#define AUX_ENGINE_INVALID_LENGTH 5",
-        "#define AUX_ENGINE_CONTRACT_VERSION 2",
+        "#define AUX_ENGINE_CONTRACT_VERSION 3",
         "#define AUX_ENGINE_CONTRACT_ERROR 6",
         "uint16_t aux_engine_contract_version(void);",
         "int32_t aux_engine_host_roundtrip(",

@@ -103,8 +103,8 @@ pub use event::{
     SurfaceEvent, ViewEvent,
 };
 pub use frames::{
-    DamageRect, FrameDesc, FrameLease, FrameLife, FrameRecord, FrameRequest, FrameTable,
-    PixelFormat, SubmitOutcome,
+    DamageRect, FrameBacking, FrameDesc, FrameLease, FrameLife, FrameRecord, FrameRequest,
+    FrameTable, PixelFormat, SubmitOutcome,
 };
 pub use ids::{
     CommandId, DownloadId, FrameId, LayoutId, NavigationId, PartitionGeneration, PartitionHandle,
@@ -116,7 +116,8 @@ pub use input::{
     Modifiers, PendingCommand, PointerButton, PromptOutcome, RevokeReason, ShortcutAction,
 };
 pub use surface::{
-    ColourSpace, PixelExtent, SurfaceBinding, SurfaceDescriptor, SurfaceState, SurfaceTable,
+    ColourSpace, FenceToken, MAX_SWAPCHAIN_BUFFERS, MIN_SWAPCHAIN_BUFFERS, PixelExtent,
+    SurfaceBacking, SurfaceBinding, SurfaceDescriptor, SurfaceState, SurfaceTable, SwapchainSpec,
     ViewportPoints,
 };
 pub use view::{DocumentOwner, LossState, Traversal, ViewHealth, full_damage, origin_of, site_of};
@@ -135,7 +136,11 @@ use crate::sdk;
 /// `Committed { empty }` / [`NavigationOutcome::CommittedEmpty`], history has
 /// typed rejections, a lost view has [`ViewHealth`]/[`Host::recover_view`]
 /// instead of silently going empty, and `HostError` gained variants.
-pub const CONTRACT_VERSION: u16 = 2;
+/// 3: surface contract 3 (`HOST-09a`, `SPEC.md §7.3`) adds exportable GPU
+/// backing handles (`SurfaceBacking`), monotonic timeline fences
+/// (`FenceToken`), `3..=4` swapchain buffer rings per view (`SwapchainSpec`),
+/// zero-copy GPU frame submission, and exact-once [`FrameLease`] release.
+pub const CONTRACT_VERSION: u16 = 3;
 
 /// Bound kept on retained events before the oldest is dropped.
 const DEFAULT_EVENT_CAPACITY: usize = 4096;
@@ -1395,6 +1400,12 @@ impl Host {
         self.check_thread()?;
         let frame = lease.frame();
         let epoch = lease.epoch();
+        if !lease.mark_released() {
+            if let Ok(state) = Self::view_of_mut(&mut self.views, view) {
+                state.frames.note_double_release();
+            }
+            return Err(HostError::Frame(FrameReject::DoubleRelease { id: frame }));
+        }
         let freed = {
             let state = Self::view_of_mut(&mut self.views, view)?;
             state.frames.release(frame, epoch)
@@ -1413,6 +1424,22 @@ impl Host {
         let diag = &mut self.diag;
         self.events.push(event, diag);
         Ok(())
+    }
+
+    /// Number of frame records released exactly once for `view`.
+    ///
+    /// # Errors
+    /// [`HostError::StaleHandle`] for a stale handle.
+    pub fn frame_released_count(&self, view: ViewHandle) -> Result<u64, HostError> {
+        Ok(Self::view_of(&self.views, view)?.frames.released_count())
+    }
+
+    /// Number of zero-copy GPU-backed frames accepted for `view`.
+    ///
+    /// # Errors
+    /// [`HostError::StaleHandle`] for a stale handle.
+    pub fn zero_copy_frame_count(&self, view: ViewHandle) -> Result<u64, HostError> {
+        Ok(Self::view_of(&self.views, view)?.frames.zero_copy_frames())
     }
 
     /// Frames still in flight for a view.

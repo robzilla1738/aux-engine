@@ -136,6 +136,54 @@ unsafe extern "C" {
     fn msg_cptr0(receiver: Id, selector: Sel) -> *const c_char;
     #[link_name = "objc_msgSend"]
     fn msg_mut_ptr0(receiver: Id, selector: Sel) -> *mut c_void;
+    #[link_name = "objc_msgSend"]
+    fn msg_id3_id_ptr_usize(
+        receiver: Id,
+        selector: Sel,
+        arg0: Id,
+        arg1: *mut c_void,
+        arg2: usize,
+    ) -> Id;
+    #[link_name = "objc_msgSend"]
+    fn msg_void2_id_u64(receiver: Id, selector: Sel, arg0: Id, arg1: u64);
+    #[link_name = "objc_msgSend"]
+    fn msg_void1_u64(receiver: Id, selector: Sel, arg0: u64);
+    #[link_name = "objc_msgSend"]
+    fn msg_u64_0(receiver: Id, selector: Sel) -> u64;
+}
+
+// SAFETY: `IOSurface` and `CoreFoundation` symbols and callback tables are
+// stable macOS system framework exports matching the documented C ABI.
+#[link(name = "IOSurface", kind = "framework")]
+#[link(name = "CoreFoundation", kind = "framework")]
+#[allow(unsafe_code, clippy::duplicated_attributes)]
+unsafe extern "C" {
+    static kCFTypeDictionaryKeyCallBacks: u8;
+    static kCFTypeDictionaryValueCallBacks: u8;
+    static kCFBooleanTrue: Id;
+    fn CFStringCreateWithBytes(
+        alloc: *const c_void,
+        bytes: *const u8,
+        num_bytes: isize,
+        encoding: u32,
+        is_external_representation: u8,
+    ) -> Id;
+    fn CFNumberCreate(alloc: *const c_void, the_type: isize, value_ptr: *const c_void) -> Id;
+    fn CFDictionaryCreate(
+        alloc: *const c_void,
+        keys: *const Id,
+        values: *const Id,
+        num_values: isize,
+        key_callbacks: *const u8,
+        value_callbacks: *const u8,
+    ) -> Id;
+    fn CFRelease(cf: Id);
+    fn IOSurfaceCreate(properties: Id) -> Id;
+    fn IOSurfaceGetID(buffer: Id) -> u32;
+    fn IOSurfaceLookup(csid: u32) -> Id;
+    fn IOSurfaceGetWidth(buffer: Id) -> usize;
+    fn IOSurfaceGetHeight(buffer: Id) -> usize;
+    fn IOSurfaceGetBytesPerRow(buffer: Id) -> usize;
 }
 
 // SAFETY: `MTLCreateSystemDefaultDevice` is a stable exported Metal framework
@@ -455,5 +503,178 @@ pub(crate) fn release_object(object: Id) {
         && let Some(sel) = selector(c"release")
     {
         send_void0(object, sel);
+    }
+}
+
+pub(crate) fn send_new_texture_with_iosurface(
+    receiver: Id,
+    selector: Sel,
+    descriptor: Id,
+    iosurface: Id,
+    plane: usize,
+) -> Id {
+    // SAFETY: The only use is `MTLDevice newTextureWithDescriptor:iosurface:plane:`
+    // on a live device with a live `MTLTextureDescriptor`, a live `IOSurfaceRef`,
+    // and plane 0. Returns null or a retained `MTLTexture` adopted by `OwnedObject`.
+    #[allow(unsafe_code)]
+    unsafe {
+        msg_id3_id_ptr_usize(receiver, selector, descriptor, iosurface, plane)
+    }
+}
+
+pub(crate) fn send_void2_id_u64(receiver: Id, selector: Sel, event: Id, value: u64) {
+    // SAFETY: The only uses are `MTLCommandBuffer encodeSignalEvent:value:` and
+    // `encodeWaitForEvent:value:` on a live command buffer and `MTLSharedEvent`.
+    #[allow(unsafe_code)]
+    unsafe {
+        msg_void2_id_u64(receiver, selector, event, value);
+    }
+}
+
+pub(crate) fn send_void1_u64(receiver: Id, selector: Sel, value: u64) {
+    // SAFETY: The only use is `MTLSharedEvent setSignaledValue:` on a live event.
+    #[allow(unsafe_code)]
+    unsafe {
+        msg_void1_u64(receiver, selector, value);
+    }
+}
+
+pub(crate) fn send_u64_0(receiver: Id, selector: Sel) -> u64 {
+    // SAFETY: The only use is `MTLSharedEvent signaledValue` on a live event.
+    #[allow(unsafe_code)]
+    unsafe {
+        msg_u64_0(receiver, selector)
+    }
+}
+
+fn cf_key_callbacks() -> *const u8 {
+    &raw const kCFTypeDictionaryKeyCallBacks
+}
+
+fn cf_value_callbacks() -> *const u8 {
+    &raw const kCFTypeDictionaryValueCallBacks
+}
+
+pub(crate) fn cf_boolean_true() -> Id {
+    // SAFETY: `kCFBooleanTrue` is an immutable system-lifetime CoreFoundation
+    // singleton pointer constant; callers must not release it.
+    #[allow(unsafe_code)]
+    unsafe {
+        kCFBooleanTrue
+    }
+}
+
+pub(crate) fn cf_string_utf8(text: &str) -> Id {
+    const CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    let Ok(len) = isize::try_from(text.len()) else {
+        return std::ptr::null_mut();
+    };
+    // SAFETY: `text` is readable for `len` bytes during the synchronous copy;
+    // null allocator selects `kCFAllocatorDefault`. Returns null or a +1 retained `CFStringRef`.
+    #[allow(unsafe_code)]
+    unsafe {
+        CFStringCreateWithBytes(
+            std::ptr::null(),
+            text.as_ptr(),
+            len,
+            CF_STRING_ENCODING_UTF8,
+            0,
+        )
+    }
+}
+
+pub(crate) fn cf_number_i32(value: &i32) -> Id {
+    const CF_NUMBER_SINT32_TYPE: isize = 3;
+    // SAFETY: `value` points to a live `i32` read synchronously by `CFNumberCreate`;
+    // null allocator selects `kCFAllocatorDefault`. Returns null or a +1 retained `CFNumberRef`.
+    #[allow(unsafe_code)]
+    unsafe {
+        CFNumberCreate(
+            std::ptr::null(),
+            CF_NUMBER_SINT32_TYPE,
+            std::ptr::from_ref(value).cast::<c_void>(),
+        )
+    }
+}
+
+pub(crate) fn cf_dict_create(keys: &[Id], values: &[Id]) -> Id {
+    debug_assert_eq!(keys.len(), values.len());
+    let Ok(count) = isize::try_from(keys.len()) else {
+        return std::ptr::null_mut();
+    };
+    // SAFETY: Both slices have equal length `count`, remain live during the call,
+    // and contain retained CoreFoundation objects; callback tables are the system
+    // `kCFTypeDictionary*CallBacks` constants. Returns null or a +1 retained `CFDictionaryRef`.
+    #[allow(unsafe_code)]
+    unsafe {
+        CFDictionaryCreate(
+            std::ptr::null(),
+            keys.as_ptr(),
+            values.as_ptr(),
+            count,
+            cf_key_callbacks(),
+            cf_value_callbacks(),
+        )
+    }
+}
+
+pub(crate) fn cf_release(object: Id) {
+    if !object.is_null() {
+        // SAFETY: Callers transfer ownership of a live +1 retained CF/IOSurface
+        // object exactly once (via `CfObject::drop`).
+        #[allow(unsafe_code)]
+        unsafe {
+            CFRelease(object);
+        }
+    }
+}
+
+pub(crate) fn iosurface_create(properties: Id) -> Id {
+    // SAFETY: `properties` is a valid non-null `CFDictionaryRef` built with
+    // `CFString` keys and `CFNumber` values; returns null or a +1 retained `IOSurfaceRef`.
+    #[allow(unsafe_code)]
+    unsafe {
+        IOSurfaceCreate(properties)
+    }
+}
+
+pub(crate) fn iosurface_get_id(surface: Id) -> u32 {
+    // SAFETY: `surface` is a live `IOSurfaceRef` owned by `CfObject`.
+    #[allow(unsafe_code)]
+    unsafe {
+        IOSurfaceGetID(surface)
+    }
+}
+
+pub(crate) fn iosurface_lookup(id: u32) -> Id {
+    // SAFETY: `IOSurfaceLookup` validates `id` in the kernel and returns null
+    // or a +1 retained `IOSurfaceRef` adopted by `CfObject`.
+    #[allow(unsafe_code)]
+    unsafe {
+        IOSurfaceLookup(id)
+    }
+}
+
+pub(crate) fn iosurface_get_width(surface: Id) -> usize {
+    // SAFETY: `surface` is a live `IOSurfaceRef` owned by `CfObject`.
+    #[allow(unsafe_code)]
+    unsafe {
+        IOSurfaceGetWidth(surface)
+    }
+}
+
+pub(crate) fn iosurface_get_height(surface: Id) -> usize {
+    // SAFETY: `surface` is a live `IOSurfaceRef` owned by `CfObject`.
+    #[allow(unsafe_code)]
+    unsafe {
+        IOSurfaceGetHeight(surface)
+    }
+}
+
+pub(crate) fn iosurface_get_bytes_per_row(surface: Id) -> usize {
+    // SAFETY: `surface` is a live `IOSurfaceRef` owned by `CfObject`.
+    #[allow(unsafe_code)]
+    unsafe {
+        IOSurfaceGetBytesPerRow(surface)
     }
 }

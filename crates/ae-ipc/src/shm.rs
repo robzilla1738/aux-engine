@@ -585,7 +585,8 @@ impl Ring {
         Ok(())
     }
 
-    fn write_header(&self, meta: &FrameMeta) {
+    /// Writes frame metadata into the shared-memory ring header.
+    pub fn write_header(&self, meta: &FrameMeta) {
         let mut header = [0_u8; HEADER_BYTES];
         header[0..4].copy_from_slice(&MAGIC.to_le_bytes());
         header[4..8].copy_from_slice(&VERSION.to_le_bytes());

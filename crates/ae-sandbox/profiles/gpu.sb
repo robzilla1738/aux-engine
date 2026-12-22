@@ -1,6 +1,8 @@
-; Deny-by-default Seatbelt profile for the GPU child role (roadmap §4.6).
-; Permits sysctl-read and GPU IOKit user clients only. Filesystem, network,
-; process exec/fork, POSIX shared memory, and Mach service lookup stay denied.
+; Deny-by-default Seatbelt profile for the GPU child role (roadmap §4.6, HOST-09a).
+; Permits sysctl-read, GPU IOKit user clients/properties, path metadata needed by
+; CoreFoundation/IOSurface CFBundleGetMainBundle(), and read-only access to the
+; system Metal framework and GPU driver extensions. User filesystem reads/writes,
+; network, process exec/fork, POSIX shared memory, and Mach service lookup stay denied.
 (version 1)
 (deny default)
 (allow sysctl-read)
@@ -8,3 +10,8 @@
   (iokit-user-client-class "IOAccelerator")
   (iokit-user-client-class "IOSurfaceRootUserClient")
   (iokit-user-client-class "AGXDeviceUserClient"))
+(allow iokit-get-properties)
+(allow file-read-metadata)
+(allow file-read*
+  (subpath "/System/Library/Frameworks/Metal.framework")
+  (subpath "/System/Library/Extensions"))

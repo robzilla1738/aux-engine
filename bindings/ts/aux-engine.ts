@@ -1,7 +1,7 @@
 /** Typed description of the `libaux_engine` C ABI. ABI version 3, host contract 2. */
 
 export const ABI_VERSION = 3;
-export const CONTRACT_VERSION = 2;
+export const CONTRACT_VERSION = 3;
 
 export const AUX_ENGINE_OK = 0;
 export const AUX_ENGINE_NULL_POINTER = 1;

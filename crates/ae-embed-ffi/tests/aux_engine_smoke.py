@@ -31,8 +31,8 @@ def main() -> int:
 
     library.aux_engine_contract_version.restype = ctypes.c_uint16
     library.aux_engine_contract_version.argtypes = []
-    if library.aux_engine_contract_version() != 2:
-        print("host contract version is not 2")
+    if library.aux_engine_contract_version() != 3:
+        print("host contract version is not 3")
         return 1
 
     library.aux_engine_host_roundtrip.restype = ctypes.c_int32

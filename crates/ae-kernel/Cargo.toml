@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 ae-base.workspace = true
 ae-codec.workspace = true
+ae-gpu.workspace = true
 ae-ipc.workspace = true
 ae-ipc-schema.workspace = true
 ae-net.workspace = true

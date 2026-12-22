@@ -129,10 +129,11 @@ evidence = [
 [[scope]]
 path = "crates/ae-gc/tests"
 tier = 2
-max_unsafe_blocks = 23
-justification = "Integration test Trace implementations exercising ae-gc rooting, remembered sets, SATB latency, smoke GC sweeps, and Verus model conformance."
+max_unsafe_blocks = 25
+justification = "Integration test Trace implementations exercising ae-gc rooting, remembered sets, SATB latency, smoke GC sweeps, Verus model conformance, and JS-05 external-byte / lazy-sweep coverage (+2 SAFETY-commented test `unsafe impl Trace` structs in `external_and_lazy_sweep.rs`, coordinator approved swarm board #409/#451; zero prod unsafe added)."
 evidence = [
   { command = "cargo test -p ae-gc --tests", receipt = "evidence/moonshot05/verify-linux-x86_64-final.log" },
+  { command = "cargo test -p ae-gc --test external_and_lazy_sweep", receipt = "security/evidence/ae-gc-external-lazy-sweep.log" },
   { command = "tools/proofs/run-sanitizers.sh loom", receipt = "evidence/proofs/loom-satb.log" },
 ]
 

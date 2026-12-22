@@ -129,11 +129,20 @@ enum QueuedWork {
     Storage(WebStorageEvent),
 }
 
-/// Initial live-cell high-water mark before an automatic major GC runs between
-/// top-level scripts or animation frames. Ratchets to `max(live_after * 2, this)`
-/// after each collection so small pages pay zero overhead and heavy SPAs reclaim
-/// dead promoted objects without thrashing.
+/// Initial live-cell high-water mark before an automatic major GC starts.
+/// Ratchets to `max(live_after * 2, this)` after each completed cycle so small
+/// pages pay zero overhead and long-lived pages reclaim dead promoted objects.
 const MAJOR_GC_INITIAL_CELLS: usize = 32_768;
+
+/// Initial external-byte high-water mark (16 MiB) before an automatic major GC
+/// starts for out-of-cage strings, `ArrayBuffer` backing stores, and host image/canvas bytes.
+const MAJOR_GC_INITIAL_EXTERNAL_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum `!Sync` cells traced cooperatively per timer, animation-frame, event, or task turn.
+const MAJOR_GC_MARK_BATCH: usize = 4_096;
+
+/// Maximum dead cells swept lazily per timer, animation-frame, event, or task turn.
+const MAJOR_GC_SWEEP_BATCH: usize = 8_192;
 
 /// Single-realm `WindowProxy`.
 ///
@@ -198,8 +207,10 @@ pub struct WindowProxy {
     /// frame pump is deterministic: no wall-clock reading, no sleep, and the
     /// same pump sequence produces the same timestamps.
     animation_clock_ms: f64,
-    /// Adaptive live-cell threshold for [`Self::maybe_collect_major`].
+    /// Adaptive live-cell threshold for automatic major GC cycles.
     next_major_gc_cells: usize,
+    /// Adaptive external-byte threshold (strings, buffers, images) for automatic major GC cycles.
+    next_major_gc_external_bytes: usize,
     /// Forced page-script execution tier. Tier 0 is the interpreter reference;
     /// higher tiers configure the realm's loop compiler and evaluate page
     /// scripts through `ae-jit`'s guarded regions.
@@ -344,6 +355,7 @@ impl WindowProxy {
             implicit_scripts: ClassicScriptReport::default(),
             animation_clock_ms: 0.0,
             next_major_gc_cells: MAJOR_GC_INITIAL_CELLS,
+            next_major_gc_external_bytes: MAJOR_GC_INITIAL_EXTERNAL_BYTES,
             script_tier: tier,
         };
         // Every window captures its own console output; nothing is printed.
@@ -353,22 +365,134 @@ impl WindowProxy {
         Ok(window)
     }
 
-    /// Triggers a bounded major GC when live cells have crossed the adaptive
-    /// high-water threshold, then ratchets the next threshold to
-    /// `max(live_after * 2, MAJOR_GC_INITIAL_CELLS)`.
-    ///
-    /// Reclaiming dead promoted objects between top-level scripts keeps RSS
-    /// bounded and prevents minor-scavenge old-space scans from growing with
-    /// cumulative dead allocations.
+    fn major_gc_needed(&self, stats: &ae_gc::GcHeapStats) -> bool {
+        stats.live_cells >= self.next_major_gc_cells
+            || stats.external_bytes >= self.next_major_gc_external_bytes
+    }
+
+    fn ratchet_major_gc_thresholds(&mut self) {
+        let after = self.realm.heap_stats();
+        self.next_major_gc_cells = after
+            .live_cells
+            .saturating_mul(2)
+            .max(MAJOR_GC_INITIAL_CELLS);
+        self.next_major_gc_external_bytes = after
+            .external_bytes
+            .saturating_mul(2)
+            .max(MAJOR_GC_INITIAL_EXTERNAL_BYTES);
+    }
+
+    /// Triggers a full major GC synchronously when live cells or external bytes
+    /// have crossed their adaptive high-water thresholds, then ratchets both
+    /// thresholds to `max(after * 2, initial)`.
     pub fn maybe_collect_major(&mut self) {
         let stats = self.realm.heap_stats();
-        if stats.live_cells < self.next_major_gc_cells {
+        if !self.major_gc_needed(&stats) {
             return;
         }
-        if self.realm.collect_major().is_ok() {
-            let after = self.realm.heap_stats().live_cells;
-            self.next_major_gc_cells = after.saturating_mul(2).max(MAJOR_GC_INITIAL_CELLS);
+        if self.realm.begin_major_collection_incremental().is_ok() {
+            let _ = self.realm.process_main_thread_marking_budget(usize::MAX);
+            if self.realm.finish_major_remark().is_ok()
+                && let Ok((true, _)) = self.realm.sweep_major_step(usize::MAX)
+            {
+                self.ratchet_major_gc_thresholds();
+            }
         }
+    }
+
+    fn is_major_gc_urgent(&self, stats: &ae_gc::GcHeapStats) -> bool {
+        // Bound urgent headroom above the trigger to fixed slack so allocations
+        // marked black during an active cycle (or while draining a lazy sweep)
+        // cannot exponentially ratchet the adaptive thresholds when a tight
+        // mutator outruns the background SATB marker.
+        let urgent_cells_limit = self
+            .next_major_gc_cells
+            .saturating_add(MAJOR_GC_INITIAL_CELLS / 2);
+        let urgent_external_limit = self
+            .next_major_gc_external_bytes
+            .saturating_add(MAJOR_GC_INITIAL_EXTERNAL_BYTES / 4);
+        stats.live_cells >= urgent_cells_limit || stats.external_bytes >= urgent_external_limit
+    }
+
+    /// Advances split major GC phases incrementally during timers, animation frames,
+    /// events, and event-loop turns without stalling the page on a full sweep.
+    pub fn step_major_gc(&mut self) {
+        if self.realm.is_major_sweep_pending() {
+            let stats = self.realm.heap_stats();
+            let batch = if self.is_major_gc_urgent(&stats) {
+                usize::MAX
+            } else {
+                MAJOR_GC_SWEEP_BATCH
+            };
+            if let Ok((true, _)) = self.realm.sweep_major_step(batch) {
+                self.ratchet_major_gc_thresholds();
+            }
+            return;
+        }
+
+        if self.realm.is_marking_active() {
+            let has_more = match self
+                .realm
+                .process_main_thread_marking_budget(MAJOR_GC_MARK_BATCH)
+            {
+                Ok((_, more)) => more,
+                Err(_) => true,
+            };
+            if !has_more && self.realm.is_concurrent_marking_idle() {
+                if self.realm.finish_major_remark().is_ok() {
+                    let _ = self.realm.sweep_major_step(MAJOR_GC_SWEEP_BATCH);
+                    if !self.realm.is_major_sweep_pending() {
+                        self.ratchet_major_gc_thresholds();
+                    }
+                }
+                return;
+            }
+            let stats = self.realm.heap_stats();
+            if self.is_major_gc_urgent(&stats) {
+                self.realm.wait_for_concurrent_marking();
+                let _ = self.realm.process_main_thread_marking_budget(usize::MAX);
+                if self.realm.finish_major_remark().is_ok() {
+                    let _ = self.realm.sweep_major_step(MAJOR_GC_SWEEP_BATCH);
+                    if !self.realm.is_major_sweep_pending() {
+                        self.ratchet_major_gc_thresholds();
+                    }
+                }
+            }
+            return;
+        }
+
+        let stats = self.realm.heap_stats();
+        if self.major_gc_needed(&stats) {
+            let _ = self.realm.begin_major_collection_incremental();
+        }
+    }
+
+    /// Uses idle time to finish any active major GC cycle or lazy sweep, or start
+    /// a cycle when heap occupancy or external bytes crossed threshold.
+    pub fn run_idle_gc(&mut self) {
+        if self.realm.is_major_sweep_pending() {
+            if let Ok((true, _)) = self.realm.sweep_major_step(usize::MAX) {
+                self.ratchet_major_gc_thresholds();
+            }
+            return;
+        }
+        if self.realm.is_marking_active() {
+            self.realm.wait_for_concurrent_marking();
+            let _ = self.realm.process_main_thread_marking_budget(usize::MAX);
+            if self.realm.finish_major_remark().is_ok()
+                && let Ok((true, _)) = self.realm.sweep_major_step(usize::MAX)
+            {
+                self.ratchet_major_gc_thresholds();
+            }
+            return;
+        }
+        self.maybe_collect_major();
+    }
+
+    /// Charges embedder-owned external bytes (such as decoded images or canvas
+    /// surfaces outside the JS External Pointer Table) to the GC heap budget.
+    pub const fn set_host_external_bytes(&mut self, bytes: usize) {
+        self.realm.set_host_external_bytes(bytes);
     }
 
     /// Point-in-time JS GC heap telemetry for diagnostics and tests.
@@ -471,6 +595,7 @@ impl WindowProxy {
         // script element; prepare the inline ones now, at this rendering
         // boundary.
         self.drain_inline_pending_scripts()?;
+        self.step_major_gc();
         Ok((frames, more_work))
     }
 
@@ -509,7 +634,9 @@ impl WindowProxy {
     /// Returns [`VmError`] when the realm cannot dispatch.
     pub fn fire_trusted_dom_content_loaded_and_load(&mut self) -> Result<(), VmError> {
         let outcome = self.realm.fire_dom_content_loaded_and_window_load();
-        reconcile_script_drain(outcome, self.drain_inline_pending_scripts())
+        let res = reconcile_script_drain(outcome, self.drain_inline_pending_scripts());
+        self.step_major_gc();
+        res
     }
 
     fn flush_details_toggles(&mut self) -> Result<usize, RuntimeError> {
@@ -580,6 +707,7 @@ impl WindowProxy {
                 )
                 .map_err(RuntimeError::Realm)?;
         }
+        self.step_major_gc();
         Ok(())
     }
 
@@ -598,6 +726,7 @@ impl WindowProxy {
                 )
                 .map_err(RuntimeError::Realm)?;
         }
+        self.step_major_gc();
         Ok(())
     }
 
@@ -630,6 +759,7 @@ impl WindowProxy {
             self.realm
                 .fire_animation_events_batch(&batch)
                 .map_err(RuntimeError::Realm)?;
+            self.step_major_gc();
         }
         Ok(more_work)
     }
@@ -767,7 +897,9 @@ impl WindowProxy {
     /// Returns the VM error for a host failure while the interpreter runs.
     pub fn run_due_timers(&mut self, now_ms: i64) -> Result<TimerOutcome, VmError> {
         let outcome = self.realm.run_due_timers(now_ms);
-        reconcile_script_drain(outcome, self.drain_inline_pending_scripts())
+        let res = reconcile_script_drain(outcome, self.drain_inline_pending_scripts());
+        self.step_major_gc();
+        res
     }
 
     /// The earliest pending timer deadline, or `None` when no timer is queued.
@@ -1013,7 +1145,9 @@ impl WindowProxy {
     /// when the handler itself succeeded.
     pub fn fire_element_load(&mut self, slot: ae_base::NodeSlot) -> Result<(), VmError> {
         let outcome = self.realm.fire_dom_load(dom::pack_primary(slot));
-        reconcile_script_drain(outcome, self.drain_inline_pending_scripts())
+        let res = reconcile_script_drain(outcome, self.drain_inline_pending_scripts());
+        self.step_major_gc();
+        res
     }
 
     /// The installed document, for embedder assertions.
@@ -1342,6 +1476,11 @@ impl EventLoop {
         self.window.pump_animation_frames()
     }
 
+    /// Advances split major GC work during host idle time.
+    pub fn run_idle_gc(&mut self) {
+        self.window.run_idle_gc();
+    }
+
     /// Runs one task, or only the checkpoint when every queue is empty.
     ///
     /// Spec: WHATWG HTML, event loop processing model, steps that dequeue a task and
@@ -1351,7 +1490,8 @@ impl EventLoop {
     pub fn run_one(&mut self) -> Turn {
         self.last_exception = None;
         self.flush_storage_events();
-        let turn = match self.pop_work() {
+        let (work, is_idle) = self.pop_work_with_idle();
+        let turn = match work {
             Some(QueuedWork::Task(task)) => match self.window.eval(&task.script) {
                 Ok(outcome) => {
                     self.microtasks.extend(task.microtasks);
@@ -1367,6 +1507,11 @@ impl EventLoop {
             None => Turn::Checkpoint,
         };
         self.checkpoint();
+        if is_idle {
+            self.window.run_idle_gc();
+        } else {
+            self.window.step_major_gc();
+        }
         turn
     }
 
@@ -1387,13 +1532,14 @@ impl EventLoop {
         }
     }
 
-    fn pop_work(&mut self) -> Option<QueuedWork> {
-        for queue in &mut self.queues {
+    fn pop_work_with_idle(&mut self) -> (Option<QueuedWork>, bool) {
+        let idle_idx = source_index(TaskSource::Idle);
+        for (idx, queue) in self.queues.iter_mut().enumerate() {
             if let Some(work) = queue.pop_front() {
-                return Some(work);
+                return (Some(work), idx == idle_idx);
             }
         }
-        None
+        (None, true)
     }
 
     /// Spec: WHATWG HTML, perform a microtask checkpoint.

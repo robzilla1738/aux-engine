@@ -1738,6 +1738,101 @@ impl Realm {
         Ok(())
     }
 
+    /// Starts the Initial Mark STW pause and launches concurrent SATB marking.
+    ///
+    /// # Errors
+    /// The collector rejected starting a new major cycle.
+    pub fn begin_major_collection(&mut self) -> Result<u32, VmError> {
+        let epoch = self.heap.begin_major_collection().map_err(host_gc)?;
+        self.release_dead_buffers();
+        Ok(epoch)
+    }
+
+    /// Starts the Initial Mark STW pause for incremental mutator-thread marking
+    /// without waking the background SATB worker between synchronous realm turns.
+    ///
+    /// # Errors
+    /// The collector rejected starting a new major cycle.
+    pub fn begin_major_collection_incremental(&mut self) -> Result<u32, VmError> {
+        let epoch = self
+            .heap
+            .begin_major_collection_incremental()
+            .map_err(host_gc)?;
+        self.release_dead_buffers();
+        Ok(epoch)
+    }
+
+    /// Traces up to `max_cells` queued `!Sync` objects on the mutator thread.
+    ///
+    /// Returns `(traced_count, has_more_mutator_gray)`.
+    ///
+    /// # Errors
+    /// The collector rejected cooperative tracing.
+    pub fn process_main_thread_marking_budget(
+        &mut self,
+        max_cells: usize,
+    ) -> Result<(usize, bool), VmError> {
+        self.heap
+            .process_main_thread_marking_budget(max_cells)
+            .map_err(host_gc)
+    }
+
+    /// Waits for the concurrent SATB worker to drain all currently queued `Sync` work.
+    pub fn wait_for_concurrent_marking(&self) {
+        self.heap.wait_for_concurrent_marking();
+    }
+
+    /// Completes the STW Final Remark phase and frees dead external `ArrayBuffer` stores.
+    ///
+    /// # Errors
+    /// No active SATB cycle or collector failure.
+    pub fn finish_major_remark(&mut self) -> Result<ae_gc::MajorRemarkStats, VmError> {
+        let stats = self.heap.finish_major_remark().map_err(host_gc)?;
+        self.release_dead_buffers();
+        Ok(stats)
+    }
+
+    /// Advances the non-STW lazy sweep by at most `max_cells` dead objects.
+    ///
+    /// Returns `(finished, stats)`.
+    ///
+    /// # Errors
+    /// Propagates collector sweep errors.
+    pub fn sweep_major_step(
+        &mut self,
+        max_cells: usize,
+    ) -> Result<(bool, ae_gc::MajorSweepStats), VmError> {
+        let (finished, stats) = self.heap.sweep_major_step(max_cells).map_err(host_gc)?;
+        if finished {
+            self.release_dead_buffers();
+        }
+        Ok((finished, stats))
+    }
+
+    /// Returns `true` when a concurrent SATB major cycle is currently active.
+    #[must_use]
+    pub fn is_marking_active(&self) -> bool {
+        self.heap.is_marking_active()
+    }
+
+    /// Returns `true` when the concurrent SATB worker has drained all available `Sync` work.
+    #[must_use]
+    pub fn is_concurrent_marking_idle(&self) -> bool {
+        self.heap.is_concurrent_marking_idle()
+    }
+
+    /// Returns `true` when Final Remark completed and lazy sweep has remaining dead cells.
+    #[must_use]
+    pub fn is_major_sweep_pending(&self) -> bool {
+        self.heap.is_major_sweep_pending()
+    }
+
+    /// Charges embedder-owned external bytes (such as decoded images or canvas pixels)
+    /// to this realm's GC heap budget.
+    pub const fn set_host_external_bytes(&mut self, bytes: usize) {
+        self.heap.set_host_external_bytes(bytes);
+    }
+
     /// Heap usage and collection counts at the last mutator boundary.
     #[must_use]
     pub fn heap_stats(&self) -> ae_gc::GcHeapStats {

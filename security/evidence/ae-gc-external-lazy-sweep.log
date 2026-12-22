@@ -1,0 +1,32 @@
+   Compiling once_cell v1.21.4
+   Compiling tracing-core v0.1.36
+   Compiling log v0.4.35
+   Compiling regex-syntax v0.8.12
+   Compiling regex-automata v0.4.19
+   Compiling lazy_static v1.5.1
+   Compiling tracing v0.1.44
+   Compiling sharded-slab v0.1.7
+   Compiling thread_local v1.1.10
+   Compiling matchers v0.2.0
+   Compiling tracing-log v0.2.0
+   Compiling smallvec v1.16.6
+   Compiling nu-ansi-term v0.50.3
+   Compiling tracing-subscriber v0.3.23
+   Compiling generator v0.8.13
+   Compiling scoped-tls v1.0.1
+   Compiling loom v0.7.3
+   Compiling ae-gc v0.1.0 (/Volumes/1TB/aux-engine/crates/ae-gc)
+    Finished `test` profile [unoptimized] target(s) in 15.15s
+     Running tests/external_and_lazy_sweep.rs (/Volumes/1TB/aux-swarm-targets/integrator/debug/deps/external_and_lazy_sweep-f517cc65ae1753f1)
+
+running 7 tests
+test external_table_tracks_vec_sized_and_host_bytes ... ok
+test external_bytes_charge_release_and_trigger_minor_safepoint ... ok
+test live_nursery_external_bytes_ratchet_without_thrashing_then_reset_on_promotion ... ok
+test budgeted_main_thread_marking_preserves_local_chain ... ok
+test lazy_sweep_advances_incrementally_and_preserves_live_objects ... ok
+test pause_stats_ring_buffer_remains_bounded_over_many_samples ... ok
+test incremental_cycles_never_spawn_marker_worker_until_concurrent_cycle ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

@@ -1522,6 +1522,50 @@ unsafe impl Trace for JsCell {
     // Every edge above is owned directly by the cell, its `Vec`s, or its boxes. None sits in a
     // `Cell`, `RefCell`, or lock, so replacing one takes `&mut JsCell` from the collector.
     const BARRIERED_EDGES: bool = true;
+
+    fn external_bytes(&self) -> usize {
+        let mut bytes = self.text.capacity().saturating_add(self.name.capacity());
+        if self.kind == KIND_STRING
+            && self.props.is_empty()
+            && self.elements.is_none()
+            && self.env_bindings.is_none()
+            && self.extra.is_none()
+        {
+            return bytes;
+        }
+        bytes = bytes.saturating_add(self.props.capacity().saturating_mul(size_of::<Prop>()));
+        if let Some(elements) = &self.elements {
+            bytes = bytes
+                .saturating_add(
+                    elements
+                        .dense
+                        .capacity()
+                        .saturating_mul(size_of::<Option<Element>>()),
+                )
+                .saturating_add(elements.sparse.len().saturating_mul(64));
+        }
+        if let Some(env_bindings) = &self.env_bindings {
+            bytes = bytes.saturating_add(
+                env_bindings
+                    .list
+                    .capacity()
+                    .saturating_mul(size_of::<Binding>()),
+            );
+        }
+        if let Some(extra) = &self.extra {
+            bytes = bytes
+                .saturating_add(extra.flags.capacity())
+                .saturating_add(extra.code_units.capacity().saturating_mul(size_of::<u16>()))
+                .saturating_add(
+                    extra
+                        .entries
+                        .capacity()
+                        .saturating_mul(size_of::<MapEntry>()),
+                )
+                .saturating_add(extra.keys.capacity().saturating_mul(size_of::<String>()));
+        }
+        bytes
+    }
 }
 
 impl SnapshotCodec for JsCell {

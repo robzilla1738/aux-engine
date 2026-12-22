@@ -176,6 +176,7 @@ impl GcHeap {
         let elapsed = stw_start.elapsed();
         self.pause_stats.record(elapsed);
         self.minor_collections = self.minor_collections.saturating_add(1);
+        self.update_nursery_external_trigger();
         drop(pause_guard);
         if let Some(payload) = destructor_panic {
             resume_unwind(payload);

@@ -165,8 +165,9 @@ export function checkResult(options: CliOptions): CheckResult {
 
 function printSummary(dashboard: ScoreboardDashboard): void {
   const counts = dashboard.summary.gateCounts;
+  const pendingSuffix = counts.pending > 0 ? ` pending=${counts.pending}` : "";
   console.log(
-    `scoreboard: tip=${dashboard.engineTipSha} receipts=${dashboard.summary.receiptCount} gates=${counts.pass}/${counts.fail}/${counts.pending}/${counts.unmeasured} (pass/fail/pending/unmeasured) regressions=${dashboard.summary.regressionCount} failures=${dashboard.summary.failureCount} parseErrors=${dashboard.summary.parseErrorCount}`,
+    `scoreboard: tip=${dashboard.engineTipSha} receipts=${dashboard.summary.receiptCount} gates=${counts.pass}/${counts.fail}/${counts.unrun}/${counts.stale}/${counts.inconclusive}/${counts.unmeasured} (pass/fail/unrun/stale/inconclusive/unmeasured)${pendingSuffix} regressions=${dashboard.summary.regressionCount} failures=${dashboard.summary.failureCount} parseErrors=${dashboard.summary.parseErrorCount}`,
   );
 }
 

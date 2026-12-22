@@ -3,8 +3,10 @@
 /// Validates a Seatbelt profile text against baseline hardening rules.
 ///
 /// Requires `(version 1)` and `(deny default)`, forbids `(allow ipc-posix-shm...)`,
-/// and requires every `(allow mach-lookup ...)` rule to filter strictly by one or
-/// more exact `(global-name "...")` literals with no wildcards, prefixes, or regexes.
+/// forbids unfiltered `file-read*`/`file-write*`/`network-inbound`/`network-bind`/
+/// `process-exec`/`process-fork`, and requires every `(allow mach-lookup ...)` rule
+/// to filter strictly by exact `(global-name "...")` literals with no wildcards,
+/// prefixes, or regexes.
 ///
 /// # Errors
 /// Returns a diagnostic describing the first violated rule.
@@ -21,6 +23,18 @@ pub(crate) fn validate_seatbelt_profile(name: &str, content: &str) -> Result<(),
         return Err(format!(
             "{name}: `(allow ipc-posix-shm...)` is forbidden; pass descriptors instead"
         ));
+    }
+    for forbidden in [
+        "(allow network-inbound",
+        "(allow network-bind",
+        "(allow process-exec",
+        "(allow process-fork",
+        "(allow file-read*)",
+        "(allow file-write*)",
+    ] {
+        if code.contains(forbidden) {
+            return Err(format!("{name}: forbidden broad rule `{forbidden}`"));
+        }
     }
 
     let mut rest = code.as_str();
@@ -41,6 +55,67 @@ pub(crate) fn validate_seatbelt_profile(name: &str, content: &str) -> Result<(),
     }
 
     Ok(())
+}
+
+/// Counts top-level `(allow ...)` rules in a Seatbelt profile after stripping comments.
+#[allow(dead_code)] // Called from `macos`, not `build.rs`.
+pub(crate) fn count_allow_rules(content: &str) -> usize {
+    let code = strip_comments_and_collapse_ws(content);
+    let mut count = 0_usize;
+    let mut cursor = code.as_str();
+    while let Some(idx) = cursor.find('(') {
+        let rest = &cursor[idx..];
+        let Some(form) = extract_balanced_form(rest) else {
+            break;
+        };
+        if form.starts_with("(allow ") {
+            count += 1;
+        }
+        cursor = &rest[form.len()..];
+    }
+    count
+}
+
+/// Appends a strictly validated read/write `(subpath "...")` rule to a Seatbelt profile.
+///
+/// Rejects relative paths, `..` traversal, NULs, quotes, backslashes, parentheses,
+/// wildcards, semicolons, and newlines so untrusted values cannot inject rules.
+#[allow(dead_code)] // Called from `macos`, not `build.rs`.
+pub(crate) fn render_scoped_profile(
+    base: &str,
+    allowed_rw_dir: Option<&std::path::Path>,
+) -> Result<String, String> {
+    let Some(dir) = allowed_rw_dir else {
+        return Ok(base.to_owned());
+    };
+    let text = dir
+        .to_str()
+        .ok_or_else(|| "scoped directory must be valid UTF-8".to_owned())?;
+    if text.is_empty() || !dir.is_absolute() {
+        return Err("scoped directory must be a non-empty absolute path".to_owned());
+    }
+    if dir
+        .components()
+        .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return Err("scoped directory must not contain `..`".to_owned());
+    }
+    if text
+        .chars()
+        .any(|ch| matches!(ch, '\0' | '"' | '\\' | '(' | ')' | '*' | ';' | '\r' | '\n'))
+    {
+        return Err("scoped directory contains disallowed Seatbelt syntax characters".to_owned());
+    }
+    let trimmed = text.trim_end_matches('/');
+    let clean = if trimmed.is_empty() {
+        return Err("scoped directory cannot be filesystem root `/`".to_owned());
+    } else {
+        trimmed
+    };
+    Ok(format!(
+        "{}\n(allow file-read* file-write* (subpath \"{clean}\"))\n",
+        base.trim_end()
+    ))
 }
 
 /// Strips `;` line comments and normalizes whitespace outside double-quoted

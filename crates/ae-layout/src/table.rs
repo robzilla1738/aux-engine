@@ -99,6 +99,7 @@ pub(crate) fn inline_intrinsic(
     fonts: &FontSet,
     inherited: &Inherited,
 ) -> Result<(f64, f64), LayoutError> {
+    LayoutError::check_stack()?;
     let extra = style.border.horizontal()
         + used::padding_px(
             &style.padding.left,
@@ -291,6 +292,7 @@ pub(crate) fn layout(
     env: &BoxEnv<'_>,
     state: &mut FlowState,
 ) -> Result<(), LayoutError> {
+    LayoutError::check_stack()?;
     let model = border_mode(element.style)?;
     let (gap_x, gap_y) = match model {
         // CSS 2.2 §17.6.1: `border-spacing` applies to separated borders only.

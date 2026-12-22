@@ -1,7 +1,7 @@
 //! Length-framed Unix domain socket IPC channels carrying `ae-ipc-schema` messages.
 //!
-//! Tier 1 crate: permits a single audited `unsafe` block to adopt the validated
-//! inherited file descriptor passed by `ae-sandbox`.
+//! Tier 1 crate: permits minimal audited `unsafe` blocks to adopt descriptors
+//! passed by `ae-sandbox` or `recvmsg`, and POSIX shared-memory FFI in `shm`.
 //!
 //! Every wait is bounded and no read is ever destructive on a deadline. A
 //! [`Wire`] accumulates bytes until a whole frame is present, so

@@ -1,6 +1,8 @@
-; Deny-by-default Seatbelt profile for the storage child role.
-; Currently permits sysctl-read only until the storage child process is wired
-; and its exact partition scope is traced.
+; Deny-by-default Seatbelt profile for the storage child role (roadmap §4.6).
+; Permits sysctl-read only by default (fail-closed with zero filesystem access).
+; A validated partition/profile directory rule is appended at runtime only when
+; explicitly supplied via SandboxScope. Network, process exec/fork, POSIX shared
+; memory, and Mach service lookup stay denied.
 (version 1)
 (deny default)
 (allow sysctl-read)

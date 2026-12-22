@@ -34,8 +34,11 @@ use crate::cache::{
     CacheDecision, CacheEntry, HttpCache, PartialCacheView, freshness_lifetime,
     is_partial_storable, is_storable, now_unix, partial_response_store_allowed,
 };
-use crate::cookies::{CookieRequest, CookieStore, parse_set_cookie};
-use crate::h2::{H2Connection, H2Event, H2Role, request_headers};
+use crate::cookies::CookieStore;
+use crate::h2::{
+    CLIENT_INITIAL_CONN_WINDOW, CLIENT_INITIAL_STREAM_WINDOW, H2Connection, H2Event,
+    request_headers,
+};
 use crate::headers::{HeaderName, Headers};
 use crate::hpack::HpackField;
 use crate::partition::{ConnectionKey, NetworkPartitionKey};
@@ -73,8 +76,8 @@ const DOCUMENT_ACCEPT_LANGUAGE: &str = "en-US,en;q=0.9";
 /// transparently by [`ae_codec`].
 const DEFAULT_ACCEPT_ENCODING: &str = "gzip, deflate, br";
 
-/// Hard cap on decompressed HTTP response payload bytes.
-const MAX_DECODED_BODY_BYTES: usize = 64 * 1024 * 1024;
+/// Hard cap on decompressed HTTP response payload bytes (256 MiB).
+const MAX_DECODED_BODY_BYTES: usize = 256 * 1024 * 1024;
 
 /// Whether `method` names a document-like retrieval (`GET` or `HEAD`).
 ///
@@ -89,10 +92,13 @@ fn is_document_like(method: &str) -> bool {
 /// An explicit [`FetchRequest::headers`] entry always wins: the default for a
 /// field is withheld when the request already carries it, so exactly one value
 /// reaches the wire.
-fn negotiation_defaults(request: &FetchRequest) -> Vec<(&'static str, &'static str)> {
-    let document_like = is_document_like(&request.method);
+pub(crate) fn negotiation_defaults(
+    method: &str,
+    headers: &Headers,
+) -> Vec<(&'static str, &'static str)> {
+    let document_like = is_document_like(method);
     let mut defaults = Vec::new();
-    if !request.headers.contains("accept") {
+    if !headers.contains("accept") {
         let accept = if document_like {
             DOCUMENT_ACCEPT
         } else {
@@ -100,57 +106,66 @@ fn negotiation_defaults(request: &FetchRequest) -> Vec<(&'static str, &'static s
         };
         defaults.push(("accept", accept));
     }
-    if document_like && !request.headers.contains("accept-language") {
+    if document_like && !headers.contains("accept-language") {
         defaults.push(("accept-language", DOCUMENT_ACCEPT_LANGUAGE));
     }
-    if !request.headers.contains("accept-encoding") {
+    if !headers.contains("accept-encoding") {
         // Byte ranges are defined over the selected representation data,
         // including any content coding (RFC 9110 §14.1.2). When the caller
         // asks for a byte range, advertise identity by default so the offsets
         // refer to the bytes this client decodes and stores; an explicit
         // Accept-Encoding from the caller still wins.
-        let accept_encoding =
-            if request.method.eq_ignore_ascii_case("GET") && request.headers.contains("range") {
-                "identity"
-            } else {
-                DEFAULT_ACCEPT_ENCODING
-            };
+        let accept_encoding = if method.eq_ignore_ascii_case("GET") && headers.contains("range") {
+            "identity"
+        } else {
+            DEFAULT_ACCEPT_ENCODING
+        };
         defaults.push(("accept-encoding", accept_encoding));
     }
     defaults
 }
 
-fn decode_content_encoding(method: &str, response: &mut FetchResponse) -> Result<(), ClientError> {
-    let codings: Vec<String> = response
-        .headers
+pub(crate) fn content_codings(headers: &Headers) -> Vec<String> {
+    headers
         .get_all("content-encoding")
         .into_iter()
         .filter_map(crate::headers::HeaderValue::as_str)
         .flat_map(|v| v.split(','))
         .map(|token| token.trim().to_ascii_lowercase())
         .filter(|token| !token.is_empty() && token != "identity")
-        .collect();
+        .collect()
+}
+
+pub(crate) fn decode_body_codings(
+    codings: &[String],
+    mut decoded: Vec<u8>,
+) -> Result<Vec<u8>, ClientError> {
+    for coding in codings.iter().rev() {
+        decoded = match coding.as_str() {
+            "gzip" | "x-gzip" => ae_codec::inflate_gzip(&decoded, MAX_DECODED_BODY_BYTES)
+                .map_err(|e| ClientError::ContentDecoding(format!("gzip decode: {e}")))?,
+            "deflate" => ae_codec::inflate_http_deflate(&decoded, MAX_DECODED_BODY_BYTES)
+                .map_err(|e| ClientError::ContentDecoding(format!("deflate decode: {e}")))?,
+            "br" => ae_codec::decompress_brotli(&decoded, MAX_DECODED_BODY_BYTES)
+                .map_err(|e| ClientError::ContentDecoding(format!("brotli decode: {e}")))?,
+            other => {
+                return Err(ClientError::ContentDecoding(format!(
+                    "unsupported content-encoding {other}"
+                )));
+            }
+        };
+    }
+    Ok(decoded)
+}
+
+fn decode_content_encoding(method: &str, response: &mut FetchResponse) -> Result<(), ClientError> {
+    let codings = content_codings(&response.headers);
     if codings.is_empty() {
         return Ok(());
     }
     if !method.eq_ignore_ascii_case("HEAD") && !response.body.is_empty() {
-        let mut decoded = std::mem::take(&mut response.body);
-        for coding in codings.iter().rev() {
-            decoded = match coding.as_str() {
-                "gzip" | "x-gzip" => ae_codec::inflate_gzip(&decoded, MAX_DECODED_BODY_BYTES)
-                    .map_err(|e| ClientError::ContentDecoding(format!("gzip decode: {e}")))?,
-                "deflate" => ae_codec::inflate_http_deflate(&decoded, MAX_DECODED_BODY_BYTES)
-                    .map_err(|e| ClientError::ContentDecoding(format!("deflate decode: {e}")))?,
-                "br" => ae_codec::decompress_brotli(&decoded, MAX_DECODED_BODY_BYTES)
-                    .map_err(|e| ClientError::ContentDecoding(format!("brotli decode: {e}")))?,
-                other => {
-                    return Err(ClientError::ContentDecoding(format!(
-                        "unsupported content-encoding {other}"
-                    )));
-                }
-            };
-        }
-        response.body = decoded;
+        let raw = std::mem::take(&mut response.body);
+        response.body = decode_body_codings(&codings, raw)?;
     }
     if let Ok(ce) = crate::headers::HeaderName::new("content-encoding") {
         response.headers.remove(&ce);
@@ -719,23 +734,15 @@ impl FetchRequest {
     }
 }
 
-/// Computes RFC 6265bis §5.2 same-site state from the request's client origin,
-/// top-level site, frame site, and ancestor frame chain. Missing or opaque
-/// context defaults to cross-site.
+/// Computes RFC 6265bis §5.2 same-site state via the single `NetworkService`
+/// cookie implementation.
 fn is_same_site_for_cookies(request: &FetchRequest, target: &Url) -> bool {
-    let Some(target_site) = target.as_site_key() else {
-        return false;
-    };
-    let Some(client_site) = request.client_origin.as_ref().and_then(Origin::to_site_key) else {
-        return false;
-    };
-    target_site == request.partition.top_level_site
-        && target_site == request.partition.frame_site
-        && target_site == client_site
-        && request
-            .ancestor_frame_sites
-            .iter()
-            .all(|site| *site == target_site)
+    crate::service::is_same_site_for_cookies(
+        &request.partition,
+        request.client_origin.as_ref(),
+        &request.ancestor_frame_sites,
+        target,
+    )
 }
 
 /// A client response.
@@ -923,7 +930,7 @@ pub struct HttpClient {
 /// of reloading trust roots for each document/worker client.
 static SHARED_TLS_CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
 
-fn shared_tls_config() -> Result<Arc<rustls::ClientConfig>, ClientError> {
+pub(crate) fn shared_tls_config() -> Result<Arc<rustls::ClientConfig>, ClientError> {
     if let Some(config) = SHARED_TLS_CONFIG.get() {
         return Ok(Arc::clone(config));
     }
@@ -1763,34 +1770,20 @@ impl HttpClient {
         secure: bool,
         same_site_for_cookies: bool,
     ) -> Option<String> {
-        if !request.include_credentials {
-            return None;
-        }
-        let partition_key = format!(
-            "{}://{}",
-            request.partition.top_level_site.scheme(),
-            request.partition.top_level_site.host()
-        );
-        let ctx = CookieRequest {
-            host,
-            path: target.split('?').next().unwrap_or("/"),
-            secure_scheme: secure,
-            same_site_for_cookies,
-            is_top_level_navigation: request.is_top_level_navigation,
-            safe_method: matches!(
-                request.method.as_str(),
-                "GET" | "HEAD" | "OPTIONS" | "TRACE"
-            ),
-            partition: Some(&partition_key),
-            has_storage_access: false,
-            now_unix: now_unix(),
-        };
-        let cookies = self.cookies.cookies_for(&ctx);
-        if cookies.is_empty() {
-            None
-        } else {
-            Some(CookieStore::cookie_header(&cookies))
-        }
+        crate::service::select_cookie_header(
+            &self.cookies,
+            &request.partition,
+            &crate::service::CookieSelection {
+                include_credentials: request.include_credentials,
+                is_top_level_navigation: request.is_top_level_navigation,
+                method: &request.method,
+                host,
+                target,
+                secure,
+                same_site_for_cookies,
+                now_unix: now_unix(),
+            },
+        )
     }
 
     fn process_response_cookies(
@@ -1801,29 +1794,16 @@ impl HttpClient {
         secure: bool,
         headers: &Headers,
     ) {
-        if !request.include_credentials {
-            return;
-        }
-        let now = now_unix();
-        let partition_key = format!(
-            "{}://{}",
-            request.partition.top_level_site.scheme(),
-            request.partition.top_level_site.host()
+        crate::service::store_response_cookies(
+            &mut self.cookies,
+            &request.partition,
+            request.include_credentials,
+            host,
+            target,
+            secure,
+            headers,
+            now_unix(),
         );
-        for value in headers.get_all("set-cookie") {
-            if let Some(text) = value.as_str()
-                && let Ok(cookie) = parse_set_cookie(
-                    text,
-                    host,
-                    target.split('?').next().unwrap_or("/"),
-                    secure,
-                    now,
-                )
-            {
-                self.cookies
-                    .store(cookie, Some(partition_key.clone()), now, secure);
-            }
-        }
     }
 
     /// Performs one round trip, pooling-aware. Returns (response, protocol, connection-to-repool).
@@ -1911,7 +1891,10 @@ impl HttpClient {
             }
             let outcome = match protocol {
                 NegotiatedProtocol::Http2 => {
-                    let connection = Box::new(H2Connection::new(H2Role::Client));
+                    let connection = Box::new(H2Connection::with_client_windows(
+                        CLIENT_INITIAL_STREAM_WINDOW,
+                        CLIENT_INITIAL_CONN_WINDOW,
+                    ));
                     self.h2_round_trip_checked(
                         transport,
                         connection,
@@ -2154,7 +2137,7 @@ impl HttpClient {
         // includes a non-default port.
         drop(headers.append_str("host", authority));
         drop(headers.append_str("user-agent", &self.user_agent.ua_string));
-        for (name, value) in negotiation_defaults(request) {
+        for (name, value) in negotiation_defaults(&request.method, &request.headers) {
             drop(headers.append_str(name, value));
         }
         drop(headers.append_str("connection", "keep-alive"));
@@ -2389,7 +2372,7 @@ impl HttpClient {
             b"user-agent".to_vec(),
             self.user_agent.ua_string.as_bytes().to_vec(),
         ));
-        for (name, value) in negotiation_defaults(request) {
+        for (name, value) in negotiation_defaults(&request.method, &request.headers) {
             fields.push(HpackField::new(
                 name.as_bytes().to_vec(),
                 value.as_bytes().to_vec(),
@@ -2421,14 +2404,17 @@ impl HttpClient {
                 ));
             }
         }
-        let end_stream = request.body.is_empty();
+        let mut upload_offset = 0usize;
+        let mut upload_done = request.body.is_empty();
         let stream_id = connection
-            .start_stream(fields, end_stream)
+            .start_stream(fields, upload_done)
             .map_err(|e| (ClientError::Http2(e), RetryEligibility::None))?;
-        if !end_stream {
-            connection
-                .send_data(stream_id, &request.body, true)
+        if !upload_done {
+            let sent = connection
+                .send_data_partial(stream_id, &request.body[upload_offset..], true)
                 .map_err(|e| (ClientError::Http2(e), RetryEligibility::None))?;
+            upload_offset += sent;
+            upload_done = upload_offset >= request.body.len();
         }
         let pending = connection.take_output();
         let (read_budget, write_budget) =
@@ -2451,7 +2437,8 @@ impl HttpClient {
         let mut headers = Headers::new();
         let mut body = Vec::new();
         let mut goaway = false;
-        let mut buf = [0u8; 16_384];
+        let mut unacked_consumed = 0u32;
+        let mut buf = vec![0u8; 65_536];
         loop {
             let (read_budget, write_budget) =
                 stage_budgets(self.timeouts, deadline).map_err(|e| (e, RetryEligibility::None))?;
@@ -2475,9 +2462,6 @@ impl HttpClient {
             let events = connection
                 .receive(&buf[..n])
                 .map_err(|e| (ClientError::Http2(e), RetryEligibility::None))?;
-            // Honestly release flow-control credit for consumed bytes (RFC 9113
-            // §6.9): the body is moved into application-owned memory here, so the
-            // connection's buffered credit can return to the peer.
             let consumed: u32 = events
                 .iter()
                 .map(|event| match event {
@@ -2485,11 +2469,7 @@ impl HttpClient {
                     _ => 0,
                 })
                 .sum();
-            if consumed > 0 {
-                connection
-                    .release_incoming_data(stream_id, consumed)
-                    .map_err(|e| (ClientError::Http2(e), RetryEligibility::None))?;
-            }
+            unacked_consumed = unacked_consumed.saturating_add(consumed);
             let done = match Self::process_h2_response_events(
                 &events,
                 stream_id,
@@ -2504,10 +2484,52 @@ impl HttpClient {
                     return Err((err, eligibility));
                 }
             };
+            // Honestly release flow-control credit for consumed bytes (RFC 9113
+            // §6.9), batching WINDOW_UPDATE frames to roughly a quarter window
+            // (and always flushing on completion so pooled connections never leak).
+            let release_threshold = u32::try_from(
+                (connection
+                    .local_stream_window_target(stream_id)
+                    .unwrap_or(65_535)
+                    / 4)
+                .clamp(16_384, 4 * 1024 * 1024),
+            )
+            .unwrap_or(16_384);
+            if unacked_consumed > 0 && ((done && !goaway) || unacked_consumed >= release_threshold)
+            {
+                connection
+                    .release_incoming_data(stream_id, unacked_consumed)
+                    .map_err(|e| (ClientError::Http2(e), RetryEligibility::None))?;
+                unacked_consumed = 0;
+            }
+            // Wait for peer WINDOW_UPDATE / SETTINGS_INITIAL_WINDOW_SIZE frames
+            // before sending the next slice of an upload body.
+            if !upload_done && !done {
+                let sent = connection
+                    .send_data_partial(stream_id, &request.body[upload_offset..], true)
+                    .map_err(|e| (ClientError::Http2(e), RetryEligibility::None))?;
+                upload_offset += sent;
+                upload_done = upload_offset >= request.body.len();
+            }
             let out = connection.take_output();
             if !out.is_empty() && (!done || !goaway) {
-                let _ = transport.write_all(&out);
-                let _ = transport.flush();
+                if !upload_done || !done {
+                    transport.write_all(&out).map_err(|e| {
+                        (
+                            io_to_client(&e, TimeoutStage::Write, deadline),
+                            io_retry_eligibility(&e),
+                        )
+                    })?;
+                    transport.flush().map_err(|e| {
+                        (
+                            io_to_client(&e, TimeoutStage::Write, deadline),
+                            io_retry_eligibility(&e),
+                        )
+                    })?;
+                } else {
+                    let _ = transport.write_all(&out);
+                    let _ = transport.flush();
+                }
             }
             if done {
                 let reusable = if goaway {
@@ -2821,7 +2843,13 @@ mod tests {
         );
 
         // Even if a cookie already exists in the jar, include_credentials=false must not send it.
-        let pre = parse_set_cookie("pre=yes; Path=/", "127.0.0.1", "/", false, now_unix())?;
+        let pre = crate::cookies::parse_set_cookie(
+            "pre=yes; Path=/",
+            "127.0.0.1",
+            "/",
+            false,
+            now_unix(),
+        )?;
         client.cookies.store(pre, None, now_unix(), false);
         let mut req2 = FetchRequest::get(&url, p);
         req2.include_credentials = false;
@@ -4241,6 +4269,249 @@ mod fetch_client_tests {
         Ok(())
     }
 
+    #[derive(Debug)]
+    struct LocalPinnedVerifier {
+        expected: Vec<u8>,
+        schemes: Vec<rustls::SignatureScheme>,
+    }
+
+    impl rustls::client::danger::ServerCertVerifier for LocalPinnedVerifier {
+        fn verify_server_cert(
+            &self,
+            end_entity: &rustls::pki_types::CertificateDer<'_>,
+            _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+            _server_name: &rustls::pki_types::ServerName<'_>,
+            _ocsp: &[u8],
+            _now: rustls::pki_types::UnixTime,
+        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+            if end_entity.as_ref() == self.expected.as_slice() {
+                Ok(rustls::client::danger::ServerCertVerified::assertion())
+            } else {
+                Err(rustls::Error::InvalidCertificate(
+                    rustls::CertificateError::UnknownIssuer,
+                ))
+            }
+        }
+        fn verify_tls12_signature(
+            &self,
+            _m: &[u8],
+            _c: &rustls::pki_types::CertificateDer<'_>,
+            _d: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+        fn verify_tls13_signature(
+            &self,
+            _m: &[u8],
+            _c: &rustls::pki_types::CertificateDer<'_>,
+            _d: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            self.schemes.clone()
+        }
+    }
+
+    fn h2_test_configs() -> TestResult<(
+        std::sync::Arc<rustls::ServerConfig>,
+        std::sync::Arc<rustls::ClientConfig>,
+    )> {
+        use std::sync::Arc;
+        let cert_bytes =
+            crate::test_tls_fixture::pem_block_bytes(crate::test_tls_fixture::TEST_CERT_PEM);
+        let key_bytes =
+            crate::test_tls_fixture::pem_block_bytes(crate::test_tls_fixture::TEST_KEY_PEM);
+        let cert = rustls::pki_types::CertificateDer::from(cert_bytes.clone());
+        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(key_bytes),
+        );
+        let mut server_cfg = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)?;
+        server_cfg.alpn_protocols = vec![crate::tls::ALPN_H2.to_vec()];
+        let schemes = rustls::crypto::aws_lc_rs::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes();
+        let mut client_cfg = rustls::ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(LocalPinnedVerifier {
+                expected: cert_bytes,
+                schemes,
+            }))
+            .with_no_client_auth();
+        client_cfg.alpn_protocols = vec![crate::tls::ALPN_H2.to_vec()];
+        Ok((Arc::new(server_cfg), Arc::new(client_cfg)))
+    }
+
+    fn run_h2_upload_with_65535_window(body_len: usize) -> TestResult<()> {
+        use crate::client::{NegotiatedProtocol, Timeouts};
+        use crate::hpack::HpackField;
+        use std::io::{Read, Write};
+        let (server_cfg, client_cfg) = h2_test_configs()?;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let server = std::thread::spawn(move || -> TestResult<usize> {
+            let (stream, _) = listener.accept()?;
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+            let conn = rustls::ServerConnection::new(server_cfg)?;
+            let mut tls = rustls::StreamOwned::new(conn, stream);
+            while tls.conn.is_handshaking() {
+                tls.conn.complete_io(&mut tls.sock)?;
+            }
+            // Enforce the RFC 9113 default 65,535-byte window strictly on both
+            // connection and stream levels so the client must wait for WINDOW_UPDATE.
+            let mut decoder =
+                crate::h2::H2FrameDecoder::new(crate::h2::MAX_FRAME_SIZE_DEFAULT as usize);
+            let mut hpack_dec = crate::hpack::HpackDecoder::default();
+            let mut hpack_enc = crate::hpack::HpackEncoder::new(4096);
+            // Send empty SETTINGS (leaves INITIAL_WINDOW_SIZE at 65,535).
+            let settings = crate::h2::H2Frame::new(crate::h2::FRAME_SETTINGS, 0, 0, Vec::new())?;
+            tls.write_all(&settings.serialize())?;
+            tls.flush()?;
+
+            let mut preface_left = crate::h2::CLIENT_PREFACE.len();
+            let mut buf = vec![0u8; 65_536];
+            let mut conn_win: i64 = 65_535;
+            let mut stream_win: i64 = 65_535;
+            let mut received = 0usize;
+            let mut req_stream = 0u32;
+            let mut done = false;
+            while !done {
+                let n = tls.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                let mut slice = &buf[..n];
+                if preface_left > 0 {
+                    let take = preface_left.min(slice.len());
+                    preface_left -= take;
+                    slice = &slice[take..];
+                }
+                let frames = decoder.push(slice)?;
+                let mut out = Vec::new();
+                for frame in frames {
+                    match frame.frame_type {
+                        crate::h2::FRAME_SETTINGS if frame.flags & 1 == 0 => {
+                            let ack = crate::h2::H2Frame::new(
+                                crate::h2::FRAME_SETTINGS,
+                                1,
+                                0,
+                                Vec::new(),
+                            )?;
+                            out.extend(ack.serialize());
+                        }
+                        crate::h2::FRAME_HEADERS => {
+                            req_stream = frame.stream_id;
+                            let _ = hpack_dec.decode(&frame.payload)?;
+                            if frame.flags & 1 != 0 {
+                                done = true;
+                            }
+                        }
+                        crate::h2::FRAME_DATA => {
+                            let wire_len = i64::try_from(frame.payload.len())?;
+                            conn_win -= wire_len;
+                            stream_win -= wire_len;
+                            if conn_win < 0 || stream_win < 0 {
+                                return Err(std::io::Error::other(format!(
+                                    "client exceeded 65535 window: conn={conn_win} stream={stream_win}"
+                                ))
+                                .into());
+                            }
+                            for &byte in &frame.payload {
+                                let expected = u8::try_from((received.wrapping_mul(31)) & 0xFF)
+                                    .unwrap_or_default();
+                                if byte != expected {
+                                    return Err(std::io::Error::other(format!(
+                                        "payload mismatch at byte {received}: got {byte}, expected {expected}"
+                                    ))
+                                    .into());
+                                }
+                                received += 1;
+                            }
+                            if frame.flags & 1 != 0 {
+                                done = true;
+                            } else if wire_len > 0 {
+                                let inc = u32::try_from(wire_len)?;
+                                conn_win += wire_len;
+                                stream_win += wire_len;
+                                let wu0 = crate::h2::H2Frame::new(
+                                    crate::h2::FRAME_WINDOW_UPDATE,
+                                    0,
+                                    0,
+                                    inc.to_be_bytes().to_vec(),
+                                )?;
+                                let wus = crate::h2::H2Frame::new(
+                                    crate::h2::FRAME_WINDOW_UPDATE,
+                                    0,
+                                    frame.stream_id,
+                                    inc.to_be_bytes().to_vec(),
+                                )?;
+                                out.extend(wu0.serialize());
+                                out.extend(wus.serialize());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if !out.is_empty() {
+                    tls.write_all(&out)?;
+                    tls.flush()?;
+                }
+            }
+            let resp_body = received.to_string().into_bytes();
+            let resp_hdrs = vec![
+                HpackField::new(b":status".to_vec(), b"200".to_vec()),
+                HpackField::new(
+                    b"content-length".to_vec(),
+                    resp_body.len().to_string().into_bytes(),
+                ),
+            ];
+            let hdr_frame = crate::h2::H2Frame::new(
+                crate::h2::FRAME_HEADERS,
+                0x4,
+                req_stream,
+                hpack_enc.encode(&resp_hdrs),
+            )?;
+            let data_frame =
+                crate::h2::H2Frame::new(crate::h2::FRAME_DATA, 0x1, req_stream, resp_body)?;
+            tls.write_all(&hdr_frame.serialize())?;
+            tls.write_all(&data_frame.serialize())?;
+            tls.flush()?;
+            tls.conn.send_close_notify();
+            let _ = tls.flush();
+            Ok(received)
+        });
+
+        let mut http = HttpClient::with_tls_config(
+            UserAgent::chromium_compatible(Platform::Linux, 131),
+            client_cfg,
+        );
+        http.timeouts = Timeouts {
+            connect: Duration::from_secs(10),
+            read: Duration::from_secs(30),
+            write: Duration::from_secs(30),
+            total: Some(Duration::from_secs(60)),
+        };
+        let url = format!("https://{addr}/upload");
+        let payload: Vec<u8> = (0..body_len)
+            .map(|i| u8::try_from((i.wrapping_mul(31)) & 0xFF).unwrap_or_default())
+            .collect();
+        let mut request = FetchRequest::get(&url, partition()?);
+        request.method = "POST".to_owned();
+        request.body = payload;
+        let response = http.fetch(&request)?;
+        let got = server
+            .join()
+            .map_err(|_| std::io::Error::other("server panicked"))??;
+        assert_eq!(got, body_len);
+        assert_eq!(response.protocol, NegotiatedProtocol::Http2);
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, body_len.to_string().as_bytes());
+        Ok(())
+    }
+
     #[test]
     fn cross_site_redirect_bounce_withholds_same_site_cookies() -> TestResult<()> {
         use crate::cache::now_unix;
@@ -4320,6 +4591,125 @@ mod fetch_client_tests {
             final_cookie.is_none(),
             "cross-site redirect bounce must withhold SameSite cookies, got {final_cookie:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn h2_upload_1_mib_waits_for_window_updates() -> TestResult<()> {
+        run_h2_upload_with_65535_window(1024 * 1024)
+    }
+
+    #[test]
+    fn h2_upload_100_mib_waits_for_window_updates() -> TestResult<()> {
+        run_h2_upload_with_65535_window(100 * 1024 * 1024)
+    }
+
+    #[test]
+    fn h2_download_100_mib_succeeds() -> TestResult<()> {
+        use crate::client::{NegotiatedProtocol, Timeouts};
+        use crate::h2::{H2Connection, H2Event, H2Role};
+        use crate::hpack::HpackField;
+        use std::io::{Read, Write};
+        const TOTAL: usize = 100 * 1024 * 1024;
+        let (server_cfg, client_cfg) = h2_test_configs()?;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || -> TestResult<()> {
+            let (stream, _) = listener.accept()?;
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+            let conn = rustls::ServerConnection::new(server_cfg)?;
+            let mut tls = rustls::StreamOwned::new(conn, stream);
+            while tls.conn.is_handshaking() {
+                tls.conn.complete_io(&mut tls.sock)?;
+            }
+            let mut h2 = H2Connection::new(H2Role::Server);
+            tls.write_all(&h2.take_output())?;
+            tls.flush()?;
+
+            let mut buf = vec![0u8; 65_536];
+            let mut stream_id = None;
+            let mut sent = 0usize;
+            let chunk = vec![0x5Au8; 16_384];
+            loop {
+                if let Some(sid) = stream_id {
+                    while sent < TOTAL {
+                        let remaining = TOTAL - sent;
+                        let piece = remaining.min(chunk.len());
+                        let is_end = piece == remaining;
+                        if h2.send_data(sid, &chunk[..piece], is_end).is_err() {
+                            break;
+                        }
+                        sent += piece;
+                    }
+                    let out = h2.take_output();
+                    if !out.is_empty() {
+                        tls.write_all(&out)?;
+                        tls.flush()?;
+                    }
+                    if sent == TOTAL {
+                        break;
+                    }
+                }
+                let n = tls.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                for event in h2.receive(&buf[..n])? {
+                    if let H2Event::Headers { stream_id: sid, .. } = event {
+                        stream_id = Some(sid);
+                        h2.send_headers(
+                            sid,
+                            vec![
+                                HpackField::new(b":status".to_vec(), b"200".to_vec()),
+                                HpackField::new(
+                                    b"content-length".to_vec(),
+                                    TOTAL.to_string().into_bytes(),
+                                ),
+                            ],
+                            false,
+                            false,
+                        )?;
+                    }
+                }
+                let out = h2.take_output();
+                if !out.is_empty() {
+                    tls.write_all(&out)?;
+                    tls.flush()?;
+                }
+            }
+            // Wait until the client finishes reading before closing so unread
+            // trailing WINDOW_UPDATE frames cannot trigger a TCP RST.
+            let _ = done_rx.recv_timeout(Duration::from_secs(30));
+            tls.conn.send_close_notify();
+            let _ = tls.flush();
+            Ok(())
+        });
+
+        let mut http = HttpClient::with_tls_config(
+            UserAgent::chromium_compatible(Platform::Linux, 131),
+            client_cfg,
+        );
+        http.timeouts = Timeouts {
+            connect: Duration::from_secs(10),
+            read: Duration::from_secs(30),
+            write: Duration::from_secs(30),
+            total: Some(Duration::from_secs(60)),
+        };
+        let response = http.fetch(&FetchRequest::get(
+            &format!("https://{addr}/big"),
+            partition()?,
+        ));
+        let _ = done_tx.send(());
+        server
+            .join()
+            .map_err(|_| std::io::Error::other("server panicked"))??;
+        let response = response?;
+        assert_eq!(response.protocol, NegotiatedProtocol::Http2);
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body.len(), TOTAL);
+        assert!(response.body.iter().all(|&b| b == 0x5A));
         Ok(())
     }
 }

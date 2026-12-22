@@ -151,6 +151,24 @@ export function isBaselineEvidencePath(path: string): boolean {
   );
 }
 
+export function isAncestorCleanForPaths(
+  repoRoot: string,
+  engineSha: string,
+  tipSha: string,
+  inputPaths: string[],
+): boolean {
+  if (repoRoot.length === 0 || inputPaths.length === 0) return false;
+  if (!COMMIT_PATTERN.test(engineSha) || !COMMIT_PATTERN.test(tipSha)) return false;
+  const ancestor = spawnSync("git", ["-C", repoRoot, "merge-base", "--is-ancestor", engineSha, tipSha], {
+    stdio: "ignore",
+  });
+  if (ancestor.status !== 0) return false;
+  const diff = spawnSync("git", ["-C", repoRoot, "diff", "--quiet", engineSha, tipSha, "--", ...inputPaths], {
+    stdio: "ignore",
+  });
+  return diff.status === 0;
+}
+
 function baseObservation(
   path: string,
   sha256: string,
@@ -186,19 +204,169 @@ function baseObservation(
     isMoonshotReceipt: schema === RECEIPT_SCHEMA,
     isReceiptV2: schema === RECEIPT_V2_SCHEMA,
     stale: schema !== RECEIPT_V2_SCHEMA,
+    reconciliationErrors: [],
+    executed: null,
+    selectionKind: null,
+    aaInconclusive: false,
+    estimateInconclusive: false,
+    explicitUnrun: false,
   };
 }
 
-function failedGateStatus(counts: ConformanceCounts): GateStatus {
-  return counts.failed > 0 || counts.errors > 0 ? "fail" : "pass";
+function computedCountStatus(counts: ConformanceCounts): GateStatus {
+  if (counts.failed > 0 || counts.errors > 0) return "fail";
+  if (counts.total === 0 || counts.unrun === counts.total) return "unrun";
+  if (counts.skipped > 0 || counts.unrun > 0 || counts.manual > 0) return "inconclusive";
+  return "pass";
 }
 
 function countSummary(counts: ConformanceCounts): string {
   const parts = [`${counts.passed}/${counts.total} passed`];
   if (counts.failed > 0) parts.push(`${counts.failed} failed`);
   if (counts.errors > 0) parts.push(`${counts.errors} errors`);
-  if (counts.skipped > 0) parts.push(`${counts.skipped} skipped/unavailable`);
+  if (counts.skipped > 0) parts.push(`${counts.skipped} skipped`);
+  if (counts.unrun > 0) parts.push(`${counts.unrun} unrun`);
+  if (counts.manual > 0) parts.push(`${counts.manual} manual`);
   return parts.join(", ");
+}
+
+function reconcileReftestCounts(
+  cases: ReftestCase[],
+  counts: ConformanceCounts,
+): string[] {
+  const errors: string[] = [];
+  if (cases.length !== counts.total) {
+    errors.push(`reftest case count (${cases.length}) != summary total (${counts.total})`);
+  }
+  let passCount = 0;
+  let failCount = 0;
+  let errorCount = 0;
+  let skipCount = 0;
+  for (const row of cases) {
+    if (row.status === "pass") passCount++;
+    else if (row.status === "fail") failCount++;
+    else if (row.status === "error") errorCount++;
+    else if (row.status === "skip") skipCount++;
+  }
+  if (passCount !== counts.passed) errors.push(`reftest case pass (${passCount}) != summary passed (${counts.passed})`);
+  if (failCount !== counts.failed) errors.push(`reftest case fail (${failCount}) != summary failed (${counts.failed})`);
+  if (errorCount !== counts.errors) errors.push(`reftest case error (${errorCount}) != summary errors (${counts.errors})`);
+  if (skipCount !== counts.skipped) errors.push(`reftest case skip (${skipCount}) != summary skipped (${counts.skipped})`);
+  return errors;
+}
+
+function reconcileTest262Tier(
+  tier: string,
+  summary: JsonObject,
+  states: Map<string, string>,
+  diagnosticSamples: JsonValue | undefined,
+  context: string,
+): string[] {
+  const errors: string[] = [];
+  const passed = requireInt(summary, "passed", context);
+  const total = requireInt(summary, "total", context);
+  const hasExplicitFailed = summary["failed"] !== undefined && summary["failed"] !== null;
+  const failed = hasExplicitFailed ? requireInt(summary, "failed", context) : Math.max(0, total - passed);
+  const deoptimized = optionalInt(summary, "deoptimized", 0, context);
+  const unavailable = optionalInt(summary, "unavailable", 0, context);
+  const harnessErrors = optionalInt(summary, "harness_errors", 0, context);
+
+  const crCounts = new Map<string, number>();
+  for (const state of states.values()) {
+    crCounts.set(state, (crCounts.get(state) ?? 0) + 1);
+  }
+  const crTotal = states.size;
+  if (crTotal !== total) {
+    errors.push(`case_results count (${crTotal}) != summary.total (${total})`);
+  }
+  const crPassed =
+    (crCounts.get("interpreted") ?? 0) +
+    (crCounts.get("emitted") ?? 0) +
+    (crCounts.get("osr") ?? 0);
+  if (crPassed !== passed) {
+    errors.push(`summary.passed (${passed}) != passing case_results count (${crPassed})`);
+  }
+  if (passed + failed > total) {
+    errors.push(`summary.passed (${passed}) + summary.failed (${failed}) > summary.total (${total})`);
+  }
+  for (const field of ["interpreted", "deoptimized", "unavailable", "failed"] as const) {
+    if (summary[field] === undefined || summary[field] === null) continue;
+    const expected = requireInt(summary, field, context);
+    const actual = crCounts.get(field) ?? 0;
+    if (expected !== actual) {
+      errors.push(`summary.${field} (${expected}) != case_results ${field} (${actual})`);
+    }
+  }
+  for (const field of ["emitted", "osr"] as const) {
+    if (summary[field] === undefined || summary[field] === null) continue;
+    const expected = requireInt(summary, field, context);
+    const actual = crCounts.get(field) ?? 0;
+    if (actual > expected) {
+      errors.push(`case_results ${field} (${actual}) > summary.${field} (${expected})`);
+    }
+  }
+  if (summary["emitted_passed"] !== undefined && summary["emitted_passed"] !== null) {
+    const expected = requireInt(summary, "emitted_passed", context);
+    const actual = crCounts.get("emitted") ?? 0;
+    if (expected !== actual) {
+      errors.push(`summary.emitted_passed (${expected}) != case_results emitted (${actual})`);
+    }
+  }
+  if (hasExplicitFailed) {
+    const partitionSum = passed + failed + deoptimized + unavailable + harnessErrors;
+    if (partitionSum !== total) {
+      errors.push(
+        `summary partition passed+failed+deoptimized+unavailable+harness_errors (${partitionSum}) != total (${total})`,
+      );
+    }
+  }
+
+  if (diagnosticSamples !== undefined && diagnosticSamples !== null && tagOf(diagnosticSamples) === "[object Object]") {
+    const dsObj = asObject(diagnosticSamples, `${context}.diagnostic_samples`);
+    const tierSamplesRaw = dsObj[tier];
+    if (tierSamplesRaw !== undefined && tierSamplesRaw !== null && tagOf(tierSamplesRaw) === "[object Array]") {
+      const tierSamples = asArray(tierSamplesRaw, `${context}.diagnostic_samples.${tier}`);
+      let suffixIndex: Map<string, string[]> | null = null;
+      let completionCount = 0;
+      let contradictoryCount = 0;
+      for (const rawItem of tierSamples) {
+        if (tagOf(rawItem) !== "[object Object]") continue;
+        const item = asObject(rawItem, `${context}.diagnostic_samples.${tier}[]`);
+        if (optionalString(item, "kind", "") !== "completion") continue;
+        completionCount++;
+        const testId = optionalString(item, "test_id", "");
+        if (testId.length === 0) continue;
+        let matched: string[];
+        const exact = states.get(testId);
+        if (exact !== undefined) {
+          matched = [exact];
+        } else {
+          if (suffixIndex === null) {
+            suffixIndex = new Map<string, string[]>();
+            for (const [key, state] of states.entries()) {
+              const pipeIdx = key.indexOf("|");
+              if (pipeIdx < 0) continue;
+              const suffix = key.slice(pipeIdx + 1);
+              const existing = suffixIndex.get(suffix) ?? [];
+              existing.push(state);
+              suffixIndex.set(suffix, existing);
+            }
+          }
+          matched = suffixIndex.get(testId) ?? [];
+        }
+        if (matched.some((state) => state === "interpreted" || state === "emitted" || state === "osr")) {
+          contradictoryCount++;
+        }
+      }
+      if (completionCount > 0 && failed === 0) {
+        errors.push(`${completionCount} completion diagnostic(s) recorded while summary.failed is 0`);
+      }
+      if (contradictoryCount > 0) {
+        errors.push(`${contradictoryCount} completion diagnostic(s) contradict non-failed case_results state`);
+      }
+    }
+  }
+  return errors;
 }
 
 function parseReftestCase(raw: JsonValue, context: string): ReftestCase {
@@ -245,8 +413,11 @@ function parseReftest(path: string, hash: string, doc: JsonObject): ReceiptObser
     failed,
     errors,
     skipped,
+    unrun: 0,
+    manual: 0,
     total: passed + failed + errors + skipped,
   };
+  const reconciliationErrors = reconcileReftestCounts(cases, counts);
   const policyValue = doc["policy"] === undefined ? null : doc["policy"];
   const policy = policyValue === null ? "{}" : stableJson(policyValue);
   const viewportValue = doc["viewport"] === undefined ? null : doc["viewport"];
@@ -259,12 +430,17 @@ function parseReftest(path: string, hash: string, doc: JsonObject): ReceiptObser
     `reftest/${suite}`,
     `WPT reftest ${suite}`,
     "conformance",
-    failedGateStatus(counts),
+    reconciliationErrors.length > 0 ? "fail" : computedCountStatus(counts),
     optionalSha(doc, "engineSha", path),
     optionalString(doc, "generatedAt", optionalString(doc, "recordedAt", "")),
   );
   observation.counts = counts;
-  observation.summary = countSummary(counts);
+  observation.executed = passed + failed + errors;
+  observation.reconciliationErrors = reconciliationErrors;
+  observation.summary =
+    reconciliationErrors.length > 0
+      ? `reconciliation rejected: ${reconciliationErrors.join("; ")}`
+      : countSummary(counts);
   let pixelIdentical = 0;
   const failures: FailureCandidate[] = [];
   for (const row of cases) {
@@ -345,8 +521,18 @@ function parseTest262(path: string, hash: string, doc: JsonObject): ReceiptObser
       failed,
       errors,
       skipped: 0,
+      unrun: 0,
+      manual: 0,
       total,
     };
+    const states = parseTierStates(rawCases, tier, path);
+    const reconciliationErrors = reconcileTest262Tier(
+      tier,
+      summary,
+      states,
+      doc["diagnostic_samples"],
+      `${path}.tiers.${tier}`,
+    );
     const gateId = isFullCorpus
       ? `test262/full/${tier}`
       : `test262/subset/${subsetLabel}/${tier}`;
@@ -360,13 +546,17 @@ function parseTest262(path: string, hash: string, doc: JsonObject): ReceiptObser
         ? `Test262 ${tier} (full corpus)`
         : `Test262 ${tier} (${subsetLabel})`,
       "conformance",
-      failedGateStatus(counts),
+      reconciliationErrors.length > 0 ? "fail" : computedCountStatus(counts),
       engineSha,
       recordedAt,
     );
     observation.counts = counts;
-    observation.summary = `${countSummary(counts)} (${subsetLabel})`;
-    const states = parseTierStates(rawCases, tier, path);
+    observation.executed = passed + failed + errors;
+    observation.reconciliationErrors = reconciliationErrors;
+    observation.summary =
+      reconciliationErrors.length > 0
+        ? `reconciliation rejected: ${reconciliationErrors.join("; ")}`
+        : `${countSummary(counts)} (${subsetLabel})`;
     const test262: Test262ReceiptData = { tier, caseStates: states };
     observation.test262 = test262;
     const failures: FailureCandidate[] = [];
@@ -465,7 +655,7 @@ function parseIdlharness(path: string, hash: string, doc: JsonObject): ReceiptOb
   const errors = requireInt(totals, "error", `${path}.totals`);
   const skipped = optionalInt(totals, "unsupported", 0, `${path}.totals`);
   const subtests = requireInt(totals, "subtests", `${path}.totals`);
-  const counts: ConformanceCounts = { passed, failed, errors, skipped, total: subtests };
+  const counts: ConformanceCounts = { passed, failed, errors, skipped, unrun: 0, manual: 0, total: subtests };
   const tests = normalizeTestPath(asString(doc["tests"], `${path}.tests`));
   const observation = baseObservation(
     path,
@@ -475,11 +665,12 @@ function parseIdlharness(path: string, hash: string, doc: JsonObject): ReceiptOb
     `wpt-idlharness/${tests}`,
     `WPT idlharness ${tests}`,
     "conformance",
-    failedGateStatus(counts),
+    computedCountStatus(counts),
     optionalSha(doc, "engineSha", path),
     optionalString(doc, "generatedAt", optionalString(doc, "recordedAt", "")),
   );
   observation.counts = counts;
+  observation.executed = passed + failed + errors;
   observation.summary = countSummary(counts);
   const cases = new Map<string, SubtestCaseState>();
   const failures: FailureCandidate[] = [];
@@ -541,7 +732,7 @@ function parseWptDom(path: string, hash: string, doc: JsonObject): ReceiptObserv
   const errors = requireInt(totals, "error", `${path}.totals`);
   const skipped = optionalInt(totals, "unsupported", 0, `${path}.totals`);
   const subtests = requireInt(totals, "subtests", `${path}.totals`);
-  const counts: ConformanceCounts = { passed, failed, errors, skipped, total: subtests };
+  const counts: ConformanceCounts = { passed, failed, errors, skipped, unrun: 0, manual: 0, total: subtests };
   const tests = normalizeTestPath(asString(doc["tests"], `${path}.tests`));
   const schemaValue = doc["schema"];
   const schema = schemaValue === undefined || schemaValue === null ? "1" : String(asNumber(schemaValue, `${path}.schema`));
@@ -553,11 +744,12 @@ function parseWptDom(path: string, hash: string, doc: JsonObject): ReceiptObserv
     `wpt/${tests}`,
     `WPT ${tests} testharness`,
     "conformance",
-    failedGateStatus(counts),
+    computedCountStatus(counts),
     optionalSha(doc, "engineSha", path),
     optionalString(doc, "generatedAt", optionalString(doc, "recordedAt", "")),
   );
   observation.counts = counts;
+  observation.executed = passed + failed + errors;
   observation.summary = countSummary(counts);
   const cases = new Map<string, SubtestCaseState>();
   const failures: FailureCandidate[] = [];
@@ -614,6 +806,8 @@ function parseWptRows(path: string, hash: string, doc: JsonObject): ReceiptObser
     failed,
     errors: 0,
     skipped: unclaimed,
+    unrun: 0,
+    manual: 0,
     total: measured + unclaimed,
   };
   const observations: ReceiptObservation[] = [];
@@ -625,11 +819,12 @@ function parseWptRows(path: string, hash: string, doc: JsonObject): ReceiptObser
     `wpt-rows/${suite}`,
     `WPT rows ${suite}`,
     "conformance",
-    unclaimed > 0 ? (failed > 0 ? "fail" : "pending") : failedGateStatus(counts),
+    computedCountStatus(counts),
     optionalSha(doc, "engineSha", path),
     optionalString(doc, "generatedAt", optionalString(doc, "recordedAt", "")),
   );
   observation.counts = counts;
+  observation.executed = passed + failed;
   observation.summary =
     unclaimed > 0
       ? `${passed}/${measured} measured passed, ${failed} failed, ${unclaimed} unclaimed of ${counts.total}`
@@ -859,7 +1054,7 @@ function parseNativeJourney(path: string, hash: string, doc: JsonObject): Receip
       });
     }
   }
-  const counts: ConformanceCounts = { passed, failed, errors: 0, skipped, total };
+  const counts: ConformanceCounts = { passed, failed, errors: 0, skipped, unrun: 0, manual: 0, total };
   const runLabel = optionalString(doc, "runLabel", stem(path));
   const observation = baseObservation(
     path,
@@ -869,11 +1064,12 @@ function parseNativeJourney(path: string, hash: string, doc: JsonObject): Receip
     `native-journeys/${total}`,
     `Native shell journeys (${runLabel})`,
     "benchmark",
-    failedGateStatus(counts),
+    computedCountStatus(counts),
     optionalSha(doc, "engineSha", path),
     optionalString(doc, "generatedAt", optionalString(doc, "recordedAt", "")),
   );
   observation.counts = counts;
+  observation.executed = passed + failed;
   observation.summary = `${passed}/${total} journeys passed, ${failed} failed, ${skipped} blocked-external`;
   observation.failures = failures;
   const dual = doc["dualScoringSummary"];
@@ -944,7 +1140,7 @@ function parseInteractionFixtures(path: string, hash: string, doc: JsonObject): 
   const total = requireInt(summary, "totalFixtures", `${path}.summary`);
   const passed = requireInt(summary, "auxZeroScriptErrors", `${path}.summary`);
   const failed = Math.max(0, total - passed);
-  const counts: ConformanceCounts = { passed, failed, errors: 0, skipped: 0, total };
+  const counts: ConformanceCounts = { passed, failed, errors: 0, skipped: 0, unrun: 0, manual: 0, total };
   const observation = baseObservation(
     path,
     hash,
@@ -953,11 +1149,12 @@ function parseInteractionFixtures(path: string, hash: string, doc: JsonObject): 
     `compat-interaction/${total}-fixtures`,
     `Controlled interaction fixtures (${stem(path)})`,
     "benchmark",
-    failedGateStatus(counts),
+    computedCountStatus(counts),
     optionalSha(doc, "engineSha", path),
     optionalString(doc, "generatedAt", optionalString(doc, "recordedAt", "")),
   );
   observation.counts = counts;
+  observation.executed = passed + failed;
   observation.summary = `${passed}/${total} fixtures zero script errors`;
   observation.numbers = [
     {
@@ -994,16 +1191,29 @@ function parsePerfLab(path: string, hash: string, doc: JsonObject): ReceiptObser
   for (const id of Object.keys(rawGates).toSorted()) {
     const value = rawGates[id];
     if (value === undefined) continue;
-    const status = checkStatusFromPerfGate(value, `${path}.gates.${id}`);
+    const rawStatus = checkStatusFromPerfGate(value, `${path}.gates.${id}`);
     let detail = "";
     if (tagOf(value) === "[object Object]") {
       detail = optionalString(asObject(value, `${path}.gates.${id}`), "detail", "");
     }
-    checks.push({ id, status, detail });
+    // Per ROADMAP §9.1 and §9.3 #5, memory, frame, and energy checks lack
+    // negative controls until TRUTH-16/17/18 land and stay unmeasured.
+    const lacksNegativeControl =
+      id.startsWith("memory_") || id.startsWith("frames_") || id.startsWith("energy_");
+    const status: GateStatus = lacksNegativeControl ? "unmeasured" : rawStatus;
+    const finalDetail = lacksNegativeControl
+      ? `${detail.length > 0 ? `${detail}; ` : ""}unmeasured: no negative control (pending TRUTH-16/17/18)`
+      : detail;
+    checks.push({ id, status, detail: finalDetail });
   }
   const hasFail = checks.some((check) => check.status === "fail");
-  const hasPending = checks.some((check) => check.status === "pending");
-  const status: GateStatus = hasFail ? "fail" : hasPending ? "pending" : "pass";
+  const hasIncomplete = checks.some(
+    (check) =>
+      check.status === "pending" ||
+      check.status === "unmeasured" ||
+      check.status === "inconclusive",
+  );
+  const status: GateStatus = hasFail ? "fail" : hasIncomplete ? "inconclusive" : "pass";
   const observation = baseObservation(
     path,
     hash,
@@ -1026,7 +1236,10 @@ function parsePerfLab(path: string, hash: string, doc: JsonObject): ReceiptObser
     priority: false,
     owner: "performance",
   }));
-  observation.summary = `${checks.length - failedChecks.length - checks.filter((check) => check.status === "pending").length}/${checks.length} perf gates pass${hasPending ? `, ${checks.filter((check) => check.status === "pending").length} pending` : ""}${hasFail ? `, ${failedChecks.length} failed` : ""}`;
+  const unmeasuredCount = checks.filter(
+    (check) => check.status === "unmeasured" || check.status === "pending" || check.status === "inconclusive",
+  ).length;
+  observation.summary = `${checks.length - failedChecks.length - unmeasuredCount}/${checks.length} perf gates pass${unmeasuredCount > 0 ? `, ${unmeasuredCount} unmeasured/inconclusive` : ""}${failedChecks.length > 0 ? `, ${failedChecks.length} failed` : ""}`;
   const coldStart = requireObject(doc, "cold_start", path);
   const spare = requireObject(doc, "spare", path);
   const workload = requireObject(doc, "workload", path);
@@ -1247,7 +1460,25 @@ function parseVerifyLog(text: string, path: string, hash: string): ReceiptObserv
     exitCode = 0;
   }
   const hostBlocked = text.includes("MTLCompilerService");
-  const status: GateStatus = exitCode === 0 && failed === 0 ? "pass" : hostBlocked ? "pending" : "fail";
+  const counts: ConformanceCounts = {
+    passed,
+    failed,
+    errors: 0,
+    skipped: ignored,
+    unrun: 0,
+    manual: 0,
+    total: passed + failed + ignored,
+  };
+  const status: GateStatus =
+    hostBlocked
+      ? "inconclusive"
+      : exitCode !== 0 || failed > 0
+        ? "fail"
+        : ignored > 0
+          ? "inconclusive"
+          : passed === 0
+            ? "unrun"
+            : "pass";
   let unsafeViolations = 0;
   const auditMatch = /Audit passed: (\d+) violations\./u.exec(text);
   if (auditMatch !== null) unsafeViolations = Number(auditMatch[1]);
@@ -1274,7 +1505,6 @@ function parseVerifyLog(text: string, path: string, hash: string): ReceiptObserv
         : stem(path);
   const dateMatch = /(\d{4}-\d{2}-\d{2})/u.exec(stem(path));
   const recordedAt = dateMatch === null ? "" : dateMatch[1];
-  const counts: ConformanceCounts = { passed, failed, errors: 0, skipped: ignored, total: passed + failed + ignored };
   const observation = baseObservation(
     path,
     hash,
@@ -1288,6 +1518,7 @@ function parseVerifyLog(text: string, path: string, hash: string): ReceiptObserv
     recordedAt,
   );
   observation.counts = counts;
+  observation.executed = passed + failed;
   observation.summary = hostBlocked
     ? `${passed} passed, ${failed} failed, ${ignored} ignored across ${groups} result groups; exit ${exitCode}; host-blocked (MTLCompilerService unavailable), not an engine verdict`
     : `${passed} passed, ${failed} failed, ${ignored} ignored across ${groups} result groups; exit ${exitCode}`;
@@ -1374,9 +1605,19 @@ function parseVerifyReceipt(path: string, hash: string, doc: JsonObject): Receip
     failed: requireInt(doc, "failed", path),
     errors: optionalInt(doc, "errors", 0, path),
     skipped: optionalInt(doc, "ignored", 0, path),
+    unrun: 0,
+    manual: 0,
     total: 0,
   };
   counts.total = counts.passed + counts.failed + counts.errors + counts.skipped;
+  const computedStatus: GateStatus =
+    exit !== 0 || counts.failed > 0 || counts.errors > 0
+      ? "fail"
+      : counts.skipped > 0
+        ? "inconclusive"
+        : counts.passed === 0
+          ? "unrun"
+          : "pass";
   const observation = baseObservation(
     path,
     hash,
@@ -1385,11 +1626,12 @@ function parseVerifyReceipt(path: string, hash: string, doc: JsonObject): Receip
     `ci/${platform}`,
     optionalString(doc, "title", `cargo xtask verify (${platform})`),
     "ci",
-    exit === 0 && counts.failed === 0 && counts.errors === 0 ? "pass" : "fail",
+    computedStatus,
     optionalSha(doc, "engineSha", path),
     optionalString(doc, "recordedAt", optionalString(doc, "generatedAt", "")),
   );
   observation.counts = counts;
+  observation.executed = counts.passed + counts.failed + counts.errors;
   observation.summary = `${counts.passed} passed, ${counts.failed} failed, ${counts.skipped} ignored; exit ${exit}`;
   const failures: FailureCandidate[] = [];
   for (const [index, rawFailure] of optionalArray(doc, "failures", path).entries()) {
@@ -1463,6 +1705,8 @@ function parseOptionalCounts(doc: JsonObject, context: string): ConformanceCount
     failed: requireInt(obj, "failed", `${context}.counts`),
     errors: optionalInt(obj, "errors", 0, `${context}.counts`),
     skipped: optionalInt(obj, "skipped", 0, `${context}.counts`),
+    unrun: optionalInt(obj, "unrun", 0, `${context}.counts`),
+    manual: optionalInt(obj, "manual", 0, `${context}.counts`),
     total: requireInt(obj, "total", `${context}.counts`),
   };
 }
@@ -1492,24 +1736,23 @@ function parseMoonshotReceipt(path: string, hash: string, doc: JsonObject): Rece
       detail: optionalString(check, "detail", ""),
     });
   }
+  const counts = parseOptionalCounts(doc, path);
+  if (counts !== null) {
+    const sum = counts.passed + counts.failed + counts.errors + counts.skipped + counts.unrun + counts.manual;
+    if (sum !== counts.total) {
+      throw new Error(`${path}.counts: sum (${sum}) != total (${counts.total})`);
+    }
+  }
   if (statusRaw === "pass" && checks.some((check) => check.status === "fail")) {
     throw new Error(`${path}: status pass contradicts a failed check`);
   }
-  const observation = baseObservation(
-    path,
-    hash,
-    "moonshot-receipt",
-    schema,
-    gate,
-    optionalString(doc, "title", gate),
-    categoryRaw,
-    statusRaw,
-    optionalSha(doc, "engineSha", path),
-    optionalString(doc, "recordedAt", optionalString(doc, "generatedAt", "")),
-  );
-  const counts = parseOptionalCounts(doc, path);
-  observation.counts = counts;
-  observation.checks = checks;
+  if (
+    statusRaw === "pass" &&
+    counts !== null &&
+    (counts.failed > 0 || counts.errors > 0 || counts.skipped > 0 || counts.unrun > 0 || counts.manual > 0)
+  ) {
+    throw new Error(`${path}: status pass contradicts non-passing or skipped counts`);
+  }
   const failures: FailureCandidate[] = [];
   for (const [index, rawFailure] of optionalArray(doc, "failures", path).entries()) {
     const failure = asObject(rawFailure, `${path}.failures[${index}]`);
@@ -1522,6 +1765,59 @@ function parseMoonshotReceipt(path: string, hash: string, doc: JsonObject): Rece
       owner: optionalString(failure, "owner", "unassigned"),
     });
   }
+  const hasUnrunCheck = checks.some(
+    (check) =>
+      (check.id === "full-tier-executed" || check.id === "full-suite-executed") &&
+      check.status === "fail",
+  );
+  const hasUnrunFailure = failures.some(
+    (failure) =>
+      failure.id.endsWith("/unrun") || failure.id.includes("unmeasured-whole-corpus"),
+  );
+  const explicitUnrun = hasUnrunCheck && hasUnrunFailure;
+  let computedStatus: GateStatus;
+  if (explicitUnrun && counts !== null && counts.passed === 0) {
+    computedStatus = "unrun";
+  } else if (
+    checks.some((check) => check.status === "fail") ||
+    (counts !== null && (counts.failed > 0 || counts.errors > 0)) ||
+    failures.length > 0
+  ) {
+    computedStatus = explicitUnrun ? "inconclusive" : "fail";
+  } else if (
+    (counts !== null && (counts.skipped > 0 || counts.unrun > 0 || counts.manual > 0)) ||
+    checks.some(
+      (check) =>
+        check.status === "pending" ||
+        check.status === "unmeasured" ||
+        check.status === "inconclusive",
+    ) ||
+    statusRaw === "pending" ||
+    statusRaw === "inconclusive"
+  ) {
+    computedStatus = "inconclusive";
+  } else if (statusRaw === "unrun") {
+    computedStatus = "unrun";
+  } else {
+    computedStatus = "pass";
+  }
+  const observation = baseObservation(
+    path,
+    hash,
+    "moonshot-receipt",
+    schema,
+    gate,
+    optionalString(doc, "title", gate),
+    categoryRaw,
+    computedStatus,
+    optionalSha(doc, "engineSha", path),
+    optionalString(doc, "recordedAt", optionalString(doc, "generatedAt", "")),
+  );
+  observation.counts = counts;
+  observation.executed =
+    counts === null ? null : explicitUnrun && counts.passed === 0 ? 0 : counts.passed + counts.failed + counts.errors;
+  observation.explicitUnrun = explicitUnrun;
+  observation.checks = checks;
   observation.failures = failures;
   const numbers: DataPoint[] = [];
   for (const [index, rawPoint] of optionalArray(doc, "numbers", path).entries()) {
@@ -1532,8 +1828,10 @@ function parseMoonshotReceipt(path: string, hash: string, doc: JsonObject): Rece
   const failedCount = failures.reduce((sum, failure) => sum + failure.testsBlocked, 0);
   observation.summary =
     counts !== null
-      ? countSummary(counts)
-      : optionalString(doc, "summary", `${statusRaw}${failedCount > 0 ? `, ${failedCount} blocked tests` : ""}`);
+      ? explicitUnrun
+        ? `${countSummary(counts)} (legacy receipt recorded unrun items in failed)`
+        : countSummary(counts)
+      : optionalString(doc, "summary", `${computedStatus}${failedCount > 0 ? `, ${failedCount} blocked tests` : ""}`);
   return [observation];
 }
 
@@ -1551,12 +1849,31 @@ function parseWptRowsClassifier(doc: JsonObject): boolean {
 function parseV2Receipt(path: string, hash: string, doc: JsonObject): ReceiptObservation[] {
   const receipt = parseReceiptV2(doc, path);
   const c = receipt.counts;
+  const aaInconclusive =
+    receipt.aa !== null &&
+    (receipt.aa.ciLow === null ||
+      receipt.aa.ciHigh === null ||
+      receipt.aa.ciLow < 0.98 ||
+      receipt.aa.ciHigh > 1.02);
+  const estimateInconclusive =
+    receipt.estimate !== null &&
+    receipt.estimate.ciLow !== null &&
+    receipt.estimate.ciHigh !== null &&
+    receipt.estimate.ciLow <= 1.0 &&
+    receipt.estimate.ciHigh >= 1.0;
   const status: GateStatus =
     c.fail > 0 || c.error > 0 || c.timeout > 0 || c.crash > 0
       ? "fail"
-      : receipt.selection.kind !== "full" || c.skip > 0 || c.unrun > 0 || c.manual > 0
-        ? "pending"
-        : "pass";
+      : c.total === 0 || c.executed === 0 || c.unrun === c.total
+        ? "unrun"
+        : receipt.selection.kind !== "full" ||
+            c.skip > 0 ||
+            c.unrun > 0 ||
+            c.manual > 0 ||
+            aaInconclusive ||
+            estimateInconclusive
+          ? "inconclusive"
+          : "pass";
   const category: GateCategory = receipt.gate.startsWith("ci/")
     ? "ci"
     : receipt.gate.startsWith("perf")
@@ -1580,9 +1897,15 @@ function parseV2Receipt(path: string, hash: string, doc: JsonObject): ReceiptObs
     passed: c.pass,
     failed: c.fail + c.timeout + c.crash,
     errors: c.error,
-    skipped: c.skip + c.unrun + c.manual,
+    skipped: c.skip,
+    unrun: c.unrun,
+    manual: c.manual,
     total: c.total,
   };
+  observation.executed = c.executed;
+  observation.selectionKind = receipt.selection.kind;
+  observation.aaInconclusive = aaInconclusive;
+  observation.estimateInconclusive = estimateInconclusive;
   observation.summary = countSummary(observation.counts);
   return [observation];
 }
@@ -1762,5 +2085,5 @@ export function loadScoreboardInputs(options: LoadOptions): LoadedInputs {
     if (list === undefined) continue;
     baselineObservations.push(...list);
   }
-  return { observations, baselineObservations, baselinePaths, parseErrors };
+  return { repoRoot: options.repoRoot, observations, baselineObservations, baselinePaths, parseErrors };
 }

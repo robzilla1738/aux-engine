@@ -49,11 +49,10 @@ reduced = [
 # Contract 2 / ABI 3 is not on main yet (main is contract 1 / ABI 2); it lives on the
 # crate in this repository; contract 2 landed on main.
 ae-embed = { path = "../../crates/ae-embed" }
-rune = { git = "https://github.com/anomalyco/rune", rev = "4c14c01bdb1f54414f6956e2702d1a62677fbc49", default-features = false }
+rune = { git = "https://github.com/anomalyco/rune", rev = "37bce000e1c9ca28d52e9135a4959ca07cf39a2c", default-features = false }
 
 [dev-dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "4c14c01bdb1f54414f6956e2702d1a62677fbc49", default-features = false, features = ["test-support"] }
-rune-el = { git = "https://github.com/anomalyco/rune", rev = "4c14c01bdb1f54414f6956e2702d1a62677fbc49", default-features = false }
+rune = { git = "https://github.com/anomalyco/rune", rev = "37bce000e1c9ca28d52e9135a4959ca07cf39a2c", default-features = false, features = ["test-support"] }
 
 [workspace.lints.rust]
 missing_debug_implementations = "warn"

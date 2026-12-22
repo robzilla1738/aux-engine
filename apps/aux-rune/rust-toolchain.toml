@@ -1,7 +1,6 @@
-# The engine pins 1.99.0 (../../rust-toolchain.toml) and this app is built with the engine's
-# compiler on purpose: the Rune pin builds and tests clean on it (see README, "Toolchain"). Rune's
-# own manifest asks for 1.99.1; that is verified too, as the fallback, not as the default.
+# RUNE-01 pins Rust 1.99.1 to match Rune's own rust-toolchain.toml (1.99.0 was also verified on
+# the previous pin; see README, "Toolchain").
 [toolchain]
-channel = "1.99.0"
+channel = "1.99.1"
 components = ["clippy", "rustfmt"]
 profile = "minimal"

@@ -724,6 +724,12 @@ pub struct HttpCache {
 }
 
 impl HttpCache {
+    /// Clears all complete and partial entries belonging to `partition`.
+    pub fn clear_partition(&mut self, partition: &NetworkPartitionKey) {
+        self.entries.retain(|(p, _, _), _| p != partition);
+        self.partials.retain(|(p, _, _), _| p != partition);
+    }
+
     /// Stores a complete response, replacing same-key variants.
     /// RFC 9111 §4.1: a stored response is replaced when a newer response selects
     /// the same secondary key — including the empty vary key, which the previous

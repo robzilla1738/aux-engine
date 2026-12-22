@@ -54,6 +54,40 @@ test -x "${STANDALONE_RENDERER}"
 plutil -lint "${STANDALONE_APP}/Contents/Info.plist"
 codesign --verify --deep --strict "${STANDALONE_APP}"
 
+# Enforce Hardened Runtime and reject dangerous entitlements on shipped binaries.
+for bin in "${STANDALONE_EXE}" "${STANDALONE_RENDERER}"; do
+  CS_INFO="$(codesign -dv --verbose=4 "${bin}" 2>&1)"
+  if ! grep -q "flags=.*(runtime)" <<< "${CS_INFO}"; then
+    echo "missing Hardened Runtime flag on ${bin}:" >&2
+    echo "${CS_INFO}" >&2
+    exit 1
+  fi
+  ENTS="$(codesign -d --entitlements - --xml "${bin}" 2>/dev/null || true)"
+  for forbidden in \
+    "com.apple.security.cs.disable-library-validation" \
+    "com.apple.security.cs.allow-unsigned-executable-memory" \
+    "com.apple.security.cs.allow-dyld-environment-variables" \
+    "com.apple.security.get-task-allow" \
+    "com.apple.security.cs.debugger"; do
+    if grep -q "${forbidden}" <<< "${ENTS}"; then
+      echo "forbidden entitlement ${forbidden} present on ${bin}" >&2
+      exit 1
+    fi
+  done
+done
+
+SHELL_ENTS="$(codesign -d --entitlements - --xml "${STANDALONE_EXE}" 2>/dev/null || true)"
+if grep -q "com.apple.security.cs.allow-jit" <<< "${SHELL_ENTS}"; then
+  echo "forbidden entitlement com.apple.security.cs.allow-jit present on ${STANDALONE_EXE}" >&2
+  exit 1
+fi
+
+RENDERER_ENTS="$(codesign -d --entitlements - --xml "${STANDALONE_RENDERER}" 2>/dev/null || true)"
+if ! grep -q "com.apple.security.cs.allow-jit" <<< "${RENDERER_ENTS}"; then
+  echo "expected com.apple.security.cs.allow-jit on ${STANDALONE_RENDERER}" >&2
+  exit 1
+fi
+
 # Ensure neither binary links against dev-checkout or Homebrew libraries.
 for bin in "${STANDALONE_EXE}" "${STANDALONE_RENDERER}"; do
   BAD_DYLIBS="$(otool -L "${bin}" | tail -n +2 | awk '{print $1}' | grep -Ev '^(/usr/lib/|/System/Library/|@rpath/|@executable_path/)' || true)"

@@ -80,14 +80,6 @@ use ae_dom::{Document, DomError};
 
 use crate::{RuntimeError, WindowProxy};
 
-/// Bytecode instructions available to one classic script and to each later
-/// animation-frame pump on the same realm.
-///
-/// Sized to match `INTERACTION_PROBE_INSTRUCTION_FUEL` so production React/Next
-/// synchronous hydration (e.g. 2,500+ DOM nodes with Flight RSC payloads)
-/// completes without false fuel exhaustion while runaway loops still unwind.
-const CLASSIC_SCRIPT_INSTRUCTION_FUEL: u64 = 40_000_000;
-
 /// Highest number of dynamic-script drain rounds before the chain is reported
 /// and stopped. A script that appends another script forever would otherwise
 /// keep this synchronous loop alive.
@@ -550,9 +542,9 @@ impl WindowProxy {
     /// Evaluates the document's classic scripts in tree order.
     ///
     /// A syntax error, exception, or host failure is recorded in
-    /// [`ClassicScriptReport::errors`] and the walk continues. The realm's
-    /// instruction fuel is set to `CLASSIC_SCRIPT_INSTRUCTION_FUEL` and left
-    /// there, so a following animation-frame pump has the same bound.
+    /// [`ClassicScriptReport::errors`] and the walk continues. Live scripts run
+    /// without an instruction-fuel cutoff; embedders stop unresponsive scripts
+    /// via [`Self::interrupt_handle`].
     ///
     /// # Errors
     /// Returns [`RuntimeError::Dom`] when no document is installed or a node
@@ -610,7 +602,6 @@ impl WindowProxy {
                 .ok_or(RuntimeError::Dom(DomError::InvalidState))?;
             collect_classic_scripts(&document)?
         };
-        self.set_instruction_fuel(CLASSIC_SCRIPT_INSTRUCTION_FUEL);
         let mut report = ClassicScriptReport::default();
         for slot in collected.skipped {
             if self.classic_scripts_prepared.insert(slot) {
@@ -758,7 +749,6 @@ impl WindowProxy {
                 if item.deferred && item.is_external() {
                     return Ok(report);
                 }
-                self.set_instruction_fuel(CLASSIC_SCRIPT_INSTRUCTION_FUEL);
                 report.absorb(self.run_classic_item(item, &mut load));
             }
         }
@@ -797,7 +787,6 @@ impl WindowProxy {
             },
         };
         self.classic_scripts_prepared.insert(item.slot);
-        self.set_instruction_fuel(CLASSIC_SCRIPT_INSTRUCTION_FUEL);
         let marked = match self.push_current_script(item.slot) {
             Ok(()) => true,
             Err(error) => {
@@ -856,7 +845,6 @@ impl WindowProxy {
             return ClassicScriptReport::default();
         }
         let mut report = ClassicScriptReport::default();
-        self.set_instruction_fuel(CLASSIC_SCRIPT_INSTRUCTION_FUEL);
         let base_url = (!self.url_base.is_empty())
             .then(|| ae_url::Url::parse(&self.url_base).ok())
             .flatten();

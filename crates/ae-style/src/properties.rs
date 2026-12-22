@@ -874,13 +874,68 @@ fn property_grammar(name: &str) -> Option<(Grammar, GrammarCoverage)> {
     Some((grammar, coverage))
 }
 
-/// Whether `name` is a property this engine supports (standard property in the registry or
-/// a custom property).
+/// Whether `name` is a property this engine recognizes (standard non-descriptor
+/// property in the generated `webref` registry or a custom property).
 ///
-/// Spec: CSS Cascade Level 4 §4.1 — unsupported properties make a declaration invalid.
+/// Note: recognizing a property for parsing and CSSOM serialization does not
+/// imply that it has a rendering effect; use [`property_has_effect`] (and
+/// `supports_declaration_text`) for honest `@supports` / `CSS.supports` queries.
+///
+/// Spec: CSS Cascade Level 4 §4.1.
 #[must_use]
 pub fn is_known_property(name: &str) -> bool {
-    name.starts_with("--") || property_grammar(&name.to_ascii_lowercase()).is_some()
+    if name.starts_with("--") {
+        return true;
+    }
+    let lower = name.to_ascii_lowercase();
+    crate::generated_properties::lookup_property_spec(&lower)
+        .is_some_and(|spec| !spec.is_descriptor)
+        || property_grammar(&lower).is_some()
+}
+
+/// Returns the dense [`crate::generated_properties::PropertyId`] for `name`.
+#[must_use]
+pub fn property_id(name: &str) -> Option<crate::generated_properties::PropertyId> {
+    let lower = name.to_ascii_lowercase();
+    crate::generated_properties::lookup_property_spec(&lower).map(|spec| spec.id)
+}
+
+/// Returns the generated spec metadata row for `name`.
+#[must_use]
+pub fn property_spec(name: &str) -> Option<&'static crate::generated_properties::PropertySpec> {
+    let lower = name.to_ascii_lowercase();
+    crate::generated_properties::lookup_property_spec(&lower)
+}
+
+/// Returns the CSSOM camelCase IDL attribute name for `name` (CSSOM §6.6.2).
+#[must_use]
+pub fn property_camel_case(name: &str) -> Option<&'static str> {
+    property_spec(name).map(|spec| spec.camel_case)
+}
+
+/// Whether `name` inherits by default according to the generated W3C `webref` registry.
+///
+/// Spec: CSS Cascading and Inheritance Level 5.
+#[must_use]
+pub fn is_inherited_property(name: &str) -> bool {
+    if name.starts_with("--") {
+        return true;
+    }
+    let lower = name.to_ascii_lowercase();
+    crate::generated_properties::lookup_property_spec(&lower).is_some_and(|spec| spec.inherited)
+}
+
+/// Whether `name` currently has an audited live consumer/effect in the engine.
+///
+/// `CSS.supports` and `@supports` gate on this predicate so registered
+/// parse-only or unimplemented properties are never falsely reported as supported.
+#[must_use]
+pub fn property_has_effect(name: &str) -> bool {
+    if name.starts_with("--") {
+        return true;
+    }
+    let lower = name.to_ascii_lowercase();
+    EFFECTFUL_PROPERTIES.binary_search(&lower.as_str()).is_ok()
 }
 
 /// Spec: CSS Display 3 §2, CSS Lists 3 §3, CSS Animations 1 §§3–4.
@@ -904,6 +959,7 @@ fn dedicated_grammar(name: &str, trimmed: &[ComponentValue]) -> Option<bool> {
                 )
                 || is_single_ident_in(trimmed, &["normal"])
         }
+        "isolation" => is_single_ident_in(trimmed, &["auto", "isolate"]),
         "display" => validate_display(trimmed),
         "reading-order" => is_integer(trimmed) || is_resolvable_integer_calc(trimmed),
         "display-visibility" => is_single_ident_in(trimmed, &["normal", "none"]),
@@ -1104,6 +1160,11 @@ pub fn validate_declaration_value(name: &str, values: &[ComponentValue]) -> bool
     if trimmed.is_empty() {
         return false;
     }
+    let lname = name.to_ascii_lowercase();
+    let spec = crate::generated_properties::lookup_property_spec(&lname);
+    if spec.is_none() && property_grammar(&lname).is_none() {
+        return false;
+    }
     if is_cascade_wide_keyword(trimmed) {
         return true;
     }
@@ -1112,13 +1173,15 @@ pub fn validate_declaration_value(name: &str, values: &[ComponentValue]) -> bool
     if contains_var_reference(trimmed) {
         return crate::computed::var_functions_are_well_formed(trimmed);
     }
-    let lname = name.to_ascii_lowercase();
-    let Some((grammar, coverage)) = property_grammar(&lname) else {
-        return false;
-    };
+    if let Some(valid) = crate::section48::validate_section48(&lname, trimmed) {
+        return valid;
+    }
     if let Some(valid) = dedicated_grammar(&lname, trimmed) {
         return valid;
     }
+    let Some((grammar, coverage)) = property_grammar(&lname) else {
+        return spec.is_some_and(|s| validate_generated_grammar(s.grammar, trimmed));
+    };
     if coverage == GrammarCoverage::Structural {
         return validate_structural(&lname, trimmed);
     }
@@ -1435,420 +1498,366 @@ fn validate_display(values: &[ComponentValue]) -> bool {
     ae_css::is_valid_display_value(values)
 }
 
-const PROPERTY_REGISTRY: &[&str] = &[
-    "all",
-    "color",
-    "background-color",
-    "border-top-color",
-    "border-right-color",
-    "border-bottom-color",
-    "border-left-color",
-    "outline-color",
-    "text-decoration-color",
-    "text-emphasis-color",
-    "caret-color",
-    "fill",
-    "stroke",
-    "column-rule-color",
-    "flood-color",
-    "lighting-color",
-    "stop-color",
-    "accent-color",
-    "width",
-    "height",
-    "min-width",
-    "min-height",
-    "max-width",
-    "max-height",
-    "inline-size",
-    "block-size",
-    "min-inline-size",
-    "min-block-size",
-    "max-inline-size",
-    "max-block-size",
-    "top",
-    "right",
-    "bottom",
-    "left",
-    "inset-inline-start",
-    "inset-inline-end",
-    "inset-block-start",
-    "inset-block-end",
-    "margin-top",
-    "margin-right",
-    "margin-bottom",
-    "margin-left",
-    "margin-inline-start",
-    "margin-inline-end",
-    "margin-block-start",
-    "margin-block-end",
-    "flex-basis",
-    "padding-top",
-    "padding-right",
-    "padding-bottom",
-    "padding-left",
-    "padding-inline-start",
-    "padding-inline-end",
-    "padding-block-start",
-    "padding-block-end",
-    "text-indent",
-    "stroke-width",
-    "stroke-miterlimit",
-    "stroke-dashoffset",
-    "row-gap",
-    "column-gap",
-    "font-size",
-    "line-height",
-    "font-weight",
-    "letter-spacing",
-    "word-spacing",
-    "border-spacing",
-    "perspective",
-    "tab-size",
-    "border-spacing-x",
-    "border-spacing-y",
-    "outline-width",
-    "border-top-width",
-    "border-right-width",
-    "border-bottom-width",
-    "border-left-width",
-    "column-rule-width",
-    "opacity",
-    "flex-grow",
-    "flex-shrink",
-    "fill-opacity",
-    "stop-opacity",
-    "flood-opacity",
-    "color-interpolation",
-    "color-interpolation-filters",
-    "stroke-opacity",
-    "z-index",
-    "orphans",
-    "widows",
-    "order",
-    "zoom",
-    "hue-rotate",
-    "transition-duration",
-    "animation-duration",
-    "transition-delay",
-    "animation-delay",
-    "transition-behavior",
-    "display",
-    "position",
-    "float",
-    "clear",
-    "overflow-x",
-    "overflow-y",
-    "overscroll-behavior-x",
-    "overscroll-behavior-y",
-    "visibility",
-    "font-style",
-    "font-stretch",
-    "font-variant",
-    "font-variant-caps",
-    "font-kerning",
-    "font-synthesis",
-    "text-align",
-    "text-align-last",
-    "text-transform",
-    "text-decoration-line",
-    "text-decoration-style",
-    "text-decoration-thickness",
-    "text-underline-offset",
-    "text-justify",
-    "text-overflow",
-    "text-rendering",
-    "white-space",
-    "word-break",
-    "overflow-wrap",
-    "word-wrap",
-    "hyphens",
-    "line-break",
-    "writing-mode",
-    "direction",
-    "unicode-bidi",
-    "text-orientation",
-    "list-style-position",
-    "list-style-type",
-    "list-style-image",
-    "border-collapse",
-    "empty-cells",
-    "caption-side",
-    "table-layout",
-    "vertical-align",
-    "border-top-style",
-    "border-right-style",
-    "border-bottom-style",
-    "border-left-style",
-    "column-rule-style",
-    "outline-style",
-    "box-sizing",
-    "flex-direction",
-    "flex-wrap",
-    "justify-content",
+fn validate_generated_grammar(
+    grammar: crate::generated_properties::GeneratedGrammar,
+    trimmed: &[ComponentValue],
+) -> bool {
+    use crate::generated_properties::GeneratedGrammar;
+    match grammar {
+        // CSS-wide keywords and well-formed var() already returned true above.
+        GeneratedGrammar::CssWideOnly | GeneratedGrammar::Structural => false,
+        GeneratedGrammar::Color => is_color(trimmed),
+        GeneratedGrammar::Length => is_length(trimmed),
+        GeneratedGrammar::LengthPercentage => is_length_percentage(trimmed),
+        GeneratedGrammar::Number => is_number(trimmed),
+        GeneratedGrammar::NonNegativeNumber => is_non_negative_number(trimmed),
+        GeneratedGrammar::Integer => is_integer(trimmed) || is_resolvable_integer_calc(trimmed),
+        GeneratedGrammar::Angle => is_angle(trimmed),
+        GeneratedGrammar::Time => is_time(trimmed),
+        GeneratedGrammar::Keywords(keywords) => validate_keyword_set(trimmed, keywords, false),
+        GeneratedGrammar::KeywordList(keywords) => validate_keyword_set(trimmed, keywords, true),
+    }
+}
+
+fn validate_keyword_set(trimmed: &[ComponentValue], keywords: &[&str], comma_list: bool) -> bool {
+    if !comma_list {
+        return is_single_ident_in(trimmed, keywords);
+    }
+    trimmed
+        .split(|v| matches!(v, ComponentValue::PreservedToken(Token::Comma)))
+        .all(|entry| is_single_ident_in(entry, keywords))
+}
+
+/// Sorted allowlist of CSS properties with an audited live consumer in
+/// `ae-style`, `ae-layout`, `ae-paint`, `ae-text`, or `ae-runtime`.
+///
+/// Properties absent from this list may still be registered in `PROPERTY_SPECS`
+/// for accurate parsing and metadata lookup, but `CSS.supports` and `@supports`
+/// honestly report them as unsupported until an effect lands.
+const EFFECTFUL_PROPERTIES: &[&str] = &[
+    "-webkit-backdrop-filter",
+    "-webkit-background-clip",
+    "-webkit-mask",
+    "-webkit-mask-image",
+    "-webkit-mask-position",
+    "-webkit-mask-repeat",
+    "-webkit-mask-size",
+    "-webkit-text-fill-color",
     "align-content",
     "align-items",
     "align-self",
-    "justify-items",
-    "justify-self",
-    "cursor",
-    "pointer-events",
-    "user-select",
-    "resize",
-    "appearance",
-    "content",
-    "quotes",
-    "transform",
-    "transform-origin",
-    "translate",
-    "rotate",
-    "scale",
-    "object-fit",
-    "object-position",
+    "all",
+    "anchor-name",
+    "animation",
+    "animation-delay",
+    "animation-direction",
+    "animation-duration",
+    "animation-fill-mode",
+    "animation-iteration-count",
+    "animation-name",
+    "animation-play-state",
+    "animation-timeline",
+    "animation-timing-function",
     "aspect-ratio",
-    "contain",
-    "container",
-    "container-type",
-    "container-name",
-    "will-change",
-    "touch-action",
-    "scroll-behavior",
-    "color-scheme",
-    "isolation",
-    "forced-color-adjust",
-    "image-rendering",
-    "speak",
-    "margin",
-    "padding",
-    "inset",
-    "inset-inline",
-    "inset-block",
-    "border-width",
-    "border-style",
-    "border-color",
-    "overflow",
-    "overscroll-behavior",
-    "gap",
-    "place-content",
-    "place-items",
-    "place-self",
-    "border",
-    "border-top",
-    "border-right",
-    "border-bottom",
-    "border-left",
+    "backdrop-filter",
     "background",
-    "background-image",
-    "background-position",
-    "background-size",
-    "background-repeat",
     "background-attachment",
     "background-clip",
+    "background-color",
+    "background-image",
     "background-origin",
+    "background-position",
+    "background-repeat",
+    "background-size",
+    "block-size",
+    "border",
+    "border-bottom",
+    "border-bottom-color",
+    "border-bottom-left-radius",
+    "border-bottom-right-radius",
+    "border-bottom-style",
+    "border-bottom-width",
+    "border-collapse",
+    "border-color",
+    "border-image-outset",
+    "border-image-repeat",
+    "border-image-slice",
+    "border-image-source",
+    "border-image-width",
+    "border-left",
+    "border-left-color",
+    "border-left-style",
+    "border-left-width",
+    "border-radius",
+    "border-right",
+    "border-right-color",
+    "border-right-style",
+    "border-right-width",
+    "border-spacing",
+    "border-style",
+    "border-top",
+    "border-top-color",
+    "border-top-left-radius",
+    "border-top-right-radius",
+    "border-top-style",
+    "border-top-width",
+    "border-width",
+    "bottom",
+    "box-decoration-break",
+    "box-shadow",
+    "box-sizing",
+    "break-after",
+    "break-before",
+    "break-inside",
+    "caption-side",
+    "caret-color",
+    "clear",
+    "clip",
+    "clip-path",
+    "clip-rule",
+    "color",
+    "color-interpolation",
+    "color-interpolation-filters",
+    "color-scheme",
+    "column-count",
+    "column-fill",
+    "column-gap",
+    "column-rule",
+    "column-rule-color",
+    "column-rule-style",
+    "column-rule-width",
+    "column-span",
+    "column-width",
+    "contain",
+    "container",
+    "container-name",
+    "container-type",
+    "content",
+    "content-visibility",
+    "counter-increment",
+    "counter-reset",
+    "counter-set",
+    "cursor",
+    "direction",
+    "display",
+    "empty-cells",
+    "fill",
+    "fill-opacity",
+    "fill-rule",
+    "filter",
+    "flex",
+    "flex-basis",
+    "flex-direction",
+    "flex-flow",
+    "flex-grow",
+    "flex-shrink",
+    "flex-wrap",
+    "float",
+    "flood-color",
+    "flood-opacity",
     "font",
     "font-family",
     "font-feature-settings",
-    "flex",
-    "flex-flow",
+    "font-kerning",
+    "font-size",
+    "font-stretch",
+    "font-style",
+    "font-synthesis",
+    "font-variant",
+    "font-variant-caps",
+    "font-variant-ligatures",
+    "font-variant-numeric",
+    "font-weight",
+    "gap",
     "grid",
+    "grid-area",
+    "grid-auto-columns",
+    "grid-auto-flow",
+    "grid-auto-rows",
+    "grid-column",
+    "grid-column-end",
+    "grid-column-start",
+    "grid-row",
+    "grid-row-end",
+    "grid-row-start",
     "grid-template",
+    "grid-template-areas",
     "grid-template-columns",
     "grid-template-rows",
-    "grid-template-areas",
-    "grid-auto-columns",
-    "grid-auto-rows",
-    "grid-auto-flow",
-    "grid-column",
-    "grid-row",
-    "grid-column-start",
-    "grid-column-end",
-    "grid-row-start",
-    "grid-row-end",
-    "grid-area",
-    "transition",
-    "transition-property",
-    "transition-timing-function",
-    "animation",
-    "animation-name",
-    "animation-timing-function",
-    "animation-iteration-count",
-    "animation-direction",
-    "animation-fill-mode",
-    "animation-play-state",
-    "animation-timeline",
-    "border-radius",
-    "border-top-left-radius",
-    "border-top-right-radius",
-    "border-bottom-left-radius",
-    "border-bottom-right-radius",
-    "border-image",
-    "border-image-source",
-    "border-image-slice",
-    "border-image-width",
-    "border-image-outset",
-    "border-image-repeat",
-    "box-shadow",
-    "text-shadow",
-    "outline",
-    "outline-offset",
+    "height",
+    "hue-rotate",
+    "hyphens",
+    "inline-size",
+    "inset",
+    "inset-block",
+    "inset-block-end",
+    "inset-block-start",
+    "inset-inline",
+    "inset-inline-end",
+    "inset-inline-start",
+    "isolation",
+    "justify-content",
+    "justify-items",
+    "justify-self",
+    "left",
+    "letter-spacing",
+    "lighting-color",
+    "line-break",
+    "line-height",
     "list-style",
-    "text-decoration",
-    "text-emphasis",
+    "list-style-image",
+    "list-style-position",
+    "list-style-type",
+    "margin",
+    "margin-block",
+    "margin-block-end",
+    "margin-block-start",
+    "margin-bottom",
+    "margin-inline",
+    "margin-inline-end",
+    "margin-inline-start",
+    "margin-left",
+    "margin-right",
+    "margin-top",
+    "mask",
+    "mask-image",
+    "mask-mode",
+    "mask-position",
+    "mask-repeat",
+    "mask-size",
+    "mask-type",
+    "max-block-size",
+    "max-height",
+    "max-inline-size",
+    "max-width",
+    "min-block-size",
+    "min-height",
+    "min-inline-size",
+    "min-width",
+    "mix-blend-mode",
+    "object-fit",
+    "object-position",
+    "opacity",
+    "order",
+    "orphans",
+    "outline",
+    "outline-color",
+    "outline-offset",
+    "outline-style",
+    "outline-width",
+    "overflow",
+    "overflow-wrap",
+    "overflow-x",
+    "overflow-y",
+    "overscroll-behavior",
+    "overscroll-behavior-x",
+    "overscroll-behavior-y",
+    "padding",
+    "padding-block",
+    "padding-block-end",
+    "padding-block-start",
+    "padding-bottom",
+    "padding-inline",
+    "padding-inline-end",
+    "padding-inline-start",
+    "padding-left",
+    "padding-right",
+    "padding-top",
+    "page-break-after",
+    "page-break-before",
+    "page-break-inside",
+    "perspective",
+    "place-content",
+    "place-items",
+    "place-self",
+    "pointer-events",
+    "position",
+    "position-anchor",
+    "position-area",
+    "quotes",
+    "reading-flow",
+    "reading-order",
+    "resize",
+    "right",
+    "rotate",
+    "row-gap",
+    "ruby-align",
+    "ruby-position",
+    "scale",
+    "shape-image-threshold",
+    "shape-margin",
+    "shape-outside",
+    "speak",
+    "stop-color",
+    "stop-opacity",
+    "stroke",
     "stroke-dasharray",
+    "stroke-dashoffset",
     "stroke-linecap",
     "stroke-linejoin",
-    "fill-rule",
-    "clip",
-    "clip-path",
-    "shape-outside",
-    "shape-margin",
-    "shape-image-threshold",
-    "filter",
-    "backdrop-filter",
-    "-webkit-backdrop-filter",
-    "-webkit-background-clip",
-    "-webkit-text-fill-color",
-    "mask",
-    "-webkit-mask",
-    "mask-image",
-    "-webkit-mask-image",
-    "mask-size",
-    "-webkit-mask-size",
-    "mask-position",
-    "-webkit-mask-position",
-    "mask-repeat",
-    "-webkit-mask-repeat",
-    "mask-clip",
-    "mask-origin",
-    "mask-mode",
-    "counter-reset",
-    "counter-increment",
-    "counter-set",
-    "page-break-before",
-    "page-break-after",
-    "page-break-inside",
-    "break-before",
-    "break-after",
-    "break-inside",
-    "column-count",
-    "column-width",
-    "columns",
-    "column-rule",
-    "column-span",
-    "column-fill",
-    "src",
-    "font-display",
-    "size-adjust",
-    "ascent-override",
-    "descent-override",
-    "line-gap-override",
-    "unicode-range",
-    "container",
+    "stroke-miterlimit",
+    "stroke-opacity",
+    "stroke-width",
+    "tab-size",
+    "table-layout",
+    "text-align",
+    "text-align-last",
+    "text-decoration",
+    "text-decoration-color",
+    "text-decoration-line",
+    "text-decoration-style",
+    "text-decoration-thickness",
+    "text-emphasis-color",
+    "text-indent",
+    "text-justify",
+    "text-orientation",
+    "text-rendering",
+    "text-shadow",
+    "text-transform",
+    "text-underline-offset",
     "text-wrap",
-    "text-wrap-mode",
-    "text-wrap-style",
-    "line-clamp",
-    "margin-inline",
-    "margin-block",
-    "padding-inline",
-    "padding-block",
-    "border-inline",
-    "border-block",
-    "border-inline-width",
-    "border-block-width",
-    "border-inline-style",
-    "border-block-style",
-    "border-inline-color",
-    "border-block-color",
-    "scroll-margin",
-    "scroll-padding",
-    "scroll-snap-type",
-    "scroll-snap-align",
-    "scroll-snap-stop",
-    "overscroll-behavior-inline",
-    "overscroll-behavior-block",
+    "top",
+    "transform",
+    "transform-origin",
+    "transition",
+    "transition-delay",
+    "transition-duration",
+    "transition-property",
+    "transition-timing-function",
+    "translate",
+    "unicode-bidi",
+    "user-select",
+    "vertical-align",
+    "view-transition-name",
+    "visibility",
+    "white-space",
+    "widows",
+    "width",
+    "will-change",
+    "word-break",
+    "word-spacing",
+    "word-wrap",
+    "writing-mode",
+    "z-index",
 ];
 
 /// All longhand property names known to this engine, excluding shorthands,
-/// `direction`, and `unicode-bidi`.
+/// descriptors, `direction`, and `unicode-bidi`.
 ///
 /// Spec: CSS Cascade Level 5 §3.3 — `all` resets every property except those two
-/// and custom properties. The set is the grammar registry, not a second hand list.
+/// and custom properties. Derived directly from the single generated registry.
 #[must_use]
 pub fn all_longhand_names() -> &'static [&'static str] {
     static NAMES: OnceLock<Vec<&'static str>> = OnceLock::new();
     NAMES
         .get_or_init(|| {
-            PROPERTY_REGISTRY
+            crate::generated_properties::PROPERTY_SPECS
                 .iter()
-                .copied()
-                .filter(|name| property_grammar(name).is_some() && !excluded_from_all(name))
+                .filter(|spec| !spec.excluded_from_all && property_grammar(spec.name).is_some())
+                .map(|spec| spec.name)
                 .collect()
         })
         .as_slice()
-}
-
-fn excluded_from_all(name: &str) -> bool {
-    matches!(
-        name,
-        "all"
-            | "animation"
-            | "background"
-            | "border"
-            | "border-block"
-            | "border-block-color"
-            | "border-block-style"
-            | "border-block-width"
-            | "border-bottom"
-            | "border-color"
-            | "border-image"
-            | "border-inline"
-            | "border-inline-color"
-            | "border-inline-style"
-            | "border-inline-width"
-            | "border-left"
-            | "border-radius"
-            | "border-right"
-            | "border-style"
-            | "border-top"
-            | "border-width"
-            | "columns"
-            | "column-rule"
-            | "container"
-            | "direction"
-            | "flex"
-            | "flex-flow"
-            | "font"
-            | "gap"
-            | "grid"
-            | "grid-area"
-            | "grid-column"
-            | "grid-row"
-            | "grid-template"
-            | "inset"
-            | "inset-block"
-            | "inset-inline"
-            | "list-style"
-            | "margin"
-            | "margin-block"
-            | "margin-inline"
-            | "mask"
-            | "outline"
-            | "overflow"
-            | "overscroll-behavior"
-            | "padding"
-            | "padding-block"
-            | "padding-inline"
-            | "place-content"
-            | "place-items"
-            | "place-self"
-            | "scroll-margin"
-            | "scroll-padding"
-            | "text-decoration"
-            | "text-emphasis"
-            | "transition"
-            | "unicode-bidi"
-    )
 }
 
 #[cfg(test)]
@@ -2149,5 +2158,172 @@ mod features {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn generated_registry_is_sorted_unique_dense_and_honest_about_supports() {
+        let specs = crate::generated_properties::PROPERTY_SPECS;
+        assert!(specs.len() > 800);
+        for (idx, spec) in specs.iter().enumerate() {
+            assert_eq!(usize::from(spec.id.0), idx);
+            if idx > 0 {
+                assert!(
+                    specs[idx - 1].name < spec.name,
+                    "duplicate or unsorted: {}",
+                    spec.name
+                );
+            }
+        }
+        assert!(super::EFFECTFUL_PROPERTIES.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(
+            super::property_camel_case("mix-blend-mode"),
+            Some("mixBlendMode")
+        );
+        assert_eq!(super::property_camel_case("float"), Some("cssFloat"));
+        assert!(super::is_inherited_property("color"));
+        assert!(!super::is_inherited_property("display"));
+        assert!(super::is_inherited_property("font-variation-settings"));
+        assert!(super::is_inherited_property("scrollbar-color"));
+
+        // Honest CSS.supports / @supports: effectful properties report true; no-effect report false.
+        assert!(crate::supports_declaration_text("display", "grid"));
+        assert!(crate::supports_declaration_text(
+            "mix-blend-mode",
+            "multiply"
+        ));
+        assert!(crate::supports_declaration_text(
+            "content-visibility",
+            "hidden"
+        ));
+        assert!(crate::supports_declaration_text("ruby-position", "over"));
+        assert!(crate::supports_declaration_text(
+            "font-variant-numeric",
+            "tabular-nums"
+        ));
+        assert!(crate::supports_declaration_text("--custom", "123"));
+        assert!(!crate::supports_declaration_text("mix-blend-mode", "bogus"));
+        assert!(!crate::supports_declaration_text(
+            "background-blend-mode",
+            "multiply"
+        ));
+        assert!(!crate::supports_declaration_text("scrollbar-width", "thin"));
+        assert!(!crate::supports_declaration_text(
+            "backface-visibility",
+            "hidden"
+        ));
+        assert!(!crate::supports_declaration_text(
+            "transform-style",
+            "preserve-3d"
+        ));
+        assert!(!crate::supports_declaration_text("accent-color", "red"));
+        assert!(!crate::supports_declaration_text(
+            "font-optical-sizing",
+            "none"
+        ));
+        assert!(!crate::supports_declaration_text("src", "url(a.woff2)"));
+        // CSS Cascade 4 §4.1: unknown properties reject even CSS-wide keywords and var().
+        assert!(!validate_declaration_value(
+            "definitely-not-a-property",
+            &parse("initial")
+        ));
+        assert!(!validate_declaration_value(
+            "definitely-not-a-property",
+            &parse("var(--x)")
+        ));
+        assert!(!validate_declaration_value(
+            "isolation",
+            &parse("auto isolate")
+        ));
+    }
+
+    #[test]
+    fn section48_properties_validate_strictly() {
+        // Section 4.8 strict parsing checks.
+        for (prop, good, bad) in [
+            ("mix-blend-mode", "multiply", "bogus"),
+            (
+                "background-blend-mode",
+                "multiply, screen",
+                "multiply, nope",
+            ),
+            ("backface-visibility", "hidden", "both"),
+            ("transform-style", "preserve-3d", "3d"),
+            ("transform-box", "fill-box", "margin-box"),
+            ("perspective-origin", "left 10px top 20%", "10px 20px 30px"),
+            ("offset-path", "ray(45deg) border-box", "nonsense"),
+            ("offset-distance", "50%", "red"),
+            ("content-visibility", "hidden", "collapse"),
+            ("contain-intrinsic-size", "auto 100px", "bogus"),
+            ("anchor-name", "--nav, --menu", "nav"),
+            ("anchor-scope", "--nav", "nav"),
+            ("position-area", "top left", "bogus"),
+            ("position-anchor", "--nav", "10px"),
+            ("position-visibility", "no-overflow", "hidden"),
+            (
+                "font-variation-settings",
+                "'wght' 700, 'wdth' 85",
+                "'bad' 700",
+            ),
+            ("font-optical-sizing", "none", "auto none"),
+            ("font-palette", "dark", "bright"),
+            ("font-size-adjust", "ex-height 0.5", "0.5 ex-height"),
+            (
+                "font-variant-ligatures",
+                "common-ligatures no-contextual",
+                "common-ligatures no-common-ligatures",
+            ),
+            (
+                "font-variant-numeric",
+                "lining-nums tabular-nums",
+                "lining-nums oldstyle-nums",
+            ),
+            (
+                "font-variant-east-asian",
+                "jis04 full-width ruby",
+                "jis04 jis78",
+            ),
+            ("font-variant-emoji", "emoji", "bitmap"),
+            ("font-variant-position", "super", "baseline"),
+            ("font-synthesis-weight", "none", "bold"),
+            ("text-emphasis-style", "open dot", "open filled"),
+            ("text-underline-position", "under left", "left right"),
+            ("text-decoration-skip-ink", "all", "auto none"),
+            ("text-autospace", "ideograph-alpha insert", "insert replace"),
+            ("text-spacing-trim", "trim-both", "bogus"),
+            ("text-box-trim", "trim-both", "trim-all"),
+            ("text-box-edge", "cap alphabetic", "alphabetic cap"),
+            ("text-combine-upright", "digits 3", "digits 5"),
+            ("text-size-adjust", "120%", "-10%"),
+            ("white-space-collapse", "preserve-breaks", "nowrap"),
+            (
+                "hanging-punctuation",
+                "first force-end",
+                "force-end allow-end",
+            ),
+            ("hyphenate-character", "'~'", "12px"),
+            ("hyphenate-limit-chars", "6 3 2", "1 2 3 4"),
+            ("hyphenate-limit-lines", "2", "auto"),
+            ("initial-letter", "2 3", "0.5"),
+            ("ruby-position", "alternate over", "over under"),
+            ("ruby-align", "space-between", "justify"),
+            ("ruby-overhang", "spaces", "none"),
+            ("-webkit-line-clamp", "3", "0"),
+            ("scrollbar-width", "thin", "10px"),
+            ("scrollbar-color", "red blue", "red"),
+            ("scrollbar-gutter", "stable both-edges", "auto both-edges"),
+            ("overflow-anchor", "none", "auto none"),
+            ("overflow-clip-margin", "padding-box 4px", "-2px"),
+            ("scroll-margin-top", "12px", "auto"),
+            ("scroll-padding-top", "10%", "-5px"),
+        ] {
+            assert!(
+                validate_declaration_value(prop, &parse(good)),
+                "{prop}: {good} should be valid"
+            );
+            assert!(
+                !validate_declaration_value(prop, &parse(bad)),
+                "{prop}: {bad} should be invalid"
+            );
+        }
     }
 }

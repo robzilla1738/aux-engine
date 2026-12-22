@@ -33,25 +33,44 @@ url = "https://github.com/WebAssembly/spec"
 revision = "bd8d0ce97aec7c9e85cef104c387327a2c4e675b"
 purpose = "WebAssembly core/spec test suites (N16 acceptance)"
 
+[corpus.web-features]
+url = "https://github.com/web-platform-dx/web-features"
+revision = "975f1b58c18121726925b6fd9a7f8fa8cd0cd1dd"
+purpose = "WebDX web-features v3.51.0 catalog and Baseline status definitions (TRUTH-31, row D2)"
+
+[corpus.interop]
+url = "https://github.com/web-platform-tests/interop"
+revision = "f6a49dffb6e7880caf693c3b3dfae61f8d49a82e"
+purpose = "WPT Interop 2021–2026 focus area lists and WebDX feature mappings (TRUTH-31, row D2)"
+
 # Browser-parity benchmark suites for the pinned perf lab (SPEC §1, §23).
-# These run only on pinned lab hardware against reference browsers; the
-# engine-owned deterministic proxy in ae-testing covers every merge.
-# Provisioning is manual on the lab host (licenses permit local benchmarking);
-# the lab report records the exact revision used. Never float to a moving branch.
+# Every suite is pinned to an exact upstream commit SHA and deterministic
+# sorted-tree SHA-256 digest (over `<path>\0<file-sha256>\n` for all tracked
+# files). Provision and verify with `node tools/ci/provision-corpora.ts --benches-only`.
+# Run via `node tools/perf/browser-bench/cli.ts`. Never float to a moving branch.
 
 [bench.speedometer]
-suite = "Speedometer 3.x"
-revision = "main-2026-11"
+suite = "Speedometer 3.1"
+url = "https://github.com/WebKit/Speedometer"
+revision = "1386415be8fef2f6b6bbdbe1828872471c5d802a"
+digest = "2c09803be0d706bc884d7a0148a4f8bd363207c0b5c1b60f58f860725bd38060"
+entry = "index.html"
 purpose = "Real-app hot-path parity claim: strictly above fastest shipping engine, same machine"
 
 [bench.jetstream]
-suite = "JetStream 3"
-revision = "main-2026-11"
+suite = "JetStream 3.0"
+url = "https://github.com/WebKit/JetStream"
+revision = "06785cf861ac44855f168cbbe829278c2802e6de"
+digest = "c51886985b3c58f025c1798908375bbc738aadb883009980e0d04e1b3e1e3cfa"
+entry = "index.html"
 purpose = "JS/Wasm throughput parity claim: strictly above fastest shipping engine, same machine"
 
 [bench.motionmark]
-suite = "MotionMark 1.3"
-revision = "main-2026-11"
+suite = "MotionMark 1.3.1"
+url = "https://github.com/WebKit/MotionMark"
+revision = "be2a5fea89b6ef411b053ebeb95a6302b3dc0ecb"
+digest = "3ab5f5b8157508c5911d8e0d55055eceaa0d54eb11f50153caa1319788fe2163"
+entry = "MotionMark/index.html"
 purpose = "Graphics parity claim: strictly above fastest shipping engine, same machine"
 
 # Reference oracle binaries. macOS arm64 is the primary platform per SPEC §1;
@@ -94,3 +113,66 @@ sha256-linux-x64 = "7b30ac3c51d43bd614c4b382d5425c5e950792aa4a1c31bba7c95c752afc
 url-linux-arm64 = "https://storage.googleapis.com/chrome-for-testing-public/160.0.8195.7/linux-arm64/chromedriver-linux-arm64.zip"
 sha256-linux-arm64 = "dbb8fa27912a9a39cc0cfd80dcafaffac181daa5173bd5ddc23826b445593926"
 purpose = "WebDriver binary matching the pinned Chrome-for-Testing build for upstream wpt run chrome"
+
+# Extended conformance, compatibility, and benchmark suites pinned by exact
+# upstream commit revision and Git tree hash (`git rev-parse <revision>^{tree}`).
+# Kept under [suite.*] so default `provision-corpora.ts` does not auto-clone
+# multi-gigabyte repositories until the owning lane runner fetches them.
+
+[suite.webgpu-cts]
+url = "https://github.com/gpuweb/cts"
+revision = "4bb3570b7ec5a0b76926627fd6ac1a07c437b718"
+tree-sha = "f2a12dc69840a5b56e9c54a0d67f3d822172b92d"
+purpose = "WebGPU Conformance Test Suite (GFX-03, SPEC §1)"
+
+[suite.webgl-cts]
+url = "https://github.com/KhronosGroup/WebGL"
+revision = "39443210f7f81db4773eb104facadfb85d05dfa4"
+tree-sha = "8ec43135ce903b59b9f983e99eb6e840e31ea4cf"
+subdir = "sdk/tests"
+purpose = "Khronos WebGL Conformance Test Suite (GFX lane)"
+
+[suite.autobahn]
+url = "https://github.com/crossbario/autobahn-testsuite"
+revision = "9afe7cf359e27cc6bdadc2a3d6926439b215abc9"
+tree-sha = "d0f24b18c62f78c257d0a4b582fc62c6e0fa2d30"
+purpose = "Autobahn WebSocket protocol conformance suite (NET lane)"
+
+[suite.h2spec]
+url = "https://github.com/summerwind/h2spec"
+revision = "af83a65f0b6273ef38bf778d400d98892e7653d8"
+tree-sha = "9bf51861caac2a6558a361aee641241ad282e741"
+purpose = "HTTP/2 RFC 9113 conformance testing tool (NET lane)"
+
+[suite.quic-interop-runner]
+url = "https://github.com/quic-interop/quic-interop-runner"
+revision = "1458e18e271c55dae8acc972ee54714296b60c8f"
+tree-sha = "6f0df15abf40fe909f313c2225d0951a160188ad"
+purpose = "QUIC and HTTP/3 interoperability test runner (NET lane)"
+
+[suite.pdfjs-corpus]
+url = "https://github.com/mozilla/pdf.js"
+revision = "fee7cd0a70f98f3b3daed070ea6a3e16596b842d"
+tree-sha = "b04a74e54953f645145e00b86e798d3285e095bd"
+subdir = "test/pdfs"
+purpose = "Mozilla pdf.js PDF rendering and parsing corpus (MEDIA lane)"
+
+[suite.easylist]
+url = "https://github.com/easylist/easylist"
+revision = "578ea6da635380541a21e29e08efe16eb91e4470"
+tree-sha = "80c02c498cfd421a5f888a47830270b8da441b06"
+purpose = "EasyList content-blocking filter corpus (EXT lane)"
+
+[suite.playwright]
+url = "https://github.com/microsoft/playwright"
+revision = "3e38e4b306c5b944b6efe854ab6c9c9a2f94b52a"
+tree-sha = "262217f86221409b6abfaaebc261260cb4aff788"
+subdir = "tests"
+purpose = "Playwright browser automation and real-world compat test suite (DEV/TRUTH lanes)"
+
+[suite.stylebench]
+url = "https://github.com/WebKit/WebKit"
+revision = "bbea2b3b7fd3052d1e163cc9f2bb0cee810751c5"
+tree-sha = "d20e626d14424772b6a0c35df975b0a611ddb7a9"
+subdir = "PerformanceTests/StyleBench"
+purpose = "WebKit StyleBench CSS resolution and invalidation benchmark (R lane)"

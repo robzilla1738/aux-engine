@@ -74,6 +74,7 @@ pub(crate) fn layout(
     env: &BoxEnv<'_>,
     state: &mut FlowState,
 ) -> Result<(), LayoutError> {
+    LayoutError::check_stack()?;
     let ctx = GridCtx::new(element, env)?;
     let explicit = ctx.columns.len();
     let mut row_count = ctx.rows.len();
@@ -280,6 +281,7 @@ pub(crate) fn inline_intrinsic_cached(
     inherited: &crate::used::Inherited,
     cache: Option<&LayoutCache>,
 ) -> Result<(f64, f64), LayoutError> {
+    LayoutError::check_stack()?;
     if establishes_subgrid(element.style, "grid-template-columns") {
         return block::flow_content_intrinsic_cached(element, fonts, inherited, cache);
     }

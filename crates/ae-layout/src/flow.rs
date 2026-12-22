@@ -319,6 +319,7 @@ pub(crate) fn sticky_insets(
     }
 }
 
+#[derive(Clone, Copy)]
 struct StickyPort {
     x: f64,
     y: f64,
@@ -342,31 +343,33 @@ pub(crate) fn apply_sticky(fragment: &mut Fragment, constraint: &ConstraintSpace
     apply_sticky_node(fragment, &port, None);
 }
 
-fn apply_sticky_node(fragment: &mut Fragment, port: &StickyPort, cb: Option<PhysicalRect>) {
-    if let Some(cb) = cb
-        && let Some(insets) = fragment.sticky
-    {
-        let (dx, dy) = sticky_delta(fragment.rect, insets, cb, port);
-        shift_fragment(fragment, dx, dy);
-    }
-    let child_cb = padding_rect(fragment);
-    let child_port = if fragment.scrollport {
-        StickyPort {
-            x: child_cb.x,
-            y: child_cb.y,
-            width: child_cb.width,
-            height: Some(child_cb.height),
+fn apply_sticky_node(
+    root: &mut Fragment,
+    initial_port: &StickyPort,
+    initial_cb: Option<PhysicalRect>,
+) {
+    let mut stack = vec![(root, *initial_port, initial_cb)];
+    while let Some((fragment, port, cb)) = stack.pop() {
+        if let Some(cb) = cb
+            && let Some(insets) = fragment.sticky
+        {
+            let (dx, dy) = sticky_delta(fragment.rect, insets, cb, &port);
+            shift_fragment(fragment, dx, dy);
         }
-    } else {
-        StickyPort {
-            x: port.x,
-            y: port.y,
-            width: port.width,
-            height: port.height,
+        let child_cb = padding_rect(fragment);
+        let child_port = if fragment.scrollport {
+            StickyPort {
+                x: child_cb.x,
+                y: child_cb.y,
+                width: child_cb.width,
+                height: Some(child_cb.height),
+            }
+        } else {
+            port
+        };
+        for child in fragment.children.iter_mut().rev() {
+            stack.push((child, child_port, Some(child_cb)));
         }
-    };
-    for child in &mut fragment.children {
-        apply_sticky_node(child, &child_port, Some(child_cb));
     }
 }
 

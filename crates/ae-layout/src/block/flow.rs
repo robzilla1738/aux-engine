@@ -197,26 +197,27 @@ pub(super) fn element_is_ifc(
 /// non-atomic descendants (CSS 2.2 §9.2.1.1 block-in-inline content).
 fn inline_contains_block(
     node: &ElementNode<'_>,
-    inherited: &Inherited,
+    initial_inherited: &Inherited,
 ) -> Result<bool, LayoutError> {
-    for child in &node.children {
-        let Node::Element(element) = child else {
-            continue;
-        };
-        let used = resolve(element.style, inherited)?;
-        if used.display == Display::None
-            || used.position.is_out_of_flow()
-            || used.float_side.is_some()
-        {
-            continue;
-        }
-        if is_block_level(used.display) {
-            return Ok(true);
-        }
-        if used.display == Display::Inline
-            && inline_contains_block(element, &inherited.child(&used))?
-        {
-            return Ok(true);
+    let mut stack = vec![(node, *initial_inherited)];
+    while let Some((current, inherited)) = stack.pop() {
+        for child in current.children.iter().rev() {
+            let Node::Element(element) = child else {
+                continue;
+            };
+            let used = resolve(element.style, &inherited)?;
+            if used.display == Display::None
+                || used.position.is_out_of_flow()
+                || used.float_side.is_some()
+            {
+                continue;
+            }
+            if is_block_level(used.display) {
+                return Ok(true);
+            }
+            if used.display == Display::Inline {
+                stack.push((element, inherited.child(&used)));
+            }
         }
     }
     Ok(false)
@@ -799,6 +800,7 @@ pub(super) fn push_inline<'a>(
     path: &[usize],
     emit: &InlineEmit<'_>,
 ) -> Result<(), LayoutError> {
+    LayoutError::check_stack()?;
     let used = resolve(element.style, inherited)?;
     if used.display == Display::None {
         return Ok(());
@@ -1239,6 +1241,7 @@ fn push_mixed_inline<'a>(
     flow: &mut MixedInlineFlow<'a, '_>,
     parent_groups: &[NodeSlot],
 ) -> Result<(), LayoutError> {
+    LayoutError::check_stack()?;
     let node_used = resolve_cached(
         node.style,
         &flow.env.ctx.inherited,

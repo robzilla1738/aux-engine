@@ -329,7 +329,7 @@ Dated checkpoint notes record the original measurements. Use
 
 ### N03 — M1 HTML5, FastPath Parser, Quirks, XML & Pure-Rust XSLT 1.0
 - **State**: `verified` (checkpoint merged from `lane/n03-html-xml-xslt` @ `41aa56d`. html5lib tree, tokenizer, and serializer corpora passed on the lane. Full WPT `/xml/xslt` and the OASIS corpus are not vendored. `format-number` has no locale data. `key()` indexes the source document only. Full WPT tree conformance (2026-12-09): the official WPT `.dat` tree corpus (`.corpora/wpt/html/syntax/parsing/resources`, 3,904 runs) is **3,898/3,904 (99.85%)** under the WPT tree-only convention (the official WPT runner ignores the legacy `#errors` sections); the 6 remaining runs are all `scripted_*` fixtures that require a scripting host, and every non-scripted tree is exact. Under the strict legacy diagnostic-count convention the result is 3,547/3,904; the 357 differences are `#errors` rows contradicted by html5lib 1.1 and the spec (see `evidence/html5lib-tree-2026-12-09.strict.json`). The upstream tokenizer corpus is **7,046/7,050**; the four residuals exercise unpaired surrogate input and need a UTF-16 tokenizer input path.)
-- **Live caller**: `crates/ae-shell-headless/src/render.rs`, `crates/ae-js-vm/src/exec/xslt.rs`
+- **Live caller**: `crates/ae-page/src/render.rs`, `crates/ae-js-vm/src/exec/xslt.rs`
 - **Requirements covered**: §7 (HTML5 tokenizer/tree builder, SIMD scanner, speculative preload scanner, `HTMLFastPathParser`, Declarative Shadow DOM, Quirks Mode, XML/XHTML, pure-safe-Rust XSLT 1.0)
 - **Implementation prerequisites**: `N00` (`ae-base`), `N01` (`ae-specgen` HTML tables)
 - **Acceptance prerequisites**: `N01` (`html5lib-tests`, WPT `/html/syntax`, `/quirks`, `/xml/xslt`)

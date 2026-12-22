@@ -20,6 +20,7 @@ pub type Id = *mut c_void;
 /// Any Objective-C selector (`SEL`), as returned by `sel_registerName`.
 pub type Sel = *mut c_void;
 /// Any Objective-C method implementation (`IMP`).
+// SAFETY: Objective-C method implementation (`IMP`) function-pointer type; callers must match the selector's concrete signature before invocation.
 pub type Imp = unsafe extern "C-unwind" fn();
 /// Core Graphics point (double precision on every 64-bit AppKit build).
 #[repr(C)]
@@ -76,6 +77,7 @@ pub const YES: i8 = 1;
 /// `NO`.
 pub const NO: i8 = 0;
 
+// SAFETY: Objective-C runtime and AppKit C ABI declarations; callers uphold liveness, NUL-termination, and ABI contracts.
 unsafe extern "C" {
     fn objc_msgSend();
     fn objc_msgSendSuper();
@@ -245,6 +247,7 @@ fn c_string(name: &str) -> std::ffi::CString {
 /// # Safety
 /// `obj` must be a live instance responding to `sel`, and `R` must be the message's real ABI
 /// return type (`()` for a void message).
+// SAFETY: Caller guarantees `obj` is a live instance responding to `sel` and `R` matches the message's ABI return type.
 pub unsafe fn send0<R>(obj: Id, sel: Sel) -> R {
     // SAFETY: caller guarantees the object, selector and ABI; `objc_msgSend` is the documented
     // dispatch entry point and every argument after the selector is register-passed on arm64.
@@ -333,6 +336,7 @@ pub unsafe fn class_name(obj: Id) -> String {
 ///
 /// # Safety
 /// `obj` must be a live Objective-C object.
+// SAFETY: Caller guarantees `obj` is a live Objective-C object.
 pub unsafe fn retain(obj: Id) -> Id {
     // SAFETY: caller guarantees liveness; `objc_retain` returns its argument.
     unsafe { objc_retain(obj) }
@@ -405,6 +409,7 @@ pub fn register_subclass(
     }
 }
 
+// SAFETY: Objective-C runtime `class_addIvar` C ABI declaration; callers pass an unregistered class pair and NUL-terminated names.
 unsafe extern "C" {
     #[link_name = "class_addIvar"]
     fn class_add_ivar_raw(
@@ -470,6 +475,7 @@ pub fn activate_app() {
 ///
 /// # Safety
 /// `obj` must be a live object whose `sel` returns `NSUInteger`.
+// SAFETY: Caller guarantees `obj` is a live object whose `sel` returns `NSUInteger`.
 pub unsafe fn send_count(obj: Id, sel: Sel) -> usize {
     // SAFETY: caller guaranteed the object and an `NSUInteger`-returning selector.
     unsafe { send0::<usize>(obj, sel) }
@@ -511,6 +517,7 @@ pub unsafe fn subview_count(view: Id) -> usize {
 ///
 /// # Safety
 /// `view` must be a live `NSView`.
+// SAFETY: Caller guarantees `view` is a live `NSView` (or null).
 pub unsafe fn view_window(view: Id) -> Option<Id> {
     if view.is_null() {
         return None;
@@ -591,6 +598,7 @@ fn colour_attribute_name() -> Option<Id> {
 /// `font` and `colour` must be live AppKit objects; the returned dictionary is autoreleased and
 /// valid for the current call only.
 #[must_use]
+// SAFETY: Caller guarantees `font` and `colour` are live AppKit objects.
 pub unsafe fn text_attributes(font: Id, colour: Id) -> Option<Id> {
     let dictionary_class = class("NSMutableDictionary")?;
     let (Some(font_key), Some(colour_key)) = (font_attribute_name(), colour_attribute_name())
@@ -614,6 +622,7 @@ pub unsafe fn text_attributes(font: Id, colour: Id) -> Option<Id> {
 ///
 /// # Safety
 /// As [`send0`]; both arguments must match the selector's ABI.
+// SAFETY: Caller guarantees `obj` is live, responds to `sel`, and `A`, `B`, `R` match the selector's ABI.
 pub unsafe fn send_two<R, A, B>(obj: Id, sel: Sel, a: A, b: B) -> R {
     // SAFETY: caller guarantees the object, selector and argument ABI.
     let msg: unsafe extern "C-unwind" fn(Id, Sel, A, B) -> R = unsafe {
@@ -721,6 +730,7 @@ pub fn rgb_colour(red: f64, green: f64, blue: f64) -> Option<Id> {
     (!colour.is_null()).then_some(colour)
 }
 
+// SAFETY: Objective-C runtime, CoreGraphics, AppKit, and libc C ABI declarations; callers validate pointers, sizes, and ownership.
 unsafe extern "C" {
     fn class_getInstanceVariable(class: Id, name: *const i8) -> *mut std::ffi::c_void;
     fn object_getIvar(obj: Id, ivar: *mut std::ffi::c_void) -> Id;
@@ -733,6 +743,7 @@ unsafe extern "C" {
         info: *mut std::ffi::c_void,
         data: *const std::ffi::c_void,
         size: usize,
+        // SAFETY: CoreGraphics release callback signature matching `CGDataProviderReleaseDataCallback`.
         release: Option<
             unsafe extern "C-unwind" fn(*mut std::ffi::c_void, *const std::ffi::c_void, usize),
         >,
@@ -827,6 +838,7 @@ impl Image {
 }
 
 /// Provider release callback: frees the copied buffer.
+// SAFETY: Invoked exclusively by CoreGraphics with the `malloc`ed buffer created in `Image::new`.
 unsafe extern "C-unwind" fn release_buffer(
     _info: *mut std::ffi::c_void,
     data: *const std::ffi::c_void,
@@ -870,6 +882,7 @@ pub fn draw_image(image: &Image, rect: CGRect) {
 ///
 /// # Safety
 /// `element` must be a live accessibility element and `notification` a notification name.
+// SAFETY: Caller guarantees `element` is a live accessibility element and `notification` is a valid notification name.
 pub unsafe fn post_a11y(element: Id, notification: Id) {
     // SAFETY: caller guarantees both; the function only reads them.
     unsafe { NSAccessibilityPostNotification(element, notification) };
@@ -901,6 +914,7 @@ pub fn children_changed_notification() -> Option<Id> {
 /// # Safety
 /// `class` must be a live class that declares the variable.
 #[must_use]
+// SAFETY: Caller guarantees `class` is a live Objective-C class.
 pub unsafe fn ivar(class: Id, name: &str) -> Option<*mut std::ffi::c_void> {
     let name = c_string(name);
     // SAFETY: caller guarantees the class; the name is NUL-terminated for the call.
@@ -950,6 +964,7 @@ pub fn id_array(objects: &[Id]) -> Id {
 ///
 /// # Safety
 /// `element` must be live and `value` a valid value for `attribute` (`@"AXChildren"` here).
+// SAFETY: Caller guarantees `element` is live and `value` is valid for `attribute`.
 pub unsafe fn set_a11y_override(element: Id, value: Id, attribute: Id) {
     // SAFETY: caller guarantees the objects; the selector copies what it needs.
     unsafe {
@@ -974,6 +989,7 @@ pub const NOT_FOUND: usize = usize::MAX;
 ///
 /// # Safety
 /// `obj` must be live and implement the selector; both ranges are value types.
+// SAFETY: Caller guarantees `obj` is live and implements `sel` with `(Id, NSRange, NSRange)`.
 pub unsafe fn send_text_ranges(obj: Id, sel: Sel, text: Id, first: NSRange, second: NSRange) {
     // SAFETY: caller guarantees the receiver and selector; the aggregates are register-passed.
     unsafe {
@@ -992,6 +1008,7 @@ pub unsafe fn send_text_ranges(obj: Id, sel: Sel, text: Id, first: NSRange, seco
 /// # Safety
 /// `text` must be a live `NSString` or null.
 #[must_use]
+// SAFETY: Caller guarantees `text` is a live `NSString` or null.
 pub unsafe fn string_value(text: Id) -> Option<String> {
     if text.is_null() {
         return None;
@@ -1046,6 +1063,7 @@ pub unsafe fn convert_rect_to_window(view: Id, rect: CGRect) -> CGRect {
 /// # Safety
 /// `window` must be live.
 #[must_use]
+// SAFETY: Caller guarantees `window` is a live `NSWindow`.
 pub unsafe fn convert_rect_to_screen(window: Id, rect: CGRect) -> CGRect {
     // SAFETY: caller guarantees liveness; `convertRectToScreen:` takes one rect.
     unsafe {

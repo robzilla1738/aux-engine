@@ -19,6 +19,7 @@ members = [
     "crates/ae-text",
     "crates/ae-layout",
     "crates/ae-ipc-schema",
+    "crates/ae-idl",
     "crates/ae-ipc",
     "crates/ae-sandbox",
     "crates/ae-kernel",
@@ -130,6 +131,8 @@ hickory-proto = { version = "0.26.4", default-features = false, features = ["std
 aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys", "alloc"] }
 ed25519-compact = { version = "2.6.1", default-features = false }
 bytes = "1"
+# ae-net NET-02: single-threaded OS readiness poller (kqueue/epoll/wepoll) for NetworkService reactor.
+mio = { version = "=1.2.4", features = ["os-poll", "net"] }
 # ICU4X-backed UTS #46 (WHATWG configuration) — replaces hand-rolled partial
 # IDNA mapping per SPEC §7 approved-dependency policy.
 idna = "1"

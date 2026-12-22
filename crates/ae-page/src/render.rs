@@ -2758,15 +2758,18 @@ document.getElementById('t').style.backgroundColor = 'green';
     }
 
     #[test]
-    fn runaway_animation_frame_records_error_and_still_renders_page() -> TestResult {
+    fn runaway_animation_frame_records_cutoff_and_still_renders_page() -> TestResult {
         let html = "<!doctype html><body style=\"margin:0\"><p>Rendered</p><script>requestAnimationFrame(function () { while (true) {} });</script></body>";
-        let page = render_html(html, &options(120.0))?;
+        let mut opts = options(120.0);
+        opts.animation_pump_budget = Some(std::time::Duration::from_millis(100));
+        let page = render_html(html, &opts)?;
         assert!(page.diagnostics.glyph_runs > 0);
-        assert_eq!(page.diagnostics.script_errors, 1);
+        assert_eq!(page.diagnostics.script_errors, 0);
+        assert_eq!(page.diagnostics.script_cutoffs, 1);
         assert!(
-            page.script_error_messages[0].contains("instruction fuel exhausted"),
+            page.script_cutoff_messages[0].contains("animation-frame script stopped"),
             "{:?}",
-            page.script_error_messages
+            page.script_cutoff_messages
         );
         Ok(())
     }

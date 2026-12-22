@@ -1,0 +1,395 @@
+import types;
+
+/// Frozen high-priority input IPC interface (pointer, wheel, key, composition, touch, edit commands).
+interface Input @id(1) @version(1) {
+    /// Maximum UTF-8 bytes for DOM `key`, `code`, or printable `text`.
+    const MAX_KEY_TEXT_BYTES = 1024;
+    /// Maximum UTF-8 bytes for IME composition text.
+    const MAX_IME_TEXT_BYTES = 16384;
+    /// Maximum coalesced or predicted pointer samples per event.
+    const MAX_COALESCED_SAMPLES = 64;
+    /// Maximum changed touch points per touch event.
+    const MAX_TOUCH_POINTS = 32;
+
+    /// Non-zero monotonic input event identifier for ack and INP timing correlation.
+    id EventId @nonzero;
+
+    /// Pointer hardware kind matching Pointer Events.
+    enum PointerType {
+        /// Mouse pointer.
+        Mouse = 0,
+        /// Stylus or pen.
+        Pen = 1,
+        /// Touch contact.
+        Touch = 2,
+    }
+
+    /// Pointer lifecycle action.
+    enum PointerAction {
+        /// Contact or button pressed.
+        Down = 0,
+        /// Contact or button released.
+        Up = 1,
+        /// Position updated.
+        Move = 2,
+        /// Contact cancelled by platform or capture transfer.
+        Cancel = 3,
+        /// Pointer entered view.
+        Enter = 4,
+        /// Pointer left view.
+        Leave = 5,
+    }
+
+    /// Wheel delta unit matching DOM `WheelEvent.deltaMode`.
+    enum WheelDeltaMode {
+        /// CSS pixels.
+        Pixel = 0,
+        /// Lines.
+        Line = 1,
+        /// Pages.
+        Page = 2,
+    }
+
+    /// Key transition direction.
+    enum KeyAction {
+        /// Key pressed.
+        Down = 0,
+        /// Key released.
+        Up = 1,
+    }
+
+    /// IME composition phase.
+    enum CompositionAction {
+        /// Composition started.
+        Start = 0,
+        /// Uncommitted marked text updated.
+        Preedit = 1,
+        /// Text committed into editor.
+        Commit = 2,
+        /// Composition aborted.
+        Cancel = 3,
+    }
+
+    /// High-level editor command executed by the single editor in `ae-dom`.
+    enum EditCommand {
+        /// Undo last edit.
+        Undo = 0,
+        /// Redo undone edit.
+        Redo = 1,
+        /// Cut selection to clipboard.
+        Cut = 2,
+        /// Copy selection to clipboard.
+        Copy = 3,
+        /// Paste clipboard text.
+        Paste = 4,
+        /// Select all content.
+        SelectAll = 5,
+        /// Delete backward by grapheme.
+        DeleteBackward = 6,
+        /// Delete forward by grapheme.
+        DeleteForward = 7,
+        /// Delete backward by word.
+        DeleteWordBackward = 8,
+        /// Delete forward by word.
+        DeleteWordForward = 9,
+        /// Insert newline or line break.
+        InsertNewline = 10,
+        /// Move caret left.
+        MoveLeft = 11,
+        /// Move caret right.
+        MoveRight = 12,
+        /// Move caret up.
+        MoveUp = 13,
+        /// Move caret down.
+        MoveDown = 14,
+        /// Move caret to line start.
+        MoveLineStart = 15,
+        /// Move caret to line end.
+        MoveLineEnd = 16,
+        /// Move caret to document start.
+        MoveDocStart = 17,
+        /// Move caret to document end.
+        MoveDocEnd = 18,
+    }
+
+    /// Cursor appearance requested by the renderer.
+    enum CursorKind {
+        /// Platform default arrow.
+        Default = 0,
+        /// Interactive link pointer.
+        Pointer = 1,
+        /// Text I-beam.
+        Text = 2,
+        /// Crosshair.
+        Crosshair = 3,
+        /// Move cursor.
+        Move = 4,
+        /// Open hand grab.
+        Grab = 5,
+        /// Closed hand grabbing.
+        Grabbing = 6,
+        /// Forbidden action.
+        NotAllowed = 7,
+        /// Wait spinner.
+        Wait = 8,
+        /// Progress cursor.
+        Progress = 9,
+        /// Horizontal column resize.
+        ColResize = 10,
+        /// Vertical row resize.
+        RowResize = 11,
+        /// Hidden cursor.
+        Hidden = 12,
+    }
+
+    /// One sampled pointer coordinate and stylus state.
+    struct PointerSample {
+        /// Horizontal viewport position in CSS pixels.
+        x: f32,
+        /// Vertical viewport position in CSS pixels.
+        y: f32,
+        /// Normalized pressure in `[0.0, 1.0]`.
+        pressure: f32,
+        /// X-axis tilt in degrees.
+        tilt_x: f32,
+        /// Y-axis tilt in degrees.
+        tilt_y: f32,
+        /// Barrel twist in degrees.
+        twist: f32,
+        /// Event timestamp in monotonic microseconds.
+        timestamp_us: u64,
+    }
+
+    /// Native pointer event with optional coalesced and predicted samples.
+    struct PointerEvent {
+        /// Stable pointer contact identifier.
+        pointer_id: i32,
+        /// Pointer hardware class.
+        pointer_type: PointerType,
+        /// Lifecycle action.
+        action: PointerAction,
+        /// Triggering button (`-1` when none).
+        button: i32,
+        /// Active button bitmask.
+        buttons: u16,
+        /// Consecutive click count.
+        click_count: u8,
+        /// Modifier bitmask (`1` alt, `2` ctrl, `4` meta, `8` shift).
+        modifiers: u8,
+        /// Whether this is the primary pointer of its type.
+        is_primary: bool,
+        /// Current sample.
+        sample: PointerSample,
+        /// Coalesced historical samples since the previous frame.
+        coalesced: vec<PointerSample>[MAX_COALESCED_SAMPLES],
+        /// Platform-predicted future samples.
+        predicted: vec<PointerSample>[MAX_COALESCED_SAMPLES],
+    }
+
+    /// Wheel or trackpad scroll event.
+    struct WheelEvent {
+        /// Horizontal viewport position in CSS pixels.
+        x: f32,
+        /// Vertical viewport position in CSS pixels.
+        y: f32,
+        /// Horizontal delta.
+        dx: f32,
+        /// Vertical delta.
+        dy: f32,
+        /// Z-axis delta.
+        dz: f32,
+        /// Unit of `dx`/`dy`/`dz`.
+        delta_mode: WheelDeltaMode,
+        /// Modifier bitmask.
+        modifiers: u8,
+        /// Event timestamp in monotonic microseconds.
+        timestamp_us: u64,
+        /// Whether deltas came from a continuous high-precision device.
+        precise: bool,
+    }
+
+    /// Keyboard event.
+    struct KeyEvent {
+        /// Key pressed or released.
+        action: KeyAction,
+        /// DOM `KeyboardEvent.key`.
+        key: string[MAX_KEY_TEXT_BYTES],
+        /// DOM `KeyboardEvent.code`.
+        code: string[MAX_KEY_TEXT_BYTES],
+        /// Printable text generated by this key press, if any.
+        text: string[MAX_KEY_TEXT_BYTES],
+        /// Modifier bitmask.
+        modifiers: u8,
+        /// Whether the key auto-repeated.
+        repeat: bool,
+        /// Whether IME composition is active.
+        is_composing: bool,
+        /// Event timestamp in monotonic microseconds.
+        timestamp_us: u64,
+    }
+
+    /// IME composition update.
+    struct CompositionEvent {
+        /// Composition phase.
+        action: CompositionAction,
+        /// Composition text (empty for `Cancel`).
+        text: string[MAX_IME_TEXT_BYTES],
+        /// UTF-16 selection start within `text`.
+        selection_start: u32,
+        /// UTF-16 selection end within `text`.
+        selection_end: u32,
+        /// Event timestamp in monotonic microseconds.
+        timestamp_us: u64,
+    }
+
+    /// Single touch contact.
+    struct TouchPoint {
+        /// Stable touch identifier.
+        id: i32,
+        /// Horizontal viewport position in CSS pixels.
+        x: f32,
+        /// Vertical viewport position in CSS pixels.
+        y: f32,
+        /// Contact ellipse X radius.
+        radius_x: f32,
+        /// Contact ellipse Y radius.
+        radius_y: f32,
+        /// Rotation angle in degrees.
+        rotation_angle: f32,
+        /// Normalized contact force.
+        force: f32,
+    }
+
+    /// Multi-touch event.
+    struct TouchEvent {
+        /// Touch lifecycle action.
+        action: PointerAction,
+        /// Contacts changed by this event.
+        changed: vec<TouchPoint>[MAX_TOUCH_POINTS],
+        /// Modifier bitmask.
+        modifiers: u8,
+        /// Event timestamp in monotonic microseconds.
+        timestamp_us: u64,
+    }
+
+    /// Unified trusted input event payload.
+    enum InputEvent {
+        /// Pointer or mouse event.
+        Pointer(PointerEvent) = 0,
+        /// Wheel or scroll event.
+        Wheel(WheelEvent) = 1,
+        /// Keyboard event.
+        Key(KeyEvent) = 2,
+        /// IME composition event.
+        Composition(CompositionEvent) = 3,
+        /// Editor command.
+        Edit(EditCommand) = 4,
+        /// Touch event.
+        Touch(TouchEvent) = 5,
+    }
+
+    /// Event-timing record emitted by the renderer input queue for INP tracking.
+    struct EventTiming {
+        /// Correlated input event id.
+        event_id: EventId,
+        /// Input creation time in microseconds.
+        start_us: u64,
+        /// Dispatch start time in microseconds.
+        processing_start_us: u64,
+        /// Dispatch completion time in microseconds.
+        processing_end_us: u64,
+        /// Presentation timestamp in microseconds, once presented.
+        presentation_us: option<u64>,
+        /// Interaction grouping id (`0` when non-interactive).
+        interaction_id: u32,
+    }
+
+    /// Messages sent from the host UI/kernel to the renderer input channel.
+    messages HostToRenderer {
+        /// Dispatches one trusted native input event to `view`.
+        Dispatch = 1 {
+            /// Target view.
+            view: ViewId,
+            /// Navigation generation targeted by this event.
+            nav: NavId,
+            /// Monotonic event id.
+            event_id: EventId,
+            /// Event payload.
+            event: InputEvent,
+        }
+        /// Requests pointer capture for `pointer_id` on a renderer-owned target handle.
+        SetPointerCapture = 2 {
+            /// Target view.
+            view: ViewId,
+            /// Pointer id.
+            pointer_id: i32,
+            /// Renderer-owned DOM target handle.
+            target_handle: u64,
+        }
+        /// Releases pointer capture for `pointer_id`.
+        ReleasePointerCapture = 3 {
+            /// Target view.
+            view: ViewId,
+            /// Pointer id.
+            pointer_id: i32,
+        }
+        /// Updates view focus state.
+        SetFocus = 4 {
+            /// Target view.
+            view: ViewId,
+            /// Active navigation generation.
+            nav: NavId,
+            /// Whether the view is focused.
+            focused: bool,
+        }
+        /// Input-channel liveness probe.
+        Ping = 5 {
+            /// Echoed nonce.
+            nonce: u64,
+        }
+    }
+
+    /// Messages sent from the renderer input channel back to the host.
+    messages RendererToHost {
+        /// Acknowledges handling of one input event with INP timing metadata.
+        Ack = 1 {
+            /// Target view.
+            view: ViewId,
+            /// Navigation generation.
+            nav: NavId,
+            /// Event id being acknowledged.
+            event_id: EventId,
+            /// Whether any DOM state or editor changed.
+            handled: bool,
+            /// Whether the event's default action may proceed.
+            default_allowed: bool,
+            /// Whether a frame repaint was triggered.
+            painted: bool,
+            /// Whether hovered element changed.
+            hover_changed: bool,
+            /// Event-timing record for INP.
+            timing: EventTiming,
+        }
+        /// Updates cursor appearance for `view`.
+        SetCursor = 2 {
+            /// Target view.
+            view: ViewId,
+            /// Desired cursor.
+            cursor: CursorKind,
+        }
+        /// Confirms pointer capture state transition.
+        CaptureChanged = 3 {
+            /// Target view.
+            view: ViewId,
+            /// Pointer id.
+            pointer_id: i32,
+            /// Whether capture is now active.
+            captured: bool,
+        }
+        /// Reply to `Ping`.
+        Pong = 4 {
+            /// Echoed nonce.
+            nonce: u64,
+        }
+    }
+}

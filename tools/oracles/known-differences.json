@@ -1,0 +1,18 @@
+[
+  {
+    "id": "jsc-pow-7-255-1ulp",
+    "caseId": "",
+    "sourceSubstring": "(7) ** (255)",
+    "engines": ["javascriptcore"],
+    "specCitation": "ECMA-262 §6.1.6.1.3",
+    "reason": "Number::exponentiate is implementation-approximated. Exact 7^255 is 3.16227914292292594e+215; Aux and Chrome 160.0.8195.7 return 3.162279142922926e+215 while macOS JSC returns 3.1622791429229265e+215."
+  },
+  {
+    "id": "jsc-pow-3-255-1ulp",
+    "caseId": "",
+    "sourceSubstring": "(3) ** (255)",
+    "engines": ["javascriptcore"],
+    "specCitation": "ECMA-262 §6.1.6.1.3",
+    "reason": "Number::exponentiate is implementation-approximated. Exact 3^255 is 4.63361507923815776e+121; Aux and Chrome 160.0.8195.7 return 4.633615079238158e+121 while macOS JSC returns 4.633615079238157e+121."
+  }
+]

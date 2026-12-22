@@ -1,0 +1,134 @@
+{
+  "schema": "aux-engine/fuzz-registry/1",
+  "parser_crates": {
+    "ae-agent": [
+      "agent_replay_decode"
+    ],
+    "ae-codec": [
+      "image_decode",
+      "image_png_decode",
+      "image_jpeg_decode",
+      "image_webp_decode",
+      "image_gif_decode",
+      "image_bmp_decode",
+      "image_ico_decode",
+      "compression_decode"
+    ],
+    "ae-css": [
+      "css_parse"
+    ],
+    "ae-encoding": [
+      "encoding_decode"
+    ],
+    "ae-extensions": [
+      "extensions_parse"
+    ],
+    "ae-gc": [
+      "gc_snapshot_decode"
+    ],
+    "ae-html": [
+      "html_parse"
+    ],
+    "ae-ipc-schema": [
+      "ipc_frame",
+      "ipc_input",
+      "ipc_loader",
+      "ipc_schema_decode"
+    ],
+    "ae-js-bytecode": [
+      "js_bytecode_decode"
+    ],
+    "ae-js-syntax": [
+      "js_parse"
+    ],
+    "ae-layout": [
+      "svg_parse"
+    ],
+    "ae-net": [
+      "http1_parse",
+      "h2_decode",
+      "h3_decode",
+      "hpack_decode",
+      "qpack_dyn_decode",
+      "cookies_parse",
+      "csp_security_parse",
+      "http_cache_parse",
+      "net_protocols_parse",
+      "mime_parse"
+    ],
+    "ae-pdf": [
+      "pdf_parse"
+    ],
+    "ae-regex": [
+      "regex_parse"
+    ],
+    "ae-runtime": [
+      "data_url_decode"
+    ],
+    "ae-shader": [
+      "shader_parse"
+    ],
+    "ae-specgen": [
+      "webidl_parse"
+    ],
+    "ae-storage": [
+      "storage_durable_decode",
+      "structured_clone_decode"
+    ],
+    "ae-storage-kv": [
+      "storage_durable_decode"
+    ],
+    "ae-style": [
+      "style_parse"
+    ],
+    "ae-text": [
+      "font_opentype_parse",
+      "font_woff_decode"
+    ],
+    "ae-url": [
+      "url_parse"
+    ],
+    "ae-wasm": [
+      "wasm_decode"
+    ],
+    "ae-xml": [
+      "xml_parse"
+    ],
+    "ae-xslt": [
+      "xslt_parse"
+    ]
+  },
+  "non_parser_crates": {
+    "ae-a11y": "Accessibility tree projection and macOS AX adapter; no untrusted byte/text parser.",
+    "ae-appkit": "macOS AppKit FFI wrapper.",
+    "ae-audio": "WebAudio sample mixer; no media container parser yet.",
+    "ae-base": "Core IDs, atoms, hashing, and stack guards.",
+    "ae-codegen": "IR, e-graph, and machine code emitter.",
+    "ae-compositor": "Compositor frame pacing, layers, and transform math.",
+    "ae-devtools": "CDP/BiDi session wrapper; private json.rs requires a Realm-free extraction before direct libFuzzer targeting.",
+    "ae-dom": "DOM tree data model; HTML/XML parsing lives in ae-html, ae-xml, and ae-runtime.",
+    "ae-embed": "Embedder host surface; json.rs is cfg(test) only.",
+    "ae-embed-ffi": "C ABI bindings over ae-embed.",
+    "ae-gpu": "Metal/Vulkan GPU backend wrapper.",
+    "ae-idl": "Build-time .aeidl interface compiler for repo-checked IDL files; generated codecs are fuzzed via ipc_frame, ipc_input, and ipc_loader.",
+    "ae-ipc": "OS IPC sockets and shared-memory transport; wire decoding lives in ae-ipc-schema.",
+    "ae-jit": "JIT runtime covered by differential binary targets/jit_diff.",
+    "ae-jit-masm": "Macro assembler backend.",
+    "ae-js-vm": "JS VM execution covered by differential binary targets/jit_diff; parsing lives in ae-js-syntax and ae-js-bytecode.",
+    "ae-kernel": "Browser kernel session and partition orchestration.",
+    "ae-page": "Page render pipeline coordinator extracted from ae-shell-headless; delegates untrusted parsing to ae-html, ae-css, ae-xml, and ae-net.",
+    "ae-paint": "Display list builder over typed layout fragments.",
+    "ae-raster": "CPU/GPU rasterizer over typed display lists.",
+    "ae-render-tree": "Typed render tree structure and oracle.",
+    "ae-renderer": "Sandboxed renderer process executable.",
+    "ae-sandbox": "OS process sandbox enforcement.",
+    "ae-shell": "Headed browser shell executable.",
+    "ae-shell-headless": "Headless render CLI executable.",
+    "ae-testing": "Test harnesses and evidence runners; not untrusted web input.",
+    "ae-webgpu": "WebGPU validation layer; WGSL parsing lives in ae-shader.",
+    "ae-webidl": "WebIDL binding traits and types; WebIDL text parsing lives in ae-specgen.",
+    "ae-webnn": "WebNN graph builder.",
+    "ae-webrtc": "WebRTC loopback state machine; no wire SDP parser yet.",
+    "ae-workers": "Worker messaging wrappers; structured clone decoding lives in ae-storage."
+  }
+}

@@ -16,10 +16,11 @@
 //! - **WebTransport**: stream preambles, datagram framing, and capsule
 //!   serialization are implemented at the framing layer only; no full
 //!   WebTransport session establishment over H3 exists yet.
-//! - **DNS**: wire-format codec (RFC 1035) with Happy Eyeballs v2 ordering and
-//!   a real plaintext-UDP resolver exist. The HTTP client currently uses OS
-//!   resolution via `TcpStream::connect`; it does not claim DoH/DoT/DoQ, and
-//!   encrypted transports deliberately have no API surface until implemented.
+//! - **DNS**: wire-format codec (RFC 1035), SVCB/HTTPS records (RFC 9460),
+//!   plaintext UDP/TCP, DoT (RFC 7858), DoH POST (RFC 8484), partition-scoped
+//!   TTL caching, split-horizon fallback, and non-blocking Happy Eyeballs v3
+//!   connection racing inside `service::resolver`. HTTPS `h3` bindings route to
+//!   `InitialTransport::Http3` awaiting `NET-11`'s live UDP QUIC driver.
 //!
 //! Nothing above is a stub: unimplemented integration points simply do not
 //! exist in the public API rather than existing as decorative types.
@@ -83,6 +84,7 @@ pub mod range;
 pub mod realtime;
 pub mod reputation;
 pub mod security;
+pub mod service;
 #[cfg(test)]
 mod test_http_server;
 #[cfg(test)]

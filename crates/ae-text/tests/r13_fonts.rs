@@ -11,9 +11,10 @@ use ae_text::{
 };
 
 fn corpora_font(rel: &str) -> Option<Vec<u8>> {
-    let base = std::env::var_os("AUX_CORPORA_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/Volumes/1TB/aux-engine/.corpora"));
+    let base = std::env::var_os("AUX_CORPORA_DIR").map_or_else(
+        || PathBuf::from("/Volumes/1TB/aux-engine/.corpora"),
+        PathBuf::from,
+    );
     std::fs::read(base.join("wpt").join(rel)).ok()
 }
 
@@ -287,7 +288,7 @@ fn wpt_colr_palettes_and_foreground_color_paint_distinct_colors() -> Result<(), 
             &FontPaletteSelection::Dark,
             &mut dark_cmds,
         ));
-        assert!(!normal_cmds.is_empty());
+        assert_ne!(normal_cmds.len(), 0);
         assert_ne!(
             normal_cmds, dark_cmds,
             "light/dark palette must change painted colors"
@@ -337,35 +338,71 @@ fn wpt_variable_font_shaped_and_painted_geometry_track_every_axis() -> Result<()
     let face = Face::from_bytes(&bytes, 0)?;
     assert!(face.is_variable());
     let set = FontSet::new(vec![face.clone()]);
+
+    // Real `fvar` axes of `variabletest_box.ttf`: UPWD (0..350), FVTT (0..10),
+    // VM2B (0..1000), opsz (6..128).
     let query_a = FontQuery {
         size_px: 40.0,
-        variations: vec![("wght".to_owned(), 100.0), ("wdth".to_owned(), 100.0)],
+        variations: vec![
+            ("UPWD".to_owned(), 0.0),
+            ("FVTT".to_owned(), 0.0),
+            ("VM2B".to_owned(), 0.0),
+            ("opsz".to_owned(), 12.0),
+        ],
         ..FontQuery::default()
     };
     let query_b = FontQuery {
         size_px: 40.0,
-        variations: vec![("wght".to_owned(), 900.0), ("wdth".to_owned(), 200.0)],
+        variations: vec![
+            ("UPWD".to_owned(), 350.0),
+            ("FVTT".to_owned(), 10.0),
+            ("VM2B".to_owned(), 1000.0),
+            ("opsz".to_owned(), 128.0),
+        ],
         ..FontQuery::default()
     };
-    let shaped_a = shape_text("A", &query_a, &set)?;
-    let shaped_b = shape_text("A", &query_b, &set)?;
-    let gid = shaped_a
-        .clusters
-        .first()
-        .and_then(|c| c.glyphs.first())
-        .map(|g| g.glyph_id)
-        .ok_or(TextError::InvalidFont)?;
-    let mut out_a = ae_text::GlyphOutline::default();
-    let mut out_b = ae_text::GlyphOutline::default();
-    assert!(face.write_glyph_outline(gid, 40.0, &query_a.resolved_variations(), &mut out_a));
-    assert!(face.write_glyph_outline(gid, 40.0, &query_b.resolved_variations(), &mut out_b));
-    assert_ne!(
-        out_a, out_b,
-        "changing wght/wdth axes must change painted outline"
+    let mut changed_outline = false;
+    for ch in ["A", "M", "O"] {
+        let shaped_a = shape_text(ch, &query_a, &set)?;
+        let shaped_b = shape_text(ch, &query_b, &set)?;
+        let gid = shaped_a
+            .clusters
+            .first()
+            .and_then(|c| c.glyphs.first())
+            .map(|g| g.glyph_id)
+            .ok_or(TextError::InvalidFont)?;
+        let vars_a = query_a.resolved_variations();
+        let vars_b = query_b.resolved_variations();
+        let adv_a = face
+            .glyph_advance_px(gid, 40.0, &vars_a)
+            .ok_or(TextError::InvalidFont)?;
+        let adv_b = face
+            .glyph_advance_px(gid, 40.0, &vars_b)
+            .ok_or(TextError::InvalidFont)?;
+        assert!(
+            (shaped_a.clusters[0].advance - adv_a).abs() < 1.0e-3,
+            "shaped advance {} != instance advance {} for {ch} at query_a",
+            shaped_a.clusters[0].advance,
+            adv_a
+        );
+        assert!(
+            (shaped_b.clusters[0].advance - adv_b).abs() < 1.0e-3,
+            "shaped advance {} != instance advance {} for {ch} at query_b",
+            shaped_b.clusters[0].advance,
+            adv_b
+        );
+        let mut out_a = ae_text::GlyphOutline::default();
+        let mut out_b = ae_text::GlyphOutline::default();
+        assert!(face.write_glyph_outline(gid, 40.0, &vars_a, &mut out_a));
+        assert!(face.write_glyph_outline(gid, 40.0, &vars_b, &mut out_b));
+        if out_a != out_b {
+            changed_outline = true;
+        }
+    }
+    assert!(
+        changed_outline,
+        "changing UPWD/FVTT/VM2B/opsz axes must change painted outline"
     );
-    // Verify shaping and outline evaluation agree strictly on the resolved axis list.
-    assert!(shaped_a.clusters[0].advance.is_finite());
-    assert!(shaped_b.clusters[0].advance.is_finite());
     Ok(())
 }
 

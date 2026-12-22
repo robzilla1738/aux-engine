@@ -846,6 +846,25 @@ impl Face {
         !self.font.axes().is_empty()
     }
 
+    /// Horizontal advance of `glyph_id` in CSS pixels at `size_px` under `variations`,
+    /// matching the instance used by [`shape_text`](crate::shape_text) and
+    /// [`write_glyph_outline`](Self::write_glyph_outline).
+    #[must_use]
+    pub fn glyph_advance_px(
+        &self,
+        glyph_id: u32,
+        size_px: f64,
+        variations: &[Variation],
+    ) -> Option<f64> {
+        if glyph_id == u32::MAX || !size_px.is_finite() || size_px <= 0.0 {
+            return None;
+        }
+        let upem = f64::from(self.upem.max(1));
+        let font = self.instantiate(variations);
+        let adv = f64::from(font.glyph_metrics().h_advance(GlyphId::new(glyph_id)));
+        Some(adv * (size_px / upem))
+    }
+
     /// Draws `glyph_id` at `size_px` into `sink`, in CSS pixels, `y` down from the
     /// glyph origin on the alphabetic baseline.
     ///

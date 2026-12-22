@@ -384,7 +384,11 @@ fn decode_bitmap_glyph(data: BitmapGlyphData, fg: [u8; 4]) -> Option<Image> {
             height,
             coverage,
         } => {
-            let mut rgba = Vec::with_capacity(coverage.len().saturating_mul(4));
+            let expanded = coverage.len().checked_mul(4)?;
+            if expanded > MAX_BITMAP_BYTES {
+                return None;
+            }
+            let mut rgba = Vec::with_capacity(expanded);
             for c in coverage {
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                 let a = ((u16::from(c) * u16::from(fg[3]) + 127) / 255) as u8;

@@ -875,19 +875,19 @@ impl<'a> Fetcher<'a> {
             if self.bytes.contains_key(&key) || !seen.insert(key.clone()) {
                 continue;
             }
-            if matches!(destination, Destination::Image | Destination::Other)
-                && ae_url::Url::parse(url)
-                    .is_ok_and(|parsed| matches!(parsed.protocol().as_str(), "http:" | "https:"))
-                && let Some(bytes) = self
+            if ae_url::Url::parse(url)
+                .is_ok_and(|parsed| matches!(parsed.protocol().as_str(), "http:" | "https:"))
+                && let Some((bytes, content_type)) = self
                     .cache
                     .as_ref()
-                    .and_then(|cache| cache.cached_body(&cache_key(url)))
+                    .and_then(|cache| cache.cached_entry(&cache_key(url)))
+                && destination_accepts(*destination, content_type.as_deref())
             {
                 self.bytes.insert(
                     key,
                     Some(FetchedResource {
                         bytes,
-                        content_type: None,
+                        content_type,
                     }),
                 );
                 continue;

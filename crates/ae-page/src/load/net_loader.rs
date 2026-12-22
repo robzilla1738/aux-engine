@@ -366,6 +366,24 @@ impl SharedSubresourceCache {
         }
     }
 
+    /// Returns a cached ready subresource body paired with its response MIME
+    /// header without network I/O.
+    ///
+    /// `key` is the canonical resolved URL used by [`Self::contains`].
+    #[must_use]
+    pub fn cached_entry(&self, key: &str) -> Option<(Vec<u8>, Option<String>)> {
+        let guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match guard.get(key) {
+            Some(Slot::Ready {
+                body, content_type, ..
+            }) => Some((body.clone(), content_type.clone())),
+            Some(Slot::Failed(_)) | None => None,
+        }
+    }
+
     /// Returns a pre-decoded image if a background progressive worker already
     /// decoded `key` off the window thread.
     #[must_use]

@@ -287,6 +287,43 @@ impl Embed {
         self.session.cdp(message)
     }
 
+    /// Drains the CDP notification events queued by earlier [`Self::cdp`]
+    /// calls, in queue order, each as one JSON-RPC notification string.
+    ///
+    /// The transport writes these before the command response so protocol
+    /// clients (which wait for events such as
+    /// `Runtime.executionContextCreated`) observe Chrome's ordering.
+    #[must_use]
+    pub fn take_cdp_events(&mut self) -> Vec<String> {
+        self.session.take_events()
+    }
+
+    /// Records a committed navigation in the CDP session: execution contexts
+    /// are renumbered and re-announced, as Chrome does per document. Call it
+    /// after the new document is installed.
+    pub fn cdp_did_navigate(&mut self, url: &str) {
+        self.session.did_navigate(url);
+    }
+
+    /// Snapshots the CDP protocol state (domain enables, registered worlds,
+    /// handle marker) so a navigation that rebuilds the embed can carry it.
+    #[must_use]
+    pub fn cdp_carry(&self) -> ae_devtools::CdpNavigationCarry {
+        self.session.cdp_carry()
+    }
+
+    /// Restores a snapshot from [`Self::cdp_carry`] into this fresh embed's
+    /// session; follow with [`Self::cdp_did_navigate`].
+    pub fn restore_cdp_carry(&mut self, carry: ae_devtools::CdpNavigationCarry) {
+        self.session.restore_cdp_carry(carry);
+    }
+
+    /// Sets the main frame id the CDP session reports (the owning target's
+    /// id, per the Chromium target/frame invariant).
+    pub fn set_cdp_main_frame_id(&mut self, frame_id: &str) {
+        self.session.set_main_frame_id(frame_id);
+    }
+
     /// The live document installed in the session realm, for embedder
     /// assertions. No script runs while the borrow is held.
     #[must_use]

@@ -60,6 +60,30 @@ pub struct CdpHistoryEntry {
 
 /// Live browser tab/page backend driven by [`CdpServerState`].
 pub trait CdpTargetBackend: Send {
+    /// Drains CDP notification events the backend session queued outside a
+    /// forwarded command (for example execution-context events emitted when
+    /// a navigation replaces the document). Backends without such a queue
+    /// return nothing.
+    fn drain_session_events(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Real HTTP metadata of the last committed navigation — `(status,
+    /// mime type, decoded document bytes)` — or `None` when no network
+    /// request was involved (`about:blank`, `data:`) or the backend does not
+    /// record it. Network events for the navigation are only emitted when
+    /// this is `Some`, so nothing is fabricated.
+    fn navigation_response_meta(&self) -> Option<(u16, String, u64)> {
+        None
+    }
+
+    /// Tells the backend which main frame id its session must report:
+    /// protocol clients expect a page target's main frame id to equal the
+    /// target id. Backends without a session ignore it.
+    fn set_main_frame_id(&mut self, frame_id: &str) {
+        let _ = frame_id;
+    }
+
     /// Navigates the page to `url`.
     ///
     /// # Errors
@@ -159,6 +183,7 @@ struct TargetEntry {
     loader_seq: u64,
     page_enabled: bool,
     network_enabled: bool,
+    lifecycle_events_enabled: bool,
 }
 
 struct AttachedSession {
@@ -180,6 +205,10 @@ pub struct CdpServerState {
     browser_id: String,
     ws_host_label: String,
     command_line: Vec<String>,
+    /// Download disposition set by `Browser.setDownloadBehavior`; nothing in
+    /// this server can start a download yet, so only "deny"/"default" are
+    /// exercised.
+    pub(super) download_behavior: String,
 }
 
 impl fmt::Debug for CdpServerState {
@@ -204,7 +233,8 @@ impl CdpServerState {
         ws_host_label: impl Into<String>,
         command_line: Vec<String>,
     ) -> Result<Self, String> {
-        let first = factory()?;
+        let mut first = factory()?;
+        first.set_main_frame_id("aux-target-1");
         let mut state = Self {
             factory,
             targets: BTreeMap::new(),
@@ -218,6 +248,7 @@ impl CdpServerState {
             browser_id: browser_id.into(),
             ws_host_label: ws_host_label.into(),
             command_line,
+            download_behavior: "default".to_owned(),
         };
         state.targets.insert(
             "aux-target-1".to_owned(),
@@ -227,6 +258,7 @@ impl CdpServerState {
                 loader_seq: 1,
                 page_enabled: false,
                 network_enabled: false,
+                lifecycle_events_enabled: false,
             },
         );
         Ok(state)
@@ -278,6 +310,13 @@ impl CdpServerState {
         let (path, query) = raw_path
             .split_once('?')
             .map_or((raw_path, ""), |(p, q)| (p, q));
+        // Chrome accepts one trailing slash on discovery endpoints
+        // (Playwright requests `/json/version/`). Match that.
+        let path = if path.len() > 1 {
+            path.strip_suffix('/').unwrap_or(path)
+        } else {
+            path
+        };
         match path {
             "/json/version" => {
                 if method != "GET" {
@@ -455,6 +494,7 @@ impl CdpServerState {
             id.clone(),
             &mut events,
             &mut should_close,
+            explicit_session_id.is_some(),
         ) {
             reply
         } else if let Some(target_id) = target_override {
@@ -492,6 +532,7 @@ impl CdpServerState {
         id: Json,
         events: &mut Vec<String>,
         should_close: &mut bool,
+        session_scoped: bool,
     ) -> Option<Json> {
         let reply = match method {
             "Browser.getVersion" => rpc_ok(id, browser_version()),
@@ -536,6 +577,25 @@ impl CdpServerState {
                 )
             }
             "Browser.setWindowBounds" => self.cmd_set_window_bounds(request, id),
+            "Browser.setDownloadBehavior" => {
+                let Some(behavior) = request.params_field("behavior").and_then(Json::as_str) else {
+                    return Some(missing_param(id, method, "behavior"));
+                };
+                if !matches!(behavior, "deny" | "allow" | "allowAndName" | "default") {
+                    return Some(rpc_error(
+                        id,
+                        INVALID_PARAMS,
+                        &format!("Browser.setDownloadBehavior: unknown behavior {behavior}"),
+                    ));
+                }
+                // Recorded for `/json`-visible state. No code path in this
+                // server starts a download (`Page.navigate` always answers
+                // `isDownload: false`), so "deny" and "default" describe the
+                // live behaviour exactly, and an "allow" grant has nothing to
+                // permit yet.
+                self.download_behavior = behavior.to_owned();
+                rpc_ok(id, Json::object([]))
+            }
             "Browser.close" => {
                 let ids: Vec<String> = self.targets.keys().cloned().collect();
                 for tid in ids {
@@ -554,6 +614,15 @@ impl CdpServerState {
                     ("operatingSystem", Json::string(std::env::consts::OS)),
                 ]),
             ),
+            "Target.getBrowserContexts" => {
+                // Only contexts made by Target.createBrowserContext are listed;
+                // the default context never is (Chrome behaviour). This server
+                // has no API to create one yet, so the list is always empty.
+                rpc_ok(
+                    id,
+                    Json::object([("browserContextIds", Json::Array(Vec::new()))]),
+                )
+            }
             "Target.setDiscoverTargets" => {
                 let Some(discover) = request.params_field("discover").and_then(Json::as_bool)
                 else {
@@ -582,6 +651,14 @@ impl CdpServerState {
                     .params_field("flatten")
                     .and_then(Json::as_bool)
                     .unwrap_or(false);
+                if session_scoped {
+                    // On a target session this scopes auto-attach to that
+                    // target's children (out-of-process frames, workers).
+                    // No target here has children yet, so there is nothing
+                    // to attach, and the top-level session must not be
+                    // re-attached (Chrome never re-announces it either).
+                    return Some(rpc_ok(id, Json::object([])));
+                }
                 self.auto_attach = auto_attach;
                 self.auto_attach_flatten = flatten;
                 if auto_attach {
@@ -781,6 +858,13 @@ impl CdpServerState {
                 entry.page_enabled = false;
                 rpc_ok(id, Json::object([]))
             }
+            "Page.setLifecycleEventsEnabled" => {
+                let Some(enabled) = request.params_field("enabled").and_then(Json::as_bool) else {
+                    return missing_param(id, method, "enabled");
+                };
+                entry.lifecycle_events_enabled = enabled;
+                rpc_ok(id, Json::object([]))
+            }
             "Page.navigate" => {
                 let Some(url) = request
                     .params_field("url")
@@ -795,11 +879,22 @@ impl CdpServerState {
                 entry.loader_seq = entry.loader_seq.saturating_add(1);
                 let loader_id = format!("aux-loader-{}", entry.loader_seq);
                 let final_url = entry.backend.current_url();
-                push_navigation_events(events, &final_url, &loader_id, entry.network_enabled);
+                let response_meta = entry.backend.navigation_response_meta();
+                let frame_id = entry.id.clone();
+                push_navigation_events(
+                    events,
+                    &final_url,
+                    &frame_id,
+                    &loader_id,
+                    entry.network_enabled,
+                    entry.lifecycle_events_enabled,
+                    response_meta.as_ref(),
+                );
+                events.extend(entry.backend.drain_session_events());
                 rpc_ok(
                     id,
                     Json::object([
-                        ("frameId", Json::string("aux-frame-1")),
+                        ("frameId", Json::string(&frame_id)),
                         ("loaderId", Json::string(&loader_id)),
                         ("isDownload", Json::Bool(false)),
                     ]),
@@ -812,11 +907,22 @@ impl CdpServerState {
                 entry.loader_seq = entry.loader_seq.saturating_add(1);
                 let loader_id = format!("aux-loader-{}", entry.loader_seq);
                 let final_url = entry.backend.current_url();
-                push_navigation_events(events, &final_url, &loader_id, entry.network_enabled);
+                let response_meta = entry.backend.navigation_response_meta();
+                let frame_id = entry.id.clone();
+                push_navigation_events(
+                    events,
+                    &final_url,
+                    &frame_id,
+                    &loader_id,
+                    entry.network_enabled,
+                    entry.lifecycle_events_enabled,
+                    response_meta.as_ref(),
+                );
+                events.extend(entry.backend.drain_session_events());
                 rpc_ok(
                     id,
                     Json::object([
-                        ("frameId", Json::string("aux-frame-1")),
+                        ("frameId", Json::string(&frame_id)),
                         ("loaderId", Json::string(&loader_id)),
                     ]),
                 )
@@ -826,7 +932,7 @@ impl CdpServerState {
                 let loader_id = format!("aux-loader-{}", entry.loader_seq);
                 rpc_ok(
                     id,
-                    Json::object([("frameTree", frame_tree(&url, &loader_id))]),
+                    Json::object([("frameTree", frame_tree(&url, &loader_id, &entry.id))]),
                 )
             }
             "Page.getNavigationHistory" => {
@@ -892,6 +998,19 @@ impl CdpServerState {
                 let Some(source) = request.params_field("source").and_then(Json::as_str) else {
                     return missing_param(id, method, "source");
                 };
+                if request
+                    .params_field("worldName")
+                    .and_then(Json::as_str)
+                    .is_some_and(|world| !world.is_empty())
+                {
+                    // The session owns world registration (and announces the
+                    // world's execution context), so scripts aimed at a named
+                    // world go through it too.
+                    let (_, mut fwd_events) = entry
+                        .backend
+                        .forward_session_cdp(&strip_session_id(request));
+                    events.append(&mut fwd_events);
+                }
                 let identifier = entry.backend.add_preload_script(source);
                 rpc_ok(
                     id,
@@ -1034,6 +1153,7 @@ impl CdpServerState {
         }
         self.next_target_id = self.next_target_id.saturating_add(1);
         let id = format!("aux-target-{}", self.next_target_id);
+        backend.set_main_frame_id(&id);
         self.targets.insert(
             id.clone(),
             TargetEntry {
@@ -1042,6 +1162,7 @@ impl CdpServerState {
                 loader_seq: 1,
                 page_enabled: false,
                 network_enabled: false,
+                lifecycle_events_enabled: false,
             },
         );
         self.active_target_id = Some(id.clone());
@@ -1302,28 +1423,32 @@ fn set_cookie_cmd(backend: &mut dyn CdpTargetBackend, request: &Json, id: Json) 
 fn push_navigation_events(
     events: &mut Vec<String>,
     url: &str,
+    frame_id: &str,
     loader_id: &str,
     network_enabled: bool,
+    lifecycle_events_enabled: bool,
+    response_meta: Option<&(u16, String, u64)>,
 ) {
     events.push(json::stringify(&Json::object([
         ("method", Json::string("Page.frameStartedLoading")),
         (
             "params",
-            Json::object([("frameId", Json::string("aux-frame-1"))]),
+            Json::object([("frameId", Json::string(frame_id))]),
         ),
     ])));
     events.push(json::stringify(&frame_navigated_event(
-        url,
-        "aux-frame-1",
-        loader_id,
+        url, frame_id, loader_id,
     )));
-    for name in ["DOMContentLoaded", "load"] {
+    for name in ["init", "DOMContentLoaded", "load", "networkIdle"] {
+        if !lifecycle_events_enabled {
+            break;
+        }
         events.push(json::stringify(&Json::object([
             ("method", Json::string("Page.lifecycleEvent")),
             (
                 "params",
                 Json::object([
-                    ("frameId", Json::string("aux-frame-1")),
+                    ("frameId", Json::string(frame_id)),
                     ("loaderId", Json::string(loader_id)),
                     ("name", Json::string(name)),
                     ("timestamp", Json::number(&0)),
@@ -1339,7 +1464,10 @@ fn push_navigation_events(
         ("method", Json::string("Page.loadEventFired")),
         ("params", Json::object([("timestamp", Json::number(&0))])),
     ])));
-    if network_enabled {
+    // A navigation's network trace is emitted only when the backend recorded
+    // the real response, and then completely (request, response, finished):
+    // protocol clients block navigation on the response arriving.
+    if network_enabled && let Some((status, mime_type, body_bytes)) = response_meta {
         events.push(json::stringify(&Json::object([
             ("method", Json::string("Network.requestWillBeSent")),
             (
@@ -1356,8 +1484,48 @@ fn push_navigation_events(
                             ("headers", Json::object([])),
                         ]),
                     ),
+                    ("timestamp", Json::number(&0)),
+                    ("wallTime", Json::number(&0)),
+                    ("initiator", Json::object([("type", Json::string("other"))])),
                     ("type", Json::string("Document")),
-                    ("frameId", Json::string("aux-frame-1")),
+                    ("frameId", Json::string(frame_id)),
+                ]),
+            ),
+        ])));
+        events.push(json::stringify(&Json::object([
+            ("method", Json::string("Network.responseReceived")),
+            (
+                "params",
+                Json::object([
+                    ("requestId", Json::string(loader_id)),
+                    ("loaderId", Json::string(loader_id)),
+                    ("timestamp", Json::number(&0)),
+                    ("type", Json::string("Document")),
+                    (
+                        "response",
+                        Json::object([
+                            ("url", Json::string(url)),
+                            ("status", Json::number(status)),
+                            ("statusText", Json::string("")),
+                            ("headers", Json::object([])),
+                            ("mimeType", Json::string(mime_type)),
+                            ("charset", Json::string("utf-8")),
+                        ]),
+                    ),
+                    ("frameId", Json::string(frame_id)),
+                ]),
+            ),
+        ])));
+        events.push(json::stringify(&Json::object([
+            ("method", Json::string("Network.loadingFinished")),
+            (
+                "params",
+                Json::object([
+                    ("requestId", Json::string(loader_id)),
+                    ("timestamp", Json::number(&0)),
+                    // Decoded document bytes: this backend decodes before it
+                    // stores, so the on-wire encoded length is not retained.
+                    ("encodedDataLength", Json::number(body_bytes)),
                 ]),
             ),
         ])));

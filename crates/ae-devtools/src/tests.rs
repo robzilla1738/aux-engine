@@ -454,7 +454,9 @@ fn cdp_dom_extensions_and_network_shapes() -> Result<(), String> {
         parsed(&session.cdp(
             r#"{"id":14,"method":"Network.setCacheDisabled","params":{"cacheDisabled":true}}"#,
         ))?;
-    assert_eq!(number_at(&cache, &["error", "code"])?, "-32000");
+    // Real since DEV-01: this session keeps no HTTP cache, so either value of
+    // `cacheDisabled` already describes the live behaviour.
+    assert!(cache.field("error").is_none());
     let cookies = parsed(&session.cdp(
         r#"{"id":16,"method":"Network.getCookies","params":{"urls":["https://example.test"]}}"#,
     ))?;

@@ -17,14 +17,26 @@ impl Session {
                 let loader_id = format!("aux-loader-{}", self.cdp_navigation.max(1));
                 rpc_ok(
                     id,
-                    Json::object([("frameTree", frame_tree(&self.current_url, &loader_id))]),
+                    Json::object([(
+                        "frameTree",
+                        frame_tree(&self.current_url, &loader_id, &self.frame_id),
+                    )]),
                 )
             }
             "Page.getNavigationHistory" => rpc_ok(id, self.navigation_history()),
+            "Page.createIsolatedWorld" => self.cdp_create_isolated_world(request, id),
             "Page.addScriptToEvaluateOnNewDocument" => {
                 let Some(source) = request.params_field("source").and_then(Json::as_str) else {
                     return Some(missing_param(id, method, "source"));
                 };
+                if let Some(world) = request.params_field("worldName").and_then(Json::as_str)
+                    && !world.is_empty()
+                {
+                    // Registering a script for a named world keeps that world
+                    // alive across navigations; announce its context so
+                    // clients can use it in the current document too.
+                    let _ = self.ensure_world(world, true);
+                }
                 self.next_script_id = self.next_script_id.saturating_add(1);
                 let identifier = format!("script-{}", self.next_script_id);
                 self.scripts_on_new_document
@@ -52,7 +64,6 @@ impl Session {
             | "Page.setDownloadBehavior"
             | "Page.setDocumentContent"
             | "Page.captureScreenshot"
-            | "Page.createIsolatedWorld"
             | "Page.startScreencast" => self.unsupported_cdp(id, method),
             _ => return None,
         };

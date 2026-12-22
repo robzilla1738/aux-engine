@@ -1,5 +1,7 @@
 use crate::cdp::runtime::script_parsed_event;
-use crate::{Json, SERVER_ERROR, Session, missing_node_id, rpc_error, rpc_ok};
+use crate::{
+    INVALID_PARAMS, Json, SERVER_ERROR, Session, missing_node_id, missing_param, rpc_error, rpc_ok,
+};
 
 impl Session {
     pub(super) fn dispatch_dom_and_a11y(
@@ -28,13 +30,40 @@ impl Session {
             "DOM.removeNode" => self.cdp_remove_node(request, id),
             "DOM.requestChildNodes" => self.cdp_request_child_nodes(request, id),
             "DOM.getAttributes" => self.cdp_dom_get_attributes(request, id),
-            "DOM.describeNode" => self.cdp_dom_describe_node(request, id),
+            "DOM.describeNode" => {
+                if request.params_field("objectId").is_some() {
+                    self.cdp_describe_node_by_object(request, id)
+                } else {
+                    self.cdp_dom_describe_node(request, id)
+                }
+            }
             "DOM.pushNodesByBackendIdsToFrontend" => self.cdp_dom_push_nodes(request, id),
             "DOM.performSearch" => self.cdp_dom_perform_search(request, id),
             "DOM.getSearchResults" => self.cdp_dom_get_search_results(request, id),
             "DOM.discardSearchResults" => self.cdp_dom_discard_search_results(request, id),
-            "DOM.resolveNode" => self.cdp_dom_resolve_node(request, id),
-            "DOM.getBoxModel" | "DOM.getContentQuads" => {
+            "DOM.resolveNode" => {
+                if request.params_field("backendNodeId").is_some() {
+                    self.cdp_resolve_backend_node(request, id)
+                } else {
+                    self.cdp_dom_resolve_node(request, id)
+                }
+            }
+            "DOM.getContentQuads" => {
+                if request.params_field("objectId").is_some() {
+                    self.cdp_content_quads(request, id)
+                } else if request.params_field("nodeId").is_none()
+                    && request.params_field("backendNodeId").is_none()
+                {
+                    missing_node_id(id, method)
+                } else {
+                    rpc_error(
+                        id,
+                        SERVER_ERROR,
+                        &format!("{method}: pass objectId; node-id geometry is not mapped yet"),
+                    )
+                }
+            }
+            "DOM.getBoxModel" => {
                 if request.params_field("nodeId").is_none()
                     && request.params_field("backendNodeId").is_none()
                     && request.params_field("objectId").is_none()
@@ -93,6 +122,50 @@ impl Session {
             "Network.getResponseBody" | "Fetch.getResponseBody" => {
                 self.cdp_network_response_body(request, id)
             }
+            "Network.setCacheDisabled" => {
+                if request
+                    .params_field("cacheDisabled")
+                    .and_then(Json::as_bool)
+                    .is_none()
+                {
+                    return Some(missing_param(id, method, "cacheDisabled"));
+                }
+                // This session's loader keeps no HTTP cache, so either value
+                // already holds: nothing is served from a cache when it is
+                // disabled, and nothing is cached to reuse when it is not.
+                rpc_ok(id, Json::object([]))
+            }
+            "Emulation.setFocusEmulationEnabled" => {
+                let Some(enabled) = request.params_field("enabled").and_then(Json::as_bool) else {
+                    return Some(missing_param(id, method, "enabled"));
+                };
+                // This headless session's document always reports focus, so
+                // "emulate focus" asks for the state that already holds;
+                // emulating *lost* focus would need real support and fails.
+                let focused = self
+                    .evaluate(
+                        "typeof document === 'undefined' || typeof document.hasFocus !== 'function' || document.hasFocus()",
+                    )
+                    .ok()
+                    .and_then(|v| v.value)
+                    .is_some_and(|v| matches!(v, Json::Bool(true)));
+                if enabled && focused {
+                    rpc_ok(id, Json::object([]))
+                } else {
+                    rpc_error(
+                        id,
+                        SERVER_ERROR,
+                        "Emulation.setFocusEmulationEnabled: only the live focus state (focused) can be reported",
+                    )
+                }
+            }
+            "Emulation.setEmulatedMedia" => self.cdp_set_emulated_media(request, id),
+            "Fetch.disable" => {
+                // Request interception cannot be enabled on this session
+                // (`Fetch.enable` reports an explicit error), so it is off,
+                // which is exactly the state this command asks for.
+                rpc_ok(id, Json::object([]))
+            }
             "Debugger.enable" => {
                 self.debugger_enabled = true;
                 // Only report scripts that actually exist in this session; never fabricate one.
@@ -109,6 +182,39 @@ impl Session {
                 self.debugger_enabled = false;
                 rpc_ok(id, Json::object([]))
             }
+            "Log.enable" => {
+                // No entry is buffered before enabling (this session records
+                // nothing into the Log domain yet), so there is nothing to
+                // replay; Chrome also replays only what it buffered.
+                self.log_enabled = true;
+                rpc_ok(id, Json::object([]))
+            }
+            "Log.disable" => {
+                self.log_enabled = false;
+                rpc_ok(id, Json::object([]))
+            }
+            "Log.clear" => {
+                if self.log_enabled {
+                    // The buffer this session keeps for the Log domain is
+                    // empty (nothing is recorded into it yet), so clearing it
+                    // is complete as soon as it is asked for.
+                    rpc_ok(id, Json::object([]))
+                } else {
+                    rpc_error(id, SERVER_ERROR, "Log is not enabled")
+                }
+            }
+            "Performance.enable" => {
+                self.performance_enabled = true;
+                rpc_ok(id, Json::object([]))
+            }
+            "Performance.disable" => {
+                self.performance_enabled = false;
+                rpc_ok(id, Json::object([]))
+            }
+            "Performance.getMetrics" => rpc_ok(
+                id,
+                Json::object([("metrics", Json::Array(self.performance_metrics()))]),
+            ),
             "SystemInfo.getInfo" => rpc_ok(
                 id,
                 Json::object([
@@ -124,13 +230,89 @@ impl Session {
         };
         Some(reply)
     }
+
+    /// `Emulation.setEmulatedMedia`: accepted only when every requested
+    /// media type and feature already matches the live values the realm's
+    /// `matchMedia` reports, because then the "override" is observationally
+    /// identical to reality; anything else would need real emulation this
+    /// engine does not do yet, and is refused rather than faked.
+    fn cdp_set_emulated_media(&mut self, request: &Json, id: Json) -> Json {
+        let media = request
+            .params_field("media")
+            .and_then(Json::as_str)
+            .unwrap_or("");
+        let mut queries: Vec<(String, String)> = Vec::new();
+        if !media.is_empty() {
+            queries.push((media.to_owned(), format!("media type {media}")));
+        }
+        if let Some(Json::Array(features)) = request.params_field("features") {
+            for feature in features {
+                let Some(name) = feature.field("name").and_then(Json::as_str) else {
+                    return missing_param(id, "Emulation.setEmulatedMedia", "features[].name");
+                };
+                let value = feature.field("value").and_then(Json::as_str).unwrap_or("");
+                if name.contains(')') || value.contains(')') {
+                    return rpc_error(id, INVALID_PARAMS, "malformed media feature");
+                }
+                if value.is_empty() {
+                    continue; // An empty value clears that feature override.
+                }
+                queries.push((format!("({name}: {value})"), format!("{name}={value}")));
+            }
+        }
+        for (query, label) in queries {
+            let script = format!(
+                "typeof matchMedia === 'function' && matchMedia({}).matches",
+                crate::json::stringify(&Json::String(query))
+            );
+            let matches = self
+                .evaluate(&script)
+                .ok()
+                .and_then(|v| v.value)
+                .is_some_and(|v| matches!(v, Json::Bool(true)));
+            if !matches {
+                return rpc_error(
+                    id,
+                    SERVER_ERROR,
+                    &format!(
+                        "Emulation.setEmulatedMedia: {label} does not match the live media state and cannot be emulated yet"
+                    ),
+                );
+            }
+        }
+        rpc_ok(id, Json::object([]))
+    }
+
+    /// Real values only: elapsed session time, live document count, and the
+    /// GC heap's committed bytes. Metrics this engine cannot measure yet are
+    /// left out rather than reported as zero.
+    fn performance_metrics(&self) -> Vec<Json> {
+        if !self.performance_enabled {
+            return Vec::new();
+        }
+        let elapsed = self.started.elapsed().as_secs_f64();
+        let documents = usize::from(self.document.is_some());
+        let heap = self.realm.heap_stats();
+        vec![
+            metric("Timestamp", &format!("{elapsed:.6}")),
+            metric("Documents", &documents.to_string()),
+            metric("Frames", &documents.to_string()),
+            metric("JSHeapTotalSize", &heap.committed_bytes.to_string()),
+        ]
+    }
+}
+
+fn metric(name: &str, value: &str) -> Json {
+    Json::object([
+        ("name", Json::string(name)),
+        ("value", Json::Number(value.to_owned())),
+    ])
 }
 
 fn is_unsupported_domain_method(method: &str) -> bool {
     matches!(
         method,
-        "Network.setCacheDisabled"
-            | "Network.setBypassServiceWorker"
+        "Network.setBypassServiceWorker"
             | "Network.setBlockedURLs"
             | "Network.setExtraHTTPHeaders"
             | "Network.setUserAgentOverride"
@@ -145,7 +327,6 @@ fn is_unsupported_domain_method(method: &str) -> bool {
             | "Network.setRequestInterception"
             | "Network.setAttachDebugStack"
             | "Fetch.enable"
-            | "Fetch.disable"
             | "Fetch.continueRequest"
             | "Fetch.continueWithAuth"
             | "Fetch.continueResponse"
@@ -155,9 +336,7 @@ fn is_unsupported_domain_method(method: &str) -> bool {
             | "Emulation.clearDeviceMetricsOverride"
             | "Emulation.clearGeolocationOverride"
             | "Emulation.setTouchEmulationEnabled"
-            | "Emulation.setFocusEmulationEnabled"
             | "Emulation.setScriptExecutionDisabled"
-            | "Emulation.setEmulatedMedia"
             | "Emulation.setLocaleOverride"
             | "Emulation.setTimezoneOverride"
             | "Emulation.setGeolocationOverride"
@@ -191,13 +370,7 @@ fn is_unsupported_domain_method(method: &str) -> bool {
             | "Debugger.stepInto"
             | "Debugger.stepOut"
             | "Debugger.pause"
-            | "Performance.enable"
-            | "Performance.disable"
             | "Performance.setTimeDomain"
-            | "Performance.getMetrics"
-            | "Log.enable"
-            | "Log.disable"
-            | "Log.clear"
             | "Log.startViolationsReport"
             | "Security.enable"
             | "Security.disable"

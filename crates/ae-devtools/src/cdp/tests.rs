@@ -472,3 +472,20 @@ fn pipe_transport_handles_framing_errors_and_browser_close() -> TestResult<()> {
     );
     Ok(())
 }
+
+#[test]
+fn set_download_behavior_validates_and_records() -> Result<(), String> {
+    let mut state = new_state()?;
+    let bad = state.dispatch_message(
+        None,
+        r#"{"id":1,"method":"Browser.setDownloadBehavior","params":{"behavior":"sideways"}}"#,
+    );
+    assert!(bad.response.contains("error"), "unknown behavior must fail");
+    let ok = state.dispatch_message(
+        None,
+        r#"{"id":2,"method":"Browser.setDownloadBehavior","params":{"behavior":"deny"}}"#,
+    );
+    assert!(!ok.response.contains("error"), "{}", ok.response);
+    assert_eq!(state.download_behavior, "deny");
+    Ok(())
+}

@@ -46,6 +46,9 @@ enum Cmd {
     DeleteCookie(String, Sender<Result<(), String>>),
     ClearCookies(Sender<()>),
     ForwardCdp(String, Sender<(String, Vec<String>)>),
+    DrainEvents(Sender<Vec<String>>),
+    NavigationMeta(Sender<Option<(u16, String, u64)>>),
+    SetFrameId(String, Sender<()>),
     Close,
 }
 
@@ -175,6 +178,20 @@ impl CdpTargetBackend for HeadlessCdpBackend {
     fn clear_cookies(&mut self) {
         let _ = self.call(Cmd::ClearCookies);
     }
+    fn drain_session_events(&mut self) -> Vec<String> {
+        self.call(Cmd::DrainEvents).unwrap_or_default()
+    }
+    fn set_main_frame_id(&mut self, frame_id: &str) {
+        let _ = self.call(|r| Cmd::SetFrameId(frame_id.to_owned(), r));
+    }
+    fn navigation_response_meta(&self) -> Option<(u16, String, u64)> {
+        // `call` needs `&mut`; this read goes through its own channel probe.
+        let (tx, rx) = mpsc::channel();
+        if self.tx.send(Cmd::NavigationMeta(tx)).is_err() {
+            return None;
+        }
+        rx.recv().ok().flatten()
+    }
     fn forward_session_cdp(&mut self, message: &str) -> (String, Vec<String>) {
         self.call(|r| Cmd::ForwardCdp(message.to_owned(), r))
             .unwrap_or_else(|err| {
@@ -202,6 +219,11 @@ struct CdpWorker {
     preload_scripts: Vec<(String, String)>,
     next_preload_id: u64,
     cookies: Vec<CookieRecord>,
+    /// Real `(status, mime type, decoded bytes)` of the last network-backed
+    /// navigation; `None` for `about:blank`, `data:` and `file:` loads.
+    last_response: Option<(u16, String, u64)>,
+    /// Main frame id this target reports (equals the owning target id).
+    frame_id: String,
 }
 
 impl CdpWorker {
@@ -220,6 +242,8 @@ impl CdpWorker {
             preload_scripts: Vec::new(),
             next_preload_id: 0,
             cookies: Vec::new(),
+            last_response: None,
+            frame_id: "aux-frame-1".to_owned(),
         })
     }
 
@@ -315,7 +339,19 @@ impl CdpWorker {
                 }
                 Cmd::ForwardCdp(msg, r) => {
                     let reply = self.embed.cdp(&msg);
-                    let _ = r.send((reply, Vec::new()));
+                    let events = self.embed.take_cdp_events();
+                    let _ = r.send((reply, events));
+                }
+                Cmd::DrainEvents(r) => {
+                    let _ = r.send(self.embed.take_cdp_events());
+                }
+                Cmd::NavigationMeta(r) => {
+                    let _ = r.send(self.last_response.clone());
+                }
+                Cmd::SetFrameId(frame_id, r) => {
+                    self.frame_id = frame_id;
+                    self.embed.set_cdp_main_frame_id(&self.frame_id);
+                    let _ = r.send(());
                 }
                 Cmd::Close => break,
             }
@@ -335,12 +371,23 @@ impl CdpWorker {
             (url.to_owned(), body)
         } else if url.starts_with("http://") || url.starts_with("https://") {
             let fetched = fetch_document(url).map_err(|e| format!("fetch {url}: {e}"))?;
+            self.last_response = Some((
+                fetched.status,
+                fetched.content_type.clone(),
+                u64::try_from(fetched.html.len()).unwrap_or(u64::MAX),
+            ));
             (fetched.final_url, fetched.html)
         } else {
             return Err(format!("unsupported URL scheme: {url}"));
         };
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            self.last_response = None;
+        }
 
+        let carry = self.embed.cdp_carry();
         self.embed = Embed::empty().map_err(|e| e.to_string())?;
+        self.embed.restore_cdp_carry(carry);
+        self.embed.set_cdp_main_frame_id(&self.frame_id);
         if final_url != "about:blank" && !final_url.starts_with("data:") {
             let _ = self.embed.set_url_base(&final_url);
         }
@@ -352,6 +399,7 @@ impl CdpWorker {
             .embed
             .run_document_scripts(&mut |src| fetch_script(src).ok());
         let _ = self.embed.sync_snapshot_from_document();
+        self.embed.cdp_did_navigate(&final_url);
         let title = self.title();
         self.url.clone_from(&final_url);
         self.html = html;
@@ -539,6 +587,13 @@ pub fn run_cdp_cli(args: impl IntoIterator<Item = OsString>) -> Result<String, S
             }
             "--remote-debugging-host" | "--host" => {
                 host = next_value(flag, inline, &mut iter)?;
+            }
+            "--user-data-dir" => {
+                // Chromium launchers (Puppeteer, Playwright) always pass a
+                // profile directory. This headless CDP shell keeps no profile
+                // state on disk, so a fresh directory is already the
+                // behaviour; the flag only has to parse.
+                let _ = next_value(flag, inline, &mut iter)?;
             }
             "--width" => {
                 let val = next_value(flag, inline, &mut iter)?;

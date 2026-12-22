@@ -31,6 +31,54 @@ pub const INHERITED_IPC_ENV: &str = "AE_IPC_FD";
 /// Fixed file descriptor index reserved for the child side of the kernel IPC channel.
 pub const INHERITED_IPC_FD: i32 = 3;
 
+/// Descriptor a Chromium-convention `--remote-debugging-pipe` launcher leaves
+/// open for the browser to read protocol frames from.
+pub const DEVTOOLS_PIPE_READ_FD: std::os::fd::RawFd = 3;
+
+/// Descriptor such a launcher reads the browser's protocol frames from.
+pub const DEVTOOLS_PIPE_WRITE_FD: std::os::fd::RawFd = 4;
+
+/// Takes sole ownership of an inherited descriptor this process has not
+/// adopted anywhere else.
+///
+/// Callers assert that `fd` is open, was inherited across `exec` for exactly
+/// this purpose, and that no other owner exists or will be created: the same
+/// contract [`RendererChannel::from_inherited_env`] has always relied on.
+fn adopt_inherited_fd(fd: std::os::fd::RawFd) -> OwnedFd {
+    // SAFETY: Per this function's contract the descriptor is open, inherited,
+    // and unowned elsewhere in the process, so the returned `OwnedFd` is its
+    // single owner.
+    #[allow(unsafe_code)]
+    unsafe {
+        OwnedFd::from_raw_fd(fd)
+    }
+}
+
+/// Adopts the two inherited Chromium-convention DevTools pipe descriptors:
+/// `(read fd 3, write fd 4)`.
+///
+/// Launchers such as Puppeteer and Playwright pass these as pipes or socket
+/// pairs, which Linux refuses to reopen through `/dev/fd`, so the descriptors
+/// themselves are adopted. Call it at most once, only in a process started
+/// with `--remote-debugging-pipe`, before anything else could have adopted or
+/// closed descriptors 3 and 4.
+///
+/// # Errors
+/// Returns [`IpcError::InvalidInheritedFd`] when either descriptor is not
+/// open.
+pub fn inherited_devtools_pipe() -> Result<(OwnedFd, OwnedFd), IpcError> {
+    for fd in [DEVTOOLS_PIPE_READ_FD, DEVTOOLS_PIPE_WRITE_FD] {
+        let probe = std::path::PathBuf::from(format!("/dev/fd/{fd}"));
+        if std::fs::symlink_metadata(&probe).is_err() {
+            return Err(IpcError::InvalidInheritedFd);
+        }
+    }
+    Ok((
+        adopt_inherited_fd(DEVTOOLS_PIPE_READ_FD),
+        adopt_inherited_fd(DEVTOOLS_PIPE_WRITE_FD),
+    ))
+}
+
 /// Bytes read from the socket per `read` call while accumulating a frame.
 const READ_CHUNK: usize = 64 * 1024;
 
@@ -133,6 +181,44 @@ impl Wire {
     fn set_read_deadline(&self, deadline: Option<Duration>) -> Result<(), IpcError> {
         self.stream.set_read_timeout(deadline)?;
         Ok(())
+    }
+
+    /// Reads and discards bytes until the peer closes or `deadline` passes.
+    /// Returns `true` on end of file or a connection error, both of which
+    /// mean no peer process can still write; `false` when time ran out.
+    fn wait_peer_closed(&mut self, deadline: Duration) -> bool {
+        use std::io::Read as _;
+        const STEP: Duration = Duration::from_millis(100);
+        let started = std::time::Instant::now();
+        let mut sink = [0_u8; 4096];
+        loop {
+            let Some(remaining) = deadline.checked_sub(started.elapsed()) else {
+                return false;
+            };
+            if remaining.is_zero() {
+                return false;
+            }
+            if self
+                .stream
+                .set_read_timeout(Some(remaining.min(STEP)))
+                .is_err()
+            {
+                // The socket no longer accepts options; treat it as gone.
+                return true;
+            }
+            match (&self.stream).read(&mut sink) {
+                Ok(0) => return true,
+                Ok(_) => {}
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                            | io::ErrorKind::Interrupted
+                    ) => {}
+                Err(_) => return true,
+            }
+        }
     }
 
     fn push_fd(&mut self, raw: std::os::fd::RawFd) {
@@ -432,6 +518,18 @@ impl KernelChannel {
         let payload = self.wire.read_frame(Some(deadline))?;
         Ok(decode_renderer_message(&payload)?)
     }
+
+    /// Waits until the peer side of this socket is closed, bounded by
+    /// `deadline`.
+    ///
+    /// The kernel reports end of file only once every process that holds the
+    /// peer end has exited or closed it, so `true` proves no such process is
+    /// left. Incoming bytes are read and discarded while waiting; the channel
+    /// is not usable for framed messages afterwards.
+    #[must_use]
+    pub fn wait_peer_closed(&mut self, deadline: Duration) -> bool {
+        self.wire.wait_peer_closed(deadline)
+    }
 }
 
 impl RendererChannel {
@@ -447,12 +545,7 @@ impl RendererChannel {
             return Err(IpcError::InvalidInheritedFd);
         }
 
-        // SAFETY: `ae-sandbox::spawn_sandboxed_child` duplicates the child end of the
-        // `UnixStream::pair` onto `INHERITED_IPC_FD` (`3`) via `dup2` before `exec`, and
-        // `from_inherited_env` is called once at renderer startup so this `OwnedFd` takes
-        // sole ownership of that open socket descriptor.
-        #[allow(unsafe_code)]
-        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+        let owned = adopt_inherited_fd(fd);
 
         Ok(Self {
             wire: Wire::new(UnixStream::from(owned)),

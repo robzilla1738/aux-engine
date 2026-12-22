@@ -1,6 +1,4 @@
-use super::{
-    EvalOutcome, INVALID_PARAMS, Json, ScriptValue, Session, json, missing_param, rpc_error, rpc_ok,
-};
+use super::{EvalOutcome, Json, ScriptValue, Session, json, missing_param, rpc_ok};
 
 impl Session {
     pub(super) fn evaluate(&mut self, expression: &str) -> Result<ScriptValue, String> {
@@ -39,8 +37,7 @@ impl Session {
         let frame_id = request
             .params_field("frameId")
             .and_then(Json::as_str)
-            .unwrap_or("aux-frame-1")
-            .to_owned();
+            .map_or_else(|| self.frame_id.clone(), str::to_owned);
         url.clone_into(&mut self.current_url);
         if let Some(context) = self
             .bidi_contexts
@@ -82,6 +79,10 @@ impl Session {
             ("method", Json::string("Page.loadEventFired")),
             ("params", Json::object([("timestamp", Json::number(&0))])),
         ]));
+        // Chrome retires the old document's execution contexts at commit and
+        // announces the new ones; appended after the load events so existing
+        // consumers keep their event-prefix order.
+        self.renumber_contexts_after_navigation();
         if self.network_enabled.get() {
             self.push_event(Json::object([
                 ("method", Json::string("Network.requestWillBeSent")),
@@ -119,11 +120,12 @@ impl Session {
         self.cdp_navigation = self.cdp_navigation.saturating_add(1);
         let loader_id = format!("aux-loader-{}", self.cdp_navigation);
         let url = self.current_url.clone();
-        self.push_event(frame_navigated_event(&url, "aux-frame-1", &loader_id));
+        let frame_id = self.frame_id.clone();
+        self.push_event(frame_navigated_event(&url, &frame_id, &loader_id));
         rpc_ok(
             id,
             Json::object([
-                ("frameId", Json::string("aux-frame-1")),
+                ("frameId", Json::string(&frame_id)),
                 ("loaderId", Json::string(&loader_id)),
             ]),
         )
@@ -159,66 +161,6 @@ impl Session {
             ("currentIndex", Json::number(&self.bidi_history_index)),
             ("entries", Json::Array(entries)),
         ])
-    }
-
-    pub(super) fn cdp_call_function_on(&mut self, request: &Json, id: Json) -> Json {
-        let Some(declaration) = request
-            .params_field("functionDeclaration")
-            .and_then(Json::as_str)
-        else {
-            return missing_param(id, "Runtime.callFunctionOn", "functionDeclaration");
-        };
-        let arguments = match request.params_field("arguments") {
-            Some(Json::Array(items)) => items.clone(),
-            Some(_) => {
-                return rpc_error(
-                    id,
-                    INVALID_PARAMS,
-                    "Runtime.callFunctionOn params.arguments must be an array",
-                );
-            }
-            None => Vec::new(),
-        };
-        let mut literals = Vec::new();
-        for argument in &arguments {
-            let literal = if let Some(value) = argument.field("value") {
-                json_to_js_literal(value)
-            } else {
-                argument
-                    .field("unserializableValue")
-                    .and_then(Json::as_str)
-                    .map(str::to_owned)
-            };
-            let Some(literal) = literal else {
-                return rpc_error(
-                    id,
-                    INVALID_PARAMS,
-                    "Runtime.callFunctionOn argument must carry value or unserializableValue",
-                );
-            };
-            literals.push(literal);
-        }
-        let source = format!("({declaration})({})", literals.join(","));
-        match self.evaluate(&source) {
-            Ok(value) => rpc_ok(id, Json::object([("result", cdp_remote(&value))])),
-            Err(text) => rpc_ok(
-                id,
-                Json::object([
-                    (
-                        "result",
-                        Json::object([
-                            ("type", Json::string("object")),
-                            ("subtype", Json::string("error")),
-                            ("description", Json::string(&text)),
-                        ]),
-                    ),
-                    (
-                        "exceptionDetails",
-                        Json::object([("text", Json::string(&text))]),
-                    ),
-                ]),
-            ),
-        }
     }
 }
 
@@ -337,9 +279,9 @@ pub(super) fn window_bounds_json() -> Json {
     ])
 }
 
-pub(super) fn frame_tree(url: &str, loader_id: &str) -> Json {
+pub(super) fn frame_tree(url: &str, loader_id: &str, frame_id: &str) -> Json {
     let frame = Json::object([
-        ("id", Json::string("aux-frame-1")),
+        ("id", Json::string(frame_id)),
         ("loaderId", Json::string(loader_id)),
         ("url", Json::string(url)),
         ("domainAndRegistry", Json::string("")),
@@ -416,32 +358,6 @@ pub(super) fn target_attached_event(session_id: &str, url: &str, attached: bool)
                 ("targetInfo", page_target_info(url, attached)),
                 ("waitingForDebugger", Json::Bool(false)),
             ]),
-        ),
-    ])
-}
-
-pub(super) fn execution_context_created_event(url: &str) -> Json {
-    Json::object([
-        ("method", Json::string("Runtime.executionContextCreated")),
-        (
-            "params",
-            Json::object([(
-                "context",
-                Json::object([
-                    ("id", Json::number(&1)),
-                    ("origin", Json::string(url)),
-                    ("name", Json::string("")),
-                    ("uniqueId", Json::string("aux-context-unique-1")),
-                    (
-                        "auxData",
-                        Json::object([
-                            ("isDefault", Json::Bool(true)),
-                            ("type", Json::string("default")),
-                            ("frameId", Json::string("aux-frame-1")),
-                        ]),
-                    ),
-                ]),
-            )]),
         ),
     ])
 }

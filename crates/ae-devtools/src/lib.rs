@@ -42,6 +42,8 @@ mod json;
 mod network;
 mod page_runtime;
 mod protocol;
+mod remote_objects;
+pub use remote_objects::CdpNavigationCarry;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -50,13 +52,11 @@ pub mod webdriver;
 use self::dom::{missing_node_id, node_id};
 use self::network::{network_request_event, network_response_event};
 use self::page_runtime::{
-    bidi_remote, browser_version, cdp_remote, execution_context_created_event,
-    frame_navigated_event, frame_tree, layout_metrics, page_target_info, target_attached_event,
-    target_created_event,
+    bidi_remote, browser_version, cdp_remote, frame_navigated_event, frame_tree, layout_metrics,
+    page_target_info, target_attached_event, target_created_event,
 };
 use self::protocol::{
-    ScriptValue, expression, missing_param, request_id, request_method, rpc_error, rpc_ok,
-    string_param,
+    ScriptValue, missing_param, request_id, request_method, rpc_error, rpc_ok, string_param,
 };
 
 use std::cell::{Cell, RefCell};
@@ -111,6 +111,21 @@ pub struct Session {
     dom_enabled: bool,
     accessibility_enabled: bool,
     debugger_enabled: bool,
+    log_enabled: bool,
+    performance_enabled: bool,
+    /// Per-session random marker naming the hidden in-realm handle registry
+    /// and prefixing wrapper replies so page strings cannot imitate them.
+    cdp_marker: String,
+    /// Main frame id this session reports. Protocol clients rely on the
+    /// Chromium invariant that a page target's id equals its main frame id,
+    /// so the server assigns this when it binds the session to a target.
+    frame_id: String,
+    /// Announced execution contexts: the default world plus registered
+    /// isolated worlds (all sharing this session's one realm today).
+    worlds: Vec<remote_objects::WorldContext>,
+    next_context_id: u32,
+    /// Session creation time; base for the `Performance.getMetrics` `Timestamp` metric.
+    started: std::time::Instant,
     next_search_id: u64,
     search_results: BTreeMap<String, Vec<u32>>,
     scripts_on_new_document: BTreeMap<String, String>,
@@ -132,6 +147,19 @@ pub struct Session {
     bidi_history_index: usize,
     /// Forced JavaScript execution tier for this session's realm.
     script_tier: ae_jit::ScriptTier,
+}
+
+/// 128-bit random hex marker for one session's hidden handle registry.
+///
+/// Sourced from two independently seeded `RandomState` hashers, which the
+/// standard library seeds from OS randomness; no new dependency needed.
+fn generate_cdp_marker() -> String {
+    use std::hash::{BuildHasher as _, Hasher as _};
+    let mut first = std::collections::hash_map::RandomState::new().build_hasher();
+    first.write_u64(u64::from(std::process::id()));
+    let mut second = std::collections::hash_map::RandomState::new().build_hasher();
+    second.write_u64(first.finish());
+    format!("{:016x}{:016x}", first.finish(), second.finish())
 }
 
 /// One runtime node as CDP `DOM.getDocument` needs it.
@@ -304,6 +332,17 @@ impl Session {
             current_url: "about:blank".to_owned(),
             page_enabled: false,
             runtime_enabled: false,
+            log_enabled: false,
+            performance_enabled: false,
+            cdp_marker: generate_cdp_marker(),
+            frame_id: "aux-frame-1".to_owned(),
+            worlds: vec![remote_objects::WorldContext {
+                id: 1,
+                name: String::new(),
+                is_default: true,
+            }],
+            next_context_id: 2,
+            started: std::time::Instant::now(),
             dom_enabled: false,
             accessibility_enabled: false,
             debugger_enabled: false,

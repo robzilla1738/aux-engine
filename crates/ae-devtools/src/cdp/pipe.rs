@@ -1,7 +1,8 @@
 //! `\0`-delimited CDP pipe transport (Chromium `--remote-debugging-pipe`:
 //! inherited fd 3 read, fd 4 write on Unix).
 //!
-//! Opens `/dev/fd/3` (read-only) and `/dev/fd/4` (write-only) without `unsafe`.
+//! Adopts inherited descriptors 3 (read) and 4 (write) through
+//! `ae_ipc::inherited_devtools_pipe`, keeping this crate free of `unsafe`.
 //!
 //! Spec: Chrome `DevTools` Protocol `--remote-debugging-pipe` framing.
 
@@ -63,17 +64,22 @@ pub fn serve_pipe<R: Read, W: Write>(
     Ok(())
 }
 
-/// Opens the inherited Unix CDP pipe descriptors (`fd 3` read, `fd 4` write)
+/// Adopts the inherited Unix CDP pipe descriptors (`fd 3` read, `fd 4` write)
 /// and runs [`serve_pipe`].
 ///
 /// # Errors
-/// Returns an I/O error if `/dev/fd/3` or `/dev/fd/4` cannot be opened, on
-/// unsupported platforms, or on transport failure.
+/// Returns an I/O error if descriptor 3 or 4 is not open, on unsupported
+/// platforms, or on transport failure.
 pub fn serve_inherited_pipe(state: &mut CdpServerState, stop: &AtomicBool) -> io::Result<()> {
     #[cfg(unix)]
     {
-        let reader = std::fs::OpenOptions::new().read(true).open("/dev/fd/3")?;
-        let writer = std::fs::OpenOptions::new().write(true).open("/dev/fd/4")?;
+        // Launchers pass fds 3/4 as pipes or socket pairs; Linux refuses to
+        // reopen a socket through `/dev/fd`, so the descriptors are adopted
+        // directly (once per process) instead of reopened by path.
+        let (read_fd, write_fd) = ae_ipc::inherited_devtools_pipe()
+            .map_err(|err| io::Error::new(io::ErrorKind::NotFound, err.to_string()))?;
+        let reader = std::fs::File::from(read_fd);
+        let writer = std::fs::File::from(write_fd);
         serve_pipe(reader, writer, state, stop)
     }
     #[cfg(not(unix))]

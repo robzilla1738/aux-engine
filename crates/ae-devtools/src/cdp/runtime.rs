@@ -1,7 +1,4 @@
-use crate::{
-    INVALID_PARAMS, Json, SERVER_ERROR, Session, cdp_remote, execution_context_created_event,
-    expression, missing_param, rpc_error, rpc_ok,
-};
+use crate::{Json, SERVER_ERROR, Session, cdp_remote, missing_param, rpc_error, rpc_ok};
 
 impl Session {
     pub(super) fn dispatch_runtime(
@@ -11,17 +8,20 @@ impl Session {
         id: Json,
     ) -> Option<Json> {
         let reply = match method {
-            "Runtime.evaluate" => self.cdp_evaluate(request, id),
+            "Runtime.evaluate" => self.cdp_evaluate_remote(request, id),
             "Runtime.enable" => {
                 self.runtime_enabled = true;
-                self.push_event(execution_context_created_event(&self.current_url));
+                self.announce_all_contexts();
                 rpc_ok(id, Json::object([]))
             }
             "Runtime.disable" => {
                 self.runtime_enabled = false;
                 rpc_ok(id, Json::object([]))
             }
-            "Runtime.callFunctionOn" => self.cdp_call_function_on(request, id),
+            "Runtime.callFunctionOn" => self.cdp_call_function_on_remote(request, id),
+            "Runtime.getProperties" => self.cdp_get_properties(request, id),
+            "Runtime.releaseObject" => self.cdp_release_object(request, id),
+            "Runtime.releaseObjectGroup" => self.cdp_release_object_group(request, id),
             "Runtime.compileScript" => {
                 let Some(expression) = request.params_field("expression").and_then(Json::as_str)
                 else {
@@ -69,33 +69,21 @@ impl Session {
                     ),
                 ]),
             ),
-            "Runtime.getProperties"
-            | "Runtime.globalLexicalScopeNames"
-            | "Runtime.releaseObject"
-            | "Runtime.releaseObjectGroup"
+            "Runtime.runIfWaitingForDebugger" => {
+                // This server never pauses a fresh target: `Target.attachedToTarget`
+                // always reports `waitingForDebugger: false`, so there is nothing
+                // to resume and Chrome's empty success reply is the honest one.
+                rpc_ok(id, Json::object([]))
+            }
+            "Runtime.globalLexicalScopeNames"
             | "Runtime.discardConsoleEntries"
             | "Runtime.setCustomObjectFormatterEnabled"
-            | "Runtime.runIfWaitingForDebugger"
             | "Runtime.terminateExecution"
             | "Runtime.addBinding"
             | "Runtime.removeBinding" => self.unsupported_cdp(id, method),
             _ => return None,
         };
         Some(reply)
-    }
-
-    fn cdp_evaluate(&mut self, request: &Json, id: Json) -> Json {
-        let Some(expression) = expression(request) else {
-            return rpc_error(
-                id,
-                INVALID_PARAMS,
-                "Runtime.evaluate requires params.expression",
-            );
-        };
-        match self.evaluate(expression) {
-            Ok(value) => rpc_ok(id, Json::object([("result", cdp_remote(&value))])),
-            Err(text) => exception_reply(id, &text),
-        }
     }
 }
 

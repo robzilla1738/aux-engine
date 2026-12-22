@@ -109,6 +109,7 @@ dependencies = [
 name = "ae-embed-ffi"
 version = "0.1.0"
 dependencies = [
+ "ae-base",
  "ae-embed",
 ]
 
@@ -185,6 +186,7 @@ version = "0.1.0"
 name = "ae-js-bytecode"
 version = "0.1.0"
 dependencies = [
+ "ae-base",
  "ae-js-syntax",
  "ae-regex",
 ]
@@ -193,6 +195,7 @@ dependencies = [
 name = "ae-js-syntax"
 version = "0.1.0"
 dependencies = [
+ "ae-base",
  "unicode-ident",
 ]
 
@@ -303,6 +306,7 @@ dependencies = [
 name = "ae-regex"
 version = "0.1.0"
 dependencies = [
+ "ae-base",
  "icu_casemap",
  "icu_collections",
  "icu_locale_core",

@@ -3484,6 +3484,7 @@ impl<'gc> Interp<'gc> {
         cell: Gc<'gc, JsCell>,
         name: &str,
     ) -> Result<(Val<'gc>, Val<'gc>, Option<Val<'gc>>), Fail<'gc>> {
+        self.check_stack()?;
         let (target, handler) = self.proxy_parts(cell)?;
         // GetMethod may itself call a getter. Keep both original objects
         // even if script revokes the proxy before returning the trap.
@@ -4483,6 +4484,7 @@ impl<'gc> Interp<'gc> {
         let direct_eval = mode == CALL_EVAL;
         let construct = mode == CALL_NEW;
         let new_target = if construct { callee_val } else { Val::undef() };
+        let depth = self.frames.len();
         match self.launch(
             callee_val,
             this,
@@ -4492,20 +4494,26 @@ impl<'gc> Interp<'gc> {
             dst,
             direct_eval,
         ) {
-            Err(fail)
+            Err(fail) => {
+                // A host failure leaves the callee's own frames in place, and
+                // then `callee` names a register of another frame.
+                if self.frames.len() != depth {
+                    return Err(fail);
+                }
+                // The callee may have moved while a builtin ran, so the test
+                // for "it was never callable" reads the register again.
+                let callee_val = self.read_reg(callee)?;
                 if !self.is_callable(callee_val).unwrap_or(true)
                     && callee_val
                         .cell
-                        .is_none_or(|c| !matches!(self.kind(c), Ok(KIND_PROXY | KIND_HTMLDDA))) =>
-            {
-                let _ = fail;
-                let hint = self.uncallable_hint_for_reg(callee);
-                Err(self.uncallable_fail(callee_val, hint))
+                        .is_none_or(|c| !matches!(self.kind(c), Ok(KIND_PROXY | KIND_HTMLDDA)))
+                {
+                    let hint = self.uncallable_hint_for_reg(callee);
+                    return Err(self.uncallable_fail(callee_val, hint));
+                }
+                Err(fail)
             }
-            other => {
-                let _invoked = other?;
-                Ok(())
-            }
+            Ok(_) => Ok(()),
         }
     }
 
@@ -9365,7 +9373,7 @@ impl<'gc> Interp<'gc> {
         };
         self.regex_cache
             .get(&source, &flag_text)
-            .map_err(|err| self.syntax_error(&err.to_string()))?;
+            .map_err(|err| self.source_error(err.is_stack_exhausted(), &err.to_string()))?;
         let Some(cell) = this.cell else {
             return Err(host("regexp missing"));
         };
@@ -9425,7 +9433,7 @@ impl<'gc> Interp<'gc> {
         let from = last_index as usize;
         match compiled
             .exec_units(units, from, false)
-            .map_err(|err| host(err.to_string()))?
+            .map_err(|err| self.match_error(&err))?
         {
             Some(item) => {
                 let matched = to_rematch(&item, &compiled);
@@ -9458,7 +9466,7 @@ impl<'gc> Interp<'gc> {
         let compiled = self.compiled_regexp(re)?;
         let found = compiled
             .exec_units(units, from, false)
-            .map_err(|err| host(err.to_string()))?;
+            .map_err(|err| self.match_error(&err))?;
         Ok(found.as_ref().map(|item| to_rematch(item, &compiled)))
     }
 
@@ -9479,7 +9487,7 @@ impl<'gc> Interp<'gc> {
             let object = self.scope.get(cell).map_err(fail_gc)?;
             self.regex_cache.get(&object.text, object.flags_str())
         };
-        lookup.map_err(|err| self.syntax_error(&err.to_string()))
+        lookup.map_err(|err| self.source_error(err.is_stack_exhausted(), &err.to_string()))
     }
 
     pub(crate) fn regexp_source(&mut self, re: Val<'gc>) -> Result<(String, String), Fail<'gc>> {
@@ -9576,6 +9584,7 @@ impl<'gc> Interp<'gc> {
         reviver: Val<'gc>,
         spans: &std::collections::HashMap<(u32, String), (String, u64)>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
+        self.check_stack()?;
         let value = self.get_str(holder, key)?;
         if self.is_object(value)? {
             if self.is_array(value)? {
@@ -11746,16 +11755,10 @@ impl<'gc> Interp<'gc> {
         }
         let body_source = texts.pop().unwrap_or_default();
         let parameters = texts.join(",");
-        let mut func = parse_dynamic_function(&parameters, &body_source, is_async, is_generator)
-            .map_err(|err| self.syntax_error(&err.to_string()))?;
-        func.name = Some("anonymous".to_owned());
-        let script = ae_js_syntax::Script {
-            body: vec![ae_js_syntax::Stmt::Expr(ae_js_syntax::Expr::Function(func))],
-            strict: false,
-            module: false,
-        };
+        let script = parse_dynamic_function(&parameters, &body_source, is_async, is_generator)
+            .map_err(|err| self.source_error(err.is_stack_exhausted(), &err.to_string()))?;
         let compiled = compile_script_with_super(&script, false, false, false, false)
-            .map_err(|err| self.syntax_error(&err.to_string()))?;
+            .map_err(|err| self.source_error(err.is_stack_exhausted(), &err.to_string()))?;
         let main = link(std::rc::Rc::make_mut(&mut self.program), compiled)
             .map_err(|err| host(err.to_string()))?;
 
@@ -12287,7 +12290,7 @@ impl<'gc> Interp<'gc> {
         };
         let inherited_strict = direct && strict_caller;
         let script = parse_script_units(&source, inherited_strict)
-            .map_err(|err| self.syntax_error(&err.to_string()))?;
+            .map_err(|err| self.source_error(err.is_stack_exhausted(), &err.to_string()))?;
         let strict_eval = script.strict;
         if !strict_eval {
             let declared_in = if direct {
@@ -12340,7 +12343,7 @@ impl<'gc> Interp<'gc> {
             in_function,
             &caller_private,
         )
-        .map_err(|err| self.syntax_error(&err.to_string()))?;
+        .map_err(|err| self.source_error(err.is_stack_exhausted(), &err.to_string()))?;
         let main = link(std::rc::Rc::make_mut(&mut self.program), compiled)
             .map_err(|err| host(err.to_string()))?;
 
@@ -12506,7 +12509,7 @@ impl<'gc> Interp<'gc> {
         };
         let inherited_strict = direct && strict_caller;
         let script = parse_script_units(&source, inherited_strict)
-            .map_err(|err| self.syntax_error(&err.to_string()))?;
+            .map_err(|err| self.source_error(err.is_stack_exhausted(), &err.to_string()))?;
         let strict_eval = script.strict;
         // `$262.evalScript` evaluates a classic script, so global declaration
         // instantiation validates every name before creating any binding.
@@ -12540,7 +12543,7 @@ impl<'gc> Interp<'gc> {
             caller_no_arguments,
             in_function,
         )
-        .map_err(|err| self.syntax_error(&err.to_string()))?;
+        .map_err(|err| self.source_error(err.is_stack_exhausted(), &err.to_string()))?;
         let main = link(std::rc::Rc::make_mut(&mut self.program), compiled)
             .map_err(|err| host(err.to_string()))?;
 
@@ -13249,6 +13252,7 @@ impl<'gc> Interp<'gc> {
         new_target: Val<'gc>,
         construct: bool,
     ) -> Result<Val<'gc>, Fail<'gc>> {
+        self.check_stack()?;
         let depth = self.frames.len();
         match self.launch(callee, this, args, new_target, construct, NO_DST, false)? {
             Invoke::Done(value) => Ok(value),
@@ -13491,6 +13495,8 @@ impl<'gc> Interp<'gc> {
         dst: u32,
         callee: Val<'gc>,
     ) -> Result<(), Fail<'gc>> {
+        self.check_frames()?;
+        let slots_below = self.live_slots();
         let meta = self.meta(func)?;
         let env_base = self.envs.len();
         let super_property = callee
@@ -13555,6 +13561,7 @@ impl<'gc> Interp<'gc> {
             arg_base,
             mark_base,
             native_depth: self.native_callees.len(),
+            slots_below,
         });
         Ok(())
     }
@@ -14100,6 +14107,7 @@ impl<'gc> Interp<'gc> {
         depth: usize,
         seen: &mut Vec<u32>,
     ) -> Result<Option<String>, Fail<'gc>> {
+        self.check_stack()?;
         // The value is a raw pointer into a moving heap and every branch below
         // allocates, so the walk reads it back through a pin instead of reusing
         // the address (ECMA-262 §25.5.2 walks live values).

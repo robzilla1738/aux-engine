@@ -357,7 +357,8 @@ impl<'gc> Interp<'gc> {
         };
         // PerformShadowRealmEval step 2: a parse failure is a SyntaxError in
         // the caller realm, before the inner realm is entered.
-        parse_script_units(&source, false).map_err(|err| self.syntax_error(&err.to_string()))?;
+        parse_script_units(&source, false)
+            .map_err(|err| self.source_error(err.is_stack_exhausted(), &err.to_string()))?;
         let caller_global = self.active_realm_global()?;
         let saved = self.install_realm_slots(slots)?;
         // The eval frame has no callee of its own, so the running realm for

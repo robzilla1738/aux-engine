@@ -799,6 +799,7 @@ struct FrameImage<'gc> {
     arg_base: usize,
     mark_base: usize,
     native_depth: usize,
+    slots_below: usize,
 }
 
 impl<'gc> FrameImage<'gc> {
@@ -839,6 +840,7 @@ impl<'gc> FrameImage<'gc> {
             arg_base: frame.arg_base,
             mark_base: frame.mark_base,
             native_depth: frame.native_depth,
+            slots_below: frame.slots_below,
         }
     }
 
@@ -880,6 +882,7 @@ impl<'gc> FrameImage<'gc> {
             arg_base: self.arg_base,
             mark_base: self.mark_base,
             native_depth: self.native_depth,
+            slots_below: self.slots_below,
         }
     }
 }

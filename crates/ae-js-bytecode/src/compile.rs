@@ -3,13 +3,15 @@
 //! Spec: ECMA-262 §8.1 (environment records), §13.1–§13.15 (statements and
 //! expressions), §14 (functions), §15 (classes), Annex B.3.3 (sloppy block functions).
 
+use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::fmt::{self, Write as _};
 
+use ae_base::stack;
 use ae_js_syntax::{
     Arg, AssignOp, BinOp, Binding, Catch, Class, ClassElement, Expr, ForInit, ForLeft, Func,
     MethodKind, ModuleItem, NumericLegacy, ObjProp, PropKey, Script, SourceText, Stmt, SwitchCase,
-    TemplatePart, UnaryOp, UpdateOp, VarDecl, VarKind,
+    TemplatePart, UnaryOp, UpdateOp, VarDecl, VarKind, WALK_BYTES_PER_LEVEL,
 };
 
 use crate::op::{
@@ -28,6 +30,16 @@ pub struct CompileError {
     pub message: String,
 }
 
+impl CompileError {
+    /// Whether the script was refused because it nests deeper than the native
+    /// stack allows, which script observes as a `RangeError`, rather than for an
+    /// early error.
+    #[must_use]
+    pub fn is_stack_exhausted(&self) -> bool {
+        self.message == stack::EXHAUSTED_MESSAGE
+    }
+}
+
 impl fmt::Display for CompileError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "compile error: {}", self.message)
@@ -35,6 +47,9 @@ impl fmt::Display for CompileError {
 }
 
 impl std::error::Error for CompileError {}
+
+/// Copying a tree needs this many times the stack of the other walks.
+const COPY_WALK_FACTOR: usize = 8;
 
 fn err(message: impl Into<String>) -> CompileError {
     CompileError {
@@ -159,6 +174,7 @@ fn compile_script_parts(
         allows_super_call: allow_super_call,
         no_arguments,
         in_eval,
+        walk_bytes: (script.height as usize).saturating_mul(WALK_BYTES_PER_LEVEL),
         ..Compiler::default()
     };
     if !private_names.is_empty() {
@@ -801,6 +817,10 @@ struct Compiler {
     with_depth: u32,
     /// True when compiling `eval` code that may execute inside a caller's `with`.
     in_eval: bool,
+    /// Stack that the scans which cannot report an error may need to walk the
+    /// whole tree. Compilation starts them from any level, so it never lets the
+    /// remaining stack drop below this.
+    walk_bytes: usize,
 }
 
 struct UsingFrame {
@@ -1255,10 +1275,14 @@ impl Compiler {
         Ok(())
     }
 
-    fn declare_lexicals(&mut self, stmts: &[Stmt], strict: bool) -> Result<(), CompileError> {
+    fn declare_lexicals(
+        &mut self,
+        stmts: &[impl Borrow<Stmt>],
+        strict: bool,
+    ) -> Result<(), CompileError> {
         let mut names = Vec::new();
         for stmt in stmts {
-            lexical_names(stmt, strict, &mut names);
+            lexical_names(stmt.borrow(), strict, &mut names);
         }
         for (name, immutable) in &names {
             let kind = if *immutable { DECL_CONST } else { DECL_LET };
@@ -1273,7 +1297,7 @@ impl Compiler {
             if let Stmt::Function {
                 func,
                 annex_b: true,
-            } = stmt
+            } = stmt.borrow()
             {
                 if strict || func.is_generator || func.is_async {
                     if let Some(name) = &func.name {
@@ -1295,7 +1319,7 @@ impl Compiler {
                 if let Stmt::Function {
                     func,
                     annex_b: true,
-                } = stmt
+                } = stmt.borrow()
                 {
                     if func.is_generator || func.is_async {
                         continue;
@@ -1328,7 +1352,16 @@ impl Compiler {
         Ok(())
     }
 
+    /// Refuses to compile one level deeper once the native stack is used up.
+    fn check_stack(&self) -> Result<(), CompileError> {
+        if stack::remaining() <= self.walk_bytes {
+            return Err(err(stack::EXHAUSTED_MESSAGE));
+        }
+        Ok(())
+    }
+
     fn compile_stmt(&mut self, stmt: &Stmt) -> Result<(), CompileError> {
+        self.check_stack()?;
         match stmt {
             Stmt::Empty | Stmt::Debugger => {
                 if matches!(stmt, Stmt::Debugger) {
@@ -1661,6 +1694,9 @@ impl Compiler {
                     // since the flag tracks block membership — but the
                     // synthetic block *is* the annex-B production (§B.3.3),
                     // so the copy compiled here carries the flag itself.
+                    if stack::remaining() / COPY_WALK_FACTOR <= self.walk_bytes {
+                        return Err(err(stack::EXHAUSTED_MESSAGE));
+                    }
                     let fixed = Stmt::Function {
                         func: func.clone(),
                         annex_b: true,
@@ -2984,10 +3020,7 @@ impl Compiler {
         self.reset_completion()?;
         let value = self.compile_expr(discriminant)?;
         self.enter();
-        let mut flat = Vec::new();
-        for case in cases {
-            flat.extend(case.body.iter().cloned());
-        }
+        let flat = case_statements(cases);
         let strict = self.functions[self.current].strict;
         check_scope(&flat, &[], strict)?;
         // ECMA-262 §14.11.1: the annex-B relaxation that lifts sloppy block
@@ -2997,7 +3030,7 @@ impl Compiler {
         // suppression keeps the function's own legacy hoist from counting as
         // that var; only genuine var declarations collide.
         let mut fn_top = Vec::new();
-        for stmt in &flat {
+        for &stmt in &flat {
             if let Stmt::Function {
                 func,
                 annex_b: true,
@@ -3012,7 +3045,7 @@ impl Compiler {
         }
         for name in &fn_top {
             let mut vars = Vec::new();
-            for stmt in &flat {
+            for &stmt in &flat {
                 collect_vars_stmt(stmt, &mut vars, strict, true, &fn_top);
             }
             if vars.iter().any(|found| found == name) {
@@ -3191,6 +3224,7 @@ impl Compiler {
     }
 
     fn compile_class(&mut self, class: &Class, hint: Option<&str>) -> Result<u32, CompileError> {
+        self.check_stack()?;
         // ECMA-262 §15.7.1 static semantics: neither field initializers nor
         // computed element names may contain `arguments` — the initializer
         // scope chain has no arguments object to resolve it against.
@@ -5951,6 +5985,7 @@ impl Compiler {
     }
 
     fn compile_expr(&mut self, expr: &Expr) -> Result<u32, CompileError> {
+        self.check_stack()?;
         match expr {
             Expr::Await(inner) => {
                 if !self.functions[self.current].is_async {
@@ -6091,6 +6126,9 @@ impl Compiler {
                     None => (pattern.clone(), None),
                 };
                 if let Err(regex_err) = ae_regex::RegExp::compile(&text, flags) {
+                    if regex_err.is_stack_exhausted() {
+                        return Err(err(regex_err.message));
+                    }
                     return Err(err(format!("invalid regular expression: {regex_err}")));
                 }
                 let units = match exact {
@@ -7266,14 +7304,35 @@ impl Compiler {
         if prefix { Ok(updated) } else { Ok(current) }
     }
 
+    /// Compiles `a + b + c + …` in a loop. The tree leans left, one level per
+    /// operator, and generated code joins thousands of operands this way.
     fn compile_binary(
         &mut self,
         op: BinOp,
         left: &Expr,
         right: &Expr,
     ) -> Result<u32, CompileError> {
+        let mut pending = vec![(op, right)];
+        let mut first = left;
+        while let Expr::Binary { op, left, right } = first {
+            pending.push((*op, right));
+            first = left;
+        }
+        let mut value = self.compile_expr(first)?;
+        while let Some((op, right)) = pending.pop() {
+            value = self.compile_operator(op, value, right)?;
+        }
+        Ok(value)
+    }
+
+    fn compile_operator(
+        &mut self,
+        op: BinOp,
+        left: u32,
+        right: &Expr,
+    ) -> Result<u32, CompileError> {
         if matches!(op, BinOp::And | BinOp::Or | BinOp::Nullish) {
-            let dst = self.compile_expr(left)?;
+            let dst = left;
             let when = match op {
                 BinOp::And => WHEN_FALSY,
                 BinOp::Or => WHEN_TRUTHY,
@@ -7287,7 +7346,6 @@ impl Compiler {
             self.patch(skip, pc)?;
             return Ok(dst);
         }
-        let left = self.compile_expr(left)?;
         let right = self.compile_expr(right)?;
         let dst = self.reg()?;
         self.emit(Op::Bin {
@@ -7663,6 +7721,7 @@ impl Compiler {
     /// which the `Binding` tree cannot represent — so this walks the expression
     /// tree directly, mirroring the structure of `bind` for declarations.
     fn bind_assign_target(&mut self, expr: &Expr, src: u32) -> Result<(), CompileError> {
+        self.check_stack()?;
         match peel(expr) {
             Expr::Ident(name) => {
                 let name = name.clone();
@@ -7698,7 +7757,7 @@ impl Compiler {
                 for item in items {
                     match item {
                         Some(Expr::Spread(inner)) => {
-                            rest = Some((**inner).clone());
+                            rest = Some(&**inner);
                         }
                         _ => count += 1,
                     }
@@ -7823,9 +7882,9 @@ impl Compiler {
                     // The rest target's reference evaluates ahead of the rest
                     // loop exactly as element references do: a throwing key
                     // closes the iterator while it is still non-exhausted.
-                    let pre_place = if matches!(peel(&rest), Expr::Member { .. } | Expr::Super) {
+                    let pre_place = if matches!(peel(rest), Expr::Member { .. } | Expr::Super) {
                         let (pre_try, pre_flag) = self.close_region_start()?;
-                        let place = self.place(&rest)?;
+                        let place = self.place(rest)?;
                         self.close_region_end(pre_try, pre_flag, iter)?;
                         Some(place)
                     } else {
@@ -7850,7 +7909,7 @@ impl Compiler {
                     if let Some(place) = pre_place {
                         self.write_place(&place, arr)?;
                     } else {
-                        self.bind_assign_target(&rest, arr)?;
+                        self.bind_assign_target(rest, arr)?;
                     }
                 }
                 Ok(())
@@ -7871,7 +7930,7 @@ impl Compiler {
                 let mut rest = None;
                 for prop in props {
                     match prop {
-                        ObjProp::Spread(inner) => rest = Some(inner.clone()),
+                        ObjProp::Spread(inner) => rest = Some(inner),
                         ObjProp::Value { key, value, .. } => {
                             let (target, default) = split_assign_default(value);
                             let key = self.compile_key(key)?;
@@ -7932,7 +7991,7 @@ impl Compiler {
                     }
                     let dst = self.reg()?;
                     self.emit(Op::RestObj { dst, src, keys });
-                    self.bind_assign_target(&rest, dst)?;
+                    self.bind_assign_target(rest, dst)?;
                 }
                 Ok(())
             }
@@ -8003,6 +8062,7 @@ impl Compiler {
     }
 
     fn bind(&mut self, binding: &Binding, src: u32, dest: Dest) -> Result<(), CompileError> {
+        self.check_stack()?;
         match binding {
             Binding::Ident(name) => match dest {
                 Dest::Var => {
@@ -8793,17 +8853,27 @@ fn collect_scope_var_names(stmts: &[Stmt], strict: bool) -> Vec<String> {
     vars
 }
 
-fn collect_vars_blocked(stmts: &[Stmt], out: &mut Vec<String>, strict: bool, blocked: &[String]) {
+/// The statements of every clause: a `CaseBlock` is one scope (ECMA-262 §14.12.4).
+fn case_statements(cases: &[SwitchCase]) -> Vec<&Stmt> {
+    cases.iter().flat_map(|case| &case.body).collect()
+}
+
+fn collect_vars_blocked(
+    stmts: &[impl Borrow<Stmt>],
+    out: &mut Vec<String>,
+    strict: bool,
+    blocked: &[String],
+) {
     for stmt in stmts {
-        collect_vars_stmt(stmt, out, strict, false, blocked);
+        collect_vars_stmt(stmt.borrow(), out, strict, false, blocked);
     }
 }
 
 /// The lexical names a nested scope introduces for suppression purposes.
-fn scope_lexicals(stmts: &[Stmt], strict: bool) -> Vec<String> {
+fn scope_lexicals(stmts: &[impl Borrow<Stmt>], strict: bool) -> Vec<String> {
     let mut pairs = Vec::new();
     for stmt in stmts {
-        lexical_names(stmt, strict, &mut pairs);
+        lexical_names(stmt.borrow(), strict, &mut pairs);
     }
     pairs.into_iter().map(|(name, _)| name).collect()
 }
@@ -8913,12 +8983,8 @@ fn collect_vars_stmt(
         Stmt::Switch { cases, .. } => {
             // The switch body is one shared block scope across every case:
             // its lexicals suppress hoists in all cases alike.
-            let mut flat = Vec::new();
-            for case in cases {
-                flat.extend(case.body.iter().cloned());
-            }
             let mut inner = blocked.to_vec();
-            inner.extend(scope_lexicals(&flat, strict));
+            inner.extend(scope_lexicals(&case_statements(cases), strict));
             for case in cases {
                 collect_vars_blocked(&case.body, out, strict, &inner);
             }
@@ -8964,7 +9030,11 @@ fn collect_vars_stmt(
     }
 }
 
-fn check_scope(stmts: &[Stmt], extra: &[String], strict: bool) -> Result<(), CompileError> {
+fn check_scope(
+    stmts: &[impl Borrow<Stmt>],
+    extra: &[String],
+    strict: bool,
+) -> Result<(), CompileError> {
     // Names inherited from the enclosing parameter or catch binding are not
     // LexicallyDeclaredNames of this scope: annex-B sloppy block functions —
     // which are not lexical declarations at all — may share their names
@@ -8973,7 +9043,7 @@ fn check_scope(stmts: &[Stmt], extra: &[String], strict: bool) -> Result<(), Com
     let mut lexicals: Vec<(String, bool)> =
         extra.iter().map(|name| (name.clone(), false)).collect();
     for stmt in stmts {
-        lexical_names(stmt, strict, &mut lexicals);
+        lexical_names(stmt.borrow(), strict, &mut lexicals);
     }
     // Annex-B collision rules (ECMA-262 §B.3.2/§B.3.3): plain sloppy block
     // functions are var-hoisted rather than lexical, but a collision between
@@ -8986,7 +9056,7 @@ fn check_scope(stmts: &[Stmt], extra: &[String], strict: bool) -> Result<(), Com
         if let Stmt::Function {
             func,
             annex_b: true,
-        } = stmt
+        } = stmt.borrow()
         {
             if !strict && !func.is_generator && !func.is_async {
                 if let Some(name) = &func.name {
@@ -9044,12 +9114,15 @@ fn check_scope(stmts: &[Stmt], extra: &[String], strict: bool) -> Result<(), Com
         }
     }
     for stmt in stmts {
-        check_nested(stmt, strict)?;
+        check_nested(stmt.borrow(), strict)?;
     }
     Ok(())
 }
 
 fn check_nested(stmt: &Stmt, strict: bool) -> Result<(), CompileError> {
+    if stack::exhausted() {
+        return Err(err(stack::EXHAUSTED_MESSAGE));
+    }
     match stmt {
         Stmt::Block(body) => check_scope(body, &[], strict),
         Stmt::If {
@@ -9070,13 +9143,7 @@ fn check_nested(stmt: &Stmt, strict: bool) -> Result<(), CompileError> {
         Stmt::For { body, .. } | Stmt::ForIn { body, .. } | Stmt::ForOf { body, .. } => {
             check_nested(body, strict)
         }
-        Stmt::Switch { cases, .. } => {
-            let mut flat = Vec::new();
-            for case in cases {
-                flat.extend(case.body.iter().cloned());
-            }
-            check_scope(&flat, &[], strict)
-        }
+        Stmt::Switch { cases, .. } => check_scope(&case_statements(cases), &[], strict),
         Stmt::Try {
             block,
             handler,

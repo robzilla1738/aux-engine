@@ -17,8 +17,8 @@ use ae_gc::{
     GcScope, HeapSnapshot,
 };
 use ae_jit_masm::thread_dispatch;
-use ae_js_bytecode::{Program, compile_module, compile_script, rebase};
-use ae_js_syntax::{parse_module, parse_script};
+use ae_js_bytecode::{CompileError, Program, compile_module, compile_script, rebase};
+use ae_js_syntax::{SyntaxError, parse_module, parse_script};
 
 use crate::bigint::BigInt;
 use crate::cell::{JsCell, KIND_ARRAY_BUFFER};
@@ -59,6 +59,34 @@ pub enum VmError {
         /// `message`
         message: String,
     },
+}
+
+impl VmError {
+    fn from_syntax(err: &SyntaxError) -> Self {
+        if err.is_stack_exhausted() {
+            Self::stack_exhausted()
+        } else {
+            Self::Syntax(err.to_string())
+        }
+    }
+
+    fn from_compile(err: &CompileError) -> Self {
+        if err.is_stack_exhausted() {
+            Self::stack_exhausted()
+        } else {
+            Self::Compile(err.to_string())
+        }
+    }
+
+    /// Source that nests more deeply than the native stack allows ran into an
+    /// implementation limit, not a grammar rule, so it reports what script
+    /// recursing too deeply reports.
+    fn stack_exhausted() -> Self {
+        Self::Exception {
+            name: "RangeError".to_owned(),
+            message: ae_base::stack::EXHAUSTED_MESSAGE.to_owned(),
+        }
+    }
 }
 
 impl fmt::Display for VmError {
@@ -1000,7 +1028,7 @@ impl Realm {
     pub fn eval(&mut self, source: &str) -> Result<EvalOutcome, VmError> {
         let script = {
             let _compile_span = trace_phase::span(TracePhase::ScriptCompile);
-            parse_script(source).map_err(|err| VmError::Syntax(err.to_string()))?
+            parse_script(source).map_err(|err| VmError::from_syntax(&err))?
         };
         self.eval_script(script)
     }
@@ -1032,9 +1060,8 @@ impl Realm {
         // Duplicate exported names are an early SyntaxError and do not require
         // the requested module to exist (ECMA-262 §16.2.1.1).
         if let Some((_, source)) = modules.iter().find(|(id, _)| id == entry) {
-            let entry_script =
-                parse_module(source).map_err(|err| VmError::Syntax(err.to_string()))?;
-            compile_module(&entry_script).map_err(|err| VmError::Compile(err.to_string()))?;
+            let entry_script = parse_module(source).map_err(|err| VmError::from_syntax(&err))?;
+            compile_module(&entry_script).map_err(|err| VmError::from_compile(&err))?;
         }
         // The byte loader is borrowed only for graph construction; dynamic
         // `import()` needs it again from inside the interpreter.
@@ -1117,8 +1144,7 @@ impl Realm {
     fn eval_script(&mut self, script: ae_js_syntax::Script) -> Result<EvalOutcome, VmError> {
         let main = {
             let _compile_span = trace_phase::span(TracePhase::ScriptCompile);
-            let compiled =
-                compile_script(&script).map_err(|err| VmError::Compile(err.to_string()))?;
+            let compiled = compile_script(&script).map_err(|err| VmError::from_compile(&err))?;
             link(&mut self.program, compiled)?
         };
         let _run_span = trace_phase::span(TracePhase::ScriptRun);
@@ -2310,6 +2336,9 @@ struct Frame<'gc> {
     /// `native_callees.len()` when this frame was pushed. A longer list means
     /// a builtin is the running context; an equal list means this frame is.
     native_depth: usize,
+    /// `Interp::live_slots` when this frame was pushed, which lets the total
+    /// be bounded without walking the stack.
+    slots_below: usize,
 }
 
 struct Meta {

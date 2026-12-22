@@ -52,6 +52,7 @@ const USAGE: &str = "usage: ae-shell [open <html-file> [--headless] | demo-tabs 
                      replay [--surface auto|macos|wayland|headless] [--renderer <bin>] [--window] [--json]]";
 
 fn main() -> ExitCode {
+    ae_base::stack::declare_main_thread();
     match run(std::env::args_os().skip(1)) {
         Ok(text) => {
             if write_stdout(&text).is_err() {

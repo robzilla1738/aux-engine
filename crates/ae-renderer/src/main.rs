@@ -81,6 +81,7 @@ impl From<IpcError> for Fail {
 
 #[allow(clippy::print_stderr)]
 fn main() -> ExitCode {
+    ae_base::stack::declare_main_thread();
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {

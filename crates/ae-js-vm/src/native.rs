@@ -8449,6 +8449,10 @@ fn object_proto_has_own<'gc>(
     Ok(Val::bool(vm.own_has(obj, &key)?))
 }
 
+/// Longest prototype chain [`object_is_prototype_of`] follows. A proxy may
+/// report itself as its own ancestor, which makes the chain endless.
+const MAX_PROTOTYPE_HOPS: u32 = 100 * 1024;
+
 /// Spec: ECMA-262 §20.1.3.3. A non-object argument returns false before
 /// the receiver is coerced; otherwise each `[[Prototype]]` is compared by identity.
 fn object_is_prototype_of<'gc>(
@@ -8461,13 +8465,17 @@ fn object_is_prototype_of<'gc>(
     }
     let obj = vm.to_object(this)?;
     let mut current = vm.get_prototype(value)?;
-    while vm.is_object(current)? {
+    for _ in 0..MAX_PROTOTYPE_HOPS {
+        if !vm.is_object(current)? {
+            return Ok(Val::bool(false));
+        }
         if current.same_object(obj) {
             return Ok(Val::bool(true));
         }
+        vm.charge_step()?;
         current = vm.get_prototype(current)?;
     }
-    Ok(Val::bool(false))
+    Err(vm.stack_exhausted())
 }
 
 /// Spec: ECMA-262 §20.1.3.4. Key conversion precedes receiver coercion,
@@ -9383,7 +9391,7 @@ fn flatten_into<'gc>(
                         .iter()
                         .any(|frame| frame.source.get(vm).same_object(element))
                 {
-                    return Err(vm.range_error("Maximum call stack size exceeded"));
+                    return Err(vm.stack_exhausted());
                 }
                 let child_len = value::to_uint32(vm.length_of(element)?);
                 let child_depth = if depth.is_infinite() {
@@ -12911,6 +12919,9 @@ impl Json<'_> {
         Some(ch)
     }
     fn accept_value(&mut self) -> bool {
+        if ae_base::stack::exhausted() {
+            return false;
+        }
         self.skip();
         match self.peek() {
             Some('n') => self.accept_word("null"),
@@ -12979,6 +12990,7 @@ impl Json<'_> {
     }
 
     fn value<'gc>(&mut self, vm: &mut Interp<'gc>) -> Result<(Val<'gc>, usize, usize), Fail<'gc>> {
+        vm.check_stack()?;
         self.skip();
         let start = self.index;
         let value = match self.peek() {

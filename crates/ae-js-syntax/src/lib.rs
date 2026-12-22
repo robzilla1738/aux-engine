@@ -66,8 +66,8 @@ mod parse;
 
 pub use ast::*;
 pub use parse::{
-    SyntaxError, parse_dynamic_function, parse_module, parse_script, parse_script_units,
-    parse_script_with_strict,
+    SyntaxError, WALK_BYTES_PER_LEVEL, parse_dynamic_function, parse_module, parse_script,
+    parse_script_units, parse_script_with_strict,
 };
 
 #[cfg(test)]
@@ -648,5 +648,92 @@ mod module_import_early_errors {
         parse_module("import { x, y as z } from 'z';")?;
         parse_module("import d, { a as b } from 'z';")?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod nesting_limits {
+    use super::*;
+
+    /// Every way source text can nest, or grow a tree taller than the parser
+    /// recurses. A failure here is a stack overflow, which ends the process.
+    fn nested(depth: usize) -> Vec<(&'static str, String)> {
+        let wrap = |open: &str, middle: &str, close: &str| {
+            format!("{}{middle}{}", open.repeat(depth), close.repeat(depth))
+        };
+        vec![
+            ("parentheses", wrap("(", "1", ")")),
+            ("array", wrap("[", "", "]")),
+            ("object", format!("({})", wrap("{a:", "1", "}"))),
+            ("function", wrap("(function(){", "", "})")),
+            ("arrow", wrap("a=>", "1", "")),
+            ("class", wrap("(class extends ", "Object", "{})")),
+            ("template", wrap("`${", "1", "}`")),
+            ("unary", wrap("!", "1", "")),
+            ("new", wrap("new ", "Object", "")),
+            ("assignment", wrap("x=", "1", "")),
+            ("conditional", wrap("1?1:", "1", "")),
+            ("exponent", wrap("1**", "1", "")),
+            ("block", wrap("{", "", "}")),
+            ("if", wrap("if(1)", ";", "")),
+            ("else if", wrap("if(0){}else ", ";", "")),
+            ("pattern", wrap("[", "a", "]") + "=0"),
+            ("binding pattern", format!("var {}=0", wrap("[", "a", "]"))),
+            ("sum", wrap("1+", "1", "")),
+            ("logical", wrap("1&&", "1", "")),
+            ("member", format!("a{}", ".b".repeat(depth))),
+            ("optional member", format!("a{}", "?.b".repeat(depth))),
+            ("call", format!("a{}", "()".repeat(depth))),
+            ("tagged template", format!("a{}", "``".repeat(depth))),
+        ]
+    }
+
+    #[test]
+    fn source_nested_past_the_stack_is_refused_as_such() {
+        for (name, source) in nested(100_000) {
+            assert!(
+                matches!(parse_script(&source), Err(error) if error.is_stack_exhausted()),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn source_nested_as_real_code_nests_still_parses() -> Result<(), String> {
+        use ae_base::stack::{PAGE_THREAD_BYTES, declare_thread};
+        let parse_all = || {
+            declare_thread(PAGE_THREAD_BYTES);
+            for (name, source) in nested(24) {
+                let script = parse_script(&source).map_err(|err| format!("{name}: {err}"))?;
+                if script.height < 24 {
+                    return Err(format!("{name} has height {}", script.height));
+                }
+            }
+            // Generated code joins far more operands than it nests brackets.
+            parse_script(&format!("{}1", "1+".repeat(4_000))).map_err(|err| err.to_string())?;
+            Ok(())
+        };
+        std::thread::Builder::new()
+            .stack_size(PAGE_THREAD_BYTES)
+            .spawn(parse_all)
+            .map_err(|err| err.to_string())?
+            .join()
+            .map_err(|_| "the parser panicked".to_owned())?
+    }
+
+    #[test]
+    fn a_grammar_error_is_not_reported_as_an_exhausted_stack() {
+        assert!(matches!(parse_script("var 1"), Err(error) if !error.is_stack_exhausted()));
+    }
+
+    #[test]
+    fn dynamic_functions_are_bounded_through_parameters_and_body() {
+        let deep = format!("{}1", "!".repeat(100_000));
+        for (parameters, body) in [("", deep.as_str()), (&format!("a={deep}"), "")] {
+            assert!(matches!(
+                parse_dynamic_function(parameters, body, false, false),
+                Err(error) if error.is_stack_exhausted()
+            ));
+        }
     }
 }

@@ -2084,7 +2084,7 @@ pub(super) fn install_named_key<'gc>(
     let type_name = vm.new_string(key_type)?;
     vm.def_val(
         cell,
-        &PKey::Str("type".to_owned()),
+        &PKey::Str("type".into()),
         type_name,
         false,
         true,
@@ -2092,7 +2092,7 @@ pub(super) fn install_named_key<'gc>(
     )?;
     vm.def_val(
         cell,
-        &PKey::Str("extractable".to_owned()),
+        &PKey::Str("extractable".into()),
         Val::bool(extractable),
         false,
         true,
@@ -2103,7 +2103,7 @@ pub(super) fn install_named_key<'gc>(
     vm.create_data_str(algorithm, "name", algorithm_name)?;
     vm.def_val(
         cell,
-        &PKey::Str("algorithm".to_owned()),
+        &PKey::Str("algorithm".into()),
         algorithm,
         false,
         true,
@@ -2115,14 +2115,7 @@ pub(super) fn install_named_key<'gc>(
         let usage_name = vm.new_string(usage)?;
         vm.create_data_index(list, index, usage_name)?;
     }
-    vm.def_val(
-        cell,
-        &PKey::Str("usages".to_owned()),
-        list,
-        false,
-        true,
-        true,
-    )?;
+    vm.def_val(cell, &PKey::Str("usages".into()), list, false, true, true)?;
     let tag = vm.new_string("CryptoKey")?;
     vm.def_val(cell, &PKey::Sym(SYM_TO_STRING_TAG), tag, false, false, true)?;
     Ok(object)

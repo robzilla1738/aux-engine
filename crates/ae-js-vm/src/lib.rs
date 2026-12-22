@@ -85,6 +85,7 @@ pub mod frame;
 mod import_map;
 mod intl;
 mod module_rec;
+mod name;
 
 mod native;
 mod regex_cache;
@@ -6863,6 +6864,102 @@ probe(function() {
         eval(&mut realm, "kept = []; outer = null")?;
         realm.restore(&saved)?;
         assert_eq!(eval(&mut realm, "shape()")?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn own_keys_keep_their_order_and_shadowing_at_any_size() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // ECMA-262 §10.1.11.1: integer keys ascend, then strings in creation
+        // order. §14.7.5.10: `for-in` visits each name once, and a
+        // non-enumerable own name hides an enumerable inherited one. The sizes
+        // sit on both sides of the switch from scanning to hashing.
+        for size in [3, 15, 16, 17, 400] {
+            let source = format!(
+                "(function () {{
+                   var proto = {{}}, own = Object.create(proto), want = [], i;
+                   for (i = 0; i < {size}; i++) {{ own['name' + i] = i; want.push('name' + i); }}
+                   for (i = {size}; i-- > 0;) own[i] = i;
+                   for (i = 0; i < {size}; i++) proto['name' + i] = -1;
+                   proto.inheritedNameLongerThanTheInlineBuffer = 1;
+                   Object.defineProperty(own, 'hidden', {{ value: 1 }});
+                   proto.hidden = 2;
+                   var indexes = want.map(function (_, at) {{ return String(at); }});
+                   var expected = indexes.concat(want);
+                   var seen = [];
+                   for (var key in own) seen.push(key);
+                   return [
+                     Object.keys(own).join() === expected.join(),
+                     Object.getOwnPropertyNames(own).join() === expected.concat('hidden').join(),
+                     seen.join() ===
+                       expected.concat('inheritedNameLongerThanTheInlineBuffer').join(),
+                   ].join();
+                 }})()"
+            );
+            assert_eq!(eval(&mut realm, &source)?, "true,true,true", "{size}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn string_code_units_agree_for_short_long_and_non_ascii_text() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // ECMA-262 §22.1.3 works on UTF-16 code units whatever the storage.
+        // 64 and 65 sit on both sides of the stack-widening limit.
+        for (source, expected) in [
+            ("''.length + ':' + ''.charCodeAt(0)", "0:NaN"),
+            ("'abc'.charCodeAt(1) + ':' + 'abc'.length", "98:3"),
+            (
+                "'x'.repeat(64).lastIndexOf('x') + ':' + 'x'.repeat(65).lastIndexOf('x')",
+                "63:64",
+            ),
+            (
+                "'a\u{1F600}b'.length + ':' + 'a\u{1F600}b'.charCodeAt(2)",
+                "4:56832",
+            ),
+            (
+                "'\\uD83Dq'.charCodeAt(0) + ':' + '\\uD83Dq'.length",
+                "55357:2",
+            ),
+            // The same receiver asked twice, so a cached answer is covered too.
+            (
+                "(function (s) { return s.charCodeAt(0) + s.charCodeAt(69); })('a'.repeat(70))",
+                "194",
+            ),
+        ] {
+            assert_eq!(eval(&mut realm, source)?, expected, "{source}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn string_values_name_properties_like_their_literals() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // ECMA-262 §7.1.19. A string primitive is used as is, a String object
+        // goes through `toString`, and canonical indexes share one key.
+        for (source, expected) in [
+            ("var k = 'b' + 'c', o = {}; o[k] = 1; o.bc", "1"),
+            (
+                "var k = '1' + '0', a = []; a[k] = 7; a.length + ':' + a[10]",
+                "11:7",
+            ),
+            (
+                "var o = {}; o['0' + '1'] = 1; o[1] = 2; Object.keys(o).join()",
+                "1,01",
+            ),
+            (
+                "var w = new String('raw'); w.toString = function () { return 'own'; };
+                 var o = {}; o[w] = 1; Object.keys(o).join()",
+                "own",
+            ),
+            (
+                "var w = Object.preventExtensions(new String('raw'));
+                 w.valueOf = 0; var o = {}; o[w] = 1; Object.keys(o).join()",
+                "raw",
+            ),
+        ] {
+            assert_eq!(eval(&mut realm, source)?, expected, "{source}");
+        }
         Ok(())
     }
 

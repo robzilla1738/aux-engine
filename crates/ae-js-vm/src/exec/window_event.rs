@@ -131,7 +131,7 @@ impl<'gc> Interp<'gc> {
         };
         self.def_val(
             cell,
-            &super::PKey::Str("event".to_owned()),
+            &super::PKey::Str("event".into()),
             value,
             true,
             true,

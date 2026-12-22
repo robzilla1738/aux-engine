@@ -565,7 +565,7 @@ impl<'gc> Interp<'gc> {
         };
         self.def_val(
             cell,
-            &PKey::Str("\0document.designMode".to_owned()),
+            &PKey::Str("\0document.designMode".into()),
             stored,
             true,
             false,

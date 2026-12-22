@@ -22,6 +22,7 @@ use ae_js_syntax::{parse_module, parse_script};
 
 use crate::bigint::BigInt;
 use crate::cell::{JsCell, KIND_ARRAY_BUFFER};
+use crate::name::Name;
 use crate::native;
 use crate::value;
 use crate::{DomHost, WebStorageHost};
@@ -2192,7 +2193,7 @@ pub(crate) fn compiled_private_key(text: &str) -> bool {
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) enum PKey {
     Index(u32),
-    Str(String),
+    Str(Name),
     Sym(u32),
 }
 
@@ -2469,6 +2470,8 @@ pub(crate) struct Interp<'gc> {
     envs: Vec<Gc<'gc, JsCell>>,
     arg_stack: Vec<Val<'gc>>,
     slot_pool: crate::frame::SlotPool<'gc>,
+    /// Reused by [`Interp::safepoint_collect`]; empty between collections.
+    safepoint_roots: Vec<ae_gc::cage::CompressedPtr>,
     marks: Vec<usize>,
     /// Callee cells of in-flight native calls, innermost last. Natives run
     /// without bytecode frames, so error branding reads the active builtin's

@@ -1096,7 +1096,7 @@ impl<'gc> Interp<'gc> {
         let (cell, val) = self.alloc_nav_event(proto, &type_name, flags)?;
         self.def_val(
             cell,
-            &PKey::Str("\0popState".to_owned()),
+            &PKey::Str("\0popState".into()),
             state_val,
             true,
             false,
@@ -1104,7 +1104,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             cell,
-            &PKey::Str("\0hasUAVisualTransition".to_owned()),
+            &PKey::Str("\0hasUAVisualTransition".into()),
             Val::bool(ua_trans),
             true,
             false,
@@ -1150,7 +1150,7 @@ impl<'gc> Interp<'gc> {
         let new_v = self.new_string(&new_url)?;
         self.def_val(
             cell,
-            &PKey::Str("\0oldURL".to_owned()),
+            &PKey::Str("\0oldURL".into()),
             old_v,
             true,
             false,
@@ -1158,7 +1158,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             cell,
-            &PKey::Str("\0newURL".to_owned()),
+            &PKey::Str("\0newURL".into()),
             new_v,
             true,
             false,
@@ -1199,7 +1199,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             cell,
-            &PKey::Str("\0popState".to_owned()),
+            &PKey::Str("\0popState".into()),
             state,
             true,
             false,
@@ -1207,7 +1207,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             cell,
-            &PKey::Str("\0hasUAVisualTransition".to_owned()),
+            &PKey::Str("\0hasUAVisualTransition".into()),
             Val::bool(false),
             true,
             false,
@@ -1231,7 +1231,7 @@ impl<'gc> Interp<'gc> {
         let new_v = self.new_string(new_url)?;
         self.def_val(
             cell,
-            &PKey::Str("\0oldURL".to_owned()),
+            &PKey::Str("\0oldURL".into()),
             old_v,
             true,
             false,
@@ -1239,7 +1239,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             cell,
-            &PKey::Str("\0newURL".to_owned()),
+            &PKey::Str("\0newURL".into()),
             new_v,
             true,
             false,

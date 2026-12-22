@@ -30,6 +30,9 @@ mod buffer_ops;
 mod exec_ops;
 mod shadow_realm;
 
+/// Longest ASCII text [`Interp::with_string_units`] widens instead of caching.
+const SHORT_TEXT_UNITS: usize = 64;
+
 impl<'gc> Interp<'gc> {
     pub(crate) fn fail_to_vm(&mut self, fail: Fail<'gc>) -> VmError {
         match fail {
@@ -224,7 +227,7 @@ impl<'gc> Interp<'gc> {
         let message_val = self.new_string(message)?;
         self.def_val(
             err,
-            &PKey::Str("message".to_owned()),
+            &PKey::Str("message".into()),
             message_val,
             true,
             false,
@@ -793,6 +796,13 @@ impl<'gc> Interp<'gc> {
         // through here once per element write.
         if let Some(index) = numeric_index(prim) {
             return Ok(PKey::Index(index));
+        }
+        // A primitive string is its own `ToString`, so its text is read in place.
+        if let Some(cell) = prim.cell {
+            let object = self.scope.get(cell).map_err(fail_gc)?;
+            if object.kind == KIND_STRING && !object.derived && !object.extensible {
+                return Ok(super::exec_run::parse_key(&object.text));
+            }
         }
         let text = self.to_string(prim)?;
         Ok(super::exec_run::parse_key(&text))
@@ -1821,7 +1831,9 @@ impl<'gc> Interp<'gc> {
     /// Spec: ECMA-262 §6.1.4 — a String value is a sequence of UTF-16 code
     /// units. Strings are immutable, so a string cell caches its units on
     /// first use; repeated indexed reads, `length`, and string iteration then
-    /// cost O(1) per unit instead of re-encoding the whole text.
+    /// cost O(1) per unit instead of re-encoding the whole text. Short ASCII
+    /// text is widened on the stack each time instead: that costs less than
+    /// the cache, which most such strings never use twice.
     pub(crate) fn with_string_units<R>(
         &mut self,
         val: Val<'gc>,
@@ -1832,7 +1844,18 @@ impl<'gc> Interp<'gc> {
         {
             let needs_cache = {
                 let object = self.scope.get(cell).map_err(fail_gc)?;
-                object.code_units_slice().is_empty() && !object.text.is_empty()
+                let uncached = object.code_units_slice().is_empty() && !object.text.is_empty();
+                let mut widened = [0_u16; SHORT_TEXT_UNITS];
+                if uncached
+                    && object.text.is_ascii()
+                    && let Some(units) = widened.get_mut(..object.text.len())
+                {
+                    for (unit, byte) in units.iter_mut().zip(object.text.bytes()) {
+                        *unit = u16::from(byte);
+                    }
+                    return Ok(f(units));
+                }
+                uncached
             };
             if needs_cache {
                 let encoded: Vec<u16> = self

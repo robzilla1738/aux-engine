@@ -32,6 +32,7 @@ use crate::cell::{
     KIND_STRING, KIND_TYPED_ARRAY, KIND_WEAK_BOX, KIND_WEAKMAP, KIND_WEAKSET, KIND_WEB_STORAGE,
     Key, MapEntry, Prop, Slot,
 };
+use crate::name::{Name, UniqueNames};
 use crate::native::{
     self, N_BOUND, SYM_ASYNC_ITERATOR, SYM_ITERATOR, SYM_TO_STRING_TAG, SYM_UNSCOPABLES,
     WEAK_SYMBOL_KEYS,
@@ -227,8 +228,8 @@ impl<'gc> Interp<'gc> {
         if self.is_nullish(obj) {
             let label = match key {
                 PKey::Str(name) => name.clone(),
-                PKey::Index(idx) => idx.to_string(),
-                PKey::Sym(_) => "Symbol".to_owned(),
+                PKey::Index(idx) => idx.to_string().into(),
+                PKey::Sym(_) => "Symbol".into(),
             };
             return Err(self.type_error(&format!(
                 "Cannot read properties of null or undefined (reading '{label}')"
@@ -351,8 +352,8 @@ impl<'gc> Interp<'gc> {
         if self.is_nullish(obj) {
             let label = match &key {
                 PKey::Str(name) => name.clone(),
-                PKey::Index(idx) => idx.to_string(),
-                PKey::Sym(_) => "Symbol".to_owned(),
+                PKey::Index(idx) => idx.to_string().into(),
+                PKey::Sym(_) => "Symbol".into(),
             };
             return Err(self.type_error(&format!(
                 "Cannot set properties of null or undefined (setting '{label}')"
@@ -551,7 +552,7 @@ impl<'gc> Interp<'gc> {
                     return None;
                 }
                 let parsed: u32 = text.parse().ok()?;
-                if parsed.to_string() == *text {
+                if *text == parsed.to_string() {
                     Some(parsed)
                 } else {
                     None
@@ -955,7 +956,7 @@ impl<'gc> Interp<'gc> {
         if index < 4_294_967_295 {
             self.has(obj, &PKey::Index(index as u32))
         } else {
-            self.has(obj, &PKey::Str(index.to_string()))
+            self.has(obj, &PKey::Str(index.to_string().into()))
         }
     }
 
@@ -963,7 +964,7 @@ impl<'gc> Interp<'gc> {
         if index < 4_294_967_295 {
             self.get(obj, PKey::Index(index as u32), obj)
         } else {
-            self.get(obj, PKey::Str(index.to_string()), obj)
+            self.get(obj, PKey::Str(index.to_string().into()), obj)
         }
     }
 
@@ -1141,7 +1142,7 @@ impl<'gc> Interp<'gc> {
         if index < 4_294_967_295 {
             self.set(obj, PKey::Index(index as u32), value, obj, true)
         } else {
-            self.set(obj, PKey::Str(index.to_string()), value, obj, true)
+            self.set(obj, PKey::Str(index.to_string().into()), value, obj, true)
         }
     }
 
@@ -1149,7 +1150,7 @@ impl<'gc> Interp<'gc> {
         if index < 4_294_967_295 {
             let _removed = self.delete(obj, PKey::Index(index as u32), true)?;
         } else {
-            let _removed = self.delete(obj, PKey::Str(index.to_string()), true)?;
+            let _removed = self.delete(obj, PKey::Str(index.to_string().into()), true)?;
         }
         Ok(())
     }
@@ -1161,7 +1162,7 @@ impl<'gc> Interp<'gc> {
                 // LengthOfArrayLike is Get(O, "length"): an own data property
                 // created with defineProperty shadows the typed-array length
                 // accessor on the prototype.
-                if let Some(desc) = self.own_property(obj, &PKey::Str("length".to_owned()))? {
+                if let Some(desc) = self.own_property(obj, &PKey::Str("length".into()))? {
                     if !desc.accessor {
                         return self.to_number(desc.value);
                     }
@@ -1198,7 +1199,7 @@ impl<'gc> Interp<'gc> {
                 }
                 if self.define_own_property(
                     obj,
-                    &PKey::Str("length".to_owned()),
+                    &PKey::Str("length".into()),
                     PropertyDesc::data_value(Val::number(len)),
                 )? {
                     return Ok(());
@@ -1223,7 +1224,7 @@ impl<'gc> Interp<'gc> {
         for key in keys {
             let key_text = match &key {
                 PKey::Index(index) => index.to_string(),
-                PKey::Str(text) => text.clone(),
+                PKey::Str(text) => text.clone().into(),
                 PKey::Sym(_) => continue,
             };
             let enumerable = self
@@ -1332,7 +1333,7 @@ impl<'gc> Interp<'gc> {
         for key in self.own_property_keys(obj)? {
             let text = match key {
                 PKey::Index(index) => index.to_string(),
-                PKey::Str(text) => text,
+                PKey::Str(text) => text.into(),
                 PKey::Sym(_) => continue,
             };
             if enumerable_only {
@@ -1418,7 +1419,7 @@ impl<'gc> Interp<'gc> {
                 .iter()
                 .position(|text| text == "length")
                 .map_or(0, |index| index.saturating_add(1));
-            named.insert(at, "name".to_owned());
+            named.insert(at, "name".into());
         }
         let mut keys = Vec::new();
         for (index, _) in indexed {
@@ -1859,30 +1860,30 @@ impl<'gc> Interp<'gc> {
             let mut desc = PropertyDesc::empty();
             let mut data = None;
             let mut get = None;
-            if vm.has(obj.get(vm), &PKey::Str("enumerable".to_owned()))? {
+            if vm.has(obj.get(vm), &PKey::Str("enumerable".into()))? {
                 let value = vm.get_str(obj.get(vm), "enumerable")?;
                 desc.enumerable = Some(vm.to_boolean(value)?);
             }
-            if vm.has(obj.get(vm), &PKey::Str("configurable".to_owned()))? {
+            if vm.has(obj.get(vm), &PKey::Str("configurable".into()))? {
                 let value = vm.get_str(obj.get(vm), "configurable")?;
                 desc.configurable = Some(vm.to_boolean(value)?);
             }
-            if vm.has(obj.get(vm), &PKey::Str("value".to_owned()))? {
+            if vm.has(obj.get(vm), &PKey::Str("value".into()))? {
                 let value = vm.get_str(obj.get(vm), "value")?;
                 data = Some(vm.root_native(value));
             }
-            if vm.has(obj.get(vm), &PKey::Str("writable".to_owned()))? {
+            if vm.has(obj.get(vm), &PKey::Str("writable".into()))? {
                 let value = vm.get_str(obj.get(vm), "writable")?;
                 desc.writable = Some(vm.to_boolean(value)?);
             }
-            if vm.has(obj.get(vm), &PKey::Str("get".to_owned()))? {
+            if vm.has(obj.get(vm), &PKey::Str("get".into()))? {
                 let getter = vm.get_str(obj.get(vm), "get")?;
                 if !vm.is_undefined(getter) && !vm.is_callable(getter)? {
                     return Err(vm.type_error("Getter must be a function"));
                 }
                 get = Some(vm.root_native(getter));
             }
-            if vm.has(obj.get(vm), &PKey::Str("set".to_owned()))? {
+            if vm.has(obj.get(vm), &PKey::Str("set".into()))? {
                 let setter = vm.get_str(obj.get(vm), "set")?;
                 if !vm.is_undefined(setter) && !vm.is_callable(setter)? {
                     return Err(vm.type_error("Setter must be a function"));
@@ -2354,7 +2355,7 @@ impl<'gc> Interp<'gc> {
         cell: Gc<'gc, JsCell>,
         desc: PropertyDesc<'gc>,
     ) -> Result<bool, Fail<'gc>> {
-        let key = PKey::Str("length".to_owned());
+        let key = PKey::Str("length".into());
         let Some(value) = desc.value else {
             return self.ordinary_define_property(cell, &key, desc);
         };
@@ -3568,7 +3569,7 @@ impl<'gc> Interp<'gc> {
         // property, with `name` synthesised empty from the cell field.
         self.define_own_property(
             Val::from_cell(revoke),
-            &PKey::Str("length".to_owned()),
+            &PKey::Str("length".into()),
             PropertyDesc {
                 value: Some(Val::number(0.0)),
                 writable: Some(false),
@@ -3579,10 +3580,10 @@ impl<'gc> Interp<'gc> {
             },
         )?;
         let result = self.new_object()?;
-        self.create_data_property_or_throw(result, &PKey::Str("proxy".to_owned()), proxy)?;
+        self.create_data_property_or_throw(result, &PKey::Str("proxy".into()), proxy)?;
         self.create_data_property_or_throw(
             result,
-            &PKey::Str("revoke".to_owned()),
+            &PKey::Str("revoke".into()),
             Val::from_cell(revoke),
         )?;
         Ok(result)
@@ -3742,7 +3743,7 @@ impl<'gc> Interp<'gc> {
                 // with an existing lexical binding; ordinary configurable
                 // var-created properties are shadowed exactly as a fresh
                 // `<script>` shadows them (ECMA-262 §16.1.7 step 8).
-                let key = PKey::Str(name.to_owned());
+                let key = PKey::Str(name.into());
                 if let Some(view) = self.prop_at(self.global, &key)? {
                     if !view.configurable {
                         return Err(self.syntax_error(&format!(
@@ -3821,7 +3822,7 @@ impl<'gc> Interp<'gc> {
             );
         }
         let global = self.global;
-        let key = PKey::Str(name.to_owned());
+        let key = PKey::Str(name.into());
         // CreateGlobalVarBinding is non-configurable for script-level
         // declarations, but eval-instantiated globals are configurable
         // (ECMA-262 §19.2.1.1 steps 13-14 — the attribute depends on the
@@ -3932,7 +3933,7 @@ impl<'gc> Interp<'gc> {
             current = self.env_snap(env)?.parent;
         }
         let global = self.global;
-        let key = PKey::Str(name.to_owned());
+        let key = PKey::Str(name.into());
         if self.prop_at(global, &key)?.is_some() {
             let global_val = Val::from_cell(global);
             self.set(global_val, key.clone(), value, global_val, false)?;
@@ -4333,7 +4334,7 @@ impl<'gc> Interp<'gc> {
         length.writable = Some(true);
         length.enumerable = Some(false);
         length.configurable = Some(true);
-        self.define_own_property(obj, &PKey::Str("length".to_owned()), length)?;
+        self.define_own_property(obj, &PKey::Str("length".into()), length)?;
         // ECMA-262 §10.4.4.6–7 use the callee realm's intrinsic. Looking up
         // the public property could run a user getter before the body.
         let values = self
@@ -4358,14 +4359,14 @@ impl<'gc> Interp<'gc> {
                 callee_desc.setter = Some(set);
                 callee_desc.enumerable = Some(false);
                 callee_desc.configurable = Some(false);
-                self.define_own_property(obj, &PKey::Str("callee".to_owned()), callee_desc)?;
+                self.define_own_property(obj, &PKey::Str("callee".into()), callee_desc)?;
             }
         } else {
             let mut callee_desc = PropertyDesc::data_value(callee);
             callee_desc.writable = Some(true);
             callee_desc.enumerable = Some(false);
             callee_desc.configurable = Some(true);
-            self.define_own_property(obj, &PKey::Str("callee".to_owned()), callee_desc)?;
+            self.define_own_property(obj, &PKey::Str("callee".into()), callee_desc)?;
         }
         Ok(obj)
     }
@@ -4385,8 +4386,7 @@ impl<'gc> Interp<'gc> {
         let Some(proto) = function_proto else {
             return Ok(None);
         };
-        let Some(desc) =
-            self.own_property(Val::from_cell(proto), &PKey::Str("caller".to_owned()))?
+        let Some(desc) = self.own_property(Val::from_cell(proto), &PKey::Str("caller".into()))?
         else {
             return Ok(None);
         };
@@ -4787,7 +4787,7 @@ impl<'gc> Interp<'gc> {
         let function = Val::from_cell(cell);
         self.def_val(
             cell,
-            &PKey::Str("length".to_owned()),
+            &PKey::Str("length".into()),
             Val::number(length),
             false,
             false,
@@ -4797,7 +4797,7 @@ impl<'gc> Interp<'gc> {
         let name_val = self.new_string(&name)?;
         self.def_val(
             cell,
-            &PKey::Str("name".to_owned()),
+            &PKey::Str("name".into()),
             name_val,
             false,
             false,
@@ -4813,7 +4813,7 @@ impl<'gc> Interp<'gc> {
             let prototype = self.alloc_ordinary(proto_parent)?;
             self.def_val(
                 cell,
-                &PKey::Str("prototype".to_owned()),
+                &PKey::Str("prototype".into()),
                 prototype,
                 true,
                 false,
@@ -4827,7 +4827,7 @@ impl<'gc> Interp<'gc> {
             };
             self.def_val(
                 proto_cell,
-                &PKey::Str("constructor".to_owned()),
+                &PKey::Str("constructor".into()),
                 function,
                 true,
                 false,
@@ -4835,7 +4835,7 @@ impl<'gc> Interp<'gc> {
             )?;
             self.def_val(
                 cell,
-                &PKey::Str("prototype".to_owned()),
+                &PKey::Str("prototype".into()),
                 prototype,
                 true,
                 false,
@@ -5016,10 +5016,11 @@ impl<'gc> Interp<'gc> {
         // Spec: ECMA-262 §14.6.5 (`ForIn/OfHeadEvaluation`) — a null or
         // undefined source completes the loop without iterating rather than
         // throwing; the enumerator is simply empty.
-        let keys = if self.is_nullish(obj) {
+        let keys: Vec<String> = if self.is_nullish(obj) {
             Vec::new()
         } else {
-            self.collect_for_in(obj)?
+            let names = self.collect_for_in(obj)?;
+            names.into_iter().map(String::from).collect()
         };
         let proto = self.iter_proto;
         // The object rides along on the enumerator: properties deleted
@@ -5267,7 +5268,7 @@ impl<'gc> Interp<'gc> {
             self.create_data_property_or_throw(out, &PKey::Index(index as u32), *value)?;
         }
         let len_val = Val::number(f64::from(len));
-        self.set(out, PKey::Str("length".to_owned()), len_val, out, true)?;
+        self.set(out, PKey::Str("length".into()), len_val, out, true)?;
         Ok(out)
     }
 
@@ -5631,7 +5632,7 @@ impl<'gc> Interp<'gc> {
                 let key_val = interp.key_value(key)?;
                 interp.array_push_val(keys_arr, key_val)?;
                 if let PKey::Str(name) = key {
-                    keys.push(name.clone());
+                    keys.push(name.clone().into());
                 }
                 Ok(true)
             })(self);
@@ -7004,7 +7005,7 @@ impl<'gc> Interp<'gc> {
         this: Val<'gc>,
         value: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        self.iter_home_set(this, value, PKey::Str("constructor".to_owned()))
+        self.iter_home_set(this, value, PKey::Str("constructor".into()))
     }
     /// `%IteratorPrototype% [ @@toStringTag ]` getter — the constant tag
     /// string, independent of the receiver (ECMA-262 §27.1.3.14).
@@ -7193,7 +7194,7 @@ impl<'gc> Interp<'gc> {
         len_desc.configurable = Some(true);
         self.define_own_property(
             Val::from_cell(next_fn),
-            &PKey::Str("length".to_owned()),
+            &PKey::Str("length".into()),
             len_desc,
         )?;
         let name_val = self.new_string("next")?;
@@ -7203,7 +7204,7 @@ impl<'gc> Interp<'gc> {
         name_desc.configurable = Some(true);
         self.define_own_property(
             Val::from_cell(next_fn),
-            &PKey::Str("name".to_owned()),
+            &PKey::Str("name".into()),
             name_desc,
         )?;
         // Built-in prototype methods are writable and configurable but never
@@ -7212,7 +7213,7 @@ impl<'gc> Interp<'gc> {
         next_desc.writable = Some(true);
         next_desc.enumerable = Some(false);
         next_desc.configurable = Some(true);
-        self.define_own_property(proto, &PKey::Str("next".to_owned()), next_desc)?;
+        self.define_own_property(proto, &PKey::Str("next".into()), next_desc)?;
         let tag_val = self.new_string(tag)?;
         let mut desc = PropertyDesc::data_value(tag_val);
         desc.writable = Some(false);
@@ -7223,7 +7224,7 @@ impl<'gc> Interp<'gc> {
         cache.writable = Some(false);
         cache.enumerable = Some(false);
         cache.configurable = Some(false);
-        self.define_own_property(root, &PKey::Str(cache_key.to_owned()), cache)?;
+        self.define_own_property(root, &PKey::Str(cache_key.into()), cache)?;
         Ok(proto)
     }
 
@@ -7257,7 +7258,7 @@ impl<'gc> Interp<'gc> {
         self.create_data_str(proto, "return", ret_fn)?;
         self.define_own_property(
             iter_proto,
-            &PKey::Str(KEY.to_owned()),
+            &PKey::Str(KEY.into()),
             PropertyDesc {
                 value: Some(proto),
                 writable: Some(false),
@@ -9373,7 +9374,7 @@ impl<'gc> Interp<'gc> {
         // already been replaced.
         self.set(
             this,
-            PKey::Str("lastIndex".to_owned()),
+            PKey::Str("lastIndex".into()),
             Val::number(0.0),
             this,
             true,
@@ -9586,9 +9587,9 @@ impl<'gc> Interp<'gc> {
                 for name in keys {
                     let item = self.json_internalize(value, &name, reviver, spans)?;
                     if self.is_undefined(item) {
-                        self.delete(value, PKey::Str(name.clone()), false)?;
+                        self.delete(value, PKey::Str(name.as_str().into()), false)?;
                     } else {
-                        self.create_data_property(value, &PKey::Str(name), item)?;
+                        self.create_data_property(value, &PKey::Str(name.into()), item)?;
                     }
                 }
             }
@@ -9611,7 +9612,7 @@ impl<'gc> Interp<'gc> {
                         let source_val = self.new_string(source)?;
                         self.create_data_property_or_throw(
                             context,
-                            &PKey::Str("source".to_owned()),
+                            &PKey::Str("source".into()),
                             source_val,
                         )?;
                     }
@@ -10578,7 +10579,7 @@ impl<'gc> Interp<'gc> {
             list = Some(keys);
         }
         let holder = self.new_object()?;
-        self.create_data_property(holder, &PKey::Str(String::new()), value)?;
+        self.create_data_property(holder, &PKey::Str(String::new().into()), value)?;
         let mut seen = Vec::new();
         // Both the value and the wrapper holder stay pinned, and are re-read
         // through their pins, for the whole walk.
@@ -10608,7 +10609,7 @@ impl<'gc> Interp<'gc> {
         // property reads on the target, not its creation-time internals —
         // the length passes through ToIntegerOrInfinity before the partial
         // count comes off, and a non-string name contributes nothing.
-        let mut length = if self.own_has(target, &PKey::Str("length".to_owned()))? {
+        let mut length = if self.own_has(target, &PKey::Str("length".into()))? {
             let raw = self.get_str(target, "length")?;
             // ECMA-262 §20.2.3.2 step 6: only a Number length participates at
             // all — every other type falls to the zero default without any
@@ -10689,7 +10690,7 @@ impl<'gc> Interp<'gc> {
         let function = Val::from_cell(cell);
         self.def_val(
             cell,
-            &PKey::Str("length".to_owned()),
+            &PKey::Str("length".into()),
             Val::number(length),
             false,
             false,
@@ -10699,7 +10700,7 @@ impl<'gc> Interp<'gc> {
         let name_val = self.new_string(&label)?;
         self.def_val(
             cell,
-            &PKey::Str("name".to_owned()),
+            &PKey::Str("name".into()),
             name_val,
             false,
             false,
@@ -10790,7 +10791,7 @@ impl<'gc> Interp<'gc> {
             .map_err(fail_gc)?;
         self.def_val(
             cell,
-            &PKey::Str("name".to_owned()),
+            &PKey::Str("name".into()),
             name_val,
             false,
             false,
@@ -11558,19 +11559,19 @@ impl<'gc> Interp<'gc> {
         &mut self,
         cell: Gc<'gc, JsCell>,
         enumerable_only: bool,
-    ) -> Result<Vec<String>, Fail<'gc>> {
+    ) -> Result<Vec<Name>, Fail<'gc>> {
         let kind = self.kind(cell)?;
-        let mut keys = Vec::new();
+        let mut keys = UniqueNames::default();
         // RegExp `lastIndex` is an own data property created at construction,
         // so it heads the chronological string-key order even though the
         // value rides the cell's number slot (ECMA-262 §22.2.3.1).
         if kind == KIND_REGEXP {
-            keys.push("lastIndex".to_owned());
+            keys.insert("lastIndex".into());
         }
         if kind == KIND_TYPED_ARRAY {
             let count = self.typed_array_key_count(cell)?;
             for index in 0..count {
-                keys.push(index.to_string());
+                keys.insert(index.to_string().into());
             }
         }
         if kind == KIND_STRING {
@@ -11580,10 +11581,10 @@ impl<'gc> Interp<'gc> {
                 let Ok(index) = u32::try_from(index) else {
                     break;
                 };
-                keys.push(index.to_string());
+                keys.insert(index.to_string().into());
             }
             if !enumerable_only {
-                keys.push("length".to_owned());
+                keys.insert("length".into());
             }
         }
         if kind == KIND_ARRAY || kind == KIND_ARGUMENTS {
@@ -11595,25 +11596,20 @@ impl<'gc> Interp<'gc> {
                 .map(crate::cell::ElementTable::keys_vec)
                 .unwrap_or_default();
             for index in indexes {
-                let text = index.to_string();
-                if !keys.iter().any(|key| key == &text) {
-                    keys.push(text);
-                }
+                keys.insert(index.to_string().into());
             }
             if !enumerable_only {
-                keys.push("length".to_owned());
+                keys.insert("length".into());
             }
         }
         if kind == KIND_WEB_STORAGE {
             // Web IDL §3.9.6: visible supported names precede ordinary own
             // string properties in OwnPropertyKeys.
             for text in self.storage_keys(cell)? {
-                if !keys.iter().any(|key| key == &text) {
-                    keys.push(text);
-                }
+                keys.insert(text.into());
             }
         }
-        let props: Vec<(String, bool)> = {
+        let props: Vec<(Name, bool)> = {
             let object = self.scope.get(cell).map_err(fail_gc)?;
             let mut found = Vec::new();
             for prop in &object.props {
@@ -11627,12 +11623,9 @@ impl<'gc> Interp<'gc> {
             if enumerable_only && !enumerable {
                 continue;
             }
-            if keys.iter().any(|key| key == &text) {
-                continue;
-            }
-            keys.push(text);
+            keys.insert(text);
         }
-        Ok(keys)
+        Ok(keys.into_names())
     }
 
     fn fn_name_deleted(&mut self, cell: Gc<'gc, JsCell>) -> Result<bool, Fail<'gc>> {
@@ -11889,7 +11882,7 @@ impl<'gc> Interp<'gc> {
         // with no own property a fresh data property shadows the inherited
         // accessor. The prototype chain is never consulted — otherwise the
         // inherited setter would invoke itself without terminating.
-        let key = PKey::Str("stack".to_owned());
+        let key = PKey::Str("stack".into());
         if let Some(own) = self.own_property(this, &key)? {
             if own.accessor {
                 // SetterThatIgnoresPrototypeProperties step 5: an own accessor
@@ -12003,7 +11996,7 @@ impl<'gc> Interp<'gc> {
         })?;
         self.define_own_property(
             Val::from_cell(eval_fn),
-            &PKey::Str("length".to_owned()),
+            &PKey::Str("length".into()),
             PropertyDesc {
                 value: Some(Val::number(1.0)),
                 writable: Some(false),
@@ -12710,13 +12703,13 @@ impl<'gc> Interp<'gc> {
         }
         let extensible = self.extensible(self.global_val())?;
         for name in &var_names {
-            let key = PKey::Str(name.clone());
+            let key = PKey::Str(name.as_str().into());
             if self.prop_at(global, &key)?.is_none() && !extensible {
                 return Err(self.type_error(&format!("cannot declare global variable '{name}'")));
             }
         }
         for name in &fn_names {
-            let key = PKey::Str(name.clone());
+            let key = PKey::Str(name.as_str().into());
             match self.prop_at(global, &key)? {
                 None => {
                     if !extensible {
@@ -12881,11 +12874,10 @@ impl<'gc> Interp<'gc> {
         initialized: bool,
         deletable: bool,
     ) -> Result<(), Fail<'gc>> {
-        let owned = name.to_owned();
         self.scope
             .mutate_cell_payload(env, |cell| {
                 cell.push_binding(Binding {
-                    name: owned,
+                    name: name.into(),
                     kind,
                     mutable,
                     initialized,
@@ -13332,7 +13324,7 @@ impl<'gc> Interp<'gc> {
         };
         let ctor = self.get(
             Val::from_cell(cur_proto),
-            PKey::Str("constructor".to_owned()),
+            PKey::Str("constructor".into()),
             obj,
         )?;
         if !self.is_object(ctor)? {
@@ -13814,10 +13806,10 @@ impl<'gc> Interp<'gc> {
         Ok(None)
     }
 
-    fn collect_for_in(&mut self, obj: Val<'gc>) -> Result<Vec<String>, Fail<'gc>> {
+    fn collect_for_in(&mut self, obj: Val<'gc>) -> Result<Vec<Name>, Fail<'gc>> {
         let mut keys = Vec::new();
         let mut seen = ChainSeen::new();
-        let mut seen_names: Vec<String> = Vec::new();
+        let mut seen_names = UniqueNames::default();
         let start = if self.is_object(obj)? {
             obj
         } else {
@@ -13842,7 +13834,7 @@ impl<'gc> Interp<'gc> {
                 // §7.1.17 canonical numeric strings).
                 let text = match &key {
                     PKey::Str(text) => text.clone(),
-                    PKey::Index(index) => index.to_string(),
+                    PKey::Index(index) => index.to_string().into(),
                     PKey::Sym(_) => continue,
                 };
                 // Shadowing is settled at collection time by first
@@ -13850,10 +13842,9 @@ impl<'gc> Interp<'gc> {
                 // still hides an enumerable prototype member, so the dedup
                 // set tracks every seen name rather than only the
                 // enumerable survivors (ECMA-262 §14.7.5.11 step 4.c).
-                if seen_names.iter().any(|found| found == &text) {
+                if !seen_names.insert(text.clone()) {
                     continue;
                 }
-                seen_names.push(text.clone());
                 let enumerable = match self.own_property(cursor, &key)? {
                     Some(own) => own.enumerable,
                     None => false,

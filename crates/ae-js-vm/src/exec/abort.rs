@@ -968,7 +968,7 @@ impl<'gc> Interp<'gc> {
             if let Some(win_cell) = window.get(vm).cell {
                 vm.def_val(
                     win_cell,
-                    &PKey::Str("\0currentEvent".to_owned()),
+                    &PKey::Str("\0currentEvent".into()),
                     event.get(vm),
                     true,
                     false,
@@ -979,7 +979,7 @@ impl<'gc> Interp<'gc> {
             if let Some(win_cell) = window.get(vm).cell {
                 let _ = vm.def_val(
                     win_cell,
-                    &PKey::Str("\0currentEvent".to_owned()),
+                    &PKey::Str("\0currentEvent".into()),
                     previous_event.get(vm),
                     true,
                     false,
@@ -1113,7 +1113,7 @@ impl<'gc> Interp<'gc> {
         key: &str,
         value: Val<'gc>,
     ) -> Result<(), Fail<'gc>> {
-        self.def_val(event, &PKey::Str(key.to_owned()), value, false, false, true)
+        self.def_val(event, &PKey::Str(key.into()), value, false, false, true)
     }
 
     /// `stopImmediatePropagation` at the target. `stopPropagation` alone does

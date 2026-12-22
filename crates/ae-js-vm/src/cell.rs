@@ -11,6 +11,7 @@ use ae_gc::snapshot::{SnapshotCodec, SnapshotEdgeBuilder};
 use ae_gc::{GcField, PointerUpdater, SnapshotError, Trace, Tracer};
 use ae_js_syntax::SourceText;
 
+use crate::name::Name;
 use crate::value;
 
 /// Ordinary object.
@@ -337,7 +338,7 @@ pub(crate) const BIND_IMPORT: u8 = 3;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Key {
     /// String key. Lone surrogates are not represented.
-    Str(String),
+    Str(Name),
     /// Symbol id.
     Sym(u32),
 }
@@ -485,7 +486,7 @@ pub(crate) struct PromiseReaction {
 #[derive(Debug)]
 pub(crate) struct Binding {
     /// Name.
-    pub name: String,
+    pub name: Name,
     /// [`BIND_VAR`], [`BIND_LET`], or [`BIND_CONST`].
     pub kind: u8,
     /// `const` is not mutable.
@@ -507,14 +508,14 @@ pub(crate) struct Binding {
 /// Lazy `O(1)` lookup index for own properties on cells with many properties.
 #[derive(Debug, Default)]
 pub(crate) struct PropIndex {
-    str_keys: HashMap<String, usize>,
+    str_keys: HashMap<Name, usize>,
     sym_keys: HashMap<u32, usize>,
 }
 
 /// Lazy `O(1)` lookup index for environment bindings on scopes with many bindings.
 #[derive(Debug, Default)]
 pub(crate) struct BindingIndex {
-    names: HashMap<String, usize>,
+    names: HashMap<Name, usize>,
 }
 
 /// Maximum gap allowed when growing the dense array backing [`ElementTable`].
@@ -1748,7 +1749,7 @@ impl SnapshotCodec for JsCell {
                 (GcField::null(), 0)
             };
             cell.push_binding(Binding {
-                name,
+                name: name.into(),
                 kind,
                 mutable,
                 initialized,
@@ -1985,7 +1986,7 @@ fn encode_key(out: &mut Vec<u8>, key: &Key) {
 
 fn decode_key(cur: &mut Cursor<'_>) -> Result<Key, SnapshotError> {
     match cur.u8()? {
-        1 => Ok(Key::Str(cur.str()?)),
+        1 => Ok(Key::Str(cur.str()?.into())),
         2 => Ok(Key::Sym(cur.u32()?)),
         _ => Err(SnapshotError::CodecError("bad property key".to_owned())),
     }

@@ -112,7 +112,7 @@ impl<'gc> Interp<'gc> {
         let cache = self.dom_cache_cell()?;
         // Configurable so `dom_cache_remove_if` can retire a detached attribute
         // wrapper; the cache is a hidden object no script can observe.
-        self.def_val(cache, &PKey::Str(key.to_owned()), value, true, false, true)
+        self.def_val(cache, &PKey::Str(key.into()), value, true, false, true)
     }
 
     /// Removes `key` only when it still maps to `cell`.
@@ -127,7 +127,7 @@ impl<'gc> Interp<'gc> {
             return Ok(());
         }
         let cache = self.dom_cache_cell()?;
-        self.delete(Val::from_cell(cache), PKey::Str(key.to_owned()), false)?;
+        self.delete(Val::from_cell(cache), PKey::Str(key.into()), false)?;
         Ok(())
     }
 
@@ -736,7 +736,7 @@ impl<'gc> Interp<'gc> {
         }
         for name in &previous_names {
             if !supported.contains(name) {
-                self.delete(Val::from_cell(map), PKey::Str(name.clone()), false)?;
+                self.delete(Val::from_cell(map), PKey::Str(name.as_str().into()), false)?;
             }
         }
         for name in &supported {
@@ -744,7 +744,14 @@ impl<'gc> Interp<'gc> {
                 continue;
             };
             let wrapper = self.dom_wrap_attribute(element, attribute)?;
-            self.def_val(map, &PKey::Str(name.clone()), wrapper, false, false, true)?;
+            self.def_val(
+                map,
+                &PKey::Str(name.as_str().into()),
+                wrapper,
+                false,
+                false,
+                true,
+            )?;
         }
         let length = names.len();
         let count = u32::try_from(length).unwrap_or(u32::MAX);

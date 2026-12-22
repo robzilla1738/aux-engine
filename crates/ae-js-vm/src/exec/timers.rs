@@ -485,7 +485,7 @@ impl<'gc> Interp<'gc> {
         })?;
         self.def_val(
             cell,
-            &PKey::Str(IDLE_DEADLINE_DID_TIMEOUT.to_owned()),
+            &PKey::Str(IDLE_DEADLINE_DID_TIMEOUT.into()),
             Val::bool(did_timeout),
             false,
             false,
@@ -493,7 +493,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             cell,
-            &PKey::Str(IDLE_DEADLINE_END_MS.to_owned()),
+            &PKey::Str(IDLE_DEADLINE_END_MS.into()),
             Val::number(if did_timeout { 0.0 } else { end_ms }),
             false,
             false,

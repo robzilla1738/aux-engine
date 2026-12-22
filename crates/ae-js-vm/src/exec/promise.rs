@@ -276,7 +276,7 @@ impl<'gc> Interp<'gc> {
         install("throw", crate::native::N_AFS_THROW)?;
         self.define_own_property(
             root,
-            &PKey::Str(KEY.to_owned()),
+            &PKey::Str(KEY.into()),
             PropertyDesc {
                 value: Some(proto),
                 writable: Some(false),
@@ -1220,21 +1220,14 @@ impl<'gc> Interp<'gc> {
             .map_err(fail_gc)?;
         self.def_val(
             cell,
-            &PKey::Str("length".to_owned()),
+            &PKey::Str("length".into()),
             Val::number(f64::from(length)),
             false,
             false,
             true,
         )?;
         let empty = self.new_string("")?;
-        self.def_val(
-            cell,
-            &PKey::Str("name".to_owned()),
-            empty,
-            false,
-            false,
-            true,
-        )?;
+        self.def_val(cell, &PKey::Str("name".into()), empty, false, false, true)?;
         Ok(Val::from_cell(cell))
     }
 
@@ -2125,7 +2118,7 @@ impl<'gc> Interp<'gc> {
             self.def_val(
                 obj.cell
                     .ok_or_else(|| host("aggregate error without a cell"))?,
-                &PKey::Str("message".to_owned()),
+                &PKey::Str("message".into()),
                 message_val,
                 true,
                 false,
@@ -2137,7 +2130,7 @@ impl<'gc> Interp<'gc> {
         self.def_val(
             obj.cell
                 .ok_or_else(|| host("aggregate error without a cell"))?,
-            &PKey::Str("errors".to_owned()),
+            &PKey::Str("errors".into()),
             errors_array,
             true,
             false,
@@ -2156,7 +2149,7 @@ impl<'gc> Interp<'gc> {
         if !self.is_object(options)? {
             return Ok(());
         }
-        let key = PKey::Str("cause".to_owned());
+        let key = PKey::Str("cause".into());
         // ECMA-262 §20.5.8.1 step 1 is HasProperty — the full prototype walk
         // with every proxy trap — never an own-property test.
         if !self.has(options, &key)? {
@@ -2223,7 +2216,7 @@ impl<'gc> Interp<'gc> {
             let message_val = self.new_string(text)?;
             self.def_val(
                 cell,
-                &PKey::Str("message".to_owned()),
+                &PKey::Str("message".into()),
                 message_val,
                 true,
                 false,
@@ -2231,7 +2224,7 @@ impl<'gc> Interp<'gc> {
             )?;
         }
         for (key, value) in [("error", error), ("suppressed", suppressed)] {
-            self.def_val(cell, &PKey::Str(key.to_owned()), value, true, false, true)?;
+            self.def_val(cell, &PKey::Str(key.into()), value, true, false, true)?;
         }
         Ok(obj)
     }
@@ -2261,7 +2254,7 @@ impl<'gc> Interp<'gc> {
         self.def_val(
             obj.cell
                 .ok_or_else(|| host("aggregate error without a cell"))?,
-            &PKey::Str("errors".to_owned()),
+            &PKey::Str("errors".into()),
             errors,
             true,
             false,
@@ -4210,7 +4203,7 @@ impl<'gc> Interp<'gc> {
         key: &str,
         value: Val<'gc>,
     ) -> Result<(), Fail<'gc>> {
-        self.create_data_property_or_throw(state, &PKey::Str(key.to_owned()), value)
+        self.create_data_property_or_throw(state, &PKey::Str(key.into()), value)
     }
 
     fn fa_state(&mut self, state: Val<'gc>, key: &str) -> Result<Val<'gc>, Fail<'gc>> {
@@ -4537,7 +4530,7 @@ impl<'gc> Interp<'gc> {
         let idx = self.to_number(idx_raw)?;
         let length = self.set(
             out,
-            crate::exec::PKey::Str("length".to_owned()),
+            crate::exec::PKey::Str("length".into()),
             Val::number(idx),
             out,
             true,

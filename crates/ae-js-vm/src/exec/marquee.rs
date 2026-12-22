@@ -243,7 +243,7 @@ impl<'gc> Interp<'gc> {
         if let Some(cell) = this.cell {
             self.def_val(
                 cell,
-                &PKey::Str("\0marquee.running".to_owned()),
+                &PKey::Str("\0marquee.running".into()),
                 Val::bool(running),
                 true,
                 false,

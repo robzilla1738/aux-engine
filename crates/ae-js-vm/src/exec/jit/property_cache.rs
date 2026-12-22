@@ -277,7 +277,7 @@ impl PropertyCache {
     /// resolved is that property's slot and not a neighbour's.
     pub(crate) fn proves_key(&self, key: &Key) -> bool {
         match (self.last_key.as_deref(), key) {
-            (Some(name), Key::Str(text)) => name == text,
+            (Some(name), Key::Str(text)) => text == name,
             _ => false,
         }
     }
@@ -365,7 +365,7 @@ mod tests {
         let mut cell = JsCell::ordinary();
         for (name, value) in props {
             cell.push_prop(Prop::data(
-                Key::Str((*name).to_owned()),
+                Key::Str((*name).into()),
                 value::float_bits(*value),
             ));
         }
@@ -439,11 +439,11 @@ mod tests {
             let mut cell = JsCell::ordinary();
             for index in 0..width {
                 cell.push_prop(Prop::data(
-                    Key::Str(format!("p{index}")),
+                    Key::Str(format!("p{index}").into()),
                     value::float_bits(0.0),
                 ));
             }
-            cell.push_prop(Prop::data(Key::Str("x".to_owned()), value::float_bits(1.0)));
+            cell.push_prop(Prop::data(Key::Str("x".into()), value::float_bits(1.0)));
             assert!(
                 cache
                     .resolve(&cell, "x", PropertySiteKind::Load, OwnReceiver::Ordinary)
@@ -504,7 +504,7 @@ mod tests {
         let mut array = JsCell::blank(crate::cell::KIND_ARRAY);
         array
             .props
-            .push(Prop::data(Key::Str("x".to_owned()), value::float_bits(1.0)));
+            .push(Prop::data(Key::Str("x".into()), value::float_bits(1.0)));
         assert_eq!(
             cache.resolve(&array, "x", PropertySiteKind::Store, OwnReceiver::Ordinary),
             Err(CacheMiss::NotPlainObject)

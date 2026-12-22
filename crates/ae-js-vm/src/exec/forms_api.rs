@@ -953,7 +953,7 @@ impl<'gc> Interp<'gc> {
                 {
                     continue;
                 }
-                let key = PKey::Str(name);
+                let key = PKey::Str(name.into());
                 if self.prop_at(cell, &key)?.is_some() {
                     continue;
                 }

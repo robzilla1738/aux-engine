@@ -65,7 +65,7 @@ impl<'gc> Interp<'gc> {
         })?;
         self.cssom_ensure_dom_sheet_initialized(cell, owner)?;
         let value = Val::from_cell(cell);
-        self.def_val(cache, &PKey::Str(key), value, true, false, true)?;
+        self.def_val(cache, &PKey::Str(key.into()), value, true, false, true)?;
         Ok(value)
     }
 

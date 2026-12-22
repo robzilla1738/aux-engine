@@ -1342,8 +1342,8 @@ impl<'gc> Interp<'gc> {
         let result = self.new_object()?;
         let read_val = self.num_val(read as f64);
         let written_val = self.num_val(written_len as f64);
-        self.create_data_property_or_throw(result, &PKey::Str("read".to_owned()), read_val)?;
-        self.create_data_property_or_throw(result, &PKey::Str("written".to_owned()), written_val)?;
+        self.create_data_property_or_throw(result, &PKey::Str("read".into()), read_val)?;
+        self.create_data_property_or_throw(result, &PKey::Str("written".into()), written_val)?;
         Ok(result)
     }
 
@@ -4429,7 +4429,7 @@ impl<'gc> Interp<'gc> {
         if let Ok(index) = u32::try_from(index) {
             self.get_index(obj, index)
         } else {
-            self.get(obj, PKey::Str(index.to_string()), obj)
+            self.get(obj, PKey::Str(index.to_string().into()), obj)
         }
     }
 }

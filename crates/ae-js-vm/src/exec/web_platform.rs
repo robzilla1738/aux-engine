@@ -958,7 +958,7 @@ fn replaceable_set<'gc>(
     let Some(cell) = target.cell else {
         return Err(vm.type_error("Illegal invocation"));
     };
-    vm.def_val(cell, &PKey::Str(name.to_owned()), value, true, true, true)?;
+    vm.def_val(cell, &PKey::Str(name.into()), value, true, true, true)?;
     Ok(Val::undef())
 }
 

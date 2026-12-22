@@ -490,7 +490,7 @@ impl<'gc> Interp<'gc> {
         self.dom_event_attach_own_is_trusted(val)?;
         self.def_val(
             cell,
-            &PKey::Str("\0lengthComputable".to_owned()),
+            &PKey::Str("\0lengthComputable".into()),
             Val::bool(length_computable),
             false,
             false,
@@ -498,7 +498,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             cell,
-            &PKey::Str("\0loaded".to_owned()),
+            &PKey::Str("\0loaded".into()),
             Val::number(loaded),
             false,
             false,
@@ -506,7 +506,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             cell,
-            &PKey::Str("\0total".to_owned()),
+            &PKey::Str("\0total".into()),
             Val::number(total),
             false,
             false,

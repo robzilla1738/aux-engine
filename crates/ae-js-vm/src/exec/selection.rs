@@ -66,7 +66,7 @@ impl<'gc> Interp<'gc> {
             cell
         })?;
         let value = Val::from_cell(cell);
-        self.def_val(cache, &PKey::Str(key.to_owned()), value, true, false, false)?;
+        self.def_val(cache, &PKey::Str(key.into()), value, true, false, false)?;
         Ok(value)
     }
 
@@ -491,7 +491,7 @@ impl<'gc> Interp<'gc> {
         let value = self.dom_wrap_range(handle)?;
         self.def_val(
             cache,
-            &PKey::Str(CACHE_SELECTION_RANGE.to_owned()),
+            &PKey::Str(CACHE_SELECTION_RANGE.into()),
             value,
             true,
             false,

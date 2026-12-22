@@ -84,7 +84,7 @@ pub(crate) fn parse_key(text: &str) -> PKey {
     if let Some(index) = canonical_index(text) {
         return PKey::Index(index);
     }
-    PKey::Str(text.to_owned())
+    PKey::Str(text.into())
 }
 
 pub(crate) fn prop_matches(key: &Key, want: &PKey) -> bool {
@@ -214,7 +214,7 @@ pub(crate) fn stored_key(key: &PKey) -> Key {
     match key {
         PKey::Sym(id) => Key::Sym(*id),
         PKey::Str(text) => Key::Str(text.clone()),
-        PKey::Index(index) => Key::Str(index.to_string()),
+        PKey::Index(index) => Key::Str(index.to_string().into()),
     }
 }
 
@@ -621,6 +621,7 @@ impl<'gc> Interp<'gc> {
             envs: Vec::new(),
             arg_stack: Vec::new(),
             slot_pool: crate::frame::SlotPool::default(),
+            safepoint_roots: Vec::new(),
             marks: Vec::new(),
             native_callees: Vec::new(),
             resume_pins: Vec::new(),
@@ -1278,17 +1279,17 @@ impl<'gc> Interp<'gc> {
                 desc.writable = Some(false);
                 desc.enumerable = Some(false);
                 desc.configurable = Some(false);
-                self.define_own_property(
-                    cooked_arr,
-                    &crate::exec::PKey::Str("raw".to_owned()),
-                    desc,
-                )?;
+                self.define_own_property(cooked_arr, &crate::exec::PKey::Str("raw".into()), desc)?;
                 self.set_integrity_level(cooked_arr, true)?;
                 let mut cache_desc = crate::exec::PropertyDesc::data_value(cooked_arr);
                 cache_desc.writable = Some(true);
                 cache_desc.enumerable = Some(false);
                 cache_desc.configurable = Some(true);
-                self.define_own_property(host, &crate::exec::PKey::Str(cache_key), cache_desc)?;
+                self.define_own_property(
+                    host,
+                    &crate::exec::PKey::Str(cache_key.into()),
+                    cache_desc,
+                )?;
                 self.write_reg(dst, cooked_arr)
             }
             Op::SetNameRef { name, ref_obj, src } => {

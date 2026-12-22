@@ -555,8 +555,22 @@ impl<'gc> Interp<'gc> {
             })?;
             let value = Val::from_cell(cell);
             let mode_val = self.new_string("bitmaprenderer")?;
-            self.def_val(cache, &PKey::Str(mode_key), mode_val, true, false, true)?;
-            self.def_val(cache, &PKey::Str(cache_key), value, true, false, true)?;
+            self.def_val(
+                cache,
+                &PKey::Str(mode_key.into()),
+                mode_val,
+                true,
+                false,
+                true,
+            )?;
+            self.def_val(
+                cache,
+                &PKey::Str(cache_key.into()),
+                value,
+                true,
+                false,
+                true,
+            )?;
             return Ok(value);
         }
         let requested_p3 = self.parse_color_space_settings(args.get(1).copied(), false)?;
@@ -576,8 +590,22 @@ impl<'gc> Interp<'gc> {
         })?;
         let value = Val::from_cell(cell);
         let mode_val = self.new_string("2d")?;
-        self.def_val(cache, &PKey::Str(mode_key), mode_val, true, false, true)?;
-        self.def_val(cache, &PKey::Str(cache_key), value, true, false, true)?;
+        self.def_val(
+            cache,
+            &PKey::Str(mode_key.into()),
+            mode_val,
+            true,
+            false,
+            true,
+        )?;
+        self.def_val(
+            cache,
+            &PKey::Str(cache_key.into()),
+            value,
+            true,
+            false,
+            true,
+        )?;
         Ok(value)
     }
 
@@ -591,7 +619,7 @@ impl<'gc> Interp<'gc> {
         let space_val = self.new_string(color_space_str(display_p3))?;
         self.def_val(
             attrs_cell,
-            &PKey::Str("alpha".to_owned()),
+            &PKey::Str("alpha".into()),
             Val::bool(true),
             true,
             true,
@@ -599,7 +627,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             attrs_cell,
-            &PKey::Str("colorSpace".to_owned()),
+            &PKey::Str("colorSpace".into()),
             space_val,
             true,
             true,
@@ -607,7 +635,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             attrs_cell,
-            &PKey::Str("desynchronized".to_owned()),
+            &PKey::Str("desynchronized".into()),
             Val::bool(false),
             true,
             true,
@@ -615,7 +643,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             attrs_cell,
-            &PKey::Str("willReadFrequently".to_owned()),
+            &PKey::Str("willReadFrequently".into()),
             Val::bool(false),
             true,
             true,
@@ -675,7 +703,7 @@ impl<'gc> Interp<'gc> {
             if self.is_canvas_style_object(value)? {
                 self.def_val(
                     cell,
-                    &PKey::Str(KEY_FILL_STYLE_OBJECT.to_owned()),
+                    &PKey::Str(KEY_FILL_STYLE_OBJECT.into()),
                     value,
                     true,
                     false,
@@ -701,7 +729,7 @@ impl<'gc> Interp<'gc> {
         }
         self.def_val(
             cell,
-            &PKey::Str(KEY_FILL_STYLE_OBJECT.to_owned()),
+            &PKey::Str(KEY_FILL_STYLE_OBJECT.into()),
             Val::undef(),
             true,
             false,
@@ -1140,7 +1168,7 @@ impl<'gc> Interp<'gc> {
                     .map_err(fail_gc)?;
                 vm.def_val(
                     obj_cell,
-                    &PKey::Str("data".to_owned()),
+                    &PKey::Str("data".into()),
                     data_root.get(vm),
                     false,
                     true,
@@ -1148,7 +1176,7 @@ impl<'gc> Interp<'gc> {
                 )?;
                 vm.def_val(
                     obj_cell,
-                    &PKey::Str("width".to_owned()),
+                    &PKey::Str("width".into()),
                     Val::number(f64::from(width)),
                     false,
                     true,
@@ -1156,7 +1184,7 @@ impl<'gc> Interp<'gc> {
                 )?;
                 vm.def_val(
                     obj_cell,
-                    &PKey::Str("height".to_owned()),
+                    &PKey::Str("height".into()),
                     Val::number(f64::from(height)),
                     false,
                     true,
@@ -1164,7 +1192,7 @@ impl<'gc> Interp<'gc> {
                 )?;
                 vm.def_val(
                     obj_cell,
-                    &PKey::Str("colorSpace".to_owned()),
+                    &PKey::Str("colorSpace".into()),
                     cs,
                     false,
                     true,
@@ -1173,7 +1201,7 @@ impl<'gc> Interp<'gc> {
                 let pf = vm.new_string("rgba-unorm8")?;
                 vm.def_val(
                     obj_cell,
-                    &PKey::Str("pixelFormat".to_owned()),
+                    &PKey::Str("pixelFormat".into()),
                     pf,
                     false,
                     true,
@@ -1402,7 +1430,7 @@ impl<'gc> Interp<'gc> {
                 let id_val = Val::number(id as f64);
                 vm.def_val(
                     cell,
-                    &PKey::Str(PATH2D_ID_PROP.to_owned()),
+                    &PKey::Str(PATH2D_ID_PROP.into()),
                     id_val,
                     false,
                     false,
@@ -1483,7 +1511,7 @@ impl<'gc> Interp<'gc> {
             if self.is_canvas_style_object(value)? {
                 self.def_val(
                     cell,
-                    &PKey::Str(KEY_STROKE_STYLE_OBJECT.to_owned()),
+                    &PKey::Str(KEY_STROKE_STYLE_OBJECT.into()),
                     value,
                     true,
                     false,
@@ -1501,7 +1529,7 @@ impl<'gc> Interp<'gc> {
         }
         self.def_val(
             cell,
-            &PKey::Str(KEY_STROKE_STYLE_OBJECT.to_owned()),
+            &PKey::Str(KEY_STROKE_STYLE_OBJECT.into()),
             Val::undef(),
             true,
             false,
@@ -1680,7 +1708,7 @@ impl<'gc> Interp<'gc> {
         let _ = self.reset_fill_style(element);
         self.def_val(
             cell,
-            &PKey::Str(KEY_FILL_STYLE_OBJECT.to_owned()),
+            &PKey::Str(KEY_FILL_STYLE_OBJECT.into()),
             Val::undef(),
             true,
             false,
@@ -1688,7 +1716,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             cell,
-            &PKey::Str(KEY_STROKE_STYLE_OBJECT.to_owned()),
+            &PKey::Str(KEY_STROKE_STYLE_OBJECT.into()),
             Val::undef(),
             true,
             false,
@@ -2471,7 +2499,7 @@ impl<'gc> Interp<'gc> {
         for (key, value) in values {
             self.def_val(
                 cell,
-                &PKey::Str(key.to_owned()),
+                &PKey::Str(key.into()),
                 Val::number(value),
                 true,
                 false,
@@ -3355,7 +3383,7 @@ impl<'gc> Interp<'gc> {
         let stops = self.new_array()?;
         self.def_val(
             cell,
-            &PKey::Str(KEY_GRADIENT_STOPS.to_owned()),
+            &PKey::Str(KEY_GRADIENT_STOPS.into()),
             stops,
             true,
             false,
@@ -3370,7 +3398,7 @@ impl<'gc> Interp<'gc> {
         self.set_length(params_array, params.len() as f64)?;
         self.def_val(
             cell,
-            &PKey::Str(KEY_GRADIENT_TYPE.to_owned()),
+            &PKey::Str(KEY_GRADIENT_TYPE.into()),
             Val::number(f64::from(kind)),
             true,
             false,
@@ -3378,7 +3406,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             cell,
-            &PKey::Str("\0params".to_owned()),
+            &PKey::Str("\0params".into()),
             params_array,
             true,
             false,
@@ -3477,7 +3505,7 @@ impl<'gc> Interp<'gc> {
         self.set_length(identity, 6.0)?;
         self.def_val(
             cell,
-            &PKey::Str(KEY_PATTERN_TRANSFORM.to_owned()),
+            &PKey::Str(KEY_PATTERN_TRANSFORM.into()),
             identity,
             true,
             false,
@@ -3531,7 +3559,7 @@ impl<'gc> Interp<'gc> {
         self.set_length(array, 6.0)?;
         self.def_val(
             cell,
-            &PKey::Str(KEY_PATTERN_TRANSFORM.to_owned()),
+            &PKey::Str(KEY_PATTERN_TRANSFORM.into()),
             array,
             true,
             false,
@@ -4258,8 +4286,22 @@ impl<'gc> Interp<'gc> {
             })?;
             let value = Val::from_cell(cell);
             let mode_val = self.new_string("2d")?;
-            self.def_val(cache, &PKey::Str(mode_key), mode_val, true, false, true)?;
-            self.def_val(cache, &PKey::Str(cache_key), value, true, false, true)?;
+            self.def_val(
+                cache,
+                &PKey::Str(mode_key.into()),
+                mode_val,
+                true,
+                false,
+                true,
+            )?;
+            self.def_val(
+                cache,
+                &PKey::Str(cache_key.into()),
+                value,
+                true,
+                false,
+                true,
+            )?;
             return Ok(value);
         }
         let proto = self.canvas_proto(BITMAP_RENDERER_PROTO_KEY)?;
@@ -4272,8 +4314,22 @@ impl<'gc> Interp<'gc> {
         })?;
         let value = Val::from_cell(cell);
         let mode_val = self.new_string(context_type.as_str())?;
-        self.def_val(cache, &PKey::Str(mode_key), mode_val, true, false, true)?;
-        self.def_val(cache, &PKey::Str(cache_key), value, true, false, true)?;
+        self.def_val(
+            cache,
+            &PKey::Str(mode_key.into()),
+            mode_val,
+            true,
+            false,
+            true,
+        )?;
+        self.def_val(
+            cache,
+            &PKey::Str(cache_key.into()),
+            value,
+            true,
+            false,
+            true,
+        )?;
         Ok(value)
     }
 
@@ -4364,7 +4420,7 @@ impl<'gc> Interp<'gc> {
         } else {
             Val::null()
         };
-        self.def_val(cell, &PKey::Str(key.to_owned()), stored, true, false, true)?;
+        self.def_val(cell, &PKey::Str(key.into()), stored, true, false, true)?;
         Ok(Val::undef())
     }
 

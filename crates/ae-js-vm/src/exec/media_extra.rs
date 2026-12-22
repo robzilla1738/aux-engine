@@ -747,7 +747,7 @@ impl<'gc> Interp<'gc> {
         value: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.media_check_any(this, &[brand])?;
-        self.def_val(cell, &PKey::Str(key.to_owned()), value, true, false, true)?;
+        self.def_val(cell, &PKey::Str(key.into()), value, true, false, true)?;
         Ok(Val::undef())
     }
 
@@ -831,7 +831,7 @@ impl<'gc> Interp<'gc> {
         } else {
             Val::null()
         };
-        self.def_val(cell, &PKey::Str(key.to_owned()), stored, true, false, true)?;
+        self.def_val(cell, &PKey::Str(key.into()), stored, true, false, true)?;
         Ok(Val::undef())
     }
 
@@ -840,7 +840,7 @@ impl<'gc> Interp<'gc> {
         let ranges = self.new_array()?;
         self.def_val(
             cell,
-            &PKey::Str("\0ranges".to_owned()),
+            &PKey::Str("\0ranges".into()),
             ranges,
             true,
             false,
@@ -1000,7 +1000,7 @@ impl<'gc> Interp<'gc> {
         let tracks = self.new_array()?;
         self.def_val(
             cell,
-            &PKey::Str("\0tracks".to_owned()),
+            &PKey::Str("\0tracks".into()),
             tracks,
             true,
             false,
@@ -1104,7 +1104,7 @@ impl<'gc> Interp<'gc> {
             ("\0inBand", empty),
             ("\0mode", mode),
         ] {
-            self.def_val(cell, &PKey::Str(key.to_owned()), value, true, false, true)?;
+            self.def_val(cell, &PKey::Str(key.into()), value, true, false, true)?;
         }
         let list = self.media_cache_slot(handle, "textTracks")?;
         self.track_list_push(list, track)?;
@@ -1161,23 +1161,9 @@ impl<'gc> Interp<'gc> {
             ("\0inBand", empty),
             ("\0mode", mode),
         ] {
-            self.def_val(
-                track_cell,
-                &PKey::Str(key.to_owned()),
-                value,
-                true,
-                false,
-                true,
-            )?;
+            self.def_val(track_cell, &PKey::Str(key.into()), value, true, false, true)?;
         }
-        self.def_val(
-            cell,
-            &PKey::Str("\0track".to_owned()),
-            track,
-            true,
-            false,
-            true,
-        )?;
+        self.def_val(cell, &PKey::Str("\0track".into()), track, true, false, true)?;
         Ok(track)
     }
 
@@ -1226,7 +1212,7 @@ impl<'gc> Interp<'gc> {
         let flag = self.to_boolean(value)?;
         self.def_val(
             cell,
-            &PKey::Str(key.to_owned()),
+            &PKey::Str(key.into()),
             Val::bool(flag),
             true,
             false,
@@ -1246,14 +1232,7 @@ impl<'gc> Interp<'gc> {
             return Err(self.type_error("mode must be disabled, hidden, or showing"));
         }
         let mode_v = self.new_string(&mode)?;
-        self.def_val(
-            cell,
-            &PKey::Str("\0mode".to_owned()),
-            mode_v,
-            true,
-            false,
-            true,
-        )?;
+        self.def_val(cell, &PKey::Str("\0mode".into()), mode_v, true, false, true)?;
         Ok(Val::undef())
     }
 
@@ -1269,25 +1248,11 @@ impl<'gc> Interp<'gc> {
         }
         let (cell, list) = self.media_alloc(KEY_TEXT_TRACK_CUE_LIST, "TextTrackCueList")?;
         let cues = self.new_array()?;
-        self.def_val(
-            cell,
-            &PKey::Str("\0cues".to_owned()),
-            cues,
-            true,
-            false,
-            true,
-        )?;
+        self.def_val(cell, &PKey::Str("\0cues".into()), cues, true, false, true)?;
         let Some(track_cell) = track.cell else {
             return Err(host("TextTrack is not an object"));
         };
-        self.def_val(
-            track_cell,
-            &PKey::Str(key.to_owned()),
-            list,
-            true,
-            false,
-            true,
-        )?;
+        self.def_val(track_cell, &PKey::Str(key.into()), list, true, false, true)?;
         Ok(list)
     }
 
@@ -1341,7 +1306,7 @@ impl<'gc> Interp<'gc> {
         }
         self.def_val(
             cue_cell,
-            &PKey::Str("\0track".to_owned()),
+            &PKey::Str("\0track".into()),
             this,
             true,
             false,
@@ -1401,7 +1366,7 @@ impl<'gc> Interp<'gc> {
         }
         self.def_val(
             list_cell,
-            &PKey::Str("\0cues".to_owned()),
+            &PKey::Str("\0cues".into()),
             new_cues,
             true,
             false,
@@ -1409,7 +1374,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             cue_cell,
-            &PKey::Str("\0track".to_owned()),
+            &PKey::Str("\0track".into()),
             Val::null(),
             true,
             false,
@@ -1469,7 +1434,7 @@ impl<'gc> Interp<'gc> {
         let cell = self.media_check_any(this, &["TextTrackCue", "VTTCue"])?;
         let text = self.to_string(value)?;
         let text_v = self.new_string(&text)?;
-        self.def_val(cell, &PKey::Str(key.to_owned()), text_v, true, false, true)?;
+        self.def_val(cell, &PKey::Str(key.into()), text_v, true, false, true)?;
         Ok(Val::undef())
     }
 
@@ -1497,7 +1462,7 @@ impl<'gc> Interp<'gc> {
         }
         self.def_val(
             cell,
-            &PKey::Str(key.to_owned()),
+            &PKey::Str(key.into()),
             Val::number(number),
             true,
             false,
@@ -1526,7 +1491,7 @@ impl<'gc> Interp<'gc> {
         let flag = self.to_boolean(value)?;
         self.def_val(
             cell,
-            &PKey::Str(key.to_owned()),
+            &PKey::Str(key.into()),
             Val::bool(flag),
             true,
             false,
@@ -1572,7 +1537,7 @@ impl<'gc> Interp<'gc> {
             ("\0align", self.new_string("center")?),
             ("\0text", text_v),
         ] {
-            self.def_val(cell, &PKey::Str(key.to_owned()), value, true, false, true)?;
+            self.def_val(cell, &PKey::Str(key.into()), value, true, false, true)?;
         }
         apply_new_target(self, cue, new_target)
     }
@@ -1590,7 +1555,7 @@ impl<'gc> Interp<'gc> {
             return Err(self.type_error("invalid enumeration value"));
         }
         let v = self.new_string(&text)?;
-        self.def_val(cell, &PKey::Str(key.to_owned()), v, true, false, true)?;
+        self.def_val(cell, &PKey::Str(key.into()), v, true, false, true)?;
         Ok(Val::undef())
     }
 
@@ -1604,7 +1569,7 @@ impl<'gc> Interp<'gc> {
         let flag = self.to_boolean(value)?;
         self.def_val(
             cell,
-            &PKey::Str(key.to_owned()),
+            &PKey::Str(key.into()),
             Val::bool(flag),
             true,
             false,
@@ -1633,7 +1598,7 @@ impl<'gc> Interp<'gc> {
             }
             Val::number(number)
         };
-        self.def_val(cell, &PKey::Str(key.to_owned()), stored, true, false, true)?;
+        self.def_val(cell, &PKey::Str(key.into()), stored, true, false, true)?;
         Ok(Val::undef())
     }
 
@@ -1645,7 +1610,7 @@ impl<'gc> Interp<'gc> {
         }
         self.def_val(
             cell,
-            &PKey::Str("\0size".to_owned()),
+            &PKey::Str("\0size".into()),
             Val::number(number),
             true,
             false,

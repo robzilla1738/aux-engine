@@ -216,7 +216,7 @@ fn mark_brand<'gc>(
     key: &str,
 ) -> Result<(), GcError> {
     scope.mutate_cell(object, |cell, _| {
-        let mut prop = Prop::data(Key::Str(key.to_owned()), value::bool_bits(true));
+        let mut prop = Prop::data(Key::Str(key.into()), value::bool_bits(true));
         prop.writable = false;
         prop.enumerable = false;
         prop.configurable = false;
@@ -707,7 +707,7 @@ impl<'gc> Interp<'gc> {
         };
         self.def_val(
             cell,
-            &crate::exec::PKey::Str("external".to_owned()),
+            &crate::exec::PKey::Str("external".into()),
             value,
             true,
             true,

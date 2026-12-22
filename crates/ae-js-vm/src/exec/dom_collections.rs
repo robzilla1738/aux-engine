@@ -552,7 +552,7 @@ impl<'gc> Interp<'gc> {
         let mut keys = Vec::with_capacity(names.len());
         for name in &names {
             if self.dom_legacy_named_visible_among(cell, shape, &names, name)? {
-                keys.push(PKey::Str(name.clone()));
+                keys.push(PKey::Str(name.as_str().into()));
             }
         }
         Ok(keys)
@@ -661,7 +661,7 @@ impl<'gc> Interp<'gc> {
             return Ok(None);
         }
         let names = self.dom_legacy_supported_names(cell, shape)?;
-        let supported = names.iter().any(|candidate| candidate == name);
+        let supported = names.iter().any(|candidate| name == candidate);
         match shape {
             LegacyShape::StringMap => {
                 // Web IDL §3.9.3: an accessor or generic descriptor cannot
@@ -761,7 +761,7 @@ impl<'gc> Interp<'gc> {
             cell
         })?;
         let value = Val::from_cell(cell);
-        self.def_val(cache, &PKey::Str(key), value, true, false, true)?;
+        self.def_val(cache, &PKey::Str(key.into()), value, true, false, true)?;
         Ok(value)
     }
 }

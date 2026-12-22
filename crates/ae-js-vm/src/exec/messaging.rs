@@ -106,7 +106,7 @@ impl<'gc> Interp<'gc> {
         if let Some(cell) = channel.cell {
             self.def_val(
                 cell,
-                &super::PKey::Str("\0channel.brand".to_owned()),
+                &super::PKey::Str("\0channel.brand".into()),
                 Val::bool(true),
                 false,
                 false,
@@ -114,7 +114,7 @@ impl<'gc> Interp<'gc> {
             )?;
             self.def_val(
                 cell,
-                &super::PKey::Str("\0channel.port1".to_owned()),
+                &super::PKey::Str("\0channel.port1".into()),
                 port1,
                 false,
                 false,
@@ -122,7 +122,7 @@ impl<'gc> Interp<'gc> {
             )?;
             self.def_val(
                 cell,
-                &super::PKey::Str("\0channel.port2".to_owned()),
+                &super::PKey::Str("\0channel.port2".into()),
                 port2,
                 false,
                 false,

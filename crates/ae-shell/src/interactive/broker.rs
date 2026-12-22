@@ -28,6 +28,7 @@ const JS_MIME: &str = "text/javascript";
 ///
 /// References the host cannot read are left exactly as written, so the failure
 /// stays visible instead of turning into a broken inline copy.
+#[cfg(test)]
 #[must_use]
 #[allow(clippy::too_many_lines)]
 pub(crate) fn broker_document(
@@ -37,9 +38,22 @@ pub(crate) fn broker_document(
     scripts: Option<&crate::interactive::ScriptCache>,
     cache: Option<&ae_shell_headless::net_loader::SharedSubresourceCache>,
 ) -> String {
+    broker_document_with_profile(url, html, base_dir, scripts, cache, None)
+}
+
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub(crate) fn broker_document_with_profile(
+    url: &str,
+    html: &str,
+    base_dir: Option<&Path>,
+    scripts: Option<&crate::interactive::ScriptCache>,
+    cache: Option<&ae_shell_headless::net_loader::SharedSubresourceCache>,
+    profile: Option<&ae_shell_headless::net_loader::NetworkProfile>,
+) -> String {
     let mut modules: HashMap<String, String> = HashMap::new();
     let mut runtime: HashMap<String, (String, String)> = HashMap::new();
-    let mut fetcher = Fetcher::new(url, base_dir, cache.cloned());
+    let mut fetcher = Fetcher::new(url, base_dir, cache.cloned(), profile.cloned());
     let mut out = String::with_capacity(html.len());
     // One parallel round for everything the markup names, so several delayed
     // resources cost the slowest rather than their sum.
@@ -843,6 +857,7 @@ struct Fetcher<'a> {
     base_dir: Option<&'a Path>,
     bytes: HashMap<(String, Destination), Option<FetchedResource>>,
     cache: Option<ae_shell_headless::net_loader::SharedSubresourceCache>,
+    profile: Option<ae_shell_headless::net_loader::NetworkProfile>,
 }
 
 /// Canonical cache key for a resolved subresource URL.
@@ -855,12 +870,14 @@ impl<'a> Fetcher<'a> {
         document_url: &'a str,
         base_dir: Option<&'a Path>,
         cache: Option<ae_shell_headless::net_loader::SharedSubresourceCache>,
+        profile: Option<ae_shell_headless::net_loader::NetworkProfile>,
     ) -> Self {
         Self {
             document_url,
             base_dir,
             bytes: HashMap::new(),
             cache,
+            profile,
         }
     }
 
@@ -909,6 +926,7 @@ impl<'a> Fetcher<'a> {
         }
         let document_url = self.document_url;
         let base_dir = self.base_dir;
+        let profile = self.profile.as_ref();
         let results = std::thread::scope(|scope| {
             let handles: Vec<((String, Destination), _)> = missing
                 .into_iter()
@@ -917,7 +935,7 @@ impl<'a> Fetcher<'a> {
                     (
                         (url, destination),
                         scope.spawn(move || {
-                            fetch_bytes_now(&target, document_url, base_dir, destination)
+                            fetch_bytes_now(&target, document_url, base_dir, destination, profile)
                         }),
                     )
                 })
@@ -941,7 +959,13 @@ impl<'a> Fetcher<'a> {
     fn prefetch_available(&mut self, urls: &[(String, Destination)]) {
         for (url, destination) in self.resolve_known(urls) {
             if ae_url::Url::parse(&url).is_ok_and(|parsed| parsed.protocol() == "file:") {
-                let resource = fetch_bytes_now(&url, self.document_url, self.base_dir, destination);
+                let resource = fetch_bytes_now(
+                    &url,
+                    self.document_url,
+                    self.base_dir,
+                    destination,
+                    self.profile.as_ref(),
+                );
                 self.bytes.insert((url, destination), resource);
             }
         }
@@ -1031,6 +1055,7 @@ fn fetch_bytes_now(
     document_url: &str,
     base_dir: Option<&Path>,
     destination: Destination,
+    profile: Option<&ae_shell_headless::net_loader::NetworkProfile>,
 ) -> Option<FetchedResource> {
     let target = ae_url::Url::parse(source).ok()?;
     match target.protocol().as_str() {
@@ -1058,8 +1083,15 @@ fn fetch_bytes_now(
                 credentials: "same-origin".to_owned(),
                 redirect: "follow".to_owned(),
             };
-            let response =
-                ae_shell_headless::net_loader::fetch_for_script_url(document_url, &request).ok()?;
+            let response = match profile {
+                Some(profile) => ae_shell_headless::net_loader::fetch_for_script_url_with_profile(
+                    profile,
+                    document_url,
+                    &request,
+                ),
+                None => ae_shell_headless::net_loader::fetch_for_script_url(document_url, &request),
+            }
+            .ok()?;
             if !(200..300).contains(&response.status) || response.body.len() > MAX_RESOURCE_BYTES {
                 return None;
             }
@@ -1353,7 +1385,7 @@ mod tests {
             "extensionless text/plain response must not inline as script: {out}"
         );
 
-        let mut fetcher = super::Fetcher::new(&url, None, None);
+        let mut fetcher = super::Fetcher::new(&url, None, None, None);
         let pixel_url = format!("http://{addr}/pixel");
         let pixel = fetcher.get(&pixel_url, super::Destination::Image);
         assert!(

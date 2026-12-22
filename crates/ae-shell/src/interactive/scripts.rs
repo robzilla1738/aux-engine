@@ -1,9 +1,10 @@
 use super::{
     Arc, CachedScript, Cell, Document, DocumentView, DomHostError, HashMap, HashSet, Instant,
-    InteractionError, LiveRenderCache, MAX_SCRIPT_PREFETCH_WORKERS, Mutex, NodeSlot, Path, PathBuf,
-    Rc, RefCell, RenderOptions, ScriptCache, SharedSubresourceCache, Url, WebView,
+    InteractionError, LiveRenderCache, MAX_SCRIPT_PREFETCH_WORKERS, NodeSlot, Path, PathBuf, Rc,
+    RefCell, RenderOptions, ScriptCache, SharedSubresourceCache, Url, WebView,
     layout_live_document, resolve_live_document_styles,
 };
+use ae_shell_headless::net_loader::NetworkProfile;
 
 /// Maximum wall-clock budget spent fetching un-preloaded non-`async` scripts or
 /// minified ES module dependencies during a progressive `CriticalReady` commit.
@@ -138,35 +139,26 @@ pub(super) fn is_same_site_url(base: &Url, resolved: &Url) -> bool {
 /// concurrency into `cache` so sequential script execution avoids serial TLS
 /// round-trips. When `deadline` is provided, stops pulling new URLs once
 /// expired so fallback fetches remain bounded.
-fn prefetch_external_scripts(urls: &[String], cache: &ScriptCache, deadline: Option<Instant>) {
-    let missing: Vec<&str> = urls
+fn prefetch_external_scripts(
+    urls: &[String],
+    cache: &ScriptCache,
+    profile: &NetworkProfile,
+    deadline: Option<Instant>,
+) {
+    let missing: Vec<String> = urls
         .iter()
-        .map(String::as_str)
         .filter(|url| cache.get(url).is_none())
+        .cloned()
         .collect();
     if missing.is_empty() {
         return;
     }
     let workers = missing.len().min(MAX_SCRIPT_PREFETCH_WORKERS);
-    let queue = Mutex::new(missing.into_iter());
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            let queue_ref = &queue;
-            scope.spawn(move || {
-                loop {
-                    if deadline.is_some_and(|limit| Instant::now() >= limit) {
-                        break;
-                    }
-                    let next = queue_ref.lock().ok().and_then(|mut iter| iter.next());
-                    let Some(url) = next else {
-                        break;
-                    };
-                    let body = ae_shell_headless::net_loader::fetch_script(url).ok();
-                    cache.insert(url.to_owned(), body);
-                }
-            });
-        }
-    });
+    for (url, body) in
+        ae_shell_headless::net_loader::fetch_scripts_batch(profile, &missing, workers, deadline)
+    {
+        cache.insert(url, body);
+    }
 }
 
 /// Upper bound on module URLs prefetched for one initial script graph, and on
@@ -196,7 +188,12 @@ pub(super) fn resolve_module_specifier(importer_url: &str, specifier: &str) -> O
 /// serial network round-trips for nested imports. Completions are collected by
 /// joining the scoped fetch workers (event-driven, no polling sleeps); when
 /// `deadline` is provided, no new fetch or frontier round starts after it.
-fn prefetch_module_graph(seeds: &HashSet<String>, cache: &ScriptCache, deadline: Option<Instant>) {
+fn prefetch_module_graph(
+    seeds: &HashSet<String>,
+    cache: &ScriptCache,
+    profile: &NetworkProfile,
+    deadline: Option<Instant>,
+) {
     if seeds.is_empty() {
         return;
     }
@@ -213,7 +210,7 @@ fn prefetch_module_graph(seeds: &HashSet<String>, cache: &ScriptCache, deadline:
             break;
         }
         let urls: Vec<String> = frontier.iter().map(|(url, _)| url.clone()).collect();
-        prefetch_external_scripts(&urls, cache, deadline);
+        prefetch_external_scripts(&urls, cache, profile, deadline);
         let mut next = Vec::new();
         for (url, depth) in frontier {
             let Some(CachedScript::Hit(body)) = cache.get(&url) else {
@@ -248,8 +245,9 @@ pub(super) fn run_view_scripts(
     html: &str,
     base_dir: Option<&std::path::Path>,
     cache: &ScriptCache,
+    profile: &NetworkProfile,
 ) -> Result<ae_embed::ScriptRunReport, InteractionError> {
-    run_view_scripts_with_mode(view, document_url, html, base_dir, cache, true)
+    run_view_scripts_with_mode(view, document_url, html, base_dir, cache, true, profile)
 }
 
 pub(super) fn run_view_scripts_with_mode(
@@ -259,12 +257,18 @@ pub(super) fn run_view_scripts_with_mode(
     base_dir: Option<&std::path::Path>,
     cache: &ScriptCache,
     include_async_scripts: bool,
+    profile: &NetworkProfile,
 ) -> Result<ae_embed::ScriptRunReport, InteractionError> {
     let _ = view.embed_mut().set_url_base(document_url);
     if document_url.starts_with("http://") || document_url.starts_with("https://") {
         let fetch_doc_url = document_url.to_owned();
+        let fetch_profile = profile.clone();
         view.set_fetch_handler(move |req| {
-            ae_shell_headless::net_loader::fetch_for_script_url(&fetch_doc_url, req)
+            ae_shell_headless::net_loader::fetch_for_script_url_with_profile(
+                &fetch_profile,
+                &fetch_doc_url,
+                req,
+            )
         });
     }
     let fallback_deadline =
@@ -284,16 +288,16 @@ pub(super) fn run_view_scripts_with_mode(
             for url in urls.async_urls.drain() {
                 urls.critical.push(url);
             }
-            prefetch_external_scripts(&urls.critical, cache, None);
-            prefetch_module_graph(&urls.modules, cache, None);
+            prefetch_external_scripts(&urls.critical, cache, profile, None);
+            prefetch_module_graph(&urls.modules, cache, profile, None);
             Arc::new(HashSet::new())
         } else {
             // Prefetch any critical/deferred/module scripts that exceeded
             // Phase 1's preload cap under a bounded fallback deadline, while
             // never blocking first paint on `<script async>` trackers
             // (WHATWG HTML §4.12.1.1).
-            prefetch_external_scripts(&urls.critical, cache, fallback_deadline);
-            prefetch_module_graph(&urls.modules, cache, fallback_deadline);
+            prefetch_external_scripts(&urls.critical, cache, profile, fallback_deadline);
+            prefetch_module_graph(&urls.modules, cache, profile, fallback_deadline);
             Arc::new(urls.async_urls)
         }
     } else {
@@ -302,12 +306,14 @@ pub(super) fn run_view_scripts_with_mode(
     let doc_url = document_url.to_owned();
     let dir = base_dir.map(std::path::Path::to_path_buf);
     let mod_cache = cache.clone();
+    let mod_profile = profile.clone();
     view.embed_mut().set_module_loader(move |spec| {
         load_script_source_with_budget(
             spec,
             &doc_url,
             dir.as_deref(),
             &mod_cache,
+            &mod_profile,
             None,
             fallback_deadline,
         )
@@ -319,6 +325,7 @@ pub(super) fn run_view_scripts_with_mode(
             document_url,
             base_dir,
             cache,
+            profile,
             Some(&skipped_async_urls),
             fallback_deadline,
         )
@@ -329,12 +336,14 @@ pub(super) fn run_view_scripts_with_mode(
     let dyn_doc_url = document_url.to_owned();
     let dyn_dir = base_dir.map(std::path::Path::to_path_buf);
     let dyn_cache = cache.clone();
+    let dyn_profile = profile.clone();
     view.set_script_loader(move |src| {
         load_script_source_with_budget(
             src,
             &dyn_doc_url,
             dyn_dir.as_deref(),
             &dyn_cache,
+            &dyn_profile,
             None,
             None,
         )
@@ -347,12 +356,14 @@ pub(super) fn run_view_scripts_with_mode(
         let post_doc_url = document_url.to_owned();
         let post_dir = base_dir.map(std::path::Path::to_path_buf);
         let post_cache = cache.clone();
+        let post_profile = profile.clone();
         view.embed_mut().set_module_loader(move |spec| {
             load_script_source_with_budget(
                 spec,
                 &post_doc_url,
                 post_dir.as_deref(),
                 &post_cache,
+                &post_profile,
                 None,
                 None,
             )
@@ -404,6 +415,7 @@ fn load_script_source_with_budget(
     document_url: &str,
     base_dir: Option<&std::path::Path>,
     cache: &ScriptCache,
+    profile: &NetworkProfile,
     skip_urls: Option<&HashSet<String>>,
     deadline: Option<Instant>,
 ) -> Option<String> {
@@ -424,7 +436,8 @@ fn load_script_source_with_budget(
             if deadline.is_some_and(|limit| Instant::now() >= limit) {
                 return None;
             }
-            let body = ae_shell_headless::net_loader::fetch_script(&href).ok();
+            let body =
+                ae_shell_headless::net_loader::fetch_script_with_profile(profile, &href).ok();
             cache.insert(href, body.clone());
             body
         }

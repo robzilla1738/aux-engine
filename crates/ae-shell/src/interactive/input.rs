@@ -47,12 +47,13 @@ impl InteractiveBrowser {
         if std::env::var_os("AE_NO_BROKER").is_some() {
             return html.to_owned();
         }
-        let brokered = broker::broker_document(
+        let brokered = broker::broker_document_with_profile(
             url,
             html,
             self.base_dir.as_deref(),
             Some(&self.scripts),
             self.subresource_cache.as_ref(),
+            Some(&self.network_profile),
         );
         // The message carries at most `MAX_HTML_BYTES` of markup; a page whose
         // inlined resources exceed it keeps the original document instead.

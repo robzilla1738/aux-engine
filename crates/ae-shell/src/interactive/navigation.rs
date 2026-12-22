@@ -147,9 +147,13 @@ impl InteractiveBrowser {
                 body,
                 content_type,
             } => {
-                let fetched =
-                    ae_shell_headless::net_loader::fetch_document_post(&url, &body, &content_type)
-                        .map_err(|error| InteractionError::Network(error.to_string()))?;
+                let fetched = ae_shell_headless::net_loader::fetch_document_post_with_profile(
+                    &self.network_profile,
+                    &url,
+                    &body,
+                    &content_type,
+                )
+                .map_err(|error| InteractionError::Network(error.to_string()))?;
                 self.navigate_root(&fetched.final_url, &fetched.html)
             }
         }
@@ -234,8 +238,12 @@ impl InteractiveBrowser {
             .map_err(|error| InteractionError::Network(format!("invalid URL {url}: {error}")))?;
         match parsed.protocol().as_str() {
             "http:" | "https:" => {
-                let fetched = ae_shell_headless::net_loader::fetch_document(&parsed.href())
-                    .map_err(|error| InteractionError::Network(error.to_string()))?;
+                let fetched = ae_shell_headless::net_loader::fetch_document_with_profile(
+                    &self.network_profile,
+                    &parsed.href(),
+                    ae_shell_headless::net_loader::NetworkPolicy::default().document_timeout,
+                )
+                .map_err(|error| InteractionError::Network(error.to_string()))?;
                 self.navigate_root(&fetched.final_url, &fetched.html)
             }
             "file:" => {
@@ -441,6 +449,7 @@ impl InteractiveBrowser {
                     self.base_dir.as_deref(),
                     &self.scripts,
                     allow_network_scripts,
+                    &self.network_profile,
                 )?;
                 self.scripts_executed =
                     self.scripts_executed.saturating_add(script_report.executed);

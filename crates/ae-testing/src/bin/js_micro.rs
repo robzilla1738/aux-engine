@@ -853,7 +853,12 @@ fn build_receipt(
 ) -> JsonValue {
     let engine_sha = git_output(&["rev-parse", "HEAD"]);
     let tree_hash = git_output(&["rev-parse", "HEAD^{tree}"]);
-    let dirty = git_output(&["status", "--porcelain"]).map(|s| !s.is_empty());
+    let dirty = Command::new("git")
+        .args(["status", "--porcelain"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| !out.stdout.iter().all(u8::is_ascii_whitespace));
     let rustc = command_output("rustc", &["--version"]);
     let binary_sha256 = env::current_exe()
         .ok()

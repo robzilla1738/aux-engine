@@ -311,7 +311,6 @@ struct IncrementalCheckpoint {
     staging_root: u64,
     alloc_page_count: u64,
     alloc_free_head: u64,
-    next_blob_id: u64,
     entry_delta: i64,
     byte_delta: i64,
     freed_blobs: Vec<u64>,
@@ -340,6 +339,9 @@ pub struct DurableStore {
     dead_blobs: VecDeque<(u64, u64)>,
     checkpoints: u64,
     pending_checkpoint: Option<IncrementalCheckpoint>,
+    /// True during `open_with_options` replay so checkpoints never truncate or
+    /// delete segments while `wal::replay_segments` is still reading them.
+    replaying: bool,
 }
 
 impl DurableStore {
@@ -395,6 +397,7 @@ impl DurableStore {
             dead_blobs: VecDeque::new(),
             checkpoints: 0,
             pending_checkpoint: None,
+            replaying: false,
         })
     }
 
@@ -453,6 +456,7 @@ impl DurableStore {
             dead_blobs: VecDeque::new(),
             checkpoints: 0,
             pending_checkpoint: None,
+            replaying: true,
         };
 
         let strict = matches!(store.options.durability, Durability::Strict);
@@ -464,13 +468,25 @@ impl DurableStore {
             strict,
             |frame| store.apply_replayed_frame(frame, ckpt_threshold),
         )?;
+        store.replaying = false;
         store.revision = recovered_rev;
+        if store.overlay_bytes >= ckpt_threshold {
+            store.flush_checkpoint_full()?;
+        }
         store.wal = WalWriter::open_segment(
             directory,
             store_id,
             active_segment.max(1),
             store.options.wal_segment_bytes,
         )?;
+        if store.meta.wal_checkpoint_rev >= store.revision && store.overlay_is_empty() {
+            wal::remove_segments_before(directory, active_segment.max(1))?;
+            store.wal.reset_empty()?;
+            if store.meta.wal_min_segment != active_segment.max(1) {
+                store.meta.wal_min_segment = active_segment.max(1);
+                store.pager.write_meta(&store.meta)?;
+            }
+        }
         Ok(store)
     }
 
@@ -714,7 +730,6 @@ impl DurableStore {
                 staging_root: self.meta.root_page,
                 alloc_page_count: self.meta.page_count,
                 alloc_free_head: self.meta.free_list_head,
-                next_blob_id: self.meta.next_blob_id,
                 entry_delta: 0,
                 byte_delta: 0,
                 freed_blobs: Vec::new(),
@@ -739,7 +754,7 @@ impl DurableStore {
             &mut alloc,
             state.staging_root,
             state.staging_tx_id,
-            &mut state.next_blob_id,
+            &mut self.meta.next_blob_id,
             &chunk,
         )?;
         for page_id in &res.freed_pages {
@@ -823,10 +838,15 @@ impl DurableStore {
         }
         self.record_overlay_ops(frame.ops);
         self.revision = frame.revision;
-        if self.overlay_bytes >= ckpt_threshold {
+        if self.overlay_bytes >= ckpt_threshold && !self.overlay_has_large_key() {
             self.flush_checkpoint_full()?;
         }
         Ok(())
+    }
+
+    fn overlay_has_large_key(&self) -> bool {
+        let large = |m: &OverlayMap| m.keys().any(|k| k.len() > blob::MAX_INLINE_KEY_BYTES);
+        large(&self.head_overlay) || self.frozen_overlays.iter().any(|m| large(m))
     }
 
     fn stage_write_set(
@@ -946,7 +966,6 @@ impl DurableStore {
                     staging_root: self.meta.root_page,
                     alloc_page_count: self.meta.page_count,
                     alloc_free_head: self.meta.free_list_head,
-                    next_blob_id: self.meta.next_blob_id,
                     entry_delta: 0,
                     byte_delta: 0,
                     freed_blobs: Vec::new(),
@@ -970,9 +989,10 @@ impl DurableStore {
         next_meta.root_page = state.staging_root;
         next_meta.page_count = state.alloc_page_count;
         next_meta.free_list_head = state.alloc_free_head;
-        next_meta.next_blob_id = state.next_blob_id;
         next_meta.wal_checkpoint_rev = state.staging_rev;
-        next_meta.wal_min_segment = active_seg;
+        if !self.replaying {
+            next_meta.wal_min_segment = active_seg;
+        }
         next_meta.entry_count = new_entries;
         next_meta.logical_bytes = new_bytes;
 
@@ -995,7 +1015,7 @@ impl DurableStore {
             self.overlay_dirty_bytes_cache = true;
         }
 
-        if state.staging_rev >= self.revision {
+        if !self.replaying && state.staging_rev >= self.revision {
             wal::remove_segments_before(&self.dir, active_seg)?;
             self.wal.reset_empty()?;
         }
@@ -1196,11 +1216,15 @@ impl SharedDurableStore {
             } else {
                 Durability::Relaxed
             };
+            let mut valid_tickets = Vec::with_capacity(batch.len());
             let mut txs = Vec::with_capacity(batch.len());
-            for ticket in &batch {
+            for ticket in batch {
                 let taken = ticket.tx.lock().ok().and_then(|mut slot| slot.take());
                 if let Some(tx) = taken {
                     txs.push(tx);
+                    valid_tickets.push(ticket);
+                } else if let Ok(mut done) = ticket.done.lock() {
+                    *done = Some(Err(KvError::Corrupt));
                 }
             }
 
@@ -1211,14 +1235,14 @@ impl SharedDurableStore {
 
             match outcomes {
                 Ok(per_tx) => {
-                    for (ticket, outcome) in batch.into_iter().zip(per_tx) {
+                    for (ticket, outcome) in valid_tickets.into_iter().zip(per_tx) {
                         if let Ok(mut done) = ticket.done.lock() {
                             *done = Some(outcome);
                         }
                     }
                 }
                 Err(err) => {
-                    for ticket in batch {
+                    for ticket in valid_tickets {
                         if let Ok(mut done) = ticket.done.lock() {
                             *done = Some(Err(err.clone()));
                         }
@@ -1502,6 +1526,140 @@ mod tests {
                 Some(b"value".as_slice())
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn replay_past_checkpoint_threshold_preserves_all_commits() -> Result<(), KvError> {
+        // Case 1a: single large WAL segment past default 4 MiB threshold.
+        let dir_a = TempDir::new("replay-ckpt-1seg");
+        let opts_a = DurableOptions {
+            wal_segment_bytes: 16 * 1024 * 1024,
+            checkpoint_threshold_bytes: 16 * 1024 * 1024,
+            cache_bytes: 64 * 1024 * 1024,
+            ..DurableOptions::default()
+        };
+        let mut store = DurableStore::create_with_options(&dir_a.path, opts_a)?;
+        for rev in 0..4u32 {
+            let mut tx = store.transaction();
+            for i in 0..700u32 {
+                let key = format!("r{rev}/k{i:04}");
+                let val = vec![u8::try_from((rev * 31 + i) & 0xff).unwrap_or(0); 2_200];
+                tx.insert(key.as_bytes(), &val)?;
+            }
+            store.commit(tx)?;
+        }
+        drop(store);
+
+        let reopened = DurableStore::open(&dir_a.path)?;
+        assert_eq!(reopened.revision(), 4);
+        for rev in 0..4u32 {
+            assert!(
+                reopened
+                    .snapshot()
+                    .get(format!("r{rev}/k0699").as_bytes())
+                    .is_some()
+            );
+        }
+        drop(reopened);
+
+        // Case 1b: multi-segment WAL replayed with small 128 KiB cache.
+        let dir_b = TempDir::new("replay-ckpt-mseg");
+        let opts_b = DurableOptions {
+            wal_segment_bytes: 64 * 1024,
+            checkpoint_threshold_bytes: 16 * 1024 * 1024,
+            cache_bytes: 64 * 1024 * 1024,
+            ..DurableOptions::default()
+        };
+        let mut store = DurableStore::create_with_options(&dir_b.path, opts_b)?;
+        for rev in 0..4u32 {
+            let mut tx = store.transaction();
+            for i in 0..40u32 {
+                let key = format!("r{rev}/k{i:04}");
+                let val = vec![u8::try_from((rev + i) & 0xff).unwrap_or(0); 1_500];
+                tx.insert(key.as_bytes(), &val)?;
+            }
+            store.commit(tx)?;
+        }
+        drop(store);
+
+        let reopen_opts = DurableOptions {
+            cache_bytes: 128 * 1024,
+            wal_segment_bytes: 64 * 1024,
+            ..DurableOptions::default()
+        };
+        let reopened = DurableStore::open_with_options(&dir_b.path, reopen_opts)?;
+        assert_eq!(reopened.revision(), 4);
+        for rev in 0..4u32 {
+            assert!(
+                reopened
+                    .snapshot()
+                    .get(format!("r{rev}/k0000").as_bytes())
+                    .is_some()
+            );
+            assert!(
+                reopened
+                    .snapshot()
+                    .get(format!("r{rev}/k0039").as_bytes())
+                    .is_some()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn checkpoint_step_interleaved_with_value_and_key_blobs_never_collides() -> Result<(), KvError>
+    {
+        let dir = TempDir::new("blob-id-mono");
+        let mut store = DurableStore::create(&dir.path)?;
+        let v1 = vec![11u8; 6_000];
+        let v2 = vec![22u8; 6_000];
+        let v3 = vec![33u8; 6_000];
+        let v_big = vec![44u8; 6_000];
+        let big_key = vec![b'K'; 2_048];
+
+        put(&mut store, b"k1", &v1)?;
+        assert_eq!(store.checkpoint_step(1)?, 1);
+        let mut tx = store.transaction();
+        tx.insert(b"k2", &v2)?;
+        tx.insert(&big_key, &v_big)?;
+        store.commit(tx)?;
+        assert_eq!(store.checkpoint_step(10)?, 2);
+        put(&mut store, b"k3", &v3)?;
+        store.compact()?;
+
+        assert_eq!(store.snapshot().try_get(b"k1")?, Some(v1.clone()));
+        assert_eq!(store.snapshot().try_get(b"k2")?, Some(v2.clone()));
+        assert_eq!(store.snapshot().try_get(&big_key)?, Some(v_big.clone()));
+        assert_eq!(store.snapshot().try_get(b"k3")?, Some(v3.clone()));
+        drop(store);
+
+        let reopened = DurableStore::open(&dir.path)?;
+        assert_eq!(reopened.snapshot().try_get(b"k1")?, Some(v1));
+        assert_eq!(reopened.snapshot().try_get(b"k2")?, Some(v2));
+        assert_eq!(reopened.snapshot().try_get(&big_key)?, Some(v_big));
+        assert_eq!(reopened.snapshot().try_get(b"k3")?, Some(v3));
+        Ok(())
+    }
+
+    #[test]
+    fn try_get_surfaces_corrupt_blob_while_get_stays_none() -> Result<(), KvError> {
+        let dir = TempDir::new("try-get-corrupt");
+        let mut store = DurableStore::create(&dir.path)?;
+        let big = vec![0x77u8; 8_192];
+        put(&mut store, b"blob", &big)?;
+        store.compact()?;
+        drop(store);
+
+        let blob_path = blob::blob_path(&dir.path, 1);
+        let mut raw = fs::read(&blob_path).map_err(|e| io_error(&e))?;
+        raw[24] ^= 0xff;
+        fs::write(&blob_path, &raw).map_err(|e| io_error(&e))?;
+
+        let reopened = DurableStore::open(&dir.path)?;
+        let snap = reopened.snapshot();
+        assert_eq!(snap.try_get(b"blob").err(), Some(KvError::Corrupt));
+        assert_eq!(snap.get(b"blob"), None);
         Ok(())
     }
 }

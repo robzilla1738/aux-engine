@@ -326,11 +326,25 @@ impl Snapshot {
     }
 
     /// Owned copy of the value stored at `key`.
+    ///
+    /// Returns `None` when absent or if a backing read fails; call
+    /// [`Self::try_get`] to distinguish missing keys from corruption or I/O
+    /// errors.
     #[must_use]
     pub fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
+        self.try_get(key).ok().flatten()
+    }
+
+    /// Owned copy of the value stored at `key`, surfacing corruption or I/O
+    /// errors on paged stores.
+    ///
+    /// # Errors
+    /// Returns [`KvError::Corrupt`] or [`KvError::Io`] when a backing page or
+    /// blob cannot be read or fails checksum verification.
+    pub fn try_get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, KvError> {
         match &self.inner {
-            SnapshotInner::Memory { root, .. } => tree::get(root, key).map(<[u8]>::to_vec),
-            SnapshotInner::Paged(view) => view.get(key).ok().flatten(),
+            SnapshotInner::Memory { root, .. } => Ok(tree::get(root, key).map(<[u8]>::to_vec)),
+            SnapshotInner::Paged(view) => view.get(key),
         }
     }
 

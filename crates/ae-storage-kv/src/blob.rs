@@ -119,8 +119,12 @@ pub(crate) fn write_blob(
     drop(file);
 
     fs::rename(&tmp_path, &final_path).map_err(|error| io_error(&error))?;
-    if strict_sync && created_bucket {
+    if strict_sync {
         sync_dir(&bucket_dir)?;
+        if created_bucket {
+            let blobs_root = store_dir.join(BLOB_DIR);
+            sync_dir(&blobs_root)?;
+        }
     }
     Ok(BlobRef {
         id,
@@ -207,9 +211,8 @@ pub(crate) fn sync_blob_files(store_dir: &Path, ids: &[u64]) -> Result<(), KvErr
     let mut synced_buckets = [false; 256];
     for &id in ids {
         let path = blob_path(store_dir, id);
-        if let Ok(file) = File::open(&path) {
-            file.sync_data().map_err(|error| io_error(&error))?;
-        }
+        let file = File::open(&path).map_err(|error| io_error(&error))?;
+        file.sync_data().map_err(|error| io_error(&error))?;
         let bucket = usize::try_from(id & 0xff).unwrap_or(0);
         if !synced_buckets[bucket] {
             let bucket_dir = blob_bucket_dir(store_dir, id);

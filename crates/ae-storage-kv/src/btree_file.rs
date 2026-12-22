@@ -109,8 +109,7 @@ pub(crate) fn get(
             let Some(slot_idx) = leaf_find(&page, dir, target)? else {
                 return Ok(None);
             };
-            let val = leaf_read_value(&page, slot_idx)?;
-            return val.materialize(dir).map(Some);
+            return leaf_read_value_bytes(&page, dir, slot_idx).map(Some);
         }
         if magic == MAGIC_BRANCH.as_slice() {
             let child_idx = branch_child_index(&page, dir, target)?;
@@ -235,11 +234,11 @@ impl PagedCursor {
                     continue;
                 }
                 let key = leaf_read_key_bytes(page, &self.dir, idx)?;
-                if !within_upper(&key, &self.upper) {
+                if !matches!(self.upper, Bound::Unbounded) && !within_upper(&key, &self.upper) {
                     self.stack.clear();
                     return Ok(None);
                 }
-                let value = leaf_read_value(page, idx)?.materialize(&self.dir)?;
+                let value = leaf_read_value_bytes(page, &self.dir, idx)?;
                 if let Some((_, pos)) = self.stack.last_mut() {
                     *pos = idx + 1;
                 }
@@ -873,7 +872,11 @@ fn leaf_read_key_bytes(
     }
 }
 
-fn leaf_read_value(page: &[u8; PAGE_SIZE], index: usize) -> Result<StoredValue, KvError> {
+fn leaf_read_value_bytes(
+    page: &[u8; PAGE_SIZE],
+    dir: &Path,
+    index: usize,
+) -> Result<Vec<u8>, KvError> {
     let slot_pos = HEADER_LEN + index * LEAF_SLOT_LEN;
     let val_off = usize::from(read_u16(page, slot_pos + 4)?);
     let val_meta = read_u16(page, slot_pos + 6)?;
@@ -884,9 +887,9 @@ fn leaf_read_value(page: &[u8; PAGE_SIZE], index: usize) -> Result<StoredValue, 
         if raw.len() != BLOB_REF_LEN {
             return Err(KvError::Corrupt);
         }
-        Ok(StoredValue::Blob(BlobRef::decode(raw)?))
+        blob::read_blob(dir, BlobRef::decode(raw)?)
     } else {
-        Ok(StoredValue::Inline(raw.to_vec()))
+        Ok(raw.to_vec())
     }
 }
 

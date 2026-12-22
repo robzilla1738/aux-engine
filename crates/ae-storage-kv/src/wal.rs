@@ -289,7 +289,11 @@ pub(crate) fn replay_segments(
 
     if let Some(torn_idx) = truncated_at {
         for &seg_id in segments.iter().skip(torn_idx + 1) {
-            let _ = fs::remove_file(segment_path(dir, seg_id));
+            match fs::remove_file(segment_path(dir, seg_id)) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(io_error(&error)),
+            }
         }
     }
 

@@ -1,0 +1,18 @@
+[workspace]
+resolver = "3"
+members = ["."]
+
+[package]
+name = "ae-cranelift-oracle"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+publish = false
+
+[dependencies]
+ae-codegen = { path = "../../../crates/ae-codegen" }
+cranelift-codegen = "=0.139.0"
+cranelift-frontend = "=0.139.0"
+cranelift-jit = "=0.139.0"
+cranelift-module = "=0.139.0"

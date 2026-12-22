@@ -650,7 +650,7 @@ fn preloaded_commit_loads_minified_module_imports_and_dcl_scripts_while_skipping
     // matching Next.js App Router + third-party tracker behavior.
     let tracker_server = ScriptedServer::start(move |path| match path {
         "/slow-async.js" => (
-            Duration::from_millis(2500),
+            Duration::from_millis(5000),
             http_reply(200, "application/javascript", b"window.__slowAsync = 1;"),
         ),
         _ => (Duration::ZERO, http_reply(404, "text/plain", b"not found")),
@@ -719,8 +719,11 @@ fn preloaded_commit_loads_minified_module_imports_and_dcl_scripts_while_skipping
     let ready = wait_critical(&prog, Duration::from_secs(10))?;
     let _ =
         browser.navigate_root_preloaded(&ready.final_url, &ready.html, &ready.preloaded_scripts)?;
+    // Keep the same 0.48 ratio between the blocking threshold and the slow
+    // tracker delay while scaling both 2x so debug macOS setup jitter cannot
+    // dominate the non-blocking proof.
     assert!(
-        started.elapsed() < Duration::from_millis(1200),
+        started.elapsed() < Duration::from_millis(2400),
         "slow cross-origin <script async> must never block CriticalReady or preloaded commit (elapsed={:?})",
         started.elapsed()
     );

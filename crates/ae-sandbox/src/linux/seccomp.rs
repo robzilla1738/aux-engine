@@ -67,6 +67,8 @@ pub const ERRNO_EACCES: u32 = 13;
 pub const ERRNO_ENOSYS: u32 = 38;
 /// `PROT_EXEC` bit for `mmap` / `mprotect` `prot` flags.
 pub const PROT_EXEC: u32 = 0x4;
+/// `AF_UNIX` socket domain, the only family the display broker may create.
+const AF_UNIX: u32 = 1;
 /// `clone(2)` flags required for in-process threads (e.g., GC marker threads).
 const CLONE_VM: u32 = 0x0000_0100;
 const CLONE_THREAD: u32 = 0x0001_0000;
@@ -123,6 +125,8 @@ struct SyscallTable {
     mprotect: u32,
     clone: u32,
     clone3: u32,
+    socket: u32,
+    socketpair: u32,
 }
 
 /// Verified Linux x86-64 ABI syscall numbers (`arch/x86/entry/syscalls/syscall_64.tbl`).
@@ -241,10 +245,8 @@ const X86_64_TABLE: SyscallTable = SyscallTable {
         439, // faccessat2
     ],
     allow_display: &[
-        41, // socket (Wayland AF_UNIX socket in GPU broker)
         42, // connect
         48, // shutdown
-        53, // socketpair
     ],
     deny_eacces: &[
         2,   // open
@@ -290,6 +292,8 @@ const X86_64_TABLE: SyscallTable = SyscallTable {
     mprotect: 10,
     clone: 56,
     clone3: 435,
+    socket: 41,
+    socketpair: 53,
 };
 
 /// Verified Linux ARM64 ABI syscall numbers (`include/uapi/asm-generic/unistd.h`).
@@ -392,8 +396,6 @@ const AARCH64_TABLE: SyscallTable = SyscallTable {
         439, // faccessat2
     ],
     allow_display: &[
-        198, // socket
-        199, // socketpair
         203, // connect
         210, // shutdown
     ],
@@ -430,6 +432,8 @@ const AARCH64_TABLE: SyscallTable = SyscallTable {
     mprotect: 226,
     clone: 220,
     clone3: 435,
+    socket: 198,
+    socketpair: 199,
 };
 
 const fn table_for(arch: LinuxArch) -> &'static SyscallTable {
@@ -459,8 +463,9 @@ const fn jump(code: u16, k: u32, jt: u8, jf: u8) -> SockFilter {
 /// 2. Rejects `mmap`/`mprotect` with `PROT_EXEC` set (`EPERM`).
 /// 3. Denies forbidden filesystem syscalls (`EACCES`) when `!allow_fs`.
 /// 4. Denies `socket`/`connect`/`bind`/`fork`/`vfork`/`clone`/`clone3`/`execve`/`execveat`/`ptrace`/`unshare`/`setns` (`EPERM`) unless explicitly permitted by `filter`.
-/// 5. Allows only the enumerated safe baseline syscalls (plus role-specific network/display/fs sets).
-/// 6. Kills the process on any unlisted syscall (`SECCOMP_RET_KILL_PROCESS`).
+/// 5. Permits `socket`/`socketpair` for [`SeccompFilter::DisplayBroker`] only when `domain == AF_UNIX` (`EPERM` otherwise).
+/// 6. Allows only the enumerated safe baseline syscalls (plus role-specific network/display/fs sets).
+/// 7. Kills the process on any unlisted syscall (`SECCOMP_RET_KILL_PROCESS`).
 #[must_use]
 pub fn build_filter(arch: LinuxArch, filter: SeccompFilter, allow_fs: bool) -> Vec<SockFilter> {
     let table = table_for(arch);
@@ -539,6 +544,20 @@ pub fn build_filter(arch: LinuxArch, filter: SeccompFilter, allow_fs: bool) -> V
     prog.push(jump(BPF_JMP | BPF_JSET | BPF_K, CLONE_VM, 1, 0));
     prog.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ERRNO_EPERM));
     prog.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
+
+    // 3c. The display broker speaks only to the compositor's `AF_UNIX` socket, so the
+    // address family is checked here instead of allowing `socket` outright.
+    if filter == SeccompFilter::DisplayBroker {
+        for socket_syscall in [table.socket, table.socketpair] {
+            prog.push(jump(BPF_JMP | BPF_JEQ | BPF_K, socket_syscall, 0, 6));
+            prog.push(stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_ARG0_HI));
+            prog.push(jump(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 3));
+            prog.push(stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_ARG0_LO));
+            prog.push(jump(BPF_JMP | BPF_JEQ | BPF_K, AF_UNIX, 0, 1));
+            prog.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
+            prog.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ERRNO_EPERM));
+        }
+    }
 
     // 4. Explicit `EACCES` denials for filesystem syscalls when `!allow_fs`.
     if !allow_fs {
@@ -632,9 +651,9 @@ pub fn eval_filter(
 #[cfg(test)]
 mod tests {
     use super::{
-        CLONE_THREAD, CLONE_VM, ERRNO_EACCES, ERRNO_ENOSYS, ERRNO_EPERM, LinuxArch, MAX_BPF_INSNS,
-        PROT_EXEC, SECCOMP_RET_ALLOW, SECCOMP_RET_ERRNO, SECCOMP_RET_KILL_PROCESS, build_filter,
-        eval_filter,
+        AF_UNIX, CLONE_THREAD, CLONE_VM, ERRNO_EACCES, ERRNO_ENOSYS, ERRNO_EPERM, LinuxArch,
+        MAX_BPF_INSNS, PROT_EXEC, SECCOMP_RET_ALLOW, SECCOMP_RET_ERRNO, SECCOMP_RET_KILL_PROCESS,
+        build_filter, eval_filter,
     };
     use crate::SeccompFilter;
 
@@ -779,6 +798,33 @@ mod tests {
             eval_filter(&net, a, 59, 0, 0),
             Ok(SECCOMP_RET_ERRNO | ERRNO_EPERM)
         );
+
+        for (arch, socket, socketpair, connect, bind) in [
+            (LinuxArch::X86_64, 41, 53, 42, 49),
+            (LinuxArch::Aarch64, 198, 199, 203, 200),
+        ] {
+            let gpu = build_filter(arch, SeccompFilter::DisplayBroker, false);
+            let a = arch.audit_arch();
+            for nr in [socket, socketpair] {
+                assert_eq!(
+                    eval_filter(&gpu, a, nr, u64::from(AF_UNIX), 0),
+                    Ok(SECCOMP_RET_ALLOW)
+                );
+                // AF_UNSPEC, AF_INET, AF_INET6, AF_NETLINK, AF_PACKET, AF_VSOCK, dirty high bits.
+                for domain in [0, 2, 10, 16, 17, 40, u64::from(AF_UNIX) | (1 << 32)] {
+                    assert_eq!(
+                        eval_filter(&gpu, a, nr, domain, 0),
+                        Ok(SECCOMP_RET_ERRNO | ERRNO_EPERM),
+                        "{arch:?} syscall {nr} domain {domain}"
+                    );
+                }
+            }
+            assert_eq!(eval_filter(&gpu, a, connect, 3, 0), Ok(SECCOMP_RET_ALLOW));
+            assert_eq!(
+                eval_filter(&gpu, a, bind, 3, 0),
+                Ok(SECCOMP_RET_ERRNO | ERRNO_EPERM)
+            );
+        }
 
         let storage = build_filter(LinuxArch::X86_64, SeccompFilter::Strict, true);
         assert_eq!(eval_filter(&storage, a, 257, 0, 0), Ok(SECCOMP_RET_ALLOW)); // openat (confined by Landlock)

@@ -346,6 +346,192 @@ fn payload_difference(
     }
 }
 
+/// Canonical completion record for one JavaScript differential case.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JsCompletionOutcome {
+    /// Normalized values passed to `print(...)`.
+    pub prints: Vec<String>,
+    /// Completion kind (`"normal"`, `"throw"`, or `"engine-error"`).
+    pub outcome: String,
+    /// ECMA-262 error constructor name when `outcome == "throw"`, else empty.
+    pub error_class: String,
+}
+
+/// Audited explanation entry permitting one specific known JS discrepancy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExplainedJsDifference {
+    /// Stable unique identifier.
+    pub id: String,
+    /// Case id scope, or empty if scoped solely by `source_substring`.
+    pub case_id: String,
+    /// Non-empty concrete source snippet that must appear in the failing program.
+    pub source_substring: String,
+    /// Reference engine names covered by this explanation (e.g. `"chrome-v8"`, `"javascriptcore"`).
+    pub engines: Vec<String>,
+    /// Exact specification section documenting the divergence.
+    pub spec_citation: String,
+    /// Concise root-cause note.
+    pub reason: String,
+}
+
+/// One generated JS case compared against one reference engine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JsDifferentialCase {
+    /// Stable generated case identifier.
+    pub case_id: String,
+    /// JavaScript source executed by both engines.
+    pub source: String,
+    /// Reference engine label (e.g. `"chrome-v8"` or `"javascriptcore"`).
+    pub reference_engine: String,
+    /// Aux Engine outcome.
+    pub aux: JsCompletionOutcome,
+    /// Reference engine outcome.
+    pub reference: JsCompletionOutcome,
+}
+
+/// Classified JS discrepancy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JsBatchDifference {
+    /// Failing case identifier.
+    pub case_id: String,
+    /// Reference engine that disagreed with Aux Engine.
+    pub reference_engine: String,
+    /// Aux Engine outcome.
+    pub aux: JsCompletionOutcome,
+    /// Reference outcome.
+    pub reference: JsCompletionOutcome,
+    /// Matching explanation id, or `None` when unexplained (must fail CI).
+    pub explanation_id: Option<String>,
+}
+
+/// Summary of a broad JS differential batch run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JsBatchSummary {
+    /// Total case/reference comparisons inspected.
+    pub total_cases: usize,
+    /// Discrepancies matched by an audited [`ExplainedJsDifference`] entry.
+    pub explained: Vec<JsBatchDifference>,
+    /// Discrepancies with no valid explanation (gate requires empty).
+    pub unexplained: Vec<JsBatchDifference>,
+}
+
+/// Validates audited explanation entries so no catch-all wildcard can mask bugs.
+///
+/// # Errors
+/// Returns [`OracleError::DifferentialInput`] if an entry has a duplicate id,
+/// empty or wildcard snippet, empty engine list, or missing citation/reason.
+pub fn validate_explained_differences(
+    explanations: &[ExplainedJsDifference],
+) -> Result<(), OracleError> {
+    let mut seen_ids = std::collections::BTreeSet::new();
+    for entry in explanations {
+        if entry.id.trim().is_empty() || !seen_ids.insert(entry.id.as_str()) {
+            return Err(OracleError::DifferentialInput(format!(
+                "invalid or duplicate explanation id '{}'",
+                entry.id
+            )));
+        }
+        let snippet = entry.source_substring.trim();
+        if snippet.len() < 3 || matches!(snippet, "*" | "any" | "all") {
+            return Err(OracleError::DifferentialInput(format!(
+                "explanation '{}' requires a specific non-wildcard source_substring",
+                entry.id
+            )));
+        }
+        if entry.engines.is_empty() || entry.engines.iter().any(|e| e.trim().is_empty()) {
+            return Err(OracleError::DifferentialInput(format!(
+                "explanation '{}' requires non-empty engines",
+                entry.id
+            )));
+        }
+        if entry.spec_citation.trim().is_empty() || entry.reason.trim().is_empty() {
+            return Err(OracleError::DifferentialInput(format!(
+                "explanation '{}' requires spec_citation and reason",
+                entry.id
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Classifies all mismatches in a JS differential batch against audited explanations.
+///
+/// # Errors
+/// Returns [`OracleError::DifferentialInput`] if `explanations` fails validation.
+pub fn classify_js_differences(
+    cases: &[JsDifferentialCase],
+    explanations: &[ExplainedJsDifference],
+) -> Result<JsBatchSummary, OracleError> {
+    validate_explained_differences(explanations)?;
+    let mut explained = Vec::new();
+    let mut unexplained = Vec::new();
+    for case in cases {
+        if case.aux == case.reference {
+            continue;
+        }
+        let matched = explanations.iter().find(|entry| {
+            entry.engines.contains(&case.reference_engine)
+                && (entry.case_id.is_empty() || entry.case_id == case.case_id)
+                && case.source.contains(&entry.source_substring)
+        });
+        let diff = JsBatchDifference {
+            case_id: case.case_id.clone(),
+            reference_engine: case.reference_engine.clone(),
+            aux: case.aux.clone(),
+            reference: case.reference.clone(),
+            explanation_id: matched.map(|entry| entry.id.clone()),
+        };
+        if matched.is_some() {
+            explained.push(diff);
+        } else {
+            unexplained.push(diff);
+        }
+    }
+    Ok(JsBatchSummary {
+        total_cases: cases.len(),
+        explained,
+        unexplained,
+    })
+}
+
+/// Delta-minimizes (`ddmin`) a failing statement list to a 1-minimal subset
+/// for which `still_fails` continues to return `true`.
+pub fn minimize_js_statements<F>(statements: &[String], mut still_fails: F) -> Vec<String>
+where
+    F: FnMut(&[String]) -> bool,
+{
+    let mut current: Vec<String> = statements.to_vec();
+    if current.len() <= 1 || !still_fails(&current) {
+        return current;
+    }
+    let mut granularity = 2usize;
+    while current.len() >= 2 {
+        let chunk_size = current.len().div_ceil(granularity);
+        let mut reduced = false;
+        let mut start = 0usize;
+        while start < current.len() {
+            let end = (start + chunk_size).min(current.len());
+            let mut candidate = Vec::with_capacity(current.len() - (end - start));
+            candidate.extend_from_slice(&current[..start]);
+            candidate.extend_from_slice(&current[end..]);
+            if !candidate.is_empty() && still_fails(&candidate) {
+                current = candidate;
+                granularity = (granularity - 1).max(2);
+                reduced = true;
+                break;
+            }
+            start = end;
+        }
+        if !reduced {
+            if granularity >= current.len() {
+                break;
+            }
+            granularity = (granularity * 2).min(current.len());
+        }
+    }
+    current
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -396,5 +582,77 @@ mod tests {
     fn rejects_incomplete_or_inconsistent_inputs() {
         assert!(compare_differential_outcomes(&[]).is_err());
         assert!(Rgba8Image::new(2, 2, vec![0]).is_err());
+    }
+
+    #[test]
+    fn rejects_wildcard_or_undocumented_js_explanations() {
+        let wildcard = ExplainedJsDifference {
+            id: "bad-1".to_owned(),
+            case_id: String::new(),
+            source_substring: "*".to_owned(),
+            engines: vec!["chrome-v8".to_owned()],
+            spec_citation: "ECMA-262 §1".to_owned(),
+            reason: "too broad".to_owned(),
+        };
+        assert!(validate_explained_differences(&[wildcard]).is_err());
+
+        let missing_spec = ExplainedJsDifference {
+            id: "bad-2".to_owned(),
+            case_id: String::new(),
+            source_substring: "Math.imul(".to_owned(),
+            engines: vec!["chrome-v8".to_owned()],
+            spec_citation: String::new(),
+            reason: "missing spec".to_owned(),
+        };
+        assert!(validate_explained_differences(&[missing_spec]).is_err());
+    }
+
+    #[test]
+    fn seeded_builtin_mismatch_is_flagged_and_minimized() -> Result<(), OracleError> {
+        let statements = vec![
+            "print(1 + 2);".to_owned(),
+            "print('abc'.toUpperCase());".to_owned(),
+            "print(Math.floor(3.7));".to_owned(),
+            "print([1, 2].join('-'));".to_owned(),
+            "print(Object.keys({a: 1}).length);".to_owned(),
+        ];
+        let full_source = statements.join("\n");
+        let case = JsDifferentialCase {
+            case_id: "gen-0001".to_owned(),
+            source: full_source,
+            reference_engine: "chrome-v8".to_owned(),
+            aux: JsCompletionOutcome {
+                prints: vec![
+                    "3".to_owned(),
+                    "\"ABC\"".to_owned(),
+                    "999".to_owned(),
+                    "\"1-2\"".to_owned(),
+                    "1".to_owned(),
+                ],
+                outcome: "normal".to_owned(),
+                error_class: String::new(),
+            },
+            reference: JsCompletionOutcome {
+                prints: vec![
+                    "3".to_owned(),
+                    "\"ABC\"".to_owned(),
+                    "3".to_owned(),
+                    "\"1-2\"".to_owned(),
+                    "1".to_owned(),
+                ],
+                outcome: "normal".to_owned(),
+                error_class: String::new(),
+            },
+        };
+        let summary = classify_js_differences(&[case], &[])?;
+        assert_eq!(summary.total_cases, 1);
+        assert!(summary.explained.is_empty());
+        assert_eq!(summary.unexplained.len(), 1);
+
+        let minimized = minimize_js_statements(&statements, |subset| {
+            subset.iter().any(|s| s.contains("Math.floor(3.7)"))
+        });
+        assert_eq!(minimized, vec!["print(Math.floor(3.7));".to_owned()]);
+        Ok(())
     }
 }

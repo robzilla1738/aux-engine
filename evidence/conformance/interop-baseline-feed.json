@@ -15,11 +15,11 @@
     "baseline": {
       "all_baseline": {
         "aux": {
-          "passed": 0,
-          "rate": 0.0,
-          "total": 45589
+          "passed": 12824,
+          "rate": 0.254814,
+          "total": 50327
         },
-        "aux_features_passing_100": 0,
+        "aux_features_passing_100": 32,
         "chrome": {
           "passed": 41690,
           "rate": 0.828382,
@@ -246,11 +246,11 @@
       },
       "high": {
         "aux": {
-          "passed": 0,
-          "rate": 0.0,
-          "total": 40685
+          "passed": 12196,
+          "rate": 0.271529,
+          "total": 44916
         },
-        "aux_features_passing_100": 0,
+        "aux_features_passing_100": 30,
         "chrome": {
           "passed": 36978,
           "rate": 0.82327,
@@ -435,11 +435,11 @@
       },
       "limited": {
         "aux": {
-          "passed": 0,
-          "rate": 0.0,
-          "total": 10459
+          "passed": 831,
+          "rate": 0.069215,
+          "total": 12006
         },
-        "aux_features_passing_100": 0,
+        "aux_features_passing_100": 7,
         "chrome": {
           "passed": 7174,
           "rate": 0.597535,
@@ -611,11 +611,11 @@
       },
       "low": {
         "aux": {
-          "passed": 0,
-          "rate": 0.0,
-          "total": 4931
+          "passed": 635,
+          "rate": 0.116771,
+          "total": 5438
         },
-        "aux_features_passing_100": 0,
+        "aux_features_passing_100": 2,
         "chrome": {
           "passed": 4735,
           "rate": 0.870725,
@@ -673,9 +673,9 @@
       },
       "uncomputed": {
         "aux": {
-          "passed": 0,
-          "rate": 0.0,
-          "total": 429
+          "passed": 14,
+          "rate": 0.022117,
+          "total": 633
         },
         "aux_features_passing_100": 0,
         "chrome": {
@@ -699,11 +699,11 @@
     "interop": {
       "all_years": {
         "aux": {
-          "passed": 0,
-          "rate": 0.0,
-          "total": 15137
+          "passed": 4396,
+          "rate": 0.268245,
+          "total": 16388
         },
-        "aux_features_passing_100": 0,
+        "aux_features_passing_100": 4,
         "chrome": {
           "passed": 14716,
           "rate": 0.897974,
@@ -730,8 +730,8 @@
             {
               "area": "interop-2021-aspect-ratio",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
+                "passed": 136,
+                "rate": 0.483986,
                 "total": 281
               },
               "aux_features_passing_100": 0,
@@ -758,8 +758,8 @@
             {
               "area": "interop-2021-flexbox",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
+                "passed": 737,
+                "rate": 0.495629,
                 "total": 1487
               },
               "aux_features_passing_100": 0,
@@ -786,8 +786,8 @@
             {
               "area": "interop-2021-grid",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
+                "passed": 417,
+                "rate": 0.296375,
                 "total": 1407
               },
               "aux_features_passing_100": 0,
@@ -814,8 +814,8 @@
             {
               "area": "interop-2021-position-sticky",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
+                "passed": 32,
+                "rate": 0.275862,
                 "total": 116
               },
               "aux_features_passing_100": 0,
@@ -842,8 +842,8 @@
             {
               "area": "interop-2021-transforms",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
+                "passed": 337,
+                "rate": 0.383827,
                 "total": 878
               },
               "aux_features_passing_100": 0,
@@ -873,8 +873,8 @@
           "areas_total": 5,
           "areas_unmapped": [],
           "aux": {
-            "passed": 0,
-            "rate": 0.0,
+            "passed": 1659,
+            "rate": 0.397937,
             "total": 4169
           },
           "aux_features_passing_100": 0,
@@ -895,8 +895,8 @@
             {
               "area": "interop-2021-aspect-ratio",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
+                "passed": 136,
+                "rate": 0.483986,
                 "total": 281
               },
               "aux_features_passing_100": 0,
@@ -923,8 +923,8 @@
             {
               "area": "interop-2021-flexbox",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
+                "passed": 737,
+                "rate": 0.495629,
                 "total": 1487
               },
               "aux_features_passing_100": 0,
@@ -951,8 +951,8 @@
             {
               "area": "interop-2021-grid",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
+                "passed": 417,
+                "rate": 0.296375,
                 "total": 1407
               },
               "aux_features_passing_100": 0,
@@ -979,8 +979,8 @@
             {
               "area": "interop-2021-position-sticky",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
+                "passed": 32,
+                "rate": 0.275862,
                 "total": 116
               },
               "aux_features_passing_100": 0,
@@ -1007,8 +1007,8 @@
             {
               "area": "interop-2021-transforms",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
+                "passed": 337,
+                "rate": 0.383827,
                 "total": 878
               },
               "aux_features_passing_100": 0,
@@ -1037,8 +1037,8 @@
             {
               "area": "interop-2022-cascade",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
+                "passed": 17,
+                "rate": 0.68,
                 "total": 25
               },
               "aux_features_passing_100": 0,
@@ -1065,11 +1065,11 @@
             {
               "area": "interop-2022-color",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
+                "passed": 182,
+                "rate": 0.858491,
                 "total": 212
               },
-              "aux_features_passing_100": 0,
+              "aux_features_passing_100": 3,
               "chrome": {
                 "passed": 190,
                 "rate": 0.896226,
@@ -1105,8 +1105,8 @@
             {
               "area": "interop-2022-contain",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
+                "passed": 98,
+                "rate": 0.367041,
                 "total": 267
               },
               "aux_features_passing_100": 0,
@@ -1139,8 +1139,8 @@
             {
               "area": "interop-2022-dialog",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
+                "passed": 37,
+                "rate": 0.313559,
                 "total": 118
               },
               "aux_features_passing_100": 0,
@@ -1191,8 +1191,8 @@
             {
               "area": "interop-2022-scrolling",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
+                "passed": 17,
+                "rate": 0.076923,
                 "total": 221
               },
               "aux_features_passing_100": 0,
@@ -1223,8 +1223,8 @@
             {
               "area": "interop-2022-subgrid",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
+                "passed": 49,
+                "rate": 0.342657,
                 "total": 143
               },
               "aux_features_passing_100": 0,
@@ -1251,8 +1251,8 @@
             {
               "area": "interop-2022-text",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
+                "passed": 33,
+                "rate": 0.302752,
                 "total": 109
               },
               "aux_features_passing_100": 0,
@@ -1293,8 +1293,8 @@
             {
               "area": "interop-2022-viewport",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
+                "passed": 28,
+                "rate": 0.622222,
                 "total": 45
               },
               "aux_features_passing_100": 0,
@@ -1349,11 +1349,11 @@
             "interop-2022-webcompat"
           ],
           "aux": {
-            "passed": 0,
-            "rate": 0.0,
+            "passed": 2120,
+            "rate": 0.399322,
             "total": 5309
           },
-          "aux_features_passing_100": 0,
+          "aux_features_passing_100": 3,
           "chrome": {
             "passed": 5131,
             "rate": 0.966472,
@@ -1371,8 +1371,8 @@
             {
               "area": "interop-2021-transforms",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
+                "passed": 337,
+                "rate": 0.383827,
                 "total": 878
               },
               "aux_features_passing_100": 0,
@@ -1401,8 +1401,8 @@
             {
               "area": "interop-2022-scrolling",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
+                "passed": 17,
+                "rate": 0.076923,
                 "total": 221
               },
               "aux_features_passing_100": 0,
@@ -1433,8 +1433,8 @@
             {
               "area": "interop-2022-subgrid",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
+                "passed": 49,
+                "rate": 0.342657,
                 "total": 143
               },
               "aux_features_passing_100": 0,
@@ -1461,11 +1461,11 @@
             {
               "area": "interop-2023-color",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
+                "passed": 182,
+                "rate": 0.846512,
                 "total": 215
               },
-              "aux_features_passing_100": 0,
+              "aux_features_passing_100": 3,
               "chrome": {
                 "passed": 193,
                 "rate": 0.897674,
@@ -1503,8 +1503,8 @@
             {
               "area": "interop-2023-contain",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
+                "passed": 230,
+                "rate": 0.386555,
                 "total": 595
               },
               "aux_features_passing_100": 0,
@@ -1541,8 +1541,8 @@
             {
               "area": "interop-2023-container",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
+                "passed": 62,
+                "rate": 0.397436,
                 "total": 156
               },
               "aux_features_passing_100": 0,
@@ -1569,8 +1569,8 @@
             {
               "area": "interop-2023-cssborderimage",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
+                "passed": 8,
+                "rate": 0.076923,
                 "total": 104
               },
               "aux_features_passing_100": 0,
@@ -1597,9 +1597,9 @@
             {
               "area": "interop-2023-cssmasking",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
-                "total": 180
+                "passed": 33,
+                "rate": 0.18232,
+                "total": 181
               },
               "aux_features_passing_100": 0,
               "chrome": {
@@ -1625,9 +1625,9 @@
             {
               "area": "interop-2023-events",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
-                "total": 212
+                "passed": 20,
+                "rate": 0.068729,
+                "total": 291
               },
               "aux_features_passing_100": 0,
               "chrome": {
@@ -1655,8 +1655,8 @@
             {
               "area": "interop-2023-flexbox",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
+                "passed": 737,
+                "rate": 0.495629,
                 "total": 1487
               },
               "aux_features_passing_100": 0,
@@ -1683,8 +1683,8 @@
             {
               "area": "interop-2023-fonts",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
+                "passed": 128,
+                "rate": 0.684492,
                 "total": 187
               },
               "aux_features_passing_100": 0,
@@ -1737,8 +1737,8 @@
             {
               "area": "interop-2023-grid",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
+                "passed": 417,
+                "rate": 0.296375,
                 "total": 1407
               },
               "aux_features_passing_100": 0,
@@ -1765,8 +1765,8 @@
             {
               "area": "interop-2023-has",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
+                "passed": 73,
+                "rate": 0.776596,
                 "total": 94
               },
               "aux_features_passing_100": 0,
@@ -1793,8 +1793,8 @@
             {
               "area": "interop-2023-inert",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
+                "passed": 4,
+                "rate": 0.137931,
                 "total": 29
               },
               "aux_features_passing_100": 0,
@@ -1821,8 +1821,8 @@
             {
               "area": "interop-2023-mathfunctions",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
+                "passed": 1,
+                "rate": 0.083333,
                 "total": 12
               },
               "aux_features_passing_100": 0,
@@ -1851,8 +1851,8 @@
             {
               "area": "interop-2023-mediaqueries",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
+                "passed": 32,
+                "rate": 0.603774,
                 "total": 53
               },
               "aux_features_passing_100": 0,
@@ -1883,7 +1883,7 @@
               "aux": {
                 "passed": 0,
                 "rate": 0.0,
-                "total": 62
+                "total": 75
               },
               "aux_features_passing_100": 0,
               "chrome": {
@@ -1911,8 +1911,8 @@
             {
               "area": "interop-2023-motion",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
+                "passed": 17,
+                "rate": 0.107595,
                 "total": 158
               },
               "aux_features_passing_100": 0,
@@ -1939,9 +1939,9 @@
             {
               "area": "interop-2023-offscreencanvas",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
-                "total": 2338
+                "passed": 622,
+                "rate": 0.265812,
+                "total": 2340
               },
               "aux_features_passing_100": 0,
               "chrome": {
@@ -1967,8 +1967,8 @@
             {
               "area": "interop-2023-property",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
+                "passed": 16,
+                "rate": 0.128,
                 "total": 125
               },
               "aux_features_passing_100": 0,
@@ -1995,8 +1995,8 @@
             {
               "area": "interop-2023-pseudos",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
+                "passed": 78,
+                "rate": 0.795918,
                 "total": 98
               },
               "aux_features_passing_100": 0,
@@ -2027,9 +2027,9 @@
             {
               "area": "interop-2023-url",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
-                "total": 34
+                "passed": 15,
+                "rate": 0.194805,
+                "total": 77
               },
               "aux_features_passing_100": 0,
               "chrome": {
@@ -2057,7 +2057,7 @@
               "aux": {
                 "passed": 0,
                 "rate": 0.0,
-                "total": 102
+                "total": 369
               },
               "aux_features_passing_100": 0,
               "chrome": {
@@ -2107,8 +2107,8 @@
             {
               "area": "interop-2023-webcomponents",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
+                "passed": 9,
+                "rate": 0.204545,
                 "total": 44
               },
               "aux_features_passing_100": 0,
@@ -2141,11 +2141,11 @@
             "interop-2023-webcompat"
           ],
           "aux": {
-            "passed": 0,
-            "rate": 0.0,
-            "total": 8934
+            "passed": 3087,
+            "rate": 0.330549,
+            "total": 9339
           },
-          "aux_features_passing_100": 0,
+          "aux_features_passing_100": 3,
           "chrome": {
             "passed": 8456,
             "rate": 0.90545,
@@ -2163,9 +2163,9 @@
             {
               "area": "interop-2023-events",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
-                "total": 212
+                "passed": 20,
+                "rate": 0.068729,
+                "total": 291
               },
               "aux_features_passing_100": 0,
               "chrome": {
@@ -2193,8 +2193,8 @@
             {
               "area": "interop-2023-property",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
+                "passed": 16,
+                "rate": 0.128,
                 "total": 125
               },
               "aux_features_passing_100": 0,
@@ -2221,9 +2221,9 @@
             {
               "area": "interop-2023-url",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
-                "total": 34
+                "passed": 15,
+                "rate": 0.194805,
+                "total": 77
               },
               "aux_features_passing_100": 0,
               "chrome": {
@@ -2297,8 +2297,8 @@
             {
               "area": "interop-2024-dsd",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
+                "passed": 4,
+                "rate": 0.068966,
                 "total": 58
               },
               "aux_features_passing_100": 0,
@@ -2325,8 +2325,8 @@
             {
               "area": "interop-2024-font-size-adjust",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
+                "passed": 10,
+                "rate": 0.322581,
                 "total": 31
               },
               "aux_features_passing_100": 0,
@@ -2353,9 +2353,9 @@
             {
               "area": "interop-2024-indexeddb",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
-                "total": 228
+                "passed": 1,
+                "rate": 0.001232,
+                "total": 812
               },
               "aux_features_passing_100": 0,
               "chrome": {
@@ -2381,8 +2381,8 @@
             {
               "area": "interop-2024-layout",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
+                "passed": 1203,
+                "rate": 0.396115,
                 "total": 3037
               },
               "aux_features_passing_100": 0,
@@ -2413,8 +2413,8 @@
             {
               "area": "interop-2024-nesting",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
+                "passed": 46,
+                "rate": 0.92,
                 "total": 50
               },
               "aux_features_passing_100": 0,
@@ -2441,9 +2441,9 @@
             {
               "area": "interop-2024-popover",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
-                "total": 116
+                "passed": 19,
+                "rate": 0.157025,
+                "total": 121
               },
               "aux_features_passing_100": 0,
               "chrome": {
@@ -2469,8 +2469,8 @@
             {
               "area": "interop-2024-relative-color",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
+                "passed": 23,
+                "rate": 0.958333,
                 "total": 24
               },
               "aux_features_passing_100": 0,
@@ -2497,8 +2497,8 @@
             {
               "area": "interop-2024-scrollbar",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
+                "passed": 25,
+                "rate": 0.403226,
                 "total": 62
               },
               "aux_features_passing_100": 0,
@@ -2527,8 +2527,8 @@
             {
               "area": "interop-2024-starting-style-transition-behavior",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
+                "passed": 2,
+                "rate": 0.153846,
                 "total": 13
               },
               "aux_features_passing_100": 0,
@@ -2557,8 +2557,8 @@
             {
               "area": "interop-2024-text-wrap",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
+                "passed": 17,
+                "rate": 0.354167,
                 "total": 48
               },
               "aux_features_passing_100": 0,
@@ -2644,9 +2644,9 @@
             "interop-2024-websockets"
           ],
           "aux": {
-            "passed": 0,
-            "rate": 0.0,
-            "total": 4046
+            "passed": 1401,
+            "rate": 0.294513,
+            "total": 4757
           },
           "aux_features_passing_100": 0,
           "chrome": {
@@ -2666,9 +2666,9 @@
             {
               "area": "interop-2023-events",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
-                "total": 212
+                "passed": 20,
+                "rate": 0.068729,
+                "total": 291
               },
               "aux_features_passing_100": 0,
               "chrome": {
@@ -2696,8 +2696,8 @@
             {
               "area": "interop-2024-layout",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
+                "passed": 1203,
+                "rate": 0.396115,
                 "total": 3037
               },
               "aux_features_passing_100": 0,
@@ -2728,8 +2728,8 @@
             {
               "area": "interop-2025-anchor-positioning",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
+                "passed": 79,
+                "rate": 0.144689,
                 "total": 546
               },
               "aux_features_passing_100": 0,
@@ -2756,8 +2756,8 @@
             {
               "area": "interop-2025-backdrop-filter",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
+                "passed": 53,
+                "rate": 0.495327,
                 "total": 107
               },
               "aux_features_passing_100": 0,
@@ -2812,8 +2812,8 @@
             {
               "area": "interop-2025-details",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
+                "passed": 22,
+                "rate": 0.578947,
                 "total": 38
               },
               "aux_features_passing_100": 0,
@@ -2870,9 +2870,9 @@
             {
               "area": "interop-2025-navigation",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
-                "total": 497
+                "passed": 3,
+                "rate": 0.005587,
+                "total": 537
               },
               "aux_features_passing_100": 0,
               "chrome": {
@@ -2928,8 +2928,8 @@
             {
               "area": "interop-2025-scope",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
+                "passed": 18,
+                "rate": 0.321429,
                 "total": 56
               },
               "aux_features_passing_100": 0,
@@ -2958,7 +2958,7 @@
               "aux": {
                 "passed": 0,
                 "rate": 0.0,
-                "total": 21
+                "total": 39
               },
               "aux_features_passing_100": 0,
               "chrome": {
@@ -3012,8 +3012,8 @@
             {
               "area": "interop-2025-textdecoration",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
+                "passed": 84,
+                "rate": 0.290657,
                 "total": 289
               },
               "aux_features_passing_100": 0,
@@ -3042,7 +3042,7 @@
               "aux": {
                 "passed": 0,
                 "rate": 0.0,
-                "total": 9
+                "total": 30
               },
               "aux_features_passing_100": 0,
               "chrome": {
@@ -3068,9 +3068,9 @@
             {
               "area": "interop-2025-view-transitions",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
-                "total": 397
+                "passed": 30,
+                "rate": 0.074627,
+                "total": 402
               },
               "aux_features_passing_100": 0,
               "chrome": {
@@ -3100,7 +3100,7 @@
               "aux": {
                 "passed": 0,
                 "rate": 0.0,
-                "total": 5
+                "total": 15
               },
               "aux_features_passing_100": 0,
               "chrome": {
@@ -3126,9 +3126,9 @@
             {
               "area": "interop-2025-webcompat",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
-                "total": 352
+                "passed": 105,
+                "rate": 0.29745,
+                "total": 353
               },
               "aux_features_passing_100": 0,
               "chrome": {
@@ -3160,7 +3160,7 @@
               "aux": {
                 "passed": 0,
                 "rate": 0.0,
-                "total": 41
+                "total": 42
               },
               "aux_features_passing_100": 0,
               "chrome": {
@@ -3186,8 +3186,8 @@
             {
               "area": "interop-2025-writingmodes",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
+                "passed": 393,
+                "rate": 0.293065,
                 "total": 1341
               },
               "aux_features_passing_100": 0,
@@ -3218,9 +3218,9 @@
             "interop-2025-remove-mutation-events"
           ],
           "aux": {
-            "passed": 0,
-            "rate": 0.0,
-            "total": 7050
+            "passed": 2010,
+            "rate": 0.278201,
+            "total": 7225
           },
           "aux_features_passing_100": 0,
           "chrome": {
@@ -3243,8 +3243,8 @@
             {
               "area": "interop-2025-anchor-positioning",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
+                "passed": 79,
+                "rate": 0.144689,
                 "total": 546
               },
               "aux_features_passing_100": 0,
@@ -3271,8 +3271,8 @@
             {
               "area": "interop-2026-attr",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
+                "passed": 5,
+                "rate": 0.096154,
                 "total": 52
               },
               "aux_features_passing_100": 0,
@@ -3299,8 +3299,8 @@
             {
               "area": "interop-2026-container-style-queries",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
+                "passed": 2,
+                "rate": 0.057143,
                 "total": 35
               },
               "aux_features_passing_100": 0,
@@ -3327,11 +3327,11 @@
             {
               "area": "interop-2026-contrast-color",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
+                "passed": 7,
+                "rate": 1.0,
                 "total": 7
               },
-              "aux_features_passing_100": 0,
+              "aux_features_passing_100": 1,
               "chrome": {
                 "passed": 7,
                 "rate": 1.0,
@@ -3355,8 +3355,8 @@
             {
               "area": "interop-2026-custom-highlights",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
+                "passed": 15,
+                "rate": 0.105634,
                 "total": 142
               },
               "aux_features_passing_100": 0,
@@ -3383,8 +3383,8 @@
             {
               "area": "interop-2026-dialogs-and-popovers",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
+                "passed": 6,
+                "rate": 0.333333,
                 "total": 18
               },
               "aux_features_passing_100": 0,
@@ -3417,7 +3417,7 @@
               "aux": {
                 "passed": 0,
                 "rate": 0.0,
-                "total": 3
+                "total": 12
               },
               "aux_features_passing_100": 0,
               "chrome": {
@@ -3449,7 +3449,7 @@
               "aux": {
                 "passed": 0,
                 "rate": 0.0,
-                "total": 2
+                "total": 8
               },
               "aux_features_passing_100": 0,
               "chrome": {
@@ -3533,9 +3533,9 @@
             {
               "area": "interop-2026-navigation",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
-                "total": 497
+                "passed": 3,
+                "rate": 0.005587,
+                "total": 537
               },
               "aux_features_passing_100": 0,
               "chrome": {
@@ -3565,8 +3565,8 @@
             {
               "area": "interop-2026-scoped-custom-element-registries",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
+                "passed": 1,
+                "rate": 0.018868,
                 "total": 53
               },
               "aux_features_passing_100": 0,
@@ -3593,8 +3593,8 @@
             {
               "area": "interop-2026-scroll-driven-animations",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
+                "passed": 30,
+                "rate": 0.102389,
                 "total": 293
               },
               "aux_features_passing_100": 0,
@@ -3621,8 +3621,8 @@
             {
               "area": "interop-2026-scroll-snap",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
+                "passed": 15,
+                "rate": 0.076923,
                 "total": 195
               },
               "aux_features_passing_100": 0,
@@ -3649,8 +3649,8 @@
             {
               "area": "interop-2026-shape",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
+                "passed": 6,
+                "rate": 0.214286,
                 "total": 28
               },
               "aux_features_passing_100": 0,
@@ -3683,9 +3683,9 @@
             {
               "area": "interop-2026-view-transitions",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
-                "total": 534
+                "passed": 43,
+                "rate": 0.07919,
+                "total": 543
               },
               "aux_features_passing_100": 0,
               "chrome": {
@@ -3719,9 +3719,9 @@
             {
               "area": "interop-2026-webcompat",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
-                "total": 11
+                "passed": 5,
+                "rate": 0.416667,
+                "total": 12
               },
               "aux_features_passing_100": 0,
               "chrome": {
@@ -3749,9 +3749,9 @@
             {
               "area": "interop-2026-webrtc",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
-                "total": 274
+                "passed": 1,
+                "rate": 0.003247,
+                "total": 308
               },
               "aux_features_passing_100": 0,
               "chrome": {
@@ -3781,7 +3781,7 @@
               "aux": {
                 "passed": 0,
                 "rate": 0.0,
-                "total": 47
+                "total": 155
               },
               "aux_features_passing_100": 0,
               "chrome": {
@@ -3807,8 +3807,8 @@
             {
               "area": "interop-2026-zoom",
               "aux": {
-                "passed": 0,
-                "rate": 0.0,
+                "passed": 32,
+                "rate": 0.206452,
                 "total": 155
               },
               "aux_features_passing_100": 0,
@@ -3838,11 +3838,11 @@
             "interop-2026-jspi-for-wasm"
           ],
           "aux": {
-            "passed": 0,
-            "rate": 0.0,
-            "total": 2900
+            "passed": 250,
+            "rate": 0.080463,
+            "total": 3107
           },
-          "aux_features_passing_100": 0,
+          "aux_features_passing_100": 1,
           "chrome": {
             "passed": 2804,
             "rate": 0.902478,

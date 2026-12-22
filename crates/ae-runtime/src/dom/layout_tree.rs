@@ -793,7 +793,7 @@ impl Builder<'_> {
             if name.starts_with("grid-")
                 || name.starts_with("column-")
                 || matches!(
-                    name.as_str(),
+                    name,
                     "flex-direction"
                         | "flex-wrap"
                         | "align-content"
@@ -806,7 +806,7 @@ impl Builder<'_> {
                         | "overflow-y"
                 )
             {
-                inner_style.properties.insert(name.clone(), value.clone());
+                inner_style.properties.insert(name, value.clone());
             }
         }
         // Anonymous boxes have no DOM slot. Retain the fieldset's text style
@@ -820,7 +820,7 @@ impl Builder<'_> {
         }
         Arc::make_mut(&mut fieldset.style)
             .properties
-            .insert("display".into(), PropertyValue::Keyword(outer.into()));
+            .insert("display", PropertyValue::Keyword(outer.into()));
         let mut content = OwnedElement {
             name: String::new(),
             node: fieldset.node,
@@ -865,14 +865,14 @@ impl Builder<'_> {
         {
             Arc::make_mut(&mut viewport.style)
                 .properties
-                .insert("aspect-ratio".to_owned(), PropertyValue::Number(r));
+                .insert("aspect-ratio", PropertyValue::Number(r));
         }
         for (axis, size) in [("width", sizing.width), ("height", sizing.height)] {
             if let SvgLength::Percent(fraction) = size
                 && is_auto_size(style.get(axis))
             {
                 Arc::make_mut(&mut viewport.style).properties.insert(
-                    axis.to_owned(),
+                    axis,
                     PropertyValue::LengthPercentage(LengthPercentage::Percentage(fraction * 100.0)),
                 );
             }
@@ -944,7 +944,7 @@ impl Builder<'_> {
                 && is_auto_size(owned.properties.get(axis))
             {
                 owned.properties.insert(
-                    axis.to_owned(),
+                    axis,
                     PropertyValue::LengthPercentage(LengthPercentage::Length(
                         extent,
                         LengthUnit::Px,
@@ -954,13 +954,13 @@ impl Builder<'_> {
         }
         if width.is_none() && alt.is_empty() && is_auto_size(owned.properties.get("width")) {
             owned.properties.insert(
-                "width".to_owned(),
+                "width",
                 PropertyValue::LengthPercentage(LengthPercentage::Length(16.0, LengthUnit::Px)),
             );
         }
         if height.is_none() && alt.is_empty() && is_auto_size(owned.properties.get("height")) {
             owned.properties.insert(
-                "height".to_owned(),
+                "height",
                 PropertyValue::LengthPercentage(LengthPercentage::Length(16.0, LengthUnit::Px)),
             );
         }
@@ -1658,10 +1658,9 @@ fn insert_inside_markers(root: &mut OwnedElement) {
         // The marker participates as an inline box regardless of the list item's
         // principal display. Its font, foreground, and content come from ::marker
         // when that pseudo-style exists.
-        style.properties.insert(
-            "display".to_owned(),
-            PropertyValue::Keyword("inline".to_owned()),
-        );
+        style
+            .properties
+            .insert("display", PropertyValue::Keyword("inline".to_owned()));
         style.box_pseudo = Some(ae_style::computed::BoxPseudo::Marker);
         Some(OwnedElement {
             name: "marker".to_owned(),
@@ -1905,10 +1904,9 @@ fn contains_run_in_blocking_box(element: &OwnedElement) -> bool {
 }
 
 fn set_display(style: &mut Arc<ComputedStyle>, display: &str) {
-    Arc::make_mut(style).properties.insert(
-        "display".to_owned(),
-        PropertyValue::Keyword(display.to_owned()),
-    );
+    Arc::make_mut(style)
+        .properties
+        .insert("display", PropertyValue::Keyword(display.to_owned()));
 }
 
 /// Converts a legacy flow run-in containing a block into its final block box.
@@ -2100,7 +2098,7 @@ fn propagate_run_in_clear(target: &mut OwnedElement, run_in: &OwnedElement) {
     let merged = merged_clear(clear_keyword(&target.style), incoming);
     Arc::make_mut(&mut target.style)
         .properties
-        .insert("clear".to_owned(), PropertyValue::Keyword(merged));
+        .insert("clear", PropertyValue::Keyword(merged));
 }
 
 fn marker_insertion_index(target: &OwnedElement) -> usize {
@@ -2359,13 +2357,10 @@ fn append_text_item(
 fn anonymous_style(container: &ComputedStyle, display: &str) -> Arc<ComputedStyle> {
     use ae_style::computed::is_inherited_property;
     let mut properties = ae_style::PropertyMap::default();
-    properties.insert(
-        "display".to_owned(),
-        PropertyValue::Keyword(display.to_owned()),
-    );
+    properties.insert("display", PropertyValue::Keyword(display.to_owned()));
     for (name, value) in &container.properties {
         if is_inherited_property(name) {
-            properties.insert(name.clone(), value.clone());
+            properties.insert(name, value.clone());
         }
     }
     Arc::new(ComputedStyle {
@@ -2412,7 +2407,7 @@ fn first_letter_text_replacement(
         Some(PropertyValue::Keyword(f)) if f == "left" || f == "right"
     );
     fl_style.properties.insert(
-        "display".to_owned(),
+        "display",
         PropertyValue::Keyword(if floated { "block" } else { "inline" }.to_owned()),
     );
     fl_style.box_pseudo = Some(ae_style::computed::BoxPseudo::FirstLetter);
@@ -2649,7 +2644,7 @@ fn inherit_from_inline_ancestor(
         if ae_style::computed::is_inherited_property(name)
             && fl_style.properties.get(name) == originating_style.properties.get(name)
         {
-            fl_style.properties.insert(name.clone(), value.clone());
+            fl_style.properties.insert(name, value.clone());
         }
     }
 }
@@ -2707,17 +2702,17 @@ fn atomic_replaced(
     let has_ratio = width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0;
     if width_auto && height_auto {
         owned.properties.insert(
-            "width".to_owned(),
+            "width",
             PropertyValue::LengthPercentage(LengthPercentage::Length(width, LengthUnit::Px)),
         );
         owned.properties.insert(
-            "height".to_owned(),
+            "height",
             PropertyValue::LengthPercentage(LengthPercentage::Length(height, LengthUnit::Px)),
         );
     } else if width_auto {
         if has_ratio && let Some(h_px) = definite_px(height_val.as_ref()) {
             owned.properties.insert(
-                "width".to_owned(),
+                "width",
                 PropertyValue::LengthPercentage(LengthPercentage::Length(
                     (h_px * (width / height)).max(0.0),
                     LengthUnit::Px,
@@ -2729,21 +2724,20 @@ fn atomic_replaced(
             // and transfer the intrinsic ratio to layout instead of snapping
             // `width` to its unscaled intrinsic pixel size.
             if is_auto_size(owned.properties.get("aspect-ratio")) {
-                owned.properties.insert(
-                    "aspect-ratio".to_owned(),
-                    PropertyValue::Number(width / height),
-                );
+                owned
+                    .properties
+                    .insert("aspect-ratio", PropertyValue::Number(width / height));
             }
         } else {
             owned.properties.insert(
-                "width".to_owned(),
+                "width",
                 PropertyValue::LengthPercentage(LengthPercentage::Length(width, LengthUnit::Px)),
             );
         }
     } else if height_auto {
         if has_ratio && let Some(w_px) = definite_px(width_val.as_ref()) {
             owned.properties.insert(
-                "height".to_owned(),
+                "height",
                 PropertyValue::LengthPercentage(LengthPercentage::Length(
                     (w_px * (height / width)).max(0.0),
                     LengthUnit::Px,
@@ -2751,14 +2745,13 @@ fn atomic_replaced(
             );
         } else if has_ratio {
             if is_auto_size(owned.properties.get("aspect-ratio")) {
-                owned.properties.insert(
-                    "aspect-ratio".to_owned(),
-                    PropertyValue::Number(width / height),
-                );
+                owned
+                    .properties
+                    .insert("aspect-ratio", PropertyValue::Number(width / height));
             }
         } else {
             owned.properties.insert(
-                "height".to_owned(),
+                "height",
                 PropertyValue::LengthPercentage(LengthPercentage::Length(height, LengthUnit::Px)),
             );
         }
@@ -2820,10 +2813,9 @@ fn adjust_atomic_display(style: &mut ComputedStyle) {
         Some(_) => None,
     };
     if let Some(replacement) = replacement {
-        style.properties.insert(
-            "display".to_owned(),
-            PropertyValue::Keyword(replacement.to_owned()),
-        );
+        style
+            .properties
+            .insert("display", PropertyValue::Keyword(replacement.to_owned()));
     }
 }
 
@@ -3177,7 +3169,7 @@ mod tests {
 
         let mut h_only = ComputedStyle::default();
         h_only.properties.insert(
-            "height".to_owned(),
+            "height",
             PropertyValue::LengthPercentage(LengthPercentage::Length(32.0, LengthUnit::Px)),
         );
         let h_el = atomic_replaced("img", slot, &Arc::new(h_only), 540.0, 180.0);
@@ -3186,7 +3178,7 @@ mod tests {
 
         let mut w_only = ComputedStyle::default();
         w_only.properties.insert(
-            "width".to_owned(),
+            "width",
             PropertyValue::LengthPercentage(LengthPercentage::Length(100.0, LengthUnit::Px)),
         );
         let w_el = atomic_replaced("img", slot, &Arc::new(w_only), 200.0, 100.0);

@@ -979,7 +979,7 @@ mod tests {
     fn style(entries: &[(&str, PropertyValue)]) -> ComputedStyle {
         let mut style = ComputedStyle::default();
         for (name, value) in entries {
-            style.properties.insert((*name).to_owned(), value.clone());
+            style.properties.insert(*name, value.clone());
         }
         style
     }

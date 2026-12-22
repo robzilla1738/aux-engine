@@ -37,8 +37,9 @@ pub use anchor::{
 pub use bloom::StyleBloom;
 pub use cascade::{CascadeOrigin, Importance, cascade_declarations, expand_shorthands};
 pub use computed::{
-    ComputedStyle, CustomProperties, CustomPropertyLookup, PropertyMap, PropertyValue,
-    is_inherited_property, style_query_matches, substitute_var,
+    ComputedStyle, CssomColorTokens, CustomProperties, CustomPropertyLookup, PropertyIdSet,
+    PropertyMap, PropertyValue, StyleGroup, StyleGroupKind, is_inherited_id, is_inherited_property,
+    property_id, style_query_matches, substitute_var,
 };
 pub use container::{
     ContainerBox, ContainerCapabilities, ElementQueryContainers, QueryContainerProvider,

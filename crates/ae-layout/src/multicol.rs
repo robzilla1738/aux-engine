@@ -345,10 +345,7 @@ fn synthetic<'b>(
 
 fn hidden_style() -> ComputedStyle {
     let mut properties = ae_style::PropertyMap::default();
-    properties.insert(
-        "display".to_owned(),
-        PropertyValue::Keyword("none".to_owned()),
-    );
+    properties.insert("display", PropertyValue::Keyword("none".to_owned()));
     ComputedStyle {
         properties,
         had_invalid_var: false,

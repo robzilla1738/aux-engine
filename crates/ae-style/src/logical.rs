@@ -814,22 +814,20 @@ mod tests {
     fn flow_is_read_from_computed_style() {
         let mut style = ComputedStyle::default();
         assert_eq!(Flow::from_style(&style), Flow::horizontal_tb());
-        style.properties.insert(
-            "writing-mode".to_owned(),
-            value("writing-mode", "vertical-rl"),
-        );
         style
             .properties
-            .insert("direction".to_owned(), value("direction", "rtl"));
+            .insert("writing-mode", value("writing-mode", "vertical-rl"));
+        style
+            .properties
+            .insert("direction", value("direction", "rtl"));
         assert_eq!(
             Flow::from_style(&style),
             Flow::new(WritingMode::VerticalRl, Direction::Rtl)
         );
         // Unrecognised keywords fall back to the initial flow.
-        style.properties.insert(
-            "writing-mode".to_owned(),
-            PropertyValue::Keyword("bogus".to_owned()),
-        );
+        style
+            .properties
+            .insert("writing-mode", PropertyValue::Keyword("bogus".to_owned()));
         assert_eq!(
             Flow::from_style(&style),
             Flow::new(WritingMode::HorizontalTb, Direction::Rtl)

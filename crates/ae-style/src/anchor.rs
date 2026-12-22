@@ -1453,9 +1453,7 @@ mod tests {
     fn style_of(properties: &[(&str, PropertyValue)]) -> ComputedStyle {
         let mut style = ComputedStyle::default();
         for (property, value) in properties {
-            style
-                .properties
-                .insert((*property).to_owned(), value.clone());
+            style.properties.insert(*property, value.clone());
         }
         style
     }
@@ -2229,10 +2227,9 @@ mod tests {
 
         // `normal` with a non-none `position-area` behaves as `auto`.
         let mut with_area = normal.clone();
-        with_area.properties.insert(
-            "position-area".to_owned(),
-            PropertyValue::Keyword("top".to_owned()),
-        );
+        with_area
+            .properties
+            .insert("position-area", PropertyValue::Keyword("top".to_owned()));
         let query =
             AnchorQuery::new(&query_el, &with_area, ctx()).with_implicit_anchor(&anchor_el, anchor);
         assert_eq!(resolver.default_anchor(&query), Some((&anchor_el, anchor)));
@@ -2243,10 +2240,8 @@ mod tests {
 
         // Explicit `none` never yields a default anchor.
         let mut none = with_area.clone();
-        none.properties.insert(
-            "position-anchor".to_owned(),
-            PropertyValue::Keyword("none".to_owned()),
-        );
+        none.properties
+            .insert("position-anchor", PropertyValue::Keyword("none".to_owned()));
         let query =
             AnchorQuery::new(&query_el, &none, ctx()).with_implicit_anchor(&anchor_el, anchor);
         assert_eq!(resolver.default_anchor(&query), None);

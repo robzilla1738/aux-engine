@@ -31,6 +31,12 @@ pub const FRAME_CONTINUATION: u8 = 0x9;
 pub const FRAME_PRIORITY_UPDATE: u8 = 0x10;
 pub const DEFAULT_INITIAL_WINDOW_SIZE: i32 = 65_535;
 pub const MAX_FRAME_SIZE_DEFAULT: u32 = 16_384;
+/// Initial stream receive window used by tuned clients (6 MiB, matching RFC 9113 high-BDP guidance).
+pub const CLIENT_INITIAL_STREAM_WINDOW: i32 = 6 * 1024 * 1024;
+/// Initial connection receive window used by tuned clients (15 MiB).
+pub const CLIENT_INITIAL_CONN_WINDOW: i32 = 15 * 1024 * 1024;
+/// Upper bound for dynamic receive-window growth (32 MiB).
+const MAX_AUTO_WINDOW_SIZE: i32 = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum H2Error {
@@ -150,6 +156,7 @@ impl H2Frame {
 #[derive(Debug, Clone)]
 pub struct H2FrameDecoder {
     buffer: Vec<u8>,
+    cursor: usize,
     max_frame_size: usize,
 }
 impl H2FrameDecoder {
@@ -157,6 +164,7 @@ impl H2FrameDecoder {
     pub const fn new(max_frame_size: usize) -> Self {
         Self {
             buffer: Vec::new(),
+            cursor: 0,
             max_frame_size,
         }
     }
@@ -166,10 +174,14 @@ impl H2FrameDecoder {
         self.buffer.extend_from_slice(input);
         let mut frames = Vec::new();
         loop {
-            if self.buffer.len() < 9 {
+            let remaining = self.buffer.len().saturating_sub(self.cursor);
+            if remaining < 9 {
                 break;
             }
-            let len_bytes = self.buffer.get(..3).ok_or(H2Error::Truncated)?;
+            let len_bytes = self
+                .buffer
+                .get(self.cursor..self.cursor + 3)
+                .ok_or(H2Error::Truncated)?;
             let len = (usize::from(len_bytes[0]) << 16)
                 | (usize::from(len_bytes[1]) << 8)
                 | usize::from(len_bytes[2]);
@@ -177,22 +189,44 @@ impl H2FrameDecoder {
                 return Err(H2Error::FrameTooLarge);
             }
             let total = len.saturating_add(9);
-            if self.buffer.len() < total {
+            if remaining < total {
                 break;
             }
-            let frame_type = self.buffer.get(3).copied().ok_or(H2Error::Truncated)?;
-            let flags = self.buffer.get(4).copied().ok_or(H2Error::Truncated)?;
+            let base = self.cursor;
+            let frame_type = self
+                .buffer
+                .get(base + 3)
+                .copied()
+                .ok_or(H2Error::Truncated)?;
+            let flags = self
+                .buffer
+                .get(base + 4)
+                .copied()
+                .ok_or(H2Error::Truncated)?;
             let stream_raw = u32::from_be_bytes([
-                self.buffer.get(5).copied().unwrap_or_default(),
-                self.buffer.get(6).copied().unwrap_or_default(),
-                self.buffer.get(7).copied().unwrap_or_default(),
-                self.buffer.get(8).copied().unwrap_or_default(),
+                self.buffer.get(base + 5).copied().unwrap_or_default(),
+                self.buffer.get(base + 6).copied().unwrap_or_default(),
+                self.buffer.get(base + 7).copied().unwrap_or_default(),
+                self.buffer.get(base + 8).copied().unwrap_or_default(),
             ]);
-            let payload: Vec<u8> = self.buffer.drain(9..total).collect();
-            drop(self.buffer.drain(..9));
+            let payload_end = base.saturating_add(total);
+            let payload = self
+                .buffer
+                .get(base + 9..payload_end)
+                .ok_or(H2Error::Truncated)?
+                .to_vec();
+            self.cursor = payload_end;
             let frame = H2Frame::new(frame_type, flags, stream_raw & 0x7FFF_FFFF, payload)?;
             frame.validate(self.max_frame_size)?;
             frames.push(frame);
+        }
+        if self.cursor > 0 {
+            if self.cursor >= self.buffer.len() {
+                self.buffer.clear();
+            } else {
+                drop(self.buffer.drain(..self.cursor));
+            }
+            self.cursor = 0;
         }
         if self.buffer.len() > self.max_frame_size.saturating_add(9) {
             return Err(H2Error::FrameTooLarge);
@@ -220,6 +254,8 @@ pub enum StreamState {
 struct StreamInfo {
     state: StreamState,
     local_window: i32,
+    local_window_target: i32,
+    local_consumed_since_growth: u64,
     remote_window: i32,
     /// Whether non-informational initial headers have been received from the peer.
     /// Any subsequent HEADERS frame on this stream must be trailers (RFC 9113 §8.1).
@@ -231,6 +267,8 @@ impl StreamInfo {
         Self {
             state: StreamState::Idle,
             local_window: local_initial,
+            local_window_target: local_initial,
+            local_consumed_since_growth: 0,
             remote_window: remote_initial,
             received_final_headers: false,
         }
@@ -385,6 +423,10 @@ pub struct H2Connection {
     preface_consumed: usize,
     pending_table_update: Vec<u8>,
     connection_local_window: i32,
+    connection_local_window_target: i32,
+    connection_consumed_since_growth: u64,
+    local_initial_window: i32,
+    auto_grow_receive_window: bool,
     connection_remote_window: i32,
     /// Peer's SETTINGS_INITIAL_WINDOW_SIZE for our sending direction.
     peer_initial_window: i32,
@@ -394,6 +436,31 @@ pub struct H2Connection {
 impl H2Connection {
     #[must_use]
     pub fn new(role: H2Role) -> Self {
+        Self::new_with_local_windows(
+            role,
+            DEFAULT_INITIAL_WINDOW_SIZE,
+            DEFAULT_INITIAL_WINDOW_SIZE,
+        )
+    }
+
+    /// Creates a client connection that advertises larger initial receive windows
+    /// in its first flight (zero extra RTTs) and grows them dynamically up to
+    /// `MAX_AUTO_WINDOW_SIZE` as data is consumed.
+    ///
+    /// Spec: RFC 9113 §6.5.2, §6.9.1.
+    #[must_use]
+    pub fn with_client_windows(initial_stream_window: i32, initial_conn_window: i32) -> Self {
+        let stream_win =
+            initial_stream_window.clamp(DEFAULT_INITIAL_WINDOW_SIZE, MAX_AUTO_WINDOW_SIZE);
+        let conn_win = initial_conn_window.clamp(stream_win, MAX_AUTO_WINDOW_SIZE);
+        Self::new_with_local_windows(H2Role::Client, stream_win, conn_win)
+    }
+
+    fn new_with_local_windows(
+        role: H2Role,
+        initial_stream_window: i32,
+        initial_conn_window: i32,
+    ) -> Self {
         let mut output = VecDeque::new();
         if role == H2Role::Client {
             output.extend(CLIENT_PREFACE);
@@ -410,11 +477,17 @@ impl H2Connection {
             peer_settings_received: false,
             preface_consumed: 0,
             pending_table_update: Vec::new(),
-            connection_local_window: DEFAULT_INITIAL_WINDOW_SIZE,
+            connection_local_window: initial_conn_window,
+            connection_local_window_target: initial_conn_window,
+            connection_consumed_since_growth: 0,
+            local_initial_window: initial_stream_window,
+            auto_grow_receive_window: role == H2Role::Client,
             connection_remote_window: DEFAULT_INITIAL_WINDOW_SIZE,
             peer_initial_window: DEFAULT_INITIAL_WINDOW_SIZE,
             max_remote_frame_size: MAX_FRAME_SIZE_DEFAULT as usize,
         };
+        let advertised_stream =
+            u32::try_from(initial_stream_window).unwrap_or(DEFAULT_INITIAL_WINDOW_SIZE as u32);
         // Spec: RFC 9113 §6.5.2 — clients that do not process PUSH_PROMISE
         // advertise SETTINGS_ENABLE_PUSH (0x2) = 0 in their initial SETTINGS.
         if role == H2Role::Client {
@@ -422,18 +495,37 @@ impl H2Connection {
                 (0x1, 4096),
                 (0x2, 0),
                 (0x3, 128),
-                (0x4, 65_535),
+                (0x4, advertised_stream),
                 (0x6, MAX_FRAME_SIZE_DEFAULT),
             ]);
+            if let Some(conn_delta) = initial_conn_window
+                .checked_sub(DEFAULT_INITIAL_WINDOW_SIZE)
+                .filter(|&d| d > 0)
+                && let Ok(inc) = u32::try_from(conn_delta)
+            {
+                connection.queue_frame(FRAME_WINDOW_UPDATE, 0, 0, inc.to_be_bytes().to_vec());
+            }
         } else {
             connection.send_settings(&[
                 (0x1, 4096),
                 (0x3, 128),
-                (0x4, 65_535),
+                (0x4, advertised_stream),
                 (0x6, MAX_FRAME_SIZE_DEFAULT),
             ]);
         }
         connection
+    }
+
+    /// Current connection receive-window target in bytes.
+    #[must_use]
+    pub const fn local_connection_window_target(&self) -> i32 {
+        self.connection_local_window_target
+    }
+
+    /// Current receive-window target for `stream_id` in bytes, if open.
+    #[must_use]
+    pub fn local_stream_window_target(&self, stream_id: u32) -> Option<i32> {
+        self.streams.get(&stream_id).map(|s| s.local_window_target)
     }
 
     #[must_use]
@@ -500,10 +592,12 @@ impl H2Connection {
                 self.queue_frame(FRAME_CONTINUATION, end_headers, stream_id, chunk.to_vec());
             }
         }
+        let local_initial = self.local_initial_window;
         let remote_initial = self.peer_initial_window;
-        let stream = self.streams.entry(stream_id).or_insert_with(|| {
-            StreamInfo::new_with_remote(DEFAULT_INITIAL_WINDOW_SIZE, remote_initial)
-        });
+        let stream = self
+            .streams
+            .entry(stream_id)
+            .or_insert_with(|| StreamInfo::new_with_remote(local_initial, remote_initial));
         stream.state = match (stream.state, end_stream) {
             (StreamState::Idle | StreamState::Open, true) => StreamState::HalfClosedLocal,
             (StreamState::Idle | StreamState::Open, false) => StreamState::Open,
@@ -579,6 +673,47 @@ impl H2Connection {
             }
         }
         Ok(())
+    }
+
+    /// Sends as many bytes of `data` as currently fit in the peer's stream and
+    /// connection flow-control windows (RFC 9113 §6.9), returning the byte count
+    /// queued. Sets `END_STREAM` only when `end_stream_if_complete` is true and
+    /// the entire slice was sent (including an empty slice).
+    ///
+    /// # Errors
+    /// Returns [`H2Error::UnknownStream`] or [`H2Error::StreamClosed`] if the
+    /// stream cannot carry outbound data.
+    pub fn send_data_partial(
+        &mut self,
+        stream_id: u32,
+        data: &[u8],
+        end_stream_if_complete: bool,
+    ) -> Result<usize, H2Error> {
+        let stream = self.streams.get(&stream_id).ok_or(H2Error::UnknownStream)?;
+        if matches!(
+            stream.state,
+            StreamState::Closed | StreamState::HalfClosedLocal
+        ) {
+            return Err(H2Error::StreamClosed);
+        }
+        if data.is_empty() {
+            if end_stream_if_complete {
+                self.send_data(stream_id, &[], true)?;
+            }
+            return Ok(0);
+        }
+        let available = stream
+            .remote_window
+            .min(self.connection_remote_window)
+            .max(0);
+        let avail_usize = usize::try_from(available).unwrap_or(0);
+        if avail_usize == 0 {
+            return Ok(0);
+        }
+        let send_len = data.len().min(avail_usize);
+        let is_end = end_stream_if_complete && send_len == data.len();
+        self.send_data(stream_id, &data[..send_len], is_end)?;
+        Ok(send_len)
     }
 
     /// Sends a PRIORITY_UPDATE frame. RFC 9218 §7.2: the Prioritized Element ID
@@ -924,10 +1059,12 @@ impl H2Connection {
         let is_informational = !trailers
             && self.receive_header_kind() == HeaderKind::Response
             && field_value(&fields, b":status").is_some_and(|s| s.first() == Some(&b'1'));
+        let local_initial = self.local_initial_window;
         let remote_initial = self.peer_initial_window;
-        let stream = self.streams.entry(stream_id).or_insert_with(|| {
-            StreamInfo::new_with_remote(DEFAULT_INITIAL_WINDOW_SIZE, remote_initial)
-        });
+        let stream = self
+            .streams
+            .entry(stream_id)
+            .or_insert_with(|| StreamInfo::new_with_remote(local_initial, remote_initial));
         if !trailers && !is_informational {
             stream.received_final_headers = true;
         }
@@ -1019,8 +1156,36 @@ impl H2Connection {
             return Err(H2Error::InvalidWindowIncrement);
         }
         let increment = i32::try_from(byte_count).map_err(|_| H2Error::FlowControlViolation)?;
-        self.connection_local_window = self.connection_local_window.saturating_add(increment);
-        self.queue_frame(FRAME_WINDOW_UPDATE, 0, 0, byte_count.to_be_bytes().to_vec());
+        let mut conn_growth = 0i32;
+        if self.auto_grow_receive_window {
+            self.connection_consumed_since_growth = self
+                .connection_consumed_since_growth
+                .saturating_add(u64::from(byte_count));
+            let target = u64::try_from(self.connection_local_window_target.max(1)).unwrap_or(1);
+            if self.connection_local_window_target < MAX_AUTO_WINDOW_SIZE
+                && self.connection_consumed_since_growth >= target
+            {
+                let headroom = MAX_AUTO_WINDOW_SIZE - self.connection_local_window_target;
+                let max_inc = i32::MAX
+                    .saturating_sub(self.connection_local_window.saturating_add(increment))
+                    .max(0);
+                conn_growth = self
+                    .connection_local_window_target
+                    .min(headroom)
+                    .min(max_inc);
+                self.connection_local_window_target = self
+                    .connection_local_window_target
+                    .saturating_add(conn_growth);
+                self.connection_consumed_since_growth = 0;
+            }
+        }
+        let conn_update = increment.saturating_add(conn_growth);
+        self.connection_local_window = self.connection_local_window.saturating_add(conn_update);
+        if let Ok(wire_inc) = u32::try_from(conn_update)
+            && wire_inc > 0
+        {
+            self.queue_frame(FRAME_WINDOW_UPDATE, 0, 0, wire_inc.to_be_bytes().to_vec());
+        }
         // RFC 9113 §5.1 / §6.9: only emit a stream-level WINDOW_UPDATE while
         // the stream can still receive DATA; sending it after END_STREAM on a
         // closed stream causes strict peers to tear down the connection.
@@ -1030,13 +1195,37 @@ impl H2Connection {
                 StreamState::Closed | StreamState::HalfClosedRemote
             )
         {
-            stream.local_window = stream.local_window.saturating_add(increment);
-            self.queue_frame(
-                FRAME_WINDOW_UPDATE,
-                0,
-                stream_id,
-                byte_count.to_be_bytes().to_vec(),
-            );
+            let mut stream_growth = 0i32;
+            if self.auto_grow_receive_window {
+                stream.local_consumed_since_growth = stream
+                    .local_consumed_since_growth
+                    .saturating_add(u64::from(byte_count));
+                let target = u64::try_from(stream.local_window_target.max(1)).unwrap_or(1);
+                if stream.local_window_target < MAX_AUTO_WINDOW_SIZE
+                    && stream.local_consumed_since_growth >= target
+                {
+                    let headroom = MAX_AUTO_WINDOW_SIZE - stream.local_window_target;
+                    let max_inc = i32::MAX
+                        .saturating_sub(stream.local_window.saturating_add(increment))
+                        .max(0);
+                    stream_growth = stream.local_window_target.min(headroom).min(max_inc);
+                    stream.local_window_target =
+                        stream.local_window_target.saturating_add(stream_growth);
+                    stream.local_consumed_since_growth = 0;
+                }
+            }
+            let stream_update = increment.saturating_add(stream_growth);
+            stream.local_window = stream.local_window.saturating_add(stream_update);
+            if let Ok(wire_inc) = u32::try_from(stream_update)
+                && wire_inc > 0
+            {
+                self.queue_frame(
+                    FRAME_WINDOW_UPDATE,
+                    0,
+                    stream_id,
+                    wire_inc.to_be_bytes().to_vec(),
+                );
+            }
         }
         Ok(())
     }
@@ -2213,6 +2402,53 @@ mod tests {
         // Non-empty DATA must fail; empty END_STREAM is permitted (RFC 9113 §6.9.1).
         assert!(client.send_data(sid, b"x", false).is_err());
         client.send_data(sid, b"", true)?;
+        Ok(())
+    }
+
+    #[test]
+    fn receive_window_grows_dynamically_with_consumption() -> Result<(), H2Error> {
+        let mut client = H2Connection::new(H2Role::Client);
+        drop(client.take_output());
+        let sid = client.start_stream(
+            request_headers("GET", "https", "example.com", "/stream", None),
+            true,
+        )?;
+        drop(client.take_output());
+
+        let mut enc = HpackEncoder::new(4096);
+        let mut wire = H2Frame::new(FRAME_SETTINGS, 0, 0, Vec::new())?.serialize();
+        let resp = vec![HpackField::new(b":status".to_vec(), b"200".to_vec())];
+        wire.extend(H2Frame::new(FRAME_HEADERS, 0x4, sid, enc.encode(&resp))?.serialize());
+        drop(client.receive(&wire)?);
+        drop(client.take_output());
+
+        let initial_conn_window = client.connection_local_window;
+        let initial_stream_window = client.streams.get(&sid).map_or(0, |s| s.local_window);
+        // Feed and consume multiple full 16 KiB frames; dynamic window auto-tuning
+        // must grow the receive windows above the initial 65,535-byte default
+        // while never restoring credit before `release_incoming_data`.
+        for _ in 0..8 {
+            let data = H2Frame::new(FRAME_DATA, 0, sid, vec![b'z'; 16_384])?;
+            let before = client.connection_local_window;
+            drop(client.receive(&data.serialize())?);
+            assert_eq!(
+                client.connection_local_window,
+                before - 16_384,
+                "credit must not return before release_incoming_data"
+            );
+            client.release_incoming_data(sid, 16_384)?;
+            drop(client.take_output());
+        }
+        let grown_stream_window = client.streams.get(&sid).map_or(0, |s| s.local_window);
+        assert!(
+            client.connection_local_window > initial_conn_window,
+            "expected connection receive window to grow above {initial_conn_window}, got {}",
+            client.connection_local_window
+        );
+        assert!(
+            grown_stream_window > initial_stream_window,
+            "expected stream receive window to grow above {initial_stream_window}, got {grown_stream_window}"
+        );
         Ok(())
     }
 }

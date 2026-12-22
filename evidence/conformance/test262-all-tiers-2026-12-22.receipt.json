@@ -1,0 +1,78 @@
+{
+  "aa": null,
+  "argv": [
+    "tools/conformance/test262_all_tiers.py",
+    "--tests-root",
+    ".corpora/test262/test",
+    "--harness",
+    ".corpora/test262/harness",
+    "--runner",
+    "target/release/test262_runner",
+    "--out",
+    "/tmp/truth-03/out/test262-all-tiers.json",
+    "--meta-out",
+    "/tmp/truth-03/out/test262-all-tiers.meta.json",
+    "--state-dir",
+    "/tmp/truth-03/t262-state",
+    "--jobs",
+    "2",
+    "--max-rss-mib",
+    "1536",
+    "--resume"
+  ],
+  "binarySha256": "8d0e4f48b5de485a042e2cca949d86becbd8ed3d0cc99669130912fc7e5e5b3b",
+  "buildProfile": "release",
+  "corpus": {
+    "digest": "60957e9851d09c8b89a822e4072fa32fbb442cfb59d7074b49472a2c16c61a5f",
+    "name": "test262",
+    "patchDigest": null,
+    "revision": "380d42b73e4b386bdd4364655ca130b03c3ba735"
+  },
+  "counts": {
+    "crash": 0,
+    "error": 64,
+    "executed": 209344,
+    "fail": 90140,
+    "manual": 0,
+    "pass": 119140,
+    "skip": 0,
+    "timeout": 0,
+    "total": 209344,
+    "unrun": 0
+  },
+  "design": null,
+  "dirty": false,
+  "endedAt": "2026-12-22T18:19:42Z",
+  "engineSha": "ab94a3b3c0867a582355c28c18458b668a7e9511",
+  "estimate": null,
+  "gate": "test262/full/all-tiers",
+  "host": {
+    "cpu": "AMD EPYC",
+    "governor": null,
+    "gpu": null,
+    "kernel": "7.0.0-44-generic",
+    "os": "linux",
+    "ramBytes": 16764207104,
+    "virtualized": true
+  },
+  "processModel": "subprocess-sharded",
+  "rawSamples": {
+    "path": "test262-all-tiers-2026-12-22.json.gz",
+    "sha256": "f48d3998bbcd08295b03b9567b5b411536f954d62aad155f47b2663ed0aa9a6e"
+  },
+  "reference": null,
+  "runId": "2026-12-22T18:16:46Z-ab94a3b3",
+  "rustc": "rustc 1.99.0 (b940084d7 2026-09-28)",
+  "rustflags": null,
+  "schema": "aux-engine/receipt/2",
+  "selection": {
+    "expression": "full-corpus",
+    "inventoryCount": 209344,
+    "kind": "full"
+  },
+  "startedAt": "2026-12-22T18:16:46Z",
+  "timeoutMs": null,
+  "tolerance": null,
+  "toolSha": "ab94a3b3c0867a582355c28c18458b668a7e9511",
+  "treeHash": "2d709c4840144600d4009b56cda19c4c462d6fde"
+}

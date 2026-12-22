@@ -263,6 +263,7 @@ jobs:
           ./target/release/ae-specgen --emit target/specgen-run1
           ./target/release/ae-specgen --emit target/specgen-run2
           diff -r target/specgen-run1 target/specgen-run2
+          ./target/release/ae-specgen --webref "${AUX_CORPORA_DIR:-.corpora}/webref/ed/idl" --check-bindings crates/ae-js-vm/src/bindings
 
       - name: Upload oracle & provisioning evidence
         if: always()

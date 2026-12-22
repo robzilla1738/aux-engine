@@ -10,7 +10,7 @@ pub(crate) fn call<'gc>(
     construct: bool,
     direct_eval_syntax: bool,
 ) -> Result<Val<'gc>, Fail<'gc>> {
-    if let Some(required) = webidl_required_args(id)
+    if let Some(required) = crate::bindings::webidl_required_args(id)
         && args.len() < required
     {
         let plural = if required == 1 { "" } else { "s" };
@@ -1483,6 +1483,12 @@ pub(crate) fn call<'gc>(
         N_DOM_SELECTION_REMOVE_ALL_RANGES => vm.dom_selection_remove_all_ranges(this),
         N_DOM_SELECTION_COLLAPSE => vm.dom_selection_collapse(this, arg(0), arg(1), args.len()),
         N_DOM_SELECTION_EXTEND => vm.dom_selection_extend(this, arg(0), arg(1), args.len()),
+        N_DOM_SELECTION_CONTAINS_NODE => {
+            vm.dom_selection_contains_node(this, arg(0), arg(1), args.len())
+        }
+        N_DOM_SELECTION_SET_BASE_AND_EXTENT => vm.dom_selection_set_base_and_extent(this, args),
+        N_DOM_SELECTION_MODIFY => vm.dom_selection_modify(this, arg(0), arg(1), arg(2)),
+        N_DOM_SELECTION_GET_COMPOSED_RANGES => vm.dom_selection_get_composed_ranges(this),
         N_DOM_SELECTION_COLLAPSE_TO_START => vm.dom_selection_collapse_to(this, true),
         N_DOM_SELECTION_COLLAPSE_TO_END => vm.dom_selection_collapse_to(this, false),
         N_DOM_SELECTION_SELECT_ALL_CHILDREN => {

@@ -661,6 +661,59 @@ fn member_shape<'a>(
                 },
             )
         }
+        IdlInterfaceMember::AsyncIterable {
+            key_type,
+            value_type,
+            ext_attrs,
+            ..
+        } => {
+            let context = format!("{interface_name}.async_iterable");
+            (
+                "async_iterable".to_owned(),
+                ext_attrs,
+                false,
+                MemberKind::Iterable {
+                    key: key_type
+                        .as_deref()
+                        .map(|key| typed(&context, key, names))
+                        .transpose()?,
+                    value: typed(&context, value_type, names)?,
+                },
+            )
+        }
+        IdlInterfaceMember::Maplike {
+            key_type,
+            value_type,
+            ext_attrs,
+            ..
+        } => {
+            let context = format!("{interface_name}.maplike");
+            (
+                "maplike".to_owned(),
+                ext_attrs,
+                false,
+                MemberKind::Iterable {
+                    key: Some(typed(&context, key_type, names)?),
+                    value: typed(&context, value_type, names)?,
+                },
+            )
+        }
+        IdlInterfaceMember::Setlike {
+            value_type,
+            ext_attrs,
+            ..
+        } => {
+            let context = format!("{interface_name}.setlike");
+            (
+                "setlike".to_owned(),
+                ext_attrs,
+                false,
+                MemberKind::Iterable {
+                    key: None,
+                    value: typed(&context, value_type, names)?,
+                },
+            )
+        }
     })
 }
 

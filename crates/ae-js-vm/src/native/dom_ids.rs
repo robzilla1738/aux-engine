@@ -622,6 +622,18 @@ pub(crate) const N_DOM_MESSAGE_DATA: u32 = 5003;
 
 /// `Selection.extend(node, offset)` (Selection API §5.2).
 pub(crate) const N_DOM_SELECTION_EXTEND: u32 = 5004;
+
+/// `Selection.containsNode(node, allowPartialContainment)` (Selection API §5.2).
+pub(crate) const N_DOM_SELECTION_CONTAINS_NODE: u32 = 5005;
+
+/// `Selection.setBaseAndExtent(anchorNode, anchorOffset, focusNode, focusOffset)` (Selection API §5.2).
+pub(crate) const N_DOM_SELECTION_SET_BASE_AND_EXTENT: u32 = 5006;
+
+/// `Selection.modify(alter, direction, granularity)` (Selection API §5.2).
+pub(crate) const N_DOM_SELECTION_MODIFY: u32 = 5007;
+
+/// `Selection.getComposedRanges(options)` (Selection API §5.2).
+pub(crate) const N_DOM_SELECTION_GET_COMPOSED_RANGES: u32 = 5008;
 pub(crate) const N_DOM_PI_TARGET: u32 = 3951;
 pub(crate) const N_DOM_SET_HTML_UNSAFE: u32 = 3952;
 pub(crate) const N_DOM_PARSE_HTML_UNSAFE: u32 = 3953;

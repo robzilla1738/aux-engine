@@ -13,6 +13,8 @@ use std::fmt;
 pub struct IdlDocument {
     /// Interfaces indexed by name (merged with any `partial interface` definitions).
     pub interfaces: BTreeMap<String, IdlInterface>,
+    /// Namespaces indexed by name (merged with any `partial namespace` definitions).
+    pub namespaces: BTreeMap<String, IdlInterface>,
     /// Interface mixins indexed by name.
     pub mixins: BTreeMap<String, IdlInterfaceMixin>,
     /// Dictionaries indexed by name.
@@ -38,6 +40,8 @@ pub struct IdlInterface {
     pub inherits: Option<String>,
     /// Whether this declaration was introduced with `partial`.
     pub is_partial: bool,
+    /// Whether this declaration is a `callback interface`.
+    pub is_callback_interface: bool,
     /// Extended attributes attached to the interface declaration.
     pub ext_attrs: Vec<ExtendedAttribute>,
     /// Members declared on the interface.
@@ -204,6 +208,37 @@ pub enum IdlInterfaceMember {
         /// Extended attributes on the iterable declaration.
         ext_attrs: Vec<ExtendedAttribute>,
     },
+    /// `async_iterable<...>;` or `async iterable<...>;`
+    AsyncIterable {
+        /// Optional key type for pair async iterables.
+        key_type: Option<String>,
+        /// Value type.
+        value_type: String,
+        /// Optional iterator factory arguments.
+        arguments: Vec<IdlArgument>,
+        /// Extended attributes on the declaration.
+        ext_attrs: Vec<ExtendedAttribute>,
+    },
+    /// `[readonly] maplike<KeyType, ValueType>;`
+    Maplike {
+        /// Key type.
+        key_type: String,
+        /// Value type.
+        value_type: String,
+        /// Whether marked `readonly`.
+        readonly: bool,
+        /// Extended attributes on the declaration.
+        ext_attrs: Vec<ExtendedAttribute>,
+    },
+    /// `[readonly] setlike<ValueType>;`
+    Setlike {
+        /// Value type.
+        value_type: String,
+        /// Whether marked `readonly`.
+        readonly: bool,
+        /// Extended attributes on the declaration.
+        ext_attrs: Vec<ExtendedAttribute>,
+    },
     /// `constructor(<args>);`
     Constructor {
         /// Constructor arguments.
@@ -250,6 +285,22 @@ pub enum ExtendedAttribute {
         name: String,
         /// Assigned list of identifiers.
         values: Vec<String>,
+    },
+    /// Argument list such as `[Constructor(optional DOMString type)]`.
+    ArgList {
+        /// Extended attribute name.
+        name: String,
+        /// Arguments inside parentheses.
+        arguments: Vec<IdlArgument>,
+    },
+    /// Named argument list such as `[LegacyFactoryFunction=Option(optional DOMString text)]`.
+    NamedArgList {
+        /// Extended attribute name.
+        name: String,
+        /// Assigned identifier (for example `"Option"`).
+        value: String,
+        /// Arguments inside parentheses.
+        arguments: Vec<IdlArgument>,
     },
 }
 
@@ -426,6 +477,19 @@ fn tokenize(source: &str) -> Result<Vec<Token>, WebIdlError> {
             idx = skip_block_comment(bytes, idx, &mut line)?;
             continue;
         }
+        if b == b'\'' {
+            let start = idx + 1;
+            idx += 1;
+            while idx < bytes.len() && bytes[idx] != b'\'' {
+                idx += 1;
+            }
+            idx += 1;
+            tokens.push(Token {
+                kind: TokenKind::StringLit(source[start..idx.saturating_sub(1)].to_owned()),
+                line,
+            });
+            continue;
+        }
         if b == b'"' {
             let (lit, next_idx) = lex_string(source, idx, line)?;
             tokens.push(Token {
@@ -504,6 +568,7 @@ const fn is_single_symbol(b: u8) -> bool {
             | b'?'
             | b'*'
             | b'.'
+            | b'-'
     )
 }
 
@@ -512,24 +577,28 @@ fn lex_string(source: &str, start: usize, line: usize) -> Result<(String, usize)
     let mut idx = start + 1;
     let mut out = String::new();
     while idx < bytes.len() {
-        let b = bytes[idx];
-        if b == b'"' {
+        let ch = source[idx..]
+            .chars()
+            .next()
+            .ok_or_else(|| WebIdlError::new(line, "unterminated string literal"))?;
+        if ch == '"' {
             return Ok((out, idx + 1));
         }
-        if b == b'\n' {
+        if ch == '\n' {
             return Err(WebIdlError::new(line, "unterminated string literal"));
         }
-        if b == b'\\' {
+        if ch == '\\' {
             idx += 1;
-            let Some(&escaped) = bytes.get(idx) else {
-                return Err(WebIdlError::new(line, "unterminated escape in string"));
-            };
-            out.push(char::from(escaped));
-            idx += 1;
+            let escaped = source[idx..]
+                .chars()
+                .next()
+                .ok_or_else(|| WebIdlError::new(line, "unterminated escape in string"))?;
+            out.push(escaped);
+            idx += escaped.len_utf8();
             continue;
         }
-        out.push(char::from(b));
-        idx += 1;
+        out.push(ch);
+        idx += ch.len_utf8();
     }
     Err(WebIdlError::new(line, "unterminated string literal"))
 }
@@ -621,23 +690,37 @@ impl Parser {
                 if self.eat_keyword("mixin") {
                     let mixin = self.parse_mixin(is_partial, ext_attrs)?;
                     if let Some(existing) = doc.mixins.get_mut(&mixin.name) {
+                        if existing.is_partial && !mixin.is_partial {
+                            existing.is_partial = false;
+                            let mut merged_ext = mixin.ext_attrs;
+                            merged_ext.extend(existing.ext_attrs.drain(..));
+                            existing.ext_attrs = merged_ext;
+                        } else {
+                            existing.ext_attrs.extend(mixin.ext_attrs);
+                        }
                         existing.members.extend(mixin.members);
-                        existing.ext_attrs.extend(mixin.ext_attrs);
                     } else {
                         doc.mixins.insert(mixin.name.clone(), mixin);
                     }
                 } else {
-                    let iface = self.parse_interface(is_partial, ext_attrs)?;
-                    if let Some(existing) = doc.interfaces.get_mut(&iface.name) {
-                        existing.members.extend(iface.members);
-                        existing.ext_attrs.extend(iface.ext_attrs);
-                    } else {
-                        doc.interfaces.insert(iface.name.clone(), iface);
-                    }
+                    let iface = self.parse_interface(is_partial, false, ext_attrs)?;
+                    merge_interface(&mut doc.interfaces, iface);
                 }
+            } else if self.eat_keyword("namespace") {
+                let ns = self.parse_interface(is_partial, false, ext_attrs)?;
+                merge_interface(&mut doc.namespaces, ns);
             } else if self.eat_keyword("dictionary") {
                 let dict = self.parse_dictionary(is_partial, ext_attrs)?;
                 if let Some(existing) = doc.dictionaries.get_mut(&dict.name) {
+                    if existing.is_partial && !dict.is_partial {
+                        existing.is_partial = false;
+                        existing.inherits = dict.inherits;
+                        let mut merged_ext = dict.ext_attrs;
+                        merged_ext.extend(existing.ext_attrs.drain(..));
+                        existing.ext_attrs = merged_ext;
+                    } else {
+                        existing.ext_attrs.extend(dict.ext_attrs);
+                    }
                     existing.members.extend(dict.members);
                 } else {
                     doc.dictionaries.insert(dict.name.clone(), dict);
@@ -646,8 +729,13 @@ impl Parser {
                 let en = self.parse_enum(ext_attrs)?;
                 doc.enums.insert(en.name.clone(), en);
             } else if self.eat_keyword("callback") {
-                let callback = self.parse_callback(ext_attrs)?;
-                doc.callbacks.insert(callback.name.clone(), callback);
+                if self.eat_keyword("interface") {
+                    let iface = self.parse_interface(is_partial, true, ext_attrs)?;
+                    merge_interface(&mut doc.interfaces, iface);
+                } else {
+                    let callback = self.parse_callback(ext_attrs)?;
+                    doc.callbacks.insert(callback.name.clone(), callback);
+                }
             } else if self.eat_keyword("typedef") {
                 let typedef = self.parse_typedef(ext_attrs)?;
                 doc.typedefs.insert(typedef.name.clone(), typedef);
@@ -694,8 +782,20 @@ impl Parser {
                     attrs.push(ExtendedAttribute::IdentList { name, values });
                 } else {
                     let value = self.parse_ext_attr_value()?;
-                    attrs.push(ExtendedAttribute::Ident { name, value });
+                    if self.peek_symbol("(") {
+                        let arguments = self.parse_argument_list()?;
+                        attrs.push(ExtendedAttribute::NamedArgList {
+                            name,
+                            value,
+                            arguments,
+                        });
+                    } else {
+                        attrs.push(ExtendedAttribute::Ident { name, value });
+                    }
                 }
+            } else if self.peek_symbol("(") {
+                let arguments = self.parse_argument_list()?;
+                attrs.push(ExtendedAttribute::ArgList { name, arguments });
             } else {
                 attrs.push(ExtendedAttribute::NoArgs(name));
             }
@@ -707,11 +807,27 @@ impl Parser {
         Ok(attrs)
     }
 
+    fn peek_symbol(&self, expected: &str) -> bool {
+        matches!(self.peek(), Some(Token { kind: TokenKind::Symbol(s), .. }) if s == expected)
+    }
+
     fn parse_ext_attr_value(&mut self) -> Result<String, WebIdlError> {
         if self.eat_symbol("*") {
             return Ok("*".to_owned());
         }
-        self.expect_ident()
+        match self.peek().cloned() {
+            Some(Token {
+                kind: TokenKind::Ident(s) | TokenKind::Number(s) | TokenKind::StringLit(s),
+                ..
+            }) => {
+                self.pos += 1;
+                Ok(s)
+            }
+            _ => Err(WebIdlError::new(
+                self.current_line(),
+                "expected WebIDL extended attribute value",
+            )),
+        }
     }
 
     fn parse_callback(
@@ -748,6 +864,7 @@ impl Parser {
     fn parse_interface(
         &mut self,
         is_partial: bool,
+        is_callback_interface: bool,
         ext_attrs: Vec<ExtendedAttribute>,
     ) -> Result<IdlInterface, WebIdlError> {
         let name = self.expect_ident()?;
@@ -761,6 +878,7 @@ impl Parser {
             name,
             inherits,
             is_partial,
+            is_callback_interface,
             ext_attrs,
             members,
         })
@@ -796,6 +914,30 @@ impl Parser {
         &mut self,
         ext_attrs: Vec<ExtendedAttribute>,
     ) -> Result<IdlInterfaceMember, WebIdlError> {
+        if self.eat_keyword("async_iterable")
+            || (self.eat_keyword("async") && self.eat_keyword("iterable"))
+        {
+            self.expect_symbol("<")?;
+            let first = self.parse_type()?;
+            let (key_type, value_type) = if self.eat_symbol(",") {
+                (Some(first), self.parse_type()?)
+            } else {
+                (None, first)
+            };
+            self.expect_symbol(">")?;
+            let arguments = if self.peek_symbol("(") {
+                self.parse_argument_list()?
+            } else {
+                Vec::new()
+            };
+            self.expect_symbol(";")?;
+            return Ok(IdlInterfaceMember::AsyncIterable {
+                key_type,
+                value_type,
+                arguments,
+                ext_attrs,
+            });
+        }
         if self.eat_keyword("iterable") {
             self.expect_symbol("<")?;
             let first = self.parse_type()?;
@@ -834,17 +976,22 @@ impl Parser {
             });
         }
 
-        let special = if self.eat_keyword("getter") {
-            IdlOperationSpecial::Getter
-        } else if self.eat_keyword("setter") {
-            IdlOperationSpecial::Setter
-        } else if self.eat_keyword("deleter") {
-            IdlOperationSpecial::Deleter
-        } else if self.eat_keyword("stringifier") {
-            IdlOperationSpecial::Stringifier
-        } else {
-            IdlOperationSpecial::None
-        };
+        let mut special = IdlOperationSpecial::None;
+        loop {
+            if self.eat_keyword("getter") {
+                special = IdlOperationSpecial::Getter;
+            } else if self.eat_keyword("setter") {
+                special = IdlOperationSpecial::Setter;
+            } else if self.eat_keyword("deleter") {
+                special = IdlOperationSpecial::Deleter;
+            } else if self.eat_keyword("stringifier") {
+                special = IdlOperationSpecial::Stringifier;
+            } else if self.eat_keyword("creator") || self.eat_keyword("legacycaller") {
+                continue;
+            } else {
+                break;
+            }
+        }
         if special == IdlOperationSpecial::Stringifier && self.eat_symbol(";") {
             return Ok(IdlInterfaceMember::Operation {
                 name: String::new(),
@@ -858,6 +1005,32 @@ impl Parser {
         let is_static = self.eat_keyword("static");
         let readonly = self.eat_keyword("readonly");
         let _inherit = self.eat_keyword("inherit");
+
+        if self.eat_keyword("maplike") {
+            self.expect_symbol("<")?;
+            let key_type = self.parse_type()?;
+            self.expect_symbol(",")?;
+            let value_type = self.parse_type()?;
+            self.expect_symbol(">")?;
+            self.expect_symbol(";")?;
+            return Ok(IdlInterfaceMember::Maplike {
+                key_type,
+                value_type,
+                readonly,
+                ext_attrs,
+            });
+        }
+        if self.eat_keyword("setlike") {
+            self.expect_symbol("<")?;
+            let value_type = self.parse_type()?;
+            self.expect_symbol(">")?;
+            self.expect_symbol(";")?;
+            return Ok(IdlInterfaceMember::Setlike {
+                value_type,
+                readonly,
+                ext_attrs,
+            });
+        }
 
         if self.eat_keyword("attribute") {
             let idl_type = self.parse_type()?;
@@ -991,6 +1164,7 @@ impl Parser {
     }
 
     fn parse_type(&mut self) -> Result<String, WebIdlError> {
+        let _type_ext_attrs = self.parse_extended_attributes()?;
         let mut out = if self.eat_symbol("(") {
             let mut members = Vec::new();
             loop {
@@ -1049,6 +1223,10 @@ impl Parser {
             self.expect_symbol("]")?;
             return Ok("[]".to_owned());
         }
+        if self.eat_symbol("-") {
+            let ident = self.expect_ident()?;
+            return Ok(format!("-{ident}"));
+        }
         match self.peek().cloned() {
             Some(Token {
                 kind: TokenKind::Ident(s) | TokenKind::Number(s),
@@ -1070,6 +1248,74 @@ impl Parser {
             )),
         }
     }
+}
+
+/// Merges a parsed interface or namespace into `target`, preserving base
+/// inheritance and `ext_attrs` order even when a `partial` appears first.
+fn merge_interface(target: &mut BTreeMap<String, IdlInterface>, iface: IdlInterface) {
+    if let Some(existing) = target.get_mut(&iface.name) {
+        if existing.is_partial && !iface.is_partial {
+            existing.is_partial = false;
+            existing.is_callback_interface = iface.is_callback_interface;
+            existing.inherits = iface.inherits;
+            let mut merged_ext = iface.ext_attrs;
+            merged_ext.extend(existing.ext_attrs.drain(..));
+            existing.ext_attrs = merged_ext;
+        } else {
+            existing.ext_attrs.extend(iface.ext_attrs);
+        }
+        existing.members.extend(iface.members);
+    } else {
+        target.insert(iface.name.clone(), iface);
+    }
+}
+
+/// Merges `source` into `dest` across multiple WebIDL files while preserving
+/// base declarations regardless of file order.
+pub fn merge_idl_documents(dest: &mut IdlDocument, source: IdlDocument) {
+    for (_, iface) in source.interfaces {
+        merge_interface(&mut dest.interfaces, iface);
+    }
+    for (_, ns) in source.namespaces {
+        merge_interface(&mut dest.namespaces, ns);
+    }
+    for (name, mixin) in source.mixins {
+        if let Some(existing) = dest.mixins.get_mut(&name) {
+            if existing.is_partial && !mixin.is_partial {
+                existing.is_partial = false;
+                let mut merged_ext = mixin.ext_attrs;
+                merged_ext.extend(existing.ext_attrs.drain(..));
+                existing.ext_attrs = merged_ext;
+            } else {
+                existing.ext_attrs.extend(mixin.ext_attrs);
+            }
+            existing.members.extend(mixin.members);
+        } else {
+            dest.mixins.insert(name, mixin);
+        }
+    }
+    for (name, dict) in source.dictionaries {
+        if let Some(existing) = dest.dictionaries.get_mut(&name) {
+            if existing.is_partial && !dict.is_partial {
+                existing.is_partial = false;
+                existing.inherits = dict.inherits;
+                let mut merged_ext = dict.ext_attrs;
+                merged_ext.extend(existing.ext_attrs.drain(..));
+                existing.ext_attrs = merged_ext;
+            } else {
+                existing.ext_attrs.extend(dict.ext_attrs);
+            }
+            existing.members.extend(dict.members);
+        } else {
+            dest.dictionaries.insert(name, dict);
+        }
+    }
+    dest.enums.extend(source.enums);
+    dest.callbacks.extend(source.callbacks);
+    dest.typedefs.extend(source.typedefs);
+    dest.includes.extend(source.includes);
+    dest.includes.sort();
+    dest.includes.dedup();
 }
 
 #[cfg(test)]

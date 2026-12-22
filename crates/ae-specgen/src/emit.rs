@@ -665,6 +665,54 @@ fn collect_members(
                     build_member_row("iterable", &idl_type, false, ext_attrs),
                 );
             }
+            IdlInterfaceMember::AsyncIterable {
+                key_type,
+                value_type,
+                ext_attrs,
+                ..
+            } => {
+                let idl_type = key_type
+                    .as_ref()
+                    .map_or_else(|| value_type.clone(), |key| format!("{key}, {value_type}"));
+                out.insert(
+                    (
+                        iface_name.to_owned(),
+                        "async-iterable".to_owned(),
+                        idl_type.clone(),
+                    ),
+                    build_member_row("async_iterable", &idl_type, false, ext_attrs),
+                );
+            }
+            IdlInterfaceMember::Maplike {
+                key_type,
+                value_type,
+                readonly,
+                ext_attrs,
+            } => {
+                let idl_type = format!("{key_type}, {value_type}");
+                out.insert(
+                    (
+                        iface_name.to_owned(),
+                        "maplike".to_owned(),
+                        idl_type.clone(),
+                    ),
+                    build_member_row("maplike", &idl_type, *readonly, ext_attrs),
+                );
+            }
+            IdlInterfaceMember::Setlike {
+                value_type,
+                readonly,
+                ext_attrs,
+            } => {
+                out.insert(
+                    (
+                        iface_name.to_owned(),
+                        "setlike".to_owned(),
+                        value_type.clone(),
+                    ),
+                    build_member_row("setlike", value_type, *readonly, ext_attrs),
+                );
+            }
             IdlInterfaceMember::Operation { .. } => {}
         }
     }

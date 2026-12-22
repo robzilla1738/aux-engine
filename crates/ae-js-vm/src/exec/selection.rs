@@ -428,6 +428,223 @@ impl<'gc> Interp<'gc> {
         Ok(Val::undef())
     }
 
+    /// `Selection.containsNode(node, allowPartialContainment = false)`.
+    ///
+    /// Spec: Selection API §Selection interface. Returns `false` when empty or
+    /// outside the document tree; when `allowPartialContainment` is `true`,
+    /// checks intersection via `Range.intersectsNode`.
+    pub(crate) fn dom_selection_contains_node(
+        &mut self,
+        this: Val<'gc>,
+        node: Val<'gc>,
+        allow_partial: Val<'gc>,
+        arg_count: usize,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_selection_cell(this)?;
+        if arg_count == 0 {
+            return Err(self.type_error("1 argument required, but only 0 present"));
+        }
+        let handle = self.dom_handle(node)?;
+        let partial = if arg_count >= 2 {
+            self.to_boolean(allow_partial)?
+        } else {
+            false
+        };
+        let Some(range) = self.dom_host_call(|host| host.selection_range_handle())? else {
+            return Ok(Val::bool(false));
+        };
+        let document = self.dom_host_call(|host| Ok(host.handle_of_document()))?;
+        if !self.dom_host_call(|host| host.contains(document, handle))? {
+            return Ok(Val::bool(false));
+        }
+        if partial {
+            let intersects =
+                self.dom_host_call(|host| host.range_intersects_node(range, handle))?;
+            return Ok(Val::bool(intersects));
+        }
+        let Some(parent) = self.dom_host_call(|host| host.parent(handle))? else {
+            return Ok(Val::bool(false));
+        };
+        let children = self.dom_host_call(|host| host.child_nodes(parent))?;
+        let Some(index) = children.iter().position(|&c| c == handle) else {
+            return Ok(Val::bool(false));
+        };
+        let start_cmp =
+            self.dom_host_call(|host| host.range_compare_point(range, parent, index as u32))?;
+        let end_cmp =
+            self.dom_host_call(|host| host.range_compare_point(range, parent, (index + 1) as u32))?;
+        Ok(Val::bool(start_cmp == 0 && end_cmp == 0))
+    }
+
+    /// `Selection.setBaseAndExtent(anchorNode, anchorOffset, focusNode, focusOffset)`.
+    ///
+    /// Spec: Selection API §Selection interface.
+    pub(crate) fn dom_selection_set_base_and_extent(
+        &mut self,
+        this: Val<'gc>,
+        args: &[Val<'gc>],
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_selection_cell(this)?;
+        if args.len() < 4 {
+            return Err(self.type_error(&format!(
+                "4 arguments required, but only {} present",
+                args.len()
+            )));
+        }
+        let anchor_handle = self.dom_handle(args[0])?;
+        let focus_handle = self.dom_handle(args[2])?;
+        if self.dom_host_call(|host| host.node_type(anchor_handle))? == NODE_TYPE_DOCUMENT_TYPE
+            || self.dom_host_call(|host| host.node_type(focus_handle))? == NODE_TYPE_DOCUMENT_TYPE
+        {
+            return Err(self.dom_exception(
+                "InvalidNodeTypeError",
+                "a DocumentType cannot be a selection boundary",
+            ));
+        }
+        let anchor_offset = self.selection_unsigned_long(args[1])?;
+        let focus_offset = self.selection_unsigned_long(args[3])?;
+        let anchor_len = self.selection_node_length(anchor_handle)?;
+        let focus_len = self.selection_node_length(focus_handle)?;
+        if anchor_offset > anchor_len || focus_offset > focus_len {
+            return Err(self.dom_exception("IndexSizeError", "offset exceeds node length"));
+        }
+        let document = self.dom_host_call(|host| Ok(host.handle_of_document()))?;
+        if !self.dom_host_call(|host| host.contains(document, anchor_handle))?
+            || !self.dom_host_call(|host| host.contains(document, focus_handle))?
+        {
+            return Ok(Val::undef());
+        }
+        self.dom_host_call(|host| {
+            host.set_selection(
+                SelectionPoint {
+                    node: anchor_handle,
+                    offset: anchor_offset,
+                },
+                SelectionPoint {
+                    node: focus_handle,
+                    offset: focus_offset,
+                },
+            )
+        })?;
+        Ok(Val::undef())
+    }
+
+    /// `Selection.modify(alter, direction, granularity)`.
+    ///
+    /// Spec: Selection API §Selection interface. Validates optional string
+    /// arguments and applies character/document boundary adjustments on the
+    /// current selection range.
+    pub(crate) fn dom_selection_modify(
+        &mut self,
+        this: Val<'gc>,
+        alter: Val<'gc>,
+        direction: Val<'gc>,
+        granularity: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_selection_cell(this)?;
+        let alter_s = if self.is_undefined(alter) {
+            "none".to_owned()
+        } else {
+            self.to_string(alter)?
+        };
+        let direction_s = if self.is_undefined(direction) {
+            "none".to_owned()
+        } else {
+            self.to_string(direction)?
+        };
+        let granularity_s = if self.is_undefined(granularity) {
+            "none".to_owned()
+        } else {
+            self.to_string(granularity)?
+        };
+        let Some((anchor, focus)) = self.dom_host_call(|host| host.selection_range())? else {
+            return Ok(Val::undef());
+        };
+        let is_forward = matches!(
+            direction_s.to_ascii_lowercase().as_str(),
+            "forward" | "right"
+        );
+        let is_backward = matches!(
+            direction_s.to_ascii_lowercase().as_str(),
+            "backward" | "left"
+        );
+        if !is_forward && !is_backward {
+            return Ok(Val::undef());
+        }
+        let max_len = self.selection_node_length(focus.node)?;
+        let next_offset = match granularity_s.to_ascii_lowercase().as_str() {
+            "character" => {
+                if is_forward {
+                    focus.offset.saturating_add(1).min(max_len)
+                } else {
+                    focus.offset.saturating_sub(1)
+                }
+            }
+            "lineboundary" | "documentboundary" | "document" | "line" => {
+                if is_forward {
+                    max_len
+                } else {
+                    0
+                }
+            }
+            _ => return Ok(Val::undef()),
+        };
+        let next_focus = SelectionPoint {
+            node: focus.node,
+            offset: next_offset,
+        };
+        match alter_s.to_ascii_lowercase().as_str() {
+            "move" => self.dom_host_call(|host| host.set_selection(next_focus, next_focus))?,
+            "extend" => self.dom_host_call(|host| host.set_selection(anchor, next_focus))?,
+            _ => {}
+        }
+        Ok(Val::undef())
+    }
+
+    /// `Selection.getComposedRanges(options)`.
+    ///
+    /// Spec: Selection API §Selection interface. Returns an array containing a
+    /// `StaticRange` mirroring the current selection, or an empty array.
+    pub(crate) fn dom_selection_get_composed_ranges(
+        &mut self,
+        this: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_selection_cell(this)?;
+        let arr = self.new_array()?;
+        let Some((start, end)) = self.dom_host_call(|host| host.selection_range())? else {
+            return Ok(arr);
+        };
+        let proto = self
+            .scope
+            .handle_from_named_root::<JsCell>(crate::native::DOM_STATIC_RANGE_PROTO_ROOT)
+            .map_err(fail_gc)?;
+        let cell = self.alloc_with(|token| {
+            let mut cell = JsCell::blank(crate::cell::KIND_DOM_STATIC_RANGE);
+            cell.proto = token.field(proto);
+            cell.extra_mut().keys = vec![
+                start.node.to_string(),
+                start.offset.to_string(),
+                end.node.to_string(),
+                end.offset.to_string(),
+            ];
+            cell
+        })?;
+        self.set(arr, PKey::Str("0".into()), Val::from_cell(cell), arr, true)?;
+        Ok(arr)
+    }
+
+    /// Length of a node for selection boundary checks (UTF-16 units for text).
+    fn selection_node_length(&mut self, handle: u64) -> Result<u32, Fail<'gc>> {
+        let node_type = self.dom_host_call(|host| host.node_type(handle))?;
+        if matches!(node_type, 3 | 4 | 7 | 8) {
+            let text = self.dom_host_call(|host| host.text_content(handle))?;
+            Ok(text.encode_utf16().count() as u32)
+        } else {
+            let children = self.dom_host_call(|host| host.child_nodes(handle))?;
+            Ok(children.len() as u32)
+        }
+    }
+
     /// `Selection.deleteFromDocument()`; an empty selection is a no-op.
     pub(crate) fn dom_selection_delete_from_document(
         &mut self,

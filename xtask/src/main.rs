@@ -184,6 +184,25 @@ fn run_specgen_check(root: &Path, cargo: &str) -> Result<(), String> {
             "--check",
             &out_arg,
         ],
+    )?;
+    let webref_idl = Path::new(env!("AUX_CORPORA_DIR")).join("webref/ed/idl");
+    let webref_arg = webref_idl.display().to_string();
+    let bindings_dir = root.join("crates/ae-js-vm/src/bindings");
+    let bindings_arg = bindings_dir.display().to_string();
+    run_step(
+        root,
+        cargo,
+        &[
+            "run",
+            "--quiet",
+            "-p",
+            "ae-specgen",
+            "--",
+            "--webref",
+            &webref_arg,
+            "--check-bindings",
+            &bindings_arg,
+        ],
     )
 }
 

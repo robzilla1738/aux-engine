@@ -56,8 +56,19 @@ sed -e "s/@VERSION@/${VERSION}/g" \
 printf 'APPL????' > "${CONTENTS_DIR}/PkgInfo"
 plutil -lint "${CONTENTS_DIR}/Info.plist" >/dev/null
 
-# Ad-hoc local signature only; never touches system developer signing identities.
-codesign --force --deep --sign - "${APP_DIR}"
+ENTITLEMENTS_DIR="${SCRIPT_DIR}/entitlements"
+plutil -lint "${ENTITLEMENTS_DIR}/aux-shell.entitlements" >/dev/null
+plutil -lint "${ENTITLEMENTS_DIR}/ae-renderer.entitlements" >/dev/null
+plutil -lint "${ENTITLEMENTS_DIR}/ae-decoder.entitlements" >/dev/null
+
+# Ad-hoc local signature with Hardened Runtime and per-binary minimal entitlements.
+# Sign the inner renderer first without `--deep` so distinct entitlements are preserved.
+codesign --force --options runtime \
+  --entitlements "${ENTITLEMENTS_DIR}/ae-renderer.entitlements" \
+  --sign - "${MACOS_DIR}/ae-renderer"
+codesign --force --options runtime \
+  --entitlements "${ENTITLEMENTS_DIR}/aux-shell.entitlements" \
+  --sign - "${APP_DIR}"
 codesign --verify --deep --strict "${APP_DIR}"
 
 echo "Built standalone bundle: ${APP_DIR}"

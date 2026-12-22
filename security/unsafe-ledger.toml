@@ -28,8 +28,8 @@ evidence = [
 [[crate]]
 name = "ae-sandbox"
 tier = 1
-max_unsafe_blocks = 10
-justification = "Applies OS kernel sandbox syscalls (per-role macOS Seatbelt `sandbox_init`, Linux `prctl(PR_SET_NO_NEW_PRIVS)`), POSIX `pre_exec` fd `dup2`/`fcntl`, and active self-test probes (`fork`, macOS `bootstrap_look_up`, and `shm_open`)."
+max_unsafe_blocks = 12
+justification = "Applies OS kernel sandbox syscalls (per-role macOS Seatbelt `sandbox_init`, Linux `prctl(PR_SET_NO_NEW_PRIVS)`), POSIX `pre_exec` fd `dup2`/`fcntl`, and active self-test probes (`fork`, macOS `ptrace`, `mmap` JIT-denial probe for Decoder, `bootstrap_look_up`, and `shm_open`). Scoped +2 macOS probes approved in HOST-04."
 evidence = [
   { command = "cargo test -p ae-sandbox", receipt = "evidence/moonshot05/verify-linux-x86_64-final.log" },
   { command = "cargo xtask verify", receipt = "evidence/moonshot05/receipts/verify-linux-x86_64.json" },

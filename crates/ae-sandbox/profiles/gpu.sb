@@ -1,6 +1,10 @@
-; Deny-by-default Seatbelt profile for the GPU child role.
-; Currently permits sysctl-read only until the GPU child process is wired and
-; its exact named Mach services are traced.
+; Deny-by-default Seatbelt profile for the GPU child role (roadmap §4.6).
+; Permits sysctl-read and GPU IOKit user clients only. Filesystem, network,
+; process exec/fork, POSIX shared memory, and Mach service lookup stay denied.
 (version 1)
 (deny default)
 (allow sysctl-read)
+(allow iokit-open
+  (iokit-user-client-class "IOAccelerator")
+  (iokit-user-client-class "IOSurfaceRootUserClient")
+  (iokit-user-client-class "AGXDeviceUserClient"))

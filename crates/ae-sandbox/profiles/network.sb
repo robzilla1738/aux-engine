@@ -1,6 +1,10 @@
-; Deny-by-default Seatbelt profile for the network child role.
-; Currently permits sysctl-read only until the network child process is wired
-; and its exact outbound socket and Mach service rules are traced.
+; Deny-by-default Seatbelt profile for the network child role (roadmap §4.6).
+; Permits sysctl-read, outbound IP sockets, and macOS DNS resolver socket only.
+; Inbound sockets/bind, arbitrary files, process exec/fork, POSIX shared memory,
+; and Mach service lookup stay denied. A validated cache directory rule is
+; appended at runtime only when explicitly supplied via SandboxScope.
 (version 1)
 (deny default)
 (allow sysctl-read)
+(allow network-outbound (remote ip))
+(allow network-outbound (literal "/var/run/mDNSResponder"))

@@ -18,6 +18,7 @@ pub mod host;
 mod json;
 pub mod navigation;
 pub mod sdk;
+mod storage_client;
 
 use std::cell::Ref;
 use std::collections::BTreeMap;

@@ -28,8 +28,8 @@ evidence = [
 [[crate]]
 name = "ae-sandbox"
 tier = 1
-max_unsafe_blocks = 25
-justification = "Applies OS kernel sandbox syscalls: per-role macOS Seatbelt `sandbox_init`, Linux namespaces (`unshare` for user/mount/net/pid/ipc with PID-namespace fork + `PR_SET_PDEATHSIG` so the sandboxed child runs as PID 1 and explicit fallback when unprivileged userns are blocked), `prctl(PR_SET_DUMPABLE, 0)`, `prctl(PR_SET_NO_NEW_PRIVS, 1)`, Landlock deny-all rulesets, seccomp-BPF allowlists (x86-64/aarch64), POSIX `pre_exec` fd `dup2`/`fcntl`, and active negative self-test probes (`fork`, macOS `ptrace`/`mmap` JIT-denial/`bootstrap_look_up`/`shm_open`, Linux `ptrace`/`mmap`/`mprotect`/`munmap`). Scoped Tier-1 exceptions approved in HOST-04 (+2 macOS) and HOST-05 (swarm board #192)."
+max_unsafe_blocks = 26
+justification = "Applies OS kernel sandbox syscalls: per-role macOS Seatbelt `sandbox_init`, Linux namespaces (`unshare` for user/mount/net/pid/ipc with PID-namespace fork + `PR_SET_PDEATHSIG` so the sandboxed child runs as PID 1 and explicit fallback when unprivileged userns are blocked), `prctl(PR_SET_DUMPABLE, 0)`, `prctl(PR_SET_NO_NEW_PRIVS, 1)`, Landlock rulesets (`landlock_create_ruleset`, `landlock_add_rule` for scoped `Storage`/`Network` directory without execute permission, `landlock_restrict_self`), seccomp-BPF allowlists (x86-64/aarch64), POSIX `pre_exec` fd `dup2`/`fcntl`, and active negative self-test probes (`fork`, macOS `ptrace`/`mmap` JIT-denial/`bootstrap_look_up`/`shm_open`, Linux `ptrace`/`mmap`/`mprotect`/`munmap`). Scoped Tier-1 exceptions approved in HOST-04 (+2 macOS), HOST-05 (swarm board #192), and STO-05 (+1 Linux `SYS_LANDLOCK_ADD_RULE`, swarm board #328)."
 evidence = [
   { command = "cargo test -p ae-sandbox", receipt = "evidence/moonshot05/verify-linux-x86_64-final.log" },
   { command = "cargo xtask verify", receipt = "evidence/moonshot05/receipts/verify-linux-x86_64.json" },

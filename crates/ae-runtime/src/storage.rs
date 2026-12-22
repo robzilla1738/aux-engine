@@ -16,7 +16,7 @@ use ae_base::{SiteKey, StoragePartitionId};
 use ae_dom::{EventInit, StorageEvent as DomStorageEvent, StorageEventInit};
 use ae_storage::{
     DEFAULT_BUCKET_NAME, Partition, StorageBucketKey, StorageError, StorageService, TxMode,
-    WebStorageArea, WebStorageSet,
+    WebStorageArea, WebStorageItem, WebStorageSet,
 };
 pub use ae_storage::{DEFAULT_STORAGE_QUOTA, StorageEstimate, WebStorageKind};
 use ae_url::{Origin, Url, UrlError};
@@ -113,9 +113,280 @@ pub enum WebStorageError {
     StateBusy,
 }
 
+/// Pluggable backend owning persistent `localStorage` buckets for a partition.
+///
+/// Embedders back persistent partitions with an out-of-process sandboxed
+/// storage daemon (`ae-storage-proc` via `ae-kernel::StorageProcessClient`),
+/// while unit tests and ephemeral partitions use [`StorageService`].
+pub trait LocalStorageBackend {
+    /// Shared quota ceiling across buckets in this partition.
+    fn total_quota(&self) -> u64;
+
+    /// Sum of committed bytes currently attributed to known buckets.
+    fn total_usage(&self) -> u64;
+
+    /// Flushes all open durable buckets and metadata to disk.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] when syncing fails.
+    fn sync_all(&mut self) -> Result<(), StorageError>;
+
+    /// Usage and shared quota for `key` (`usage == 0` when absent).
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on backing store failure.
+    fn estimate(&mut self, key: &StorageBucketKey) -> Result<StorageEstimate, StorageError>;
+
+    /// Marks `key` as persisted against automatic LRU eviction.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on backing store failure.
+    fn persist(&mut self, key: &StorageBucketKey, bottle_quota: u64) -> Result<bool, StorageError>;
+
+    /// Reports whether `key` is persisted (`false` when absent).
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on backing store failure.
+    fn is_persisted(&mut self, key: &StorageBucketKey) -> Result<bool, StorageError>;
+
+    /// Bytes attributed to `area` inside `key` (`0` when absent).
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on backing store failure.
+    fn usage(&mut self, key: &StorageBucketKey, area: &WebStorageArea)
+    -> Result<u64, StorageError>;
+
+    /// Entry count in `area` (`0` when absent).
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on backing store failure.
+    fn len(&mut self, key: &StorageBucketKey, area: &WebStorageArea)
+    -> Result<usize, StorageError>;
+
+    /// Key at insertion-order `index` in `area`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on backing store failure.
+    fn key_at(
+        &mut self,
+        key: &StorageBucketKey,
+        area: &WebStorageArea,
+        index: usize,
+    ) -> Result<Option<Vec<u16>>, StorageError>;
+
+    /// Value stored under `entry_key` in `area`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on backing store failure.
+    fn get(
+        &mut self,
+        key: &StorageBucketKey,
+        area: &WebStorageArea,
+        entry_key: &[u16],
+    ) -> Result<Option<Vec<u16>>, StorageError>;
+
+    /// All ordered entries in `area`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on backing store failure.
+    fn items(
+        &mut self,
+        key: &StorageBucketKey,
+        area: &WebStorageArea,
+    ) -> Result<Vec<WebStorageItem>, StorageError>;
+
+    /// Atomically sets `entry_key` to `value` in `area`, enforcing `bottle_quota`.
+    /// Returns `(old_value, mutation_kind)`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on quota or backing store failure.
+    fn set(
+        &mut self,
+        key: &StorageBucketKey,
+        area: &WebStorageArea,
+        entry_key: &[u16],
+        value: &[u16],
+        bottle_quota: u64,
+    ) -> Result<(Option<Vec<u16>>, WebStorageSet), StorageError>;
+
+    /// Removes `entry_key` from `area`, returning `(old_value, removed)`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on backing store failure.
+    fn remove(
+        &mut self,
+        key: &StorageBucketKey,
+        area: &WebStorageArea,
+        entry_key: &[u16],
+        bottle_quota: u64,
+    ) -> Result<(Option<Vec<u16>>, bool), StorageError>;
+
+    /// Clears all entries in `area`, returning the number removed.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on backing store failure.
+    fn clear(
+        &mut self,
+        key: &StorageBucketKey,
+        area: &WebStorageArea,
+        bottle_quota: u64,
+    ) -> Result<usize, StorageError>;
+
+    /// Optional `(child_pid, restart_count)` when backed by a child storage process.
+    fn process_info(&self) -> Option<(u32, u64)> {
+        None
+    }
+}
+
+impl LocalStorageBackend for StorageService {
+    fn total_quota(&self) -> u64 {
+        Self::total_quota(self)
+    }
+
+    fn total_usage(&self) -> u64 {
+        Self::total_usage(self)
+    }
+
+    fn sync_all(&mut self) -> Result<(), StorageError> {
+        Self::sync_all(self)
+    }
+
+    fn estimate(&mut self, key: &StorageBucketKey) -> Result<StorageEstimate, StorageError> {
+        if self.contains(key) {
+            return Self::estimate(self, key);
+        }
+        Ok(StorageEstimate {
+            usage: 0,
+            quota: Self::total_quota(self),
+        })
+    }
+
+    fn persist(&mut self, key: &StorageBucketKey, bottle_quota: u64) -> Result<bool, StorageError> {
+        self.ensure_bucket(key, bottle_quota)?;
+        Self::persist(self, key)
+    }
+
+    fn is_persisted(&mut self, key: &StorageBucketKey) -> Result<bool, StorageError> {
+        if self.contains(key) {
+            return Self::is_persisted(self, key);
+        }
+        Ok(false)
+    }
+
+    fn usage(
+        &mut self,
+        key: &StorageBucketKey,
+        area: &WebStorageArea,
+    ) -> Result<u64, StorageError> {
+        match self.try_snapshot(key)? {
+            Some(snapshot) => snapshot.web_storage_usage(area),
+            None => Ok(0),
+        }
+    }
+
+    fn len(
+        &mut self,
+        key: &StorageBucketKey,
+        area: &WebStorageArea,
+    ) -> Result<usize, StorageError> {
+        match self.try_snapshot(key)? {
+            Some(snapshot) => snapshot.web_storage_length(area),
+            None => Ok(0),
+        }
+    }
+
+    fn key_at(
+        &mut self,
+        key: &StorageBucketKey,
+        area: &WebStorageArea,
+        index: usize,
+    ) -> Result<Option<Vec<u16>>, StorageError> {
+        match self.try_snapshot(key)? {
+            Some(snapshot) => snapshot.web_storage_key(area, index),
+            None => Ok(None),
+        }
+    }
+
+    fn get(
+        &mut self,
+        key: &StorageBucketKey,
+        area: &WebStorageArea,
+        entry_key: &[u16],
+    ) -> Result<Option<Vec<u16>>, StorageError> {
+        match self.try_snapshot(key)? {
+            Some(snapshot) => snapshot.web_storage_get(area, entry_key),
+            None => Ok(None),
+        }
+    }
+
+    fn items(
+        &mut self,
+        key: &StorageBucketKey,
+        area: &WebStorageArea,
+    ) -> Result<Vec<WebStorageItem>, StorageError> {
+        match self.try_snapshot(key)? {
+            Some(snapshot) => snapshot.web_storage_items(area),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    fn set(
+        &mut self,
+        key: &StorageBucketKey,
+        area: &WebStorageArea,
+        entry_key: &[u16],
+        value: &[u16],
+        bottle_quota: u64,
+    ) -> Result<(Option<Vec<u16>>, WebStorageSet), StorageError> {
+        let mut tx = self.begin(key, TxMode::ReadWrite, bottle_quota)?;
+        let old_value = tx.web_storage_get(area, entry_key)?;
+        let result = tx.web_storage_set_with_quota(area, entry_key, value, bottle_quota)?;
+        if result != WebStorageSet::Unchanged {
+            self.commit(key, tx)?;
+        }
+        Ok((old_value, result))
+    }
+
+    fn remove(
+        &mut self,
+        key: &StorageBucketKey,
+        area: &WebStorageArea,
+        entry_key: &[u16],
+        bottle_quota: u64,
+    ) -> Result<(Option<Vec<u16>>, bool), StorageError> {
+        if !self.contains(key) {
+            return Ok((None, false));
+        }
+        let mut tx = self.begin(key, TxMode::ReadWrite, bottle_quota)?;
+        let old_value = tx.web_storage_get(area, entry_key)?;
+        let removed = tx.web_storage_remove(area, entry_key)?;
+        if removed {
+            self.commit(key, tx)?;
+        }
+        Ok((old_value, removed))
+    }
+
+    fn clear(
+        &mut self,
+        key: &StorageBucketKey,
+        area: &WebStorageArea,
+        bottle_quota: u64,
+    ) -> Result<usize, StorageError> {
+        if !self.contains(key) {
+            return Ok(0);
+        }
+        let mut tx = self.begin(key, TxMode::ReadWrite, bottle_quota)?;
+        let removed = tx.web_storage_clear(area)?;
+        if removed > 0 {
+            self.commit(key, tx)?;
+        }
+        Ok(removed)
+    }
+}
+
 struct State {
     partition_id: StoragePartitionId,
-    local_service: StorageService,
+    local_backend: Box<dyn LocalStorageBackend>,
     session_partition: Partition,
     bottle_quota: u64,
     storage_enabled: bool,
@@ -273,11 +544,23 @@ impl WebStorageRuntime {
         local_service: StorageService,
         bottle_quota: u64,
     ) -> Self {
-        let session_quota = local_service.total_quota();
+        Self::from_backend(partition, Box::new(local_service), bottle_quota)
+    }
+
+    /// Wraps a pluggable [`LocalStorageBackend`] (for example the sandboxed
+    /// `ae-storage-proc` client) for `localStorage` while keeping
+    /// `sessionStorage` traversable-scoped in memory.
+    #[must_use]
+    pub fn from_backend(
+        partition: StoragePartitionId,
+        local_backend: Box<dyn LocalStorageBackend>,
+        bottle_quota: u64,
+    ) -> Self {
+        let session_quota = local_backend.total_quota();
         Self {
             state: Rc::new(RefCell::new(State {
                 partition_id: partition,
-                local_service,
+                local_backend,
                 session_partition: Partition::new(partition, session_quota),
                 bottle_quota,
                 storage_enabled: true,
@@ -287,6 +570,12 @@ impl WebStorageRuntime {
                 session_areas: BTreeMap::new(),
             })),
         }
+    }
+
+    /// Returns `(child_pid, restart_count)` when backed by a child storage process.
+    #[must_use]
+    pub fn local_process_info(&self) -> Option<(u32, u64)> {
+        self.state.try_borrow().ok()?.local_backend.process_info()
     }
 
     /// Reports whether `other` shares the same central storage service instance.
@@ -316,7 +605,7 @@ impl WebStorageRuntime {
             .state
             .try_borrow_mut()
             .map_err(|_| WebStorageError::StateBusy)?;
-        state.local_service.sync_all()?;
+        state.local_backend.sync_all()?;
         Ok(())
     }
 
@@ -344,22 +633,16 @@ impl WebStorageRuntime {
     /// Returns security, context, storage, or reentrancy errors.
     pub fn estimate(&self, context: &StorageContext) -> Result<StorageEstimate, WebStorageError> {
         self.require_same_runtime(context)?;
-        let state = self
+        let mut state = self
             .state
-            .try_borrow()
+            .try_borrow_mut()
             .map_err(|_| WebStorageError::StateBusy)?;
         let ctx = state
             .contexts
             .get(&context.id)
             .ok_or(WebStorageError::UnknownContext)?;
         let key = local_bucket_key(state.partition_id, ctx, state.storage_enabled)?;
-        if state.local_service.contains(&key) {
-            return Ok(state.local_service.estimate(&key)?);
-        }
-        Ok(StorageEstimate {
-            usage: 0,
-            quota: state.local_service.total_quota(),
-        })
+        Ok(state.local_backend.estimate(&key)?)
     }
 
     /// Marks `context`'s default bucket as persisted, exempting it from
@@ -379,8 +662,7 @@ impl WebStorageRuntime {
             .ok_or(WebStorageError::UnknownContext)?;
         let key = local_bucket_key(state.partition_id, ctx, state.storage_enabled)?;
         let bottle_quota = state.bottle_quota;
-        state.local_service.ensure_bucket(&key, bottle_quota)?;
-        Ok(state.local_service.persist(&key)?)
+        Ok(state.local_backend.persist(&key, bottle_quota)?)
     }
 
     /// Reports whether `context`'s default bucket is persisted.
@@ -389,19 +671,16 @@ impl WebStorageRuntime {
     /// Returns security, context, storage, or reentrancy errors.
     pub fn is_persisted(&self, context: &StorageContext) -> Result<bool, WebStorageError> {
         self.require_same_runtime(context)?;
-        let state = self
+        let mut state = self
             .state
-            .try_borrow()
+            .try_borrow_mut()
             .map_err(|_| WebStorageError::StateBusy)?;
         let ctx = state
             .contexts
             .get(&context.id)
             .ok_or(WebStorageError::UnknownContext)?;
         let key = local_bucket_key(state.partition_id, ctx, state.storage_enabled)?;
-        if state.local_service.contains(&key) {
-            return Ok(state.local_service.is_persisted(&key)?);
-        }
-        Ok(false)
+        Ok(state.local_backend.is_persisted(&key)?)
     }
 
     /// Creates a top-level browsing context with a fresh traversable.
@@ -584,7 +863,7 @@ impl WebStorageRuntime {
             .try_borrow()
             .map_err(|_| WebStorageError::StateBusy)?;
         Ok(state
-            .local_service
+            .local_backend
             .total_usage()
             .saturating_add(state.session_partition.used()))
     }
@@ -611,10 +890,7 @@ impl WebStorageRuntime {
         )?;
         match target {
             AreaTarget::Local(bucket_key, area) => {
-                match state.local_service.try_snapshot(&bucket_key)? {
-                    Some(snapshot) => Ok(snapshot.web_storage_usage(&area)?),
-                    None => Ok(0),
-                }
+                Ok(state.local_backend.usage(&bucket_key, &area)?)
             }
             AreaTarget::Session(area) => {
                 let snapshot = state.session_partition.snapshot();
@@ -836,10 +1112,7 @@ impl WebStorage {
         let target = self.area_target(&state)?;
         match target {
             AreaTarget::Local(bucket_key, area) => {
-                match state.local_service.try_snapshot(&bucket_key)? {
-                    Some(snapshot) => Ok(snapshot.web_storage_length(&area)?),
-                    None => Ok(0),
-                }
+                Ok(state.local_backend.len(&bucket_key, &area)?)
             }
             AreaTarget::Session(area) => Ok(state
                 .session_partition
@@ -857,10 +1130,7 @@ impl WebStorage {
         let target = self.area_target(&state)?;
         match target {
             AreaTarget::Local(bucket_key, area) => {
-                match state.local_service.try_snapshot(&bucket_key)? {
-                    Some(snapshot) => Ok(snapshot.web_storage_key(&area, index)?),
-                    None => Ok(None),
-                }
+                Ok(state.local_backend.key_at(&bucket_key, &area, index)?)
             }
             AreaTarget::Session(area) => Ok(state
                 .session_partition
@@ -878,10 +1148,7 @@ impl WebStorage {
         let target = self.area_target(&state)?;
         match target {
             AreaTarget::Local(bucket_key, area) => {
-                match state.local_service.try_snapshot(&bucket_key)? {
-                    Some(snapshot) => Ok(snapshot.web_storage_get(&area, key)?),
-                    None => Ok(None),
-                }
+                Ok(state.local_backend.get(&bucket_key, &area, key)?)
             }
             AreaTarget::Session(area) => Ok(state
                 .session_partition
@@ -899,10 +1166,7 @@ impl WebStorage {
         let target = self.area_target(&state)?;
         match target {
             AreaTarget::Local(bucket_key, area) => {
-                match state.local_service.try_snapshot(&bucket_key)? {
-                    Some(snapshot) => Ok(snapshot.web_storage_items(&area)?),
-                    None => Ok(Vec::new()),
-                }
+                Ok(state.local_backend.items(&bucket_key, &area)?)
             }
             AreaTarget::Session(area) => Ok(state
                 .session_partition
@@ -926,16 +1190,9 @@ impl WebStorage {
         let bottle_quota = state.bottle_quota;
         let (old_value, result) = match target {
             AreaTarget::Local(bucket_key, area) => {
-                let mut tx =
-                    state
-                        .local_service
-                        .begin(&bucket_key, TxMode::ReadWrite, bottle_quota)?;
-                let old_value = tx.web_storage_get(&area, key)?;
-                let result = tx.web_storage_set_with_quota(&area, key, value, bottle_quota)?;
-                if result != WebStorageSet::Unchanged {
-                    state.local_service.commit(&bucket_key, tx)?;
-                }
-                (old_value, result)
+                state
+                    .local_backend
+                    .set(&bucket_key, &area, key, value, bottle_quota)?
             }
             AreaTarget::Session(area) => {
                 let mut tx = state.session_partition.begin(TxMode::ReadWrite);
@@ -963,19 +1220,9 @@ impl WebStorage {
         let bottle_quota = state.bottle_quota;
         let (old_value, removed) = match target {
             AreaTarget::Local(bucket_key, area) => {
-                if !state.local_service.contains(&bucket_key) {
-                    return Ok(false);
-                }
-                let mut tx =
-                    state
-                        .local_service
-                        .begin(&bucket_key, TxMode::ReadWrite, bottle_quota)?;
-                let old_value = tx.web_storage_get(&area, key)?;
-                let removed = tx.web_storage_remove(&area, key)?;
-                if removed {
-                    state.local_service.commit(&bucket_key, tx)?;
-                }
-                (old_value, removed)
+                state
+                    .local_backend
+                    .remove(&bucket_key, &area, key, bottle_quota)?
             }
             AreaTarget::Session(area) => {
                 let mut tx = state.session_partition.begin(TxMode::ReadWrite);
@@ -1005,18 +1252,9 @@ impl WebStorage {
         let bottle_quota = state.bottle_quota;
         let removed = match target {
             AreaTarget::Local(bucket_key, area) => {
-                if !state.local_service.contains(&bucket_key) {
-                    return Ok(0);
-                }
-                let mut tx =
-                    state
-                        .local_service
-                        .begin(&bucket_key, TxMode::ReadWrite, bottle_quota)?;
-                let removed = tx.web_storage_clear(&area)?;
-                if removed > 0 {
-                    state.local_service.commit(&bucket_key, tx)?;
-                }
-                removed
+                state
+                    .local_backend
+                    .clear(&bucket_key, &area, bottle_quota)?
             }
             AreaTarget::Session(area) => {
                 let mut tx = state.session_partition.begin(TxMode::ReadWrite);

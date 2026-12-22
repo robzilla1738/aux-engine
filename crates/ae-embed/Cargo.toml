@@ -12,8 +12,11 @@ ae-agent = { workspace = true }
 ae-base = { workspace = true }
 ae-devtools = { workspace = true }
 ae-dom = { workspace = true }
+ae-ipc-schema = { workspace = true }
 ae-js-vm = { workspace = true }
+ae-kernel = { workspace = true }
 ae-runtime = { workspace = true }
+ae-storage = { workspace = true }
 ae-url = { workspace = true }
 ae-sandbox = { workspace = true }
 

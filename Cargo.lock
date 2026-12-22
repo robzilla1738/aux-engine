@@ -100,9 +100,12 @@ dependencies = [
  "ae-base",
  "ae-devtools",
  "ae-dom",
+ "ae-ipc-schema",
  "ae-js-vm",
+ "ae-kernel",
  "ae-runtime",
  "ae-sandbox",
+ "ae-storage",
  "ae-url",
 ]
 
@@ -251,6 +254,7 @@ dependencies = [
  "ae-net",
  "ae-pdf",
  "ae-sandbox",
+ "ae-storage",
  "ae-url",
 ]
 

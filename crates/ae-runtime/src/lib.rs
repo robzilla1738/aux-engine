@@ -105,7 +105,7 @@ pub const WINDOW_NAMED_ELEMENTS: &str = "\
 })()";
 pub use scripts::{ClassicScriptLoad, ClassicScriptReport, SCRIPT_ELEMENT_REFLECTION};
 pub use storage::{
-    DEFAULT_STORAGE_QUOTA, StorageContext, StorageEstimate, TraversableId,
+    DEFAULT_STORAGE_QUOTA, LocalStorageBackend, StorageContext, StorageEstimate, TraversableId,
     WEB_STORAGE_BOTTLE_QUOTA, WebStorage, WebStorageContextId, WebStorageError, WebStorageEvent,
     WebStorageKind, WebStorageRuntime,
 };

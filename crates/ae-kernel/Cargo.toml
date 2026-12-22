@@ -14,6 +14,7 @@ ae-ipc-schema.workspace = true
 ae-net.workspace = true
 ae-pdf.workspace = true
 ae-sandbox.workspace = true
+ae-storage.workspace = true
 ae-url.workspace = true
 
 [lints]

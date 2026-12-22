@@ -39,8 +39,9 @@ pub use discovery::{
 };
 pub use error::TextError;
 pub use face::{
-    Face, FontQuery, FontSet, GenericFamily, GlyphOutline, OutlineCommand, OutlineSink, Variation,
-    builtin_face, decode_woff1_with, parse_variation_settings,
+    Face, FaceStyleDescriptor, FontQuery, FontSet, GenericFamily, GlyphOutline, OutlineCommand,
+    OutlineSink, Variation, builtin_face, decode_woff1_with, parse_font_style,
+    parse_variation_settings,
 };
 pub use linebreak::{
     AutospaceOptions, BreakPoint, EmphasisSkip, LineBreakRule, WordBreak, WrapOptions,

@@ -481,10 +481,14 @@ fn resolve_font_query(
     let weight = or_fallback_with(resolve_weight(style, inherited.font_weight), || {
         inherited.font_weight
     })?;
+    let (italic, oblique_deg) = or_fallback_with(font_style_slant_or_err(style), || (false, None))?;
     Ok(FontQuery {
         families: font_families(style),
         weight,
-        italic: or_fallback_with(font_italic(style), || false)?,
+        italic,
+        oblique_deg,
+        optical_sizing: optical_sizing(style),
+        italic_oblique_fallback: !synthesis_style_oblique_only(style),
         stretch: or_fallback_with(font_stretch(style), || 100.0)?,
         size_px: font_size,
         direction: or_fallback_with(direction(style), || inherited.direction)?,
@@ -2086,15 +2090,45 @@ pub fn font_variations(style: &ComputedStyle) -> Vec<(String, f32)> {
         .unwrap_or_default()
 }
 
-fn font_italic(style: &ComputedStyle) -> Result<bool, LayoutError> {
+/// Computed `font-style` as `(italic, oblique_deg)` the way
+/// [`ae_text::FontQuery`] carries it (CSS Fonts 4 §2.4). `None` when the
+/// computed value is not a `font-style` value.
+#[must_use]
+pub fn font_style_slant(style: &ComputedStyle) -> Option<(bool, Option<f64>)> {
     match style.get("font-style") {
-        None => Ok(false),
-        Some(PropertyValue::Keyword(keyword)) if keyword == "normal" => Ok(false),
-        Some(PropertyValue::Keyword(keyword)) if keyword == "italic" || keyword == "oblique" => {
-            Ok(true)
-        }
-        Some(other) => Err(LayoutError::unsupported("font-style", &other.serialize())),
+        None => Some((false, None)),
+        Some(value) => ae_text::parse_font_style(&value.serialize()),
     }
+}
+
+/// Whether `font-synthesis-style` computes to `oblique-only`
+/// (CSS Fonts 4 §7.3).
+#[must_use]
+pub fn synthesis_style_oblique_only(style: &ComputedStyle) -> bool {
+    matches!(
+        style.get("font-synthesis-style"),
+        Some(PropertyValue::Keyword(keyword)) if keyword.eq_ignore_ascii_case("oblique-only")
+    )
+}
+
+/// Computed `font-optical-sizing`: `true` for the initial `auto`
+/// (CSS Fonts 4 §8.1).
+#[must_use]
+pub fn optical_sizing(style: &ComputedStyle) -> bool {
+    !matches!(
+        style.get("font-optical-sizing"),
+        Some(PropertyValue::Keyword(keyword)) if keyword.eq_ignore_ascii_case("none")
+    )
+}
+
+/// [`font_style_slant`] as the fallible form the used-style resolver needs.
+fn font_style_slant_or_err(style: &ComputedStyle) -> Result<(bool, Option<f64>), LayoutError> {
+    font_style_slant(style).ok_or_else(|| {
+        let serialized = style
+            .get("font-style")
+            .map_or_else(String::new, PropertyValue::serialize);
+        LayoutError::unsupported("font-style", &serialized)
+    })
 }
 
 fn font_stretch(style: &ComputedStyle) -> Result<f64, LayoutError> {

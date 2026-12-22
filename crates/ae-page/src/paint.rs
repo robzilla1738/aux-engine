@@ -10,7 +10,7 @@ use ae_dom::{Document, DomError};
 use ae_layout::{Fragment, FragmentKind, FragmentTree, PhysicalRect};
 use ae_paint::{
     DecorationGeometry, DecorationMetrics, DisplayItemKind, DisplayList, DisplayListBuilder,
-    FontFaceId, FontPaletteMode, PaintError, TextProvider,
+    FontFaceId, PaintError, TextProvider,
 };
 use ae_raster::{
     AffineTransform, DisplayCommand, FaceId, FastCpuRasterizer, GlyphAtlas, GlyphKey, GlyphMask,
@@ -310,18 +310,19 @@ pub(crate) fn rasterize_document_image_with_glyph_cache(
     }
     builder.set_tree_order(document_tree_order(document, &styles).map_err(RenderError::Html)?);
     let display_list = builder.build();
+    let palette_rules = crate::color_glyph::collect_palette_rules(&cascade.sheets);
     let mut local_text;
     let text = if let Some(slot) = glyph_cache {
-        let reuse = slot
-            .as_ref()
-            .is_some_and(|existing| Arc::ptr_eq(&existing.fonts, &fonts));
+        let reuse = slot.as_ref().is_some_and(|existing| {
+            Arc::ptr_eq(&existing.fonts, &fonts) && existing.palette_rules == palette_rules
+        });
         if !reuse {
-            *slot = Some(GlyphText::new(Arc::clone(&fonts)));
+            *slot = Some(GlyphText::new(Arc::clone(&fonts), palette_rules));
         }
         slot.as_mut()
             .ok_or_else(|| RenderError::Encode("glyph text cache missing".to_owned()))?
     } else {
-        local_text = GlyphText::new(Arc::clone(&fonts));
+        local_text = GlyphText::new(Arc::clone(&fonts), palette_rules);
         &mut local_text
     };
     let scene = ae_paint::lower_display_list_with_text_scaled(
@@ -678,6 +679,30 @@ fn install_authored_faces(
                     FontFaceDisplay::Optional => FontDisplay::Optional,
                 };
                 face = face.with_font_display(display);
+                // Spec: CSS Fonts 4 §4.4 — the `font-style` descriptor decides
+                // how the face matches slanted requests and clamps the `slnt`
+                // axis; `left`/`right` declare slanted faces.
+                face = face.with_style_descriptor(match descriptors.style {
+                    ae_css::font_face::FontFaceStyle::Auto => ae_text::FaceStyleDescriptor::Auto,
+                    ae_css::font_face::FontFaceStyle::Normal => {
+                        ae_text::FaceStyleDescriptor::Normal
+                    }
+                    ae_css::font_face::FontFaceStyle::Italic
+                    | ae_css::font_face::FontFaceStyle::Left
+                    | ae_css::font_face::FontFaceStyle::Right => {
+                        ae_text::FaceStyleDescriptor::Italic
+                    }
+                    ae_css::font_face::FontFaceStyle::Oblique(range) => {
+                        ae_text::FaceStyleDescriptor::Oblique(
+                            range.start_degrees,
+                            range.end_degrees,
+                        )
+                    }
+                });
+                // Spec: CSS Fonts 4 §4.3 — descriptor-level axis defaults.
+                if !descriptors.variation_settings.is_empty() {
+                    face = face.with_variation_descriptor(descriptors.variation_settings.clone());
+                }
                 fonts.push(face);
                 installed += 1;
             } else {
@@ -761,7 +786,7 @@ pub(crate) fn format_is_supported(format: &str) -> bool {
 struct InstanceKey {
     font_index: usize,
     coords: Vec<(String, u32)>,
-    palette: FontPaletteMode,
+    palette: ae_text::FontPaletteSelection,
     synth_bold_bits: u32,
     synth_oblique_bits: u32,
 }
@@ -769,21 +794,24 @@ struct InstanceKey {
 struct GlyphInstance {
     font_index: usize,
     coords: Vec<(String, f32)>,
-    palette: FontPaletteMode,
+    palette: ae_text::FontPaletteSelection,
     synth: SyntheticStyle,
 }
 
 pub(crate) struct GlyphText {
     fonts: Arc<FontSet>,
+    /// Document `@font-palette-values` rules (CSS Fonts 4 §9.2).
+    palette_rules: Vec<crate::color_glyph::PaletteValuesRule>,
     pub(crate) atlas: GlyphAtlas,
     instance_keys: HashMap<InstanceKey, u32>,
     instances: Vec<GlyphInstance>,
 }
 
 impl GlyphText {
-    fn new(fonts: Arc<FontSet>) -> Self {
+    fn new(fonts: Arc<FontSet>, palette_rules: Vec<crate::color_glyph::PaletteValuesRule>) -> Self {
         Self {
             fonts,
+            palette_rules,
             atlas: GlyphAtlas::new(),
             instance_keys: HashMap::new(),
             instances: Vec::new(),
@@ -792,12 +820,13 @@ impl GlyphText {
 
     fn intern_instance(&mut self, font_index: usize, face_id: &FontFaceId) -> Option<u32> {
         let font = self.fonts.get(font_index)?;
-        let synth_text = font.synthetic_style_for(
+        let synth_text = font.synthetic_style_for_oblique(
             face_id.weight,
             face_id.italic,
+            face_id.oblique_deg.map(f64::from),
             f64::from(face_id.size_px),
-            face_id.synth_weight,
-            face_id.synth_style,
+            face_id.synthesis.weight,
+            face_id.synthesis.style,
         );
         let synth = SyntheticStyle {
             bold_offset_px: narrow_metric(synth_text.bold_offset_px),
@@ -808,22 +837,29 @@ impl GlyphText {
                 families: face_id.families.clone(),
                 weight: face_id.weight,
                 italic: face_id.italic,
+                oblique_deg: face_id.oblique_deg.map(f64::from),
+                optical_sizing: face_id.optical_sizing,
                 stretch: f64::from(face_id.stretch),
                 size_px: f64::from(face_id.size_px),
                 variations: face_id.variations.clone(),
                 ..FontQuery::default()
             };
-            query.resolved_variations()
+            font.resolve_variations(&query)
         } else {
             Vec::new()
         };
+        // Spec: CSS Fonts 4 §9.1–§9.2 — resolve the computed `font-palette`
+        // against the matched face and the document's `@font-palette-values`
+        // rules once per instance.
+        let palette =
+            crate::color_glyph::resolve_palette_mode(&face_id.palette, font, &self.palette_rules);
         let key = InstanceKey {
             font_index,
             coords: coords
                 .iter()
                 .map(|(t, v)| (t.clone(), v.to_bits()))
                 .collect(),
-            palette: face_id.palette,
+            palette,
             synth_bold_bits: synth.bold_offset_px.to_bits(),
             synth_oblique_bits: synth.oblique_tan.to_bits(),
         };
@@ -834,7 +870,7 @@ impl GlyphText {
         self.instances.push(GlyphInstance {
             font_index,
             coords,
-            palette: face_id.palette,
+            palette: key.palette.clone(),
             synth,
         });
         self.instance_keys.insert(key, id);
@@ -853,6 +889,8 @@ impl TextProvider for GlyphText {
                 families: face.families.clone(),
                 weight: face.weight,
                 italic: face.italic,
+                oblique_deg: face.oblique_deg.map(f64::from),
+                italic_oblique_fallback: face.synthesis.italic_oblique_fallback,
                 stretch: f64::from(face.stretch),
                 size_px: f64::from(face.size_px),
                 variations: face.variations.clone(),
@@ -945,7 +983,7 @@ impl TextProvider for GlyphText {
             glyph_id,
             size_px,
             &inst.coords,
-            inst.palette,
+            &inst.palette,
             origin,
             transform,
             foreground,

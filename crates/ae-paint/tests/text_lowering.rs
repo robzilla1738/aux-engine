@@ -49,13 +49,14 @@ fn face() -> FontFaceId {
         families: vec!["Aux Mono".to_owned()],
         weight: 400,
         italic: false,
+        oblique_deg: None,
         stretch: 100.0,
         size_px: 16.0,
         face_index: None,
         variations: Vec::new(),
+        optical_sizing: true,
         palette: ae_paint::FontPaletteMode::Normal,
-        synth_weight: true,
-        synth_style: true,
+        synthesis: ae_paint::FontSynthesisFlags::default(),
     }
 }
 

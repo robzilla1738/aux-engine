@@ -73,6 +73,13 @@ struct ShapeEntry {
     families: Vec<String>,
     weight: u16,
     italic: bool,
+    /// `font-style: oblique <angle>` degrees as bits; `None` bits for
+    /// `normal`/`italic` (CSS Fonts 4 §2.4).
+    oblique_bits: Option<u64>,
+    /// CSS `font-optical-sizing` (`opsz` from the used size when `true`).
+    optical_sizing: bool,
+    /// Whether italic requests may fall back to oblique faces (CSS Fonts 4 §5.2).
+    italic_oblique_fallback: bool,
     stretch_bits: u64,
     size_bits: u64,
     direction: u8,
@@ -95,6 +102,9 @@ impl ShapeEntry {
             families: query.families.clone(),
             weight: query.weight,
             italic: query.italic,
+            oblique_bits: query.oblique_deg.map(f64::to_bits),
+            optical_sizing: query.optical_sizing,
+            italic_oblique_fallback: query.italic_oblique_fallback,
             stretch_bits: query.stretch.to_bits(),
             size_bits: query.size_px.to_bits(),
             direction: direction_tag(query.direction),
@@ -138,6 +148,9 @@ fn shape_hash(text: &str, query: &FontQuery, features: &BTreeMap<[u8; 4], u32>) 
     }
     query.weight.hash(&mut hasher);
     query.italic.hash(&mut hasher);
+    query.oblique_deg.map(f64::to_bits).hash(&mut hasher);
+    query.optical_sizing.hash(&mut hasher);
+    query.italic_oblique_fallback.hash(&mut hasher);
     query.stretch.to_bits().hash(&mut hasher);
     query.size_px.to_bits().hash(&mut hasher);
     direction_tag(query.direction).hash(&mut hasher);
@@ -165,6 +178,9 @@ fn entry_matches(
     entry.text == text
         && entry.weight == query.weight
         && entry.italic == query.italic
+        && entry.oblique_bits == query.oblique_deg.map(f64::to_bits)
+        && entry.optical_sizing == query.optical_sizing
+        && entry.italic_oblique_fallback == query.italic_oblique_fallback
         && entry.stretch_bits == query.stretch.to_bits()
         && entry.size_bits == query.size_px.to_bits()
         && entry.direction == direction_tag(query.direction)

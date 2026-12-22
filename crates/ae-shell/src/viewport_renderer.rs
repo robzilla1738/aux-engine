@@ -4657,6 +4657,7 @@ impl TextProvider for ShellGlyphText {
                 families: face.families.clone(),
                 weight: face.weight,
                 italic: face.italic,
+                oblique_deg: face.oblique_deg.map(f64::from),
                 stretch: f64::from(face.stretch),
                 size_px: f64::from(face.size_px),
                 ..FontQuery::default()

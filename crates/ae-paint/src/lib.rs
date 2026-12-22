@@ -20,9 +20,9 @@ pub mod properties;
 
 pub use builder::effects::{AnimatedPropertyHandles, resolve_animated_property_values};
 pub use builder::text::{
-    DecorationMetric, FontFaceId, FontPaletteMode, GlyphRun, ShapedGlyph, TextDecoration,
-    TextDecorationLine, TextDecorationStyle, TextDiagnostics, TextEmphasis, TextEmphasisFill,
-    TextEmphasisMark, TextEmphasisShape, TextShadow,
+    DecorationMetric, FontFaceId, FontPaletteMode, FontSynthesisFlags, GlyphRun, ShapedGlyph,
+    TextDecoration, TextDecorationLine, TextDecorationStyle, TextDiagnostics, TextEmphasis,
+    TextEmphasisFill, TextEmphasisMark, TextEmphasisShape, TextShadow,
 };
 pub use builder::{
     BuildDiagnostics, DisplayListBuilder, StyleMap, build_display_list, fragment_slot,

@@ -22,7 +22,7 @@ use crate::face::{Face, GlyphOutline, Variation};
 const FOREGROUND_COLOR_INDEX: u16 = 0xFFFF;
 
 /// Default CSS oblique slant angle in degrees (CSS Fonts 4 §2.4).
-const DEFAULT_OBLIQUE_DEG: f64 = 14.0;
+pub(crate) const DEFAULT_OBLIQUE_DEG: f64 = 14.0;
 
 /// Synthetic bold horizontal stroke offset as a fraction of font size.
 const SYNTHETIC_BOLD_EM_RATIO: f64 = 0.04;
@@ -145,15 +145,52 @@ impl SyntheticStyle {
         allow_weight: bool,
         allow_style: bool,
     ) -> Self {
+        Self::compute_oblique(
+            face,
+            want_weight,
+            want_italic,
+            None,
+            size_px,
+            allow_weight,
+            allow_style,
+        )
+    }
+
+    /// Like [`Self::compute`], with the CSS `font-style: oblique <angle>`
+    /// request carried explicitly (degrees; `None` for `normal`/`italic`).
+    ///
+    /// Spec: CSS Fonts 4 §7.3. A face with a variable `wght` axis renders a
+    /// clamped weight itself, so it never gets synthetic bold on top; a face
+    /// that can slant (italic default, `ital`/`slnt` axis, or a slanted
+    /// `@font-face` `font-style` descriptor) never gets synthetic oblique.
+    #[must_use]
+    pub fn compute_oblique(
+        face: &Face,
+        want_weight: u16,
+        want_italic: bool,
+        oblique_deg: Option<f64>,
+        size_px: f64,
+        allow_weight: bool,
+        allow_style: bool,
+    ) -> Self {
         let (_, max_weight) = face.weight_range();
-        let bold_offset_px =
-            if allow_weight && want_weight >= 600 && max_weight < 600 && size_px.is_finite() {
-                (size_px.max(0.0)) * SYNTHETIC_BOLD_EM_RATIO
-            } else {
-                0.0
-            };
-        let oblique_tan = if allow_style && want_italic && !face.italic() {
-            DEFAULT_OBLIQUE_DEG.to_radians().tan()
+        let bold_offset_px = if allow_weight
+            && want_weight >= 600
+            && max_weight < 600
+            && !face.has_weight_axis()
+            && size_px.is_finite()
+        {
+            (size_px.max(0.0)) * SYNTHETIC_BOLD_EM_RATIO
+        } else {
+            0.0
+        };
+        let want_slant = want_italic || oblique_deg.is_some_and(|deg| deg != 0.0);
+        let oblique_tan = if allow_style && want_slant && !face.supports_slant() {
+            oblique_deg
+                .unwrap_or(DEFAULT_OBLIQUE_DEG)
+                .clamp(-90.0, 90.0)
+                .to_radians()
+                .tan()
         } else {
             0.0
         };
@@ -184,7 +221,7 @@ pub struct PaletteInfo {
 }
 
 /// Base palette selector used inside [`FontPaletteSelection::Custom`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BasePalette {
     /// First palette flagged `USABLE_WITH_LIGHT_BACKGROUND`, or index `0`.
     Light,
@@ -195,7 +232,7 @@ pub enum BasePalette {
 }
 
 /// CSS `font-palette` selection (CSS Fonts 4 §9.1).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Hash)]
 pub enum FontPaletteSelection {
     /// Palette index `0` (`normal`).
     #[default]
@@ -655,6 +692,30 @@ impl Face {
             self,
             want_weight,
             want_italic,
+            size_px,
+            allow_weight,
+            allow_style,
+        )
+    }
+
+    /// Like [`Self::synthetic_style_for`] with the CSS oblique angle carried
+    /// explicitly (CSS Fonts 4 §7.3).
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn synthetic_style_for_oblique(
+        &self,
+        want_weight: u16,
+        want_italic: bool,
+        oblique_deg: Option<f64>,
+        size_px: f64,
+        allow_weight: bool,
+        allow_style: bool,
+    ) -> SyntheticStyle {
+        SyntheticStyle::compute_oblique(
+            self,
+            want_weight,
+            want_italic,
+            oblique_deg,
             size_px,
             allow_weight,
             allow_style,

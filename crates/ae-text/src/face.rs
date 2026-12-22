@@ -39,6 +39,56 @@ const AXIS_WIDTH: &str = "wdth";
 /// (CSS Fonts 4 §8.1).
 const AXIS_OPTICAL_SIZE: &str = "opsz";
 
+/// OpenType `slnt` axis tag (degrees, counter-clockwise positive).
+const AXIS_SLANT: &str = "slnt";
+
+/// OpenType `ital` axis tag (`0` upright, `1` italic).
+const AXIS_ITALIC: &str = "ital";
+
+/// Parses one serialized CSS `font-style` computed value.
+///
+/// Spec: CSS Fonts 4 §2.4 — `normal | italic | oblique <angle [-90deg,90deg]>?`.
+/// Returns `(italic, oblique_deg)` as [`FontQuery`] carries them: `normal` is
+/// `(false, None)`, `italic` is `(true, None)`, bare `oblique` is
+/// `(true, Some(14.0))`, and `oblique <angle>` carries its angle, slanted for
+/// matching exactly when the angle is not zero. `None` when the value is not a
+/// `font-style` value.
+#[must_use]
+pub fn parse_font_style(value: &str) -> Option<(bool, Option<f64>)> {
+    let trimmed = value.trim_matches(is_css_whitespace);
+    if trimmed.eq_ignore_ascii_case("normal") {
+        return Some((false, None));
+    }
+    if trimmed.eq_ignore_ascii_case("italic") {
+        return Some((true, None));
+    }
+    let rest = trimmed
+        .get(..7)
+        .filter(|head| head.eq_ignore_ascii_case("oblique"))
+        .map(|_| trimmed[7..].trim_matches(is_css_whitespace))?;
+    if rest.is_empty() {
+        return Some((true, Some(crate::color::DEFAULT_OBLIQUE_DEG)));
+    }
+    let unit_start = rest
+        .char_indices()
+        .find(|(_, c)| c.is_ascii_alphabetic())
+        .map_or(rest.len(), |(i, _)| i);
+    let (number, unit) = rest.split_at(unit_start);
+    let value: f64 = number.trim_matches(is_css_whitespace).parse().ok()?;
+    // Spec: CSS Values 4 §6.1 — angle units.
+    let angle = match unit.to_ascii_lowercase().as_str() {
+        "deg" => value,
+        "grad" => value * 0.9,
+        "rad" => value.to_degrees(),
+        "turn" => value * 360.0,
+        _ => return None,
+    };
+    if !angle.is_finite() || !(-90.0..=90.0).contains(&angle) {
+        return None;
+    }
+    Some((angle != 0.0, Some(angle)))
+}
+
 /// Parses one CSS `font-variation-settings` value into design-axis locations.
 ///
 /// Spec: CSS Fonts 4 §8.2. The value is `normal` or a comma-separated list of
@@ -518,6 +568,19 @@ pub struct FontQuery {
     pub lang: Option<String>,
     /// Explicit variation settings. `wght` is added from `weight` when absent.
     pub variations: Vec<Variation>,
+    /// CSS `font-style: oblique <angle>` in degrees. `None` for `normal` and
+    /// plain `italic`; `Some(14.0)` for the bare `oblique` keyword
+    /// (CSS Fonts 4 §2.4). [`Self::italic`] stays `true` for any oblique
+    /// request so face matching keeps treating italic and oblique faces as
+    /// slanted candidates.
+    pub oblique_deg: Option<f64>,
+    /// CSS `font-optical-sizing`: `true` for `auto` (the initial value),
+    /// which drives `opsz` from the used font size (CSS Fonts 4 §8.1).
+    pub optical_sizing: bool,
+    /// Whether an `italic` request may fall back to oblique faces: `false`
+    /// exactly when `font-synthesis-style` is `oblique-only`, which blocks
+    /// the italic-to-oblique fallback in matching (CSS Fonts 4 §5.2, §7.3).
+    pub italic_oblique_fallback: bool,
 }
 
 impl Default for FontQuery {
@@ -532,6 +595,9 @@ impl Default for FontQuery {
             unicode_bidi: UnicodeBidi::Normal,
             lang: None,
             variations: Vec::new(),
+            oblique_deg: None,
+            optical_sizing: true,
+            italic_oblique_fallback: true,
         }
     }
 }
@@ -555,11 +621,22 @@ impl FontQuery {
     /// the used size is the size `opsz` follows.
     #[must_use]
     pub fn resolved_variations(&self) -> Vec<Variation> {
-        let mut axes = Vec::with_capacity(3 + self.variations.len());
+        let mut axes = self.resolved_variations_base();
+        axes.extend(self.variations.iter().cloned());
+        axes
+    }
+
+    /// The property-implied axes alone: `wght`, `wdth`, and `opsz`, without
+    /// the explicit [`variations`](Self::variations) list or the slant axes.
+    /// [`Face::resolve_variations`] layers the face-dependent slant mapping,
+    /// the `@font-face` descriptor, and the property list on top of this.
+    pub(crate) fn resolved_variations_base(&self) -> Vec<Variation> {
+        let mut axes = Vec::with_capacity(4 + self.variations.len());
         axes.push((AXIS_WEIGHT.to_owned(), f32::from(self.weight)));
         axes.push((AXIS_WIDTH.to_owned(), axis_number(self.stretch)));
-        axes.push((AXIS_OPTICAL_SIZE.to_owned(), axis_number(self.size_px)));
-        axes.extend(self.variations.iter().cloned());
+        if self.optical_sizing {
+            axes.push((AXIS_OPTICAL_SIZE.to_owned(), axis_number(self.size_px)));
+        }
         axes
     }
 }
@@ -592,6 +669,48 @@ pub struct Face {
     font_index: u32,
     /// CSS `@font-face` `font-display` loading strategy (CSS Fonts 4 §4.9).
     font_display: crate::color::FontDisplay,
+    /// Whether the default instance declares itself italic (as opposed to
+    /// oblique): OS/2 italic class without an oblique angle.
+    default_italic: bool,
+    /// CSS `@font-face` `font-style` descriptor (CSS Fonts 4 §4.4).
+    style_descriptor: FaceStyleDescriptor,
+    /// CSS `@font-face` `font-variation-settings` descriptor axes
+    /// (CSS Fonts 4 §4.3), applied over property-implied axes and under the
+    /// `font-variation-settings` property.
+    descriptor_variations: Vec<Variation>,
+    /// The style-relevant `fvar` axes the face declares.
+    axes: FaceAxes,
+}
+
+/// The style-relevant `fvar` axes one face declares (CSS Fonts 4 §7.2).
+#[derive(Debug, Clone, Copy, Default)]
+struct FaceAxes {
+    /// `slnt` axis range in design units (degrees, counter-clockwise
+    /// positive), when the face declares one.
+    slnt_range: Option<(f64, f64)>,
+    /// Whether the face declares an `ital` axis.
+    ital: bool,
+    /// `wght` axis presence; a variable weight face never gets synthetic bold
+    /// because clamping into its range is the face's own rendering of the
+    /// request (CSS Fonts 4 §7.3).
+    wght: bool,
+}
+
+/// `@font-face` `font-style` descriptor as it affects matching and the slant
+/// axes (CSS Fonts 4 §4.4). `Auto` leaves the face's own attributes and axis
+/// ranges in force.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FaceStyleDescriptor {
+    /// No descriptor, or `auto`: matching uses the face's own style and the
+    /// full `slnt`/`ital` axis ranges without clamping.
+    Auto,
+    /// `normal`: an upright face (oblique angle `0deg`).
+    Normal,
+    /// `italic`.
+    Italic,
+    /// `oblique` with an inclusive angle range in CSS degrees
+    /// (clockwise-positive; a single angle is the degenerate range).
+    Oblique(f64, f64),
 }
 
 impl std::fmt::Debug for Face {
@@ -661,6 +780,15 @@ impl Face {
                     let hi = css_weight(axis.max_value());
                     (lo.min(hi), lo.max(hi))
                 });
+        let axes = FaceAxes {
+            slnt_range: font.axes().get_by_tag(Tag::new(b"slnt")).map(|axis| {
+                let lo = f64::from(axis.min_value());
+                let hi = f64::from(axis.max_value());
+                (lo.min(hi), lo.max(hi))
+            }),
+            ital: font.axes().get_by_tag(Tag::new(b"ital")).is_some(),
+            wght: font.axes().get_by_tag(Tag::new(b"wght")).is_some(),
+        };
         Ok(Self {
             font,
             family,
@@ -678,6 +806,10 @@ impl Face {
             unicode_ranges: Vec::new(),
             font_index: index,
             font_display: crate::color::FontDisplay::Auto,
+            default_italic: matches!(attrs.style, Style::Italic),
+            style_descriptor: FaceStyleDescriptor::Auto,
+            descriptor_variations: Vec::new(),
+            axes,
         })
     }
 
@@ -694,6 +826,206 @@ impl Face {
     pub fn with_font_display(mut self, display: crate::color::FontDisplay) -> Self {
         self.font_display = display;
         self
+    }
+
+    /// Sets the `@font-face` `font-style` descriptor (CSS Fonts 4 §4.4).
+    ///
+    /// An `italic` or `oblique` descriptor also marks the face slanted for
+    /// matching, the way an author declares an upright-defaulting variable
+    /// face as this family's italic member.
+    #[must_use]
+    pub fn with_style_descriptor(mut self, descriptor: FaceStyleDescriptor) -> Self {
+        self.style_descriptor = descriptor;
+        match descriptor {
+            FaceStyleDescriptor::Italic => self.italic = true,
+            FaceStyleDescriptor::Oblique(min_deg, max_deg) => {
+                self.italic = min_deg != 0.0 || max_deg != 0.0;
+            }
+            FaceStyleDescriptor::Normal => self.italic = false,
+            FaceStyleDescriptor::Auto => {}
+        }
+        self
+    }
+
+    /// Sets the `@font-face` `font-variation-settings` descriptor
+    /// (CSS Fonts 4 §4.3).
+    #[must_use]
+    pub fn with_variation_descriptor(mut self, variations: Vec<Variation>) -> Self {
+        self.descriptor_variations = variations;
+        self
+    }
+
+    /// Whether the face can render a slanted (`italic` or `oblique`) request
+    /// without synthesis: a slanted default instance, an `ital` or `slnt`
+    /// axis, or an `@font-face` descriptor that declares it slanted.
+    #[must_use]
+    pub fn supports_slant(&self) -> bool {
+        match self.style_descriptor {
+            FaceStyleDescriptor::Normal => false,
+            FaceStyleDescriptor::Italic => true,
+            FaceStyleDescriptor::Oblique(min_deg, max_deg) => min_deg != 0.0 || max_deg != 0.0,
+            FaceStyleDescriptor::Auto => {
+                self.italic
+                    || self.axes.ital
+                    || self
+                        .axes
+                        .slnt_range
+                        .is_some_and(|(lo, hi)| lo != 0.0 || hi != 0.0)
+            }
+        }
+    }
+
+    /// Whether the face has a variable `wght` axis (CSS Fonts 4 §5.2).
+    #[must_use]
+    pub fn has_weight_axis(&self) -> bool {
+        self.axes.wght
+    }
+
+    /// Whether the face renders a true italic design (an `ital` axis, an
+    /// italic default instance, or an `italic` `@font-face` descriptor), as
+    /// opposed to an oblique-only slant (CSS Fonts 4 §5.2).
+    #[must_use]
+    pub fn italic_capable(&self) -> bool {
+        match self.style_descriptor {
+            FaceStyleDescriptor::Italic => true,
+            FaceStyleDescriptor::Normal | FaceStyleDescriptor::Oblique(..) => false,
+            FaceStyleDescriptor::Auto => self.axes.ital || self.default_italic,
+        }
+    }
+
+    /// Whether the face can render an upright (`font-style: normal`) request:
+    /// an upright default instance, an axis that reaches the upright pole, or
+    /// an `@font-face` descriptor range containing `0deg`.
+    #[must_use]
+    pub fn supports_upright(&self) -> bool {
+        match self.style_descriptor {
+            FaceStyleDescriptor::Normal => true,
+            FaceStyleDescriptor::Italic => false,
+            FaceStyleDescriptor::Oblique(min_deg, max_deg) => {
+                min_deg.min(max_deg) <= 0.0 && 0.0 <= min_deg.max(max_deg)
+            }
+            FaceStyleDescriptor::Auto => {
+                !self.italic
+                    || self.axes.ital
+                    || self
+                        .axes
+                        .slnt_range
+                        .is_some_and(|(lo, hi)| lo <= 0.0 && hi >= 0.0)
+            }
+        }
+    }
+
+    /// Design-axis locations for `query` on this face.
+    ///
+    /// Spec: CSS Fonts 4 §7.1 and §7.2. Applied low to high, later values
+    /// superseding earlier ones per axis:
+    /// 1. axes the high-level properties imply — `wght` from `font-weight`,
+    ///    `wdth` from `font-stretch`, `opsz` from the used size
+    ///    (`font-optical-sizing: auto`), and the slant axes from `font-style`:
+    ///    `italic` sets `ital 1` on a face with an `ital` axis and otherwise
+    ///    `slnt` at the default oblique angle; `oblique <angle>` sets `slnt`
+    ///    to the negated CSS angle (OpenType `slnt` is counter-clockwise
+    ///    positive), clamped into the `@font-face` `font-style` descriptor
+    ///    range when one is declared (CSS Fonts 4 §4.4);
+    /// 2. the `@font-face` `font-variation-settings` descriptor (§4.3);
+    /// 3. the `font-variation-settings` property (§8.2).
+    ///
+    /// Axes the face lacks are dropped and out-of-range values are clamped by
+    /// the font when the instance is built.
+    #[must_use]
+    pub fn resolve_variations(&self, query: &FontQuery) -> Vec<Variation> {
+        let mut axes = query.resolved_variations_base();
+        self.push_slant_axes(query, &mut axes);
+        axes.extend(self.descriptor_variations.iter().cloned());
+        axes.extend(query.variations.iter().cloned());
+        // Deterministic last-wins per axis, preserving first-seen order.
+        let mut out: Vec<Variation> = Vec::with_capacity(axes.len());
+        for (tag, value) in axes {
+            if let Some(slot) = out.iter_mut().find(|(seen, _)| *seen == tag) {
+                slot.1 = value;
+            } else {
+                out.push((tag, value));
+            }
+        }
+        out
+    }
+
+    /// Pushes the `font-style`-implied slant axes for `query`.
+    ///
+    /// Spec: CSS Fonts 4 §7.2 — `font-style` *pins* both slant axes rather
+    /// than only moving the active one, because a face's `ital` or `slnt`
+    /// default need not be the upright pole: `normal` implies `ital 0` and
+    /// `slnt 0`, `italic` implies `ital 1` (falling back to the default
+    /// oblique angle on a `slnt`-only face), and `oblique <angle>` implies
+    /// `ital 0` with `slnt` at the negated CSS angle (OpenType `slnt` is
+    /// counter-clockwise positive). A `normal` `@font-face` `font-style`
+    /// descriptor declares the face upright outright, so every request pins
+    /// both axes to `0` and synthesis provides any slant (§4.4; WPT
+    /// `variations/font-slant-2c`, `font-slant-3`); an `oblique` descriptor
+    /// clamps the requested angle into its range.
+    fn push_slant_axes(&self, query: &FontQuery, axes: &mut Vec<Variation>) {
+        let has_slnt = self.axes.slnt_range.is_some();
+        let mut pin = |tag: &str, value: f64| {
+            axes.push((tag.to_owned(), axis_number(value)));
+        };
+        if matches!(self.style_descriptor, FaceStyleDescriptor::Normal) {
+            if self.axes.ital {
+                pin(AXIS_ITALIC, 0.0);
+            }
+            if has_slnt {
+                pin(AXIS_SLANT, 0.0);
+            }
+            return;
+        }
+        let oblique = match (query.italic, query.oblique_deg) {
+            // `font-style: oblique <angle>` (the bare keyword carries 14deg).
+            (_, Some(angle)) => Some(angle),
+            // `font-style: italic` picks the `ital` axis when the face has
+            // one, and otherwise behaves as the default oblique angle on a
+            // `slnt` face (§7.2, §5.2; WPT `variations/ital-variable`).
+            (true, None) => {
+                if self.axes.ital {
+                    pin(AXIS_ITALIC, 1.0);
+                    if has_slnt {
+                        pin(AXIS_SLANT, 0.0);
+                    }
+                    return;
+                }
+                Some(crate::color::DEFAULT_OBLIQUE_DEG)
+            }
+            (false, None) => None,
+        };
+        let Some(angle) = oblique else {
+            // `font-style: normal` pins both axes to the upright pole.
+            if self.axes.ital {
+                pin(AXIS_ITALIC, 0.0);
+            }
+            if has_slnt {
+                pin(AXIS_SLANT, 0.0);
+            }
+            return;
+        };
+        if !angle.is_finite() {
+            return;
+        }
+        if !has_slnt {
+            // An `ital`-only face renders a non-zero oblique request with its
+            // italic design (§7.2).
+            if self.axes.ital {
+                pin(AXIS_ITALIC, if angle == 0.0 { 0.0 } else { 1.0 });
+            }
+            return;
+        }
+        let clamped = match self.style_descriptor {
+            FaceStyleDescriptor::Oblique(min_deg, max_deg) => {
+                angle.clamp(min_deg.min(max_deg), min_deg.max(max_deg))
+            }
+            _ => angle,
+        };
+        if self.axes.ital {
+            pin(AXIS_ITALIC, 0.0);
+        }
+        pin(AXIS_SLANT, -clamped);
     }
 
     /// Configured `@font-face` `font-display` strategy.
@@ -1089,8 +1421,12 @@ impl FontSet {
             return Ok(set.clone());
         }
         let sans = Face::from_bytes(&builtin_sans_font()?, 0)?;
+        let sans_bold = Face::from_bytes(&crate::builtin::builtin_bold_font(false)?, 0)?;
         let mono = Face::builtin()?;
-        Ok(BUILTIN.get_or_init(|| Self::new(vec![sans, mono])).clone())
+        let mono_bold = Face::from_bytes(&crate::builtin::builtin_bold_font(true)?, 0)?;
+        Ok(BUILTIN
+            .get_or_init(|| Self::new(vec![sans, sans_bold, mono, mono_bold]))
+            .clone())
     }
 
     #[must_use]
@@ -1200,7 +1536,7 @@ impl FontSet {
             return None;
         }
         let face = self.faces.get(index)?;
-        let variations = query.resolved_variations();
+        let variations = face.resolve_variations(query);
         let font = face.instantiate(&variations);
         let gid = font.charmap().map_unicode(u32::from('0'))?;
         let upem = f64::from(face.units_per_em());
@@ -1408,7 +1744,25 @@ fn best_match_iter(
     for index in indexes {
         let face = &faces[index];
         let default_rank = generic_default_rank(&face.family, generic);
-        let italic_mismatch = u8::from(face.italic != want_italic);
+        // Spec: CSS Fonts 4 §5.2 — slope distance, lower is better. An
+        // `italic` request prefers true italic faces, then oblique faces as
+        // fallback — unless `font-synthesis-style: oblique-only` blocks that
+        // fallback, which demotes oblique faces below upright ones (last
+        // resort). An `oblique` request takes any slant-capable face, and an
+        // upright request any face that can reach `0deg`.
+        let italic_mismatch = if query.italic && query.oblique_deg.is_none() {
+            if face.italic_capable() {
+                0
+            } else if face.supports_slant() {
+                if query.italic_oblique_fallback { 1 } else { 3 }
+            } else {
+                2
+            }
+        } else if want_italic {
+            if face.supports_slant() { 0 } else { 2 }
+        } else {
+            u8::from(!face.supports_upright()) * 2
+        };
         // Spec: CSS Fonts 4 §5.2 — variable fonts whose `wght` axis spans the
         // requested weight match at distance 0; outside the range, clamp to the
         // nearest endpoint.

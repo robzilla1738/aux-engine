@@ -18,13 +18,146 @@ use ae_text::{
 const MAX_SVG_BYTES: usize = 8 * 1024 * 1024;
 const MAX_BITMAP_BYTES: usize = 16 * 1024 * 1024;
 
-/// Maps a paint-layer palette mode to `ae-text`'s `CPAL` selector.
-pub(crate) fn palette_selection(mode: FontPaletteMode) -> FontPaletteSelection {
+/// One parsed `@font-palette-values` rule (CSS Fonts 4 §9.2).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PaletteValuesRule {
+    /// Case-sensitive `<dashed-ident>` name including the `--`.
+    pub(crate) name: String,
+    /// Parsed descriptors.
+    pub(crate) values: ae_css::font_face::FontPaletteValues,
+}
+
+/// Collects every `@font-palette-values` rule of `sheets` in source order.
+pub(crate) fn collect_palette_rules(
+    sheets: &[Arc<ae_css::stylesheet::Stylesheet>],
+) -> Vec<PaletteValuesRule> {
+    let mut rules = Vec::new();
+    for sheet in sheets {
+        for rule in &sheet.font_palette_values {
+            rules.push(PaletteValuesRule {
+                name: rule.name.clone(),
+                values: ae_css::font_face::parse_font_palette_values(&rule.descriptors),
+            });
+        }
+    }
+    rules
+}
+
+/// Resolves a computed `font-palette` value to `ae-text`'s `CPAL` selector
+/// against the matched `face` and the document's `@font-palette-values`
+/// rules.
+///
+/// Spec: CSS Fonts 4 §9.1–§9.2. A `<dashed-ident>` that names no rule for
+/// the face's family, and a `palette-mix()` whose face has no palettes,
+/// behave as `normal`.
+pub(crate) fn resolve_palette_mode(
+    mode: &FontPaletteMode,
+    face: &Face,
+    rules: &[PaletteValuesRule],
+) -> FontPaletteSelection {
     match mode {
         FontPaletteMode::Normal => FontPaletteSelection::Normal,
         FontPaletteMode::Light => FontPaletteSelection::Light,
         FontPaletteMode::Dark => FontPaletteSelection::Dark,
+        FontPaletteMode::Named(name) => {
+            named_palette_selection(name, face, rules).unwrap_or(FontPaletteSelection::Normal)
+        }
+        FontPaletteMode::Mix {
+            first,
+            second,
+            second_permille,
+        } => {
+            let palettes = face.color_palettes();
+            if palettes.is_empty() {
+                return FontPaletteSelection::Normal;
+            }
+            let first = ae_text::resolve_palette_colors(
+                &palettes,
+                &resolve_palette_mode(first, face, rules),
+            );
+            let second = ae_text::resolve_palette_colors(
+                &palettes,
+                &resolve_palette_mode(second, face, rules),
+            );
+            let weight = f64::from(*second_permille).clamp(0.0, 1000.0) / 1000.0;
+            let entries = first.len().max(second.len());
+            let mut overrides = Vec::with_capacity(entries);
+            for index in 0..entries {
+                let a = first.get(index).copied().unwrap_or([0, 0, 0, 255]);
+                let b = second.get(index).copied().unwrap_or([0, 0, 0, 255]);
+                let Ok(entry) = u16::try_from(index) else {
+                    break;
+                };
+                overrides.push((entry, mix_srgba(a, b, weight)));
+            }
+            FontPaletteSelection::Custom {
+                base: ae_text::BasePalette::Index(0),
+                overrides,
+            }
+        }
     }
+}
+
+/// `@font-palette-values` lookup: among the rules declared under `name`
+/// whose `font-family` descriptor names the face's family (ASCII
+/// case-insensitively), the last declared wins (CSS Fonts 4 §9.2).
+fn named_palette_selection(
+    name: &str,
+    face: &Face,
+    rules: &[PaletteValuesRule],
+) -> Option<FontPaletteSelection> {
+    let family = face.family();
+    let rule = rules.iter().rev().find(|rule| {
+        rule.name == name
+            && rule
+                .values
+                .families
+                .iter()
+                .any(|candidate| candidate.eq_ignore_ascii_case(family))
+    })?;
+    let base = match rule.values.base_palette {
+        ae_css::font_face::PaletteBase::Light => ae_text::BasePalette::Light,
+        ae_css::font_face::PaletteBase::Dark => ae_text::BasePalette::Dark,
+        ae_css::font_face::PaletteBase::Index0 => ae_text::BasePalette::Index(0),
+        ae_css::font_face::PaletteBase::Index(index) => ae_text::BasePalette::Index(index),
+    };
+    let overrides = rule
+        .values
+        .override_colors
+        .iter()
+        .filter_map(|(entry, color)| {
+            // An index past `u16` cannot name a `CPAL` entry; it overrides
+            // nothing rather than invalidating its siblings.
+            u16::try_from(*entry)
+                .ok()
+                .map(|idx| (idx, color.to_u8_rgba()))
+        })
+        .collect();
+    Some(FontPaletteSelection::Custom { base, overrides })
+}
+
+/// Mixes two sRGBA entries with alpha-premultiplied interpolation
+/// (CSS Color 5 §3; `weight` is the second entry's share in `0..=1`).
+fn mix_srgba(a: [u8; 4], b: [u8; 4], weight: f64) -> [u8; 4] {
+    let alpha_a = f64::from(a[3]) / 255.0;
+    let alpha_b = f64::from(b[3]) / 255.0;
+    let alpha = alpha_a * (1.0 - weight) + alpha_b * weight;
+    let mut out = [0_u8; 4];
+    for channel in 0..3 {
+        let pre_a = f64::from(a[channel]) * alpha_a;
+        let pre_b = f64::from(b[channel]) * alpha_b;
+        let pre = pre_a * (1.0 - weight) + pre_b * weight;
+        let value = if alpha > 0.0 { pre / alpha } else { 0.0 };
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        {
+            out[channel] = value.round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    {
+        out[3] = (alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+    }
+    out
 }
 
 /// Lowers one glyph if the face carries `COLR`, `sbix`/`CBDT`/`EBDT`, or `SVG ` data.
@@ -37,7 +170,7 @@ pub(crate) fn lower_color_glyph(
     glyph_id: u32,
     size_px: f32,
     variations: &[Variation],
-    palette: FontPaletteMode,
+    palette: &FontPaletteSelection,
     origin: Point,
     transform: AffineTransform,
     foreground: LinearColor,
@@ -68,13 +201,12 @@ pub(crate) fn lower_color_glyph(
 
     // 2. COLRv1 / COLRv0 vector color glyphs with CPAL palettes & variation deltas.
     let mut colr_cmds = Vec::new();
-    let sel = palette_selection(palette);
     if face.paint_color_glyph(
         glyph_id,
         f64::from(size_px),
         variations,
         fg_srgba,
-        &sel,
+        palette,
         &mut colr_cmds,
     ) && !colr_cmds.is_empty()
     {
@@ -565,9 +697,8 @@ fn narrow(value: f64) -> f32 {
 mod tests {
     use std::path::PathBuf;
 
-    use ae_paint::FontPaletteMode;
     use ae_raster::{AffineTransform, CpuRasterizer, DisplayScene, LinearColor, Point};
-    use ae_text::{Face, FontQuery, FontSet, shape_text};
+    use ae_text::{Face, FontPaletteSelection, FontQuery, FontSet, shape_text};
 
     use super::lower_color_glyph;
 
@@ -614,7 +745,7 @@ mod tests {
             gid,
             32.0,
             &[],
-            FontPaletteMode::Normal,
+            &FontPaletteSelection::Normal,
             Point { x: 4.0, y: 36.0 },
             AffineTransform::IDENTITY,
             LinearColor::BLACK,
@@ -626,7 +757,7 @@ mod tests {
             gid,
             32.0,
             &[],
-            FontPaletteMode::Dark,
+            &FontPaletteSelection::Dark,
             Point { x: 4.0, y: 36.0 },
             AffineTransform::IDENTITY,
             LinearColor::BLACK,

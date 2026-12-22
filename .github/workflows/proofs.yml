@@ -1,0 +1,159 @@
+name: Formal Proofs
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    # Nightly full proof suite (02:30 UTC)
+    - cron: "30 2 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  AUX_STRICT_PROOFS: "1"
+
+jobs:
+  verus:
+    name: Verus (strict --no-cheating)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Verus pinned toolchain (1.100.1)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+
+      - name: Install pinned Verus 0.2026.12.20.7c69201
+        run: |
+          set -euo pipefail
+          curl -fsSLO "https://github.com/verus-lang/verus/releases/download/release%2F0.2026.12.20.7c69201/verus-0.2026.12.20.7c69201-x86-linux.zip"
+          echo "eadaef1792343e7bb8c220d63411d228d898085f5a66bca79e15754cf443b365  verus-0.2026.12.20.7c69201-x86-linux.zip" | sha256sum -c -
+          unzip -q verus-0.2026.12.20.7c69201-x86-linux.zip -d "$RUNNER_TEMP/verus"
+          echo "$RUNNER_TEMP/verus/verus-x86-linux" >> "$GITHUB_PATH"
+
+      - name: Verify all Verus models
+        run: AUX_STRICT_PROOFS=1 tools/proofs/run-verus.sh
+
+      - name: Run Verus negative controls
+        run: tools/proofs/run-negative-controls.sh verus
+
+      - name: Upload Verus proof logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: proof-logs-verus
+          path: target/proof-logs/
+
+  smt-isle:
+    name: SMT-ISLE (Z3, all ARM64 & x86-64 rules)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Z3 4.15.4
+        run: |
+          set -euo pipefail
+          curl -fsSLO "https://github.com/Z3Prover/z3/releases/download/z3-4.15.4/z3-4.15.4-x64-glibc-2.39.zip"
+          echo "a41b690e89c343931471506cdc6d957b6044a200fd2d240cc017432afdff7d3e  z3-4.15.4-x64-glibc-2.39.zip" | sha256sum -c -
+          unzip -q z3-4.15.4-x64-glibc-2.39.zip -d "$RUNNER_TEMP/z3"
+          echo "$RUNNER_TEMP/z3/z3-4.15.4-x64-glibc-2.39/bin" >> "$GITHUB_PATH"
+
+      - name: Verify all SMT-ISLE proofs and rule coverage
+        run: tools/proofs/run-smt.sh
+
+      - name: Run SMT negative controls
+        run: tools/proofs/run-negative-controls.sh smt
+
+      - name: Upload SMT proof logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: proof-logs-smt-isle
+          path: target/proof-logs/
+
+  kani:
+    name: Kani bounded model checking (ae-gc, ae-url)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Kani pinned nightly toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-08-21
+          components: rust-src
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install pinned Kani 0.68.0
+        run: |
+          set -euo pipefail
+          curl -fsSLO "https://github.com/model-checking/kani/releases/download/kani-0.68.0/kani-0.68.0-x86_64-unknown-linux-gnu.tar.gz"
+          echo "32e2b484d73ede0bbf64a2cf0879c4259422497d8aec4ee67d448de9ae7843d3  kani-0.68.0-x86_64-unknown-linux-gnu.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/kani"
+          tar -xzf kani-0.68.0-x86_64-unknown-linux-gnu.tar.gz -C "$RUNNER_TEMP/kani"
+          KANI_ROOT="$RUNNER_TEMP/kani/kani-0.68.0"
+          ln -sf kani-driver "$KANI_ROOT/bin/cargo-kani"
+          ln -sf kani-driver "$KANI_ROOT/bin/kani"
+          ln -sfn "$(dirname "$(dirname "$(rustup which --toolchain nightly-2026-08-21 rustc)")")" "$KANI_ROOT/toolchain"
+          echo "KANI_HOME=$RUNNER_TEMP/kani" >> "$GITHUB_ENV"
+          echo "RUSTUP_TOOLCHAIN=nightly-2026-08-21" >> "$GITHUB_ENV"
+          echo "$KANI_ROOT/bin" >> "$GITHUB_PATH"
+
+      - name: Run Kani proofs
+        run: tools/proofs/run-kani.sh
+
+      - name: Run Kani negative control
+        run: tools/proofs/run-negative-controls.sh kani
+
+      - name: Upload Kani proof logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: proof-logs-kani
+          path: target/proof-logs/
+
+  loom-exhaustive:
+    name: Loom exhaustive preemption model (SATB)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.0
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Loom exhaustive exploration
+        run: tools/proofs/run-sanitizers.sh loom-exhaustive
+
+      - name: Run Loom negative control
+        run: tools/proofs/run-negative-controls.sh loom
+
+      - name: Upload Loom proof logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: proof-logs-loom
+          path: target/proof-logs/

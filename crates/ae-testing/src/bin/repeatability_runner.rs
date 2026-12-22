@@ -24,6 +24,10 @@ use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
+use ae_testing::receipt::{
+    CorpusInfo, DesignInfo, EmitReceiptParams, ReceiptCounts, SelectionInfo, SelectionKind,
+    now_rfc3339_utc, probe_git, write_receipt_for_report,
+};
 use ae_testing::repeatability::{
     RepeatabilityReport, Suite, evaluate_repeatability, report_json, test262_status_map,
     wpt_status_map,
@@ -164,6 +168,9 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
 fn execute() -> Result<bool, String> {
     let args: Vec<String> = env::args().collect();
     let options = parse_args(&args)?;
+    let git_state =
+        probe_git(Path::new(".")).map_err(|error| format!("probe git state: {error}"))?;
+    let started_at = now_rfc3339_utc();
     let mut suites = Vec::new();
     if let Some(selection) = &options.wpt {
         suites.push(repeat_wpt(selection, options.repeat)?);
@@ -171,6 +178,7 @@ fn execute() -> Result<bool, String> {
     if let Some(selection) = &options.test262 {
         suites.push(repeat_test262(selection, options.repeat)?);
     }
+    let ended_at = now_rfc3339_utc();
     let jobs = options.test262.as_ref().map(|selection| selection.jobs);
     let document = report_json(options.repeat, ORDERING, jobs, &suites);
     if let Some(parent) = options.out.parent() {
@@ -179,6 +187,45 @@ fn execute() -> Result<bool, String> {
     }
     fs::write(&options.out, document)
         .map_err(|error| format!("write {}: {error}", options.out.display()))?;
+    let (mut pass, mut fail) = (0_u64, 0_u64);
+    for suite in &suites {
+        let rows = u64::try_from(suite.row_count).unwrap_or(0);
+        let diffs = u64::try_from(suite.diffs.len()).unwrap_or(0).min(rows);
+        pass = pass.saturating_add(rows.saturating_sub(diffs));
+        fail = fail.saturating_add(diffs);
+    }
+    let counts = ReceiptCounts::from_buckets(pass, fail, 0, 0, 0, 0, 0, 0)
+        .map_err(|error| error.to_string())?;
+    write_receipt_for_report(
+        &options.out,
+        EmitReceiptParams {
+            gate: "repeatability".to_owned(),
+            argv: args,
+            started_at,
+            ended_at,
+            corpus: CorpusInfo::named("repeatability"),
+            selection: SelectionInfo {
+                kind: SelectionKind::Subset,
+                expression: Some(format!("repeat={}", options.repeat)),
+                inventory_count: None,
+            },
+            counts,
+            tolerance: ae_specgen::JsonValue::Null,
+            timeout_ms: None,
+            process_model: "in-process".to_owned(),
+            reference: None,
+            design: Some(DesignInfo {
+                runs: Some(u64::try_from(options.repeat).unwrap_or(1)),
+                launches: Some(1),
+                order: Some(ORDERING.to_owned()),
+                seed: None,
+            }),
+            estimate: None,
+            aa: None,
+            git_state: Some(git_state),
+        },
+    )
+    .map_err(|error| error.to_string())?;
     report_to_stdout(&suites, &options.out);
     Ok(suites.iter().all(RepeatabilityReport::is_clean))
 }

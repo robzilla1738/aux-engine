@@ -1,5 +1,15 @@
 import { spawnSync } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { delimiter, join, resolve } from "node:path";
+
+import {
+  makeCorpus,
+  makeCounts,
+  makeSelection,
+  nowRfc3339Utc,
+  probeGit,
+  writeReceiptForFile,
+} from "../evidence/receipt.ts";
 
 type JsonObject = { [key: string]: JsonValue };
 type JsonValue = null | boolean | number | string | JsonValue[] | JsonObject;
@@ -243,7 +253,24 @@ function writeReport(config: CliConfig, rows: ComparisonRow[]): void {
   writeFileSync(config.outputPath, `${JSON.stringify(report, null, 2)}\n`);
 }
 
+function resolveExecutablePath(command: string): string {
+  const token = command.split(/\s+/u)[0] ?? command;
+  if (token.length === 0) throw new Error("aux adapter command is empty");
+  const candidate = resolve(token);
+  if (existsSync(candidate)) return candidate;
+  const pathEnv = process.env.PATH ?? "";
+  for (const dir of pathEnv.split(delimiter)) {
+    if (dir.length === 0) continue;
+    const resolved = join(dir, token);
+    if (existsSync(resolved)) return resolved;
+  }
+  throw new Error(`cannot resolve aux adapter binary '${token}' for binarySha256`);
+}
+
 function main(): void {
+  const repoRoot = resolve(import.meta.dirname, "../..");
+  const gitState = probeGit(repoRoot);
+  const startedAt = nowRfc3339Utc();
   const config = parseCli(process.argv.slice(2));
   const inputBytes = readFileSync(config.inputPath);
   if (inputBytes.length === 0) throw new Error("oracle input file is empty");
@@ -255,7 +282,24 @@ function main(): void {
     validateIdentity(outcome, config.caseId, config.kind, `reference adapter '${reference.engine}'`, reference.engine);
     rows.push(config.kind === "pixel-rgba8" ? comparePixels(aux, outcome) : compareCanonical(aux, outcome));
   }
+  const endedAt = nowRfc3339Utc();
   writeReport(config, rows);
+  const binaryPath = resolveExecutablePath(config.auxCommand);
+  const agreements = rows.filter((row) => row.agreement).length;
+  const discrepancies = rows.length - agreements;
+  writeReceiptForFile(config.outputPath, {
+    gate: `oracle/${config.kind}`,
+    repoRoot,
+    binaryPath,
+    argv: [process.argv[0] ?? "node", ...process.argv.slice(1)],
+    startedAt,
+    endedAt,
+    corpus: makeCorpus("differential-oracle"),
+    selection: makeSelection("subset", config.caseId, null),
+    counts: makeCounts({ pass: agreements, fail: discrepancies }),
+    processModel: "subprocess",
+    gitState,
+  });
   if (rows.some((row) => !row.agreement)) process.exitCode = 2;
 }
 

@@ -22,6 +22,10 @@ use std::io::Write as _;
 use std::path::PathBuf;
 
 use ae_testing::idlharness::{RunOptions, report_json, run};
+use ae_testing::receipt::{
+    CorpusInfo, EmitReceiptParams, ReceiptCounts, SelectionInfo, SelectionKind, now_rfc3339_utc,
+    probe_git, write_receipt_for_report,
+};
 
 const USAGE: &str = "\
 usage: wpt_idlharness_runner --tests <dir-or-file> --corpus-root <wpt-root> --out <json>
@@ -131,16 +135,70 @@ fn execute() -> Result<(), String> {
         let _ = write!(std::io::stdout().lock(), "{USAGE}");
         return Ok(());
     };
+    let git_state = probe_git(std::path::Path::new("."))
+        .map_err(|error| format!("probe git state: {error}"))?;
+    let started_at = now_rfc3339_utc();
     let report = run(&RunOptions {
         tests: parsed.tests,
         corpus_root: parsed.corpus_root,
-        filter: parsed.filter,
+        filter: parsed.filter.clone(),
         limit: parsed.limit,
         fuel: parsed.fuel,
     })
     .map_err(|error| error.to_string())?;
+    let ended_at = now_rfc3339_utc();
     write_json(&parsed.out, &report_json(&report))?;
     let totals = &report.totals;
+    let counts = ReceiptCounts::from_buckets(
+        u64::try_from(totals.pass).unwrap_or(0),
+        u64::try_from(totals.fail).unwrap_or(0),
+        u64::try_from(totals.error).unwrap_or(0),
+        0,
+        0,
+        u64::try_from(totals.unsupported).unwrap_or(0),
+        0,
+        0,
+    )
+    .map_err(|error| error.to_string())?;
+    let is_subset = parsed.filter.is_some() || parsed.limit.is_some();
+    let expression = is_subset.then(|| {
+        format!(
+            "filter={} limit={}",
+            parsed.filter.as_deref().unwrap_or("none"),
+            parsed
+                .limit
+                .map_or_else(|| "none".to_owned(), |n| n.to_string())
+        )
+    });
+    write_receipt_for_report(
+        &parsed.out,
+        EmitReceiptParams {
+            gate: "wpt/idlharness".to_owned(),
+            argv: args,
+            started_at,
+            ended_at,
+            corpus: CorpusInfo::named("wpt"),
+            selection: SelectionInfo {
+                kind: if is_subset {
+                    SelectionKind::Subset
+                } else {
+                    SelectionKind::Full
+                },
+                expression,
+                inventory_count: (!is_subset).then_some(counts.total),
+            },
+            counts,
+            tolerance: ae_specgen::JsonValue::Null,
+            timeout_ms: None,
+            process_model: "in-process".to_owned(),
+            reference: None,
+            design: None,
+            estimate: None,
+            aa: None,
+            git_state: Some(git_state),
+        },
+    )
+    .map_err(|error| error.to_string())?;
     let _ = writeln!(
         std::io::stdout().lock(),
         "wpt idlharness: {} files selected, {} executed, {} subtests: {} pass, {} fail, {} error, {} unsupported, {} missing interfaces",

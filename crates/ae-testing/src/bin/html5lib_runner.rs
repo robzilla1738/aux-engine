@@ -17,6 +17,10 @@ use ae_testing::html5lib::{
     TreeRunOptions, load_tokenizer_test, load_tree_construction_dat,
     run_tokenizer_cases_with_source, run_tree_construction_cases_with_source,
 };
+use ae_testing::receipt::{
+    CorpusInfo, EmitReceiptParams, GitState, ReceiptCounts, SelectionInfo, SelectionKind,
+    now_rfc3339_utc, probe_git, write_receipt_for_report,
+};
 
 fn main() {
     if let Err(err) = run() {
@@ -87,9 +91,13 @@ fn parse_args(args: &[String]) -> Result<RunnerArgs, String> {
     })
 }
 
+#[allow(clippy::too_many_lines)]
 fn run() -> Result<(), String> {
     let args: Vec<String> = env::args().collect();
     let parsed = parse_args(&args)?;
+    let git_state =
+        probe_git(Path::new(".")).map_err(|error| format!("probe git state: {error}"))?;
+    let started_at = now_rfc3339_utc();
     let tests = parsed.tests;
     let out = parsed.out;
     let limit = parsed.limit;
@@ -104,7 +112,16 @@ fn run() -> Result<(), String> {
     }
 
     if tree_mode {
-        return run_tree_mode(&files, limit, parsed.tree_only, &out);
+        return run_tree_mode(
+            &files,
+            limit,
+            filter.as_deref(),
+            parsed.tree_only,
+            &out,
+            &args,
+            started_at,
+            git_state,
+        );
     }
 
     let executor = AeHtmlTokenizerExecutor::new();
@@ -181,10 +198,26 @@ fn run() -> Result<(), String> {
         &reconciled_cases,
     );
 
+    let ended_at = now_rfc3339_utc();
     if let Some(parent) = out.parent() {
         fs::create_dir_all(parent).map_err(|err| format!("create {}: {err}", parent.display()))?;
     }
     fs::write(&out, &report).map_err(|err| format!("write {}: {err}", out.display()))?;
+    emit_html5lib_receipt(
+        &out,
+        "html5lib/tokenizer",
+        total_runs,
+        matched,
+        harness_errors,
+        limit.is_some() || filter.is_some(),
+        limit,
+        filter.as_deref(),
+        false,
+        &args,
+        started_at,
+        ended_at,
+        git_state,
+    )?;
     let _ = writeln!(
         std::io::stdout().lock(),
         "html5lib tokenizer: {matched}/{total_runs} matched ({token_mismatches} token, {error_mismatches} error, {harness_errors} harness, {reconciled} reconciled)"
@@ -192,11 +225,16 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn run_tree_mode(
     files: &[PathBuf],
     limit: Option<usize>,
+    filter: Option<&str>,
     tree_only: bool,
     out: &Path,
+    args: &[String],
+    started_at: String,
+    git_state: GitState,
 ) -> Result<(), String> {
     let executor = AeHtmlTreeBuilderExecutor::new();
     let options = TreeRunOptions {
@@ -281,14 +319,91 @@ fn run_tree_mode(
         &first_failures,
         &reconciled_cases,
     );
+    let ended_at = now_rfc3339_utc();
     if let Some(parent) = out.parent() {
         fs::create_dir_all(parent).map_err(|err| format!("create {}: {err}", parent.display()))?;
     }
     fs::write(out, &report).map_err(|err| format!("write {}: {err}", out.display()))?;
+    emit_html5lib_receipt(
+        out,
+        "html5lib/tree",
+        total,
+        matched,
+        harness_errors,
+        limit.is_some() || filter.is_some() || tree_only,
+        limit,
+        filter,
+        tree_only,
+        args,
+        started_at,
+        ended_at,
+        git_state,
+    )?;
     let _ = writeln!(
         std::io::stdout().lock(),
         "html5lib tree: {matched}/{total} matched ({tree_mismatches} tree, {error_mismatches} error, {count_mismatches} count, {harness_errors} harness, {diagnostics_ignored} diagnostics ignored, {reconciled} reconciled)"
     );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_html5lib_receipt(
+    out: &Path,
+    gate: &str,
+    total_runs: usize,
+    matched: usize,
+    harness_errors: usize,
+    is_subset: bool,
+    limit: Option<usize>,
+    filter: Option<&str>,
+    tree_only: bool,
+    args: &[String],
+    started_at: String,
+    ended_at: String,
+    git_state: GitState,
+) -> Result<(), String> {
+    let total = u64::try_from(total_runs).unwrap_or(0);
+    let pass = u64::try_from(matched).unwrap_or(0);
+    let error = u64::try_from(harness_errors).unwrap_or(0);
+    let fail = total.saturating_sub(pass).saturating_sub(error);
+    let counts = ReceiptCounts::from_buckets(pass, fail, error, 0, 0, 0, 0, 0)
+        .map_err(|err| err.to_string())?;
+    let expression = is_subset.then(|| {
+        format!(
+            "filter={} limit={} tree_only={tree_only}",
+            filter.unwrap_or("none"),
+            limit.map_or_else(|| "none".to_owned(), |n| n.to_string())
+        )
+    });
+    write_receipt_for_report(
+        out,
+        EmitReceiptParams {
+            gate: gate.to_owned(),
+            argv: args.to_vec(),
+            started_at,
+            ended_at,
+            corpus: CorpusInfo::named("html5lib-tests"),
+            selection: SelectionInfo {
+                kind: if is_subset {
+                    SelectionKind::Subset
+                } else {
+                    SelectionKind::Full
+                },
+                expression,
+                inventory_count: (!is_subset).then_some(counts.total),
+            },
+            counts,
+            tolerance: ae_specgen::JsonValue::Null,
+            timeout_ms: None,
+            process_model: "in-process".to_owned(),
+            reference: None,
+            design: None,
+            estimate: None,
+            aa: None,
+            git_state: Some(git_state),
+        },
+    )
+    .map_err(|err| err.to_string())?;
     Ok(())
 }
 

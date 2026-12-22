@@ -591,6 +591,40 @@ def run_lab(
     return receipt, exit_code
 
 
+def count_evidence_sites(document: dict[str, Any], receipt_v2: Any) -> dict[str, int]:
+    """Bucket each site exclusively using per-site status; never fabricate passes."""
+    sites = document.get("sites")
+    if not isinstance(sites, list) or not sites:
+        metrics = document.get("metrics") or {}
+        total = int(metrics.get("totalSites", 100))
+        crashes = min(total, max(0, int(metrics.get("crashes", 0))))
+        timeouts = min(total - crashes, max(0, int(metrics.get("timeouts", 0))))
+        unrun = max(0, total - crashes - timeouts)
+        return receipt_v2.make_counts(crash=crashes, timeout=timeouts, unrun=unrun)
+    passed = failed = crashes = timeouts = skipped = 0
+    for site in sites:
+        desktop = site.get("desktop") or {}
+        narrow = site.get("narrow") or {}
+        cats = (desktop.get("auxFailureCategory"), narrow.get("auxFailureCategory"))
+        if "engine-crash" in cats or "spawn-error" in cats:
+            crashes += 1
+        elif "engine-timeout" in cats:
+            timeouts += 1
+        elif site.get("overallStatus") == "challenge-blocked":
+            skipped += 1
+        elif site.get("overallStatus") == "recognizably-correct":
+            passed += 1
+        else:
+            failed += 1
+    return receipt_v2.make_counts(
+        passed=passed,
+        failed=failed,
+        crash=crashes,
+        timeout=timeouts,
+        skip=skipped,
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo-root", default=str(REPO_ROOT))
@@ -619,6 +653,16 @@ def main(argv: list[str] | None = None) -> int:
     )
     if not out_dir.is_absolute():
         out_dir = Path.cwd() / out_dir
+    sys.path.insert(0, str(REPO_ROOT / "tools" / "evidence"))
+    import receipt as receipt_v2
+
+    git_state: dict[str, object] | None = None
+    git_error: receipt_v2.ReceiptError | None = None
+    try:
+        git_state = receipt_v2.probe_git(repo_root)
+    except receipt_v2.ReceiptError as error:
+        git_error = error
+    started_at = receipt_v2.now_rfc3339_utc()
     receipt, exit_code = run_lab(
         repo_root,
         label=args.label,
@@ -627,8 +671,55 @@ def main(argv: list[str] | None = None) -> int:
         preflight_only=args.preflight_only,
         node_bin=args.node_bin or None,
     )
+    ended_at = receipt_v2.now_rfc3339_utc()
     out_receipt.parent.mkdir(parents=True, exist_ok=True)
     out_receipt.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    if git_error is not None:
+        if exit_code == 2 and "not a git repository" in str(git_error):
+            print(
+                f"100-site-lab: status={receipt['status']} blockers={len(receipt['blockers'])} -> {out_receipt}",
+                file=sys.stderr,
+            )
+            return exit_code
+        print(f"100-site-lab: {git_error}", file=sys.stderr)
+        return 1
+    live = receipt.get("live_lab")
+    if isinstance(live, dict) and out_evidence.is_file():
+        try:
+            evidence_doc = json.loads(out_evidence.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as error:
+            print(f"100-site-lab: invalid evidence JSON for receipt: {error}", file=sys.stderr)
+            return 1
+        counts = count_evidence_sites(evidence_doc, receipt_v2)
+    else:
+        counts = receipt_v2.make_counts(unrun=100)
+    aux_bin = repo_root / "target" / "release" / "ae-shell-headless"
+    if not aux_bin.is_file():
+        aux_bin = repo_root / "target" / "debug" / "ae-shell-headless"
+    if not aux_bin.is_file():
+        if receipt["status"] == "blocked":
+            aux_bin = Path(__file__).resolve()
+        else:
+            print("100-site-lab: ae-shell-headless binary not found for binarySha256", file=sys.stderr)
+            return 1
+    try:
+        receipt_v2.write_receipt_for_file(
+            out_receipt,
+            gate="compat-lab/100-sites",
+            repo_root=repo_root,
+            binary_path=aux_bin,
+            argv=[sys.argv[0], *(sys.argv[1:] if argv is None else argv)],
+            started_at=started_at,
+            ended_at=ended_at,
+            corpus=receipt_v2.make_corpus("compat-lab-100"),
+            selection=receipt_v2.make_selection("full", args.label, counts["total"]),
+            counts=counts,
+            process_model="subprocess",
+            git_state=git_state,
+        )
+    except (receipt_v2.ReceiptError, OSError) as error:
+        print(f"100-site-lab: {error}", file=sys.stderr)
+        return 1
     print(
         f"100-site-lab: status={receipt['status']} blockers={len(receipt['blockers'])} -> {out_receipt}",
         file=sys.stderr,

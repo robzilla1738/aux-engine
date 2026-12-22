@@ -316,6 +316,41 @@ def write(out: Path, name: str, document: dict) -> None:
     (out / name).write_text(json.dumps(document, indent=2, sort_keys=True) + "\n")
 
 
+def receipt_counts(summary: dict) -> tuple[int, int, int]:
+    """Count every condition checked by `summary["all_green"]` as (pass, fail, unrun)."""
+    passed = 0
+    failed = 0
+    unrun = 0
+    for row in summary["gates"]:
+        if row["status"] == "pass":
+            passed += 1
+        elif row["status"] == "fail":
+            failed += 1
+        else:
+            unrun += 1
+    ipc_status = summary["ipc"]["status"]
+    if ipc_status == "pass":
+        passed += 1
+    elif ipc_status == "fail":
+        failed += 1
+    else:
+        unrun += 1
+    if summary["specgen"]:
+        passed += 1
+    else:
+        failed += 1
+    if not summary["cases"]:
+        failed += 1
+    for row in summary["cases"]:
+        if row["status"] == "pass":
+            passed += 1
+        elif row["status"] == "fail":
+            failed += 1
+        else:
+            unrun += 1
+    return passed, failed, unrun
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--out", required=True, type=Path)
@@ -323,6 +358,16 @@ def main(argv: list[str]) -> int:
     args = parser.parse_args(argv)
 
     root = Path.cwd()
+    repo_root = Path(__file__).resolve().parents[2]
+    sys.path.insert(0, str(repo_root / "tools" / "evidence"))
+    import receipt as receipt_v2
+
+    try:
+        git_state = receipt_v2.probe_git(repo_root)
+    except receipt_v2.ReceiptError as error:
+        print(f"verify-evidence: {error}", file=sys.stderr)
+        return 1
+    started_at = receipt_v2.now_rfc3339_utc()
     out = (root / args.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
 
@@ -342,9 +387,29 @@ def main(argv: list[str]) -> int:
         and all(row["status"] == "pass" for row in summary["cases"])
         and bool(summary["specgen"])
     )
+    ended_at = receipt_v2.now_rfc3339_utc()
 
     write(out, "summary.json", summary)
     (out / "report.md").write_text(report(summary))
+    passed, failed, unrun = receipt_counts(summary)
+    try:
+        receipt_v2.write_receipt_for_file(
+            out / "summary.json",
+            gate="ci/verify-evidence",
+            repo_root=repo_root,
+            binary_path=Path(__file__).resolve(),
+            argv=[sys.argv[0], *argv],
+            started_at=started_at,
+            ended_at=ended_at,
+            corpus=receipt_v2.make_corpus("workspace-verify"),
+            selection=receipt_v2.make_selection("subset" if args.skip_verify else "full", "skip-verify" if args.skip_verify else None, None),
+            counts=receipt_v2.make_counts(passed=passed, failed=failed, unrun=unrun),
+            process_model="orchestrator",
+            git_state=git_state,
+        )
+    except (receipt_v2.ReceiptError, OSError) as error:
+        print(f"verify-evidence: {error}", file=sys.stderr)
+        return 1
     print(f"evidence written to {out}")
     print(f"all green: {summary['all_green']}")
     return 0 if summary["all_green"] else 1

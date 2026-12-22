@@ -615,6 +615,16 @@ def main(argv: list[str] | None = None) -> int:
     meta_out = Path(args.meta_out) if args.meta_out else None
     if meta_out is not None and not meta_out.is_absolute():
         meta_out = Path.cwd() / meta_out
+    repo_root = Path(__file__).resolve().parents[2]
+    sys.path.insert(0, str(repo_root / "tools" / "evidence"))
+    import receipt as receipt_v2
+
+    try:
+        git_state = receipt_v2.probe_git(repo_root)
+    except receipt_v2.ReceiptError as error:
+        print(f"test262-all-tiers: {error}", file=sys.stderr)
+        return 1
+    started_at = receipt_v2.now_rfc3339_utc()
     try:
         result = run_orchestrator(
             tests_root=Path(args.tests_root),
@@ -631,7 +641,32 @@ def main(argv: list[str] | None = None) -> int:
     except OrchestratorError as error:
         print(f"test262-all-tiers: {error}", file=sys.stderr)
         return 1
+    ended_at = receipt_v2.now_rfc3339_utc()
     meta = result["meta"]
+    passed = sum(int(meta["tiers"][tier]["passed"]) for tier in TIERS)
+    errors = sum(int(meta["tiers"][tier]["harness_errors"]) for tier in TIERS)
+    total = sum(int(meta["tiers"][tier]["total"]) for tier in TIERS)
+    failed = max(0, total - passed - errors)
+    scope = str(meta["denominator_scope"])
+    selection_kind = "full" if scope == "full-corpus" else "subset"
+    try:
+        receipt_v2.write_receipt_for_file(
+            out_path,
+            gate="test262/full/all-tiers" if selection_kind == "full" else "test262/subset/all-tiers",
+            repo_root=repo_root,
+            binary_path=Path(args.runner),
+            argv=[sys.argv[0], *(sys.argv[1:] if argv is None else argv)],
+            started_at=started_at,
+            ended_at=ended_at,
+            corpus=receipt_v2.make_corpus("test262"),
+            selection=receipt_v2.make_selection(selection_kind, scope, total if selection_kind == "full" else None),
+            counts=receipt_v2.make_counts(passed=passed, failed=failed, error=errors),
+            process_model="subprocess-sharded",
+            git_state=git_state,
+        )
+    except (receipt_v2.ReceiptError, OSError) as error:
+        print(f"test262-all-tiers: {error}", file=sys.stderr)
+        return 1
     print(
         f"test262-all-tiers: {meta['case_count']} cases, {meta['chunk_count']} chunks "
         f"({meta['denominator_scope']}), executed {result['executed_chunks']}, "

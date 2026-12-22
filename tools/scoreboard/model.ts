@@ -6,6 +6,7 @@
 
 export const SCOREBOARD_SCHEMA = "aux-engine/moonshot05-scoreboard/1";
 export const RECEIPT_SCHEMA = "aux-engine/moonshot05-receipt/1";
+export const RECEIPT_V2_SCHEMA = "aux-engine/receipt/2";
 export const VERIFY_RECEIPT_SCHEMA = "aux-engine/verify-receipt/1";
 
 export type GateStatus = "pass" | "fail" | "unmeasured" | "pending";
@@ -42,7 +43,8 @@ export type ObservationKind =
   | "perf-rss"
   | "verify-log"
   | "verify-receipt"
-  | "moonshot-receipt";
+  | "moonshot-receipt"
+  | "receipt-v2";
 
 export interface ConformanceCounts {
   passed: number;
@@ -139,6 +141,8 @@ export interface ReceiptObservation {
   subtests: SubtestReceiptData | null;
   baselinePath: string;
   isMoonshotReceipt: boolean;
+  isReceiptV2: boolean;
+  stale: boolean;
 }
 
 export interface LoadOptions {

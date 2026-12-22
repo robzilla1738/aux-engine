@@ -69,6 +69,10 @@ use std::time::{Duration, Instant};
 use ae_gc::GcConfig;
 use ae_js_vm::Realm;
 use ae_specgen::{JsonValue, to_json_string_pretty};
+use ae_testing::receipt::{
+    CorpusInfo, DesignInfo, EmitReceiptParams, ReceiptCounts, SelectionInfo, SelectionKind,
+    now_rfc3339_utc, probe_git, write_receipt_for_report,
+};
 
 /// Stable schema identifier of a JIT bench document.
 const SCHEMA: &str = "aux-engine-jit-bench/1";
@@ -102,11 +106,57 @@ fn main() -> ExitCode {
 
 fn execute(args: &[String]) -> Result<(), BenchError> {
     let options = parse_options(args)?;
+    let git_state = if options.out.is_some() {
+        Some(
+            probe_git(std::path::Path::new("."))
+                .map_err(|error| BenchError::Io(format!("probe git state: {error}")))?,
+        )
+    } else {
+        None
+    };
+    let started_at = now_rfc3339_utc();
     let report = measure(&options)?;
+    let ended_at = now_rfc3339_utc();
     let json = report_json(&report);
     match &options.out {
-        Some(path) => fs::write(path, json)
-            .map_err(|error| BenchError::Io(format!("write {}: {error}", path.display()))),
+        Some(path) => {
+            fs::write(path, json)
+                .map_err(|error| BenchError::Io(format!("write {}: {error}", path.display())))?;
+            let pass = u64::try_from(report.workloads.len()).unwrap_or(0);
+            let counts = ReceiptCounts::from_buckets(pass, 0, 0, 0, 0, 0, 0, 0)
+                .map_err(|error| BenchError::Io(error.to_string()))?;
+            write_receipt_for_report(
+                path,
+                EmitReceiptParams {
+                    gate: "perf/jit-bench".to_owned(),
+                    argv: args.to_vec(),
+                    started_at,
+                    ended_at,
+                    corpus: CorpusInfo::named("jit-bench-arithmetic"),
+                    selection: SelectionInfo {
+                        kind: SelectionKind::Full,
+                        expression: Some(format!("clock={}", report.clock.as_str())),
+                        inventory_count: Some(counts.total),
+                    },
+                    counts,
+                    tolerance: JsonValue::Null,
+                    timeout_ms: None,
+                    process_model: "in-process".to_owned(),
+                    reference: None,
+                    design: Some(DesignInfo {
+                        runs: Some(u64::try_from(report.iterations).unwrap_or(1)),
+                        launches: Some(1),
+                        order: Some("fixed".to_owned()),
+                        seed: Some(format!("0x{:x}", report.seed)),
+                    }),
+                    estimate: None,
+                    aa: None,
+                    git_state,
+                },
+            )
+            .map_err(|error| BenchError::Io(error.to_string()))?;
+            Ok(())
+        }
         None => std::io::stdout()
             .lock()
             .write_all(json.as_bytes())

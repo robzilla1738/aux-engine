@@ -25,6 +25,10 @@ use std::time::Instant;
 
 use ae_base::phase_trace::Phase;
 use ae_shell_headless::render::{RenderOptions, render_url};
+use ae_testing::receipt::{
+    CorpusInfo, EmitReceiptParams, ReceiptCounts, SelectionInfo, SelectionKind, now_rfc3339_utc,
+    probe_git, sha256_file, write_receipt_for_report,
+};
 use ae_testing::replay::{ReplayCorpus, ReplayServer};
 
 const AUX_REPORT_SCHEMA: &str = "aux-engine/replay-aux/1";
@@ -127,6 +131,7 @@ fn run() -> Result<(), String> {
     let out = args.out.ok_or("missing --out")?;
     measure(
         &corpus,
+        &args.corpus,
         &base_url,
         &out,
         args.trace_dir.as_deref(),
@@ -166,15 +171,20 @@ struct PageResult {
     trace_path: Option<String>,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn measure(
     corpus: &ReplayCorpus,
+    corpus_path: &Path,
     base_url: &str,
     out: &Path,
     trace_dir: Option<&Path>,
     width: f64,
     height: f64,
 ) -> Result<(), String> {
+    let git_state =
+        probe_git(Path::new(".")).map_err(|error| format!("probe git state: {error}"))?;
+    let started_at = now_rfc3339_utc();
+    let corpus_digest = sha256_file(corpus_path).ok();
     if let Some(dir) = trace_dir {
         std::fs::create_dir_all(dir)
             .map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
@@ -245,6 +255,7 @@ fn measure(
             }
         }
     }
+    let ended_at = now_rfc3339_utc();
     let report = build_report(corpus.pages.len(), succeeded, &results);
     if let Some(parent) = out.parent()
         && !parent.as_os_str().is_empty()
@@ -254,6 +265,41 @@ fn measure(
     }
     std::fs::write(out, &report)
         .map_err(|error| format!("cannot write {}: {error}", out.display()))?;
+    let pass = u64::try_from(succeeded).unwrap_or(0);
+    let fail = u64::try_from(corpus.pages.len().saturating_sub(succeeded)).unwrap_or(0);
+    let counts = ReceiptCounts::from_buckets(pass, fail, 0, 0, 0, 0, 0, 0)
+        .map_err(|error| error.to_string())?;
+    let argv: Vec<String> = env::args().collect();
+    write_receipt_for_report(
+        out,
+        EmitReceiptParams {
+            gate: "perf/replay-aux".to_owned(),
+            argv,
+            started_at,
+            ended_at,
+            corpus: CorpusInfo {
+                name: "replay-300".to_owned(),
+                revision: None,
+                digest: corpus_digest,
+                patch_digest: None,
+            },
+            selection: SelectionInfo {
+                kind: SelectionKind::Full,
+                expression: None,
+                inventory_count: Some(counts.total),
+            },
+            counts,
+            tolerance: ae_specgen::JsonValue::Null,
+            timeout_ms: None,
+            process_model: "in-process".to_owned(),
+            reference: None,
+            design: None,
+            estimate: None,
+            aa: None,
+            git_state: Some(git_state),
+        },
+    )
+    .map_err(|error| error.to_string())?;
     if succeeded != corpus.pages.len() {
         return Err(format!(
             "{} of {} pages failed; report written to {}",

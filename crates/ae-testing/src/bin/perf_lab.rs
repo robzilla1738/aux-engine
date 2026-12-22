@@ -30,6 +30,10 @@ use ae_testing::memory::{
     MEMORY_TAB_COUNTS, TabMemorySample, check_memory_ratio, run_memory_corpus,
 };
 use ae_testing::perf::{PerfReport, PerfRunOptions, local_workload, run_workload};
+use ae_testing::receipt::{
+    CorpusInfo, DesignInfo, EmitReceiptParams, ReceiptCounts, SelectionInfo, SelectionKind,
+    now_rfc3339_utc, probe_git, write_receipt_for_report,
+};
 use ae_testing::startup::{
     COLD_START_BUDGET_NS, ColdStartSample, SPARE_ASSIGN_BUDGET_NS, SpareAssignSample,
     check_cold_start, check_spare_assign, locate_renderer_binary, sample_cold_start,
@@ -183,6 +187,9 @@ struct LabInputs {
 fn execute() -> Result<(), String> {
     let args: Vec<String> = env::args().collect();
     let parsed = parse_args(&args)?;
+    let git_state = probe_git(std::path::Path::new("."))
+        .map_err(|error| format!("probe git state: {error}"))?;
+    let started_at = now_rfc3339_utc();
 
     let workload = local_workload();
     let report = run_workload(&workload, parsed.options).map_err(|error| error.to_string())?;
@@ -210,8 +217,50 @@ fn execute() -> Result<(), String> {
     };
 
     let gates = evaluate_gates(&inputs, parsed.aux_rss_mb, parsed.reference_rss_mb);
+    let ended_at = now_rfc3339_utc();
     let document = lab_json(&parsed, &report, &inputs, &gates);
     write_json(&parsed.out, &document)?;
+    let (mut pass, mut fail, mut skip, mut unrun) = (0_u64, 0_u64, 0_u64, 0_u64);
+    for gate in &gates {
+        match gate.state {
+            GateState::Pass => pass += 1,
+            GateState::Fail(_) => fail += 1,
+            GateState::Skipped(_) => skip += 1,
+            GateState::Pending(_) => unrun += 1,
+        }
+    }
+    let counts = ReceiptCounts::from_buckets(pass, fail, 0, 0, 0, skip, unrun, 0)
+        .map_err(|error| error.to_string())?;
+    write_receipt_for_report(
+        &parsed.out,
+        EmitReceiptParams {
+            gate: "perf-lab/local".to_owned(),
+            argv: args,
+            started_at,
+            ended_at,
+            corpus: CorpusInfo::named("perf-lab-local"),
+            selection: SelectionInfo {
+                kind: SelectionKind::Full,
+                expression: None,
+                inventory_count: Some(counts.total),
+            },
+            counts,
+            tolerance: JsonValue::Null,
+            timeout_ms: None,
+            process_model: "mixed".to_owned(),
+            reference: None,
+            design: Some(DesignInfo {
+                runs: Some(u64::try_from(parsed.options.iterations).unwrap_or(1)),
+                launches: Some(1),
+                order: Some("fixed".to_owned()),
+                seed: None,
+            }),
+            estimate: None,
+            aa: None,
+            git_state: Some(git_state),
+        },
+    )
+    .map_err(|error| error.to_string())?;
     print_summary(&report, &inputs, &gates);
 
     if parsed.enforce {

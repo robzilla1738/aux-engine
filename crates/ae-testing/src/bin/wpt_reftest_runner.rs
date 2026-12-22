@@ -98,6 +98,10 @@ use ae_raster::{LinearColor, RasterError};
 use ae_runtime::dom::layout_tree::LayoutTreeError;
 use ae_shell_headless::render::{RenderError, RenderOptions, render_html, render_xhtml};
 use ae_specgen::{JsonValue, to_json_string_pretty};
+use ae_testing::receipt::{
+    CorpusInfo, EmitReceiptParams, ReceiptCounts, SelectionInfo, SelectionKind, now_rfc3339_utc,
+    probe_git, write_receipt_for_report,
+};
 
 /// Receipt schema frozen by `tools/evidence/bundle.py`.
 const SCHEMA: &str = "aux-engine-wpt-reftest/1";
@@ -238,8 +242,13 @@ fn parse_args(args: &[String]) -> Result<RunnerArgs, String> {
     })
 }
 
+#[allow(clippy::too_many_lines)]
 fn run() -> Result<(), String> {
-    let args = parse_args(&env::args().collect::<Vec<_>>())?;
+    let command_line: Vec<String> = env::args().collect();
+    let args = parse_args(&command_line)?;
+    let git_state =
+        probe_git(Path::new(".")).map_err(|error| format!("probe git state: {error}"))?;
+    let started_at = now_rfc3339_utc();
     let cwd = env::current_dir().map_err(|error| format!("current directory: {error}"))?;
     let suite = args
         .suite
@@ -255,15 +264,76 @@ fn run() -> Result<(), String> {
         channel_threshold: args.channel_threshold,
         pixel_budget: args.pixel_budget,
         record_artifact_paths: args.artifact_paths,
-        filter: args.filter,
+        filter: args.filter.clone(),
         limit: args.limit,
-        suite,
+        suite: suite.clone(),
     };
     let report = run_suite(&options)?;
+    let ended_at = now_rfc3339_utc();
     let json = receipt_json(&report);
     write_json(&args.out, &json)?;
 
     let counters = report.counters();
+    let counts = ReceiptCounts::from_buckets(
+        u64::try_from(counters.passed).unwrap_or(0),
+        u64::try_from(counters.failed).unwrap_or(0),
+        u64::try_from(counters.errors).unwrap_or(0),
+        0,
+        0,
+        u64::try_from(counters.skipped).unwrap_or(0),
+        0,
+        0,
+    )
+    .map_err(|error| error.to_string())?;
+    let is_subset = args.filter.is_some() || args.limit.is_some();
+    let expression = is_subset.then(|| {
+        format!(
+            "filter={} limit={}",
+            args.filter.as_deref().unwrap_or("none"),
+            args.limit
+                .map_or_else(|| "none".to_owned(), |n| n.to_string())
+        )
+    });
+    let tolerance = JsonValue::Object(BTreeMap::from([
+        (
+            "channelThreshold".to_owned(),
+            JsonValue::Number(f64::from(args.channel_threshold)),
+        ),
+        (
+            "pixelBudget".to_owned(),
+            #[allow(clippy::cast_precision_loss)]
+            JsonValue::Number(args.pixel_budget as f64),
+        ),
+    ]));
+    write_receipt_for_report(
+        &args.out,
+        EmitReceiptParams {
+            gate: format!("wpt/reftest/{suite}"),
+            argv: command_line,
+            started_at,
+            ended_at,
+            corpus: CorpusInfo::named("wpt"),
+            selection: SelectionInfo {
+                kind: if is_subset {
+                    SelectionKind::Subset
+                } else {
+                    SelectionKind::Full
+                },
+                expression,
+                inventory_count: (!is_subset).then_some(counts.total),
+            },
+            counts,
+            tolerance,
+            timeout_ms: None,
+            process_model: "in-process".to_owned(),
+            reference: None,
+            design: None,
+            estimate: None,
+            aa: None,
+            git_state: Some(git_state),
+        },
+    )
+    .map_err(|error| error.to_string())?;
     let _ = writeln!(
         std::io::stdout().lock(),
         "wpt reftest {}: {} tests: {} pass, {} fail, {} error, {} skip -> {}",

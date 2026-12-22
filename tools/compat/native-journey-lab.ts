@@ -16,6 +16,15 @@ import {
 import { basename, dirname, join, resolve } from "node:path";
 import { inflateSync } from "node:zlib";
 
+import {
+  makeCorpus,
+  makeCounts,
+  makeSelection,
+  nowRfc3339Utc,
+  probeGit,
+  sha256File,
+  writeReceiptForFile,
+} from "../evidence/receipt.ts";
 import { detectChallengeUrl } from "./cdp-oracle.ts";
 import { loadJourneyManifest, type PinnedJourneySpec } from "./journey-lab.ts";
 import { asObject, parseJsonValue } from "./json-schema.ts";
@@ -1626,6 +1635,8 @@ function buildValidatedReport(
 
 async function runCli(): Promise<void> {
   const repoRoot = resolve(import.meta.dirname, "../..");
+  const gitState = probeGit(repoRoot);
+  const startedAt = nowRfc3339Utc();
   const opts = parseCli(repoRoot);
   const manifest = loadJourneyManifest(opts.manifestPath);
   const binaryPath = resolveAeShellBinary(repoRoot, opts.binaryPath);
@@ -1723,6 +1734,30 @@ async function runCli(): Promise<void> {
     mkdirSync(dirname(opts.saveEvidencePath), { recursive: true });
     writeFileSync(opts.saveEvidencePath, `${JSON.stringify(sanitized, null, 2)}\n`);
   }
+  const endedAt = nowRfc3339Utc();
+  const receiptTarget = opts.saveEvidencePath || outReport;
+  const isSubset = !opts.runAll && (opts.priorityOnly || opts.siteFilter !== null || opts.batch !== null);
+  writeReceiptForFile(receiptTarget, {
+    gate: `native-journeys/${manifest.journeys.length}`,
+    repoRoot,
+    binaryPath,
+    argv: [process.argv[0] ?? "node", ...process.argv.slice(1)],
+    startedAt,
+    endedAt,
+    corpus: makeCorpus("journeys-100", null, sha256File(opts.manifestPath)),
+    selection: makeSelection(
+      isSubset ? "subset" : "full",
+      isSubset ? opts.runLabel : null,
+      manifest.journeys.length,
+    ),
+    counts: makeCounts({
+      pass: dual.strict.allPassed,
+      fail: dual.strict.allFailed,
+      skip: dual.strict.allBlockedExternal,
+    }),
+    processModel: "native-window",
+    gitState,
+  });
 
   console.log("--- NATIVE JOURNEY SUMMARY (v3-strict vs v1-native-legacy on identical inputs) ---");
   console.log(

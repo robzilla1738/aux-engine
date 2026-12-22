@@ -400,3 +400,31 @@ test("committed docs/STATUS.md matches the generated scoreboard status", () => {
   }
   assert.doesNotMatch(templateSource, /\b\d{1,3}(,\d{3})+\b/u);
 });
+
+test("receipt v2 parses with computed status and legacy receipts remain parseable as stale", () => {
+  const root = makeRepo();
+  const fixturesDir = resolve(repoRoot, "tools/testing/fixtures/evidence/receipt-v2");
+  writeText(
+    root,
+    "evidence/conformance/v2-pass.receipt.json",
+    readFileSync(join(fixturesDir, "golden-valid-conformance.json"), "utf8"),
+  );
+  writeText(
+    root,
+    "evidence/conformance/v2-dirty.receipt.json",
+    readFileSync(join(fixturesDir, "golden-invalid-dirty.json"), "utf8"),
+  );
+  writeJson(root, "evidence/reftests/css-color.json", reftestDoc(2, 0));
+
+  const loaded = loadScoreboardInputs({ repoRoot: root, tipSha: TIP_A, baseRef: "" });
+  const v2 = loaded.observations.find((obs) => obs.path.endsWith("v2-pass.receipt.json"));
+  assert.ok(v2, "expected v2 receipt observation");
+  assert.equal(v2.isReceiptV2, true);
+  assert.equal(v2.stale, false);
+  assert.equal(v2.status, "pass");
+  const legacy = loaded.observations.find((obs) => obs.path.endsWith("css-color.json"));
+  assert.ok(legacy, "expected legacy reftest observation");
+  assert.equal(legacy.isReceiptV2, false);
+  assert.equal(legacy.stale, true);
+  assert.ok(loaded.parseErrors.some((msg) => msg.includes("v2-dirty.receipt.json")));
+});

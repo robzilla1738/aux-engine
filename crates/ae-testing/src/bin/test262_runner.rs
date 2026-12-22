@@ -11,6 +11,10 @@ use std::fs;
 use std::io::Write as _;
 use std::path::PathBuf;
 
+use ae_testing::receipt::{
+    CorpusInfo, EmitReceiptParams, ReceiptCounts, SelectionInfo, SelectionKind, now_rfc3339_utc,
+    probe_git, write_receipt_for_report,
+};
 use ae_testing::test262::{
     Test262Case, Test262Tier, Test262Tier0Oracle, load_selected_test262_cases,
     run_test262_tier_matrix_parallel, test262_parity_matrix_json,
@@ -27,6 +31,9 @@ fn main() {
 fn run() -> Result<(), String> {
     let args: Vec<String> = env::args().collect();
     let options = RunnerOptions::parse(&args)?;
+    let git_state = probe_git(std::path::Path::new("."))
+        .map_err(|error| format!("probe git state: {error}"))?;
+    let started_at = now_rfc3339_utc();
     let executor = AeJsVmTest262Executor::new(&options.harness).map_err(|err| err.message)?;
     let cases = load_selected_cases(&options)?;
     let started = std::time::Instant::now();
@@ -40,11 +47,13 @@ fn run() -> Result<(), String> {
         matrix.apply_tier0_oracle(&oracle);
     }
     let elapsed = started.elapsed();
+    let ended_at = now_rfc3339_utc();
     if let Some(parent) = options.out.parent() {
         fs::create_dir_all(parent).map_err(|err| format!("create {}: {err}", parent.display()))?;
     }
     fs::write(&options.out, test262_parity_matrix_json(&matrix))
         .map_err(|err| format!("write {}: {err}", options.out.display()))?;
+    emit_receipt(&options, &args, &matrix, started_at, ended_at, git_state)?;
     if let Some(oracle_path) = &options.tier0_oracle_out {
         let oracle = matrix.tier0_oracle();
         if let Some(parent) = oracle_path.parent() {
@@ -206,6 +215,83 @@ impl RunnerOptions {
             tier0_oracle_out,
         })
     }
+}
+
+fn emit_receipt(
+    options: &RunnerOptions,
+    args: &[String],
+    matrix: &ae_testing::test262::Test262ParityMatrix,
+    started_at: String,
+    ended_at: String,
+    git_state: ae_testing::receipt::GitState,
+) -> Result<(), String> {
+    let mut passed = 0_u64;
+    let mut failed = 0_u64;
+    let mut errors = 0_u64;
+    for summary in matrix.tier_summaries.values() {
+        let p = summary.passed;
+        let e = summary.harness_errors;
+        let t = summary.total;
+        passed = passed.saturating_add(p);
+        errors = errors.saturating_add(e);
+        failed = failed.saturating_add(t.saturating_sub(p).saturating_sub(e));
+    }
+    let counts = ReceiptCounts::from_buckets(passed, failed, errors, 0, 0, 0, 0, 0)
+        .map_err(|err| err.to_string())?;
+    let is_subset = options.limit.is_some()
+        || options.skip > 0
+        || options.filter.is_some()
+        || options.exclude.is_some();
+    let tier_labels = options
+        .tiers
+        .iter()
+        .map(|tier| tier.report_label())
+        .collect::<Vec<_>>()
+        .join(",");
+    let gate = if options.tiers.len() == 1 {
+        format!("test262/run/{tier_labels}")
+    } else {
+        "test262/run/all-tiers".to_owned()
+    };
+    let expr = format!(
+        "tiers={tier_labels} skip={} limit={} filter={} exclude={}",
+        options.skip,
+        options
+            .limit
+            .map_or_else(|| "none".to_owned(), |n| n.to_string()),
+        options.filter.as_deref().unwrap_or("none"),
+        options.exclude.as_deref().unwrap_or("none")
+    );
+    write_receipt_for_report(
+        &options.out,
+        EmitReceiptParams {
+            gate,
+            argv: args.to_vec(),
+            started_at,
+            ended_at,
+            corpus: CorpusInfo::named("test262"),
+            selection: SelectionInfo {
+                kind: if is_subset {
+                    SelectionKind::Subset
+                } else {
+                    SelectionKind::Full
+                },
+                expression: Some(expr),
+                inventory_count: (!is_subset).then_some(counts.total),
+            },
+            counts,
+            tolerance: ae_specgen::JsonValue::Null,
+            timeout_ms: None,
+            process_model: "in-process".to_owned(),
+            reference: None,
+            design: None,
+            estimate: None,
+            aa: None,
+            git_state: Some(git_state),
+        },
+    )
+    .map_err(|err| err.to_string())?;
+    Ok(())
 }
 
 fn load_selected_cases(options: &RunnerOptions) -> Result<Vec<Test262Case>, String> {

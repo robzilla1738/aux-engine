@@ -16,6 +16,10 @@ use std::fs;
 use std::io::Write as _;
 use std::path::PathBuf;
 
+use ae_testing::receipt::{
+    CorpusInfo, EmitReceiptParams, ReceiptCounts, SelectionInfo, SelectionKind, now_rfc3339_utc,
+    probe_git, write_receipt_for_report,
+};
 use ae_testing::wpt_wasm::{RunOptions, report_json, run};
 
 fn main() {
@@ -86,14 +90,70 @@ fn parse_args(args: &[String]) -> Result<RunnerArgs, String> {
 
 fn execute() -> Result<(), String> {
     let args: Vec<String> = env::args().collect();
-    let args = parse_args(&args)?;
+    let parsed = parse_args(&args)?;
+    let git_state = probe_git(std::path::Path::new("."))
+        .map_err(|error| format!("probe git state: {error}"))?;
+    let started_at = now_rfc3339_utc();
     let report = run(&RunOptions {
-        tests: args.tests,
-        url_root: args.root,
-        filter: args.filter,
-        limit: args.limit,
+        tests: parsed.tests,
+        url_root: parsed.root,
+        filter: parsed.filter.clone(),
+        limit: parsed.limit,
     })
     .map_err(|error| error.to_string())?;
-    fs::write(&args.out, report_json(&report))
-        .map_err(|error| format!("cannot write {}: {error}", args.out.display()))
+    let ended_at = now_rfc3339_utc();
+    fs::write(&parsed.out, report_json(&report))
+        .map_err(|error| format!("cannot write {}: {error}", parsed.out.display()))?;
+    let totals = &report.totals;
+    let counts = ReceiptCounts::from_buckets(
+        u64::try_from(totals.pass).unwrap_or(0),
+        u64::try_from(totals.fail).unwrap_or(0),
+        u64::try_from(totals.error).unwrap_or(0),
+        0,
+        0,
+        u64::try_from(totals.unsupported).unwrap_or(0),
+        0,
+        0,
+    )
+    .map_err(|error| error.to_string())?;
+    let is_subset = parsed.filter.is_some() || parsed.limit.is_some();
+    let expression = is_subset.then(|| {
+        format!(
+            "filter={} limit={}",
+            parsed.filter.as_deref().unwrap_or("none"),
+            parsed
+                .limit
+                .map_or_else(|| "none".to_owned(), |n| n.to_string())
+        )
+    });
+    write_receipt_for_report(
+        &parsed.out,
+        EmitReceiptParams {
+            gate: "wpt/wasm-jsapi".to_owned(),
+            argv: args,
+            started_at,
+            ended_at,
+            corpus: CorpusInfo::named("wpt"),
+            selection: SelectionInfo {
+                kind: if is_subset {
+                    SelectionKind::Subset
+                } else {
+                    SelectionKind::Full
+                },
+                expression,
+                inventory_count: (!is_subset).then_some(counts.total),
+            },
+            counts,
+            tolerance: ae_specgen::JsonValue::Null,
+            timeout_ms: None,
+            process_model: "in-process".to_owned(),
+            reference: None,
+            design: None,
+            estimate: None,
+            aa: None,
+            git_state: Some(git_state),
+        },
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(())
 }

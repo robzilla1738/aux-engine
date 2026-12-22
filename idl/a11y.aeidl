@@ -1,0 +1,196 @@
+import types;
+
+/// Streaming accessibility tree and assistive-technology action IPC interface.
+///
+/// Replaces the legacy 1,024-node, 256-byte text, and 512-focus-stop caps from §4.5
+/// with credit-paced chunked snapshots and optional `TreePipeHandle` bulk streaming.
+interface A11y @id(5) @version(1) {
+    /// Maximum UTF-8 bytes in a single accessibility text field chunk.
+    const MAX_TEXT_BYTES = 65536;
+    /// Maximum nodes carried in one chunked batch (unlimited batches per snapshot).
+    const MAX_NODES_PER_BATCH = 512;
+    /// Maximum focus stops carried in one chunked batch (unlimited batches per scan).
+    const MAX_FOCUS_PER_BATCH = 512;
+    /// Maximum UTF-8 bytes in a role name or DOM id.
+    const MAX_LABEL_BYTES = 4096;
+
+    /// Non-zero accessibility snapshot identifier.
+    id SnapshotId @nonzero;
+    /// Non-zero accessibility request identifier.
+    id A11yReqId @nonzero;
+
+    /// Move-only credit-controlled pipe for arbitrarily large accessibility snapshots.
+    handle TreePipeHandle;
+
+    /// Assistive technology action invoked on a live node.
+    enum A11yAction {
+        /// Primary click/press activation.
+        DoDefault = 0,
+        /// Moves keyboard focus to the node.
+        Focus = 1,
+        /// Scrolls the node into view.
+        ScrollIntoView = 2,
+        /// Replaces control value or text content.
+        SetValue = 3,
+        /// Expands or collapses a disclosure widget.
+        ToggleExpanded = 4,
+    }
+
+    /// Live-region politeness level.
+    enum LivePoliteness {
+        /// Announce politely when idle.
+        Polite = 0,
+        /// Interrupt and announce immediately.
+        Assertive = 1,
+    }
+
+    /// One accessible node in preorder traversal with no 256-byte text truncation.
+    struct A11yNodeData {
+        /// Snapshot-local node id.
+        node_id: u64,
+        /// Parent node id (`0` for root).
+        parent_id: u64,
+        /// ARIA/HTML-AAM role name.
+        role: string[MAX_LABEL_BYTES],
+        /// Heading level (`0` when not a heading).
+        level: u8,
+        /// Full computed `AccName` accessible name chunk.
+        name: string[MAX_TEXT_BYTES],
+        /// Full computed accessible description chunk.
+        description: string[MAX_TEXT_BYTES],
+        /// Control value text, when applicable.
+        value: string[MAX_TEXT_BYTES],
+        /// Element `id` attribute, empty when absent.
+        dom_id: string[MAX_LABEL_BYTES],
+        /// Child-owned DOM element handle (`0` if synthetic).
+        dom_handle: u64,
+        /// Focusable or active focus flag.
+        focused: bool,
+        /// Bounding box left edge in CSS pixels.
+        x: f32,
+        /// Bounding box top edge in CSS pixels.
+        y: f32,
+        /// Bounding box width in CSS pixels.
+        width: f32,
+        /// Bounding box height in CSS pixels.
+        height: f32,
+    }
+
+    /// One sequential focus stop with no 512-stop total cap.
+    struct FocusStopEntry {
+        /// Stop identifier within the view's tab order.
+        id: u64,
+        /// Renderer-owned DOM handle for the focusable element.
+        dom_handle: u64,
+        /// Label (`tag#id`) for diagnostics.
+        label: string[MAX_LABEL_BYTES],
+    }
+
+    /// Messages sent from the host accessibility bridge to the renderer.
+    messages HostToRenderer {
+        /// Starts streaming a full accessibility snapshot for `(view, nav)`.
+        RequestSnapshot = 1 {
+            /// Request id.
+            req_id: A11yReqId,
+            /// Target view.
+            view: ViewId,
+            /// Target navigation generation.
+            nav: NavId,
+            /// Initial credit in nodes.
+            initial_credit: u32,
+        }
+        /// Streams all sequential focus stops in chunked batches (no total cap).
+        RequestFocusStops = 2 {
+            /// Request id.
+            req_id: A11yReqId,
+            /// Target view.
+            view: ViewId,
+            /// Target navigation generation.
+            nav: NavId,
+            /// Initial credit in stops.
+            initial_credit: u32,
+        }
+        /// Grants additional batch credit for an active snapshot or focus scan.
+        Credit = 3 {
+            /// Request id.
+            req_id: A11yReqId,
+            /// Additional items permitted.
+            items: u32,
+        }
+        /// Executes an assistive-technology action against one node.
+        PerformAction = 4 {
+            /// Request id.
+            req_id: A11yReqId,
+            /// Target view.
+            view: ViewId,
+            /// Target navigation generation.
+            nav: NavId,
+            /// Renderer-owned DOM handle.
+            dom_handle: u64,
+            /// Action kind.
+            action: A11yAction,
+            /// Optional value payload for `SetValue`.
+            text_value: string[MAX_TEXT_BYTES],
+        }
+    }
+
+    /// Streamed accessibility data and events sent from the renderer to the host.
+    messages RendererToHost {
+        /// Opens a snapshot stream, optionally attaching a `TreePipeHandle`.
+        SnapshotBegin = 1 {
+            /// Request id.
+            req_id: A11yReqId,
+            /// Snapshot id.
+            snapshot_id: SnapshotId,
+            /// Target view.
+            view: ViewId,
+            /// Target navigation generation.
+            nav: NavId,
+            /// Optional move-only bulk pipe.
+            pipe: option<owned TreePipeHandle>,
+        }
+        /// Delivers one batch of accessible nodes (repeat until `SnapshotEnd`).
+        NodeBatch = 2 {
+            /// Request id.
+            req_id: A11yReqId,
+            /// Snapshot id.
+            snapshot_id: SnapshotId,
+            /// Nodes in preorder.
+            nodes: vec<A11yNodeData>[MAX_NODES_PER_BATCH],
+        }
+        /// Completes a snapshot stream with total node count.
+        SnapshotEnd = 3 {
+            /// Request id.
+            req_id: A11yReqId,
+            /// Snapshot id.
+            snapshot_id: SnapshotId,
+            /// Total nodes emitted across all batches.
+            total_nodes: u64,
+        }
+        /// Delivers one batch of focus stops (unlimited batches until `done = true`).
+        FocusStopsBatch = 4 {
+            /// Request id.
+            req_id: A11yReqId,
+            /// Focus stops in tab order.
+            stops: vec<FocusStopEntry>[MAX_FOCUS_PER_BATCH],
+            /// `true` on the final batch.
+            done: bool,
+        }
+        /// Announces live-region text to platform assistive technologies.
+        Announce = 5 {
+            /// Target view.
+            view: ViewId,
+            /// Politeness level.
+            politeness: LivePoliteness,
+            /// Announcement text.
+            text: string[MAX_TEXT_BYTES],
+        }
+        /// Acknowledges completion of an accessibility action.
+        ActionDone = 6 {
+            /// Request id.
+            req_id: A11yReqId,
+            /// Whether observable state changed.
+            changed: bool,
+        }
+    }
+}

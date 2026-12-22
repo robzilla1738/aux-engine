@@ -1,0 +1,38 @@
+/// Byte-exact `.aeidl` schema for the legacy v1 lifecycle-only wire format.
+interface LegacyV1 @id(14) @version(1) @legacy_header {
+    const MAX_STRING_BYTES = 4096;
+
+    messages LegacyV1Kernel {
+        InitRenderer = 1 @handshake {
+            process_id: u64,
+            protocol_version: u16,
+        }
+        AssignSite = 2 @handshake {
+            partition_id: u64,
+            scheme: string16[MAX_STRING_BYTES],
+            host: string16[MAX_STRING_BYTES],
+            capability_token: u64,
+        }
+        Ping = 3 @handshake {
+            nonce: u64,
+        }
+        Shutdown = 4 @handshake {
+        }
+    }
+
+    messages LegacyV1Renderer {
+        RendererReady = 1 @handshake {
+            process_id: u64,
+            sandbox_enforced: bool,
+        }
+        SiteAssigned = 2 @handshake {
+            scheme: string16[MAX_STRING_BYTES],
+            host: string16[MAX_STRING_BYTES],
+        }
+        Pong = 3 @handshake {
+            nonce: u64,
+        }
+        ShuttingDown = 4 @handshake {
+        }
+    }
+}

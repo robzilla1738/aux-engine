@@ -2,8 +2,19 @@
 
 //! Generated canonical IPC schemas, codecs, endpoint traits, and trace decoders.
 
+pub mod a11y;
+pub mod clipboard;
+pub mod control;
+pub mod dev_tools;
+pub mod dialogs;
+pub mod extensions;
 pub mod frame;
+pub mod gpu;
 pub mod input;
+pub mod legacy_v1;
+pub mod legacy_v5;
 pub mod loader;
+pub mod permissions;
+pub mod storage;
 pub mod types;
 pub mod wire;

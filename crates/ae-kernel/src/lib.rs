@@ -26,6 +26,7 @@ use ae_sandbox::{SandboxError, SandboxProfile, SandboxedChild, spawn_sandboxed_c
 use ae_url::UrlError;
 
 mod assign;
+mod browser;
 mod frame;
 mod history;
 mod inbound;
@@ -40,6 +41,10 @@ pub use ae_ipc_schema::{
     PointerKind, SelectionOp, SelectionReport,
 };
 pub use assign::{AgentClusterKey, IsolationError, IsolationMode};
+pub use browser::{
+    BrowserKernel, BrowserKernelStats, KernelServices, MemoryPressure, SparePolicy, TabId, TabInfo,
+    TabRegistration,
+};
 pub use frame::{FocusTarget, FrameBox, FrameError, FramePoint, FrameTree, HitTarget};
 pub use history::{
     BfcachePolicy, DocumentSnapshot, HistoryError, HistoryEvent, HistoryOutcome,
@@ -560,26 +565,28 @@ impl RendererHandle {
         deadline: Duration,
         expect: &Expect,
     ) -> Result<InboundFrame, KernelError> {
-        let frame = self.read_chunks(assembly, deadline)?;
-        Self::check_generation(expect, frame.view, frame.nav)?;
-        Ok(frame)
+        let channel = &mut self.channel;
+        Self::finish_assembly_with(assembly, deadline, expect, |remaining| {
+            Ok(channel.recv_within(remaining)?)
+        })
     }
 
-    fn read_chunks(
-        &mut self,
+    pub(crate) fn finish_assembly_with(
         mut assembly: Assembly,
         deadline: Duration,
+        expect: &Expect,
+        mut next_message: impl FnMut(Duration) -> Result<RendererToKernel, KernelError>,
     ) -> Result<InboundFrame, KernelError> {
         let started = Instant::now();
-        loop {
+        let frame = loop {
             if assembly.complete() {
-                return assembly.finish();
+                break assembly.finish()?;
             }
             let remaining = deadline.saturating_sub(started.elapsed());
             if remaining.is_zero() {
                 return Err(KernelError::Timeout);
             }
-            match self.channel.recv_within(remaining)? {
+            match next_message(remaining)? {
                 RendererToKernel::FrameChunk {
                     frame,
                     index,
@@ -596,7 +603,9 @@ impl RendererHandle {
                     }));
                 }
             }
-        }
+        };
+        Self::check_generation(expect, frame.view, frame.nav)?;
+        Ok(frame)
     }
 
     #[allow(clippy::unused_self)]
@@ -1019,6 +1028,29 @@ impl RendererPool {
         self
     }
 
+    pub(crate) fn from_backend(backend: PoolBackend, offer: (u16, u16)) -> Self {
+        Self {
+            backend,
+            next_process_id: 1,
+            next_capability_seed: 0x1000_0001,
+            spare: None,
+            offer,
+        }
+    }
+
+    pub(crate) const fn set_counters(&mut self, next_process_id: u64, next_capability_seed: u64) {
+        self.next_process_id = next_process_id;
+        self.next_capability_seed = next_capability_seed;
+    }
+
+    pub(crate) const fn next_process_id(&self) -> u64 {
+        self.next_process_id
+    }
+
+    pub(crate) const fn next_capability_seed(&self) -> u64 {
+        self.next_capability_seed
+    }
+
     /// Version range this pool offers.
     #[must_use]
     pub const fn offer(&self) -> (u16, u16) {
@@ -1055,7 +1087,7 @@ impl RendererPool {
         Ok(handle)
     }
 
-    fn spawn_verified_renderer(&mut self) -> Result<RendererHandle, KernelError> {
+    pub(crate) fn spawn_verified_renderer(&mut self) -> Result<RendererHandle, KernelError> {
         let process_id = ProcessId::new(self.next_process_id);
         self.next_process_id = self.next_process_id.saturating_add(1);
 
@@ -1173,7 +1205,7 @@ impl RendererPool {
         }
     }
 
-    fn mint_capability_token(&mut self) -> CapabilityToken {
+    pub(crate) fn mint_capability_token(&mut self) -> CapabilityToken {
         let raw = self.next_capability_seed.max(1);
         self.next_capability_seed = raw.wrapping_add(0x9E37_79B9_7F4A_7C15).max(1);
         let non_zero = NonZeroU64::new(raw).unwrap_or(NonZeroU64::MIN);

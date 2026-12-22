@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ae_base::{FrameId, ProcessId, StoragePartitionId};
@@ -19,6 +20,7 @@ use ae_ipc_schema::{
 use ae_url::Url;
 
 use crate::assign::{AgentClusterKey, IsolationError, IsolationMode};
+use crate::browser::{BrowserKernel, SharedRenderer, TabId};
 use crate::frame::{FocusTarget, FrameBox, FrameError, FramePoint, FrameTree, HitTarget};
 use crate::inbound::InboundFrame;
 use crate::partition::PartitionRegistry;
@@ -238,23 +240,194 @@ pub struct ChildExit {
     pub code: Option<i32>,
 }
 
+/// Either a session-owned renderer handle or one shared across tabs via [`BrowserKernel`].
+#[derive(Debug)]
+enum ProcHandle {
+    Owned(Box<RendererHandle>),
+    Shared(Arc<Mutex<SharedRenderer>>),
+}
+
+impl ProcHandle {
+    fn os_process_id(&self) -> Option<u32> {
+        match self {
+            Self::Owned(handle) => handle.os_process_id(),
+            Self::Shared(shared) => shared.lock().ok().and_then(|guard| guard.os_process_id()),
+        }
+    }
+
+    fn send(&mut self, msg: &KernelToRenderer) -> Result<(), KernelError> {
+        match self {
+            Self::Owned(handle) => handle.send(msg),
+            Self::Shared(shared) => shared
+                .lock()
+                .map_err(|_| KernelError::ProtocolViolation("shared renderer lock poisoned"))?
+                .send(msg),
+        }
+    }
+
+    fn try_take_for_view(
+        &mut self,
+        view: ViewId,
+    ) -> Result<Option<ae_ipc_schema::RendererToKernel>, KernelError> {
+        match self {
+            Self::Owned(handle) => handle.try_take(),
+            Self::Shared(shared) => shared
+                .lock()
+                .map_err(|_| KernelError::ProtocolViolation("shared renderer lock poisoned"))?
+                .try_take_for_view(view),
+        }
+    }
+
+    fn take_within_for_view(
+        &mut self,
+        view: ViewId,
+        deadline: Duration,
+    ) -> Result<Option<ae_ipc_schema::RendererToKernel>, KernelError> {
+        match self {
+            Self::Owned(handle) => handle.take_within(deadline),
+            Self::Shared(shared) => shared
+                .lock()
+                .map_err(|_| KernelError::ProtocolViolation("shared renderer lock poisoned"))?
+                .take_within_for_view(view, deadline),
+        }
+    }
+
+    fn read_following_frame(
+        &mut self,
+        view: ViewId,
+        nav: NavId,
+        deadline: Duration,
+    ) -> Result<InboundFrame, KernelError> {
+        match self {
+            Self::Owned(handle) => handle.read_following_frame(view, nav, deadline),
+            Self::Shared(shared) => shared
+                .lock()
+                .map_err(|_| KernelError::ProtocolViolation("shared renderer lock poisoned"))?
+                .read_following_frame(view, nav, deadline),
+        }
+    }
+
+    fn complete_frame(
+        &mut self,
+        view: ViewId,
+        nav: NavId,
+        start: &ae_ipc_schema::RendererToKernel,
+        deadline: Duration,
+    ) -> Result<InboundFrame, KernelError> {
+        match self {
+            Self::Owned(handle) => handle.complete_frame(view, nav, start, deadline),
+            Self::Shared(shared) => shared
+                .lock()
+                .map_err(|_| KernelError::ProtocolViolation("shared renderer lock poisoned"))?
+                .complete_frame(view, nav, start, deadline),
+        }
+    }
+
+    fn attach_ring(
+        &mut self,
+        view: ViewId,
+        width: u32,
+        height: u32,
+        deadline: Duration,
+    ) -> Result<bool, KernelError> {
+        match self {
+            Self::Owned(handle) => handle.attach_ring(view, width, height, deadline),
+            Self::Shared(shared) => shared
+                .lock()
+                .map_err(|_| KernelError::ProtocolViolation("shared renderer lock poisoned"))?
+                .attach_ring(view, width, height, deadline),
+        }
+    }
+
+    fn destroy_view(&mut self, view: ViewId) -> Result<(), KernelError> {
+        match self {
+            Self::Owned(handle) => handle.destroy_view(view),
+            Self::Shared(shared) => shared
+                .lock()
+                .map_err(|_| KernelError::ProtocolViolation("shared renderer lock poisoned"))?
+                .destroy_view(view),
+        }
+    }
+
+    fn cancel(&mut self, task: TaskId) -> Result<(), KernelError> {
+        match self {
+            Self::Owned(handle) => handle.cancel(task),
+            Self::Shared(shared) => shared
+                .lock()
+                .map_err(|_| KernelError::ProtocolViolation("shared renderer lock poisoned"))?
+                .cancel(task),
+        }
+    }
+
+    fn ping(&mut self, nonce: u64) -> Result<(), KernelError> {
+        match self {
+            Self::Owned(handle) => handle.ping(nonce),
+            Self::Shared(shared) => shared
+                .lock()
+                .map_err(|_| KernelError::ProtocolViolation("shared renderer lock poisoned"))?
+                .ping(nonce),
+        }
+    }
+
+    fn try_exit_status(&mut self) -> Result<Option<std::process::ExitStatus>, KernelError> {
+        match self {
+            Self::Owned(handle) => handle.try_exit_status(),
+            Self::Shared(shared) => shared
+                .lock()
+                .map_err(|_| KernelError::ProtocolViolation("shared renderer lock poisoned"))?
+                .try_exit_status(),
+        }
+    }
+
+    fn shutdown(self) -> Result<std::process::ExitStatus, KernelError> {
+        match self {
+            Self::Owned(handle) => handle.shutdown(),
+            Self::Shared(_) => Ok(crate::zero_exit_status()),
+        }
+    }
+}
+
 #[derive(Debug)]
 struct SiteProcesses {
     pool: RendererPool,
+    browser_kernel: Option<(Arc<Mutex<BrowserKernel>>, TabId)>,
     assignments: HashMap<AgentClusterKey, ProcessId>,
-    handles: HashMap<ProcessId, RendererHandle>,
+    handles: HashMap<ProcessId, ProcHandle>,
 }
 
 impl SiteProcesses {
     fn from_pool(pool: RendererPool) -> Self {
         Self {
             pool,
+            browser_kernel: None,
             assignments: HashMap::new(),
             handles: HashMap::new(),
         }
     }
 
+    fn from_browser_kernel(
+        kernel: Arc<Mutex<BrowserKernel>>,
+        tab_id: TabId,
+        cluster: AgentClusterKey,
+        process_id: ProcessId,
+        shared: Arc<Mutex<SharedRenderer>>,
+    ) -> Self {
+        let mut assignments = HashMap::new();
+        assignments.insert(cluster, process_id);
+        let mut handles = HashMap::new();
+        handles.insert(process_id, ProcHandle::Shared(shared));
+        Self {
+            pool: RendererPool::in_process_ipc(),
+            browser_kernel: Some((kernel, tab_id)),
+            assignments,
+            handles,
+        }
+    }
+
     fn warm_spare(&mut self) -> Result<(), KernelError> {
+        if self.browser_kernel.is_some() {
+            return Ok(());
+        }
         self.pool.warm_spare()
     }
 
@@ -281,6 +454,22 @@ impl SiteProcesses {
             self.assignments.remove(&destination);
         }
 
+        if let Some((browser, _)) = &self.browser_kernel {
+            let (process_id, shared) = browser
+                .lock()
+                .map_err(|_| KernelError::ProtocolViolation("browser kernel lock poisoned"))?
+                .acquire_for_cluster(&destination)?;
+            let crosses = parent.is_some_and(|key| key != &destination);
+            if crosses && parent_process_id == Some(process_id) {
+                return Err(KernelError::ProtocolViolation(
+                    "cross-site navigation reused the parent process",
+                ));
+            }
+            self.handles.insert(process_id, ProcHandle::Shared(shared));
+            self.assignments.insert(destination, process_id);
+            return Ok(process_id);
+        }
+
         let site = destination.lock_site()?;
         let handle = self.pool.acquire_for_site(destination.partition(), site)?;
         let process_id = handle.process_id();
@@ -293,12 +482,13 @@ impl SiteProcesses {
                 Err(err) => Err(err),
             };
         }
-        self.handles.insert(process_id, handle);
+        self.handles
+            .insert(process_id, ProcHandle::Owned(Box::new(handle)));
         self.assignments.insert(destination, process_id);
         Ok(process_id)
     }
 
-    fn handle(&mut self, process_id: ProcessId) -> Result<&mut RendererHandle, KernelError> {
+    fn handle(&mut self, process_id: ProcessId) -> Result<&mut ProcHandle, KernelError> {
         self.handles
             .get_mut(&process_id)
             .ok_or(KernelError::MissingProcess(process_id))
@@ -331,6 +521,18 @@ impl SiteProcesses {
         // without disturbing any parent or sibling renderer handles.
         drop(self.handles.remove(&crashed_pid));
 
+        if let Some((browser, _)) = &self.browser_kernel {
+            let (new_pid, shared) = browser
+                .lock()
+                .map_err(|_| KernelError::ProtocolViolation("browser kernel lock poisoned"))?
+                .restart_process(crashed_pid, primary, ping_nonce)?;
+            for key in keys {
+                self.assignments.insert(key, new_pid);
+            }
+            self.handles.insert(new_pid, ProcHandle::Shared(shared));
+            return Ok(new_pid);
+        }
+
         let mut replacement = self.pool.acquire_for_site(partition, site)?;
         let new_pid = replacement.process_id();
         if new_pid == crashed_pid {
@@ -343,14 +545,15 @@ impl SiteProcesses {
         for key in keys {
             self.assignments.insert(key, new_pid);
         }
-        self.handles.insert(new_pid, replacement);
+        self.handles
+            .insert(new_pid, ProcHandle::Owned(Box::new(replacement)));
         Ok(new_pid)
     }
 
     fn os_process_id(&self, process_id: ProcessId) -> Option<u32> {
         self.handles
             .get(&process_id)
-            .and_then(RendererHandle::os_process_id)
+            .and_then(ProcHandle::os_process_id)
     }
 
     /// Reaps children that have already exited, returning one entry each.
@@ -374,6 +577,13 @@ impl SiteProcesses {
     }
 
     fn shutdown(&mut self) -> Result<(), KernelError> {
+        if let Some((browser, tab_id)) = self.browser_kernel.take() {
+            self.handles.clear();
+            if let Ok(mut kernel) = browser.lock() {
+                kernel.close_tab(tab_id);
+            }
+            return Ok(());
+        }
         let ids: Vec<ProcessId> = self.handles.keys().copied().collect();
         let mut error = None;
         for id in ids {
@@ -424,9 +634,65 @@ pub struct IsolatedSession {
     /// Outcomes collected by a poll but not yet claimed, by id.
     settled: HashMap<RequestId, Settled>,
     next_request: u64,
+    /// Shared browser-wide kernel binding when this tab participates in process sharing.
+    shared_tab: Option<(Arc<Mutex<BrowserKernel>>, TabId, Option<ViewId>)>,
 }
 
 impl IsolatedSession {
+    /// Creates a tab session backed by the shared browser-wide [`BrowserKernel`],
+    /// reusing any live `(partition, site)` renderer process or taking an idle
+    /// spare without spawning synchronously when one is available.
+    ///
+    /// # Errors
+    /// Returns [`KernelError`] when `root_url` is invalid or assignment fails.
+    pub fn with_browser_kernel(
+        kernel: Arc<Mutex<BrowserKernel>>,
+        partition: StoragePartitionId,
+        root_url: &str,
+        root_mode: IsolationMode,
+    ) -> Result<Self, KernelError> {
+        let reg = kernel
+            .lock()
+            .map_err(|_| KernelError::ProtocolViolation("browser kernel lock poisoned"))?
+            .open_tab(partition, root_url, root_mode, Instant::now())?;
+        let processes = SiteProcesses::from_browser_kernel(
+            Arc::clone(&kernel),
+            reg.tab_id,
+            reg.cluster.clone(),
+            reg.process_id,
+            reg.handle,
+        );
+        let frames = FrameTree::new(reg.root_frame, reg.process_id, reg.cluster);
+        Ok(Self {
+            processes,
+            frames,
+            partitions: PartitionRegistry::default(),
+            views: ViewBook::default(),
+            next_frame: reg.root_frame.raw().saturating_add(1),
+            next_task: 1,
+            partition_id: partition,
+            extent: Extent::new(800, 600, 2000),
+            request_deadline: DEFAULT_REQUEST_TIMEOUT,
+            input_ack_timeout: DEFAULT_INPUT_ACK_TIMEOUT,
+            hang_threshold: DEFAULT_HANG_THRESHOLD,
+            killed: Vec::new(),
+            commits: HashMap::new(),
+            frame_ring: HashMap::new(),
+            pending: HashMap::new(),
+            awaiting_cancel: HashMap::new(),
+            unresponsive: HashMap::new(),
+            settled: HashMap::new(),
+            next_request: 1,
+            shared_tab: Some((kernel, reg.tab_id, Some(reg.view_id))),
+        })
+    }
+
+    /// Tab identifier inside the shared [`BrowserKernel`], if attached.
+    #[must_use]
+    pub fn browser_tab_id(&self) -> Option<TabId> {
+        self.shared_tab.as_ref().map(|(_, tab_id, _)| *tab_id)
+    }
+
     /// Spawns the root OS-sandboxed renderer and locks it to `root_url`.
     ///
     /// # Errors
@@ -515,6 +781,7 @@ impl IsolatedSession {
             unresponsive: HashMap::new(),
             settled: HashMap::new(),
             next_request: 1,
+            shared_tab: None,
         })
     }
 
@@ -742,6 +1009,12 @@ impl IsolatedSession {
             .processes
             .assign(Some(&parent_key), child_key.clone())?;
         let frame_id = self.alloc_frame()?;
+        if let Some((kernel, tab_id, _)) = &self.shared_tab {
+            kernel
+                .lock()
+                .map_err(|_| KernelError::ProtocolViolation("browser kernel lock poisoned"))?
+                .attach_frame(*tab_id, frame_id, None, process_id, child_key.clone());
+        }
         self.frames
             .attach_child(parent, frame_id, process_id, child_key, rect)?;
         Ok(ChildFrame {
@@ -843,6 +1116,14 @@ impl IsolatedSession {
         if self.pending.len() >= Self::MAX_PENDING {
             return Err(KernelError::QueueFull);
         }
+        if let Some((kernel, _, _)) = &self.shared_tab {
+            let raw = kernel
+                .lock()
+                .map_err(|_| KernelError::ProtocolViolation("browser kernel lock poisoned"))?
+                .services_mut()
+                .alloc_request();
+            return Ok(RequestId(raw));
+        }
         let id = RequestId(self.next_request.max(1));
         self.next_request = self.next_request.saturating_add(1);
         Ok(id)
@@ -868,7 +1149,24 @@ impl IsolatedSession {
             trace,
         );
         self.destroy_view_in_frame(frame)?;
-        let Some((view, nav, first_frame)) = self.views.open(frame, process_id) else {
+        let opened = if let Some((kernel, _, initial_view)) = &mut self.shared_tab {
+            let mut guard = kernel
+                .lock()
+                .map_err(|_| KernelError::ProtocolViolation("browser kernel lock poisoned"))?;
+            let view_id = if frame == self.frames.root()
+                && let Some(first_view) = initial_view.take()
+            {
+                first_view
+            } else {
+                guard.alloc_view().ok_or(KernelError::MissingView)?
+            };
+            let nav = guard.alloc_nav();
+            guard.set_frame_view(frame, Some(view_id));
+            Some(self.views.open_with_view(frame, process_id, view_id, nav))
+        } else {
+            self.views.open(frame, process_id)
+        };
+        let Some((view, nav, first_frame)) = opened else {
             return Err(KernelError::MissingView);
         };
         self.submit_load_at(frame, url, html, view, nav, first_frame, trace, now)
@@ -1738,7 +2036,7 @@ impl IsolatedSession {
             let message = match self
                 .processes
                 .handle(process_id)
-                .and_then(RendererHandle::try_take)
+                .and_then(|handle| handle.try_take_for_view(view))
             {
                 Ok(Some(message)) => message,
                 Ok(None) => continue,
@@ -2146,7 +2444,11 @@ impl IsolatedSession {
             if remaining.is_zero() {
                 continue;
             }
-            let message = match self.processes.handle(process_id)?.take_within(remaining) {
+            let message = match self
+                .processes
+                .handle(process_id)?
+                .take_within_for_view(view, remaining)
+            {
                 Ok(Some(message)) => message,
                 Ok(None) => continue,
                 Err(_) => {
@@ -2646,6 +2948,13 @@ impl IsolatedSession {
     }
 
     fn alloc_frame(&mut self) -> Result<FrameId, KernelError> {
+        if let Some((kernel, _, _)) = &self.shared_tab {
+            return Ok(kernel
+                .lock()
+                .map_err(|_| KernelError::ProtocolViolation("browser kernel lock poisoned"))?
+                .services_mut()
+                .alloc_frame());
+        }
         if self.next_frame == u64::MAX {
             return Err(KernelError::Frame(FrameError::TooManyFrames));
         }
@@ -2655,6 +2964,13 @@ impl IsolatedSession {
     }
 
     fn alloc_task(&mut self) -> Result<TaskId, KernelError> {
+        if let Some((kernel, _, _)) = &self.shared_tab {
+            return kernel
+                .lock()
+                .map_err(|_| KernelError::ProtocolViolation("browser kernel lock poisoned"))?
+                .alloc_task()
+                .ok_or(KernelError::MissingView);
+        }
         let raw = self.next_task.max(1);
         self.next_task = self.next_task.saturating_add(1);
         TaskId::new(raw).ok_or(KernelError::MissingView)

@@ -86,6 +86,33 @@ impl ViewBook {
         Some((view, nav, first))
     }
 
+    /// Opens a generation using a pre-allocated globally unique `view_id`
+    /// (for tabs sharing a single [`crate::BrowserKernel`] renderer process).
+    pub fn open_with_view(
+        &mut self,
+        frame: FrameId,
+        process: ProcessId,
+        view_id: ViewId,
+        nav: NavId,
+    ) -> (ViewId, NavId, u64) {
+        let view = match self.entries.get(&frame) {
+            Some(book) => book.view,
+            None => view_id,
+        };
+        let first = self.next_seq.get(&frame).copied().unwrap_or(1);
+        self.entries.insert(
+            frame,
+            Book {
+                view,
+                nav,
+                process,
+                last_frame: FrameSeq::ZERO,
+                presented: 0,
+            },
+        );
+        (view, nav, first)
+    }
+
     /// Rebinds `frame` to a replacement process without changing its generation,
     /// which makes every in-flight frame from the dead process stale.
     pub fn rebind(&mut self, frame: FrameId, process: ProcessId) {

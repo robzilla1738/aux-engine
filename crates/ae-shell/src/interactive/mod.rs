@@ -820,6 +820,35 @@ impl InteractiveBrowser {
             viewport,
             false,
             false,
+            None,
+        )
+    }
+
+    /// Opens an interactive browser attached to a shared browser-wide [`ae_kernel::BrowserKernel`],
+    /// reusing any live `(partition, site)` renderer and taking spares asynchronously.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`Self::open`].
+    pub fn open_with_kernel(
+        surface: HostSurface,
+        launcher: ProcessLauncher,
+        kernel: Arc<Mutex<ae_kernel::BrowserKernel>>,
+        partition_id: StoragePartitionId,
+        initial_url: &str,
+        initial_html: &str,
+        base_dir: Option<PathBuf>,
+    ) -> Result<Self, InteractionError> {
+        let viewport = surface_dimensions(&surface);
+        Self::open_configured(
+            surface,
+            launcher,
+            initial_url,
+            initial_html,
+            base_dir,
+            viewport,
+            false,
+            false,
+            Some((kernel, partition_id)),
         )
     }
 
@@ -849,6 +878,35 @@ impl InteractiveBrowser {
             (viewport.0.max(1), viewport.1.max(1)),
             true,
             true,
+            None,
+        )
+    }
+
+    /// [`Self::open_for_window`] attached to a shared browser-wide [`ae_kernel::BrowserKernel`].
+    ///
+    /// # Errors
+    /// Returns the same errors as [`Self::open`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_for_window_with_kernel(
+        surface: HostSurface,
+        launcher: ProcessLauncher,
+        kernel: Arc<Mutex<ae_kernel::BrowserKernel>>,
+        partition_id: StoragePartitionId,
+        initial_url: &str,
+        initial_html: &str,
+        base_dir: Option<PathBuf>,
+        viewport: (u32, u32),
+    ) -> Result<Self, InteractionError> {
+        Self::open_configured(
+            surface,
+            launcher,
+            initial_url,
+            initial_html,
+            base_dir,
+            (viewport.0.max(1), viewport.1.max(1)),
+            true,
+            true,
+            Some((kernel, partition_id)),
         )
     }
 
@@ -862,16 +920,27 @@ impl InteractiveBrowser {
         viewport: (u32, u32),
         system_fonts: bool,
         external_presenter: bool,
+        shared_kernel: Option<(Arc<Mutex<ae_kernel::BrowserKernel>>, StoragePartitionId)>,
     ) -> Result<Self, InteractionError> {
         let started = Instant::now();
         let mut engine = Engine::new(EngineConfig::default())?;
         let partition = engine.partition(PartitionSpec::ephemeral("interactive-shell"));
-        let partition_id = StoragePartitionId::new(partition.id().saturating_add(1));
 
         let ProcessLauncher::SandboxedRenderer(bin) = &launcher;
-        let mut kernel =
-            IsolatedSession::new(bin.clone(), partition_id, initial_url, IsolationMode::Site)?;
-        kernel.warm_spare()?;
+        let mut kernel = if let Some((browser_kernel, partition_id)) = shared_kernel {
+            IsolatedSession::with_browser_kernel(
+                browser_kernel,
+                partition_id,
+                initial_url,
+                IsolationMode::Site,
+            )?
+        } else {
+            let partition_id = StoragePartitionId::new(partition.id().saturating_add(1));
+            let mut isolated =
+                IsolatedSession::new(bin.clone(), partition_id, initial_url, IsolationMode::Site)?;
+            isolated.warm_spare()?;
+            isolated
+        };
         kernel.set_extent(kernel_extent(viewport, DEFAULT_DEVICE_SCALE));
 
         let spare_started = Instant::now();
@@ -1033,6 +1102,12 @@ impl InteractiveBrowser {
     #[must_use]
     pub const fn launcher(&self) -> &ProcessLauncher {
         &self.launcher
+    }
+
+    /// Tab identifier inside the shared [`ae_kernel::BrowserKernel`], if attached.
+    #[must_use]
+    pub fn browser_tab_id(&self) -> Option<ae_kernel::TabId> {
+        self.kernel.browser_tab_id()
     }
 
     /// Root frame identifier.

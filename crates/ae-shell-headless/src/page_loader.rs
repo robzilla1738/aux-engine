@@ -104,7 +104,20 @@ pub(crate) trait PageLoader: StylesheetLoader {
     /// results are cached by resolved URL and served by later `read_*` calls, so
     /// ordering, decoding, and per-use content-type decisions do not change.
     /// A no-op default keeps filesystem loading synchronous.
-    fn prefetch(&self, _hrefs: &[String]) {}
+    fn prefetch(&self, hrefs: &[String]) {
+        self.prefetch_with_modules(hrefs, &[]);
+    }
+    /// [`Self::prefetch`], and the graph of static imports below each ES module in
+    /// `modules`.
+    ///
+    /// Following an import ahead of its evaluation is speculative the way
+    /// `modulepreload` is (WHATWG HTML §4.6.7.9): modules still link and run in
+    /// their own order, from the same cached sources.
+    fn prefetch_with_modules(&self, _hrefs: &[String], _modules: &[String]) {}
+    /// Fetches the ES module at `url`, which the page is about to read, together
+    /// with the graph of static imports below it. A module already followed costs
+    /// a lookup.
+    fn prefetch_module(&self, _url: &str) {}
     /// Canonical paint/cache key for `href`, without fetching.
     fn resolve_key(&self, href: &str) -> Option<String>;
     /// Resolver owned by the paint store. It must not borrow `self`.

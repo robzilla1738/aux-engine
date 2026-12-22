@@ -276,6 +276,232 @@ fn sheet_and_script_order_is_unchanged_by_prefetch() -> Result<(), TestError> {
     Ok(())
 }
 
+/// Loads a page with `body` using six workers. Its modules record themselves in
+/// `order`, and `done` turns the mark green when `order` is what the test wants.
+fn load_modules(
+    body: &str,
+    scripts: impl IntoIterator<Item = (&'static str, Reply)>,
+) -> Result<(Site, ae_shell_headless::render::RenderedPage), TestError> {
+    let mut files: HashMap<String, Reply> = scripts
+        .into_iter()
+        .map(|(path, reply)| (path.to_owned(), reply))
+        .collect();
+    let html = format!(
+        "<!doctype html><html><head><style>html,body{{margin:0}}\
+         #mark{{width:8px;height:8px;background:#ff0000}}</style>\
+         <script>window.order=[];window.done=function(want){{\
+         document.getElementById('mark').style.background=\
+         order.join()===want?'#00ff00':'#ff0000';}}</script>\
+         </head><body><div id=mark></div>{body}</body></html>"
+    );
+    files.insert(
+        "/page.html".to_owned(),
+        reply(200, "text/html", html.as_bytes(), Duration::ZERO),
+    );
+    let site = Site::start(files)?;
+    let mut options = RenderOptions::new(40.0);
+    options.network = NetworkPolicy {
+        prefetch_workers: 6,
+        ..NetworkPolicy::default()
+    };
+    let page = render_url(&site.url("/page.html"), &options)?;
+    Ok((site, page))
+}
+
+/// Asserts that the page's modules ran in the order the test wanted and that each
+/// of `paths` was requested once and nothing else was.
+fn assert_modules_ran(
+    site: &Site,
+    page: &ae_shell_headless::render::RenderedPage,
+    paths: &[&str],
+) -> Result<(), TestError> {
+    let mut requests = site.requests();
+    requests.retain(|path| path != "/page.html");
+    requests.sort();
+    let mut wanted: Vec<&str> = paths.to_vec();
+    wanted.sort_unstable();
+    assert_eq!(requests, wanted, "each module is requested once");
+    assert_eq!(page.script_error_messages, Vec::<String>::new());
+    let image = ae_codec::decode_png(&page.png)?;
+    assert_eq!(
+        image.rgba()[..4],
+        [0, 255, 0, 255],
+        "modules ran out of order"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_module_graph_is_fetched_a_level_at_a_time() -> Result<(), TestError> {
+    // Every reply below waits for the requests of its whole level, so a loader
+    // that asks for one module at a time leaves replies impatient.
+    let (site, page) = load_modules(
+        "<script type=module src='/main.js'></script>",
+        [
+            (
+                "/main.js",
+                script(
+                    "import './a.js'; import './b.js'; import './c.js';\
+                     order.push('main'); done('leaf,a,b,c,main');",
+                    0,
+                ),
+            ),
+            (
+                "/a.js",
+                script("import './deep/leaf.js'; order.push('a');", 5),
+            ),
+            ("/b.js", script("import './a.js'; order.push('b');", 5)),
+            (
+                "/c.js",
+                // A cycle back to the entry must neither hang nor refetch it.
+                script("import './main.js'; order.push('c');", 5),
+            ),
+            ("/deep/leaf.js", script("order.push('leaf');", 0)),
+        ],
+    )?;
+    assert_eq!(site.impatient(), Vec::<String>::new());
+    assert_modules_ran(
+        &site,
+        &page,
+        &["/main.js", "/a.js", "/b.js", "/c.js", "/deep/leaf.js"],
+    )
+}
+
+#[test]
+fn imports_of_inline_and_preloaded_modules_are_fetched_together() -> Result<(), TestError> {
+    let (site, page) = load_modules(
+        "<link rel=modulepreload href='/hinted.js'>\
+         <script type=module>import './a.js'; import './b.js';\
+         order.push('inline'); done('a,b,inline');</script>\
+         <script type=module>import './hinted.js';\
+         done('a,b,inline,hinted');</script>",
+        [
+            ("/a.js", script("order.push('a');", 4)),
+            ("/b.js", script("order.push('b');", 4)),
+            ("/hinted.js", script("order.push('hinted');", 4)),
+        ],
+    )?;
+    assert_eq!(site.impatient(), Vec::<String>::new());
+    assert_modules_ran(&site, &page, &["/a.js", "/b.js", "/hinted.js"])
+}
+
+#[test]
+fn a_dynamic_import_fetches_its_dependencies_together() -> Result<(), TestError> {
+    let (site, page) = load_modules(
+        "<script type=module>const name = 'lazy';\
+         import(`./${name}.js`).then(() => done('x,y,lazy'));</script>",
+        [
+            (
+                "/lazy.js",
+                script("import './x.js'; import './y.js'; order.push('lazy');", 0),
+            ),
+            ("/x.js", script("order.push('x');", 4)),
+            ("/y.js", script("order.push('y');", 4)),
+        ],
+    )?;
+    assert_eq!(site.impatient(), Vec::<String>::new());
+    assert_modules_ran(&site, &page, &["/lazy.js", "/x.js", "/y.js"])
+}
+
+#[test]
+fn mapped_and_quoted_imports_are_not_guessed() -> Result<(), TestError> {
+    // `lib` names no URL without the import map, and an import inside a string
+    // or a comment is not one.
+    let (site, page) = load_modules(
+        "<script type=importmap>{\"imports\":{\"lib\":\"/vendor/lib.js\"}}</script>\
+         <script type=module src='/main.js'></script>",
+        [
+            (
+                "/main.js",
+                script(
+                    "import 'lib'; // import './commented.js'\n\
+                     order.push(\"import './quoted.js'\".length); done('lib,20');",
+                    0,
+                ),
+            ),
+            (
+                "/vendor/lib.js",
+                script("import './part.js'; order.push('lib');", 0),
+            ),
+            ("/vendor/part.js", script("", 0)),
+        ],
+    )?;
+    assert_modules_ran(
+        &site,
+        &page,
+        &["/main.js", "/vendor/lib.js", "/vendor/part.js"],
+    )
+}
+
+#[test]
+fn a_chain_deeper_than_one_wave_still_loads() -> Result<(), TestError> {
+    let paths: Vec<&'static str> = vec![
+        "/n0.js", "/n1.js", "/n2.js", "/n3.js", "/n4.js", "/n5.js", "/n6.js", "/n7.js", "/n8.js",
+        "/n9.js", "/n10.js", "/n11.js", "/n12.js", "/n13.js", "/n14.js", "/n15.js", "/n16.js",
+        "/n17.js", "/n18.js", "/n19.js",
+    ];
+    let scripts = paths.iter().enumerate().map(|(index, path)| {
+        let source = match paths.get(index + 1) {
+            Some(next) if index == 0 => {
+                format!("import '{next}'; order.push('first'); done('last,first');")
+            }
+            Some(next) => format!("import '{next}';"),
+            None => "order.push('last');".to_owned(),
+        };
+        (*path, script(&source, 0))
+    });
+    let (site, page) = load_modules("<script type=module src='/n0.js'></script>", scripts)?;
+    assert_modules_ran(&site, &page, &paths)
+}
+
+#[test]
+fn a_module_that_cannot_load_fails_where_it_is_imported() -> Result<(), TestError> {
+    let (site, page) = load_modules(
+        "<script type=module src='/main.js'></script>\
+         <script type=module>done('');</script>",
+        [
+            (
+                "/main.js",
+                script(
+                    "import './missing.js'; import './page.js'; order.push('main');",
+                    0,
+                ),
+            ),
+            (
+                "/page.js",
+                reply(200, "text/html", b"import './never.js';", Duration::ZERO),
+            ),
+        ],
+    )?;
+    let requests = site.requests();
+    assert!(
+        !requests.iter().any(|path| path == "/never.js"),
+        "a response that is not a script has no imports: {requests:?}"
+    );
+    for path in ["/missing.js", "/page.js"] {
+        assert_eq!(requests.iter().filter(|seen| *seen == path).count(), 1);
+    }
+    // The engine reads the last import first and stops there. The other failure is
+    // one the page never saw, so it is not reported.
+    assert_eq!(page.resource_errors.len(), 1, "{:?}", page.resource_errors);
+    assert!(
+        page.resource_errors
+            .iter()
+            .all(|failure| failure.reference.ends_with("/page.js")),
+        "{:?}",
+        page.resource_errors
+    );
+    assert_eq!(
+        page.script_error_messages.len(),
+        1,
+        "{:?}",
+        page.script_error_messages
+    );
+    let image = ae_codec::decode_png(&page.png)?;
+    assert_eq!(image.rgba()[..4], [0, 255, 0, 255], "`/main.js` ran");
+    Ok(())
+}
+
 #[test]
 fn a_document_over_budget_is_a_typed_timeout() -> Result<(), TestError> {
     let mut files = HashMap::new();
@@ -312,6 +538,8 @@ struct Reply {
     content_type: String,
     body: Vec<u8>,
     delay: Duration,
+    /// Requests the server must have seen before it sends this reply.
+    after_requests: usize,
 }
 
 fn reply(status: u16, content_type: &str, body: &[u8], delay: Duration) -> Reply {
@@ -320,6 +548,15 @@ fn reply(status: u16, content_type: &str, body: &[u8], delay: Duration) -> Reply
         content_type: content_type.to_owned(),
         body: body.to_vec(),
         delay,
+        after_requests: 0,
+    }
+}
+
+/// A script the server holds back until it has seen `after_requests` requests.
+fn script(source: &str, after_requests: usize) -> Reply {
+    Reply {
+        after_requests,
+        ..reply(200, "text/javascript", source.as_bytes(), Duration::ZERO)
     }
 }
 
@@ -328,6 +565,8 @@ struct State {
     in_flight: AtomicUsize,
     max_in_flight: AtomicUsize,
     requests: Mutex<Vec<String>>,
+    /// Replies sent although the requests they were held for never came.
+    impatient: Mutex<Vec<String>>,
     handlers: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -348,6 +587,7 @@ impl Site {
             in_flight: AtomicUsize::new(0),
             max_in_flight: AtomicUsize::new(0),
             requests: Mutex::new(Vec::new()),
+            impatient: Mutex::new(Vec::new()),
             handlers: Mutex::new(Vec::new()),
         });
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -370,6 +610,14 @@ impl Site {
 
     fn max_in_flight(&self) -> usize {
         self.state.max_in_flight.load(Ordering::SeqCst)
+    }
+
+    fn impatient(&self) -> Vec<String> {
+        self.state
+            .impatient
+            .lock()
+            .map(|paths| paths.clone())
+            .unwrap_or_default()
     }
 
     fn requests(&self) -> Vec<String> {
@@ -422,7 +670,7 @@ fn serve(mut socket: TcpStream, state: &State) {
     if let Ok(mut requests) = state.requests.lock() {
         requests.push(target.clone());
     }
-    let (status, content_type, body, delay) = state
+    let (status, content_type, body, delay, after_requests) = state
         .files
         .lock()
         .ok()
@@ -433,6 +681,7 @@ fn serve(mut socket: TcpStream, state: &State) {
                     reply.content_type.clone(),
                     reply.body.clone(),
                     reply.delay,
+                    reply.after_requests,
                 )
             })
         })
@@ -441,11 +690,22 @@ fn serve(mut socket: TcpStream, state: &State) {
             "text/plain".to_owned(),
             b"missing".to_vec(),
             Duration::ZERO,
+            0,
         ));
     let in_flight = state.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
     state.max_in_flight.fetch_max(in_flight, Ordering::SeqCst);
     if !delay.is_zero() {
         thread::sleep(delay);
+    }
+    let held_since = Instant::now();
+    while state.requests.lock().map_or(0, |seen| seen.len()) < after_requests {
+        if held_since.elapsed() > Duration::from_secs(2) {
+            if let Ok(mut impatient) = state.impatient.lock() {
+                impatient.push(target);
+            }
+            break;
+        }
+        thread::sleep(Duration::from_millis(1));
     }
     let _ = write_reply(&mut socket, status, &content_type, &body);
     state.in_flight.fetch_sub(1, Ordering::SeqCst);

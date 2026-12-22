@@ -2097,6 +2097,7 @@ fn wire_window_url_and_fetch(
                 "Cannot load module '{specifier}' without a page loader"
             ));
         };
+        page.prefetch_module(specifier);
         page.read_script(specifier)
             .ok_or_else(|| format!("Failed to fetch module '{specifier}'"))
     });
@@ -3216,8 +3217,13 @@ fn load_classic_script(
 /// only known after the parent text arrives. Images and fonts are independent
 /// replacements; script sources are not collected because execution order is
 /// the load order.
-/// Collects external `<script src>` URLs from `document`.
-fn collect_script_hrefs(document: &Document, out: &mut Vec<String>) -> Result<(), DomError> {
+/// Collects external `<script src>` URLs from `document` into `out`, and the
+/// modules its module scripts are or import into `modules`.
+fn collect_script_hrefs(
+    document: &Document,
+    out: &mut Vec<String>,
+    modules: &mut Vec<String>,
+) -> Result<(), DomError> {
     document.visit_shadow_including_elements(|node, _| {
         if document.element_local_name(node)? != "script"
             || document.element_namespace_uri(node)? != Some(XHTML_NAMESPACE)
@@ -3255,15 +3261,23 @@ fn collect_script_hrefs(document: &Document, out: &mut Vec<String>) -> Result<()
         if !is_js_or_module {
             return Ok(());
         }
-        if raw_type.as_deref() != Some("module") && document.attribute(node, "nomodule")?.is_some()
-        {
+        let is_module = raw_type.as_deref() == Some("module");
+        if !is_module && document.attribute(node, "nomodule")?.is_some() {
             return Ok(());
         }
         if let Some(src) = document.attribute(node, "src")? {
             let trimmed = src.trim();
             if !trimmed.is_empty() {
-                out.push(trimmed.to_owned());
+                let hrefs = if is_module { &mut *modules } else { &mut *out };
+                hrefs.push(trimmed.to_owned());
             }
+        } else if is_module {
+            let source = document.text_content(node)?;
+            modules.extend(
+                crate::progressive::extract_static_module_specifiers(&source)
+                    .into_iter()
+                    .filter(|specifier| crate::fetch_pool::names_a_url(specifier)),
+            );
         }
         Ok(())
     })
@@ -3272,18 +3286,20 @@ fn collect_script_hrefs(document: &Document, out: &mut Vec<String>) -> Result<()
 /// Prefetches external `<script src>` resources in parallel into `loader`'s
 /// cache before ordered script execution (WHATWG HTML §4.12.1 & §13.2.5).
 fn prefetch_scripts(document: &Document, loader: &dyn PageLoader) -> Result<(), DomError> {
-    let mut srcs = Vec::new();
-    collect_script_hrefs(document, &mut srcs)?;
-    loader.prefetch(&srcs);
+    let (mut srcs, mut modules) = (Vec::new(), Vec::new());
+    collect_script_hrefs(document, &mut srcs, &mut modules)?;
+    loader.prefetch_with_modules(&srcs, &modules);
     Ok(())
 }
 
-/// Collects `<link rel="stylesheet">` and `<link rel="preload">` URLs.
+/// Collects `<link rel="stylesheet">` URLs, and with `preloaded_modules` also
+/// `<link rel="preload">` ones and, into that list, `<link rel="modulepreload">`.
 ///
-/// Spec: WHATWG HTML §4.6.7.12 (`rel=preload`) and §4.6.7.14 (`rel=stylesheet`).
+/// Spec: WHATWG HTML §4.6.7.9 (`rel=modulepreload`), §4.6.7.12 (`rel=preload`) and
+/// §4.6.7.14 (`rel=stylesheet`).
 fn collect_link_hrefs(
     document: &Document,
-    include_preloads: bool,
+    mut preloaded_modules: Option<&mut Vec<String>>,
     out: &mut Vec<String>,
 ) -> Result<(), DomError> {
     document.visit_shadow_including_elements(|node, _| {
@@ -3304,7 +3320,7 @@ fn collect_link_hrefs(
             }
             return Ok(());
         }
-        if include_preloads
+        if let Some(modules) = preloaded_modules.as_deref_mut()
             && rel
                 .split_ascii_whitespace()
                 .any(|token| token.eq_ignore_ascii_case("modulepreload"))
@@ -3314,11 +3330,11 @@ fn collect_link_hrefs(
             if let Some(href) = document.attribute(node, "href")?
                 && !href.trim().is_empty()
             {
-                out.push(href.to_owned());
+                modules.push(href.to_owned());
             }
             return Ok(());
         }
-        if include_preloads
+        if preloaded_modules.is_some()
             && rel
                 .split_ascii_whitespace()
                 .any(|token| token.eq_ignore_ascii_case("preload"))
@@ -3349,17 +3365,17 @@ fn prefetch_initial_resources(
     media: &MediaEnvironment,
     loader: &dyn PageLoader,
 ) -> Result<(), DomError> {
-    let mut hrefs = Vec::new();
-    collect_script_hrefs(document, &mut hrefs)?;
-    collect_link_hrefs(document, true, &mut hrefs)?;
+    let (mut hrefs, mut modules) = (Vec::new(), Vec::new());
+    collect_script_hrefs(document, &mut hrefs, &mut modules)?;
+    collect_link_hrefs(document, Some(&mut modules), &mut hrefs)?;
     hrefs.extend(img_references(document, media)?);
-    loader.prefetch(&hrefs);
+    loader.prefetch_with_modules(&hrefs, &modules);
     Ok(())
 }
 
 fn prefetch_sheets(document: &Document, loader: &dyn PageLoader) -> Result<(), DomError> {
     let mut hrefs = Vec::new();
-    collect_link_hrefs(document, false, &mut hrefs)?;
+    collect_link_hrefs(document, None, &mut hrefs)?;
     loader.prefetch(&hrefs);
     Ok(())
 }
@@ -3406,7 +3422,7 @@ fn fetch_subresources(
 ) -> Result<(), RenderError> {
     let media = media_environment(base);
     let mut hrefs = Vec::new();
-    collect_link_hrefs(document, false, &mut hrefs).map_err(RenderError::Html)?;
+    collect_link_hrefs(document, None, &mut hrefs).map_err(RenderError::Html)?;
     hrefs.extend(img_references(document, &media).map_err(RenderError::Html)?);
     loader.prefetch(&hrefs);
     let collected = loader

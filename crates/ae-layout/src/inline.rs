@@ -35,14 +35,14 @@ use crate::block::{BlockContext, collect_inline_items, layout_block};
 use crate::cache::LayoutCache;
 use crate::constraint::ConstraintSpace;
 use crate::error::LayoutError;
-use crate::exclusion::{Clear, ExclusionSpace};
+use crate::exclusion::{Clear, ExclusionSpace, FloatSide};
 use crate::flow::{EPS, near, shift_fragment};
 use crate::fragment::{Fragment, FragmentKind, PhysicalRect, PositionedGlyph, translate};
 use crate::token::BreakToken;
 use crate::tree::{ElementNode, Node};
 use crate::used::{
-    Display, Inherited, OverflowAxes, OverflowWrap, Role, TextAlign, UsedStyle, WhiteSpace,
-    WordBreak, margin_px, resolve, resolve_length,
+    BlockEllipsis, Display, Hyphens, Inherited, InitialLetter, OverflowAxes, OverflowWrap, Role,
+    TextAlign, TextWrapStyle, UsedStyle, WhiteSpace, WordBreak, margin_px, resolve, resolve_length,
 };
 
 pub(crate) struct InlineItem<'a> {
@@ -221,6 +221,17 @@ struct ShapedRun {
     /// `white-space: pre` and `pre-wrap` keep every space. Other values collapse
     /// a space that does not fit, instead of carrying it onto the next line.
     preserve_spaces: bool,
+    /// Extra `text-autospace` spacing (CSS px) before each cluster.
+    autospace_before: Vec<f64>,
+    /// Whether each cluster receives a `text-emphasis` mark.
+    emphasis_ok: Vec<bool>,
+    /// Whether a hyphenated break is permitted immediately before each cluster.
+    hyphen_break_before: Vec<bool>,
+    /// Shaped glyphs and advance for `hyphenate-character` when a hyphen break fires.
+    hyphen_glyphs: Vec<ae_text::ShapedGlyph>,
+    hyphen_advance: f64,
+    hyphen_face_index: usize,
+    hyphen_limit_lines: Option<usize>,
 }
 
 struct AtomicBox {
@@ -322,6 +333,16 @@ struct FirstLineRun {
     align: VerticalAlign,
 }
 
+struct InitialLetterRun {
+    spec: InitialLetter,
+    text: String,
+    font: FontQuery,
+    features: std::collections::BTreeMap<[u8; 4], u32>,
+    node: Option<NodeSlot>,
+    box_pseudo: Option<ae_style::computed::BoxPseudo>,
+    direction: BaseDirection,
+}
+
 struct Run {
     is_float: bool,
     is_marker: bool,
@@ -335,6 +356,7 @@ struct Run {
     shaped: Option<ShapedRun>,
     first_line: Option<FirstLineRun>,
     atomic: Option<AtomicBox>,
+    initial_letter: Option<Box<InitialLetterRun>>,
     lead: f64,
     tail: f64,
     edges: Vec<RelEdge>,
@@ -369,6 +391,7 @@ impl Run {
             shaped: None,
             first_line: None,
             atomic: None,
+            initial_letter: None,
             lead: 0.0,
             tail: 0.0,
             edges: Vec::new(),
@@ -414,6 +437,61 @@ pub(crate) fn layout_lines(
     let mut static_marks = Vec::new();
     let mut placed_floats = std::collections::BTreeSet::new();
     let mut first_line = resume.is_none();
+    let mut consecutive_hyphens = 0usize;
+    let mut max_wrap_width: Option<f64> = None;
+
+    // Spec: CSS Inline 3 §2 (`initial-letter`) — place a leading `::first-letter`
+    // initial letter sized to `size` lines and sunk by `sink` lines, adding an
+    // exclusion so lines 1..=sink wrap beside it.
+    if resume.is_none()
+        && let Some(il_idx) = runs.iter().position(|r| r.initial_letter.is_some())
+        && runs[..il_idx]
+            .iter()
+            .all(|r| r.is_float || r.static_mark.is_some())
+        && let Some(il) = runs[il_idx].initial_letter.as_ref()
+    {
+        let (il_fragment, exc_side, exc_x, exc_w, exc_h) =
+            place_initial_letter(il, &strut, ctx, local_y)?;
+        exclusions.insert(
+            exc_side,
+            ctx.constraint.bfc_inline_offset + exc_x,
+            ctx.constraint.bfc_block_offset + local_y,
+            exc_w,
+            exc_h,
+            None,
+        );
+        floats.push(il_fragment);
+        cursor = Cursor {
+            item: il_idx + 1,
+            cluster: 0,
+        };
+    }
+
+    // Spec: CSS Text 4 §5.2 (`text-wrap-style: balance | pretty`) — when no
+    // floats or fragmentation apply, adjust the wrap target width to balance
+    // lines (<= 6 lines) or reduce short orphan last lines.
+    if resume.is_none()
+        && ctx.constraint.fragmentainer_block_size.is_none()
+        && !runs
+            .iter()
+            .any(|r| r.is_float || r.initial_letter.is_some())
+        && matches!(
+            ctx.block.text_wrap_style,
+            TextWrapStyle::Balance | TextWrapStyle::Pretty
+        )
+        && ctx.content_width > EPS
+    {
+        max_wrap_width = choose_wrap_width(
+            &runs,
+            cursor,
+            ctx.content_width,
+            &strut,
+            ctx.first_line.is_some(),
+            ctx.block.text_wrap_style,
+        );
+    }
+    let line_clamp = ctx.block.line_clamp;
+    let mut clamped = false;
     loop {
         if cursor.item >= runs.len() {
             break;
@@ -473,10 +551,20 @@ pub(crate) fn layout_lines(
         } else {
             0.0
         };
-        let available = (band.width - indent).max(0.0);
+        let band_available = (band.width - indent).max(0.0);
+        let available = max_wrap_width.map_or(band_available, |w| {
+            (w - indent).max(0.0).min(band_available)
+        });
         let use_first_line = first_line && ctx.first_line.is_some();
         let mut band = band;
-        let mut fitted = fit_line(&runs, cursor, available, &strut, use_first_line);
+        let mut fitted = fit_line_with_hyphens(
+            &runs,
+            cursor,
+            available,
+            &strut,
+            use_first_line,
+            consecutive_hyphens,
+        );
         // A float is out of flow, but the point where its marker occurs does
         // not split the inline formatting context. Fit once, place floats the
         // line reaches, then refit against their exclusions. Iterating also
@@ -495,8 +583,18 @@ pub(crate) fn layout_lines(
                 floats.push(fragment);
             }
             band = line_band(ctx, exclusions, local_y, probe);
-            let available = (band.width - indent).max(0.0);
-            fitted = fit_line(&runs, cursor, available, &strut, use_first_line);
+            let band_available = (band.width - indent).max(0.0);
+            let available = max_wrap_width.map_or(band_available, |w| {
+                (w - indent).max(0.0).min(band_available)
+            });
+            fitted = fit_line_with_hyphens(
+                &runs,
+                cursor,
+                available,
+                &strut,
+                use_first_line,
+                consecutive_hyphens,
+            );
         }
         // The strut probe approximates line height before content is fitted;
         // an inline-block or tall atomic box makes the actual line box taller,
@@ -509,8 +607,18 @@ pub(crate) fn layout_lines(
             }
             band_height = next_height;
             band = line_band(ctx, exclusions, local_y, band_height);
-            let available = (band.width - indent).max(0.0);
-            fitted = fit_line(&runs, cursor, available, &strut, use_first_line);
+            let band_available = (band.width - indent).max(0.0);
+            let available = max_wrap_width.map_or(band_available, |w| {
+                (w - indent).max(0.0).min(band_available)
+            });
+            fitted = fit_line_with_hyphens(
+                &runs,
+                cursor,
+                available,
+                &strut,
+                use_first_line,
+                consecutive_hyphens,
+            );
         }
         // Spec: CSS 2.2 §9.5 — if a shortened line box is too small to
         // contain any content, shift it downward until it fits beside the
@@ -563,7 +671,7 @@ pub(crate) fn layout_lines(
             first_line: use_first_line,
             justify,
         };
-        let (fragment, line_spans, line_static_marks, adopted) =
+        let (mut fragment, line_spans, line_static_marks, adopted) =
             build_line(&runs, cursor, &fitted, &frame);
         spans.extend(line_spans);
         static_marks.extend(line_static_marks);
@@ -571,18 +679,37 @@ pub(crate) fn layout_lines(
         atomic_row_bounds.extend(adopted.row_bounds);
         atomic_static_anchors.extend(adopted.static_anchors);
         dropped_out_of_flow = dropped_out_of_flow.saturating_add(adopted.dropped_out_of_flow);
-        lines.push(fragment);
-        local_y += height;
-        cursor = if use_first_line {
+        let next_cursor = if use_first_line {
             normal_cursor_after_first_line(&runs, fitted.end)
         } else {
             fitted.end
         };
+        if let Some(limit) = line_clamp
+            && lines.len() + 1 == limit
+            && has_remaining_content(&runs, next_cursor)
+        {
+            if let Some(ellipsis) = ellipsis_text(&ctx.block.block_ellipsis) {
+                apply_line_ellipsis(&mut fragment, ellipsis, (band.width - indent).max(0.0), ctx);
+            }
+            lines.push(fragment);
+            local_y += height;
+            clamped = true;
+            break;
+        }
+        lines.push(fragment);
+        local_y += height;
+        consecutive_hyphens = if fitted.is_hyphen {
+            consecutive_hyphens.saturating_add(1)
+        } else {
+            0
+        };
+        cursor = next_cursor;
         first_line = false;
         if fitted.stuck {
             break;
         }
     }
+    let _ = clamped;
     let mut inline_bounds = relative_inline_blocks(spans);
     inline_bounds.extend(atomic_inline_bounds);
     Ok(LineLayout {
@@ -645,6 +772,9 @@ struct Fit {
     ascent: f64,
     height: f64,
     stuck: bool,
+    /// Whether this line broke at a hyphenation opportunity and must draw `hyphenate-character`.
+    is_hyphen: bool,
+    hyphen_run: usize,
 }
 
 /// Cross-run white space collapsing state for an inline formatting context.
@@ -678,6 +808,7 @@ impl CollapseState {
 fn shape_items(items: &[InlineItem<'_>], ctx: &LineContext<'_>) -> Result<Vec<Run>, LayoutError> {
     let mut runs = Vec::new();
     let mut collapse_state = CollapseState::new();
+    let mut prev_char: Option<char> = None;
     for (index, item) in items.iter().enumerate() {
         let lead = edge_start_width(&item.edges);
         let tail = edge_end_width(&item.edges);
@@ -706,6 +837,7 @@ fn shape_items(items: &[InlineItem<'_>], ctx: &LineContext<'_>) -> Result<Vec<Ru
             InlineBody::Break { element, inherited } => {
                 push_break_run(&mut runs, index, element, inherited, ctx)?;
                 collapse_state.note_break();
+                prev_char = None;
             }
             InlineBody::Atomic {
                 element,
@@ -724,6 +856,7 @@ fn shape_items(items: &[InlineItem<'_>], ctx: &LineContext<'_>) -> Result<Vec<Ru
                 run.atomic = Some(atomic);
                 runs.push(run);
                 collapse_state.note_content();
+                prev_char = None;
             }
             InlineBody::Ruby { element, inherited } => {
                 let atomic = layout_ruby(element, *inherited, ctx)?;
@@ -738,6 +871,7 @@ fn shape_items(items: &[InlineItem<'_>], ctx: &LineContext<'_>) -> Result<Vec<Ru
                 run.atomic = Some(atomic);
                 runs.push(run);
                 collapse_state.note_content();
+                prev_char = None;
             }
             InlineBody::Text {
                 text,
@@ -786,6 +920,7 @@ fn shape_items(items: &[InlineItem<'_>], ctx: &LineContext<'_>) -> Result<Vec<Ru
                         effect_groups: &item.effect_groups,
                     },
                     &mut collapse_state,
+                    &mut prev_char,
                 )?;
             }
             InlineBody::Prepared {
@@ -812,6 +947,7 @@ fn shape_items(items: &[InlineItem<'_>], ctx: &LineContext<'_>) -> Result<Vec<Ru
                         effect_groups: &item.effect_groups,
                     },
                     &mut collapse_state,
+                    &mut prev_char,
                 )?;
             }
         }
@@ -876,6 +1012,7 @@ fn push_shaped_text(
     cache: Option<&LayoutCache>,
     text: &ShapedText<'_>,
     collapse_state: &mut CollapseState,
+    prev_char: &mut Option<char>,
 ) -> Result<(), LayoutError> {
     if text
         .first_line
@@ -904,6 +1041,15 @@ fn push_shaped_text(
         &text.used.features,
         cache,
     )?;
+    let main_shaped = build_shaped_run(
+        &prepared,
+        &shaped.clusters,
+        text.used,
+        fonts,
+        cache,
+        *prev_char,
+    );
+    *prev_char = prepared.chars().last();
     let mut run = Run::new(false, false, None);
     run.node = text.node;
     run.box_pseudo = text.box_pseudo;
@@ -915,17 +1061,22 @@ fn push_shaped_text(
     run.align = text.align;
     run.font_size = text.used.font_size;
     run.line_height = text.used.line_height;
-    run.shaped = Some(ShapedRun {
-        clusters: shaped.clusters.clone(),
-        letter_spacing: text.used.letter_spacing,
-        word_spacing: text.used.word_spacing,
-        word_break: text.used.word_break,
-        overflow_wrap: text.used.overflow_wrap,
-        wraps: wraps(text.used.white_space),
-        preserve_spaces: preserves_spaces(text.used.white_space),
-    });
+    if text.box_pseudo == Some(ae_style::computed::BoxPseudo::FirstLetter)
+        && let Some(spec) = text.used.initial_letter
+    {
+        run.initial_letter = Some(Box::new(InitialLetterRun {
+            spec,
+            text: prepared.clone(),
+            font: text.used.font.clone(),
+            features: text.used.features.clone(),
+            node: text.node,
+            box_pseudo: text.box_pseudo,
+            direction: text.used.direction,
+        }));
+    }
+    run.shaped = Some(main_shaped);
     if let Some(first_line) = &text.first_line {
-        let shaped = shape_cached(
+        let fl_shaped = shape_cached(
             &prepared,
             &first_line.used.font,
             fonts,
@@ -933,15 +1084,14 @@ fn push_shaped_text(
             cache,
         )?;
         run.first_line = Some(FirstLineRun {
-            shaped: ShapedRun {
-                clusters: shaped.clusters.clone(),
-                letter_spacing: first_line.used.letter_spacing,
-                word_spacing: first_line.used.word_spacing,
-                word_break: first_line.used.word_break,
-                overflow_wrap: first_line.used.overflow_wrap,
-                wraps: wraps(first_line.used.white_space),
-                preserve_spaces: preserves_spaces(first_line.used.white_space),
-            },
+            shaped: build_shaped_run(
+                &prepared,
+                &fl_shaped.clusters,
+                first_line.used,
+                fonts,
+                cache,
+                None,
+            ),
             font_size: first_line.used.font_size,
             line_height: first_line.used.line_height,
             align: first_line.align,
@@ -949,6 +1099,137 @@ fn push_shaped_text(
     }
     runs.push(run);
     Ok(())
+}
+
+fn build_shaped_run(
+    prepared: &str,
+    raw_clusters: &[Cluster],
+    used: &UsedStyle,
+    fonts: &FontSet,
+    cache: Option<&LayoutCache>,
+    prev_run_char: Option<char>,
+) -> ShapedRun {
+    let mut clusters = raw_clusters.to_vec();
+    let n = clusters.len();
+    let mut autospace_before = vec![0.0; n];
+    let mut emphasis_ok = vec![false; n];
+    let mut hyphen_break_before = vec![false; n];
+    let (skip_sp, skip_punct, skip_sym, skip_narrow) = used.emphasis_skip;
+    let skip_opts = ae_text::EmphasisSkip {
+        spaces: skip_sp,
+        punctuation: skip_punct,
+        symbols: skip_sym,
+        narrow: skip_narrow,
+    };
+    let mut prev_ch = prev_run_char;
+    let mut prev_was_soft_hyphen = false;
+    for (i, cluster) in clusters.iter_mut().enumerate() {
+        let slice = prepared.get(cluster.start..cluster.end).unwrap_or("");
+        emphasis_ok[i] = !cluster.is_newline && !ae_text::should_skip_emphasis(slice, skip_opts);
+        let cur_ch = slice.chars().next();
+        if let (Some(p), Some(c)) = (prev_ch, cur_ch)
+            && !cluster.is_newline
+            && !used.is_vertical
+        {
+            autospace_before[i] =
+                ae_text::autospace_between_em(p, c, used.text_autospace) * used.font_size;
+        }
+        // UAX #14 emits a plain break_before after U+00AD; clear it so `hyphens: none`
+        // suppresses the break and `manual`/`auto` classify it as a hyphenated break
+        // that renders `hyphenate-character`.
+        if prev_was_soft_hyphen {
+            cluster.break_before = false;
+            prev_was_soft_hyphen = false;
+        }
+        // Soft hyphen (U+00AD): always invisible when unbroken; permits hyphenated
+        // break immediately after when `hyphens` is `manual` or `auto`.
+        if slice.chars().any(ae_text::is_soft_hyphen) {
+            cluster.advance = 0.0;
+            cluster.glyphs.clear();
+            prev_was_soft_hyphen = true;
+            if used.hyphens != Hyphens::None && i + 1 < n {
+                hyphen_break_before[i + 1] = true;
+            }
+        }
+        if let Some(last) = slice.chars().last() {
+            prev_ch = Some(last);
+        }
+    }
+    // Spec: CSS Text 3 §5.4 — automatic hyphenation requires a language tag.
+    if used.hyphens == Hyphens::Auto && used.font.lang.is_some() {
+        mark_auto_hyphen_points(
+            prepared,
+            &clusters,
+            used.hyphenate_limit_chars,
+            &mut hyphen_break_before,
+        );
+    }
+    let has_hyphen = hyphen_break_before.iter().any(|&h| h);
+    let (hyphen_glyphs, hyphen_advance, hyphen_face_index) = if has_hyphen
+        && !used.hyphenate_character.is_empty()
+        && let Ok(hshaped) = shape_cached(
+            &used.hyphenate_character,
+            &used.font,
+            fonts,
+            &used.features,
+            cache,
+        ) {
+        let mut gs = Vec::new();
+        let mut adv = 0.0;
+        let mut fi = 0;
+        for c in &hshaped.clusters {
+            fi = c.face_index;
+            adv += c.advance;
+            gs.extend_from_slice(&c.glyphs);
+        }
+        (gs, adv, fi)
+    } else {
+        (Vec::new(), 0.0, 0)
+    };
+    ShapedRun {
+        clusters,
+        letter_spacing: used.letter_spacing,
+        word_spacing: used.word_spacing,
+        word_break: used.word_break,
+        overflow_wrap: used.overflow_wrap,
+        wraps: wraps(used.white_space),
+        preserve_spaces: preserves_spaces(used.white_space),
+        autospace_before,
+        emphasis_ok,
+        hyphen_break_before,
+        hyphen_glyphs,
+        hyphen_advance,
+        hyphen_face_index,
+        hyphen_limit_lines: used.hyphenate_limit_lines,
+    }
+}
+
+fn mark_auto_hyphen_points(
+    prepared: &str,
+    clusters: &[Cluster],
+    lim: crate::used::HyphenateLimitChars,
+    hyphen_break_before: &mut [bool],
+) {
+    let mut byte_idx = 0;
+    let bytes = prepared.as_bytes();
+    while byte_idx < bytes.len() {
+        if !bytes[byte_idx].is_ascii_alphabetic() {
+            byte_idx += 1;
+            continue;
+        }
+        let start = byte_idx;
+        while byte_idx < bytes.len() && bytes[byte_idx].is_ascii_alphabetic() {
+            byte_idx += 1;
+        }
+        if let Some(word) = prepared.get(start..byte_idx) {
+            for rel in ae_text::auto_hyphenate_points(word, lim.word, lim.before, lim.after) {
+                let abs = start + rel;
+                if let Some(ci) = clusters.iter().position(|c| c.start == abs) {
+                    hyphen_break_before[ci] = true;
+                }
+            }
+        }
+    }
 }
 
 /// `vertical-align` of the inline box an element's own text belongs to.
@@ -1300,9 +1581,25 @@ struct LineBreak {
     resume: Cursor,
     content_end: Cursor,
     ink: f64,
+    is_hyphen: bool,
+    hyphen_run: usize,
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 fn fit_line(runs: &[Run], start: Cursor, available: f64, strut: &Strut, first_line: bool) -> Fit {
+    fit_line_with_hyphens(runs, start, available, strut, first_line, 0)
+}
+
+#[allow(clippy::too_many_lines)]
+fn fit_line_with_hyphens(
+    runs: &[Run],
+    start: Cursor,
+    available: f64,
+    strut: &Strut,
+    first_line: bool,
+    consecutive_hyphens: usize,
+) -> Fit {
     let mut line = LineInk {
         end: start,
         content_end: start,
@@ -1393,7 +1690,14 @@ fn fit_line(runs: &[Run], start: Cursor, available: f64, strut: &Strut, first_li
             line.content_end = line.end;
             continue;
         }
-        if !consume_text(runs, &mut line, available, strut, first_line) {
+        if !consume_text(
+            runs,
+            &mut line,
+            available,
+            strut,
+            first_line,
+            consecutive_hyphens,
+        ) {
             break;
         }
     }
@@ -1405,9 +1709,14 @@ fn fit_line(runs: &[Run], start: Cursor, available: f64, strut: &Strut, first_li
             ascent: 0.0,
             height: 0.0,
             stuck: true,
+            is_hyphen: false,
+            hyphen_run: 0,
         };
     }
     trim_trailing_collapsible_spaces(&mut line);
+    let broke_hyphen = line
+        .last_break
+        .filter(|b| b.is_hyphen && b.content_end == line.content_end);
     Fit {
         end: line.end,
         content_end: line.content_end,
@@ -1415,15 +1724,19 @@ fn fit_line(runs: &[Run], start: Cursor, available: f64, strut: &Strut, first_li
         ascent: line.ascent,
         height: (line.ascent + line.descent).max(line.detached_height),
         stuck: false,
+        is_hyphen: broke_hyphen.is_some(),
+        hyphen_run: broke_hyphen.map_or(0, |b| b.hyphen_run),
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn consume_text(
     runs: &[Run],
     line: &mut LineInk,
     available: f64,
     strut: &Strut,
     first_line: bool,
+    consecutive_hyphens: usize,
 ) -> bool {
     let Some(cluster) = cluster_of_styled(runs, &line.end, first_line) else {
         return false;
@@ -1444,13 +1757,18 @@ fn consume_text(
     if !at_start && cluster.mandatory_break && cluster.advance <= EPS {
         return false;
     }
-    record_soft_break(line, cluster, shaped);
+    record_soft_break(line, cluster, shaped, consecutive_hyphens);
     let lead = if line.end.cluster == 0 {
         runs[line.end.item].lead
     } else {
         0.0
     };
-    let spacing = extra_spacing(cluster, shaped, line.ink + lead);
+    let autospace = shaped
+        .autospace_before
+        .get(line.end.cluster)
+        .copied()
+        .unwrap_or(0.0);
+    let spacing = extra_spacing(cluster, shaped, line.ink + lead) + autospace;
     // A space that stays on the line keeps its glyph advance (CSS Text 3 §4.1
     // and §7.1). Only a newline contributes no width.
     let next = if cluster.is_newline {
@@ -1529,6 +1847,8 @@ fn consume_text(
             resume: line.end,
             content_end: line.end,
             ink: line.ink,
+            is_hyphen: false,
+            hyphen_run: 0,
         });
     }
     line.content_end = line.end;
@@ -1540,8 +1860,25 @@ fn consume_text(
 /// A collapsible space is removed at that break: this line stops before it
 /// and the next line starts after it (CSS Text 3 §4.1.2). A preserved space
 /// is not an opportunity here; the break is recorded after it stays.
-fn record_soft_break(line: &mut LineInk, cluster: &Cluster, shaped: &ShapedRun) {
-    if !line.progressed || !can_break(cluster, shaped) {
+fn record_soft_break(
+    line: &mut LineInk,
+    cluster: &Cluster,
+    shaped: &ShapedRun,
+    consecutive_hyphens: usize,
+) {
+    if !line.progressed {
+        return;
+    }
+    let hyphen_allowed = shaped.wraps
+        && shaped
+            .hyphen_break_before
+            .get(line.end.cluster)
+            .copied()
+            .unwrap_or(false)
+        && shaped
+            .hyphen_limit_lines
+            .is_none_or(|max| consecutive_hyphens < max);
+    if !can_break(cluster, shaped) && !hyphen_allowed {
         return;
     }
     if cluster.is_space && shaped.preserve_spaces {
@@ -1556,10 +1893,18 @@ fn record_soft_break(line: &mut LineInk, cluster: &Cluster, shaped: &ShapedRun) 
     } else {
         line.end
     };
+    let is_hyphen = !can_break(cluster, shaped) && hyphen_allowed;
+    let extra_ink = if is_hyphen {
+        shaped.hyphen_advance
+    } else {
+        0.0
+    };
     line.last_break = Some(LineBreak {
         resume,
         content_end,
-        ink: line.ink,
+        ink: line.ink + extra_ink,
+        is_hyphen,
+        hyphen_run: line.end.item,
     });
 }
 
@@ -1589,6 +1934,8 @@ fn note_collapsible_space(
         resume,
         content_end: at,
         ink: ink_before + tail,
+        is_hyphen: false,
+        hyphen_run: 0,
     });
 }
 
@@ -1845,6 +2192,8 @@ fn build_line(
         frame,
         fitted.ink,
         word_separated,
+        fitted.is_hyphen,
+        fitted.hyphen_run,
     );
     painter.paint();
     // Static marks past `content_end` were trimmed off the line end with a
@@ -1908,9 +2257,13 @@ struct Painter<'a, 'b> {
     edge_ends: std::collections::BTreeMap<Vec<usize>, bool>,
     /// Number of closing fragments left for each path on this line.
     edge_remaining: std::collections::BTreeMap<Vec<usize>, usize>,
+    is_hyphen: bool,
+    hyphen_run: usize,
+    hyphen_emitted: bool,
 }
 
 impl<'a, 'b> Painter<'a, 'b> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         runs: &'a [Run],
         units: Vec<Unit>,
@@ -1918,6 +2271,8 @@ impl<'a, 'b> Painter<'a, 'b> {
         frame: &'a LineFrame<'b>,
         ink: f64,
         word_separated: bool,
+        is_hyphen: bool,
+        hyphen_run: usize,
     ) -> Self {
         let mut first = vec![usize::MAX; runs.len()];
         let mut last = vec![usize::MAX; runs.len()];
@@ -1992,6 +2347,9 @@ impl<'a, 'b> Painter<'a, 'b> {
             edge_starts,
             edge_ends,
             edge_remaining,
+            is_hyphen,
+            hyphen_run,
+            hyphen_emitted: false,
         }
     }
 
@@ -2104,6 +2462,7 @@ impl<'a, 'b> Painter<'a, 'b> {
         };
         let origin = self.pen;
         let mut glyphs = Vec::new();
+        let mut emphasis_marks = Vec::new();
         let first_line = self.frame.first_line;
         let basis = painted_basis_for_font(
             run_font_size(&self.runs[run], first_line),
@@ -2129,15 +2488,18 @@ impl<'a, 'b> Painter<'a, 'b> {
             };
             let (ascent, descent) = cluster_extent(cluster, line_height);
             let shift = align.shift(ascent, descent, &basis);
+            let autospace = shaped.autospace_before.get(index).copied().unwrap_or(0.0);
             if !cluster.is_newline {
                 if !self.first_cluster {
                     self.pen += self.cluster_extra;
                 }
+                self.pen += autospace;
                 self.first_cluster = false;
                 let cluster_baseline = self.baseline - shift;
                 content_top = content_top.min(cluster_baseline - cluster.ascent);
                 content_bottom = content_bottom.max(cluster_baseline + cluster.descent);
             }
+            let cluster_start_x = self.pen;
             paint_cluster(
                 cluster,
                 &mut self.pen,
@@ -2146,10 +2508,34 @@ impl<'a, 'b> Painter<'a, 'b> {
                 shaped.word_spacing,
                 &mut glyphs,
             );
+            if shaped.emphasis_ok.get(index).copied().unwrap_or(false) && cluster.advance > 0.0 {
+                emphasis_marks.push(cluster_start_x + (self.pen - cluster_start_x) * 0.5);
+            }
             if cluster.is_space {
                 self.pen += self.space_extra;
             }
             *slot += 1;
+        }
+        // Emit `hyphenate-character` once at the trailing edge of the broken run.
+        if self.is_hyphen
+            && !self.hyphen_emitted
+            && self.hyphen_run == run
+            && !shaped.hyphen_glyphs.is_empty()
+            && (*slot >= self.order.len() || self.units[self.order[*slot]].run != run)
+        {
+            self.hyphen_emitted = true;
+            for hg in &shaped.hyphen_glyphs {
+                glyphs.push(PositionedGlyph {
+                    glyph_id: hg.glyph_id,
+                    cluster: hg.cluster,
+                    x: self.pen + hg.x_offset,
+                    y: self.baseline - hg.y_offset,
+                    advance: hg.advance,
+                    missing: hg.missing,
+                    face_index: Some(shaped.hyphen_face_index),
+                });
+                self.pen += hg.advance;
+            }
         }
         if !glyphs.is_empty() {
             let mut fragment = text_fragment(
@@ -2161,6 +2547,7 @@ impl<'a, 'b> Painter<'a, 'b> {
                 &self.runs[run],
             );
             fragment.line_ascent = self.frame.ascent;
+            fragment.emphasis_marks = emphasis_marks;
             // Spec: CSS 2.2 §10.6.1 — the content area of a non-replaced inline box is
             // determined by its font metrics, independent of the enclosing `line-height`.
             if content_top.is_finite() && content_bottom.is_finite() {
@@ -3111,6 +3498,239 @@ pub(crate) fn measure_text_cached(
     let measured = measure_text_in_context_cached(text, style, fonts, &mut state, cache)?;
     let max_content = (measured.max_content - measured.trailing_space).max(0.0);
     Ok((measured.min_content, max_content.max(measured.min_content)))
+}
+
+/// Shapes and places an `initial-letter` `::first-letter` box spanning `spec.size`
+/// lines and sinking `spec.sink` lines, returning the fragment and its float exclusion.
+///
+/// Spec: CSS Inline 3 §2.
+fn place_initial_letter(
+    il: &InitialLetterRun,
+    strut: &Strut,
+    ctx: &LineContext<'_>,
+    local_y: f64,
+) -> Result<(Fragment, FloatSide, f64, f64, f64), LayoutError> {
+    let line_h = strut.height.max(EPS);
+    // Approximate cap-height ratio of 0.8em (matches Ahem exact and typical sans/serif faces).
+    let cap_ratio = 0.8_f64;
+    let scaled_size =
+        (((il.spec.size - 1.0) * line_h + ctx.block.font_size * cap_ratio) / cap_ratio).max(line_h);
+    let mut font = il.font.clone();
+    font.size_px = scaled_size;
+    let shaped = shape_cached(
+        &il.text,
+        &font,
+        ctx.fonts,
+        &il.features,
+        ctx.cache.as_deref(),
+    )?;
+    let mut width = 0.0;
+    let mut ascent = scaled_size * cap_ratio;
+    let mut descent = scaled_size * (1.0 - cap_ratio);
+    for c in &shaped.clusters {
+        width += c.advance;
+        ascent = ascent.max(c.ascent);
+        descent = descent.max(c.descent);
+    }
+    let sink_lines = il.spec.sink.max(1);
+    let sink_f = f64::from(u32::try_from(sink_lines).unwrap_or(u32::MAX));
+    let baseline = local_y + (sink_f - 1.0) * line_h + strut.ascent;
+    let rtl = il.direction == BaseDirection::Rtl;
+    let x = if rtl {
+        ctx.content_x + ctx.content_width - width
+    } else {
+        ctx.content_x
+    };
+    let mut pen = x;
+    let mut glyphs = Vec::new();
+    for c in &shaped.clusters {
+        paint_cluster(c, &mut pen, baseline, 0.0, 0.0, &mut glyphs);
+    }
+    let box_h = (ascent + descent).max(sink_f * line_h);
+    let mut fragment = Fragment::new(
+        FragmentKind::Text,
+        PhysicalRect::new(x, local_y, width, box_h),
+        il.node,
+    );
+    fragment.box_pseudo = il.box_pseudo;
+    fragment.glyphs = glyphs;
+    fragment.line_ascent = ascent;
+    fragment.initial_letter_font_size = Some(scaled_size);
+    let side = if rtl {
+        FloatSide::Right
+    } else {
+        FloatSide::Left
+    };
+    Ok((fragment, side, x, width, sink_f * line_h))
+}
+
+/// Counts greedy lines and tracks minimum last-line ink for a candidate wrap width.
+fn simulate_wrap(
+    runs: &[Run],
+    start: Cursor,
+    width: f64,
+    strut: &Strut,
+    has_first_line: bool,
+) -> (usize, f64) {
+    let mut cursor = start;
+    let mut lines = 0usize;
+    let mut last_ink = 0.0;
+    let mut consecutive_hyphens = 0usize;
+    let mut first_line = has_first_line;
+    // Cap iterations defensively so malformed zero-progress runs never loop forever.
+    for _ in 0..10_000 {
+        if cursor.item >= runs.len() {
+            break;
+        }
+        let fitted =
+            fit_line_with_hyphens(runs, cursor, width, strut, first_line, consecutive_hyphens);
+        if fitted.stuck && fitted.end == cursor {
+            break;
+        }
+        lines += 1;
+        last_ink = fitted.ink;
+        consecutive_hyphens = if fitted.is_hyphen {
+            consecutive_hyphens.saturating_add(1)
+        } else {
+            0
+        };
+        let next = if first_line {
+            normal_cursor_after_first_line(runs, fitted.end)
+        } else {
+            fitted.end
+        };
+        if next == cursor {
+            break;
+        }
+        cursor = next;
+        first_line = false;
+    }
+    (lines, last_ink)
+}
+
+/// Selects a narrowed wrap width for `text-wrap-style: balance | pretty`.
+///
+/// Spec: CSS Text 4 §5.2.
+fn choose_wrap_width(
+    runs: &[Run],
+    start: Cursor,
+    content_width: f64,
+    strut: &Strut,
+    has_first_line: bool,
+    mode: TextWrapStyle,
+) -> Option<f64> {
+    let (target_lines, greedy_last) =
+        simulate_wrap(runs, start, content_width, strut, has_first_line);
+    if target_lines < 2 {
+        return None;
+    }
+    match mode {
+        TextWrapStyle::Balance if target_lines <= 6 => {
+            let mut lo = content_width * 0.25;
+            let mut hi = content_width;
+            for _ in 0..12 {
+                let mid = f64::midpoint(lo, hi);
+                let (count, _) = simulate_wrap(runs, start, mid, strut, has_first_line);
+                if count <= target_lines {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            Some((hi + 0.5).min(content_width))
+        }
+        TextWrapStyle::Pretty if greedy_last < content_width * 0.25 => {
+            let mut best = None;
+            let mut best_last = greedy_last;
+            for pct in [0.96, 0.92, 0.88, 0.84, 0.80] {
+                let cand = content_width * pct;
+                let (count, last) = simulate_wrap(runs, start, cand, strut, has_first_line);
+                if count <= target_lines && last > best_last {
+                    best_last = last;
+                    best = Some(cand);
+                    if last >= content_width * 0.25 {
+                        break;
+                    }
+                }
+            }
+            best
+        }
+        _ => None,
+    }
+}
+
+fn ellipsis_text(mode: &BlockEllipsis) -> Option<&str> {
+    match mode {
+        BlockEllipsis::Ellipsis => Some("\u{2026}"),
+        BlockEllipsis::String(s) if !s.is_empty() => Some(s.as_str()),
+        BlockEllipsis::None | BlockEllipsis::String(_) => None,
+    }
+}
+
+/// Truncates `line` to fit `ellipsis` within `available`, preferring the last
+/// space boundary when one fits (CSS Overflow 4 §4 `block-ellipsis`).
+fn apply_line_ellipsis(line: &mut Fragment, ellipsis: &str, available: f64, ctx: &LineContext<'_>) {
+    let Ok(shaped) = shape_cached(
+        ellipsis,
+        &ctx.block.font,
+        ctx.fonts,
+        &std::collections::BTreeMap::new(),
+        ctx.cache.as_deref(),
+    ) else {
+        return;
+    };
+    let mut ell_w = 0.0;
+    for c in &shaped.clusters {
+        ell_w += c.advance;
+    }
+    let max_end_x = line.rect.x + available - ell_w;
+    let mut pen = line.rect.x;
+    for child in &mut line.children {
+        if child.kind != FragmentKind::Text {
+            continue;
+        }
+        let child_end = child.rect.x + child.rect.width;
+        if child_end <= max_end_x + EPS {
+            pen = pen.max(child_end);
+            continue;
+        }
+        // Trim trailing glyphs that exceed `max_end_x`.
+        let mut keep = child.glyphs.len();
+        while keep > 0 {
+            let g = &child.glyphs[keep - 1];
+            if g.x + g.advance <= max_end_x + EPS {
+                break;
+            }
+            keep -= 1;
+        }
+        child.glyphs.truncate(keep);
+        if let Some(last) = child.glyphs.last() {
+            let end_x = last.x + last.advance;
+            child.rect.width = (end_x - child.rect.x).max(0.0);
+            pen = end_x;
+        } else {
+            child.rect.width = 0.0;
+            pen = child.rect.x.min(max_end_x.max(line.rect.x));
+        }
+    }
+    line.children
+        .retain(|c| c.kind != FragmentKind::Text || !c.glyphs.is_empty());
+    let baseline = line.rect.y + line.line_ascent;
+    let mut ell_pen = pen;
+    let mut ell_glyphs = Vec::new();
+    for c in &shaped.clusters {
+        paint_cluster(c, &mut ell_pen, baseline, 0.0, 0.0, &mut ell_glyphs);
+    }
+    if !ell_glyphs.is_empty() {
+        let mut ell_frag = Fragment::new(
+            FragmentKind::Text,
+            PhysicalRect::new(pen, line.rect.y, (ell_pen - pen).max(0.0), line.rect.height),
+            None,
+        );
+        ell_frag.glyphs = ell_glyphs;
+        ell_frag.line_ascent = line.line_ascent;
+        line.children.push(ell_frag);
+    }
 }
 
 #[cfg(test)]

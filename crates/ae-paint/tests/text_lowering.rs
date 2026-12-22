@@ -85,6 +85,8 @@ fn run(glyphs: Vec<ShapedGlyph>, decorations: Vec<TextDecoration>) -> Result<Gly
         baseline: BASELINE,
         glyphs,
         decorations,
+        shadows: Vec::new(),
+        emphasis: None,
     })
 }
 
@@ -751,5 +753,79 @@ fn clipped_text_background_masks_solid_fill_to_glyph_alpha() -> TestResult {
         img.pixel(25, 15).ok_or("missing outside pixel")?,
         [255, 255, 255, 255]
     );
+    Ok(())
+}
+
+#[test]
+fn text_shadow_lowers_reverse_order_with_blur_layer() -> Result<(), String> {
+    let mut glyph_run = run(vec![glyph(1, 4.0, BASELINE)], Vec::new())?;
+    glyph_run.shadows = vec![
+        ae_paint::TextShadow {
+            offset_x: 2.0,
+            offset_y: 2.0,
+            blur_radius: 0.0,
+            color: color((255, 0, 0, 255))?,
+        },
+        ae_paint::TextShadow {
+            offset_x: 4.0,
+            offset_y: 4.0,
+            blur_radius: 4.0,
+            color: color((0, 0, 255, 255))?,
+        },
+    ];
+    let list = display_list(glyph_run)?;
+    let mut provider = Provider::new();
+    let scene = lower_with(&list, &mut provider)?;
+    // Last shadow (blue, blur=4 -> sigma=2.0) paints first inside a blur layer,
+    // then red unblurred shadow, then main black glyph.
+    assert!(matches!(
+        scene.commands.as_slice(),
+        [
+            DisplayCommand::BeginLayer,
+            DisplayCommand::GlyphRun { .. },
+            DisplayCommand::EndLayer {
+                filter: ae_raster::LayerFilter::Blur { radius },
+                ..
+            },
+            DisplayCommand::GlyphRun { .. },
+            DisplayCommand::GlyphRun { .. },
+        ] if (*radius - 2.0).abs() < 1e-5
+    ));
+    Ok(())
+}
+
+#[test]
+fn text_emphasis_lowers_all_shapes_and_fills_to_fill_path() -> Result<(), String> {
+    for shape in [
+        ae_paint::TextEmphasisShape::Dot,
+        ae_paint::TextEmphasisShape::Circle,
+        ae_paint::TextEmphasisShape::DoubleCircle,
+        ae_paint::TextEmphasisShape::Triangle,
+        ae_paint::TextEmphasisShape::Sesame,
+    ] {
+        for fill in [
+            ae_paint::TextEmphasisFill::Filled,
+            ae_paint::TextEmphasisFill::Open,
+        ] {
+            let mut glyph_run = run(vec![glyph(1, 4.0, BASELINE)], Vec::new())?;
+            glyph_run.emphasis = Some(ae_paint::TextEmphasis {
+                mark: ae_paint::TextEmphasisMark::Shape { fill, shape },
+                color: color((0, 128, 0, 255))?,
+                over: true,
+                centers_x: vec![12.0, 28.0],
+                content_top: 10.0,
+                content_bottom: 24.0,
+            });
+            let list = display_list(glyph_run)?;
+            let mut provider = Provider::new();
+            let scene = lower_with(&list, &mut provider)?;
+            let fill_count = scene
+                .commands
+                .iter()
+                .filter(|c| matches!(c, DisplayCommand::FillPath { .. }))
+                .count();
+            assert_eq!(fill_count, 2, "expected 2 marks for {shape:?}/{fill:?}");
+        }
+    }
     Ok(())
 }

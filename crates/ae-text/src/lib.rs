@@ -36,7 +36,9 @@ pub use face::{
     builtin_face, decode_woff1_with, parse_variation_settings,
 };
 pub use linebreak::{
-    BreakPoint, LineBreakRule, WordBreak, WrapOptions, line_break_opportunities, line_breaks,
+    AutospaceOptions, BreakPoint, EmphasisSkip, LineBreakRule, WordBreak, WrapOptions,
+    auto_hyphenate_points, autospace_between_em, is_soft_hyphen, line_break_opportunities,
+    line_breaks, should_skip_emphasis,
 };
 pub use shape::{
     Cluster, GlyphOrientation, ScriptTag, ShapeFeatures, ShapedGlyph, ShapedText, TextOrientation,

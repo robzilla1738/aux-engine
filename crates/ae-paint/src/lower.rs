@@ -423,6 +423,14 @@ fn lower_glyph_run(
         )));
     };
 
+    // Spec: CSS Text Decoration 4 §4 — shadows paint in reverse declaration
+    // order behind the glyphs and decorations.
+    for shadow in run.shadows.iter().rev() {
+        lower_text_shadow(
+            run, shadow, face_key, paint, transform, clip, text, commands,
+        )?;
+    }
+
     // Glyph masks are rasterized upright at one size, so only a uniform,
     // axis-aligned, positive scale can place them exactly. Every other
     // transform (rotation, skew, flip, anisotropic scale) fills the face's
@@ -431,49 +439,323 @@ fn lower_glyph_run(
         && transform.a > 0.0
         && transform.a.to_bits() == transform.d.to_bits();
     if plain {
-        let device_ppem = run.face.size_px * transform.a;
-        if !device_ppem.is_finite() || device_ppem <= 0.0 {
-            return Ok(());
-        }
-        let mut placements = Vec::with_capacity(run.glyphs.len());
-        for glyph in &run.glyphs {
-            // A cluster the face does not cover was kept by layout with the missing
-            // sentinel. It draws nothing: substitution is forbidden.
-            if glyph.missing || glyph.glyph_id == u32::MAX {
-                continue;
-            }
-            let Some(mask) = text.glyph_mask(face_key, glyph.glyph_id, device_ppem)? else {
-                // An outline-less glyph (a space, or a face entry with no ink)
-                // draws nothing. Layout already marks clusters the face does not
-                // cover with the missing sentinel; a mapped glyph with an empty
-                // outline is blank by definition, not a page failure.
-                continue;
-            };
-            if mask.is_empty() {
-                continue;
-            }
-            let origin = transform.transform_point(Point {
-                x: glyph.x,
-                y: glyph.y,
-            });
-            placements.push(GlyphPlacement {
-                mask,
-                x: origin.x,
-                y: origin.y,
-            });
-        }
-        if !placements.is_empty() {
-            commands.push(DisplayCommand::GlyphRun {
-                glyphs: placements,
-                color: tone(run.color, paint),
-                clip,
-            });
-        }
+        emit_plain_glyph_run(
+            run,
+            face_key,
+            run.color,
+            (0.0, 0.0),
+            paint,
+            transform,
+            clip,
+            text,
+            commands,
+        )?;
     } else {
         lower_glyph_outlines(run, face_key, paint, transform, clip, text, commands)?;
     }
 
-    lower_decorations(run, face_key, paint, transform, clip, text, commands)
+    lower_decorations(run, face_key, paint, transform, clip, text, commands)?;
+    if let Some(emphasis) = run.emphasis.as_ref() {
+        lower_text_emphasis(run, emphasis, paint, transform, clip, commands);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_plain_glyph_run(
+    run: &GlyphRun,
+    face_key: u32,
+    base_color: LinearColor,
+    offset: (f32, f32),
+    paint: DirectPaint<'_>,
+    transform: AffineTransform,
+    clip: Option<Rect>,
+    text: &mut dyn TextProvider,
+    commands: &mut Vec<DisplayCommand>,
+) -> Result<(), PaintError> {
+    let device_ppem = run.face.size_px * transform.a;
+    if !device_ppem.is_finite() || device_ppem <= 0.0 {
+        return Ok(());
+    }
+    let mut placements = Vec::with_capacity(run.glyphs.len());
+    for glyph in &run.glyphs {
+        if glyph.missing || glyph.glyph_id == u32::MAX {
+            continue;
+        }
+        let Some(mask) = text.glyph_mask(face_key, glyph.glyph_id, device_ppem)? else {
+            continue;
+        };
+        if mask.is_empty() {
+            continue;
+        }
+        let origin = transform.transform_point(Point {
+            x: glyph.x + offset.0,
+            y: glyph.y + offset.1,
+        });
+        placements.push(GlyphPlacement {
+            mask,
+            x: origin.x,
+            y: origin.y,
+        });
+    }
+    if !placements.is_empty() {
+        commands.push(DisplayCommand::GlyphRun {
+            glyphs: placements,
+            color: tone(base_color, paint),
+            clip,
+        });
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_text_shadow(
+    run: &GlyphRun,
+    shadow: &crate::TextShadow,
+    face_key: u32,
+    paint: DirectPaint<'_>,
+    transform: AffineTransform,
+    clip: Option<Rect>,
+    text: &mut dyn TextProvider,
+    commands: &mut Vec<DisplayCommand>,
+) -> Result<(), PaintError> {
+    let plain = is_axis_aligned(transform)
+        && transform.a > 0.0
+        && transform.a.to_bits() == transform.d.to_bits();
+    let scale = (transform.a * transform.a + transform.b * transform.b).sqrt();
+    let sigma = (shadow.blur_radius * 0.5 * scale).max(0.0);
+    let blurred = sigma >= 0.5;
+    if blurred {
+        commands.push(DisplayCommand::BeginLayer);
+    }
+    let shifted_run = GlyphRun {
+        bounds: Rect {
+            x0: run.bounds.x0 + shadow.offset_x,
+            y0: run.bounds.y0 + shadow.offset_y,
+            x1: run.bounds.x1 + shadow.offset_x,
+            y1: run.bounds.y1 + shadow.offset_y,
+        },
+        face: run.face.clone(),
+        color: shadow.color,
+        baseline: run.baseline + shadow.offset_y,
+        glyphs: if plain {
+            Vec::new()
+        } else {
+            run.glyphs
+                .iter()
+                .map(|g| crate::ShapedGlyph {
+                    x: g.x + shadow.offset_x,
+                    y: g.y + shadow.offset_y,
+                    ..*g
+                })
+                .collect()
+        },
+        decorations: run
+            .decorations
+            .iter()
+            .filter(|d| !matches!(d.line, TextDecorationLine::LineThrough))
+            .map(|d| TextDecoration {
+                color: shadow.color,
+                ..d.clone()
+            })
+            .collect(),
+        shadows: Vec::new(),
+        emphasis: None,
+    };
+    if plain {
+        emit_plain_glyph_run(
+            run,
+            face_key,
+            shadow.color,
+            (shadow.offset_x, shadow.offset_y),
+            paint,
+            transform,
+            clip,
+            text,
+            commands,
+        )?;
+    } else {
+        lower_glyph_outlines(
+            &shifted_run,
+            face_key,
+            paint,
+            transform,
+            clip,
+            text,
+            commands,
+        )?;
+    }
+    lower_decorations(
+        &shifted_run,
+        face_key,
+        paint,
+        transform,
+        clip,
+        text,
+        commands,
+    )?;
+    if blurred {
+        commands.push(DisplayCommand::EndLayer {
+            opacity: 1.0,
+            filter: LayerFilter::Blur { radius: sigma },
+        });
+    }
+    Ok(())
+}
+
+fn lower_text_emphasis(
+    run: &GlyphRun,
+    emphasis: &crate::TextEmphasis,
+    paint: DirectPaint<'_>,
+    transform: AffineTransform,
+    clip: Option<Rect>,
+    commands: &mut Vec<DisplayCommand>,
+) {
+    let crate::TextEmphasisMark::Shape { fill, shape } = emphasis.mark else {
+        return;
+    };
+    let size = (run.face.size_px * 0.5).max(1.0);
+    let r = size * 0.5;
+    let cy = if emphasis.over {
+        emphasis.content_top - r - 1.0
+    } else {
+        emphasis.content_bottom + r + 1.0
+    };
+    let color = tone(emphasis.color, paint);
+    let open = fill == crate::TextEmphasisFill::Open;
+    for &cx in &emphasis.centers_x {
+        if !cx.is_finite() || !cy.is_finite() {
+            continue;
+        }
+        let Some(path) = build_emphasis_shape_path(shape, open, cx, cy, r, transform) else {
+            continue;
+        };
+        commands.push(DisplayCommand::FillPath {
+            path,
+            fill_rule: FillRule::EvenOdd,
+            color,
+            clip,
+        });
+    }
+}
+
+fn add_emphasis_polygon(builder: &mut ae_raster::PathBuilder, points: &[Point]) -> Option<()> {
+    let first = points.first()?;
+    builder.move_to(first.x, first.y).ok()?;
+    for point in points.iter().skip(1) {
+        builder.line_to(point.x, point.y).ok()?;
+    }
+    builder.close();
+    Some(())
+}
+
+fn build_emphasis_shape_path(
+    shape: crate::TextEmphasisShape,
+    open: bool,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    transform: AffineTransform,
+) -> Option<Path> {
+    let mut builder = Path::builder();
+    let pt = |ox: f32, oy: f32| {
+        transform.transform_point(Point {
+            x: cx + ox,
+            y: cy + oy,
+        })
+    };
+    let add_circle = |path_builder: &mut ae_raster::PathBuilder, rad: f32| -> Option<()> {
+        let kappa = rad * 0.552_284_8;
+        let p0 = pt(rad, 0.0);
+        let p1 = pt(0.0, rad);
+        let p2 = pt(-rad, 0.0);
+        let p3 = pt(0.0, -rad);
+        let c0 = pt(rad, kappa);
+        let c1 = pt(kappa, rad);
+        let c2 = pt(-kappa, rad);
+        let c3 = pt(-rad, kappa);
+        let c4 = pt(-rad, -kappa);
+        let c5 = pt(-kappa, -rad);
+        let c6 = pt(kappa, -rad);
+        let c7 = pt(rad, -kappa);
+        path_builder.move_to(p0.x, p0.y).ok()?;
+        path_builder
+            .cubic_to(c0.x, c0.y, c1.x, c1.y, p1.x, p1.y)
+            .ok()?;
+        path_builder
+            .cubic_to(c2.x, c2.y, c3.x, c3.y, p2.x, p2.y)
+            .ok()?;
+        path_builder
+            .cubic_to(c4.x, c4.y, c5.x, c5.y, p3.x, p3.y)
+            .ok()?;
+        path_builder
+            .cubic_to(c6.x, c6.y, c7.x, c7.y, p0.x, p0.y)
+            .ok()?;
+        path_builder.close();
+        Some(())
+    };
+    let stroke = (radius * 0.25).max(0.6);
+    match shape {
+        crate::TextEmphasisShape::Dot => {
+            let dot_r = (radius * 0.5).max(0.75);
+            add_circle(&mut builder, dot_r)?;
+            if open && dot_r > stroke {
+                add_circle(&mut builder, dot_r - stroke)?;
+            }
+        }
+        crate::TextEmphasisShape::Circle => {
+            add_circle(&mut builder, radius)?;
+            if open && radius > stroke {
+                add_circle(&mut builder, radius - stroke)?;
+            }
+        }
+        crate::TextEmphasisShape::DoubleCircle => {
+            add_circle(&mut builder, radius)?;
+            add_circle(&mut builder, (radius * 0.72).max(0.5))?;
+            add_circle(&mut builder, (radius * 0.45).max(0.3))?;
+            if open {
+                add_circle(&mut builder, (radius * 0.2).max(0.15))?;
+            }
+        }
+        crate::TextEmphasisShape::Triangle => {
+            let outer = [
+                pt(0.0, -radius),
+                pt(radius * 0.9, radius * 0.8),
+                pt(-radius * 0.9, radius * 0.8),
+            ];
+            add_emphasis_polygon(&mut builder, &outer)?;
+            if open {
+                let inset = 0.58;
+                let inner = [
+                    pt(0.0, -radius * inset),
+                    pt(radius * 0.9 * inset, radius * 0.8 * inset),
+                    pt(-radius * 0.9 * inset, radius * 0.8 * inset),
+                ];
+                add_emphasis_polygon(&mut builder, &inner)?;
+            }
+        }
+        crate::TextEmphasisShape::Sesame => {
+            let half_w = radius * 0.45;
+            let outer = [
+                pt(-half_w, -radius * 0.9),
+                pt(half_w * 0.5, -radius * 0.25),
+                pt(half_w, radius * 0.9),
+                pt(-half_w * 0.5, radius * 0.25),
+            ];
+            add_emphasis_polygon(&mut builder, &outer)?;
+            if open {
+                let inset = 0.55;
+                let inner = [
+                    pt(-half_w * inset, -radius * 0.9 * inset),
+                    pt(half_w * 0.5 * inset, -radius * 0.25 * inset),
+                    pt(half_w * inset, radius * 0.9 * inset),
+                    pt(-half_w * 0.5 * inset, radius * 0.25 * inset),
+                ];
+                add_emphasis_polygon(&mut builder, &inner)?;
+            }
+        }
+    }
+    Some(builder.finish())
 }
 
 /// Fills one run's glyph outlines in the run's transformed space.

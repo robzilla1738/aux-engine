@@ -4,6 +4,7 @@
 
 pub use ae_page::load::{net_loader, progressive};
 pub use ae_page::render;
+pub mod webdriver_backend;
 
 #[cfg(test)]
 mod web_animation_paint;

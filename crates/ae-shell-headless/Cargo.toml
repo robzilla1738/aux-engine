@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 ae-base = { workspace = true }
+ae-devtools = { workspace = true }
 ae-embed = { workspace = true }
 ae-page = { workspace = true }
 ae-runtime = { workspace = true }

@@ -35,6 +35,7 @@
 //! surface are absent.
 
 mod json;
+pub mod webdriver;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};

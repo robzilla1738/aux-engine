@@ -76,6 +76,7 @@ dependencies = [
  "ae-gc",
  "ae-jit",
  "ae-js-vm",
+ "ae-net",
 ]
 
 [[package]]
@@ -432,6 +433,7 @@ version = "0.1.0"
 dependencies = [
  "ae-base",
  "ae-codec",
+ "ae-devtools",
  "ae-dom",
  "ae-embed",
  "ae-net",

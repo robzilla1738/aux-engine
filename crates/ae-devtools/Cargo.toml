@@ -12,6 +12,7 @@ ae-base = { workspace = true }
 ae-gc = { workspace = true }
 ae-jit = { workspace = true }
 ae-js-vm = { workspace = true }
+ae-net = { workspace = true }
 
 [lints]
 workspace = true

@@ -100,6 +100,20 @@ use crate::properties::{EffectNodeId, ScrollNodeId, TransformNodeId};
 /// font set, which paint does not own. The fields mirror the resolved
 /// `ae-layout`/`ae-text` font query fields that select a face: family list,
 /// weight, italic, stretch, and size.
+/// CSS `font-palette` keyword carried from style to color-glyph lowering.
+///
+/// Spec: CSS Fonts 4 §9.1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+pub enum FontPaletteMode {
+    /// `normal` (palette index 0).
+    #[default]
+    Normal,
+    /// `light` (first palette usable with light backgrounds).
+    Light,
+    /// `dark` (first palette usable with dark backgrounds).
+    Dark,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct FontFaceId {
     /// `font-family` list in cascade order. Empty means the UA default face.
@@ -114,6 +128,14 @@ pub struct FontFaceId {
     pub size_px: f32,
     /// Exact [`ae_text::FontSet`] face index resolved during shaping, if any.
     pub face_index: Option<usize>,
+    /// Explicit CSS `font-variation-settings` axes (CSS Fonts 4 §8.2).
+    pub variations: Vec<(String, f32)>,
+    /// Computed CSS `font-palette` selection (CSS Fonts 4 §9.1).
+    pub palette: FontPaletteMode,
+    /// Whether synthetic bolding is allowed (`font-synthesis-weight: auto`).
+    pub synth_weight: bool,
+    /// Whether synthetic oblique is allowed (`font-synthesis-style: auto`).
+    pub synth_style: bool,
 }
 
 /// One shaped glyph in the fragment tree's paint space.
@@ -439,7 +461,29 @@ fn face_id(style: &ComputedStyle) -> Result<FontFaceId, Unresolved> {
         stretch,
         size_px,
         face_index: None,
+        variations: ae_layout::font_variations(style),
+        palette: font_palette(style),
+        synth_weight: synth_allowed(style, "font-synthesis-weight"),
+        synth_style: synth_allowed(style, "font-synthesis-style"),
     })
+}
+
+fn font_palette(style: &ComputedStyle) -> FontPaletteMode {
+    let Some(value) = style.get("font-palette") else {
+        return FontPaletteMode::Normal;
+    };
+    match value.serialize().trim().to_ascii_lowercase().as_str() {
+        "light" => FontPaletteMode::Light,
+        "dark" => FontPaletteMode::Dark,
+        _ => FontPaletteMode::Normal,
+    }
+}
+
+fn synth_allowed(style: &ComputedStyle, prop: &str) -> bool {
+    !matches!(
+        style.get(prop),
+        Some(PropertyValue::Keyword(kw)) if kw.eq_ignore_ascii_case("none")
+    )
 }
 
 /// Resolves the computed `color`, falling back to the initial `CanvasText`.
@@ -1665,6 +1709,10 @@ mod tests {
             stretch: 100.0,
             size_px: 16.0,
             face_index: None,
+            variations: Vec::new(),
+            palette: super::FontPaletteMode::Normal,
+            synth_weight: true,
+            synth_style: true,
         };
         let glyphs = vec![
             ShapedGlyph {

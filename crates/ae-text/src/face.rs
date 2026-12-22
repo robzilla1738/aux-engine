@@ -588,6 +588,10 @@ pub struct Face {
     /// Optional CSS `@font-face` `unicode-range` inclusive intervals (CSS Fonts 4 §4.5).
     /// Empty means unrestricted (full Unicode codespace).
     unicode_ranges: Vec<(u32, u32)>,
+    /// Face index inside a TTC/OTC collection (0 for standalone SFNT).
+    font_index: u32,
+    /// CSS `@font-face` `font-display` loading strategy (CSS Fonts 4 §4.9).
+    font_display: crate::color::FontDisplay,
 }
 
 impl std::fmt::Debug for Face {
@@ -672,7 +676,30 @@ impl Face {
             line_gap,
             ascii_mask,
             unicode_ranges: Vec::new(),
+            font_index: index,
+            font_display: crate::color::FontDisplay::Auto,
         })
+    }
+
+    pub(crate) fn font_ref(&self) -> &Font {
+        &self.font
+    }
+
+    pub(crate) fn font_index(&self) -> u32 {
+        self.font_index
+    }
+
+    /// Sets the `@font-face` `font-display` strategy (CSS Fonts 4 §4.9).
+    #[must_use]
+    pub fn with_font_display(mut self, display: crate::color::FontDisplay) -> Self {
+        self.font_display = display;
+        self
+    }
+
+    /// Configured `@font-face` `font-display` strategy.
+    #[must_use]
+    pub fn font_display(&self) -> crate::color::FontDisplay {
+        self.font_display
     }
 
     /// Restricts this face's effective character coverage to `ranges` (inclusive

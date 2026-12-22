@@ -371,7 +371,7 @@ pub(crate) fn resolve_with_fonts(
         direction: direction(style)?,
         unicode_bidi: unicode_bidi(style)?,
         lang: None,
-        variations: Vec::new(),
+        variations: font_variations(style),
     };
     let mut used = UsedStyle {
         display: display_of(style)?,
@@ -1924,6 +1924,15 @@ fn lighter(parent: u16) -> u16 {
         550..=749 => 400,
         _ => 700,
     }
+}
+
+/// Parses CSS `font-variation-settings` from `style` (CSS Fonts 4 §8.2).
+#[must_use]
+pub fn font_variations(style: &ComputedStyle) -> Vec<(String, f32)> {
+    style
+        .get("font-variation-settings")
+        .and_then(|value| ae_text::parse_variation_settings(&value.serialize()))
+        .unwrap_or_default()
 }
 
 fn font_italic(style: &ComputedStyle) -> Result<bool, LayoutError> {

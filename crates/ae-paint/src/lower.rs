@@ -102,6 +102,26 @@ pub trait TextProvider {
 
     /// Automatic decoration geometry for `face_key` at `size_px`.
     fn decoration_metrics(&mut self, face_key: u32, size_px: f32) -> Option<DecorationMetrics>;
+
+    /// Lowers a color glyph (`COLR` v0/v1, `sbix`, `CBDT`, or `SVG `) directly
+    /// into `commands` when present. Returns `Ok(true)` when handled.
+    ///
+    /// # Errors
+    /// Returns a paint error if decoding or lowering a present color glyph fails.
+    #[allow(clippy::too_many_arguments)]
+    fn lower_color_glyph(
+        &mut self,
+        _face_key: u32,
+        _glyph_id: u32,
+        _size_px: f32,
+        _origin: Point,
+        _transform: AffineTransform,
+        _foreground: LinearColor,
+        _clip: Option<Rect>,
+        _commands: &mut Vec<DisplayCommand>,
+    ) -> Result<bool, PaintError> {
+        Ok(false)
+    }
 }
 
 /// Provider used by the font-free entry point: it resolves nothing.
@@ -435,11 +455,37 @@ fn lower_glyph_run(
         if !device_ppem.is_finite() || device_ppem <= 0.0 {
             return Ok(());
         }
+        let run_color = tone(run.color, paint);
         let mut placements = Vec::with_capacity(run.glyphs.len());
         for glyph in &run.glyphs {
             // A cluster the face does not cover was kept by layout with the missing
             // sentinel. It draws nothing: substitution is forbidden.
             if glyph.missing || glyph.glyph_id == u32::MAX {
+                continue;
+            }
+            let origin = transform.transform_point(Point {
+                x: glyph.x,
+                y: glyph.y,
+            });
+            let mut color_cmds = Vec::new();
+            if text.lower_color_glyph(
+                face_key,
+                glyph.glyph_id,
+                run.face.size_px,
+                origin,
+                transform,
+                run_color,
+                clip,
+                &mut color_cmds,
+            )? {
+                if !placements.is_empty() {
+                    commands.push(DisplayCommand::GlyphRun {
+                        glyphs: std::mem::take(&mut placements),
+                        color: run_color,
+                        clip,
+                    });
+                }
+                commands.extend(color_cmds);
                 continue;
             }
             let Some(mask) = text.glyph_mask(face_key, glyph.glyph_id, device_ppem)? else {
@@ -452,10 +498,6 @@ fn lower_glyph_run(
             if mask.is_empty() {
                 continue;
             }
-            let origin = transform.transform_point(Point {
-                x: glyph.x,
-                y: glyph.y,
-            });
             placements.push(GlyphPlacement {
                 mask,
                 x: origin.x,
@@ -465,7 +507,7 @@ fn lower_glyph_run(
         if !placements.is_empty() {
             commands.push(DisplayCommand::GlyphRun {
                 glyphs: placements,
-                color: tone(run.color, paint),
+                color: run_color,
                 clip,
             });
         }
@@ -488,8 +530,37 @@ fn lower_glyph_outlines(
 ) -> Result<(), PaintError> {
     let mut builder = Path::builder();
     let mut painted = false;
+    let run_color = tone(run.color, paint);
     for glyph in &run.glyphs {
         if glyph.missing || glyph.glyph_id == u32::MAX {
+            continue;
+        }
+        let origin = transform.transform_point(Point {
+            x: glyph.x,
+            y: glyph.y,
+        });
+        let mut color_cmds = Vec::new();
+        if text.lower_color_glyph(
+            face_key,
+            glyph.glyph_id,
+            run.face.size_px,
+            origin,
+            transform,
+            run_color,
+            clip,
+            &mut color_cmds,
+        )? {
+            if painted {
+                commands.push(DisplayCommand::FillPath {
+                    path: builder.finish(),
+                    fill_rule: FillRule::NonZero,
+                    color: run_color,
+                    clip,
+                });
+                builder = Path::builder();
+                painted = false;
+            }
+            commands.extend(color_cmds);
             continue;
         }
         let Some(outline) = text.glyph_outline(face_key, glyph.glyph_id, run.face.size_px)? else {

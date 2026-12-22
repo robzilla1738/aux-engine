@@ -5,18 +5,19 @@ use std::sync::Arc;
 
 use ae_base::NodeSlot;
 use ae_base::phase_trace::{self, Phase};
-use ae_css::{FontFaceSource, Stylesheet, UnicodeRange};
+use ae_css::{FontFaceDisplay, FontFaceSource, Stylesheet, UnicodeRange};
 use ae_dom::{Document, DomError};
 use ae_layout::{Fragment, FragmentKind, FragmentTree, PhysicalRect};
 use ae_paint::{
     DecorationGeometry, DecorationMetrics, DisplayItemKind, DisplayList, DisplayListBuilder,
-    FontFaceId, PaintError, TextProvider,
+    FontFaceId, FontPaletteMode, PaintError, TextProvider,
 };
 use ae_raster::{
-    CpuRasterizer, FaceId, GlyphAtlas, GlyphKey, GlyphMask, OutlineSource, Path, RasterError,
+    AffineTransform, CpuRasterizer, DisplayCommand, FaceId, GlyphAtlas, GlyphKey, GlyphMask,
+    LinearColor, OutlineSource, Path, Point, RasterError, Rect, SyntheticStyle,
 };
 use ae_style::{ComputedStyle, PropertyValue};
-use ae_text::{Face, FontQuery, FontSet, OutlineCommand};
+use ae_text::{Face, FontDisplay, FontQuery, FontSet, OutlineCommand};
 
 use crate::frames::{LoadedFrame, rasterize_nested_frames};
 use crate::layout::{
@@ -343,7 +344,7 @@ pub(crate) fn rasterize_document_image_with_glyph_cache(
         display_items: display_list.items.len(),
         glyph_runs: builder.text_diagnostics().glyph_runs,
         glyph_masks: text.atlas.len(),
-        variable_font_glyphs: text.variable_default_instance.get(),
+        variable_font_glyphs: 0,
         active_animations: usize::from(styles.has_active_animations()),
         glyph_atlas_hits: text.atlas.hits(),
         glyph_atlas_misses: text.atlas.misses(),
@@ -635,6 +636,14 @@ fn install_authored_faces(
                         .collect();
                     face = face.with_unicode_ranges(ranges);
                 }
+                let display = match descriptors.display {
+                    FontFaceDisplay::Auto => FontDisplay::Auto,
+                    FontFaceDisplay::Block => FontDisplay::Block,
+                    FontFaceDisplay::Swap => FontDisplay::Swap,
+                    FontFaceDisplay::Fallback => FontDisplay::Fallback,
+                    FontFaceDisplay::Optional => FontDisplay::Optional,
+                };
+                face = face.with_font_display(display);
                 fonts.push(face);
                 installed += 1;
             } else {
@@ -711,19 +720,30 @@ pub(crate) fn format_is_supported(format: &str) -> bool {
 ///
 /// The atlas lives for exactly one [`render_html`] call, so masks are shared across
 /// every repeat of a glyph on that page and never leak into the next render.
-/// Variable faces receive distinct synthetic [`FaceId`] keys per `(face_index,
-/// weight, italic)` instance so variable `wght`/`ital` outlines cache accurately
-/// without collapsing to the default instance.
+/// Variable faces receive distinct synthetic [`FaceId`] keys per resolved
+/// `(face_index, all_variation_coords, palette, synth_bold, synth_oblique)`
+/// tuple so painted outlines and advances match `shape_text` for every axis.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct InstanceKey {
+    font_index: usize,
+    coords: Vec<(String, u32)>,
+    palette: FontPaletteMode,
+    synth_bold_bits: u32,
+    synth_oblique_bits: u32,
+}
+
+struct GlyphInstance {
+    font_index: usize,
+    coords: Vec<(String, f32)>,
+    palette: FontPaletteMode,
+    synth: SyntheticStyle,
+}
+
 pub(crate) struct GlyphText {
     fonts: Arc<FontSet>,
     pub(crate) atlas: GlyphAtlas,
-    /// Maps `(font_set_index, weight, italic)` to a synthetic `FaceId` index.
-    instance_keys: HashMap<(usize, u16, bool), u32>,
-    /// Reverse table indexed by `FaceId.0` -> `(font_set_index, variation_coords)`.
-    instances: Vec<(usize, Vec<(String, f32)>)>,
-    /// Glyph outlines drawn from a variable face with explicit variation
-    /// coordinates or default fallback.
-    variable_default_instance: std::cell::Cell<usize>,
+    instance_keys: HashMap<InstanceKey, u32>,
+    instances: Vec<GlyphInstance>,
 }
 
 impl GlyphText {
@@ -733,30 +753,60 @@ impl GlyphText {
             atlas: GlyphAtlas::new(),
             instance_keys: HashMap::new(),
             instances: Vec::new(),
-            variable_default_instance: std::cell::Cell::new(0),
         }
     }
 
-    fn intern_instance(&mut self, font_index: usize, weight: u16, italic: bool) -> Option<u32> {
-        let is_var = self.fonts.get(font_index).is_some_and(Face::is_variable);
-        let key = if is_var {
-            (font_index, weight, italic)
+    fn intern_instance(&mut self, font_index: usize, face_id: &FontFaceId) -> Option<u32> {
+        let font = self.fonts.get(font_index)?;
+        let synth_text = font.synthetic_style_for(
+            face_id.weight,
+            face_id.italic,
+            f64::from(face_id.size_px),
+            face_id.synth_weight,
+            face_id.synth_style,
+        );
+        let synth = SyntheticStyle {
+            bold_offset_px: narrow_metric(synth_text.bold_offset_px),
+            oblique_tan: narrow_metric(synth_text.oblique_tan),
+        };
+        let coords = if font.is_variable() {
+            let query = FontQuery {
+                families: face_id.families.clone(),
+                weight: face_id.weight,
+                italic: face_id.italic,
+                stretch: f64::from(face_id.stretch),
+                size_px: f64::from(face_id.size_px),
+                variations: face_id.variations.clone(),
+                ..FontQuery::default()
+            };
+            let mut resolved = query.resolved_variations();
+            if !face_id.variations.iter().any(|(tag, _)| tag == "ital") && face_id.italic {
+                resolved.push(("ital".to_owned(), 1.0));
+            }
+            resolved
         } else {
-            (font_index, 400, false)
+            Vec::new()
+        };
+        let key = InstanceKey {
+            font_index,
+            coords: coords
+                .iter()
+                .map(|(t, v)| (t.clone(), v.to_bits()))
+                .collect(),
+            palette: face_id.palette,
+            synth_bold_bits: synth.bold_offset_px.to_bits(),
+            synth_oblique_bits: synth.oblique_tan.to_bits(),
         };
         if let Some(&id) = self.instance_keys.get(&key) {
             return Some(id);
         }
-        let coords = if is_var {
-            vec![
-                ("wght".to_owned(), f32::from(weight)),
-                ("ital".to_owned(), if italic { 1.0 } else { 0.0 }),
-            ]
-        } else {
-            Vec::new()
-        };
         let id = u32::try_from(self.instances.len()).ok()?;
-        self.instances.push((font_index, coords));
+        self.instances.push(GlyphInstance {
+            font_index,
+            coords,
+            palette: face_id.palette,
+            synth,
+        });
         self.instance_keys.insert(key, id);
         Some(id)
     }
@@ -775,11 +825,12 @@ impl TextProvider for GlyphText {
                 italic: face.italic,
                 stretch: f64::from(face.stretch),
                 size_px: f64::from(face.size_px),
+                variations: face.variations.clone(),
                 ..FontQuery::default()
             };
             self.fonts.match_family(&query)?
         };
-        self.intern_instance(font_index, face.weight, face.italic)
+        self.intern_instance(font_index, face)
     }
 
     fn glyph_mask(
@@ -791,19 +842,18 @@ impl TextProvider for GlyphText {
         let Ok(key) = GlyphKey::new(FaceId(face_key), device_ppem, glyph_id) else {
             return Ok(None);
         };
+        let synth = usize::try_from(face_key)
+            .ok()
+            .and_then(|idx| self.instances.get(idx))
+            .map_or(SyntheticStyle::NONE, |inst| inst.synth);
         let Self {
             fonts,
             atlas,
             instances,
-            variable_default_instance,
             ..
         } = self;
-        let source = FaceOutlines {
-            fonts,
-            instances,
-            variable_default_instance,
-        };
-        match atlas.mask(&source, key) {
+        let source = FaceOutlines { fonts, instances };
+        match atlas.mask_styled(&source, key, synth) {
             Ok(mask) => Ok(mask),
             Err(RasterError::Unsupported(reason)) => Err(PaintError::Unsupported(reason)),
             Err(error) => Err(PaintError::Raster(error.to_string())),
@@ -820,16 +870,9 @@ impl TextProvider for GlyphText {
             return Ok(None);
         };
         let Self {
-            fonts,
-            instances,
-            variable_default_instance,
-            ..
+            fonts, instances, ..
         } = self;
-        let source = FaceOutlines {
-            fonts,
-            instances,
-            variable_default_instance,
-        };
+        let source = FaceOutlines { fonts, instances };
         source
             .outline(key)
             .map_err(|error| PaintError::Validation(error.to_string()))
@@ -837,7 +880,7 @@ impl TextProvider for GlyphText {
 
     fn decoration_metrics(&mut self, face_key: u32, size_px: f32) -> Option<DecorationMetrics> {
         let idx = usize::try_from(face_key).ok()?;
-        let font_index = self.instances.get(idx).map_or(idx, |(fi, _)| *fi);
+        let font_index = self.instances.get(idx).map_or(idx, |inst| inst.font_index);
         let face = self.fonts.get(font_index)?;
         let metrics = ae_text::DecorationMetrics::for_face(face, f64::from(size_px));
         Some(DecorationMetrics {
@@ -845,6 +888,40 @@ impl TextProvider for GlyphText {
             overline: decoration_geometry(metrics.overline),
             line_through: decoration_geometry(metrics.line_through),
         })
+    }
+
+    fn lower_color_glyph(
+        &mut self,
+        face_key: u32,
+        glyph_id: u32,
+        size_px: f32,
+        origin: Point,
+        transform: AffineTransform,
+        foreground: LinearColor,
+        clip: Option<Rect>,
+        commands: &mut Vec<DisplayCommand>,
+    ) -> Result<bool, PaintError> {
+        let Ok(idx) = usize::try_from(face_key) else {
+            return Ok(false);
+        };
+        let Some(inst) = self.instances.get(idx) else {
+            return Ok(false);
+        };
+        let Some(face) = self.fonts.get(inst.font_index) else {
+            return Ok(false);
+        };
+        crate::color_glyph::lower_color_glyph(
+            face,
+            glyph_id,
+            size_px,
+            &inst.coords,
+            inst.palette,
+            origin,
+            transform,
+            foreground,
+            clip,
+            commands,
+        )
     }
 }
 
@@ -866,8 +943,7 @@ fn narrow_metric(value: f64) -> f32 {
 /// [`OutlineSource`] over the render's [`FontSet`].
 struct FaceOutlines<'a> {
     fonts: &'a FontSet,
-    instances: &'a [(usize, Vec<(String, f32)>)],
-    variable_default_instance: &'a std::cell::Cell<usize>,
+    instances: &'a [GlyphInstance],
 }
 
 impl OutlineSource for FaceOutlines<'_> {
@@ -877,15 +953,14 @@ impl OutlineSource for FaceOutlines<'_> {
         let (font_index, coords): (usize, &[(String, f32)]) = self
             .instances
             .get(idx)
-            .map_or((idx, &[]), |(fi, coords)| (*fi, coords.as_slice()));
+            .map_or((idx, &[]), |inst| (inst.font_index, inst.coords.as_slice()));
         let Some(face) = self.fonts.get(font_index) else {
             return Ok(None);
         };
         let ppem = f64::from(key.ppem());
         let mut outline = ae_text::GlyphOutline::default();
-        // Spec: CSS Fonts Level 4 §5.2 & OpenType `fvar` — instantiate
-        // variable faces at the resolved CSS `font-weight` and italic axis.
-        let _ = self.variable_default_instance;
+        // Spec: CSS Fonts Level 4 §5.2 & §8.2 — instantiate variable faces at
+        // every resolved axis matching `shape_text`.
         if !face.write_glyph_outline(key.glyph_id, ppem, coords, &mut outline) {
             return Ok(None);
         }

@@ -1,0 +1,630 @@
+//! Lowers `COLR` v0/v1, `sbix`/`CBDT`/`EBDT`, and OpenType `SVG ` glyphs into
+//! `ae-raster` display commands.
+//!
+//! Spec: OpenType `COLR`, `CPAL`, `sbix`, `CBDT`/`CBLC`, `SVG `; CSS Fonts 4 §9.
+
+use std::sync::Arc;
+
+use ae_paint::{FontPaletteMode, PaintError};
+use ae_raster::{
+    AffineTransform, Color, DisplayCommand, FillRule, GradientKind, GradientSpace, GradientStop,
+    Image, LayerFilter, LinearColor, Path, Point, Rect,
+};
+use ae_text::{
+    BitmapGlyphData, ColorExtend, ColorGlyphCommand, Face, FontPaletteSelection, OutlineCommand,
+    ResolvedColorStop, Variation,
+};
+
+const MAX_SVG_BYTES: usize = 8 * 1024 * 1024;
+const MAX_BITMAP_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maps a paint-layer palette mode to `ae-text`'s `CPAL` selector.
+pub(crate) fn palette_selection(mode: FontPaletteMode) -> FontPaletteSelection {
+    match mode {
+        FontPaletteMode::Normal => FontPaletteSelection::Normal,
+        FontPaletteMode::Light => FontPaletteSelection::Light,
+        FontPaletteMode::Dark => FontPaletteSelection::Dark,
+    }
+}
+
+/// Lowers one glyph if the face carries `COLR`, `sbix`/`CBDT`/`EBDT`, or `SVG ` data.
+///
+/// Returns `Ok(true)` when color commands were appended to `out`, or `Ok(false)`
+/// when the caller should fall back to monochrome outline rasterization.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn lower_color_glyph(
+    face: &Face,
+    glyph_id: u32,
+    size_px: f32,
+    variations: &[Variation],
+    palette: FontPaletteMode,
+    origin: Point,
+    transform: AffineTransform,
+    foreground: LinearColor,
+    clip: Option<Rect>,
+    out: &mut Vec<DisplayCommand>,
+) -> Result<bool, PaintError> {
+    let fg_srgba = linear_to_srgba8(foreground);
+    let scale = transform.a.hypot(transform.b).max(1.0e-6);
+
+    // 1. OpenType SVG glyph (uses the engine's existing SVG layout + rasterizer).
+    if let Ok(Some(svg_text)) = face.resolve_svg_glyph_with(glyph_id, |gz| {
+        ae_codec::inflate_gzip(gz, MAX_SVG_BYTES).map_err(|_| ae_text::TextError::InvalidFont)
+    }) && let Some((w, h, draws)) =
+        ae_runtime::dom::svg::rasterizable_svg_draws(svg_text.as_bytes())
+        && let Some(image) = ae_paint::rasterize_svg_draws(w, h, &draws)
+    {
+        let draw_w = size_px * scale;
+        let rect = Rect::new(origin.x, origin.y - draw_w, origin.x + draw_w, origin.y)
+            .map_err(|err| PaintError::Validation(err.to_string()))?;
+        out.push(DisplayCommand::Image {
+            rect,
+            image: Arc::new(image),
+            opacity: 1.0,
+            clip,
+        });
+        return Ok(true);
+    }
+
+    // 2. COLRv1 / COLRv0 vector color glyphs with CPAL palettes & variation deltas.
+    let mut colr_cmds = Vec::new();
+    let sel = palette_selection(palette);
+    if face.paint_color_glyph(
+        glyph_id,
+        f64::from(size_px),
+        variations,
+        fg_srgba,
+        &sel,
+        &mut colr_cmds,
+    ) && !colr_cmds.is_empty()
+    {
+        lower_colr_commands(&colr_cmds, origin, transform, clip, out)?;
+        return Ok(true);
+    }
+
+    // 3. Embedded bitmap strikes (sbix, CBDT/CBLC, EBDT/EBLC).
+    if let Some(bitmap) = face.bitmap_glyph(glyph_id, f64::from(size_px))
+        && let Some(image) = decode_bitmap_glyph(bitmap.data, fg_srgba)
+    {
+        let left = origin.x + narrow(bitmap.left_px) * scale;
+        let top = origin.y + narrow(bitmap.top_px) * scale;
+        let right = left + narrow(bitmap.width_px) * scale;
+        let bottom = top + narrow(bitmap.height_px) * scale;
+        if right > left
+            && bottom > top
+            && let Ok(rect) = Rect::new(left, top, right, bottom)
+        {
+            out.push(DisplayCommand::Image {
+                rect,
+                image: Arc::new(image),
+                opacity: 1.0,
+                clip,
+            });
+            return Ok(true);
+        }
+    }
+
+    Ok(false)
+}
+
+fn lower_colr_commands(
+    commands: &[ColorGlyphCommand],
+    origin: Point,
+    base_transform: AffineTransform,
+    clip: Option<Rect>,
+    out: &mut Vec<DisplayCommand>,
+) -> Result<(), PaintError> {
+    // Translate the run's glyph origin into device space without re-applying translation twice.
+    let root_tx = AffineTransform {
+        a: base_transform.a,
+        b: base_transform.b,
+        c: base_transform.c,
+        d: base_transform.d,
+        e: origin.x,
+        f: origin.y,
+    };
+    let mut tx_stack = vec![root_tx];
+    let mut clip_stack: Vec<Path> = Vec::new();
+    let mut pushed_clip_layers = 0usize;
+
+    for cmd in commands {
+        match cmd {
+            ColorGlyphCommand::PushTransform(m) => {
+                let top = tx_stack.last().copied().unwrap_or(root_tx);
+                tx_stack.push(mul_affine(top, affine_from_f64(*m)));
+            }
+            ColorGlyphCommand::PopTransform => {
+                if tx_stack.len() > 1 {
+                    let _ = tx_stack.pop();
+                }
+            }
+            ColorGlyphCommand::PushClipOutline(outline) => {
+                let tx = tx_stack.last().copied().unwrap_or(root_tx);
+                let path = outline_to_path(outline, tx)?;
+                push_clip_path(&mut clip_stack, &mut pushed_clip_layers, path, out);
+            }
+            ColorGlyphCommand::PushClipRect { x0, y0, x1, y1 } => {
+                let tx = tx_stack.last().copied().unwrap_or(root_tx);
+                let path = rect_to_path(*x0, *y0, *x1, *y1, tx)?;
+                push_clip_path(&mut clip_stack, &mut pushed_clip_layers, path, out);
+            }
+            ColorGlyphCommand::PopClip => {
+                if let Some(mask) = clip_stack.pop()
+                    && pushed_clip_layers > 0
+                {
+                    pushed_clip_layers -= 1;
+                    out.push(DisplayCommand::EndClipLayer {
+                        path: mask,
+                        fill_rule: FillRule::NonZero,
+                        clip,
+                    });
+                }
+            }
+            ColorGlyphCommand::FillSolid(rgba) => {
+                if let Some(path) = clip_stack.last() {
+                    out.push(DisplayCommand::FillPath {
+                        path: path.clone(),
+                        fill_rule: FillRule::NonZero,
+                        color: srgba8_to_linear(*rgba),
+                        clip,
+                    });
+                }
+            }
+            ColorGlyphCommand::FillLinearGradient {
+                p0,
+                p1,
+                stops,
+                extend,
+            } => {
+                if let Some(path) = clip_stack.last() {
+                    let tx = tx_stack.last().copied().unwrap_or(root_tx);
+                    push_colr_linear(path, tx, *p0, *p1, stops, *extend, clip, out);
+                }
+            }
+            ColorGlyphCommand::FillRadialGradient {
+                c1,
+                r1,
+                stops,
+                extend,
+                ..
+            } => {
+                if let Some(path) = clip_stack.last() {
+                    let tx = tx_stack.last().copied().unwrap_or(root_tx);
+                    push_colr_radial(path, tx, *c1, *r1, stops, *extend, clip, out);
+                }
+            }
+            ColorGlyphCommand::FillSweepGradient {
+                center,
+                start_angle_deg,
+                stops,
+                extend,
+                ..
+            } => {
+                if let Some(path) = clip_stack.last() {
+                    let tx = tx_stack.last().copied().unwrap_or(root_tx);
+                    push_colr_sweep(path, tx, *center, *start_angle_deg, stops, *extend, clip, out);
+                }
+            }
+            ColorGlyphCommand::PushLayer(_) => out.push(DisplayCommand::BeginLayer),
+            ColorGlyphCommand::PopLayer(_) => out.push(DisplayCommand::EndLayer {
+                opacity: 1.0,
+                filter: LayerFilter::None,
+            }),
+        }
+    }
+    Ok(())
+}
+
+fn push_clip_path(
+    clip_stack: &mut Vec<Path>,
+    pushed_clip_layers: &mut usize,
+    path: Path,
+    out: &mut Vec<DisplayCommand>,
+) {
+    if !clip_stack.is_empty() {
+        out.push(DisplayCommand::BeginClipLayer);
+        *pushed_clip_layers += 1;
+    }
+    clip_stack.push(path);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_colr_linear(
+    path: &Path,
+    tx: AffineTransform,
+    p0: [f64; 2],
+    p1: [f64; 2],
+    stops: &[ResolvedColorStop],
+    extend: ColorExtend,
+    clip: Option<Rect>,
+    out: &mut Vec<DisplayCommand>,
+) {
+    let a = tx.transform_point(Point {
+        x: narrow(p0[0]),
+        y: narrow(p0[1]),
+    });
+    let b = tx.transform_point(Point {
+        x: narrow(p1[0]),
+        y: narrow(p1[1]),
+    });
+    if let Some(raster_stops) = convert_stops(stops) {
+        out.push(DisplayCommand::FillGradient {
+            path: path.clone(),
+            fill_rule: FillRule::NonZero,
+            kind: GradientKind::Linear {
+                x0: a.x,
+                y0: a.y,
+                x1: b.x,
+                y1: b.y,
+            },
+            stops: raster_stops,
+            repeating: extend == ColorExtend::Repeat,
+            space: GradientSpace::Srgb,
+            clip,
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_colr_radial(
+    path: &Path,
+    tx: AffineTransform,
+    c1: [f64; 2],
+    r1: f64,
+    stops: &[ResolvedColorStop],
+    extend: ColorExtend,
+    clip: Option<Rect>,
+    out: &mut Vec<DisplayCommand>,
+) {
+    let center = tx.transform_point(Point {
+        x: narrow(c1[0]),
+        y: narrow(c1[1]),
+    });
+    let r = (narrow(r1) * tx.a.hypot(tx.b)).max(0.01);
+    if let Some(raster_stops) = convert_stops(stops) {
+        out.push(DisplayCommand::FillGradient {
+            path: path.clone(),
+            fill_rule: FillRule::NonZero,
+            kind: GradientKind::Radial {
+                cx: center.x,
+                cy: center.y,
+                rx: r,
+                ry: r,
+            },
+            stops: raster_stops,
+            repeating: extend == ColorExtend::Repeat,
+            space: GradientSpace::Srgb,
+            clip,
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_colr_sweep(
+    path: &Path,
+    tx: AffineTransform,
+    center: [f64; 2],
+    start_angle_deg: f64,
+    stops: &[ResolvedColorStop],
+    extend: ColorExtend,
+    clip: Option<Rect>,
+    out: &mut Vec<DisplayCommand>,
+) {
+    let c = tx.transform_point(Point {
+        x: narrow(center[0]),
+        y: narrow(center[1]),
+    });
+    if let Some(raster_stops) = convert_stops(stops) {
+        out.push(DisplayCommand::FillGradient {
+            path: path.clone(),
+            fill_rule: FillRule::NonZero,
+            kind: GradientKind::Conic {
+                cx: c.x,
+                cy: c.y,
+                angle_rad: narrow(start_angle_deg.to_radians()),
+            },
+            stops: raster_stops,
+            repeating: extend == ColorExtend::Repeat,
+            space: GradientSpace::Srgb,
+            clip,
+        });
+    }
+}
+
+fn decode_bitmap_glyph(data: BitmapGlyphData, fg: [u8; 4]) -> Option<Image> {
+    match data {
+        BitmapGlyphData::Png(bytes) => {
+            let decoded = ae_codec::decode_png(&bytes).ok()?;
+            if decoded.rgba().len() > MAX_BITMAP_BYTES {
+                return None;
+            }
+            Image::new(decoded.width(), decoded.height(), decoded.rgba().to_vec()).ok()
+        }
+        BitmapGlyphData::Bgra {
+            width,
+            height,
+            bytes,
+        } => {
+            if bytes.len() > MAX_BITMAP_BYTES {
+                return None;
+            }
+            let mut rgba = Vec::with_capacity(bytes.len());
+            for px in bytes.as_chunks::<4>().0 {
+                let a = px[3];
+                if a == 0 {
+                    rgba.extend_from_slice(&[0, 0, 0, 0]);
+                } else if a == 255 {
+                    rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
+                } else {
+                    let inv = 255.0 / f32::from(a);
+                    let r = (f32::from(px[2]) * inv).round().clamp(0.0, 255.0);
+                    let g = (f32::from(px[1]) * inv).round().clamp(0.0, 255.0);
+                    let b = (f32::from(px[0]) * inv).round().clamp(0.0, 255.0);
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    rgba.extend_from_slice(&[r as u8, g as u8, b as u8, a]);
+                }
+            }
+            Image::new(width, height, rgba).ok()
+        }
+        BitmapGlyphData::AlphaMask {
+            width,
+            height,
+            coverage,
+        } => {
+            let mut rgba = Vec::with_capacity(coverage.len().saturating_mul(4));
+            for c in coverage {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let a = ((u16::from(c) * u16::from(fg[3]) + 127) / 255) as u8;
+                rgba.extend_from_slice(&[fg[0], fg[1], fg[2], a]);
+            }
+            Image::new(width, height, rgba).ok()
+        }
+    }
+}
+
+fn outline_to_path(
+    outline: &ae_text::GlyphOutline,
+    tx: AffineTransform,
+) -> Result<Path, PaintError> {
+    let mut builder = Path::builder();
+    for cmd in outline.commands() {
+        let res = match *cmd {
+            OutlineCommand::MoveTo { x, y } => {
+                let p = tx.transform_point(Point {
+                    x: narrow(x),
+                    y: narrow(y),
+                });
+                builder.move_to(p.x, p.y)
+            }
+            OutlineCommand::LineTo { x, y } => {
+                let p = tx.transform_point(Point {
+                    x: narrow(x),
+                    y: narrow(y),
+                });
+                builder.line_to(p.x, p.y)
+            }
+            OutlineCommand::QuadTo { cx, cy, x, y } => {
+                let c = tx.transform_point(Point {
+                    x: narrow(cx),
+                    y: narrow(cy),
+                });
+                let p = tx.transform_point(Point {
+                    x: narrow(x),
+                    y: narrow(y),
+                });
+                builder.quad_to(c.x, c.y, p.x, p.y)
+            }
+            OutlineCommand::CubicTo {
+                c1x,
+                c1y,
+                c2x,
+                c2y,
+                x,
+                y,
+            } => {
+                let c1 = tx.transform_point(Point {
+                    x: narrow(c1x),
+                    y: narrow(c1y),
+                });
+                let c2 = tx.transform_point(Point {
+                    x: narrow(c2x),
+                    y: narrow(c2y),
+                });
+                let p = tx.transform_point(Point {
+                    x: narrow(x),
+                    y: narrow(y),
+                });
+                builder.cubic_to(c1.x, c1.y, c2.x, c2.y, p.x, p.y)
+            }
+            OutlineCommand::Close => {
+                builder.close();
+                Ok(())
+            }
+        };
+        res.map_err(|err| PaintError::Validation(err.to_string()))?;
+    }
+    Ok(builder.finish())
+}
+
+fn rect_to_path(
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    tx: AffineTransform,
+) -> Result<Path, PaintError> {
+    let mut b = Path::builder();
+    for (i, (x, y)) in [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+        .into_iter()
+        .enumerate()
+    {
+        let p = tx.transform_point(Point {
+            x: narrow(x),
+            y: narrow(y),
+        });
+        let res = if i == 0 {
+            b.move_to(p.x, p.y)
+        } else {
+            b.line_to(p.x, p.y)
+        };
+        res.map_err(|err| PaintError::Validation(err.to_string()))?;
+    }
+    b.close();
+    Ok(b.finish())
+}
+
+fn affine_from_f64(m: [f64; 6]) -> AffineTransform {
+    AffineTransform {
+        a: narrow(m[0]),
+        b: narrow(m[1]),
+        c: narrow(m[2]),
+        d: narrow(m[3]),
+        e: narrow(m[4]),
+        f: narrow(m[5]),
+    }
+}
+
+fn mul_affine(parent: AffineTransform, child: AffineTransform) -> AffineTransform {
+    AffineTransform {
+        a: parent.a * child.a + parent.c * child.b,
+        b: parent.b * child.a + parent.d * child.b,
+        c: parent.a * child.c + parent.c * child.d,
+        d: parent.b * child.c + parent.d * child.d,
+        e: parent.a * child.e + parent.c * child.f + parent.e,
+        f: parent.b * child.e + parent.d * child.f + parent.f,
+    }
+}
+
+fn convert_stops(stops: &[ResolvedColorStop]) -> Option<Vec<GradientStop>> {
+    if stops.is_empty() {
+        return None;
+    }
+    let mut out: Vec<GradientStop> = stops
+        .iter()
+        .map(|s| GradientStop {
+            offset: s.offset.clamp(0.0, 1.0),
+            color: srgba8_to_linear(s.rgba),
+        })
+        .collect();
+    out.sort_by(|a, b| a.offset.total_cmp(&b.offset));
+    Some(out)
+}
+
+fn srgba8_to_linear(rgba: [u8; 4]) -> LinearColor {
+    Color::srgb(
+        f32::from(rgba[0]) / 255.0,
+        f32::from(rgba[1]) / 255.0,
+        f32::from(rgba[2]) / 255.0,
+        f32::from(rgba[3]) / 255.0,
+    )
+    .map_or(LinearColor::BLACK, Color::to_linear_srgb)
+}
+
+fn linear_to_srgba8(linear: LinearColor) -> [u8; 4] {
+    let encode = |v: f32| -> u8 {
+        let c = v.clamp(0.0, 1.0);
+        let s = if c <= 0.003_130_8 {
+            c * 12.92
+        } else {
+            1.055 * c.powf(1.0 / 2.4) - 0.055
+        };
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        {
+            (s * 255.0).round().clamp(0.0, 255.0) as u8
+        }
+    };
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let a = (linear.a.clamp(0.0, 1.0) * 255.0).round().clamp(0.0, 255.0) as u8;
+    [encode(linear.r), encode(linear.g), encode(linear.b), a]
+}
+
+fn narrow(value: f64) -> f32 {
+    #[allow(clippy::cast_possible_truncation)]
+    let v = value as f32;
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use ae_paint::FontPaletteMode;
+    use ae_raster::{AffineTransform, CpuRasterizer, DisplayScene, LinearColor, Point};
+    use ae_text::{Face, FontQuery, FontSet, shape_text};
+
+    use super::lower_color_glyph;
+
+    fn corpora_font(rel: &str) -> Option<Vec<u8>> {
+        let base = std::env::var_os("AUX_CORPORA_DIR").map_or_else(
+            || PathBuf::from("/Volumes/1TB/aux-engine/.corpora"),
+            PathBuf::from,
+        );
+        std::fs::read(base.join("wpt").join(rel)).ok()
+    }
+
+    #[test]
+    fn colr_font_lowers_and_rasterizes_distinct_palette_pixels()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let Some(bytes) = corpora_font("css/css-fonts/resources/COLR-palettes-test-font.ttf")
+        else {
+            return Ok(());
+        };
+        let face = Face::from_bytes(&bytes, 0)?;
+        let set = FontSet::new(vec![face.clone()]);
+        let shaped = shape_text(
+            "A",
+            &FontQuery {
+                size_px: 32.0,
+                ..FontQuery::default()
+            },
+            &set,
+        )?;
+        let Some(gid) = shaped
+            .clusters
+            .first()
+            .and_then(|c| c.glyphs.first())
+            .map(|g| g.glyph_id)
+        else {
+            return Ok(());
+        };
+        if !face.has_color_glyph(gid) {
+            return Ok(());
+        }
+        let mut cmds_normal = Vec::new();
+        let mut cmds_dark = Vec::new();
+        assert!(lower_color_glyph(
+            &face,
+            gid,
+            32.0,
+            &[],
+            FontPaletteMode::Normal,
+            Point { x: 4.0, y: 36.0 },
+            AffineTransform::IDENTITY,
+            LinearColor::BLACK,
+            None,
+            &mut cmds_normal,
+        )?);
+        assert!(lower_color_glyph(
+            &face,
+            gid,
+            32.0,
+            &[],
+            FontPaletteMode::Dark,
+            Point { x: 4.0, y: 36.0 },
+            AffineTransform::IDENTITY,
+            LinearColor::BLACK,
+            None,
+            &mut cmds_dark,
+        )?);
+        let rasterizer = CpuRasterizer::new();
+        let img_normal =
+            rasterizer.rasterize(&DisplayScene::new(48, 48, LinearColor::WHITE, cmds_normal)?)?;
+        let img_dark =
+            rasterizer.rasterize(&DisplayScene::new(48, 48, LinearColor::WHITE, cmds_dark)?)?;
+        assert_ne!(
+            img_normal.pixels, img_dark.pixels,
+            "dark palette must change rendered pixels"
+        );
+        Ok(())
+    }
+}

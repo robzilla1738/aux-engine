@@ -25,7 +25,10 @@ pub mod scene;
 pub use color::{Color, ColorSpace, LinearColor};
 pub use cpu::{CpuRasterizer, SrgbSpriteSurface, composite_srgb_sprite_over_bg};
 pub use geometry::{AffineTransform, Point, Rect, Size};
-pub use glyph::{FaceId, GlyphAtlas, GlyphKey, GlyphMask, OutlineSource, rasterize_outline};
+pub use glyph::{
+    FaceId, GlyphAtlas, GlyphKey, GlyphMask, LcdGlyphMask, OutlineSource, SubpixelOrder,
+    SyntheticStyle, rasterize_outline, rasterize_outline_lcd, rasterize_outline_styled,
+};
 pub use gpu::HybridRasterizer;
 pub use path::{FillRule, LineSegment, Path, PathBuilder, PathCommand};
 pub use scene::{

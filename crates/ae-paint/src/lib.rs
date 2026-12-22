@@ -19,8 +19,8 @@ pub mod properties;
 
 pub use builder::effects::{AnimatedPropertyHandles, resolve_animated_property_values};
 pub use builder::text::{
-    DecorationMetric, FontFaceId, GlyphRun, ShapedGlyph, TextDecoration, TextDecorationLine,
-    TextDecorationStyle, TextDiagnostics,
+    DecorationMetric, FontFaceId, FontPaletteMode, GlyphRun, ShapedGlyph, TextDecoration,
+    TextDecorationLine, TextDecorationStyle, TextDiagnostics,
 };
 pub use builder::{
     BuildDiagnostics, DisplayListBuilder, StyleMap, build_display_list, fragment_slot,

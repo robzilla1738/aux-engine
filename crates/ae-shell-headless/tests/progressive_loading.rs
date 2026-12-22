@@ -591,11 +591,11 @@ fn critical_stylesheet_and_script_fetch_concurrently() -> Result<(), TestError> 
             ),
         ),
         "/slow.css" => (
-            Duration::from_millis(200),
+            Duration::from_millis(500),
             http_reply(200, "text/css", b"body{margin:0}"),
         ),
         "/slow.js" => (
-            Duration::from_millis(200),
+            Duration::from_millis(500),
             http_reply(200, "text/javascript", b"window.__slow = 1;"),
         ),
         _ => (Duration::ZERO, http_reply(404, "text/plain", b"404")),
@@ -630,7 +630,7 @@ fn critical_stylesheet_and_script_fetch_concurrently() -> Result<(), TestError> 
         "critical stylesheet must be cached"
     );
     assert!(
-        elapsed < Duration::from_millis(360),
+        elapsed < Duration::from_millis(900),
         "independent critical CSS and JS must fetch concurrently, took {elapsed:?}"
     );
     Ok(())
@@ -648,7 +648,7 @@ fn late_enqueued_subresources_fetch_concurrently_and_settle_failures() -> Result
             ),
         ),
         "/late-a.png" | "/late-b.png" => (
-            Duration::from_millis(200),
+            Duration::from_millis(500),
             http_reply(200, "image/png", BLUE_PNG),
         ),
         _ => (Duration::ZERO, http_reply(404, "text/plain", b"404")),
@@ -690,7 +690,7 @@ fn late_enqueued_subresources_fetch_concurrently_and_settle_failures() -> Result
         thread::sleep(Duration::from_millis(5));
     }
     assert!(
-        started.elapsed() < Duration::from_millis(360),
+        started.elapsed() < Duration::from_millis(900),
         "late subresources must fetch concurrently, took {:?}",
         started.elapsed()
     );

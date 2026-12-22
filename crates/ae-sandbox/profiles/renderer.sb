@@ -1,0 +1,6 @@
+; Deny-by-default Seatbelt profile for renderer child processes.
+; Permits sysctl-read only; filesystem, network, process exec, POSIX shared
+; memory, and Mach service lookup stay denied.
+(version 1)
+(deny default)
+(allow sysctl-read)

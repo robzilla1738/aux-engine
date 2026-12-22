@@ -15,16 +15,16 @@ schema_version = 1
 [[crate]]
 name = "ae-ipc"
 tier = 1
-max_unsafe_blocks = 21
-justification = "Reconstructs OwnedFd from validated inherited IPC file descriptor passed by ae-sandbox, and owns the SPEC §4 sealed shared-memory frame ring: POSIX shm create/open/map/close/unlink and SCM_RIGHTS descriptor passing so pixels never travel as socket copies. The ring adds the shared-mapping read/write spans, the fd-passing control message (`send_fd`/`recv_fd`) and the header writes. Every block carries a SAFETY proof; a mapping is validated by a magic and version header before any pixel is read, and every received descriptor is checked for count and truncated payloads before adoption."
+max_unsafe_blocks = 20
+justification = "Reconstructs OwnedFd from validated inherited IPC file descriptor passed by ae-sandbox, and owns the shared-memory frame ring (anonymous `memfd_create` sealed with `F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL` on Linux; mode-`0o600` POSIX shm with a 128-bit random name unlinked immediately on creation on macOS pending Mach memory entries in HOST-10b) plus `SCM_RIGHTS` descriptor passing (`send_fd`/`recv_fd`) so pixels never travel as socket copies. Every block carries a SAFETY proof; magic, version, geometry, damage, and copied byte counts are copied once into local memory and validated before use, and every received descriptor is checked for count and truncated payloads before adoption."
 evidence = ["Miri/fd validation check", "cross-process integration test", "shm publish/damage round-trip test", "kernel-demo ring transport (copies drop from full frame to damage on typed input)"]
 
 [[crate]]
 name = "ae-sandbox"
 tier = 1
 max_unsafe_blocks = 10
-justification = "Applies OS kernel sandbox syscalls (macOS Seatbelt sandbox_init, Linux prctl PR_SET_NO_NEW_PRIVS) and POSIX pre_exec fd dup2/fcntl."
-evidence = ["Seatbelt deny-by-default integration test", "verifier audit"]
+justification = "Applies OS kernel sandbox syscalls (per-role macOS Seatbelt `sandbox_init`, Linux `prctl(PR_SET_NO_NEW_PRIVS)`), POSIX `pre_exec` fd `dup2`/`fcntl`, and active self-test probes (`fork`, macOS `bootstrap_look_up`, and `shm_open`)."
+evidence = ["Seatbelt deny-by-default integration test", "compile-time Seatbelt profile policy check", "runtime self-test", "verifier audit"]
 
 [[crate]]
 name = "ae-gc"

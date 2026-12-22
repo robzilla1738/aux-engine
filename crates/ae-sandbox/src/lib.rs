@@ -4,13 +4,25 @@
 //! (macOS Seatbelt `sandbox_init`, Linux `prctl(PR_SET_NO_NEW_PRIVS)`) and
 //! inherit the kernel IPC socket descriptor into spawned child processes.
 
+mod profile_policy;
+
 use std::fmt;
 use std::io;
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+
+/// Validates a Seatbelt profile text against baseline hardening rules.
+///
+/// # Errors
+/// Returns a diagnostic describing the first violated rule.
+pub fn validate_seatbelt_profile(name: &str, content: &str) -> Result<(), String> {
+    profile_policy::validate_seatbelt_profile(name, content)
+}
 
 use ae_ipc::{INHERITED_IPC_ENV, INHERITED_IPC_FD, KernelChannel};
 
@@ -73,11 +85,40 @@ pub struct SandboxedChild {
     pub channel: KernelChannel,
 }
 
-// SAFETY: Standard POSIX `dup2` and `fcntl` symbols from the C runtime on Unix targets.
+// SAFETY: Standard POSIX, macOS Seatbelt/Mach/SHM, and Linux `prctl` symbols
+// provided by the platform C runtime. Every call site below upholds the
+// symbol's preconditions and checks return values.
 #[allow(unsafe_code)]
 unsafe extern "C" {
     fn dup2(oldfd: i32, newfd: i32) -> i32;
     fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32;
+    fn fork() -> i32;
+    fn _exit(status: i32) -> !;
+    fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+    #[cfg(target_os = "macos")]
+    fn sandbox_init(
+        profile: *const std::ffi::c_char,
+        flags: u64,
+        errorbuf: *mut *mut std::ffi::c_char,
+    ) -> i32;
+    #[cfg(target_os = "macos")]
+    fn sandbox_free_error(errorbuf: *mut std::ffi::c_char);
+    #[cfg(target_os = "macos")]
+    fn bootstrap_look_up(bp: u32, service_name: *const std::ffi::c_char, sp: *mut u32) -> i32;
+    #[cfg(target_os = "macos")]
+    static bootstrap_port: u32;
+    #[cfg(target_os = "macos")]
+    fn mach_port_deallocate(task: u32, name: u32) -> i32;
+    #[cfg(target_os = "macos")]
+    static mach_task_self_: u32;
+    #[cfg(target_os = "macos")]
+    fn shm_open(name: *const std::ffi::c_char, flags: i32, ...) -> i32;
+    #[cfg(target_os = "macos")]
+    fn shm_unlink(name: *const std::ffi::c_char) -> i32;
+    #[cfg(target_os = "macos")]
+    fn close(fd: i32) -> i32;
+    #[cfg(target_os = "linux")]
+    fn prctl(option: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i32;
 }
 
 const F_SETFD: i32 = 2;
@@ -154,17 +195,157 @@ pub fn apply_current_process_sandbox(profile: SandboxProfile) -> Result<(), Sand
     os_sandbox::apply(profile)
 }
 
-/// Deny-by-default Seatbelt profile for every sandboxed child.
+/// Deny-by-default Seatbelt profile for renderer child processes.
 ///
-/// The only allow is `sysctl-read`. Filesystem, network, Mach lookup, and exec
-/// stay denied. A later profile may remove that allow; it must not add one.
-pub const STRICT_SEATBELT_PROFILE: &str = "\
-(version 1)
-(deny default)
-(allow sysctl-read)
-(allow ipc-posix-shm*)
-(allow mach-lookup)
-";
+/// Permits `sysctl-read` only. Filesystem, network, process exec, POSIX shared
+/// memory, and Mach service lookups stay denied.
+pub const RENDERER_SEATBELT_PROFILE: &str = include_str!("../profiles/renderer.sb");
+
+/// Deny-by-default Seatbelt profile for decoder child processes.
+pub const DECODER_SEATBELT_PROFILE: &str = include_str!("../profiles/decoder.sb");
+
+/// Deny-by-default Seatbelt profile for the network child role.
+///
+/// Currently permits `sysctl-read` only until the network child process is wired
+/// and its exact rules are traced.
+pub const NETWORK_SEATBELT_PROFILE: &str = include_str!("../profiles/network.sb");
+
+/// Deny-by-default Seatbelt profile for the storage child role.
+///
+/// Currently permits `sysctl-read` only until the storage child process is wired
+/// and its exact partition scope is traced.
+pub const STORAGE_SEATBELT_PROFILE: &str = include_str!("../profiles/storage.sb");
+
+/// Deny-by-default Seatbelt profile for the GPU child role.
+///
+/// Currently permits `sysctl-read` only until the GPU child process is wired and
+/// its exact named Mach services are traced.
+pub const GPU_SEATBELT_PROFILE: &str = include_str!("../profiles/gpu.sb");
+
+/// Deny-by-default Seatbelt profile for extension-host child processes.
+pub const EXTENSION_HOST_SEATBELT_PROFILE: &str = include_str!("../profiles/extension-host.sb");
+
+/// Strictest baseline Seatbelt profile (alias of [`RENDERER_SEATBELT_PROFILE`]).
+pub const STRICT_SEATBELT_PROFILE: &str = RENDERER_SEATBELT_PROFILE;
+
+/// Returns the macOS Seatbelt profile text for `profile`.
+#[must_use]
+pub const fn seatbelt_profile(profile: SandboxProfile) -> &'static str {
+    match profile {
+        SandboxProfile::Renderer => RENDERER_SEATBELT_PROFILE,
+        SandboxProfile::Decoder => DECODER_SEATBELT_PROFILE,
+        SandboxProfile::Network => NETWORK_SEATBELT_PROFILE,
+        SandboxProfile::Storage => STORAGE_SEATBELT_PROFILE,
+        SandboxProfile::Gpu => GPU_SEATBELT_PROFILE,
+        SandboxProfile::ExtensionHost => EXTENSION_HOST_SEATBELT_PROFILE,
+    }
+}
+
+/// System Mach services that sandboxed child processes must not be able to look up.
+#[cfg(target_os = "macos")]
+const FORBIDDEN_MACH_SERVICES: &[&str] = &[
+    "com.apple.windowserver.active",
+    "com.apple.pasteboard.1",
+    "com.apple.coreservices.launchservicesd",
+    "com.apple.SecurityServer",
+    "com.apple.distributed_notifications@Uv3",
+    "com.apple.audio.coreaudiod",
+];
+
+/// Outcome of active runtime checks verifying OS isolation is enforced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxSelfTest {
+    /// Labels of checks that were not enforced (`"file-read"`, `"network"`,
+    /// `"fork"`, `"exec"`, and on macOS `"mach-lookup"` and `"posix-shm"`).
+    pub failed_checks: Vec<&'static str>,
+}
+
+impl SandboxSelfTest {
+    /// Returns `true` only when every applicable isolation check passed.
+    #[must_use]
+    pub fn is_enforced(&self) -> bool {
+        self.failed_checks.is_empty()
+    }
+}
+
+/// Actively probes the current process for file read, loopback network, fork,
+/// exec, and (on macOS) Mach service lookup and POSIX shared-memory creation.
+///
+/// Every check passes only when the kernel actively denies the operation with
+/// permission denied (or lookup failure for Mach services).
+#[must_use]
+pub fn run_sandbox_self_test() -> SandboxSelfTest {
+    let mut failed_checks = Vec::new();
+
+    let hosts_denied = matches!(
+        std::fs::read("/etc/hosts"),
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied
+    );
+    let home_denied = std::env::var_os("HOME").is_none_or(|home| {
+        matches!(
+            std::fs::read_dir(home),
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied
+        )
+    });
+    if !(hosts_denied && home_denied) {
+        failed_checks.push("file-read");
+    }
+
+    let loopback = SocketAddr::from(([127, 0, 0, 1], 0));
+    let bind_denied = matches!(
+        TcpListener::bind(loopback),
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied
+    );
+    let target = SocketAddr::from(([127, 0, 0, 1], 1));
+    let connect_denied = matches!(
+        TcpStream::connect_timeout(&target, Duration::from_millis(20)),
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied
+    );
+    if !(bind_denied && connect_denied) {
+        failed_checks.push("network");
+    }
+
+    if !check_fork_blocked() {
+        failed_checks.push("fork");
+    }
+
+    let exec_denied = matches!(
+        Command::new("/bin/sh").args(["-c", "exit 0"]).status(),
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied
+    );
+    if !exec_denied {
+        failed_checks.push("exec");
+    }
+
+    if !os_sandbox::check_mach_lookup_blocked() {
+        failed_checks.push("mach-lookup");
+    }
+
+    if !os_sandbox::check_posix_shm_blocked() {
+        failed_checks.push("posix-shm");
+    }
+
+    SandboxSelfTest { failed_checks }
+}
+
+fn check_fork_blocked() -> bool {
+    // SAFETY: `fork()` takes no pointers. If the kernel unexpectedly allows it,
+    // the child exits immediately via async-signal-safe `_exit(0)` and the
+    // parent reaps it with `waitpid` before returning `false`.
+    #[allow(unsafe_code, clippy::multiple_unsafe_ops_per_block)]
+    let pid = unsafe {
+        let pid = fork();
+        if pid == 0 {
+            _exit(0);
+        }
+        if pid > 0 {
+            let mut status = 0_i32;
+            let _ = waitpid(pid, &raw mut status, 0);
+        }
+        pid
+    };
+    pid < 0 && io::Error::last_os_error().kind() == io::ErrorKind::PermissionDenied
+}
 
 const fn profile_env_name(profile: SandboxProfile) -> &'static str {
     match profile {
@@ -180,27 +361,20 @@ const fn profile_env_name(profile: SandboxProfile) -> &'static str {
 #[cfg(target_os = "macos")]
 mod os_sandbox {
     use std::ffi::{CStr, CString, c_char};
+    use std::io;
 
-    use super::{SandboxError, SandboxProfile};
+    use super::{
+        FORBIDDEN_MACH_SERVICES, SandboxError, SandboxProfile, bootstrap_look_up, bootstrap_port,
+        close, mach_port_deallocate, mach_task_self_, sandbox_free_error, sandbox_init,
+        seatbelt_profile, shm_open, shm_unlink,
+    };
 
-    // SAFETY: macOS Seatbelt symbols provided by `libSystem.B.dylib` on every macOS host.
-    #[allow(unsafe_code)]
-    unsafe extern "C" {
-        fn sandbox_init(profile: *const c_char, flags: u64, errorbuf: *mut *mut c_char) -> i32;
-        fn sandbox_free_error(errorbuf: *mut c_char);
-    }
+    const O_RDWR: i32 = 0x0002;
+    const O_CREAT: i32 = 0x0200;
+    const O_EXCL: i32 = 0x0800;
 
     pub(super) fn apply(profile: SandboxProfile) -> Result<(), SandboxError> {
-        // Every profile uses the same deny-by-default policy. Extension hosts,
-        // decoders, and renderers do not get a looser allow set.
-        let policy = match profile {
-            SandboxProfile::Renderer
-            | SandboxProfile::Decoder
-            | SandboxProfile::Network
-            | SandboxProfile::Storage
-            | SandboxProfile::Gpu
-            | SandboxProfile::ExtensionHost => super::STRICT_SEATBELT_PROFILE,
-        };
+        let policy = seatbelt_profile(profile);
 
         let c_policy = CString::new(policy)
             .map_err(|_| SandboxError::PolicyFailed("interior NUL in Seatbelt profile".into()))?;
@@ -219,20 +393,61 @@ mod os_sandbox {
             format!("sandbox_init returned {rc}")
         } else {
             // SAFETY: On non-zero return, `sandbox_init` populates `error_buf` with a
-            // NUL-terminated heap string freed via `sandbox_free_error`.
-            #[allow(unsafe_code)]
-            let text = unsafe { CStr::from_ptr(error_buf) }
-                .to_string_lossy()
-                .into_owned();
-            // SAFETY: `error_buf` was allocated by `sandbox_init` and is freed once.
-            #[allow(unsafe_code)]
+            // NUL-terminated heap string freed once via `sandbox_free_error`.
+            #[allow(unsafe_code, clippy::multiple_unsafe_ops_per_block)]
             unsafe {
+                let text = CStr::from_ptr(error_buf).to_string_lossy().into_owned();
                 sandbox_free_error(error_buf);
+                text
             }
-            text
         };
 
         Err(SandboxError::PolicyFailed(message))
+    }
+
+    pub(super) fn check_mach_lookup_blocked() -> bool {
+        let mut all_denied = true;
+        for service in FORBIDDEN_MACH_SERVICES {
+            let Ok(c_service) = CString::new(*service) else {
+                return false;
+            };
+            let mut port = 0_u32;
+            // SAFETY: `c_service` is a valid NUL-terminated C string, `port` is a live
+            // stack out-pointer, and any returned send right is deallocated immediately.
+            #[allow(unsafe_code, clippy::multiple_unsafe_ops_per_block)]
+            let allowed = unsafe {
+                let kr = bootstrap_look_up(bootstrap_port, c_service.as_ptr(), &raw mut port);
+                if kr == 0 && port != 0 {
+                    let _ = mach_port_deallocate(mach_task_self_, port);
+                    true
+                } else {
+                    false
+                }
+            };
+            if allowed {
+                all_denied = false;
+            }
+        }
+        all_denied
+    }
+
+    pub(super) fn check_posix_shm_blocked() -> bool {
+        let Ok(c_name) = CString::new(format!("/ae-sb-chk-{}", std::process::id())) else {
+            return false;
+        };
+        // SAFETY: `c_name` is a valid NUL-terminated POSIX shm name; `shm_open` is
+        // variadic so the mode is promoted to `i32`. If the call unexpectedly succeeds,
+        // the object is immediately unlinked and closed.
+        #[allow(unsafe_code, clippy::multiple_unsafe_ops_per_block)]
+        let fd = unsafe {
+            let fd = shm_open(c_name.as_ptr(), O_RDWR | O_CREAT | O_EXCL, 0o600_i32);
+            if fd >= 0 {
+                let _ = shm_unlink(c_name.as_ptr());
+                let _ = close(fd);
+            }
+            fd
+        };
+        fd < 0 && io::Error::last_os_error().kind() == io::ErrorKind::PermissionDenied
     }
 }
 
@@ -240,15 +455,9 @@ mod os_sandbox {
 mod os_sandbox {
     use std::io;
 
-    use super::{SandboxError, SandboxProfile};
+    use super::{SandboxError, SandboxProfile, prctl};
 
     const PR_SET_NO_NEW_PRIVS: i32 = 38;
-
-    // SAFETY: Standard Linux `prctl` syscall wrapper in libc.
-    #[allow(unsafe_code)]
-    unsafe extern "C" {
-        fn prctl(option: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i32;
-    }
 
     pub(super) fn apply(_profile: SandboxProfile) -> Result<(), SandboxError> {
         // SAFETY: `PR_SET_NO_NEW_PRIVS` with `(1, 0, 0, 0)` takes no pointers and irreversibly
@@ -262,6 +471,14 @@ mod os_sandbox {
             )));
         }
         Ok(())
+    }
+
+    pub(super) const fn check_mach_lookup_blocked() -> bool {
+        true
+    }
+
+    pub(super) const fn check_posix_shm_blocked() -> bool {
+        true
     }
 }
 
@@ -461,31 +678,67 @@ pub fn wayland_socket_candidates() -> Vec<std::path::PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::STRICT_SEATBELT_PROFILE;
+    use super::{
+        STRICT_SEATBELT_PROFILE, SandboxProfile, seatbelt_profile, validate_seatbelt_profile,
+    };
 
     #[test]
-    fn seatbelt_profile_is_deny_by_default() {
-        let allows: Vec<_> = STRICT_SEATBELT_PROFILE
-            .lines()
-            .filter(|line| line.contains("(allow"))
-            .collect();
-        // Deny-by-default stays the first rule; the allow list is exactly the
-        // three named capabilities: `sysctl` reads, the POSIX shm namespace the
-        // sealed frame ring needs, and the Mach lookups that shm and the IPC
-        // channel resolve through.
+    fn seatbelt_profiles_are_strict_deny_by_default() {
+        for profile in [
+            SandboxProfile::Renderer,
+            SandboxProfile::Decoder,
+            SandboxProfile::Network,
+            SandboxProfile::Storage,
+            SandboxProfile::Gpu,
+            SandboxProfile::ExtensionHost,
+        ] {
+            let text = seatbelt_profile(profile);
+            assert!(
+                validate_seatbelt_profile(&format!("{profile:?}"), text).is_ok(),
+                "{profile:?} failed validation"
+            );
+            let code: String = text
+                .lines()
+                .filter(|line| !line.trim_start().starts_with(';'))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let allows: Vec<_> = code
+                .lines()
+                .filter(|line| line.contains("(allow"))
+                .collect();
+            assert_eq!(allows, ["(allow sysctl-read)"], "{profile:?}");
+            assert!(!code.contains("file-read"), "{profile:?}");
+            assert!(!code.contains("file-write"), "{profile:?}");
+            assert!(!code.contains("network"), "{profile:?}");
+            assert!(!code.contains("process-exec"), "{profile:?}");
+            assert!(!code.contains("ipc-posix-shm"), "{profile:?}");
+            assert!(!code.contains("mach-lookup"), "{profile:?}");
+        }
         assert_eq!(
-            allows,
-            [
-                "(allow sysctl-read)",
-                "(allow ipc-posix-shm*)",
-                "(allow mach-lookup)"
-            ]
+            STRICT_SEATBELT_PROFILE,
+            seatbelt_profile(SandboxProfile::Renderer)
         );
-        assert!(STRICT_SEATBELT_PROFILE.contains("(deny default)"));
-        assert!(!STRICT_SEATBELT_PROFILE.contains("file-read"));
-        assert!(!STRICT_SEATBELT_PROFILE.contains("file-write"));
-        assert!(!STRICT_SEATBELT_PROFILE.contains("network"));
-        assert!(!STRICT_SEATBELT_PROFILE.contains("process-exec"));
+    }
+
+    #[test]
+    fn profile_validator_rejects_broad_rules_and_accepts_exact_names() {
+        let valid_exact =
+            "(version 1)\n(deny default)\n(allow mach-lookup (global-name \"com.example.svc\"))\n";
+        assert!(validate_seatbelt_profile("exact", valid_exact).is_ok());
+
+        for bad in [
+            "(version 1)\n(deny default)\n(allow mach-lookup)\n",
+            "(version 1)\n(deny default)\n(allow\n  mach-lookup)\n",
+            "(version 1)\n(deny default)\n(allow mach-lookup (global-name-prefix \"com.apple.\"))\n",
+            "(version 1)\n(deny default)\n(allow mach-lookup (global-name \"com.apple.*\"))\n",
+            "(version 1)\n(deny default)\n(allow ipc-posix-shm*)\n",
+            "(version 1)\n(allow sysctl-read)\n",
+        ] {
+            assert!(
+                validate_seatbelt_profile("bad", bad).is_err(),
+                "validator should reject {bad:?}"
+            );
+        }
     }
 
     #[test]
@@ -580,6 +833,19 @@ mod tests {
             super::wayland_candidates_from(None, None).is_empty(),
             "no runtime dir means no candidates"
         );
+    }
+
+    #[test]
+    fn unsandboxed_process_reports_not_enforced() {
+        let report = super::run_sandbox_self_test();
+        assert!(!report.is_enforced());
+        for expected in ["file-read", "network", "fork", "exec"] {
+            assert!(
+                report.failed_checks.contains(&expected),
+                "expected {expected} in {:?}",
+                report.failed_checks
+            );
+        }
     }
 
     #[test]

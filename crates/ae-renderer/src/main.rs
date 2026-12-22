@@ -31,7 +31,7 @@ use ae_ipc_schema::{
     PROTOCOL_MISMATCH_EXIT, PROTOCOL_VERSION, PixelFormat, RendererToKernel, ShutdownReason,
     TaskId, ViewId, negotiate_version,
 };
-use ae_sandbox::{SandboxProfile, apply_current_process_sandbox};
+use ae_sandbox::{SandboxProfile, apply_current_process_sandbox, run_sandbox_self_test};
 use page::{FRAME_FORMAT, Page, stride};
 
 /// Exit code for a renderer that broke the protocol or lost its site lock.
@@ -107,12 +107,30 @@ fn exit_code_for(err: &Fail) -> u8 {
 fn run() -> Result<(), Fail> {
     apply_current_process_sandbox(SandboxProfile::Renderer)
         .map_err(|err| Fail::new(ErrorCode::UnexpectedMessage, err.to_string()))?;
-    let sandbox_enforced = verify_sandbox_blocks_forbidden_read();
+    let report = run_sandbox_self_test();
+    let sandbox_enforced = report.is_enforced();
+    if !sandbox_enforced {
+        let failed = report.failed_checks.join(", ");
+        // On macOS, a failed self-test stops immediately before reading any IPC message.
+        if cfg!(target_os = "macos") {
+            return Err(Fail::new(
+                ErrorCode::UnexpectedMessage,
+                format!("not isolated: sandbox checks failed ({failed})"),
+            ));
+        }
+    }
 
     let mut channel = RendererChannel::from_inherited_env()?;
     let opener = channel.recv_raw()?;
     // `process_id` is echoed back inside the handshake itself.
     let (wire, _process_id) = handshake(&mut channel, &opener, sandbox_enforced)?;
+    if !sandbox_enforced {
+        let failed = report.failed_checks.join(", ");
+        return Err(Fail::new(
+            ErrorCode::UnexpectedMessage,
+            format!("not isolated: OS sandbox not enforced ({failed})"),
+        ));
+    }
 
     let mut state = State::default();
     let mut queue: VecDeque<KernelToRenderer> = VecDeque::new();
@@ -1310,22 +1328,6 @@ fn send_frame(
         )?;
     }
     Ok(())
-}
-
-#[cfg(target_os = "macos")]
-fn verify_sandbox_blocks_forbidden_read() -> bool {
-    // Under macOS Seatbelt `(deny default)`, reading `/etc/hosts` MUST fail with EPERM/EACCES.
-    matches!(
-        std::fs::read("/etc/hosts"),
-        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied
-    )
-}
-
-#[cfg(not(target_os = "macos"))]
-const fn verify_sandbox_blocks_forbidden_read() -> bool {
-    // Linux applies `PR_SET_NO_NEW_PRIVS` only. This function does not claim
-    // seccomp-BPF or Landlock.
-    true
 }
 
 /// Unused-import guard for the pixel format constant relationship.

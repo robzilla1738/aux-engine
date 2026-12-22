@@ -1,36 +1,24 @@
-//! Manual cross-process probe for the shared-memory ring: one process creates,
-//! another opens the same name. Not a test because it needs a real child.
+//! Manual probe for the shared-memory ring passing its descriptor over a Unix
+//! socket via `SCM_RIGHTS`.
 #![allow(clippy::print_stdout, clippy::unwrap_used, clippy::expect_used)]
 
-use std::io::BufRead;
-
 fn main() {
-    if std::env::args().nth(1).as_deref() == Some("child") {
-        let ring = ae_ipc::shm::Ring::create("ae-xproc", 64).expect("create");
-        println!("NAME {}", ring.name());
-        // Keep the object alive until the parent is done.
-        std::thread::sleep(std::time::Duration::from_secs(5));
-        return;
-    }
-    let exe = std::env::current_exe().expect("exe");
-    let mut child = std::process::Command::new(exe)
-        .arg("child")
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .expect("spawn");
-    let stdout = child.stdout.take().expect("stdout");
-    let mut name = String::new();
-    for line in std::io::BufReader::new(stdout).lines() {
-        let Ok(line) = line else { break };
-        if let Some(rest) = line.strip_prefix("NAME ") {
-            rest.clone_into(&mut name);
-            break;
-        }
-    }
-    match ae_ipc::shm::Ring::open(&name, 64) {
-        Ok(ring) => println!("cross-process open ok {}", ring.len()),
-        Err(err) => println!("cross-process open failed: {err}"),
-    }
-    let _ = child.kill();
-    let _ = child.wait();
+    let ring = ae_ipc::shm::Ring::create("ae-xproc", 64).expect("create");
+    let (mut sender, mut receiver) = ae_ipc::channel_pair().expect("channel_pair");
+    let view = ae_ipc_schema::ViewId::new(1).expect("view");
+    sender
+        .send_with_fd(
+            &ae_ipc_schema::KernelToRenderer::AttachRing {
+                view,
+                name: ring.name().to_owned(),
+                bytes: 64,
+            },
+            ring.raw_fd(),
+        )
+        .expect("send_with_fd");
+    let _ = receiver.recv().expect("recv");
+    let fd = receiver.take_fd().expect("inherited fd");
+    let adopted = ae_ipc::shm::Ring::from_fd(fd, 64).expect("from_fd");
+    adopted.check_magic().expect("magic");
+    println!("fd-passing ring probe ok {}", adopted.len());
 }

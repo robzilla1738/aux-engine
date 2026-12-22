@@ -1,0 +1,6 @@
+; Deny-by-default Seatbelt profile for the GPU child role.
+; Currently permits sysctl-read only until the GPU child process is wired and
+; its exact named Mach services are traced.
+(version 1)
+(deny default)
+(allow sysctl-read)

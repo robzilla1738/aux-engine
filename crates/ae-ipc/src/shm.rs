@@ -1,16 +1,14 @@
-//! Sealed read-only shared-memory frame rings (Tier 1).
+//! Shared-memory frame rings (Tier 1).
 //!
-//! The renderer child owns the writer side: it creates a POSIX shared-memory
-//! object large enough for one frame, maps it read-write and writes only the
-//! damaged spans. The kernel opens the same object by name, maps it read-only and
-//! borrows the pixels instead of copying them out of the socket.
+//! On Linux, rings use anonymous `memfd_create` descriptors sealed with
+//! `F_SEAL_SHRINK`, `F_SEAL_GROW`, and `F_SEAL_SEAL`. On macOS and other Unix
+//! targets, rings use mode-`0o600` POSIX shared memory with a 128-bit random
+//! name that is unlinked immediately upon creation; pending Mach memory entries
+//! in HOST-10b, descriptors are passed exclusively over `SCM_RIGHTS`.
 //!
 //! The handshake is ordered by the control socket, so there is one slot and no
 //! atomics: the child writes, sends `FrameReady`; the kernel reads, presents,
 //! then sends `FrameRelease`; only then may the child write the slot again.
-//!
-//! Names live in the POSIX shm namespace, never on a mapped path, so a renderer
-//! still needs no filesystem access.
 
 // One `SAFETY:` proof covers these blocks, and each states every access it makes
 // (a multi-byte read is one operation split across `ptr::read` calls on purpose),
@@ -98,12 +96,21 @@ impl fmt::Display for Ring {
     }
 }
 
-// SAFETY: POSIX shm and mapping symbols from libSystem, used below with live
-// descriptors and page-aligned lengths.
+// SAFETY: POSIX/Linux shared-memory, descriptor, CSPRNG, and mapping symbols
+// from the platform C runtime, called below with live descriptors and checked
+// lengths.
 #[allow(unsafe_code)]
 unsafe extern "C" {
-    fn shm_open(name: *const c_char, flags: c_int, mode: u32) -> c_int;
+    #[cfg(not(target_os = "linux"))]
+    fn shm_open(name: *const c_char, flags: c_int, ...) -> c_int;
+    #[cfg(not(target_os = "linux"))]
     fn shm_unlink(name: *const c_char) -> c_int;
+    #[cfg(not(target_os = "linux"))]
+    fn arc4random_buf(buf: *mut c_void, nbytes: usize);
+    #[cfg(target_os = "linux")]
+    fn memfd_create(name: *const c_char, flags: u32) -> c_int;
+    #[cfg(target_os = "linux")]
+    fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
     fn ftruncate(fd: c_int, len: i64) -> c_int;
     fn mmap(
         addr: *mut c_void,
@@ -114,27 +121,29 @@ unsafe extern "C" {
         off: i64,
     ) -> *mut c_void;
     fn munmap(addr: *mut c_void, len: usize) -> c_int;
+    fn close(fd: c_int) -> c_int;
     fn sendmsg(fd: c_int, msg: *const MsgHdr, flags: c_int) -> isize;
     fn recvmsg(fd: c_int, msg: *mut MsgHdr, flags: c_int) -> isize;
-
 }
 
 #[cfg(not(target_os = "linux"))]
 const O_RDWR: c_int = 0x0002;
 #[cfg(not(target_os = "linux"))]
-const O_RDONLY: c_int = 0x0000;
-#[cfg(not(target_os = "linux"))]
 const O_CREAT: c_int = 0x0200;
 #[cfg(not(target_os = "linux"))]
 const O_EXCL: c_int = 0x0800;
 #[cfg(target_os = "linux")]
-const O_RDWR: c_int = 0o2;
+const MFD_CLOEXEC: u32 = 0x0001;
 #[cfg(target_os = "linux")]
-const O_RDONLY: c_int = 0;
+const MFD_ALLOW_SEALING: u32 = 0x0002;
 #[cfg(target_os = "linux")]
-const O_CREAT: c_int = 0o100;
+const F_ADD_SEALS: c_int = 1033;
 #[cfg(target_os = "linux")]
-const O_EXCL: c_int = 0o200;
+const F_SEAL_SEAL: c_int = 0x0001;
+#[cfg(target_os = "linux")]
+const F_SEAL_SHRINK: c_int = 0x0002;
+#[cfg(target_os = "linux")]
+const F_SEAL_GROW: c_int = 0x0004;
 const PROT_READ: c_int = 0x01;
 const PROT_WRITE: c_int = 0x02;
 const MAP_SHARED: c_int = 0x0001;
@@ -350,25 +359,95 @@ fn fd_of(stream: &std::os::unix::net::UnixStream) -> c_int {
     stream.as_raw_fd()
 }
 
+#[cfg(not(target_os = "linux"))]
+fn random_shm_name() -> Result<CString, IpcError> {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut raw = [0_u8; 16];
+    // SAFETY: `raw` is a live writable 16-byte buffer; `arc4random_buf` fills it
+    // with CSPRNG bytes and cannot fail.
+    unsafe {
+        arc4random_buf(raw.as_mut_ptr().cast::<c_void>(), raw.len());
+    }
+    // 128 bits encoded as 22 unpadded base64url chars: "/ae-" + 22 = 26 bytes,
+    // fitting within Darwin's 31-byte PSHMNAMLEN limit.
+    let mut out = String::with_capacity(26);
+    out.push_str("/ae-");
+    let mut acc = 0_u32;
+    let mut bits = 0_u32;
+    for byte in raw {
+        acc = (acc << 8) | u32::from(byte);
+        bits += 8;
+        while bits >= 6 {
+            bits -= 6;
+            let idx = usize::try_from((acc >> bits) & 0x3f).unwrap_or(0);
+            out.push(char::from(ALPHABET[idx]));
+        }
+    }
+    if bits > 0 {
+        let idx = usize::try_from((acc << (6 - bits)) & 0x3f).unwrap_or(0);
+        out.push(char::from(ALPHABET[idx]));
+    }
+    CString::new(out).map_err(|_| IpcError::Io(io::Error::from(io::ErrorKind::InvalidInput)))
+}
+
+#[cfg(target_os = "linux")]
+fn seal_memfd(fd: c_int) -> Result<(), IpcError> {
+    // SAFETY: `fd` is a live descriptor created with `MFD_ALLOW_SEALING`;
+    // `F_ADD_SEALS` accepts one `c_int` seal bitmask.
+    let rc = unsafe { fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) };
+    if rc < 0 {
+        return Err(IpcError::from(io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
 impl Ring {
     /// Creates and maps a writable ring of [`HEADER_BYTES`] + `slot_bytes`.
     ///
+    /// `_name_seed` is retained for caller compatibility; Linux creates an
+    /// anonymous sealed `memfd`, and macOS creates a mode-`0o600` object under a
+    /// 128-bit random name and unlinks it immediately before returning.
+    ///
     /// # Errors
-    /// Returns [`IpcError::Io`] when the object cannot be created or mapped.
-    pub fn create(name_seed: &str, slot_bytes: usize) -> Result<Self, IpcError> {
-        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
-        let serial = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let name = CString::new(format!("/{name_seed}-{}-{serial}", std::process::id()))
-            .map_err(|_| IpcError::Io(io::Error::from(io::ErrorKind::InvalidInput)))?;
+    /// Returns [`IpcError::Io`] when the object cannot be created, sealed, or mapped.
+    pub fn create(_name_seed: &str, slot_bytes: usize) -> Result<Self, IpcError> {
         let len = HEADER_BYTES
             .checked_add(slot_bytes)
             .ok_or_else(|| IpcError::Io(io::Error::from(io::ErrorKind::InvalidInput)))?;
-        // SAFETY: `name` is a valid NUL-terminated C string with the POSIX shm
-        // prefix; the flags and mode are constants of the right types.
-        let fd = unsafe { shm_open(name.as_ptr(), O_RDWR | O_CREAT | O_EXCL, 0o666) };
-        if fd < 0 {
-            return Err(IpcError::from(io::Error::last_os_error()));
-        }
+        #[cfg(target_os = "linux")]
+        let (fd, name) = {
+            let name = CString::new("ae-ring")
+                .map_err(|_| IpcError::Io(io::Error::from(io::ErrorKind::InvalidInput)))?;
+            // SAFETY: `name` is a valid NUL-terminated label and the flags are
+            // standard Linux `memfd_create` constants.
+            let fd = unsafe { memfd_create(name.as_ptr(), MFD_CLOEXEC | MFD_ALLOW_SEALING) };
+            if fd < 0 {
+                return Err(IpcError::from(io::Error::last_os_error()));
+            }
+            (fd, name)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let (fd, name) = {
+            let name = random_shm_name()?;
+            // SAFETY: `name` is a valid NUL-terminated POSIX shm name within
+            // `PSHMNAMLEN`; `shm_open` is variadic so the mode is promoted to
+            // `c_int` (`0o600`, owner-only). Unlink immediately on success so
+            // the object can only be shared via descriptor passing; close `fd`
+            // if unlinking fails.
+            let fd = unsafe {
+                let fd = shm_open(name.as_ptr(), O_RDWR | O_CREAT | O_EXCL, 0o600_i32);
+                if fd >= 0 && shm_unlink(name.as_ptr()) < 0 {
+                    let err = io::Error::last_os_error();
+                    let _ = close(fd);
+                    return Err(IpcError::from(err));
+                }
+                fd
+            };
+            if fd < 0 {
+                return Err(IpcError::from(io::Error::last_os_error()));
+            }
+            (fd, name)
+        };
         let mut ring = Self {
             base: ptr::null_mut(),
             len,
@@ -377,6 +456,8 @@ impl Ring {
             writable: true,
         };
         ring.map(slot_bytes)?;
+        #[cfg(target_os = "linux")]
+        seal_memfd(ring.fd)?;
         Ok(ring)
     }
 
@@ -384,73 +465,6 @@ impl Ring {
     #[must_use]
     pub fn slot_bytes(&self) -> usize {
         self.len.saturating_sub(HEADER_BYTES)
-    }
-
-    /// Opens and maps an existing ring read-only (the kernel side).
-    ///
-    /// # Errors
-    /// Returns [`IpcError::Io`] when the object cannot be opened or mapped.
-    pub fn open(name: &str, slot_bytes: usize) -> Result<Self, IpcError> {
-        Self::open_with(name, slot_bytes, false)
-    }
-
-    /// Opens an existing ring writable (a renderer taking over a ring the kernel
-    /// created, which avoids the name being registered by a sandboxed process).
-    ///
-    /// # Errors
-    /// Returns [`IpcError::Io`] when the object cannot be opened or mapped.
-    pub fn open_writable(name: &str, slot_bytes: usize) -> Result<Self, IpcError> {
-        Self::open_with(name, slot_bytes, true)
-    }
-
-    // being proven.
-    fn open_with(name: &str, slot_bytes: usize, writable: bool) -> Result<Self, IpcError> {
-        let name = CString::new(name)
-            .map_err(|_| IpcError::Io(io::Error::from(io::ErrorKind::InvalidInput)))?;
-        let len = HEADER_BYTES
-            .checked_add(slot_bytes)
-            .ok_or_else(|| IpcError::Io(io::Error::from(io::ErrorKind::InvalidInput)))?;
-        // SAFETY: `name` is a valid NUL-terminated C string naming an existing
-        // object; the flags are constants of the right types.
-        // macOS registers a POSIX shm name asynchronously, so a reader on another
-        // thread can see EACCES for a short window after creation. Retry briefly
-        // instead of failing a whole frame path.
-        let mut fd = -1;
-        for _attempt in 0..200 {
-            // SAFETY: `name` is the same live NUL-terminated C string checked
-            // above; `O_RDONLY` and the mode are constants of the right types.
-            fd = unsafe {
-                shm_open(
-                    name.as_ptr(),
-                    if writable { O_RDWR } else { O_RDONLY },
-                    0o600,
-                )
-            };
-            if fd >= 0 {
-                break;
-            }
-            let e = io::Error::last_os_error();
-            let kind = e.kind();
-            if !matches!(
-                kind,
-                io::ErrorKind::PermissionDenied | io::ErrorKind::TimedOut
-            ) {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        if fd < 0 {
-            return Err(IpcError::from(io::Error::last_os_error()));
-        }
-        let mut ring = Self {
-            base: ptr::null_mut(),
-            len,
-            fd,
-            name,
-            writable,
-        };
-        ring.map(slot_bytes)?;
-        Ok(ring)
     }
 
     /// Adopts an inherited descriptor as a writable ring (the renderer side of
@@ -550,33 +564,21 @@ impl Ring {
         self.len == 0
     }
 
-    /// Reads the magic, rejecting a foreign or truncated object.
+    /// Reads the magic and version once into local memory, rejecting a foreign
+    /// or truncated object.
     ///
     /// # Errors
     /// Returns [`IpcError::Wire`] when the magic or version does not match.
     pub fn check_magic(&self) -> Result<(), IpcError> {
-        // SAFETY: the mapping is at least `HEADER_BYTES` long for any ring that
-        // was created through this module. The byte reads are performed one at a
-        // time on purpose so the block states every access it makes.
-        #[allow(clippy::multiple_unsafe_ops_per_block)]
-        let magic = u32::from_le_bytes(unsafe {
-            [
-                self.base.read(),
-                self.base.add(1).read(),
-                self.base.add(2).read(),
-                self.base.add(3).read(),
-            ]
-        });
-        // SAFETY: same mapping and length guarantee as the magic read above.
-        #[allow(clippy::multiple_unsafe_ops_per_block)]
-        let version = u32::from_le_bytes(unsafe {
-            [
-                self.base.add(4).read(),
-                self.base.add(5).read(),
-                self.base.add(6).read(),
-                self.base.add(7).read(),
-            ]
-        });
+        let mut prefix = [0_u8; 8];
+        // SAFETY: the mapping is at least `HEADER_BYTES` (>= 8) bytes long for
+        // any ring created or adopted through this module. Copying once avoids
+        // observing torn or mutated values across separate reads.
+        unsafe {
+            ptr::copy_nonoverlapping(self.base, prefix.as_mut_ptr(), prefix.len());
+        }
+        let magic = u32::from_le_bytes([prefix[0], prefix[1], prefix[2], prefix[3]]);
+        let version = u32::from_le_bytes([prefix[4], prefix[5], prefix[6], prefix[7]]);
         if magic != MAGIC || version != VERSION {
             return Err(IpcError::Wire(ae_ipc_schema::WireError::InvalidDomainValue));
         }
@@ -612,42 +614,84 @@ impl Ring {
         }
     }
 
-    /// Reads the frame header a renderer just wrote.
+    /// Copies the frame header once into local memory and validates every field.
     ///
     /// # Errors
-    /// Returns [`IpcError::Wire`] when a field is impossible.
+    /// Returns [`IpcError::Wire`] when any field is invalid or inconsistent.
     pub fn read_header(&self) -> Result<FrameMeta, IpcError> {
         let mut header = [0_u8; HEADER_BYTES];
         // SAFETY: the mapping is at least `HEADER_BYTES` long, and `header` is
-        // exactly that size.
+        // exactly that size. All validation below runs on this local snapshot
+        // so concurrent mutation by the peer cannot invalidate checks.
         unsafe {
             ptr::copy_nonoverlapping(self.base, header.as_mut_ptr(), HEADER_BYTES);
         }
+        let invalid = || IpcError::Wire(ae_ipc_schema::WireError::InvalidDomainValue);
         let word = |at: usize| {
             u32::from_le_bytes([header[at], header[at + 1], header[at + 2], header[at + 3]])
         };
-        let count = usize::try_from(word(12)).unwrap_or(0);
+        if word(0) != MAGIC || word(4) != VERSION {
+            return Err(invalid());
+        }
+        let stride = word(8);
+        let count = usize::try_from(word(12)).map_err(|_| invalid())?;
         if count > MAX_DAMAGE {
-            return Err(IpcError::Wire(ae_ipc_schema::WireError::InvalidDomainValue));
+            return Err(invalid());
+        }
+        let frame = u64::from_le_bytes(header[16..24].try_into().unwrap_or([0; 8]));
+        let nav = u64::from_le_bytes(header[24..32].try_into().unwrap_or([0; 8]));
+        let copied = word(32);
+        let width = word(36);
+        let height = word(40);
+        let min_stride = width.checked_mul(4).ok_or_else(invalid)?;
+        if stride < min_stride {
+            return Err(invalid());
+        }
+        let frame_bytes = usize::try_from(height)
+            .ok()
+            .and_then(|h| usize::try_from(stride).ok().and_then(|s| h.checked_mul(s)))
+            .ok_or_else(invalid)?;
+        if frame_bytes > self.slot_bytes() {
+            return Err(invalid());
         }
         let mut damage = Vec::with_capacity(count);
+        let mut expected_copied = 0_u32;
         for index in 0..count {
             let at = 44 + index * 16;
-            damage.push(Rect {
+            let rect = Rect {
                 x: word(at),
                 y: word(at + 4),
                 width: word(at + 8),
                 height: word(at + 12),
-            });
+            };
+            let right = rect.x.checked_add(rect.width).ok_or_else(invalid)?;
+            let bottom = rect.y.checked_add(rect.height).ok_or_else(invalid)?;
+            if right > width || bottom > height {
+                return Err(invalid());
+            }
+            let rect_bytes = rect
+                .width
+                .checked_mul(rect.height)
+                .and_then(|px| px.checked_mul(4))
+                .ok_or_else(invalid)?;
+            expected_copied = expected_copied
+                .checked_add(rect_bytes)
+                .ok_or_else(invalid)?;
+            damage.push(rect);
+        }
+        if copied != expected_copied
+            || usize::try_from(copied).unwrap_or(usize::MAX) > self.slot_bytes()
+        {
+            return Err(invalid());
         }
         Ok(FrameMeta {
-            frame: u64::from_le_bytes(header[16..24].try_into().unwrap_or([0; 8])),
-            nav: u64::from_le_bytes(header[24..32].try_into().unwrap_or([0; 8])),
-            copied: word(32),
-            stride: word(8),
-            width: word(36),
-            height: word(40),
+            frame,
+            nav,
+            copied,
             damage,
+            stride,
+            width,
+            height,
         })
     }
 
@@ -736,28 +780,18 @@ impl Ring {
 
 impl Drop for Ring {
     fn drop(&mut self) {
-        if self.base.is_null() {
-            return;
-        }
-        // SAFETY: `base` came from `mmap` with exactly `len` bytes and is unmapped
-        // once here.
+        // SAFETY: `base` (when non-null) came from `mmap` with exactly `len`
+        // bytes, and `fd` (when non-negative) is the live ring descriptor owned
+        // by this `Ring`. Each is released at most once.
         unsafe {
-            munmap(self.base.cast::<c_void>(), self.len);
-        }
-        // SAFETY: `fd` is the descriptor returned by `shm_open` and is closed once.
-        unsafe {
-            close(self.fd);
-            if self.writable {
-                shm_unlink(self.name.as_ptr());
+            if !self.base.is_null() {
+                munmap(self.base.cast::<c_void>(), self.len);
+            }
+            if self.fd >= 0 {
+                close(self.fd);
             }
         }
     }
-}
-
-// SAFETY: `close` is the libc symbol taking a live descriptor.
-#[allow(unsafe_code)]
-unsafe extern "C" {
-    fn close(fd: c_int) -> c_int;
 }
 
 /// Name of a shm object as the kernel sees it, copied out of a `CStr`.
@@ -812,6 +846,119 @@ mod tests {
             height: 1,
         }];
         assert!(ring.publish(&pixels, 2, 2, 8, 1, 1, &damage).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn creates_unlinked_random_ring_and_shares_via_fd() -> Result<(), Box<dyn std::error::Error>> {
+        let first = Ring::create("ae-ring-k", 64)?;
+        let second = Ring::create("ae-ring-k", 64)?;
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert_ne!(first.name(), second.name());
+            assert!(first.name().len() <= 31);
+            assert!(!first.name().contains(&std::process::id().to_string()));
+            assert!(!first.name().contains("ae-ring-k"));
+        }
+        let (mut sender, mut receiver) = crate::channel_pair()?;
+        let view = ae_ipc_schema::ViewId::new(1).ok_or("view id")?;
+        sender.send_with_fd(
+            &ae_ipc_schema::KernelToRenderer::AttachRing {
+                view,
+                name: first.name().to_owned(),
+                bytes: 64,
+            },
+            first.raw_fd(),
+        )?;
+        let _ = receiver.recv()?;
+        let owned = receiver.take_fd().ok_or("missing received fd")?;
+        let peer = Ring::from_fd(owned, 64)?;
+        peer.check_magic()?;
+        assert_eq!(peer.read_header()?.width, 0);
+        let _ = second;
+        Ok(())
+    }
+
+    #[test]
+    fn read_header_rejects_corrupted_fields() -> Result<(), Box<dyn std::error::Error>> {
+        let ring = Ring::create("ae-ring-val", 16)?;
+        // Stride smaller than width * 4.
+        ring.write_header(&FrameMeta {
+            frame: 1,
+            nav: 1,
+            copied: 0,
+            damage: Vec::new(),
+            stride: 4,
+            width: 2,
+            height: 1,
+        });
+        assert!(ring.read_header().is_err());
+
+        // Frame byte size larger than slot capacity.
+        ring.write_header(&FrameMeta {
+            frame: 1,
+            nav: 1,
+            copied: 0,
+            damage: Vec::new(),
+            stride: 16,
+            width: 4,
+            height: 2,
+        });
+        assert!(ring.read_header().is_err());
+
+        // Damage rectangle exceeding frame bounds.
+        ring.write_header(&FrameMeta {
+            frame: 1,
+            nav: 1,
+            copied: 4,
+            damage: vec![Rect {
+                x: 2,
+                y: 0,
+                width: 1,
+                height: 1,
+            }],
+            stride: 8,
+            width: 2,
+            height: 1,
+        });
+        assert!(ring.read_header().is_err());
+
+        // Mismatched copied byte count.
+        ring.write_header(&FrameMeta {
+            frame: 1,
+            nav: 1,
+            copied: 99,
+            damage: vec![Rect {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+            }],
+            stride: 8,
+            width: 2,
+            height: 1,
+        });
+        assert!(ring.read_header().is_err());
+
+        // Damage count exceeding MAX_DAMAGE.
+        ring.write_header(&FrameMeta {
+            frame: 1,
+            nav: 1,
+            copied: 0,
+            damage: vec![
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: 0,
+                    height: 0,
+                };
+                MAX_DAMAGE + 1
+            ],
+            stride: 8,
+            width: 2,
+            height: 1,
+        });
+        assert!(ring.read_header().is_err());
         Ok(())
     }
 }

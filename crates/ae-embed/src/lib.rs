@@ -260,6 +260,23 @@ impl Embed {
         self.session.dom_mutation_epoch()
     }
 
+    /// Returns a thread-safe handle a host watchdog or renderer control thread
+    /// can set to interrupt running JavaScript at the next VM safepoint.
+    #[must_use]
+    pub fn interrupt_handle(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        self.session.interrupt_handle()
+    }
+
+    /// Requests interruption of the current or next script execution.
+    pub fn request_interrupt(&self) {
+        self.session.request_interrupt();
+    }
+
+    /// Clears a pending interrupt request so subsequent evaluations can run.
+    pub fn clear_interrupt(&self) {
+        self.session.clear_interrupt();
+    }
+
     /// Replaces the [`DocumentView`] used for `window.innerWidth`/`innerHeight`,
     /// `matchMedia`, `getComputedStyle`, and `getBoundingClientRect` inside the
     /// live session realm, invalidating cached style and layout snapshots

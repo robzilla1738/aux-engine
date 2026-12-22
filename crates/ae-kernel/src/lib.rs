@@ -48,8 +48,9 @@ pub use history::{
 pub use inbound::{Assembly, InboundFrame};
 pub use partition::{PartitionError, PartitionRegistry, StoragePartition, StoragePartitionKey};
 pub use session::{
-    ChildExit, ChildFrame, EvalOutcome, HitTargetInfo, InputOutcome, IsolatedSession,
-    NavigationOutcome, Outcome, RequestId, Settled, TickOutcome, error_code_name,
+    ChildExit, ChildFrame, DEFAULT_HANG_THRESHOLD, DEFAULT_INPUT_ACK_TIMEOUT, EvalOutcome,
+    HitTargetInfo, InputOutcome, IsolatedSession, NavigationOutcome, Outcome, RequestId, Settled,
+    TickOutcome, error_code_name,
 };
 pub use trace::{CounterKind, Counters, SCHEMA, Trace, Val, redact_url};
 pub use view::{StaleReason, ViewBook};

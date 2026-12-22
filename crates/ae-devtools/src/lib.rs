@@ -585,6 +585,23 @@ impl Session {
         self.realm.set_eval_deadline(deadline);
     }
 
+    /// Returns a thread-safe interrupt handle for stopping running JavaScript
+    /// at the next VM safepoint.
+    #[must_use]
+    pub fn interrupt_handle(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        self.realm.interrupt_handle()
+    }
+
+    /// Requests interruption of the current or next script execution.
+    pub fn request_interrupt(&self) {
+        self.realm.request_interrupt();
+    }
+
+    /// Clears a pending interrupt request so subsequent evaluations can run.
+    pub fn clear_interrupt(&self) {
+        self.realm.clear_interrupt();
+    }
+
     /// Sets `document.currentScript` during classic script execution (WHATWG HTML §4.12.1).
     ///
     /// # Errors

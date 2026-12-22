@@ -10,22 +10,25 @@
 //!
 //! # Cancellation and bounds
 //!
-//! At every stage boundary the renderer pumps the channel without blocking
-//! (non-destructive buffer accumulation in `ae-ipc` ensures a half-read frame
-//! is never consumed, with no `MSG_PEEK`) and honours `Cancel` for the running
-//! task. Commands
-//! that arrive mid-task are parked in a queue capped at
-//! [`MAX_PENDING_COMMANDS`]; beyond that the newest command is dropped and
+//! A dedicated IPC reader thread drains incoming commands while the main thread
+//! runs scripts. When `Cancel` or `Shutdown` arrives for the active task, the
+//! reader thread flips the JS VM's `Arc<AtomicBool>` interrupt flag immediately
+//! so runaway scripts unwind at the next safepoint instead of blocking the
+//! renderer forever. Commands that arrive mid-task are parked in a queue capped
+//! at [`MAX_PENDING_COMMANDS`]; beyond that the newest command is dropped and
 //! reported as `Error { code: QueueFull }`.
 
 mod page;
 
 use std::collections::{HashMap, VecDeque};
+use std::os::fd::OwnedFd;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
 use ae_base::{ProcessId, SiteKey};
-use ae_ipc::{IpcError, RendererChannel};
+use ae_ipc::{IpcError, RendererChannel, RendererWriter};
 use ae_ipc_schema::{
     ErrorCode, FrameSeq, KernelToRenderer, MAX_CHUNK_BYTES, MAX_LIVE_VIEWS, MAX_PENDING_COMMANDS,
     NavId, PROTOCOL_LEGACY_VERSION, PROTOCOL_MAX_VERSION, PROTOCOL_MIN_VERSION,
@@ -133,14 +136,40 @@ fn run() -> Result<(), Fail> {
         ));
     }
 
+    let mut writer = channel.split_writer()?;
+    let control = Arc::new(ControlState::new());
+    let reader_control = Arc::clone(&control);
+    let _reader = std::thread::Builder::new()
+        .name("ae-renderer-ipc".to_owned())
+        .spawn(move || reader_loop(channel, wire, &reader_control))
+        .map_err(|err| Fail::new(ErrorCode::UnexpectedMessage, err.to_string()))?;
+
     let mut state = State::default();
-    let mut queue: VecDeque<KernelToRenderer> = VecDeque::new();
     loop {
-        let command = match queue.pop_front() {
-            Some(command) => command,
-            None => read_command(&mut channel, wire)?,
+        let (queued, dropped) = control.next_command()?;
+        if dropped > 0 {
+            send(
+                &mut writer,
+                wire,
+                &RendererToKernel::Error {
+                    code: ErrorCode::QueueFull,
+                    request: 0,
+                    detail: format!("{dropped} command(s) dropped"),
+                },
+            )?;
+        }
+        let (command, fd) = match queued {
+            QueuedCommand::Command { cmd, fd } => (cmd, fd),
+            QueuedCommand::Cancelled { task, request } => {
+                send(
+                    &mut writer,
+                    wire,
+                    &RendererToKernel::Cancelled { task, request },
+                )?;
+                continue;
+            }
         };
-        if let Some(reason) = state.dispatch(&mut channel, command, &mut queue, wire)? {
+        if let Some(reason) = state.dispatch(&mut writer, command, fd, &control, wire)? {
             return match reason {
                 ShutdownReason::ProtocolViolation => Err(Fail::new(
                     ErrorCode::UnexpectedMessage,
@@ -148,13 +177,278 @@ fn run() -> Result<(), Fail> {
                 )),
                 other => {
                     send(
-                        &mut channel,
+                        &mut writer,
                         wire,
                         &RendererToKernel::ShuttingDown { reason: other },
                     )?;
                     Ok(())
                 }
             };
+        }
+    }
+}
+
+/// Returns the cancellable task id of commands that execute page script.
+const fn command_task(cmd: &KernelToRenderer) -> Option<TaskId> {
+    match cmd {
+        KernelToRenderer::LoadDocument { task, .. }
+        | KernelToRenderer::Eval { task, .. }
+        | KernelToRenderer::Tick {
+            task,
+            advance_clock_only: false,
+            ..
+        } => Some(*task),
+        _ => None,
+    }
+}
+
+/// Returns the request id paired with a cancellable command.
+const fn command_request(cmd: &KernelToRenderer) -> u64 {
+    match cmd {
+        KernelToRenderer::LoadDocument { request, .. }
+        | KernelToRenderer::Tick { request, .. }
+        | KernelToRenderer::Eval { request, .. } => *request,
+        _ => 0,
+    }
+}
+
+/// Currently executing cancellable task and its JS VM interrupt handle.
+struct ActiveTask {
+    task: TaskId,
+    interrupt: Option<Arc<AtomicBool>>,
+    cancelled: bool,
+}
+
+enum QueuedCommand {
+    Command {
+        cmd: KernelToRenderer,
+        fd: Option<OwnedFd>,
+    },
+    Cancelled {
+        task: TaskId,
+        request: u64,
+    },
+}
+
+struct CommandQueue {
+    items: VecDeque<QueuedCommand>,
+    dropped: u32,
+    closed: bool,
+    fatal: Option<Fail>,
+}
+
+/// Shared IPC queue and active-task interrupt state.
+///
+/// Lock order invariant: always lock `queue` before `active` to prevent deadlock.
+struct ControlState {
+    queue: Mutex<CommandQueue>,
+    active: Mutex<Option<ActiveTask>>,
+    wake: Condvar,
+}
+
+impl ControlState {
+    fn new() -> Self {
+        Self {
+            queue: Mutex::new(CommandQueue {
+                items: VecDeque::new(),
+                dropped: 0,
+                closed: false,
+                fatal: None,
+            }),
+            active: Mutex::new(None),
+            wake: Condvar::new(),
+        }
+    }
+
+    /// Blocks until a command arrives, returning any queue-overflow count.
+    /// When the popped command is cancellable, `active` is installed before
+    /// releasing `queue` so a concurrent `Cancel` can never fall between them.
+    fn next_command(&self) -> Result<(QueuedCommand, u32), Fail> {
+        let mut guard = self
+            .queue
+            .lock()
+            .map_err(|_| Fail::new(ErrorCode::UnexpectedMessage, "command queue poisoned"))?;
+        loop {
+            if let Some(item) = guard.items.pop_front() {
+                let dropped = std::mem::take(&mut guard.dropped);
+                if let QueuedCommand::Command { cmd, .. } = &item
+                    && let Some(task) = command_task(cmd)
+                {
+                    let mut active = self.active.lock().map_err(|_| {
+                        Fail::new(ErrorCode::UnexpectedMessage, "active task lock poisoned")
+                    })?;
+                    *active = Some(ActiveTask {
+                        task,
+                        interrupt: None,
+                        cancelled: false,
+                    });
+                }
+                return Ok((item, dropped));
+            }
+            if let Some(err) = guard.fatal.take() {
+                return Err(err);
+            }
+            if guard.closed {
+                return Err(Fail::new(
+                    ErrorCode::UnexpectedMessage,
+                    IpcError::Closed.to_string(),
+                ));
+            }
+            guard = self
+                .wake
+                .wait(guard)
+                .map_err(|_| Fail::new(ErrorCode::UnexpectedMessage, "command queue poisoned"))?;
+        }
+    }
+
+    fn attach_interrupt(&self, flag: Arc<AtomicBool>) {
+        if let Ok(mut guard) = self.active.lock()
+            && let Some(active) = guard.as_mut()
+        {
+            if active.cancelled {
+                flag.store(true, Ordering::Release);
+            }
+            active.interrupt = Some(flag);
+        }
+    }
+
+    fn finish_active(&self) -> bool {
+        let Ok(mut guard) = self.active.lock() else {
+            return false;
+        };
+        let Some(active) = guard.take() else {
+            return false;
+        };
+        if let Some(flag) = active.interrupt {
+            flag.store(false, Ordering::Release);
+        }
+        active.cancelled
+    }
+
+    fn handle_cancel(&self, task: TaskId) {
+        let Ok(mut queue) = self.queue.lock() else {
+            return;
+        };
+        if let Ok(mut active_guard) = self.active.lock()
+            && let Some(active) = active_guard.as_mut()
+            && active.task == task
+        {
+            active.cancelled = true;
+            if let Some(flag) = active.interrupt.as_ref() {
+                flag.store(true, Ordering::Release);
+            }
+            return;
+        }
+        for slot in &mut queue.items {
+            if let QueuedCommand::Command { cmd, .. } = slot
+                && command_task(cmd) == Some(task)
+            {
+                *slot = QueuedCommand::Cancelled {
+                    task,
+                    request: command_request(cmd),
+                };
+                self.wake.notify_one();
+                return;
+            }
+        }
+        if queue.items.len() >= MAX_PENDING_COMMANDS {
+            queue.dropped = queue.dropped.saturating_add(1);
+        } else {
+            queue.items.push_back(QueuedCommand::Command {
+                cmd: KernelToRenderer::Cancel { task },
+                fd: None,
+            });
+            self.wake.notify_one();
+        }
+    }
+
+    fn push_shutdown(&self, cmd: KernelToRenderer) {
+        let Ok(mut queue) = self.queue.lock() else {
+            return;
+        };
+        if let Ok(mut active_guard) = self.active.lock()
+            && let Some(active) = active_guard.as_mut()
+        {
+            active.cancelled = true;
+            if let Some(flag) = active.interrupt.as_ref() {
+                flag.store(true, Ordering::Release);
+            }
+        }
+        queue
+            .items
+            .push_back(QueuedCommand::Command { cmd, fd: None });
+        self.wake.notify_one();
+    }
+
+    fn push_command(&self, cmd: KernelToRenderer, fd: Option<OwnedFd>) {
+        let Ok(mut queue) = self.queue.lock() else {
+            return;
+        };
+        if queue.items.len() >= MAX_PENDING_COMMANDS {
+            queue.dropped = queue.dropped.saturating_add(1);
+        } else {
+            queue.items.push_back(QueuedCommand::Command { cmd, fd });
+        }
+        self.wake.notify_one();
+    }
+
+    fn mark_closed(&self, fatal: Option<Fail>) {
+        let Ok(mut queue) = self.queue.lock() else {
+            return;
+        };
+        if let Ok(active_guard) = self.active.lock()
+            && let Some(active) = active_guard.as_ref()
+            && let Some(flag) = active.interrupt.as_ref()
+        {
+            flag.store(true, Ordering::Release);
+        }
+        queue.closed = true;
+        queue.fatal = fatal;
+        self.wake.notify_one();
+    }
+}
+
+/// Ensures `control.active` and any attached interrupt flag are always cleared
+/// even on early error returns.
+struct ActiveTaskGuard<'a>(&'a ControlState);
+
+impl Drop for ActiveTaskGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.finish_active();
+    }
+}
+
+fn reader_loop(mut channel: RendererChannel, wire: Wire, control: &ControlState) {
+    loop {
+        let (payload, fd) = match channel.recv_raw_with_fd() {
+            Ok(frame) => frame,
+            Err(IpcError::Closed) => {
+                control.mark_closed(None);
+                return;
+            }
+            Err(err) => {
+                control.mark_closed(Some(err.into()));
+                return;
+            }
+        };
+        let message = match wire {
+            Wire::Legacy => ae_ipc_schema::decode_kernel_message_v1(&payload),
+            Wire::Current => ae_ipc_schema::decode_kernel_message(&payload),
+        };
+        let cmd = match message {
+            Ok(cmd) => cmd,
+            Err(err) => {
+                control.mark_closed(Some(err.into()));
+                return;
+            }
+        };
+        match cmd {
+            KernelToRenderer::Cancel { task } => control.handle_cancel(task),
+            shutdown @ KernelToRenderer::Shutdown { .. } => {
+                control.push_shutdown(shutdown);
+                return;
+            }
+            other => control.push_command(other, fd),
         }
     }
 }
@@ -189,7 +483,7 @@ fn handshake(
             (min_version, max_version),
             PROTOCOL_VERSION,
         ) else {
-            send(
+            send_handshake(
                 channel,
                 Wire::Current,
                 &RendererToKernel::Reject {
@@ -204,7 +498,7 @@ fn handshake(
                 ),
             ));
         };
-        send(
+        send_handshake(
             channel,
             Wire::Current,
             &RendererToKernel::HelloAck {
@@ -216,7 +510,7 @@ fn handshake(
                 process_id,
                 protocol_version,
             } if protocol_version == accepted => {
-                send(
+                send_handshake(
                     channel,
                     Wire::Current,
                     &RendererToKernel::RendererReady {
@@ -248,7 +542,7 @@ fn handshake(
                 ),
             ));
         }
-        send(
+        send_handshake(
             channel,
             Wire::Legacy,
             &RendererToKernel::RendererReady {
@@ -277,7 +571,11 @@ fn read_command(channel: &mut RendererChannel, wire: Wire) -> Result<KernelToRen
     Ok(message)
 }
 
-fn send(channel: &mut RendererChannel, wire: Wire, message: &RendererToKernel) -> Result<(), Fail> {
+fn send_handshake(
+    channel: &mut RendererChannel,
+    wire: Wire,
+    message: &RendererToKernel,
+) -> Result<(), Fail> {
     let payload = {
         let _ipc_span = ae_base::phase_trace::span(ae_base::phase_trace::Phase::Ipc);
         match wire {
@@ -289,6 +587,21 @@ fn send(channel: &mut RendererChannel, wire: Wire, message: &RendererToKernel) -
     };
     let _ipc_span = ae_base::phase_trace::span(ae_base::phase_trace::Phase::Ipc);
     channel.send_raw(&payload)?;
+    Ok(())
+}
+
+fn send(writer: &mut RendererWriter, wire: Wire, message: &RendererToKernel) -> Result<(), Fail> {
+    let payload = {
+        let _ipc_span = ae_base::phase_trace::span(ae_base::phase_trace::Phase::Ipc);
+        match wire {
+            Wire::Legacy => {
+                ae_ipc_schema::encode_renderer_message_at(PROTOCOL_LEGACY_VERSION, message)?
+            }
+            Wire::Current => ae_ipc_schema::encode_renderer_message(message)?,
+        }
+    };
+    let _ipc_span = ae_base::phase_trace::span(ae_base::phase_trace::Phase::Ipc);
+    writer.send_raw(&payload)?;
     Ok(())
 }
 
@@ -350,11 +663,13 @@ impl State {
     #[allow(clippy::too_many_lines)]
     fn dispatch(
         &mut self,
-        channel: &mut RendererChannel,
+        channel: &mut RendererWriter,
         command: KernelToRenderer,
-        queue: &mut VecDeque<KernelToRenderer>,
+        fd: Option<OwnedFd>,
+        control: &ControlState,
         wire: Wire,
     ) -> Result<Option<ShutdownReason>, Fail> {
+        let _active_guard = ActiveTaskGuard(control);
         match command {
             KernelToRenderer::AssignSite { site, .. } => {
                 if self.locked_site.is_some() {
@@ -422,7 +737,6 @@ impl State {
                 let (width, height, scale) = blank.geometry();
                 self.running = Some((task, request));
                 let trace = RendererPageTrace::start();
-                let mut pump = Pump::new(channel, queue, wire, task);
                 let started = Instant::now();
                 let parsed = Page::load(
                     view,
@@ -434,21 +748,17 @@ impl State {
                     scale,
                     (scroll_x, scroll_y),
                     first_frame,
+                    |flag| control.attach_interrupt(flag),
                 );
-                let cancelled = pump.settle()?;
+                let cancelled = control.finish_active();
                 self.running = None;
                 if cancelled {
                     let _ = started;
-                    if let Ok((page, _)) = parsed {
-                        self.views.insert(view, page);
-                    }
+                    self.views.insert(view, blank);
                     send(
                         channel,
                         wire,
-                        &RendererToKernel::Cancelled {
-                            task,
-                            request: self.running.map_or(0, |(_, request)| request),
-                        },
+                        &RendererToKernel::Cancelled { task, request },
                     )?;
                     trace.finish(view, nav, request, &url);
                     return Ok(None);
@@ -550,9 +860,9 @@ impl State {
                     return Ok(None);
                 }
                 self.running = Some((task, request));
-                let mut pump = Pump::new(channel, queue, wire, task);
+                control.attach_interrupt(page.interrupt_handle());
                 let result = page.tick(now_ms);
-                let cancelled = pump.settle()?;
+                let cancelled = control.finish_active();
                 self.running = None;
                 let Some(page) = self.views.get_mut(&view) else {
                     return Ok(None);
@@ -677,7 +987,18 @@ impl State {
                 let Some(page) = self.page_at(channel, wire, view, nav, request)? else {
                     return Ok(None);
                 };
-                match page.mutate(&expr) {
+                control.attach_interrupt(page.interrupt_handle());
+                let result = page.mutate(&expr);
+                let cancelled = control.finish_active();
+                if cancelled {
+                    send(
+                        channel,
+                        wire,
+                        &RendererToKernel::Cancelled { task, request },
+                    )?;
+                    return Ok(None);
+                }
+                match result {
                     Ok((value, mutations)) => {
                         let painted = mutations > 0;
                         send(
@@ -1058,7 +1379,7 @@ impl State {
                 let Some(page) = self.views.get_mut(&view) else {
                     return Self::fail_view(channel, wire, ErrorCode::UnknownView, view);
                 };
-                let Some(fd) = channel.take_fd() else {
+                let Some(fd) = fd else {
                     send(
                         channel,
                         wire,
@@ -1101,7 +1422,7 @@ impl State {
     /// Sends the matching error and returns `None` when the caller should stop.
     fn page_at<'a>(
         &'a mut self,
-        channel: &mut RendererChannel,
+        channel: &mut RendererWriter,
         wire: Wire,
         view: ViewId,
         nav: NavId,
@@ -1140,7 +1461,7 @@ impl State {
     }
 
     fn fail_view(
-        channel: &mut RendererChannel,
+        channel: &mut RendererWriter,
         wire: Wire,
         code: ErrorCode,
         view: ViewId,
@@ -1158,72 +1479,11 @@ impl State {
     }
 }
 
-/// Non-blocking command pump used at task checkpoints.
-struct Pump<'a> {
-    channel: &'a mut RendererChannel,
-    queue: &'a mut VecDeque<KernelToRenderer>,
-    wire: Wire,
-    task: TaskId,
-    cancelled: bool,
-    dropped: u32,
-}
-
-impl<'a> Pump<'a> {
-    fn new(
-        channel: &'a mut RendererChannel,
-        queue: &'a mut VecDeque<KernelToRenderer>,
-        wire: Wire,
-        task: TaskId,
-    ) -> Self {
-        Self {
-            channel,
-            queue,
-            wire,
-            task,
-            cancelled: false,
-            dropped: 0,
-        }
-    }
-
-    /// Drains every readable command without blocking. Returns `true` when the
-    /// running task was cancelled.
-    fn settle(&mut self) -> Result<bool, Fail> {
-        while let Some(message) = self.channel.try_recv()? {
-            match message {
-                KernelToRenderer::Cancel { task } if task == self.task => {
-                    self.cancelled = true;
-                    break;
-                }
-                other => {
-                    if self.queue.len() >= MAX_PENDING_COMMANDS {
-                        self.dropped = self.dropped.saturating_add(1);
-                    } else {
-                        self.queue.push_back(other);
-                    }
-                }
-            }
-        }
-        if self.dropped > 0 {
-            send(
-                self.channel,
-                self.wire,
-                &RendererToKernel::Error {
-                    code: ErrorCode::QueueFull,
-                    request: 0,
-                    detail: format!("{} command(s) dropped", self.dropped),
-                },
-            )?;
-            self.dropped = 0;
-        }
-        Ok(self.cancelled)
-    }
-}
-
 /// Re-renders after a command that changed the document, sending a frame.
 ///
 /// Returns whether a frame was sent.
 fn repaint(
-    channel: &mut RendererChannel,
+    channel: &mut RendererWriter,
     wire: Wire,
     page: &mut Page,
     changed: u32,
@@ -1239,7 +1499,7 @@ fn repaint(
 
 /// Sends one frame: through the ring when one is attached, else as chunks.
 fn send_frame(
-    channel: &mut RendererChannel,
+    channel: &mut RendererWriter,
     wire: Wire,
     page: &mut Page,
     frame: u64,

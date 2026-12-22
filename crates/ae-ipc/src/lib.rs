@@ -164,15 +164,7 @@ impl Wire {
     }
 
     fn write_frame(&mut self, payload: &[u8]) -> Result<(), IpcError> {
-        if payload.len() > MAX_MESSAGE_BYTES {
-            return Err(IpcError::Wire(WireError::FrameTooLarge));
-        }
-        let len =
-            u32::try_from(payload.len()).map_err(|_| IpcError::Wire(WireError::FrameTooLarge))?;
-        self.stream.write_all(&len.to_le_bytes())?;
-        self.stream.write_all(payload)?;
-        self.stream.flush()?;
-        Ok(())
+        write_frame_to(&mut self.stream, payload)
     }
 
     /// Length of the next frame once its 4-byte header is complete.
@@ -272,6 +264,35 @@ pub struct KernelChannel {
 #[derive(Debug)]
 pub struct RendererChannel {
     wire: Wire,
+}
+
+/// Write-only clone of a [`RendererChannel`]'s underlying socket so a dedicated
+/// control reader thread can drain incoming commands while the main thread
+/// executes scripts and sends replies.
+#[derive(Debug)]
+pub struct RendererWriter {
+    stream: UnixStream,
+}
+
+fn write_frame_to(stream: &mut UnixStream, payload: &[u8]) -> Result<(), IpcError> {
+    if payload.len() > MAX_MESSAGE_BYTES {
+        return Err(IpcError::Wire(WireError::FrameTooLarge));
+    }
+    let len = u32::try_from(payload.len()).map_err(|_| IpcError::Wire(WireError::FrameTooLarge))?;
+    stream.write_all(&len.to_le_bytes())?;
+    stream.write_all(payload)?;
+    stream.flush()?;
+    Ok(())
+}
+
+impl RendererWriter {
+    /// Sends an already-encoded frame.
+    ///
+    /// # Errors
+    /// Returns [`IpcError`] on socket write failure or an oversized payload.
+    pub fn send_raw(&mut self, payload: &[u8]) -> Result<(), IpcError> {
+        write_frame_to(&mut self.stream, payload)
+    }
 }
 
 /// Creates a connected `(KernelChannel, RendererChannel)` pair over a Unix socket pair.
@@ -449,6 +470,28 @@ impl RendererChannel {
     /// Returns [`IpcError`] on EOF or an oversized frame.
     pub fn recv_raw(&mut self) -> Result<Vec<u8>, IpcError> {
         self.wire.read_frame(None)
+    }
+
+    /// Receives the next frame without decoding it, together with any queued
+    /// descriptor received on the socket.
+    ///
+    /// # Errors
+    /// Returns [`IpcError`] on EOF or an oversized frame.
+    pub fn recv_raw_with_fd(&mut self) -> Result<(Vec<u8>, Option<OwnedFd>), IpcError> {
+        let payload = self.wire.read_frame(None)?;
+        let fd = self.wire.take_fd();
+        Ok((payload, fd))
+    }
+
+    /// Clones the underlying socket for concurrent writes while this channel
+    /// blocks in [`Self::recv_raw`] or [`Self::recv_raw_with_fd`].
+    ///
+    /// # Errors
+    /// Returns [`IpcError::Io`] if the OS refuses to duplicate the descriptor.
+    pub fn split_writer(&self) -> Result<RendererWriter, IpcError> {
+        Ok(RendererWriter {
+            stream: self.wire.stream.try_clone()?,
+        })
     }
 
     /// Receives the next message if one is already available.

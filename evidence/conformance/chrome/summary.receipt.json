@@ -1,0 +1,100 @@
+{
+  "aa": null,
+  "argv": [
+    "wpt",
+    "run",
+    "chrome",
+    "--channel",
+    "stable",
+    "--headless",
+    "--yes",
+    "--no-manifest-update",
+    "--processes",
+    "6",
+    "--no-pause-after-test",
+    "--no-restart-on-unexpected",
+    "--timeout-multiplier",
+    "1",
+    "--this-chunk",
+    "<1..32>",
+    "--total-chunks",
+    "32",
+    "--chunk-type",
+    "hash",
+    "--test-types",
+    "testharness",
+    "reftest",
+    "crashtest",
+    "print-reftest",
+    "wdspec",
+    "aamtest"
+  ],
+  "binarySha256": "bdba45fd4d52943bf6f5ca19151b7753d21ca9068eb35d2849db243c77d88066",
+  "buildProfile": "script",
+  "corpus": {
+    "digest": "237a0e8e4f1a57953c92d4388eb0e0e71f604ad270ee91e480dca40d7c8acb8d",
+    "name": "wpt",
+    "patchDigest": null,
+    "revision": "791182be1d23ddd7e5d05b14d07fd53fe6c76c7f"
+  },
+  "counts": {
+    "crash": 24,
+    "error": 926,
+    "executed": 74475,
+    "fail": 9729,
+    "manual": 3047,
+    "pass": 63415,
+    "skip": 148,
+    "timeout": 381,
+    "total": 134275,
+    "unrun": 56605
+  },
+  "design": {
+    "launches": 64,
+    "order": "hash-sharded-32-chunks-x-2",
+    "runs": 2,
+    "seed": null
+  },
+  "dirty": false,
+  "endedAt": "2026-12-22T18:04:24Z",
+  "engineSha": "289b3bc374bee4317188d122e4feb965ccff459e",
+  "estimate": null,
+  "gate": "conformance/chrome-wpt-reference",
+  "host": {
+    "cpu": "AMD EPYC (Boat large VM, 8 vCPU)",
+    "governor": null,
+    "gpu": null,
+    "kernel": "7.0.0-44-generic",
+    "os": "linux",
+    "ramBytes": 16763174912,
+    "virtualized": true
+  },
+  "processModel": "multi-process-browser-webdriver",
+  "rawSamples": {
+    "path": "summary.json",
+    "sha256": "ed14da639bd2c6f8f20916b53d8a1bc979cc50c0687c5b35c87833789bc43af5"
+  },
+  "reference": {
+    "flags": [
+      "--channel=stable",
+      "--headless=new"
+    ],
+    "name": "chrome-for-testing",
+    "sha256": "887d74e27f32e3e269bb0ee42c28d0ff65c202ac30380ed58120b5e6198fe5ff",
+    "version": "160.0.8195.7"
+  },
+  "runId": "truth-30-chrome-160.0.8195.7-linux-x64-2runs",
+  "rustc": null,
+  "rustflags": "",
+  "schema": "aux-engine/receipt/2",
+  "selection": {
+    "expression": "all 272 included directories (6 automated types; manual/visual/test262 accounted explicitly)",
+    "inventoryCount": 134275,
+    "kind": "full"
+  },
+  "startedAt": "2026-12-22T16:34:11Z",
+  "timeoutMs": null,
+  "tolerance": null,
+  "toolSha": "289b3bc374bee4317188d122e4feb965ccff459e",
+  "treeHash": "30352fcd777c8368f65356f3dd3926b20e76da30"
+}

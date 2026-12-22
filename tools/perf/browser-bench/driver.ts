@@ -2,7 +2,7 @@
 // JetStream 3.x, and MotionMark 1.3.x. Reuses `resolveChromeBinary` from
 // `tools/perf/replay-chrome.ts`.
 
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -84,6 +84,11 @@ class BenchCdp {
           ? optionalString(asObject(detail.exception, "exception"), "description", "")
           : "";
         this.errors.push(desc ? `${text}: ${desc.split("\n")[0]}` : text);
+      } else if (method === "Page.javascriptDialogOpening" && parsed.params) {
+        const params = asObject(parsed.params, "params");
+        const message = optionalString(params, "message", "unexpected JavaScript dialog");
+        this.errors.push(`dialog: ${message}`);
+        void this.call("Page.handleJavaScriptDialog", { accept: false }, 5_000).catch(() => {});
       } else if (method === "Runtime.consoleAPICalled" && parsed.params) {
         const params = asObject(parsed.params, "params");
         if (params.type === "error" && Array.isArray(params.args)) {
@@ -265,7 +270,8 @@ async function pollSuiteResult(
   unit: string,
   flags: string[],
 ): Promise<SuiteRunResult> {
-  if (Date.now() >= deadline) {
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) {
     return {
       engine: "chrome",
       ok: false,
@@ -277,7 +283,24 @@ async function pollSuiteResult(
       flags,
     };
   }
-  const evalReply = await page.call("Runtime.evaluate", { expression: expr, returnByValue: true }, 15_000);
+  // Allow a busy renderer main thread up to the remaining suite budget to answer.
+  if (page.firstError()?.startsWith("dialog: ")) {
+    return {
+      engine: "chrome",
+      ok: false,
+      score: null,
+      unit,
+      firstError: page.firstError(),
+      elapsedMs: Date.now() - started,
+      details: null,
+      flags,
+    };
+  }
+  const evalReply = await page.call(
+    "Runtime.evaluate",
+    { expression: expr, returnByValue: true },
+    Math.max(15_000, remaining),
+  );
   const raw = evalReply.result ? asObject(evalReply.result, "eval").value : null;
   if (tagOf(raw) === "[object String]") {
     const parsed = asObject(parseJsonValue(asString(raw, "bench-result-json"), "bench-result"), "bench-result");
@@ -295,7 +318,7 @@ async function pollSuiteResult(
       flags,
     };
   }
-  await delay(500);
+  await delay(1_000);
   return pollSuiteResult(page, expr, started, deadline, unit, flags);
 }
 
@@ -450,6 +473,35 @@ export function formatAuxResult(
           flags: ["render"],
         };
       }
+      const scriptErrors = parsed.script_error_messages;
+      if (Array.isArray(scriptErrors) && scriptErrors.length > 0) {
+        return {
+          engine: "aux",
+          ok: false,
+          score: null,
+          unit,
+          firstError: String(scriptErrors[0]).slice(0, 400),
+          elapsedMs,
+          details: parsed,
+          flags: ["render"],
+        };
+      }
+      const consoleMsgs = parsed.console_messages;
+      if (Array.isArray(consoleMsgs)) {
+        const errMsg = consoleMsgs.find((msg) => String(msg).startsWith("Error:"));
+        if (errMsg !== undefined) {
+          return {
+            engine: "aux",
+            ok: false,
+            score: null,
+            unit,
+            firstError: String(errMsg).slice(0, 400),
+            elapsedMs,
+            details: parsed,
+            flags: ["render"],
+          };
+        }
+      }
       return {
         engine: "aux",
         ok: false,
@@ -485,26 +537,56 @@ export function formatAuxResult(
   };
 }
 
-export function runAuxSuite(
+export async function runAuxSuite(
   auxBinary: string,
   pin: BenchPin,
   url: string,
   timeoutMs: number,
-): SuiteRunResult {
+): Promise<SuiteRunResult> {
   const workDir = mkdtempSync(join(tmpdir(), "aux-bench-aux-"));
   const pngPath = join(workDir, `${pin.name}.png`);
   const reportPath = join(workDir, `${pin.name}.json`);
   const started = Date.now();
   try {
-    const proc = spawnSync(
-      auxBinary,
-      ["render", url, pngPath, "--width", "1280", "--height", "800", "--report", reportPath],
-      {
-        encoding: "utf8",
-        timeout: timeoutMs,
-        maxBuffer: 16 * 1024 * 1024,
-      },
-    );
+    // Async spawn keeps this process's loopback static HTTP server responsive.
+    const outcome = await new Promise<{
+      status: number | null;
+      signal: NodeJS.Signals | null;
+      stdout: string;
+      stderr: string;
+    }>((resolveProc) => {
+      const child = spawn(
+        auxBinary,
+        ["render", url, pngPath, "--width", "1280", "--height", "800", "--report", reportPath],
+        { stdio: ["ignore", "pipe", "pipe"] },
+      );
+      let stdout = "";
+      let stderr = "";
+      let timedOut = false;
+      child.stdout.on("data", (chunk: Buffer) => {
+        if (stdout.length < 1_048_576) stdout += chunk.toString("utf8");
+      });
+      child.stderr.on("data", (chunk: Buffer) => {
+        if (stderr.length < 1_048_576) stderr += chunk.toString("utf8");
+      });
+      const timer = setTimeout(() => {
+        timedOut = true;
+        child.kill("SIGTERM");
+      }, timeoutMs);
+      child.once("error", (err) => {
+        clearTimeout(timer);
+        resolveProc({ status: 1, signal: null, stdout, stderr: err.message });
+      });
+      child.once("close", (status, signal) => {
+        clearTimeout(timer);
+        resolveProc({
+          status,
+          signal: timedOut ? "SIGTERM" : signal,
+          stdout,
+          stderr: timedOut && stderr.trim().length === 0 ? `timed out after ${timeoutMs}ms` : stderr,
+        });
+      });
+    });
     const elapsedMs = Date.now() - started;
     let reportText: string | null = null;
     try {
@@ -514,10 +596,10 @@ export function runAuxSuite(
     }
     return formatAuxResult(
       pin.name,
-      proc.status,
-      proc.signal,
-      proc.stdout ?? "",
-      proc.stderr ?? "",
+      outcome.status,
+      outcome.signal,
+      outcome.stdout,
+      outcome.stderr,
       elapsedMs,
       reportText,
     );

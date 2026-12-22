@@ -139,7 +139,7 @@ function parseArgs(argv: string[]): CliOptions {
 }
 
 function defaultTimeoutFor(suite: BenchPin["name"]): number {
-  return suite === "jetstream" ? 600_000 : 300_000;
+  return suite === "speedometer" ? 300_000 : 600_000;
 }
 
 function sha256File(path: string): string {
@@ -247,7 +247,7 @@ async function runSuite(
       if (!opts.auxBin || !existsSync(opts.auxBin)) {
         throw new Error(`--aux-bin missing or not found: ${String(opts.auxBin)}`);
       }
-      auxResult = runAuxSuite(opts.auxBin, pin, url, timeoutMs);
+      auxResult = await runAuxSuite(opts.auxBin, pin, url, timeoutMs);
     }
   } finally {
     await server.close();
@@ -379,7 +379,7 @@ async function main(): Promise<void> {
       },
       processModel: opts.mode === "aa" || opts.mode === "chrome" ? "multi-process-chrome" : "ae-shell-headless",
       tolerance: { aaHalfWidth: opts.aaTolerance },
-      timeoutMs: opts.timeoutMs ?? (opts.suite === "jetstream" ? 600_000 : 300_000),
+      timeoutMs: opts.timeoutMs ?? (opts.suite === "speedometer" ? 300_000 : 600_000),
       reference: chrome
         ? {
             name: "chrome-for-testing",

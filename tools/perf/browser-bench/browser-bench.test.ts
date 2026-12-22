@@ -174,6 +174,30 @@ test("formatAuxResult captures exact first error without fabricating a score", (
   assert.equal(withReportError.score, null);
   assert.equal(withReportError.firstError, "ReferenceError: JetStream is not defined");
 
+  const withScriptError = formatAuxResult(
+    "speedometer",
+    0,
+    null,
+    "",
+    "",
+    250,
+    JSON.stringify({ errors: [], script_error_messages: ["SyntaxError: Unexpected token"], console_messages: [] }),
+  );
+  assert.equal(withScriptError.ok, false);
+  assert.equal(withScriptError.firstError, "SyntaxError: Unexpected token");
+
+  const withConsoleError = formatAuxResult(
+    "jetstream",
+    0,
+    null,
+    "",
+    "",
+    250,
+    JSON.stringify({ errors: [], script_error_messages: [], console_messages: ["Warn: non-standard", "Error: Error: Fetch failed"] }),
+  );
+  assert.equal(withConsoleError.ok, false);
+  assert.equal(withConsoleError.firstError, "Error: Error: Fetch failed");
+
   const noDriver = formatAuxResult("motionmark", 0, null, "", "", 300, JSON.stringify({ errors: [] }));
   assert.equal(noDriver.ok, false);
   assert.equal(noDriver.score, null);

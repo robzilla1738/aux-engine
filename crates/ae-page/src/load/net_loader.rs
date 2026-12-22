@@ -36,10 +36,10 @@ use ae_paint::UrlResolver;
 use ae_runtime::dom::stylesheets::{LinkRequest, StylesheetLoader};
 use ae_url::Url;
 
-use crate::fetch_pool::{
+use super::fetch_pool::{
     Fetched, Job, MAX_MODULE_DEPTH, MAX_WAVE_MODULES, Wave, module_imports, run_wave,
 };
-use crate::page_loader::{PageLoader, ResourceFailure, ResourceFailureReason};
+use super::page_loader::{PageLoader, ResourceFailure, ResourceFailureReason};
 
 /// A document fetched for [`crate::render::render_url`] or a headed navigation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1164,7 +1164,7 @@ impl PageLoader for NetLoader {
         self.shared_cache.as_ref()?.get_decoded_image(key)
     }
 
-    fn read_subdocument(&self, href: &str) -> Option<crate::page_loader::SubdocumentLoad> {
+    fn read_subdocument(&self, href: &str) -> Option<super::page_loader::SubdocumentLoad> {
         let resolved = match resolve_reference(&self.base, href) {
             Ok(url) => url,
             Err(failure) => {
@@ -1195,7 +1195,7 @@ impl PageLoader for NetLoader {
                 return None;
             }
         };
-        Some(crate::page_loader::SubdocumentLoad {
+        Some(super::page_loader::SubdocumentLoad {
             html: fetched.html,
             document_dir: None,
             document_url: Some(fetched.final_url),

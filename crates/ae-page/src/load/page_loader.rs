@@ -2,7 +2,7 @@
 //!
 //! [`FilePageLoader`] is the offline root [`ae_runtime::dom::stylesheets::FileLoader`]
 //! already used for `<link>`, classic scripts, images, and `@font-face`.
-//! [`crate::net_loader::NetLoader`] is the HTTP sibling: the same operations,
+//! [`super::net_loader::NetLoader`] is the HTTP sibling: the same operations,
 //! with references resolved against the document URL.
 
 use std::collections::HashMap;

@@ -1,4 +1,4 @@
-//! Bounded worker pool that fills [`crate::net_loader::NetLoader`]'s cache.
+//! Bounded worker pool that fills [`super::net_loader::NetLoader`]'s cache.
 //!
 //! Workers share one queue and pull the next job as soon as their fetch ends, so
 //! a slow resource never stalls the jobs behind it. A job may be an ES module: its
@@ -18,12 +18,12 @@ use ae_net::client::HttpClient;
 use ae_net::partition::NetworkPartitionKey;
 use ae_url::Url;
 
-use crate::net_loader::{
+use super::net_loader::{
     NetworkPolicy, ReadyBody, SharedSubresourceCache, Slot, fetch_body, module_source, new_client,
     resolve_reference,
 };
-use crate::page_loader::{ResourceFailure, ResourceFailureReason};
-use crate::progressive::extract_static_module_specifiers;
+use super::page_loader::{ResourceFailure, ResourceFailureReason};
+use super::progressive::extract_static_module_specifiers;
 
 /// Most modules one wave follows. A module past it is fetched when the page asks
 /// for it, which starts a wave of its own.

@@ -40,12 +40,12 @@ use ae_net::mime::MimeType;
 use ae_net::partition::NetworkPartitionKey;
 use ae_url::Url;
 
-use crate::net_loader::{
+use super::net_loader::{
     FetchedDocument, NetworkPolicy, SharedSubresourceCache, decode_subresource, fetch_body,
     fetch_document_navigation, fetch_document_post_navigation, parse_http_url, resolve_reference,
     script_mime, session_for,
 };
-use crate::page_loader::{ResourceFailure, ResourceFailureReason};
+use super::page_loader::{ResourceFailure, ResourceFailureReason};
 
 const MAX_CRITICAL_STYLESHEETS: usize = 32;
 const MAX_IMPORT_DEPTH: usize = 4;
@@ -866,7 +866,7 @@ fn fetch_one_noncritical(
     match fetch_body(client, partition, &item.url, &item.url, budget) {
         Ok(ready) => {
             if item.kind == ProgressiveResourceKind::Image
-                && let Some((width, height, rgba)) = crate::render::decode_image_bytes(&ready.body)
+                && let Some((width, height, rgba)) = super::decode_image_bytes(&ready.body)
                 && let Ok(img) = ae_raster::scene::Image::new(width, height, rgba)
             {
                 cache.insert_decoded_image(item.url.clone(), Arc::new(img));
@@ -1279,7 +1279,7 @@ fn fetch_critical_resources(
                             if seen_scripts.len() >= MAX_CRITICAL_SCRIPTS {
                                 break;
                             }
-                            if crate::fetch_pool::names_a_url(&spec)
+                            if super::fetch_pool::names_a_url(&spec)
                                 && let Ok(resolved) = resolve_reference(&result.base, &spec)
                                 && !resolved.starts_with("data:")
                                 && seen_scripts.insert(resolved.clone())

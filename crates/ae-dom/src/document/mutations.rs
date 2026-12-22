@@ -1,6 +1,9 @@
+use crate::attrs::{AttrEntry, AttrList};
+use std::sync::Arc;
+
 use super::{
-    ActiveCssAnimation, ActiveDisplayTransition, AnimationBounds, Attr, Document, DomError,
-    DomNodeCell, ElementTransitions, GcConfig, GcHeap, HashSet, Namespace, NodeKind, NodeSlot,
+    ActiveCssAnimation, ActiveDisplayTransition, AnimationBounds, Document, DomError, DomNodeCell,
+    ElementTransitions, GcConfig, GcHeap, HashSet, Namespace, NodeKind, NodeSlot,
     PendingAnimationEvent, PendingTransitionEnd, PendingTransitionLifecycle, QualifiedNameContext,
     Root, ShadowOptions, ShadowRootMode, TransitionMutationGuard, XML_NAMESPACE, XMLNS_NAMESPACE,
     ascii_lowercase, is_geometry_invariant_transition_property, valid_attribute_local_name,
@@ -735,6 +738,7 @@ impl Document {
     fn finish_node(&mut self, slot: NodeSlot, kind: NodeKind) -> Result<(), DomError> {
         let index = slot.index();
         self.columns.grow(index)?;
+        self.indexes.grow(index);
         self.grow_side_tables(index)?;
         let root = self.heap.mutate(|mut scope| {
             let cell = GcHeap::alloc_dom_node(&mut scope, slot, ())?;
@@ -1068,11 +1072,19 @@ impl Document {
             }
             self.columns.last_child[parent_index] = Some(node);
         }
+        if self.indexes.is_in_doc_tree(parent_index)
+            && self.columns.kind[node_index] != NodeKind::ShadowRoot
+        {
+            self.index_subtree_added(node);
+        }
         Ok(())
     }
 
     fn unlink(&mut self, node: NodeSlot) -> Result<(), DomError> {
         let index = self.must(node)?;
+        if self.indexes.is_in_doc_tree(index) {
+            self.index_subtree_removed(node);
+        }
         let parent = self.columns.parent[index].take();
         let previous = self.columns.previous[index].take();
         let next = self.columns.next[index].take();
@@ -1152,13 +1164,124 @@ impl Document {
         Ok(stored)
     }
 
+    fn index_subtree_added(&mut self, root: NodeSlot) {
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            let Ok(index) = self.must(node) else {
+                continue;
+            };
+            if self.columns.kind[index] == NodeKind::ShadowRoot
+                || self.indexes.is_in_doc_tree(index)
+            {
+                continue;
+            }
+            self.indexes.set_in_doc_tree(index, true);
+            if self.columns.kind[index] == NodeKind::Element {
+                if let Some(tag_lower) = &self.columns.local_name_lower_atom[index] {
+                    self.indexes.insert_tag(tag_lower, node);
+                }
+                if let Some(list) = &self.columns.attrs[index] {
+                    if let Some(id) = &list.id {
+                        self.indexes.insert_id(id, node);
+                    }
+                    for class in list.classes.iter() {
+                        self.indexes.insert_class(class, node);
+                    }
+                }
+            }
+            let mut child = self.columns.first_child[index];
+            while let Some(next_child) = child {
+                stack.push(next_child);
+                child = self
+                    .must(next_child)
+                    .ok()
+                    .and_then(|ci| self.columns.next[ci]);
+            }
+        }
+    }
+
+    fn index_subtree_removed(&mut self, root: NodeSlot) {
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            let Ok(index) = self.must(node) else {
+                continue;
+            };
+            if !self.indexes.is_in_doc_tree(index) {
+                continue;
+            }
+            self.indexes.set_in_doc_tree(index, false);
+            if self.columns.kind[index] == NodeKind::Element {
+                if let Some(tag_lower) = &self.columns.local_name_lower_atom[index] {
+                    self.indexes.remove_tag(tag_lower, node);
+                }
+                if let Some(list) = &self.columns.attrs[index] {
+                    if let Some(id) = &list.id {
+                        self.indexes.remove_id(id, node);
+                    }
+                    for class in list.classes.iter() {
+                        self.indexes.remove_class(class, node);
+                    }
+                }
+            }
+            let mut child = self.columns.first_child[index];
+            while let Some(next_child) = child {
+                stack.push(next_child);
+                child = self
+                    .must(next_child)
+                    .ok()
+                    .and_then(|ci| self.columns.next[ci]);
+            }
+        }
+    }
+
+    pub(super) fn replace_element_attrs(
+        &mut self,
+        element: NodeSlot,
+        index: usize,
+        entries: Vec<AttrEntry>,
+    ) {
+        let old = self.columns.attrs[index].take();
+        let new = self.attr_store.intern(&mut self.atoms, entries);
+        if self.indexes.is_in_doc_tree(index) {
+            let old_id = old.as_deref().and_then(|list| list.id.as_ref());
+            let new_id = new.as_deref().and_then(|list| list.id.as_ref());
+            if old_id != new_id {
+                if let Some(prev) = old_id {
+                    self.indexes.remove_id(prev, element);
+                }
+                if let Some(next) = new_id {
+                    self.indexes.insert_id(next, element);
+                }
+            }
+            let old_classes = old.as_deref().map(|list| list.classes.as_ref());
+            let new_classes = new.as_deref().map(|list| list.classes.as_ref());
+            if old_classes != new_classes {
+                if let Some(prev) = old_classes {
+                    for class in prev {
+                        self.indexes.remove_class(class, element);
+                    }
+                }
+                if let Some(next) = new_classes {
+                    for class in next {
+                        self.indexes.insert_class(class, element);
+                    }
+                }
+            }
+        }
+        self.columns.attrs[index] = new;
+    }
+
+    pub(super) fn node_slot_at(&self, index: usize) -> Option<NodeSlot> {
+        let generation = *self.columns.generation.get(index)?;
+        Some(NodeSlot::new(u32::try_from(index).ok()?, generation))
+    }
+
     pub(crate) fn attribute_at(&self, index: usize, name: &str) -> Option<&str> {
-        let (start, end) = self.attribute_span(index).ok()?;
-        self.attrs
-            .get(start..end)?
-            .iter()
-            .find(|attr| attr.name == name)
-            .map(|attr| attr.value.as_str())
+        self.columns
+            .attrs
+            .get(index)?
+            .as_deref()?
+            .value_by_qualified_name(&self.atoms, name)
     }
 
     /// Attribute value by `(namespace, local name)` identity.
@@ -1168,24 +1291,19 @@ impl Document {
         namespace: Option<&str>,
         local_name: &str,
     ) -> Option<&str> {
-        let (start, end) = self.attribute_span(index).ok()?;
-        self.attrs
-            .get(start..end)?
-            .iter()
-            .find(|attr| attr.namespace.as_deref() == namespace && attr.local_name == local_name)
-            .map(|attr| attr.value.as_str())
+        self.columns
+            .attrs
+            .get(index)?
+            .as_deref()?
+            .value_by_ns_local(&self.atoms, namespace, local_name)
     }
 
-    pub(super) fn attribute_span(&self, index: usize) -> Result<(usize, usize), DomError> {
-        let start =
-            usize::try_from(self.columns.attr_start[index]).map_err(|_| DomError::Capacity)?;
-        let count =
-            usize::try_from(self.columns.attr_count[index]).map_err(|_| DomError::Capacity)?;
-        let end = start.checked_add(count).ok_or(DomError::Capacity)?;
-        if end > self.attrs.len() {
-            return Err(DomError::InvalidNode);
-        }
-        Ok((start, end))
+    pub(crate) fn attribute_local_at(&self, index: usize, local_name: &str) -> Option<&str> {
+        self.columns
+            .attrs
+            .get(index)?
+            .as_deref()?
+            .value_by_local_name(&self.atoms, local_name)
     }
 
     pub(super) fn write_attribute(
@@ -1197,26 +1315,49 @@ impl Document {
         self.write_attribute_ns(index, None, None, name, value)
     }
 
-    /// Absolute attribute-list position and local name of the first attribute
-    /// whose qualified name is `name`.
+    /// Position, current value, and local name of the first attribute whose
+    /// qualified name is `name`.
     pub(super) fn locate_attribute_by_qualified_name(
         &self,
         index: usize,
         name: &str,
-    ) -> Result<Option<(usize, String)>, DomError> {
-        let (start, end) = self.attribute_span(index)?;
-        Ok(self
-            .attrs
-            .get(start..end)
-            .ok_or(DomError::InvalidNode)?
+    ) -> Option<(usize, String, String)> {
+        let list = self.columns.attrs.get(index)?.as_deref()?;
+        list.entries
             .iter()
-            .position(|attr| attr.name == name)
+            .position(|attr| attr.name.eq_str(&self.atoms, name))
             .map(|offset| {
+                let entry = &list.entries[offset];
                 (
-                    start + offset,
-                    self.attrs[start + offset].local_name.clone(),
+                    offset,
+                    entry.value.to_string(),
+                    entry.local_name.as_str(&self.atoms).to_owned(),
                 )
-            }))
+            })
+    }
+
+    pub(super) fn update_attribute_at_offset(
+        &mut self,
+        element: NodeSlot,
+        index: usize,
+        offset: usize,
+        value: &str,
+    ) {
+        let Some(existing) = self.columns.attrs[index].as_deref() else {
+            return;
+        };
+        if existing
+            .entries
+            .get(offset)
+            .is_some_and(|entry| entry.value.as_ref() == value)
+        {
+            return;
+        }
+        let mut entries = existing.entries.as_ref().to_vec();
+        if let Some(entry) = entries.get_mut(offset) {
+            entry.value = Arc::from(value);
+        }
+        self.replace_element_attrs(element, index, entries);
     }
 
     /// Writes one attribute by `(namespace, local name)` identity.
@@ -1226,54 +1367,68 @@ impl Document {
     pub(super) fn write_attribute_ns(
         &mut self,
         index: usize,
-        namespace: Option<String>,
-        prefix: Option<String>,
+        namespace: Option<&str>,
+        prefix: Option<&str>,
         local_name: &str,
         value: &str,
     ) -> Result<(), DomError> {
-        let (start, end) = self.attribute_span(index)?;
-        if let Some(existing) = self.attrs.get_mut(start..end).and_then(|span| {
-            span.iter_mut()
-                .find(|attr| attr.namespace == namespace && attr.local_name == local_name)
+        let element = self.node_slot_at(index).ok_or(DomError::InvalidNode)?;
+        let mut entries = self.columns.attrs[index]
+            .as_deref()
+            .map(|list| list.entries.as_ref().to_vec())
+            .unwrap_or_default();
+        if let Some(existing) = entries.iter_mut().find(|attr| {
+            attr.namespace.as_ref().map(|ns| ns.as_str(&self.atoms)) == namespace
+                && attr.local_name.eq_str(&self.atoms, local_name)
         }) {
-            value.clone_into(&mut existing.value);
-            return Ok(());
-        }
-        let attribute = Attr::new(namespace, prefix, local_name.to_owned(), value.to_owned());
-        let count = end - start;
-        if count == 0 || end == self.attrs.len() {
-            if count == 0 {
-                self.columns.attr_start[index] =
-                    u32::try_from(self.attrs.len()).map_err(|_| DomError::Capacity)?;
+            if existing.value.as_ref() == value {
+                return Ok(());
             }
-            self.attrs.push(attribute);
-            self.columns.attr_count[index] = self.columns.attr_count[index]
-                .checked_add(1)
-                .ok_or(DomError::Capacity)?;
+            existing.value = Arc::from(value);
+            self.replace_element_attrs(element, index, entries);
             return Ok(());
         }
-        let mut relocated = self.attrs[start..end].to_vec();
-        relocated.push(attribute);
-        self.store_span(index, relocated)
+        let entry = AttrEntry::new(&mut self.atoms, namespace, prefix, local_name, value);
+        entries.push(entry);
+        self.replace_element_attrs(element, index, entries);
+        Ok(())
     }
 
-    /// Copies the attribute span of one element onto another without records.
+    /// Copies the attribute list of one element onto another without records.
+    /// Shares the immutable [`Arc<AttrList>`] directly when `to` has no attributes.
     pub(super) fn copy_attributes(&mut self, from: usize, to: usize) -> Result<(), DomError> {
-        let (start, end) = self.attribute_span(from)?;
-        let span = self
-            .attrs
-            .get(start..end)
-            .ok_or(DomError::InvalidNode)?
-            .to_vec();
-        for attr in span {
-            self.write_attribute_ns(
-                to,
-                attr.namespace,
-                attr.prefix,
-                &attr.local_name,
-                &attr.value,
-            )?;
+        let Some(src) = self.columns.attrs[from].clone() else {
+            return Ok(());
+        };
+        if self.columns.attrs[to].is_none() {
+            let element = self.node_slot_at(to).ok_or(DomError::InvalidNode)?;
+            if self.indexes.is_in_doc_tree(to) {
+                if let Some(id) = &src.id {
+                    self.indexes.insert_id(id, element);
+                }
+                for class in src.classes.iter() {
+                    self.indexes.insert_class(class, element);
+                }
+            }
+            self.columns.attrs[to] = Some(src);
+            return Ok(());
         }
+        let element = self.node_slot_at(to).ok_or(DomError::InvalidNode)?;
+        let mut entries = self.columns.attrs[to]
+            .as_deref()
+            .map(|list| list.entries.as_ref().to_vec())
+            .unwrap_or_default();
+        for attr in src.entries.iter() {
+            if let Some(existing) = entries
+                .iter_mut()
+                .find(|cur| cur.namespace == attr.namespace && cur.local_name == attr.local_name)
+            {
+                existing.value = Arc::clone(&attr.value);
+            } else {
+                entries.push(attr.clone());
+            }
+        }
+        self.replace_element_attrs(element, to, entries);
         Ok(())
     }
 
@@ -1282,7 +1437,7 @@ impl Document {
         index: usize,
         name: &str,
     ) -> Result<Option<String>, DomError> {
-        self.take_attribute_where(index, |attr| attr.name == name)
+        self.take_attribute_where(index, |atoms, attr| attr.name.eq_str(atoms, name))
     }
 
     pub(super) fn take_attribute_ns(
@@ -1291,39 +1446,44 @@ impl Document {
         namespace: Option<&str>,
         local_name: &str,
     ) -> Result<Option<String>, DomError> {
-        self.take_attribute_where(index, |attr| {
-            attr.namespace.as_deref() == namespace && attr.local_name == local_name
+        self.take_attribute_where(index, |atoms, attr| {
+            attr.namespace.as_ref().map(|ns| ns.as_str(atoms)) == namespace
+                && attr.local_name.eq_str(atoms, local_name)
         })
     }
 
     fn take_attribute_where(
         &mut self,
         index: usize,
-        matches: impl Fn(&Attr) -> bool,
+        matches: impl Fn(&crate::storage::AtomInterner, &AttrEntry) -> bool,
     ) -> Result<Option<String>, DomError> {
-        let (start, end) = self.attribute_span(index)?;
-        let span = self.attrs[start..end].to_vec();
-        let Some(position) = span.iter().position(matches) else {
+        let Some(existing) = self.columns.attrs[index].as_deref() else {
             return Ok(None);
         };
-        let old = span[position].value.clone();
-        let kept = span
-            .into_iter()
+        let Some(position) = existing
+            .entries
+            .iter()
+            .position(|attr| matches(&self.atoms, attr))
+        else {
+            return Ok(None);
+        };
+        let old = existing.entries[position].value.to_string();
+        let kept: Vec<AttrEntry> = existing
+            .entries
+            .iter()
             .enumerate()
             .filter(|(offset, _)| *offset != position)
-            .map(|(_, attr)| attr)
+            .map(|(_, attr)| attr.clone())
             .collect();
-        self.store_span(index, kept)?;
+        let element = self.node_slot_at(index).ok_or(DomError::InvalidNode)?;
+        self.replace_element_attrs(element, index, kept);
         Ok(Some(old))
     }
 
-    fn store_span(&mut self, index: usize, span: Vec<Attr>) -> Result<(), DomError> {
-        let new_count = u32::try_from(span.len()).map_err(|_| DomError::Capacity)?;
-        let new_start = u32::try_from(self.attrs.len()).map_err(|_| DomError::Capacity)?;
-        self.attrs.extend(span);
-        self.columns.attr_start[index] = new_start;
-        self.columns.attr_count[index] = new_count;
-        Ok(())
+    #[allow(dead_code)]
+    fn _assert_attr_list_send_sync() {
+        fn check<T: Send + Sync>() {}
+        check::<AttrList>();
     }
 
     pub(super) fn definition_disables_shadow(&self, name: &str) -> Result<bool, DomError> {

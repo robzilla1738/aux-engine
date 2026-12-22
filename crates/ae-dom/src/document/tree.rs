@@ -1,5 +1,9 @@
+use crate::attrs::AttrEntry;
+use crate::storage::{Atom, AtomInterner, DomIndexes, SlotBucket};
+use std::cmp::Ordering;
+
 use super::{
-    Arc, Attr, AttributeValue, Columns, CustomElementState, Document, DocumentTypeData, DomError,
+    Arc, AttributeValue, Columns, CustomElementState, Document, DocumentTypeData, DomError,
     GcConfig, GcHeap, HashSet, Mutex, Namespace, NodeKind, NodeSlot, QualifiedNameContext,
     ReactionJob, ShadowData, ShadowOptions, ShadowRootMode, SlotAllocator, ascii_lowercase,
     embedder_cage, normalize_namespace, valid_custom_element_name, valid_element_local_name,
@@ -100,7 +104,9 @@ impl Document {
             content_type: "text/html".to_owned(),
             url: None,
             columns: Columns::new(),
-            attrs: Vec::new(),
+            atoms: AtomInterner::new(),
+            attr_store: crate::attrs::AttrStore::new(),
+            indexes: DomIndexes::new(),
             definitions: Vec::new(),
             definitions_by_name: std::collections::HashMap::new(),
             reactions: std::collections::VecDeque::new(),
@@ -146,6 +152,8 @@ impl Document {
             wrappers: Vec::new(),
         };
         let root = document.create_node(NodeKind::Document)?;
+        let root_index = document.must(root)?;
+        document.indexes.set_in_doc_tree(root_index, true);
         document.root_node = root;
         Ok(document)
     }
@@ -359,6 +367,9 @@ impl Document {
         self.columns.namespace_uri[index] = namespace_uri;
         self.columns.prefix[index] = prefix;
         self.columns.local_name[index] = Some(local.to_owned());
+        self.columns.local_name_atom[index] = Some(self.atoms.intern_or_text(local));
+        let lower = local.to_ascii_lowercase();
+        self.columns.local_name_lower_atom[index] = Some(self.atoms.intern_or_text(&lower));
         if valid_custom_element_name(local) {
             self.columns.ce_state[index] = CustomElementState::Undefined;
             if self.definitions_by_name.contains_key(local) {
@@ -931,24 +942,201 @@ impl Document {
     ///
     /// Spec: WHATWG DOM §4.5 `getElementById`. Only the document's light
     /// descendants are searched; shadow trees are separate trees and are not
-    /// entered.
+    /// entered. Backed by the live document ID index (`O(1)` when unique).
     ///
     /// # Errors
     /// Returns [`DomError::InvalidNode`] when a traversed slot is stale.
     pub fn get_element_by_id(&self, id: &str) -> Result<Option<NodeSlot>, DomError> {
-        let mut pending = vec![self.root_node];
-        while let Some(node) = pending.pop() {
-            let index = self.must(node)?;
-            if self.columns.kind[index] == NodeKind::Element
-                && self.attribute_at(index, "id") == Some(id)
-            {
-                return Ok(Some(node));
-            }
-            let mut children = self.children(node);
-            children.reverse();
-            pending.extend(children);
+        let Some(bucket) = self.indexes.id_bucket(&self.atoms, id) else {
+            return Ok(None);
+        };
+        if let Some(single) = bucket.single() {
+            return Ok(Some(single));
         }
-        Ok(None)
+        let mut best: Option<NodeSlot> = None;
+        bucket.for_each(|candidate| {
+            best = match best {
+                None => Some(candidate),
+                Some(current) if self.compare_tree_order(candidate, current) == Ordering::Less => {
+                    Some(candidate)
+                }
+                Some(current) => Some(current),
+            };
+        });
+        Ok(best)
+    }
+
+    /// Live light-document-tree candidate bucket for `id` (non-empty only).
+    #[must_use]
+    pub fn id_candidates(&self, id: &str) -> Option<&SlotBucket> {
+        self.indexes.id_bucket(&self.atoms, id)
+    }
+
+    /// Live light-document-tree candidate bucket for a single `class` token.
+    #[must_use]
+    pub fn class_candidates(&self, class: &str) -> Option<&SlotBucket> {
+        self.indexes.class_bucket(&self.atoms, class)
+    }
+
+    /// Live light-document-tree candidate bucket for an ASCII-lowercased tag name.
+    #[must_use]
+    pub fn tag_candidates(&self, tag_lower: &str) -> Option<&SlotBucket> {
+        self.indexes.tag_bucket(&self.atoms, tag_lower)
+    }
+
+    /// Whether `node` is currently connected under [`Self::root`] in the light DOM tree.
+    #[must_use]
+    pub fn is_in_document_tree(&self, node: NodeSlot) -> bool {
+        self.must(node)
+            .is_ok_and(|index| self.indexes.is_in_doc_tree(index))
+    }
+
+    /// Interned local-name atom for an element, if interned.
+    ///
+    /// # Errors
+    /// Returns [`DomError::TypeMismatch`] when `element` is not an element.
+    pub fn element_local_name_atom(&self, element: NodeSlot) -> Result<Option<Atom>, DomError> {
+        let index = self.require_element(element)?;
+        Ok(match self.columns.local_name_atom.get(index) {
+            Some(Some(crate::storage::InternedStr::Atom(atom))) => Some(*atom),
+            _ => None,
+        })
+    }
+
+    /// Cached non-empty `id` attribute slice for `element`.
+    ///
+    /// # Errors
+    /// Returns [`DomError::TypeMismatch`] when `element` is not an element.
+    pub fn element_id(&self, element: NodeSlot) -> Result<Option<&str>, DomError> {
+        let index = self.require_element(element)?;
+        Ok(self
+            .columns
+            .attrs
+            .get(index)
+            .and_then(Option::as_deref)
+            .and_then(|list| list.id.as_ref())
+            .map(|id| id.as_str(&self.atoms)))
+    }
+
+    /// Zero-allocation class token check against pre-split interned class atoms.
+    ///
+    /// # Errors
+    /// Returns [`DomError::TypeMismatch`] when `element` is not an element.
+    pub fn has_class_token(
+        &self,
+        element: NodeSlot,
+        token: &str,
+        fold_case: bool,
+    ) -> Result<bool, DomError> {
+        let index = self.require_element(element)?;
+        Ok(self
+            .columns
+            .attrs
+            .get(index)
+            .and_then(Option::as_deref)
+            .is_some_and(|list| list.has_class_token(&self.atoms, token, fold_case)))
+    }
+
+    /// Precomputed `#id` and `.class` Bloom bits for `element`.
+    #[must_use]
+    pub fn element_attr_bloom_bits(&self, element: NodeSlot) -> u128 {
+        self.must(element)
+            .ok()
+            .and_then(|index| self.columns.attrs.get(index)?.as_deref())
+            .map_or(0, |list| list.bloom_bits)
+    }
+
+    /// First attribute value matching `local_name` in any namespace.
+    ///
+    /// # Errors
+    /// Returns [`DomError::TypeMismatch`] when `element` is not an element.
+    pub fn attribute_by_local_name(
+        &self,
+        element: NodeSlot,
+        local_name: &str,
+    ) -> Result<Option<&str>, DomError> {
+        let index = self.require_element(element)?;
+        Ok(self.attribute_local_at(index, local_name))
+    }
+
+    /// Whether `node` is a strict descendant of `ancestor` in light-DOM tree order.
+    #[must_use]
+    pub fn is_descendant_of(&self, node: NodeSlot, ancestor: NodeSlot) -> bool {
+        let limit = self.columns.kind.len().saturating_add(1);
+        let mut cursor = self
+            .must(node)
+            .ok()
+            .and_then(|idx| self.columns.parent[idx]);
+        for _ in 0..limit {
+            let Some(current) = cursor else {
+                return false;
+            };
+            if current == ancestor {
+                return true;
+            }
+            cursor = self
+                .must(current)
+                .ok()
+                .and_then(|idx| self.columns.parent[idx]);
+        }
+        false
+    }
+
+    /// Compares two nodes in the same light tree by preorder tree order.
+    #[must_use]
+    pub fn compare_tree_order(&self, a: NodeSlot, b: NodeSlot) -> Ordering {
+        if a == b {
+            return Ordering::Equal;
+        }
+        let path_a = self.ancestor_chain_to_root(a);
+        let path_b = self.ancestor_chain_to_root(b);
+        let min_len = path_a.len().min(path_b.len());
+        let mut common = 0usize;
+        while common < min_len
+            && path_a[path_a.len() - 1 - common] == path_b[path_b.len() - 1 - common]
+        {
+            common += 1;
+        }
+        if common == path_a.len() {
+            return Ordering::Less;
+        }
+        if common == path_b.len() {
+            return Ordering::Greater;
+        }
+        let child_a = path_a[path_a.len() - 1 - common];
+        let child_b = path_b[path_b.len() - 1 - common];
+        let mut cursor = self
+            .must(child_a)
+            .ok()
+            .and_then(|idx| self.columns.next[idx]);
+        let limit = self.columns.kind.len().saturating_add(1);
+        for _ in 0..limit {
+            let Some(sib) = cursor else {
+                break;
+            };
+            if sib == child_b {
+                return Ordering::Less;
+            }
+            cursor = self.must(sib).ok().and_then(|idx| self.columns.next[idx]);
+        }
+        Ordering::Greater
+    }
+
+    fn ancestor_chain_to_root(&self, mut node: NodeSlot) -> Vec<NodeSlot> {
+        let mut chain = Vec::with_capacity(8);
+        let limit = self.columns.kind.len().saturating_add(1);
+        for _ in 0..limit {
+            chain.push(node);
+            let Some(parent) = self
+                .must(node)
+                .ok()
+                .and_then(|idx| self.columns.parent[idx])
+            else {
+                break;
+            };
+            node = parent;
+        }
+        chain
     }
 
     /// A node's length: UTF-16 code units in character data, or the child count.
@@ -1200,6 +1388,10 @@ impl Document {
                 self.columns.namespace_uri[clone_index] = namespace_uri;
                 self.columns.prefix[clone_index] = prefix;
                 self.columns.local_name[clone_index] = Some(name.clone());
+                let name_atom = self.columns.local_name_atom[index].clone();
+                let lower_atom = self.columns.local_name_lower_atom[index].clone();
+                self.columns.local_name_atom[clone_index] = name_atom;
+                self.columns.local_name_lower_atom[clone_index] = lower_atom;
                 self.columns.ce_state[clone_index] = self.columns.ce_state[index];
                 self.columns.ce_definition[clone_index] = self.columns.ce_definition[index];
                 self.copy_attributes(index, clone_index)?;
@@ -1442,16 +1634,15 @@ impl Document {
         // Spec: WHATWG DOM §4.9 — `setAttribute` matches an existing attribute
         // by qualified name even when that attribute is in a namespace, and
         // changes only its value.
-        let located = self.locate_attribute_by_qualified_name(index, &stored)?;
+        let located = self.locate_attribute_by_qualified_name(index, &stored);
         let (old, local_name) = match &located {
-            Some((position, local_name)) => (
-                Some(self.attrs[*position].value.clone()),
-                local_name.clone(),
-            ),
+            Some((_, prev, local_name)) => (Some(prev.clone()), local_name.clone()),
             None => (None, stored),
         };
         match located {
-            Some((position, _)) => value.clone_into(&mut self.attrs[position].value),
+            Some((position, _, _)) => {
+                self.update_attribute_at_offset(element, index, position, value);
+            }
             None => self.write_attribute(index, &local_name, value)?,
         }
         // Spec: WHATWG DOM §4.9 "set an attribute value" always changes the
@@ -1500,8 +1691,8 @@ impl Document {
             .map(str::to_owned);
         self.write_attribute_ns(
             index,
-            namespace.clone(),
-            attribute.prefix,
+            namespace.as_deref(),
+            attribute.prefix.as_deref(),
             &attribute.local_name,
             value,
         )?;
@@ -1871,7 +2062,12 @@ impl Document {
     ) -> Result<AttributeValue, DomError> {
         let (namespace, prefix, local_name) =
             validate_qualified_name(uri, qualified_name, QualifiedNameContext::Attribute)?;
-        Ok(Attr::new(namespace, prefix, local_name, value.to_owned()).snapshot())
+        Ok(AttributeValue::from_parts(
+            namespace,
+            prefix,
+            local_name,
+            value.to_owned(),
+        ))
     }
 
     /// Validates a non-namespaced attribute without attaching it.
@@ -1892,7 +2088,12 @@ impl Document {
         if !crate::name::valid_attribute_local_name(name) {
             return Err(DomError::InvalidCharacter);
         }
-        Ok(Attr::new(None, None, name.to_owned(), value.to_owned()).snapshot())
+        Ok(AttributeValue::from_parts(
+            None,
+            None,
+            name.to_owned(),
+            value.to_owned(),
+        ))
     }
 
     /// Ordered attribute names for an element, as stored.
@@ -1928,13 +2129,13 @@ impl Document {
     /// Returns [`DomError::TypeMismatch`] when `element` is not an element.
     pub fn attribute_pairs_ns(&self, element: NodeSlot) -> Result<Vec<AttributeValue>, DomError> {
         let index = self.require_element(element)?;
-        let (start, end) = self.attribute_span(index)?;
-        Ok(self
-            .attrs
-            .get(start..end)
-            .ok_or(DomError::InvalidNode)?
+        let Some(list) = self.columns.attrs.get(index).and_then(Option::as_deref) else {
+            return Ok(Vec::new());
+        };
+        Ok(list
+            .entries
             .iter()
-            .map(Attr::snapshot)
+            .map(|attr: &AttrEntry| attr.snapshot(&self.atoms))
             .collect())
     }
 
@@ -1947,13 +2148,18 @@ impl Document {
         element: NodeSlot,
     ) -> Result<Vec<(String, String)>, DomError> {
         let index = self.require_element(element)?;
-        let (start, end) = self.attribute_span(index)?;
-        Ok(self
-            .attrs
-            .get(start..end)
-            .ok_or(DomError::InvalidNode)?
+        let Some(list) = self.columns.attrs.get(index).and_then(Option::as_deref) else {
+            return Ok(Vec::new());
+        };
+        Ok(list
+            .entries
             .iter()
-            .map(|attr| (attr.name.clone(), attr.value.clone()))
+            .map(|attr| {
+                (
+                    attr.name.as_str(&self.atoms).to_owned(),
+                    attr.value.to_string(),
+                )
+            })
             .collect())
     }
 
@@ -2008,8 +2214,8 @@ impl Document {
         let index = self.require_element(element)?;
         self.write_attribute_ns(
             index,
-            normalize_namespace(namespace).map(str::to_owned),
-            prefix.map(str::to_owned),
+            normalize_namespace(namespace),
+            prefix,
             local_name,
             value,
         )

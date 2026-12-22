@@ -119,10 +119,11 @@ evidence = [
 [[scope]]
 path = "crates/ae-codegen/tests"
 tier = 2
-max_unsafe_blocks = 1
-justification = "Differential assembler test harness invoking PublishedCode::call on test-constructed AAPCS64 machine code with validated buffer and callback contracts."
+max_unsafe_blocks = 2
+justification = "Differential assembler and CFG compiler test harnesses (`asm_diff.rs` and `cfg_diff.rs`) invoking PublishedCode::call on test-constructed AAPCS64 machine code with validated buffer and callback contracts."
 evidence = [
   { command = "cargo test -p ae-codegen --test asm_diff", receipt = "security/evidence/ae-codegen-asm-diff.log" },
+  { command = "cargo test -p ae-codegen --test cfg_diff", receipt = "security/evidence/ae-codegen-cfg-diff.log" },
 ]
 
 [[scope]]

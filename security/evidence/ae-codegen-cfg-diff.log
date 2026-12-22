@@ -1,0 +1,13 @@
+Compiling ae-codegen v0.1.0 (/Volumes/1TB/aux-engine/crates/ae-codegen)
+    Finished `test` profile [unoptimized] target(s) in 6.78s
+     Running tests/cfg_diff.rs (/Volumes/1TB/aux-swarm-targets/integrator-tmp/debug/deps/cfg_diff-9abbac1547792168)
+
+running 6 tests
+test cfg_invalid_ssa_is_rejected ... ok
+test cfg_split_range_pressure_fp_regs_calls_safepoints_and_deopt ... ok
+test cfg_trap_metadata_alias_call_and_fpr_pressure ... ok
+test cfg_loop_with_parallel_param_swap_cycle ... ok
+test cfg_edge_values_fp_cmp_fcvt_bitcast_and_mem_widths ... ok
+test cfg_randomized_differential_suite ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.21s

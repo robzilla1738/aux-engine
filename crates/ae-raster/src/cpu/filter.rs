@@ -395,6 +395,24 @@ fn copy_backdrop_region(
     Ok((buf, buf_width))
 }
 
+/// Applies a backdrop filter to the innermost open surface of a layer stack,
+/// reading the backdrop through every surface below it.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn rasterize_backdrop_in_stack(
+    stack: &mut [LayerSurface],
+    width: u32,
+    height: u32,
+    rect: Rect,
+    mask: Option<&crate::path::Path>,
+    filters: &[crate::scene::LayerFilter],
+    clip: Option<Rect>,
+) -> Result<(), RasterError> {
+    let (frame, under) = stack
+        .split_last_mut()
+        .ok_or_else(|| RasterError::Validation("raster framebuffer is missing".into()))?;
+    rasterize_backdrop_filter(frame, under, width, height, rect, mask, filters, clip)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn rasterize_backdrop_filter(
     framebuffer: &mut LayerSurface,

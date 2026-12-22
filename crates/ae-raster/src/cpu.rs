@@ -25,7 +25,7 @@ use crate::color::{ColorSpace, LinearColor, PremulLinearColor, srgb_decode, srgb
 use crate::geometry::{Rect, exact_u32_to_f32};
 use crate::path::{FillRule, Path};
 use crate::scene::{DisplayCommand, DisplayScene, Image};
-use filter::rasterize_backdrop_filter;
+use filter::{rasterize_backdrop_filter, rasterize_backdrop_in_stack};
 pub use format::{CompactSurface, PixelFormat, Rgba8Premul, RgbaF16, f16_to_f32, f32_to_f16};
 use glyph::rasterize_glyph_run;
 pub use image::composite_srgb_sprite_over_bg;
@@ -77,6 +77,35 @@ pub struct SrgbSpriteSurface {
 }
 
 impl SrgbSpriteSurface {
+    /// Converts exact premultiplied linear pixels into straight-alpha sRGB floats
+    /// and their 8-bit quantization.
+    fn from_premul(width: u32, height: u32, pixels: &[PremulLinearColor]) -> Self {
+        let rgba = quantize_pixels_rgba8(pixels);
+        let enc_lut = crate::color::srgb_encode_sqrt_lut();
+        let srgb = pixels
+            .iter()
+            .map(|color| {
+                if color.a <= 0.0 {
+                    return [0.0; 4];
+                }
+                let a = color.a.clamp(0.0, 1.0);
+                let inv_a = 1.0 / a;
+                [
+                    crate::color::srgb_encode_with_lut(color.r * inv_a, enc_lut),
+                    crate::color::srgb_encode_with_lut(color.g * inv_a, enc_lut),
+                    crate::color::srgb_encode_with_lut(color.b * inv_a, enc_lut),
+                    a,
+                ]
+            })
+            .collect();
+        Self {
+            width,
+            height,
+            srgb,
+            rgba,
+        }
+    }
+
     /// Approximate heap bytes retained by this surface.
     #[must_use]
     pub fn approx_bytes(&self) -> usize {
@@ -140,7 +169,7 @@ impl CpuRasterizer {
     /// Returns validation errors for malformed scene geometry or memory-size overflow.
     pub fn rasterize(&self, scene: &DisplayScene) -> Result<Image, RasterError> {
         let framebuffer = rasterize_to_surface(scene)?;
-        let pixels = quantize_surface_rgba8(&framebuffer);
+        let pixels = quantize_pixels_rgba8(&framebuffer.pixels);
         Image::new(scene.width, scene.height, pixels)
     }
 
@@ -155,29 +184,11 @@ impl CpuRasterizer {
         scene: &DisplayScene,
     ) -> Result<SrgbSpriteSurface, RasterError> {
         let framebuffer = rasterize_to_surface(scene)?;
-        let rgba = quantize_surface_rgba8(&framebuffer);
-        let enc_lut = crate::color::srgb_encode_sqrt_lut();
-        let mut srgb = Vec::with_capacity(framebuffer.pixels.len());
-        for color in framebuffer.pixels {
-            if color.a <= 0.0 {
-                srgb.push([0.0, 0.0, 0.0, 0.0]);
-            } else {
-                let a = color.a.clamp(0.0, 1.0);
-                let inv_a = 1.0 / a;
-                srgb.push([
-                    crate::color::srgb_encode_with_lut(color.r * inv_a, enc_lut),
-                    crate::color::srgb_encode_with_lut(color.g * inv_a, enc_lut),
-                    crate::color::srgb_encode_with_lut(color.b * inv_a, enc_lut),
-                    a,
-                ]);
-            }
-        }
-        Ok(SrgbSpriteSurface {
-            width: scene.width,
-            height: scene.height,
-            srgb,
-            rgba,
-        })
+        Ok(SrgbSpriteSurface::from_premul(
+            scene.width,
+            scene.height,
+            &framebuffer.pixels,
+        ))
     }
 }
 
@@ -247,15 +258,8 @@ fn rasterize_to_surface(scene: &DisplayScene) -> Result<LayerSurface, RasterErro
                 filters,
                 clip,
             } => {
-                let len = stack.len();
-                let split = len.saturating_sub(1);
-                let (under, top) = stack.split_at_mut(split);
-                let frame = top.first_mut().ok_or_else(|| {
-                    RasterError::Validation("raster framebuffer is missing".into())
-                })?;
-                rasterize_backdrop_filter(
-                    frame,
-                    under,
+                rasterize_backdrop_in_stack(
+                    &mut stack,
                     scene.width,
                     scene.height,
                     *rect,
@@ -280,13 +284,13 @@ fn rasterize_to_surface(scene: &DisplayScene) -> Result<LayerSurface, RasterErro
         .ok_or_else(|| RasterError::Validation("raster framebuffer is missing".into()))
 }
 
-fn quantize_surface_rgba8(framebuffer: &LayerSurface) -> Vec<u8> {
+fn quantize_pixels_rgba8(source: &[PremulLinearColor]) -> Vec<u8> {
     let tables = crate::color::srgb_quantize_tables();
-    let mut pixels = vec![0_u8; framebuffer.pixels.len().saturating_mul(4)];
+    let mut pixels = vec![0_u8; source.len().saturating_mul(4)];
     let mut q_cache: [([u32; 4], [u8; 4], bool); 256] = [([0; 4], [0; 4], false); 256];
     let mut last_bits: Option<[u32; 4]> = None;
     let mut last_rgba = [0_u8; 4];
-    for (&color, dst) in framebuffer.pixels.iter().zip(pixels.as_chunks_mut::<4>().0) {
+    for (&color, dst) in source.iter().zip(pixels.as_chunks_mut::<4>().0) {
         let bits = [
             color.r.to_bits(),
             color.g.to_bits(),

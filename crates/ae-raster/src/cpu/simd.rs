@@ -10,7 +10,6 @@
 use std::sync::OnceLock;
 
 use crate::color::{PremulLinearColor, SRGB_LUT_LEN, srgb_decode_with_lut, srgb_encode_with_lut};
-use crate::path::FillRule;
 
 /// Runtime-selected SIMD execution profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -242,52 +241,6 @@ pub(super) fn blend_uniform_srgb_cov_row(
         if c > 0.0 {
             *px = blend_one_cov(*px, src, sr, sg, sb, c, solid_fill, enc_lut, dec_lut);
         }
-    }
-}
-
-/// Integrates row winding deltas and partial edge areas into pixel coverage `[0, 1]`.
-pub(super) fn integrate_coverage_row(
-    cover: &[f32],
-    area: &[f32],
-    out: &mut [f32],
-    fill_rule: FillRule,
-    backend: SimdBackend,
-) {
-    let mut winding = 0.0_f32;
-    if backend.uses_wide_lanes() && matches!(fill_rule, FillRule::NonZero) {
-        let len = out.len();
-        let (o_chunks, o_rem) = out.as_chunks_mut::<4>();
-        let (c_chunks, c_rem) = cover[..len].as_chunks::<4>();
-        let (a_chunks, a_rem) = area[..len].as_chunks::<4>();
-        for ((oc, cc), ac) in o_chunks.iter_mut().zip(c_chunks).zip(a_chunks) {
-            let w0 = winding + cc[0];
-            let w1 = w0 + cc[1];
-            let w2 = w1 + cc[2];
-            let w3 = w2 + cc[3];
-            winding = w3;
-            let raw = [w0 + ac[0], w1 + ac[1], w2 + ac[2], w3 + ac[3]];
-            oc[0] = raw[0].abs().clamp(0.0, 1.0);
-            oc[1] = raw[1].abs().clamp(0.0, 1.0);
-            oc[2] = raw[2].abs().clamp(0.0, 1.0);
-            oc[3] = raw[3].abs().clamp(0.0, 1.0);
-        }
-        for ((o, &c), &a) in o_rem.iter_mut().zip(c_rem).zip(a_rem) {
-            winding += c;
-            *o = (winding + a).abs().clamp(0.0, 1.0);
-        }
-        return;
-    }
-
-    for ((o, &c), &a) in out.iter_mut().zip(cover).zip(area) {
-        winding += c;
-        let raw = (winding + a).abs();
-        *o = match fill_rule {
-            FillRule::NonZero => raw.clamp(0.0, 1.0),
-            FillRule::EvenOdd => {
-                let m = raw.rem_euclid(2.0);
-                if m > 1.0 { 2.0 - m } else { m }
-            }
-        };
     }
 }
 

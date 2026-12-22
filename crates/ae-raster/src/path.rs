@@ -75,7 +75,11 @@ impl Path {
     /// Applies an affine transform to every coordinate.
     #[must_use]
     pub fn transformed(&self, transform: AffineTransform) -> Self {
-        let map_point = |point: Point| transform.transform_point(point);
+        self.map_points(|point| transform.transform_point(point))
+    }
+
+    /// Applies `map_point` to every coordinate.
+    pub(crate) fn map_points(&self, map_point: impl Fn(Point) -> Point) -> Self {
         let commands = self
             .commands
             .iter()

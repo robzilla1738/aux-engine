@@ -11,7 +11,8 @@
 
 use std::sync::Mutex;
 
-use super::analytic::{AnalyticScratch, visit_analytic_rows};
+use super::analytic::{AnalyticScratch, FixedPath, visit_analytic_rows};
+use super::filter::rasterize_backdrop_in_stack;
 use super::format::{CompactSurface, PixelFormat, quantize_span_rgba8};
 use super::glyph::rasterize_glyph_run;
 use super::image::rasterize_image;
@@ -22,8 +23,8 @@ use super::layer::{
 use super::path::{axis_coverage, rasterize_path};
 use super::simd::{SimdBackend, blend_uniform_srgb_cov_row, blend_uniform_srgb_row};
 use super::{
-    REFERENCE_FLATTEN_TOLERANCE, SrgbBlender, draw_command, draw_linear_gradient_rect,
-    rasterize_to_surface, sample_multi_gradient,
+    REFERENCE_FLATTEN_TOLERANCE, SrgbBlender, SrgbSpriteSurface, draw_command,
+    draw_linear_gradient_rect, sample_multi_gradient,
 };
 use crate::RasterError;
 use crate::color::{
@@ -31,7 +32,7 @@ use crate::color::{
     srgb_quantize_tables,
 };
 use crate::geometry::{Rect, exact_u32_to_f32};
-use crate::path::LineSegment;
+use crate::path::{LineSegment, Path};
 use crate::scene::{DisplayCommand, DisplayScene, Image, LayerFilter, pixel_byte_len};
 
 /// Default square tile edge in device pixels (`64×64` fits L1/L2 cache).
@@ -121,18 +122,18 @@ impl FastCpuRasterizer {
         scene.validate()?;
         let byte_len = pixel_byte_len(scene.width, scene.height)?;
         if has_cross_tile_effect(&scene.commands) {
-            let surface = rasterize_to_surface(scene)?;
+            let surface = self.render_whole(scene)?;
             let mut pixels = vec![0_u8; byte_len];
             let tables = srgb_quantize_tables();
             quantize_span_rgba8(&surface.pixels, &mut pixels, tables);
             return Image::new(scene.width, scene.height, pixels);
         }
 
-        let prepared = PreparedScene::new(scene, self.options.tile_size)?;
+        let prepared = PreparedScene::new(scene, self.options)?;
         let mut pixels = vec![0_u8; byte_len];
         let tile_size = self.options.tile_size;
         let row_stride = (scene.width as usize) * 4;
-        let threads = self.options.resolved_threads().min(prepared.tile_rows);
+        let threads = prepared.worker_count(self.options);
         let opts = self.options;
         let tables = srgb_quantize_tables();
         let enc_lut = srgb_encode_sqrt_lut();
@@ -198,7 +199,7 @@ impl FastCpuRasterizer {
         scene.validate()?;
         let mut out = CompactSurface::new(scene.width, scene.height, self.options.format)?;
         if has_cross_tile_effect(&scene.commands) {
-            let surface = rasterize_to_surface(scene)?;
+            let surface = self.render_whole(scene)?;
             for y in 0..scene.height {
                 let start = (y as usize) * (scene.width as usize);
                 out.write_span(0, y, &surface.pixels[start..start + (scene.width as usize)]);
@@ -206,10 +207,10 @@ impl FastCpuRasterizer {
             return Ok(out);
         }
 
-        let prepared = PreparedScene::new(scene, self.options.tile_size)?;
+        let prepared = PreparedScene::new(scene, self.options)?;
         let tile_size = self.options.tile_size;
         let opts = self.options;
-        let threads = opts.resolved_threads().min(prepared.tile_rows);
+        let threads = prepared.worker_count(opts);
         let enc_lut = srgb_encode_sqrt_lut();
         let dec_lut = srgb_decode_lut();
         let width_usize = scene.width as usize;
@@ -279,7 +280,65 @@ impl FastCpuRasterizer {
         }
         Ok(out)
     }
+
+    /// Rasterizes `scene` into an [`SrgbSpriteSurface`] whose pixels quantize to
+    /// exactly what [`Self::rasterize`] returns for the same scene.
+    ///
+    /// # Errors
+    /// Returns [`RasterError`] on invalid options, scene geometry, or overflow.
+    pub fn rasterize_sprite_surface(
+        &self,
+        scene: &DisplayScene,
+    ) -> Result<SrgbSpriteSurface, RasterError> {
+        let exact = Self::with_options(FastRasterOptions {
+            format: PixelFormat::RgbaF32,
+            ..self.options
+        });
+        let super::format::CompactBuffer::RgbaF32(pixels) = exact.rasterize_compact(scene)?.buffer
+        else {
+            return Err(RasterError::Validation(
+                "sprite surface needs a binary32 buffer".into(),
+            ));
+        };
+        Ok(SrgbSpriteSurface::from_premul(
+            scene.width,
+            scene.height,
+            &pixels,
+        ))
+    }
+
+    /// Draws every command onto one surface the size of the scene.
+    ///
+    /// Blurs, drop shadows, and backdrop filters read pixels outside a tile, so a
+    /// scene that has one cannot be tiled. It still goes through the tile worker:
+    /// edges must get the same analytic coverage with and without an effect on the
+    /// page, or a partial repaint would not match the full frame around it.
+    fn render_whole(&self, scene: &DisplayScene) -> Result<LayerSurface, RasterError> {
+        let prepared = PreparedScene::whole(scene, self.options.analytic_aa)?;
+        let mut worker = TileWorker::new(
+            DEFAULT_TILE_SIZE,
+            self.options,
+            srgb_encode_sqrt_lut(),
+            srgb_decode_lut(),
+        );
+        worker.render_one_tile(
+            &prepared,
+            scene,
+            0,
+            0,
+            PixelBounds {
+                x0: 0,
+                y0: 0,
+                x1: scene.width,
+                y1: scene.height,
+            },
+        )
+    }
 }
+
+/// Scenes of at most this many tiles draw on the calling thread, because starting
+/// workers costs more than a caret blink or a hover repaint does.
+const INLINE_TILES: usize = 4;
 
 enum CompactBand<'a> {
     Rgba8(&'a mut [super::format::Rgba8Premul]),
@@ -304,21 +363,78 @@ fn has_cross_tile_effect(commands: &[DisplayCommand]) -> bool {
     })
 }
 
+/// A path flattened once per scene for the selected anti-aliasing.
+enum FlatPath {
+    Analytic(FixedPath),
+    Supersampled(Vec<LineSegment>),
+}
+
+impl FlatPath {
+    fn new(path: &Path, analytic_aa: bool) -> Result<Self, RasterError> {
+        Ok(if analytic_aa {
+            Self::Analytic(FixedPath::flatten(path, REFERENCE_FLATTEN_TOLERANCE)?)
+        } else {
+            Self::Supersampled(path.flatten(REFERENCE_FLATTEN_TOLERANCE)?)
+        })
+    }
+
+    fn pixel_bounds(&self, clip: Option<Rect>, width: u32, height: u32) -> Option<PixelBounds> {
+        match self {
+            Self::Analytic(path) => path.pixel_bounds(clip, width, height),
+            Self::Supersampled(segments) => segments_pixel_bounds(segments, clip, width, height),
+        }
+    }
+}
+
 struct PreparedScene {
     tile_cols: usize,
     tile_rows: usize,
-    /// Pre-flattened path segments keyed by command index.
-    flattened: Vec<Option<Vec<LineSegment>>>,
+    /// Pre-flattened paths keyed by command index.
+    flattened: Vec<Option<FlatPath>>,
     /// Command indices active inside each tile (`ty * tile_cols + tx`), in paint order.
     tile_bins: Vec<Vec<usize>>,
+    /// Effect-padded bounds per `Begin*` command when the scene is one surface.
+    /// Empty for a tiled scene, whose layers are as large as their tile.
+    layer_bounds: Vec<Option<PixelBounds>>,
 }
 
 impl PreparedScene {
-    fn new(scene: &DisplayScene, tile_size: u32) -> Result<Self, RasterError> {
+    /// Prepares `scene` as a single surface that runs every command.
+    fn whole(scene: &DisplayScene, analytic_aa: bool) -> Result<Self, RasterError> {
+        let layer_bounds = compute_layer_bounds(&scene.commands, scene.width, scene.height)?;
+        let mut flattened: Vec<Option<FlatPath>> = Vec::new();
+        flattened.resize_with(scene.commands.len(), || None);
+        for (slot, command) in flattened.iter_mut().zip(&scene.commands) {
+            if let DisplayCommand::FillPath { path, .. }
+            | DisplayCommand::FillGradient { path, .. } = command
+            {
+                *slot = Some(FlatPath::new(path, analytic_aa)?);
+            }
+        }
+        Ok(Self {
+            tile_cols: 1,
+            tile_rows: 1,
+            flattened,
+            tile_bins: vec![(0..scene.commands.len()).collect()],
+            layer_bounds,
+        })
+    }
+
+    fn worker_count(&self, options: FastRasterOptions) -> usize {
+        if self.tile_cols * self.tile_rows <= INLINE_TILES {
+            1
+        } else {
+            options.resolved_threads().min(self.tile_rows)
+        }
+    }
+
+    fn new(scene: &DisplayScene, options: FastRasterOptions) -> Result<Self, RasterError> {
+        let tile_size = options.tile_size;
         let _layer_bounds = compute_layer_bounds(&scene.commands, scene.width, scene.height)?;
         let tile_cols = scene.width.div_ceil(tile_size) as usize;
         let tile_rows = scene.height.div_ceil(tile_size) as usize;
-        let mut flattened: Vec<Option<Vec<LineSegment>>> = vec![None; scene.commands.len()];
+        let mut flattened: Vec<Option<FlatPath>> = Vec::new();
+        flattened.resize_with(scene.commands.len(), || None);
         let mut tile_bins: Vec<Vec<usize>> = vec![Vec::new(); tile_cols * tile_rows];
         let mut open_layer_stack: Vec<usize> = Vec::new();
         let mut open_layer_bounds: Vec<Option<PixelBounds>> = Vec::new();
@@ -352,7 +468,6 @@ impl PreparedScene {
                         {
                             group_bounds = group_bounds.and_then(|gb| gb.intersection(cb));
                         }
-                        flattened[idx] = Some(segs);
                     }
                     // If nested inside an outer layer, keep outer layer aware of all commands.
                     if !open_layer_stack.is_empty() {
@@ -374,29 +489,8 @@ impl PreparedScene {
                     }
                 }
                 _ => {
-                    let bounds = match cmd {
-                        DisplayCommand::SolidRect { rect, color, clip } if color.a > 0.0 => {
-                            snapped_rect_bounds(*rect, *clip, scene.width, scene.height)
-                        }
-                        DisplayCommand::LinearGradientRect { rect, clip, .. } => {
-                            snapped_rect_bounds(*rect, *clip, scene.width, scene.height)
-                        }
-                        DisplayCommand::FillPath {
-                            path, color, clip, ..
-                        } if color.a > 0.0 => {
-                            let segs = path.flatten(REFERENCE_FLATTEN_TOLERANCE)?;
-                            let b = segments_pixel_bounds(&segs, *clip, scene.width, scene.height);
-                            flattened[idx] = Some(segs);
-                            b
-                        }
-                        DisplayCommand::FillGradient { path, clip, .. } => {
-                            let segs = path.flatten(REFERENCE_FLATTEN_TOLERANCE)?;
-                            let b = segments_pixel_bounds(&segs, *clip, scene.width, scene.height);
-                            flattened[idx] = Some(segs);
-                            b
-                        }
-                        other => command_pixel_bounds(other, scene.width, scene.height)?.0,
-                    };
+                    let (bounds, flat) = drawn_bounds(cmd, scene, options.analytic_aa)?;
+                    flattened[idx] = flat;
                     if let Some(top) = open_layer_bounds.last_mut() {
                         *top = union_opt(*top, bounds);
                     } else if let Some(b) = bounds {
@@ -418,8 +512,37 @@ impl PreparedScene {
             tile_rows,
             flattened,
             tile_bins,
+            layer_bounds: Vec::new(),
         })
     }
+}
+
+/// Pixels a drawing command can touch, and its path flattened for drawing.
+fn drawn_bounds(
+    command: &DisplayCommand,
+    scene: &DisplayScene,
+    analytic_aa: bool,
+) -> Result<(Option<PixelBounds>, Option<FlatPath>), RasterError> {
+    let (width, height) = (scene.width, scene.height);
+    Ok(match command {
+        DisplayCommand::SolidRect { rect, color, clip } if color.a > 0.0 => {
+            (snapped_rect_bounds(*rect, *clip, width, height), None)
+        }
+        DisplayCommand::LinearGradientRect { rect, clip, .. } => {
+            (snapped_rect_bounds(*rect, *clip, width, height), None)
+        }
+        DisplayCommand::FillPath {
+            path, color, clip, ..
+        } if color.a > 0.0 => {
+            let flat = FlatPath::new(path, analytic_aa)?;
+            (flat.pixel_bounds(*clip, width, height), Some(flat))
+        }
+        DisplayCommand::FillGradient { path, clip, .. } => {
+            let flat = FlatPath::new(path, analytic_aa)?;
+            (flat.pixel_bounds(*clip, width, height), Some(flat))
+        }
+        other => (command_pixel_bounds(other, width, height)?.0, None),
+    })
 }
 
 fn union_opt(a: Option<PixelBounds>, b: Option<PixelBounds>) -> Option<PixelBounds> {
@@ -662,29 +785,22 @@ impl<'a> TileWorker<'a> {
                 DisplayCommand::BeginLayer
                 | DisplayCommand::BeginClipLayer
                 | DisplayCommand::BeginAlphaMask => {
-                    stack.push(LayerSurface::new(Some(bounds), transparent())?);
+                    let layer = prepared
+                        .layer_bounds
+                        .get(cmd_idx)
+                        .copied()
+                        .unwrap_or(Some(bounds));
+                    stack.push(LayerSurface::new(layer, transparent())?);
                 }
                 DisplayCommand::EndLayer { opacity, filter } => {
-                    composite_top_layer(
-                        &mut stack,
-                        *opacity,
-                        *filter,
-                        crate::BlendMode::Normal,
-                        &mut self.blender,
-                    )?;
+                    self.end_layer(&mut stack, *opacity, *filter, crate::BlendMode::Normal)?;
                 }
                 DisplayCommand::EndBlendLayer {
                     opacity,
                     filter,
                     blend_mode,
                 } => {
-                    composite_top_layer(
-                        &mut stack,
-                        *opacity,
-                        *filter,
-                        *blend_mode,
-                        &mut self.blender,
-                    )?;
+                    self.end_layer(&mut stack, *opacity, *filter, *blend_mode)?;
                 }
                 DisplayCommand::EndClipLayer {
                     path,
@@ -703,6 +819,22 @@ impl<'a> TileWorker<'a> {
                 DisplayCommand::EndAlphaMask => {
                     composite_alpha_mask(&mut stack)?;
                 }
+                DisplayCommand::BackdropFilter {
+                    rect,
+                    mask,
+                    filters,
+                    clip,
+                } => {
+                    rasterize_backdrop_in_stack(
+                        &mut stack,
+                        scene.width,
+                        scene.height,
+                        *rect,
+                        mask.as_ref(),
+                        filters,
+                        *clip,
+                    )?;
+                }
                 drawn => {
                     let frame = current_frame(&mut stack)?;
                     self.draw_tile_command(
@@ -710,7 +842,7 @@ impl<'a> TileWorker<'a> {
                         scene.width,
                         scene.height,
                         drawn,
-                        prepared.flattened[cmd_idx].as_deref(),
+                        prepared.flattened[cmd_idx].as_ref(),
                     )?;
                 }
             }
@@ -725,6 +857,16 @@ impl<'a> TileWorker<'a> {
             .ok_or_else(|| RasterError::Validation("tile framebuffer is missing".into()))
     }
 
+    fn end_layer(
+        &mut self,
+        stack: &mut Vec<LayerSurface>,
+        opacity: f32,
+        filter: LayerFilter,
+        blend_mode: crate::BlendMode,
+    ) -> Result<(), RasterError> {
+        composite_top_layer(stack, opacity, filter, blend_mode, &mut self.blender)
+    }
+
     #[allow(clippy::too_many_lines)]
     fn draw_tile_command(
         &mut self,
@@ -732,7 +874,7 @@ impl<'a> TileWorker<'a> {
         width: u32,
         height: u32,
         command: &DisplayCommand,
-        segments: Option<&[LineSegment]>,
+        flat: Option<&FlatPath>,
     ) -> Result<(), RasterError> {
         let backend = self.opts.simd;
         match command {
@@ -762,52 +904,52 @@ impl<'a> TileWorker<'a> {
                 clip,
                 ..
             } => {
-                let Some(segs) = segments else {
-                    return Ok(());
-                };
                 if color.a <= 0.0 {
                     return Ok(());
                 }
-                if self.opts.analytic_aa {
-                    let premul = PremulLinearColor::from_straight(*color);
-                    let origin_x = fb.ox;
-                    let origin_y = fb.oy;
-                    let fb_w = fb.width as usize;
-                    let region = fb.bounds();
-                    visit_analytic_rows(
-                        segs,
-                        *fill_rule,
-                        *clip,
-                        width,
-                        height,
-                        region,
-                        backend,
-                        &mut self.scratch,
-                        |y, x0, cov| {
-                            let row_start =
-                                ((y - origin_y) as usize) * fb_w + ((x0 - origin_x) as usize);
-                            blend_uniform_srgb_cov_row(
-                                &mut fb.pixels[row_start..row_start + cov.len()],
-                                premul,
-                                cov,
-                                self.enc_lut,
-                                self.dec_lut,
-                                backend,
-                            );
-                            Ok(())
-                        },
-                    )?;
-                } else {
-                    rasterize_path(
-                        fb,
-                        width,
-                        height,
-                        segs,
-                        *fill_rule,
-                        *color,
-                        *clip,
-                        &mut self.blender,
-                    )?;
+                match flat {
+                    None => {}
+                    Some(FlatPath::Analytic(path)) => {
+                        let premul = PremulLinearColor::from_straight(*color);
+                        let origin_x = fb.ox;
+                        let origin_y = fb.oy;
+                        let fb_w = fb.width as usize;
+                        let region = fb.bounds();
+                        visit_analytic_rows(
+                            path,
+                            *fill_rule,
+                            *clip,
+                            width,
+                            height,
+                            region,
+                            &mut self.scratch,
+                            |y, x0, cov| {
+                                let row_start =
+                                    ((y - origin_y) as usize) * fb_w + ((x0 - origin_x) as usize);
+                                blend_uniform_srgb_cov_row(
+                                    &mut fb.pixels[row_start..row_start + cov.len()],
+                                    premul,
+                                    cov,
+                                    self.enc_lut,
+                                    self.dec_lut,
+                                    backend,
+                                );
+                                Ok(())
+                            },
+                        )?;
+                    }
+                    Some(FlatPath::Supersampled(segs)) => {
+                        rasterize_path(
+                            fb,
+                            width,
+                            height,
+                            segs,
+                            *fill_rule,
+                            *color,
+                            *clip,
+                            &mut self.blender,
+                        )?;
+                    }
                 }
             }
             DisplayCommand::FillGradient {
@@ -818,23 +960,20 @@ impl<'a> TileWorker<'a> {
                 space,
                 clip,
                 ..
-            } => {
-                let Some(segs) = segments else {
-                    return Ok(());
-                };
-                if self.opts.analytic_aa {
+            } => match flat {
+                None => {}
+                Some(FlatPath::Analytic(path)) => {
                     let origin_x = fb.ox;
                     let origin_y = fb.oy;
                     let fb_w = fb.width as usize;
                     let region = fb.bounds();
                     visit_analytic_rows(
-                        segs,
+                        path,
                         *fill_rule,
                         *clip,
                         width,
                         height,
                         region,
-                        backend,
                         &mut self.scratch,
                         |y, x0, cov| {
                             let cy = exact_u32_to_f32(y) + 0.5;
@@ -856,10 +995,11 @@ impl<'a> TileWorker<'a> {
                             Ok(())
                         },
                     )?;
-                } else {
+                }
+                Some(FlatPath::Supersampled(_)) => {
                     draw_command(fb, width, height, command, &mut self.blender)?;
                 }
-            }
+            },
             DisplayCommand::GlyphRun {
                 glyphs,
                 color,

@@ -38,7 +38,7 @@ use ae_paint::{
     resolve_animated_property_values,
 };
 use ae_raster::{
-    AffineTransform, CpuRasterizer, DisplayCommand, DisplayScene, FaceId, FillRule, GlyphAtlas,
+    AffineTransform, DisplayCommand, DisplayScene, FaceId, FastCpuRasterizer, FillRule, GlyphAtlas,
     GlyphKey, GlyphMask, GradientKind, Image, LayerFilter, LinearColor, LinearGradient,
     OutlineSource, Path, PathCommand, Point, RasterError, Rect, SrgbSpriteSurface,
     composite_srgb_sprite_over_bg,
@@ -2475,7 +2475,7 @@ fn build_sprite_surface_for_chunk(
     }
     let scene = DisplayScene::new(sprite_w, sprite_h, LinearColor::TRANSPARENT, commands)
         .map_err(|err| err.to_string())?;
-    let sprite = CpuRasterizer::new()
+    let sprite = FastCpuRasterizer::new()
         .rasterize_sprite_surface(&scene)
         .map_err(|err| err.to_string())?;
     Ok(Some((sprite, left, top)))
@@ -3698,7 +3698,7 @@ where
 
     let scene = DisplayScene::new(padded_w, padded_h, background, commands)
         .map_err(|err| err.to_string())?;
-    let rasterized = CpuRasterizer::new()
+    let rasterized = FastCpuRasterizer::new()
         .rasterize(&scene)
         .map_err(|err| err.to_string())?;
 
@@ -3782,7 +3782,7 @@ where
 
     let scene = DisplayScene::new(padded_w, padded_h, background, commands)
         .map_err(|err| err.to_string())?;
-    let rasterized = CpuRasterizer::new()
+    let rasterized = FastCpuRasterizer::new()
         .rasterize_sprite_surface(&scene)
         .map_err(|err| err.to_string())?;
 
@@ -5210,13 +5210,13 @@ mod tests {
             "expected solid interior + 4 corner clips, got {}",
             decomposed.len()
         );
-        let ref_img = CpuRasterizer::new().rasterize(&DisplayScene::new(
+        let ref_img = FastCpuRasterizer::new().rasterize(&DisplayScene::new(
             120,
             64,
             LinearColor::WHITE,
             vec![original],
         )?)?;
-        let opt_img = CpuRasterizer::new().rasterize(&DisplayScene::new(
+        let opt_img = FastCpuRasterizer::new().rasterize(&DisplayScene::new(
             120,
             64,
             LinearColor::WHITE,
@@ -5265,13 +5265,13 @@ mod tests {
             "expected 4 straight border strips + 4 corners, got {}",
             decomposed.len()
         );
-        let ref_img = CpuRasterizer::new().rasterize(&DisplayScene::new(
+        let ref_img = FastCpuRasterizer::new().rasterize(&DisplayScene::new(
             120,
             64,
             LinearColor::WHITE,
             vec![original],
         )?)?;
-        let opt_img = CpuRasterizer::new().rasterize(&DisplayScene::new(
+        let opt_img = FastCpuRasterizer::new().rasterize(&DisplayScene::new(
             120,
             64,
             LinearColor::WHITE,

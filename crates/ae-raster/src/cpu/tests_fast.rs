@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use super::analytic::{AnalyticScratch, visit_analytic_rows};
+use super::analytic::{AnalyticScratch, FixedPath, visit_analytic_rows};
 use super::format::{f16_to_f32, f32_to_f16};
 use super::*;
 use crate::glyph::GlyphMask;
@@ -292,13 +292,12 @@ fn analytic_aa_is_strictly_closer_to_exact_than_8x8_oracle() -> Result<(), Raste
         let mut analytic_cov = vec![0.0_f32; 32 * 32];
         let mut scratch = AnalyticScratch::default();
         visit_analytic_rows(
-            &segs,
+            &FixedPath::flatten(&path, REFERENCE_FLATTEN_TOLERANCE)?,
             FillRule::NonZero,
             None,
             32,
             32,
             None,
-            SimdBackend::detect(),
             &mut scratch,
             |y, x0, cov| {
                 for (i, &c) in cov.iter().enumerate() {
@@ -475,8 +474,127 @@ fn cross_tile_blur_and_backdrop_filter_match_oracle_exactly() -> Result<(), Rast
         ],
     )?;
     let oracle = CpuRasterizer::new().rasterize(&scene)?;
-    let fast = FastCpuRasterizer::new().rasterize(&scene)?;
-    assert_eq!(oracle.pixels, fast.pixels);
+    for analytic_aa in [false, true] {
+        let fast = FastCpuRasterizer::with_options(FastRasterOptions {
+            analytic_aa,
+            ..FastRasterOptions::default()
+        })
+        .rasterize(&scene)?;
+        assert_eq!(oracle.pixels, fast.pixels, "analytic_aa={analytic_aa}");
+    }
+    Ok(())
+}
+
+/// An effect in one corner must not change how an edge elsewhere is anti-aliased,
+/// or a partial repaint without the effect would not match the frame around it.
+#[test]
+fn a_blur_elsewhere_leaves_other_edges_unchanged() -> Result<(), RasterError> {
+    let mut circle = Path::builder();
+    circle.move_to(60.3, 40.0)?;
+    circle.cubic_to(60.3, 51.0, 51.4, 60.2, 40.1, 60.2)?;
+    circle.cubic_to(28.8, 60.2, 20.0, 51.0, 20.0, 40.0)?;
+    circle.cubic_to(20.0, 28.8, 28.8, 20.1, 40.1, 20.1)?;
+    circle.cubic_to(51.4, 20.1, 60.3, 28.8, 60.3, 40.0)?;
+    circle.close();
+    let edge = DisplayCommand::FillPath {
+        path: circle.finish(),
+        fill_rule: FillRule::NonZero,
+        color: LinearColor::new(0.05, 0.1, 0.4, 1.0)?,
+        clip: None,
+    };
+    let blurred = [
+        DisplayCommand::BeginLayer,
+        DisplayCommand::SolidRect {
+            rect: Rect::new(150.0, 150.0, 170.0, 170.0)?,
+            color: LinearColor::BLACK,
+            clip: None,
+        },
+        DisplayCommand::EndLayer {
+            opacity: 1.0,
+            filter: LayerFilter::Blur { radius: 4.0 },
+        },
+    ];
+    let plain = DisplayScene::new(192, 192, LinearColor::WHITE, vec![edge.clone()])?;
+    let mut commands = vec![edge];
+    commands.extend(blurred);
+    let with_blur = DisplayScene::new(192, 192, LinearColor::WHITE, commands)?;
+    let raster = FastCpuRasterizer::new();
+    let (plain, with_blur) = (raster.rasterize(&plain)?, raster.rasterize(&with_blur)?);
+    for y in 0..96 {
+        for x in 0..96 {
+            assert_eq!(plain.pixel(x, y), with_blur.pixel(x, y), "at {x},{y}");
+        }
+    }
+    assert_ne!(with_blur.pixel(160, 160), plain.pixel(160, 160));
+    Ok(())
+}
+
+/// Moving a scene by whole pixels, or cutting it into other tiles, must not change
+/// one pixel: damage repaints, sprites, and compositor tiles are all built on it.
+#[test]
+fn coverage_is_invariant_under_whole_pixel_moves_and_tile_cuts() -> Result<(), RasterError> {
+    let draw = |dx: f32, dy: f32, tile_size: u32| -> Result<Image, RasterError> {
+        let mut commands = Vec::new();
+        // Exact binary fractions, so that the move itself does not round.
+        for i in 0..24_u8 {
+            let i = f32::from(i);
+            let (x, y) = (40.0 + i * 5.296_875 + dx, 44.0 + i * 3.671_875 + dy);
+            let radius = 6.0 + i * 0.796_875;
+            commands.push(DisplayCommand::FillPath {
+                path: make_circle(x, y, radius)?,
+                fill_rule: FillRule::NonZero,
+                color: LinearColor::new(0.9 - i * 0.03, 0.1 + i * 0.02, 0.3, 0.7)?,
+                clip: (i > 12.0).then_some(Rect::new(
+                    60.25 + dx,
+                    50.5 + dy,
+                    170.75 + dx,
+                    150.125 + dy,
+                )?),
+            });
+            commands.push(DisplayCommand::FillPath {
+                path: make_triangle((x, y), (x + 31.28125, y + 7.40625), (x - 9.5, y + 40.09375))?,
+                fill_rule: FillRule::EvenOdd,
+                color: LinearColor::new(0.1, 0.2 + i * 0.03, 0.8, 0.4)?,
+                clip: None,
+            });
+        }
+        let scene = DisplayScene::new(512, 512, LinearColor::WHITE, commands)?;
+        FastCpuRasterizer::with_options(FastRasterOptions {
+            tile_size,
+            ..FastRasterOptions::default()
+        })
+        .rasterize(&scene)
+    };
+    let base = draw(0.0, 0.0, 64)?;
+    for (dx, dy, tile_size) in [
+        (0, 0, 16),
+        (0, 0, 61),
+        (0, 0, 512),
+        (1, 0, 64),
+        (173, 211, 64),
+        (255, 3, 37),
+    ] {
+        let moved = draw(exact_u32_to_f32(dx), exact_u32_to_f32(dy), tile_size)?;
+        for y in 0..240 {
+            for x in 0..240 {
+                assert_eq!(
+                    base.pixel(x, y),
+                    moved.pixel(x + dx, y + dy),
+                    "at {x},{y} moved by {dx},{dy} with {tile_size} px tiles"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn sprite_surface_quantizes_to_the_rasterized_image() -> Result<(), RasterError> {
+    let scene = mixed_tile_scene()?;
+    let raster = FastCpuRasterizer::new();
+    let sprite = raster.rasterize_sprite_surface(&scene)?;
+    assert_eq!(sprite.rgba, raster.rasterize(&scene)?.pixels);
+    assert_eq!(sprite.srgb.len() * 4, sprite.rgba.len());
     Ok(())
 }
 

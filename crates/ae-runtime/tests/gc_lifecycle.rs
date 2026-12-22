@@ -21,7 +21,14 @@ use ae_runtime::{EventLoop, WindowProxy};
 type TestResult = Result<(), Box<dyn Error>>;
 
 const ONE_MIB: u64 = 1024 * 1024;
+const ONE_MIB_USIZE: usize = 1024 * 1024;
 const STRING_APPEND_PEAK_LIMIT_BYTES: u64 = 100 * ONE_MIB;
+
+fn format_mib(bytes: u64) -> String {
+    let whole = bytes / ONE_MIB;
+    let hundredths = ((bytes % ONE_MIB).saturating_mul(100)) / ONE_MIB;
+    format!("{whole}.{hundredths:02}")
+}
 
 fn current_rss_bytes() -> Option<u64> {
     if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
@@ -106,16 +113,27 @@ fn continuous_timer_allocations_trigger_major_gc_and_stay_bounded() -> TestResul
     )?;
 
     let before = event_loop.window().gc_stats();
-    for step in 1..=200_i64 {
+    let mut max_live = before.live_cells;
+    let mut live_at_200 = 0_usize;
+    for step in 1..=400_i64 {
         let outcome = event_loop.run_due_timers(step * 16)?;
-        assert!(outcome.errors.is_empty(), "timer errors: {:?}", outcome.errors);
+        assert!(
+            outcome.errors.is_empty(),
+            "timer errors: {:?}",
+            outcome.errors
+        );
+        let s = event_loop.window().gc_stats();
+        max_live = max_live.max(s.live_cells);
+        if step == 200 {
+            live_at_200 = s.live_cells;
+        }
     }
     let after = event_loop.window().gc_stats();
 
-    assert_eq!(event_loop.window().eval("tickCount")?.value, "200");
+    assert_eq!(event_loop.window().eval("tickCount")?.value, "400");
     assert!(
-        after.major_collections > before.major_collections,
-        "expected major GC to run during continuous timer ticks without document end \
+        after.major_collections >= before.major_collections + 4,
+        "expected repeated major GC cycles during continuous timer ticks without document end \
          (major_collections: {} -> {}, live_cells: {} -> {}, minor_collections: {} -> {})",
         before.major_collections,
         after.major_collections,
@@ -125,8 +143,15 @@ fn continuous_timer_allocations_trigger_major_gc_and_stay_bounded() -> TestResul
         after.minor_collections,
     );
     assert!(
-        after.live_cells < 40_000,
-        "expected live_cells to remain bounded across 200 timer ticks, got {} (major_collections={})",
+        max_live < 90_000,
+        "expected peak live_cells to remain bounded across 400 timer ticks (~640k objects allocated), \
+         got max_live={max_live} live_at_200={live_at_200} final={} (major_collections={})",
+        after.live_cells,
+        after.major_collections,
+    );
+    assert!(
+        after.live_cells < 90_000,
+        "expected final live_cells to remain bounded across 400 timer ticks, got {} (major_collections={})",
         after.live_cells,
         after.major_collections,
     );
@@ -149,7 +174,11 @@ fn continuous_timer_array_buffers_trigger_major_gc_and_reclaim_handles() -> Test
     let before = event_loop.window().gc_stats();
     for step in 1..=160_i64 {
         let outcome = event_loop.run_due_timers(step * 16)?;
-        assert!(outcome.errors.is_empty(), "timer errors: {:?}", outcome.errors);
+        assert!(
+            outcome.errors.is_empty(),
+            "timer errors: {:?}",
+            outcome.errors
+        );
     }
     let after = event_loop.window().gc_stats();
 
@@ -169,11 +198,13 @@ fn continuous_animation_frame_allocations_trigger_major_gc_and_stay_bounded() ->
     let mut window = WindowProxy::with_config(GcConfig::default())?;
     window.eval(
         "var frameCount = 0; \
+         var frameRing = [null, null, null, null, null]; \
          function step() { \
              var batch = []; \
              for (var i = 0; i < 400; i++) { \
                  batch.push({ f: frameCount, s: 'frame-' + i }); \
              } \
+             frameRing[frameCount % 5] = batch; \
              frameCount += 1; \
              requestAnimationFrame(step); \
          } \
@@ -210,11 +241,13 @@ fn continuous_dom_event_allocations_trigger_major_gc_and_stay_bounded() -> TestR
     window.set_document_html("<!doctype html><html><body id='target'></body></html>")?;
     window.eval(
         "var eventCount = 0; \
+         var eventRing = [null, null, null, null, null]; \
          document.getElementById('target').addEventListener('load', function () { \
              var batch = []; \
              for (var i = 0; i < 400; i++) { \
                  batch.push({ e: eventCount, t: 'ev-' + i }); \
              } \
+             eventRing[eventCount % 5] = batch; \
              eventCount += 1; \
          });",
     )?;
@@ -247,6 +280,23 @@ fn continuous_dom_event_allocations_trigger_major_gc_and_stay_bounded() -> TestR
 }
 
 #[test]
+fn idle_gc_and_host_external_image_bytes_drive_major_gc() -> TestResult {
+    let mut window = WindowProxy::with_config(GcConfig::default())?;
+    window.eval("var imgHolder = { ok: true };")?;
+    let before = window.gc_stats();
+    window.set_host_external_bytes(20 * ONE_MIB_USIZE);
+    window.run_idle_gc();
+    let after = window.gc_stats();
+    assert!(
+        after.major_collections > before.major_collections,
+        "expected host external image/canvas bytes to trigger major GC on idle"
+    );
+    window.set_host_external_bytes(0);
+    assert!(window.gc_stats().external_bytes < 20 * ONE_MIB_USIZE);
+    Ok(())
+}
+
+#[test]
 #[ignore = "measures process peak RSS in isolation; run with --ignored --test-threads=1"]
 fn eighty_thousand_string_appends_peak_below_100mb() -> TestResult {
     let sampler = RssSampler::start(Duration::from_millis(2));
@@ -262,8 +312,94 @@ fn eighty_thousand_string_appends_peak_below_100mb() -> TestResult {
     assert_eq!(outcome.value, "160000");
     assert!(
         peak_bytes < STRING_APPEND_PEAK_LIMIT_BYTES,
-        "80,000 string appends peaked at {:.1} MiB (limit: 100.0 MiB)",
-        peak_bytes as f64 / ONE_MIB as f64,
+        "80,000 string appends peaked at {} MiB (limit: 100.00 MiB)",
+        format_mib(peak_bytes),
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "long-run timer RSS soak; set AUX_JS05_SOAK_SECS (default 60s, use 600s for 10-min receipt)"]
+fn sustained_timer_allocation_soak_has_flat_rss() -> TestResult {
+    let soak_secs: u64 = std::env::var("AUX_JS05_SOAK_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(60);
+    let mut event_loop = EventLoop::for_document()?;
+    event_loop.window().eval(
+        "var ticks = 0; \
+         var ring = [null, null, null, null, null]; \
+         setInterval(function () { \
+             var batch = []; \
+             for (var i = 0; i < 400; i++) { \
+                 batch.push({ id: ticks * 400 + i, s: 'soak-' + i + '-' + ticks }); \
+             } \
+             var buf = new ArrayBuffer(64 * 1024); \
+             new Uint8Array(buf)[0] = ticks & 255; \
+             ring[ticks % 5] = { batch: batch, buf: buf }; \
+             ticks += 1; \
+         }, 16);",
+    )?;
+
+    // Warm up so initial allocator arenas and heap caches settle.
+    for step in 1..=200_i64 {
+        let out = event_loop.run_due_timers(step * 16)?;
+        assert!(out.errors.is_empty(), "timer errors: {:?}", out.errors);
+    }
+    let start_rss = current_rss_bytes().ok_or("failed to read start RSS")?;
+    let start = std::time::Instant::now();
+    let mut step = 201_i64;
+    let mut mid_rss = None;
+    let mut peak_rss = start_rss;
+    while start.elapsed() < Duration::from_secs(soak_secs) {
+        let out = event_loop.run_due_timers(step * 16)?;
+        assert!(out.errors.is_empty(), "timer errors: {:?}", out.errors);
+        if step % 200 == 0
+            && let Some(rss) = current_rss_bytes()
+        {
+            peak_rss = peak_rss.max(rss);
+            if mid_rss.is_none() && start.elapsed() >= Duration::from_secs(soak_secs / 2) {
+                mid_rss = Some(rss);
+            }
+        }
+        step += 1;
+    }
+    let end_rss = current_rss_bytes().ok_or("failed to read end RSS")?;
+    peak_rss = peak_rss.max(end_rss);
+    let stats = event_loop.window().gc_stats();
+    let growth = end_rss.saturating_sub(start_rss);
+    let receipt = format!(
+        "soak_secs={soak_secs}\nticks={}\nstart_rss_mib={}\nmid_rss_mib={}\nend_rss_mib={}\npeak_rss_mib={}\ngrowth_mib={}\nmajor_collections={}\nminor_collections={}\nlive_cells={}\nexternal_handles={}\nexternal_bytes={}\nmajor_pause_p99_us={}\npause_p99_us={}\n",
+        step - 1,
+        format_mib(start_rss),
+        format_mib(mid_rss.unwrap_or(end_rss)),
+        format_mib(end_rss),
+        format_mib(peak_rss),
+        format_mib(growth),
+        stats.major_collections,
+        stats.minor_collections,
+        stats.live_cells,
+        stats.external_handles,
+        stats.external_bytes,
+        stats.major_pause_p99.as_micros(),
+        stats.pause_p99.as_micros(),
+    );
+    let out_path = std::env::var("AUX_JS05_SOAK_RECEIPT")
+        .unwrap_or_else(|_| "/tmp/js05-soak-receipt.txt".to_owned());
+    std::fs::write(&out_path, &receipt)?;
+    assert!(
+        growth < 32 * ONE_MIB,
+        "RSS grew by {} MiB over {soak_secs}s (start {} -> end {}, peak {})",
+        format_mib(growth),
+        format_mib(start_rss),
+        format_mib(end_rss),
+        format_mib(peak_rss),
+    );
+    assert!(
+        stats.major_pause_p99 < Duration::from_millis(2),
+        "p99 major pause {:?} exceeded 2 ms (combined minor+major p99: {:?})",
+        stats.major_pause_p99,
+        stats.pause_p99,
     );
     Ok(())
 }

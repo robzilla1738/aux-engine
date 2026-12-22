@@ -56,6 +56,11 @@ pub const DEFAULT_NURSERY_SEMI_SPACE_BYTES: usize = 8 * 1024 * 1024;
 /// Default number of minor scavenges a nursery object survives before promotion to Immix.
 pub const DEFAULT_TENURE_AGE: u8 = 2;
 
+/// Default nursery external-byte threshold (2 MiB) before a minor safepoint triggers
+/// so out-of-cage string and buffer allocations cannot grow unboundedly inside one nursery epoch
+/// or inflate OS allocator caches across size classes.
+pub const DEFAULT_NURSERY_EXTERNAL_TRIGGER_BYTES: usize = 2 * 1024 * 1024;
+
 /// Maximum number of fragmented Immix blocks evacuated opportunistically per major sweep.
 ///
 /// Evacuation is incremental so compaction work cannot dominate the collector critical path.
@@ -158,6 +163,10 @@ pub struct GcHeapStats {
     pub roots: usize,
     /// Live external pointer handles.
     pub external_handles: usize,
+    /// Total out-of-cage heap bytes charged (cell payloads + external resources + host images/buffers).
+    pub external_bytes: usize,
+    /// Out-of-cage heap bytes charged by cells currently residing in the nursery.
+    pub nursery_external_bytes: usize,
     /// Objects traced by the concurrent background marker over the heap lifetime.
     pub concurrent_marked: u64,
     /// SATB pre-write barrier captures over the heap lifetime.
@@ -173,8 +182,10 @@ pub struct GcHeapStats {
     pub immix_recycled_line_allocations: u64,
     /// Immix blocks evacuated over the heap lifetime.
     pub immix_evacuated_blocks_total: u64,
-    /// Recorded p99 STW pause.
+    /// Recorded p99 STW pause across minor and major collections.
     pub pause_p99: std::time::Duration,
+    /// Recorded p99 STW pause across major Initial Mark and Final Remark phases.
+    pub major_pause_p99: std::time::Duration,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -188,6 +199,7 @@ struct NamedRootEntry {
 #[derive(Debug)]
 struct PendingMajorSweep {
     dead_ptrs: Vec<CompressedPtr>,
+    cursor: usize,
 }
 
 /// Reusable Final Remark scratch buffers.
@@ -226,6 +238,7 @@ pub struct GcHeap {
     satb: SatbCoordinator,
     satb_mutated_owners: BTreeSet<CompressedPtr>,
     pause_stats: PauseStats,
+    major_pause_stats: PauseStats,
     pending_major_sweep: Option<PendingMajorSweep>,
     remark_scratch: RemarkScratch,
     minor_scratch: MinorScratch,
@@ -233,6 +246,9 @@ pub struct GcHeap {
     /// space. On in debug builds.
     verify_remembered_set: bool,
     nursery_semi_space_bytes: usize,
+    nursery_external_base_bytes: usize,
+    nursery_external_trigger_bytes: usize,
+    host_external_bytes: usize,
     tenure_age: u8,
     minor_collections: u64,
     major_collections: u64,
@@ -328,11 +344,17 @@ impl GcHeap {
             satb,
             satb_mutated_owners: BTreeSet::new(),
             pause_stats: PauseStats::new(),
+            major_pause_stats: PauseStats::new(),
             pending_major_sweep: None,
             remark_scratch: RemarkScratch::default(),
             minor_scratch: MinorScratch::default(),
             verify_remembered_set: cfg!(debug_assertions),
             nursery_semi_space_bytes: config.nursery_semi_space_bytes,
+            nursery_external_base_bytes: DEFAULT_NURSERY_EXTERNAL_TRIGGER_BYTES
+                .min(config.nursery_semi_space_bytes),
+            nursery_external_trigger_bytes: DEFAULT_NURSERY_EXTERNAL_TRIGGER_BYTES
+                .min(config.nursery_semi_space_bytes),
+            host_external_bytes: 0,
             tenure_age: config.tenure_age,
             minor_collections: 0,
             major_collections: 0,
@@ -374,6 +396,42 @@ impl GcHeap {
         value: T,
     ) -> Result<ExternalHandle, GcError> {
         self.external.insert(tag, value).map_err(GcError::External)
+    }
+
+    /// Inserts an out-of-cage resource with an explicit heap byte charge for GC budgeting.
+    ///
+    /// # Errors
+    /// Returns [`GcError::External`] when table capacity is exhausted.
+    pub fn insert_external_sized<T: Send + 'static>(
+        &mut self,
+        tag: ExternalTypeTag,
+        value: T,
+        byte_len: usize,
+    ) -> Result<ExternalHandle, GcError> {
+        self.external
+            .insert_sized(tag, value, byte_len)
+            .map_err(GcError::External)
+    }
+
+    /// Updates the tracked heap byte charge for a live external handle.
+    ///
+    /// # Errors
+    /// Returns [`GcError::External`] for stale, forged, or type-confused handles.
+    pub fn update_external_bytes(
+        &mut self,
+        handle: ExternalHandle,
+        tag: ExternalTypeTag,
+        byte_len: usize,
+    ) -> Result<(), GcError> {
+        self.external
+            .update_bytes(handle, tag, byte_len)
+            .map_err(GcError::External)
+    }
+
+    /// Records total embedder-owned external bytes (such as decoded page images or canvas
+    /// surfaces outside the External Pointer Table) for GC heap budgeting.
+    pub const fn set_host_external_bytes(&mut self, bytes: usize) {
+        self.host_external_bytes = bytes;
     }
 
     /// Resolves an external handle after generation, tag, and concrete type validation.
@@ -537,16 +595,33 @@ impl GcHeap {
         &self.pause_stats
     }
 
-    /// Returns `true` when active nursery occupancy crossed the minor collection trigger.
+    /// Returns `true` when nursery occupancy or nursery external bytes crossed the minor GC trigger.
     #[must_use]
     pub const fn should_collect_minor(&self) -> bool {
         self.nursery.should_scavenge()
+            || self.trusted.nursery_external_bytes() >= self.nursery_external_trigger_bytes
+    }
+
+    pub(super) fn update_nursery_external_trigger(&mut self) {
+        let live = self.trusted.nursery_external_bytes();
+        if live >= self.nursery_external_trigger_bytes {
+            self.nursery_external_trigger_bytes =
+                live.saturating_mul(2).max(self.nursery_external_base_bytes);
+        } else if live < self.nursery_external_base_bytes / 2 {
+            self.nursery_external_trigger_bytes = self.nursery_external_base_bytes;
+        }
     }
 
     /// Returns `true` when a major SATB cycle is active.
     #[must_use]
     pub fn is_marking_active(&self) -> bool {
         self.satb.is_active()
+    }
+
+    /// Returns `true` when the concurrent SATB worker has drained all available `Sync` work.
+    #[must_use]
+    pub fn is_concurrent_marking_idle(&self) -> bool {
+        self.satb.is_idle()
     }
 
     /// Returns `true` when a final remark has completed but lazy sweep is pending.
@@ -578,9 +653,16 @@ impl GcHeap {
                 .lock()
                 .map_or(0, |registry| registry.live_count()),
             external_handles: self.external.live_count(),
+            external_bytes: self
+                .trusted
+                .total_external_bytes()
+                .saturating_add(self.external.total_bytes())
+                .saturating_add(self.host_external_bytes),
+            nursery_external_bytes: self.trusted.nursery_external_bytes(),
             concurrent_marked: self.satb.marked_concurrently_count(),
             satb_barrier_hits: self.satb.satb_barrier_hits(),
             pause_p99: self.pause_stats.p99(),
+            major_pause_p99: self.major_pause_stats.p99(),
         }
     }
 
@@ -606,6 +688,24 @@ impl GcHeap {
     /// # Errors
     /// Returns an error if a cycle is already active or lazy sweep state is inconsistent.
     pub fn begin_major_collection(&mut self) -> Result<u32, GcError> {
+        self.begin_major_collection_mode(false)
+    }
+
+    /// Starts the Initial Mark STW pause for single-threaded incremental marking
+    /// on the owning mutator thread without publishing the concurrent marker
+    /// directory or waking the background worker.
+    ///
+    /// Prefer this for realms that run mutator code exclusively under `&mut GcHeap`,
+    /// where pausing and waking a background marker every turn adds cross-thread
+    /// scheduler latency without concurrent overlap.
+    ///
+    /// # Errors
+    /// Returns an error if a cycle is already active or lazy sweep state is inconsistent.
+    pub fn begin_major_collection_incremental(&mut self) -> Result<u32, GcError> {
+        self.begin_major_collection_mode(true)
+    }
+
+    fn begin_major_collection_mode(&mut self, force_mutator_only: bool) -> Result<u32, GcError> {
         if self.satb.is_active() {
             return Err(GcError::InvalidConfiguration(
                 "major SATB cycle already active",
@@ -617,7 +717,12 @@ impl GcHeap {
 
         let pause_start = Instant::now();
         self.satb.pause_worker();
-        self.trusted.activate_directory_for_marking();
+        let use_concurrent = !force_mutator_only && self.trusted.has_sync_descriptors();
+        if use_concurrent {
+            // Mutator-only cycles never read the concurrent marker directory; skipping
+            // publication keeps Initial Mark STW proportional to roots rather than live cells.
+            self.trusted.activate_directory_for_marking();
+        }
         let epoch = self.satb.next_epoch();
         self.satb_mutated_owners.clear();
         let mut roots = Vec::new();
@@ -633,8 +738,14 @@ impl GcHeap {
                 initial_gray.push(ptr);
             }
         }
-        self.satb.start_cycle(epoch, initial_gray);
-        self.pause_stats.record(pause_start.elapsed());
+        if use_concurrent {
+            self.satb.start_cycle(epoch, initial_gray);
+        } else {
+            self.satb.start_mutator_only_cycle(epoch, initial_gray);
+        }
+        let pause_elapsed = pause_start.elapsed();
+        self.pause_stats.record(pause_elapsed);
+        self.major_pause_stats.record(pause_elapsed);
         Ok(epoch)
     }
 
@@ -648,26 +759,61 @@ impl GcHeap {
     /// This operation is infallible at present but returns `Result` for forward-compatible
     /// checked tracing failures without breaking embedders.
     pub fn process_main_thread_marking(&mut self) -> Result<usize, GcError> {
-        if !self.satb.is_active() {
-            return Ok(0);
+        self.process_main_thread_marking_budget(usize::MAX)
+            .map(|(traced, _)| traced)
+    }
+
+    /// Traces up to `max_cells` queued `!Sync` objects on the owning mutator thread.
+    ///
+    /// Returns `(traced_count, has_more_mutator_gray)`. Any unvisited gray objects remain
+    /// queued for a subsequent slice or Final Remark.
+    ///
+    /// # Errors
+    /// Returns `Err` only for future checked tracing failures.
+    pub fn process_main_thread_marking_budget(
+        &mut self,
+        max_cells: usize,
+    ) -> Result<(usize, bool), GcError> {
+        if !self.satb.is_active() || max_cells == 0 {
+            return Ok((0, !self.satb.is_idle()));
         }
         let epoch = self.satb.current_epoch();
-        let pending = self.satb.take_mutator_gray();
+        let (pending, mut has_more) = self.satb.take_mutator_gray_up_to(max_cells);
         let mut queue = VecDeque::from(pending);
+        if self.satb.is_mutator_only() {
+            for ptr in self.satb.take_satb_buffer() {
+                if self.trusted.try_mark_gray(ptr, epoch) {
+                    queue.push_back(ptr);
+                }
+            }
+        }
+        let mut children = Vec::new();
         let mut traced = 0;
-        while let Some(ptr) = queue.pop_front() {
-            if self.trusted.color_of(ptr, epoch) != MarkColor::Gray {
+        while traced < max_cells {
+            let Some(ptr) = queue.pop_front() else {
+                break;
+            };
+            let Some(record) = self.trusted.get_cell(ptr) else {
+                continue;
+            };
+            if self.trusted.color_of_slot(record.mark_slot, epoch) != MarkColor::Gray {
                 continue;
             }
-            for child in self.trace_children(ptr) {
+            let mark_slot = record.mark_slot;
+            self.trace_record_children_into(record, &mut children);
+            for &child in &children {
                 if self.trusted.try_mark_gray(child, epoch) {
                     queue.push_back(child);
                 }
             }
-            self.trusted.mark_black(ptr, epoch);
+            self.trusted.mark_black_slot(mark_slot, epoch);
             traced += 1;
         }
-        Ok(traced)
+        if !queue.is_empty() {
+            self.satb.push_mutator_gray_back(queue);
+            has_more = true;
+        }
+        Ok((traced, has_more))
     }
 
     /// Waits until the concurrent SATB worker has drained all currently available `Sync` work.
@@ -739,10 +885,10 @@ impl GcHeap {
         // (`satb_mutated_owners` is a set; drain it through the scratch queue so the repair
         // works entirely within reused buffers.)
         for owner in std::mem::take(&mut self.satb_mutated_owners) {
-            if self.trusted.get_cell(owner).is_none() {
+            let Some(record) = self.trusted.get_cell(owner) else {
                 continue;
-            }
-            self.trace_children_into(owner, &mut scratch.children);
+            };
+            self.trace_record_children_into(record, &mut scratch.children);
             for &child in &scratch.children {
                 if self.trusted.try_mark_gray(child, epoch) {
                     scratch.repair_queue.push_back(child);
@@ -806,9 +952,14 @@ impl GcHeap {
         // completion; every other scratch buffer is restored with capacity intact.
         let dead_ptrs = std::mem::take(&mut scratch.dead);
         self.remark_scratch = scratch;
-        self.pending_major_sweep = Some(PendingMajorSweep { dead_ptrs });
+        self.pending_major_sweep = Some(PendingMajorSweep {
+            dead_ptrs,
+            cursor: 0,
+        });
         self.satb.finish_cycle();
-        self.pause_stats.record(pause_start.elapsed());
+        let pause_elapsed = pause_start.elapsed();
+        self.pause_stats.record(pause_elapsed);
+        self.major_pause_stats.record(pause_elapsed);
         Ok(stats)
     }
 
@@ -820,9 +971,23 @@ impl GcHeap {
     /// # Errors
     /// Propagates cage decommit/commit errors and internal lock poisoning.
     pub fn sweep_major(&mut self) -> Result<MajorSweepStats, GcError> {
+        self.sweep_major_step(usize::MAX).map(|(_, stats)| stats)
+    }
+
+    /// Incrementally advances the non-STW lazy sweep by at most `max_cells` dead objects.
+    ///
+    /// Returns `(finished, stats)`. Once all dead cells are swept, runs Immix line-hole
+    /// classification, OS page release, and bounded opportunistic evacuation.
+    ///
+    /// # Errors
+    /// Propagates cage decommit/commit errors and internal lock poisoning.
+    pub fn sweep_major_step(
+        &mut self,
+        max_cells: usize,
+    ) -> Result<(bool, MajorSweepStats), GcError> {
         self.flush_orphaned_dom_slots();
         let Some(mut pending) = self.pending_major_sweep.take() else {
-            return Ok(MajorSweepStats::default());
+            return Ok((true, MajorSweepStats::default()));
         };
         // SATB marking is inactive between Final Remark and the next `begin_major_collection`;
         // deactivate the concurrent directory before sweeping so sweep and subsequent nursery
@@ -832,7 +997,11 @@ impl GcHeap {
         let mut stats = MajorSweepStats::default();
 
         let mut first_destructor_panic: Option<Box<dyn Any + Send>> = None;
-        for ptr in pending.dead_ptrs.drain(..) {
+        let mut visited = 0usize;
+        while pending.cursor < pending.dead_ptrs.len() && visited < max_cells {
+            let ptr = pending.dead_ptrs[pending.cursor];
+            pending.cursor += 1;
+            visited += 1;
             let before = self.cage.committed_bytes();
             let (swept, destructor_panic) = self.sweep_dead_cell(ptr)?;
             if first_destructor_panic.is_none() {
@@ -844,6 +1013,15 @@ impl GcHeap {
                     stats.large_object_bytes_released += before - self.cage.committed_bytes();
                 }
             }
+        }
+
+        if pending.cursor < pending.dead_ptrs.len() {
+            stats.duration_ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            self.pending_major_sweep = Some(pending);
+            if let Some(payload) = first_destructor_panic {
+                resume_unwind(payload);
+            }
+            return Ok((false, stats));
         }
 
         self.immix.begin_sweep();
@@ -878,11 +1056,12 @@ impl GcHeap {
         self.major_collections = self.major_collections.saturating_add(1);
         // Recycle the dead-set buffer into the remark scratch so the next STW remark
         // reuses its capacity instead of reallocating (sweep itself is not a STW pause).
+        pending.dead_ptrs.clear();
         self.remark_scratch.dead = std::mem::take(&mut pending.dead_ptrs);
         if let Some(payload) = first_destructor_panic {
             resume_unwind(payload);
         }
-        Ok(stats)
+        Ok((true, stats))
     }
 
     /// Convenience full major collection: Initial Mark, cooperative concurrent drain wait,
@@ -1185,8 +1364,9 @@ impl GcHeap {
             .map_err(|err| SnapshotError::HeapError(err.to_string()))?;
         init_fn(&mut heap.cage, cell.ptr, &cell.bytes)?;
         heap.trusted
-            .insert_cell(cell.ptr, descriptor_id, region, cell.dom_slot, None)
+            .insert_cell(cell.ptr, descriptor_id, region, cell.dom_slot, None, 0)
             .map_err(|err| SnapshotError::HeapError(err.to_string()))?;
+        heap.trusted.refresh_external_bytes(&heap.cage, cell.ptr);
         heap.trusted.publish_cell(cell.ptr);
         Ok(())
     }
@@ -1751,6 +1931,7 @@ impl GcHeap {
         } else {
             None
         };
+        let external_bytes = value.external_bytes();
         let active_epoch = self.satb.is_active().then(|| self.satb.current_epoch());
 
         let (ptr, region) = if let Some(block_offset) = sparse_block_offset {
@@ -1820,8 +2001,14 @@ impl GcHeap {
         // (`init_cell`) so an overlapping allocation can never overwrite an initialized live cell.
         // The cell is not yet published to the concurrent marker directory until initialization
         // and initial edge capture succeed.
-        self.trusted
-            .insert_cell(ptr, descriptor_id, region, dom_slot, active_epoch)?;
+        self.trusted.insert_cell(
+            ptr,
+            descriptor_id,
+            region,
+            dom_slot,
+            active_epoch,
+            external_bytes,
+        )?;
         if let Err(err) = self.cage.init_cell(ptr, value) {
             let _ = self.trusted.remove_cell(ptr);
             return Err(err.into());
@@ -1931,16 +2118,20 @@ impl GcHeap {
     ) -> usize {
         let mut traced = 0;
         while let Some(ptr) = queue.pop_front() {
-            if self.trusted.color_of(ptr, epoch) != MarkColor::Gray {
+            let Some(record) = self.trusted.get_cell(ptr) else {
+                continue;
+            };
+            if self.trusted.color_of_slot(record.mark_slot, epoch) != MarkColor::Gray {
                 continue;
             }
-            self.trace_children_into(ptr, children);
+            let mark_slot = record.mark_slot;
+            self.trace_record_children_into(record, children);
             for &child in &*children {
                 if self.trusted.try_mark_gray(child, epoch) {
                     queue.push_back(child);
                 }
             }
-            self.trusted.mark_black(ptr, epoch);
+            self.trusted.mark_black_slot(mark_slot, epoch);
             traced += 1;
         }
         traced
@@ -2834,6 +3025,15 @@ impl<'gc> GcScope<'gc> {
         self.heap
             .finalization
             .unregister(registry, unregister_token)
+    }
+
+    /// Drains finalization records for one registry. See [`GcHeap::drain_finalization_registry`].
+    #[must_use]
+    pub fn drain_finalization_registry(
+        &mut self,
+        registry: FinalizationRegistryId,
+    ) -> Vec<FinalizationRecord> {
+        self.heap.drain_finalization_registry(registry)
     }
 
     /// Inserts an out-of-cage resource. See [`GcHeap::insert_external`].

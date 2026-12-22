@@ -44,6 +44,7 @@ const PAUSE_SPIN_ITERATIONS: u32 = 256;
 /// Shared synchronization state between `GcHeap` and its concurrent SATB background marker thread.
 pub(crate) struct SatbShared {
     active: AtomicBool,
+    mutator_only: AtomicBool,
     pause_requested: AtomicBool,
     epoch: AtomicU32,
     satb_buffer: Mutex<Vec<CompressedPtr>>,
@@ -273,7 +274,7 @@ impl SatbShared {
         // Always release the pause flag so an unwinding caller or inactive cycle can never leave
         // `pause_requested` latched and deadlock subsequent `wait_for_concurrent_marking` calls.
         self.pause_requested.store(false, Ordering::Release);
-        if !self.active.load(Ordering::Acquire) {
+        if !self.active.load(Ordering::Acquire) || self.mutator_only.load(Ordering::Acquire) {
             return;
         }
         let epoch = self.epoch.load(Ordering::Acquire);
@@ -301,10 +302,16 @@ impl Drop for SatbPauseGuard {
     }
 }
 
+/// Maximum retained pause samples so long-running pages never grow telemetry unboundedly.
+const MAX_PAUSE_SAMPLES: usize = 4096;
+
 /// Summary statistics for stop-the-world (STW) GC pauses.
 #[derive(Debug, Clone, Default)]
 pub struct PauseStats {
     samples_ns: Vec<u64>,
+    write_index: usize,
+    total_count: usize,
+    max_ns: u64,
 }
 
 impl PauseStats {
@@ -313,29 +320,35 @@ impl PauseStats {
     pub const fn new() -> Self {
         Self {
             samples_ns: Vec::new(),
+            write_index: 0,
+            total_count: 0,
+            max_ns: 0,
         }
     }
 
-    /// Records a single STW pause duration.
+    /// Records a single STW pause duration into a bounded ring buffer.
     pub fn record(&mut self, duration: Duration) {
         let ns = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
-        self.samples_ns.push(ns);
+        self.max_ns = self.max_ns.max(ns);
+        self.total_count = self.total_count.saturating_add(1);
+        if self.samples_ns.len() < MAX_PAUSE_SAMPLES {
+            self.samples_ns.push(ns);
+        } else {
+            self.samples_ns[self.write_index] = ns;
+            self.write_index = (self.write_index + 1) % MAX_PAUSE_SAMPLES;
+        }
     }
 
     /// Total number of recorded STW pauses.
     #[must_use]
-    pub fn count(&self) -> usize {
-        self.samples_ns.len()
+    pub const fn count(&self) -> usize {
+        self.total_count
     }
 
     /// Maximum observed STW pause duration.
     #[must_use]
-    pub fn max(&self) -> Duration {
-        self.samples_ns
-            .iter()
-            .copied()
-            .max()
-            .map_or(Duration::ZERO, Duration::from_nanos)
+    pub const fn max(&self) -> Duration {
+        Duration::from_nanos(self.max_ns)
     }
 
     /// Percentile pause duration (e.g., `0.99` for p99, `0.50` for median).
@@ -426,6 +439,7 @@ impl SatbCoordinator {
     ) -> Result<Self, crate::error::GcError> {
         let shared = Arc::new(SatbShared {
             active: AtomicBool::new(false),
+            mutator_only: AtomicBool::new(false),
             pause_requested: AtomicBool::new(false),
             epoch: AtomicU32::new(0),
             satb_buffer: Mutex::new(Vec::new()),
@@ -501,6 +515,7 @@ impl SatbCoordinator {
         if let Ok(mut ctrl) = self.shared.control.lock()
             && matches!(ctrl.state, WorkerState::Idle)
             && !self.shared.pause_requested.load(Ordering::Acquire)
+            && !self.shared.mutator_only.load(Ordering::Acquire)
         {
             ctrl.state = WorkerState::Running { epoch };
             self.shared.wake_worker.notify_one();
@@ -514,6 +529,7 @@ impl SatbCoordinator {
 
     /// Starts a concurrent SATB mark cycle and wakes the background marker thread.
     pub(crate) fn start_cycle(&self, epoch: u32, initial_gray: Vec<CompressedPtr>) {
+        self.shared.mutator_only.store(false, Ordering::Release);
         self.shared.pause_requested.store(false, Ordering::Release);
         if let Ok(mut gray) = self.shared.gray_queue.lock() {
             gray.clear();
@@ -530,6 +546,30 @@ impl SatbCoordinator {
         if let Ok(mut ctrl) = self.shared.control.lock() {
             ctrl.state = WorkerState::Running { epoch };
             self.shared.wake_worker.notify_one();
+        }
+    }
+
+    /// Starts an incremental SATB mark cycle solely on the owning mutator thread
+    /// when no registered type supports concurrent `Sync` tracing.
+    pub(crate) fn start_mutator_only_cycle(&self, _epoch: u32, initial_gray: Vec<CompressedPtr>) {
+        self.shared.mutator_only.store(true, Ordering::Release);
+        self.shared.pause_requested.store(false, Ordering::Release);
+        if let Ok(mut gray) = self.shared.gray_queue.lock() {
+            gray.clear();
+        }
+        if let Ok(mut mgray) = self.shared.mutator_gray_queue.lock() {
+            mgray.clear();
+            mgray.extend(initial_gray);
+        }
+        if let Ok(mut satb) = self.shared.satb_buffer.lock() {
+            satb.clear();
+        }
+        self.shared.active.store(true, Ordering::Release);
+
+        if let Ok(mut ctrl) = self.shared.control.lock()
+            && matches!(ctrl.state, WorkerState::Running { .. })
+        {
+            ctrl.state = WorkerState::Idle;
         }
     }
 
@@ -677,13 +717,75 @@ impl SatbCoordinator {
         }
     }
 
-    /// Takes currently queued `!Sync` objects that must be traced on the owning mutator thread.
-    pub(crate) fn take_mutator_gray(&self) -> Vec<CompressedPtr> {
-        let mut out = Vec::new();
-        if let Ok(mut mgray) = self.shared.mutator_gray_queue.lock() {
-            out.extend(mgray.drain(..));
+    /// Returns `true` when the background marker has drained all currently available `Sync` work.
+    ///
+    /// Lock ordering matches `satb_loom_model`: `satb_buffer -> gray_queue -> mutator_gray_queue -> control`.
+    pub(crate) fn is_idle(&self) -> bool {
+        let Ok(satb) = self.shared.satb_buffer.try_lock() else {
+            return false;
+        };
+        if !satb.is_empty() {
+            return false;
         }
-        out
+        let Ok(gray) = self.shared.gray_queue.try_lock() else {
+            return false;
+        };
+        if !gray.is_empty() {
+            return false;
+        }
+        let Ok(mgray) = self.shared.mutator_gray_queue.try_lock() else {
+            return false;
+        };
+        if !mgray.is_empty() {
+            return false;
+        }
+        let Ok(ctrl) = self.shared.control.try_lock() else {
+            return false;
+        };
+        !matches!(ctrl.state, WorkerState::Running { .. }) && !ctrl.in_flight
+    }
+
+    /// Returns `true` when the active cycle runs solely on the owning mutator thread.
+    pub(crate) fn is_mutator_only(&self) -> bool {
+        self.shared.mutator_only.load(Ordering::Acquire)
+    }
+
+    /// Drains pending SATB pre-write entries for mutator-only incremental marking.
+    pub(crate) fn take_satb_buffer(&self) -> Vec<CompressedPtr> {
+        self.shared
+            .satb_buffer
+            .lock()
+            .map_or_else(|_| Vec::new(), |mut satb| std::mem::take(&mut *satb))
+    }
+
+    /// Takes up to `max` queued `!Sync` objects for cooperative main-thread tracing.
+    ///
+    /// Returns the popped batch and whether additional `!Sync` entries remain queued.
+    pub(crate) fn take_mutator_gray_up_to(&self, max: usize) -> (Vec<CompressedPtr>, bool) {
+        let mut out = Vec::new();
+        let mut has_more = false;
+        if let Ok(mut mgray) = self.shared.mutator_gray_queue.lock() {
+            for _ in 0..max {
+                let Some(ptr) = mgray.pop_front() else {
+                    break;
+                };
+                out.push(ptr);
+            }
+            has_more = !mgray.is_empty();
+        }
+        (out, has_more)
+    }
+
+    /// Returns unvisited `!Sync` gray objects back to the front of the mutator queue.
+    pub(crate) fn push_mutator_gray_back(&self, mut pending: VecDeque<CompressedPtr>) {
+        if pending.is_empty() {
+            return;
+        }
+        if let Ok(mut mgray) = self.shared.mutator_gray_queue.lock() {
+            while let Some(ptr) = pending.pop_back() {
+                mgray.push_front(ptr);
+            }
+        }
     }
 
     /// Drains all remaining gray, mutator-gray, and SATB pre-write pointers for Final Remark.
@@ -739,6 +841,7 @@ impl SatbCoordinator {
     /// Ends the active SATB marking cycle after Final Remark completes.
     pub(crate) fn finish_cycle(&self) {
         self.shared.active.store(false, Ordering::Release);
+        self.shared.mutator_only.store(false, Ordering::Release);
         self.shared.pause_requested.store(false, Ordering::Release);
         if let Ok(mut ctrl) = self.shared.control.lock()
             && matches!(ctrl.state, WorkerState::Running { .. })

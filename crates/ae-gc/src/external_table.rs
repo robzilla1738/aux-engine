@@ -132,6 +132,7 @@ impl fmt::Debug for ExternalHandle {
 struct ExternalSlot {
     generation: u16,
     tag: ExternalTypeTag,
+    byte_len: usize,
     payload: Option<Box<dyn Any + Send>>,
 }
 
@@ -140,6 +141,7 @@ impl fmt::Debug for ExternalSlot {
         f.debug_struct("ExternalSlot")
             .field("generation", &self.generation)
             .field("tag", &self.tag)
+            .field("byte_len", &self.byte_len)
             .field("occupied", &self.payload.is_some())
             .finish()
     }
@@ -152,6 +154,7 @@ pub struct ExternalPointerTable {
     slots: Vec<ExternalSlot>,
     free_list: Vec<u32>,
     live_count: usize,
+    total_bytes: usize,
 }
 
 impl ExternalPointerTable {
@@ -162,10 +165,14 @@ impl ExternalPointerTable {
             slots: Vec::new(),
             free_list: Vec::new(),
             live_count: 0,
+            total_bytes: 0,
         }
     }
 
     /// Inserts a typed external resource under `tag`, returning an unforgeable [`ExternalHandle`].
+    ///
+    /// Byte buffers stored as `Vec<u8>` are charged automatically to [`Self::total_bytes`];
+    /// use [`Self::insert_sized`] for other types holding heap allocations.
     ///
     /// # Errors
     /// Returns [`ExternalPointerError::TableExhausted`] if all 22-bit slot indices are occupied.
@@ -175,11 +182,37 @@ impl ExternalPointerTable {
         value: T,
     ) -> Result<ExternalHandle, ExternalPointerError> {
         let boxed: Box<dyn Any + Send> = Box::new(value);
+        let byte_len = boxed.downcast_ref::<Vec<u8>>().map_or(0, Vec::len);
+        self.insert_boxed(tag, boxed, byte_len)
+    }
+
+    /// Inserts a typed external resource with an explicit heap byte charge.
+    ///
+    /// # Errors
+    /// Returns [`ExternalPointerError::TableExhausted`] if all 22-bit slot indices are occupied.
+    pub fn insert_sized<T: Send + 'static>(
+        &mut self,
+        tag: ExternalTypeTag,
+        value: T,
+        byte_len: usize,
+    ) -> Result<ExternalHandle, ExternalPointerError> {
+        let boxed: Box<dyn Any + Send> = Box::new(value);
+        self.insert_boxed(tag, boxed, byte_len)
+    }
+
+    fn insert_boxed(
+        &mut self,
+        tag: ExternalTypeTag,
+        boxed: Box<dyn Any + Send>,
+        byte_len: usize,
+    ) -> Result<ExternalHandle, ExternalPointerError> {
         if let Some(slot_index) = self.free_list.pop() {
             let slot = &mut self.slots[slot_index as usize];
             slot.tag = tag;
+            slot.byte_len = byte_len;
             slot.payload = Some(boxed);
             self.live_count += 1;
+            self.total_bytes = self.total_bytes.saturating_add(byte_len);
             return ExternalHandle::pack(slot_index, slot.generation)
                 .ok_or(ExternalPointerError::TableExhausted);
         }
@@ -193,10 +226,32 @@ impl ExternalPointerTable {
         self.slots.push(ExternalSlot {
             generation,
             tag,
+            byte_len,
             payload: Some(boxed),
         });
         self.live_count += 1;
+        self.total_bytes = self.total_bytes.saturating_add(byte_len);
         ExternalHandle::pack(slot_index, generation).ok_or(ExternalPointerError::TableExhausted)
+    }
+
+    /// Updates the tracked heap byte charge for a live external handle (for example after buffer resize).
+    ///
+    /// # Errors
+    /// Returns [`ExternalPointerError::InvalidHandle`] or [`ExternalPointerError::TypeMismatch`].
+    pub fn update_bytes(
+        &mut self,
+        handle: ExternalHandle,
+        expected_tag: ExternalTypeTag,
+        byte_len: usize,
+    ) -> Result<(), ExternalPointerError> {
+        let slot = self.lookup_slot_mut(handle, expected_tag)?;
+        let prev = slot.byte_len;
+        slot.byte_len = byte_len;
+        self.total_bytes = self
+            .total_bytes
+            .saturating_sub(prev)
+            .saturating_add(byte_len);
+        Ok(())
     }
 
     /// Validates that `handle` refers to a live slot matching `expected_tag`.
@@ -274,6 +329,7 @@ impl ExternalPointerTable {
             .payload
             .take()
             .ok_or(ExternalPointerError::InvalidHandle)?;
+        let freed_bytes = std::mem::take(&mut slot.byte_len);
         if slot.generation >= GEN_MAX {
             // Never wrap a generation counter: retiring the slot permanently is the only way to
             // guarantee an adversary cannot resurrect stale handles after 1,023 reallocations.
@@ -283,6 +339,7 @@ impl ExternalPointerTable {
             self.free_list.push(slot_index);
         }
         self.live_count -= 1;
+        self.total_bytes = self.total_bytes.saturating_sub(freed_bytes);
 
         boxed
             .downcast::<T>()
@@ -302,6 +359,7 @@ impl ExternalPointerTable {
         let slot_index = handle.slot_index();
         let slot = self.lookup_slot_mut(handle, expected_tag)?;
         slot.payload = None;
+        let freed_bytes = std::mem::take(&mut slot.byte_len);
         if slot.generation >= GEN_MAX {
             // Never wrap a generation counter: retiring the slot permanently is the only way to
             // guarantee an adversary cannot resurrect stale handles after 1,023 reallocations.
@@ -311,6 +369,7 @@ impl ExternalPointerTable {
             self.free_list.push(slot_index);
         }
         self.live_count -= 1;
+        self.total_bytes = self.total_bytes.saturating_sub(freed_bytes);
         Ok(())
     }
 
@@ -318,6 +377,12 @@ impl ExternalPointerTable {
     #[must_use]
     pub const fn live_count(&self) -> usize {
         self.live_count
+    }
+
+    /// Total heap bytes charged across currently live external handles.
+    #[must_use]
+    pub const fn total_bytes(&self) -> usize {
+        self.total_bytes
     }
 
     /// Total slot capacity allocated across live and recycled slots.

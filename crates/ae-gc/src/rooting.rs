@@ -209,6 +209,13 @@ pub unsafe trait Trace: 'static {
     fn dom_node_slot(&self) -> Option<NodeSlot> {
         None
     }
+
+    /// Approximate heap bytes owned outside the GC cage by this cell (for example
+    /// Rust `String` or `Vec` buffers), charged to the GC heap budget at allocation
+    /// and released when the cell is swept.
+    fn external_bytes(&self) -> usize {
+        0
+    }
 }
 
 /// Lifetime-branded handle to a GC-managed object inside the 32 GiB heap cage.

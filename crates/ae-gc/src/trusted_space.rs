@@ -23,8 +23,8 @@ use crate::cell_starts::{CellStart, CellStarts};
 use crate::error::GcError;
 use crate::rooting::{PointerUpdater, Trace, Tracer};
 
-const MARK_SEGMENT_LEN: usize = 4096;
-const MARK_SEGMENT_COUNT: usize = 2048; // 8,388,608 concurrent live cell slots
+const MARK_SEGMENT_LEN: usize = 65_536;
+const MARK_SEGMENT_COUNT: usize = 128; // 8,388,608 concurrent live cell slots
 const DIR_SHARDS: usize = 64;
 
 /// Multiplicative hasher for cage-relative cell addresses.
@@ -164,6 +164,7 @@ pub(crate) type SyncTraceFn = fn(&CageMapping, CompressedPtr, &mut Tracer<'_>);
 pub(crate) type UpdateFn = fn(&mut HeapCage, CompressedPtr, &mut PointerUpdater<'_>);
 pub(crate) type DropFn = fn(&mut HeapCage, CompressedPtr);
 pub(crate) type DomSlotFn = fn(&HeapCage, CompressedPtr) -> Result<Option<NodeSlot>, GcError>;
+pub(crate) type ExternalBytesFn = fn(&HeapCage, CompressedPtr) -> usize;
 
 /// Out-of-cage type descriptor storing size, alignment, and GC dispatch hooks.
 #[derive(Clone)]
@@ -191,6 +192,8 @@ pub struct TypeDescriptor {
     pub(crate) drop_fn: DropFn,
     /// Reads the `NodeSlot` currently embedded in the cell, if the type exposes one.
     pub(crate) dom_slot_fn: DomSlotFn,
+    /// Reads approximate out-of-cage heap bytes owned by a live cell.
+    pub(crate) external_bytes_fn: ExternalBytesFn,
 }
 
 impl fmt::Debug for TypeDescriptor {
@@ -215,6 +218,8 @@ pub(crate) struct CellRecord {
     pub(crate) align: usize,
     pub(crate) region: CellRegion,
     pub(crate) dom_slot: Option<NodeSlot>,
+    /// Out-of-cage heap bytes charged to `TrustedSpace` when this cell was inserted.
+    pub(crate) external_bytes: usize,
     /// Position of this cell's entry in the dense [`TrustedSpace::live_list`].
     /// Maintained by insert/remove/relocate so Final Remark can scan live cells
     /// with cache-dense iteration instead of hashing the whole cell map.
@@ -260,7 +265,7 @@ struct LiveEntry {
 /// `current_epoch` resets every cell to `MarkColor::White` in **O(1)** time without
 /// scanning the heap during STW Initial Mark.
 pub(crate) struct MarkSlab {
-    segments: Vec<OnceLock<Box<[AtomicU64; MARK_SEGMENT_LEN]>>>,
+    segments: Vec<OnceLock<Box<[AtomicU64]>>>,
 }
 
 impl fmt::Debug for MarkSlab {
@@ -287,24 +292,28 @@ impl MarkSlab {
         let seg_idx = idx / MARK_SEGMENT_LEN;
         let off = idx % MARK_SEGMENT_LEN;
         let cell = self.segments.get(seg_idx)?;
-        let segment = cell.get_or_init(|| Box::new(std::array::from_fn(|_| AtomicU64::new(0))));
+        let segment = cell.get_or_init(|| {
+            let mut words = Vec::with_capacity(MARK_SEGMENT_LEN);
+            words.resize_with(MARK_SEGMENT_LEN, || AtomicU64::new(0));
+            words.into_boxed_slice()
+        });
         Some(&segment[off])
     }
 
     /// Borrows the first mark segment when it is already allocated.
     ///
-    /// Cell mark slots are issued densely from zero and freed slots are recycled, so in
-    /// practice every live slot lands in segment 0. The Final Remark white scan hoists
-    /// this borrow out of its per-cell loop, replacing a vector index plus an
-    /// `OnceLock` probe per object with one bounds check.
-    fn segment_zero(&self) -> Option<&[AtomicU64; MARK_SEGMENT_LEN]> {
-        self.segments.first()?.get().map(|boxed| &**boxed)
+    /// Cell mark slots are issued densely from zero and freed slots are recycled, so
+    /// active JS heaps up to `65_536` live slots stay on segment 0. The Final Remark
+    /// white scan hoists this borrow out of its per-cell loop, replacing a vector
+    /// index plus an `OnceLock` probe per object with one bounds check.
+    fn segment_zero(&self) -> Option<&[AtomicU64]> {
+        self.segments.first()?.get().map(std::ops::Deref::deref)
     }
 
     /// Reads the color of a segment-0 slot without any lookup (see `segment_zero`).
     /// Slots outside segment 0 must use [`MarkSlab::color_of`].
     fn color_of_segment_zero(
-        segment: &[AtomicU64; MARK_SEGMENT_LEN],
+        segment: &[AtomicU64],
         mark_slot: u32,
         current_epoch: u32,
     ) -> MarkColor {
@@ -511,6 +520,8 @@ pub struct TrustedSpace {
     /// `true` while `directory` is synchronized for an active SATB concurrent major cycle.
     /// When `false`, short-lived nursery allocations and minor scavenges skip sharded lock churn.
     directory_active: bool,
+    total_external_bytes: usize,
+    nursery_external_bytes: usize,
     shapes: Vec<ShapeDescriptor>,
 }
 
@@ -543,6 +554,8 @@ impl TrustedSpace {
             mark_slab: Arc::new(MarkSlab::new()),
             directory: Arc::new(ConcurrentCellDirectory::new()),
             directory_active: false,
+            total_external_bytes: 0,
+            nursery_external_bytes: 0,
             shapes: Vec::new(),
         }
     }
@@ -599,6 +612,7 @@ impl TrustedSpace {
             update_fn: update_trampoline::<T>,
             drop_fn: drop_trampoline::<T>,
             dom_slot_fn: dom_slot_trampoline::<T>,
+            external_bytes_fn: external_bytes_trampoline::<T>,
         });
         self.type_id_to_desc.insert(tid, id);
         Ok(id)
@@ -837,6 +851,45 @@ impl TrustedSpace {
         })
     }
 
+    /// Total out-of-cage heap bytes charged by live cells.
+    #[must_use]
+    pub const fn total_external_bytes(&self) -> usize {
+        self.total_external_bytes
+    }
+
+    /// Out-of-cage heap bytes charged by live cells currently in the nursery.
+    #[must_use]
+    pub const fn nursery_external_bytes(&self) -> usize {
+        self.nursery_external_bytes
+    }
+
+    /// Recomputes and updates the charged external bytes for an initialized cell (for example after snapshot restore).
+    pub(crate) fn refresh_external_bytes(&mut self, cage: &HeapCage, ptr: CompressedPtr) {
+        let Some(record) = self.cells.get(&ptr) else {
+            return;
+        };
+        let Some(descriptor) = self.descriptors.get(record.descriptor_id.0 as usize) else {
+            return;
+        };
+        let next = (descriptor.external_bytes_fn)(cage, ptr);
+        let Some(record) = self.cells.get_mut(&ptr) else {
+            return;
+        };
+        let prev = record.external_bytes;
+        let is_nursery = matches!(record.region, CellRegion::Nursery { .. });
+        record.external_bytes = next;
+        self.total_external_bytes = self
+            .total_external_bytes
+            .saturating_sub(prev)
+            .saturating_add(next);
+        if is_nursery {
+            self.nursery_external_bytes = self
+                .nursery_external_bytes
+                .saturating_sub(prev)
+                .saturating_add(next);
+        }
+    }
+
     pub(crate) fn insert_cell(
         &mut self,
         ptr: CompressedPtr,
@@ -844,6 +897,7 @@ impl TrustedSpace {
         region: CellRegion,
         dom_slot: Option<NodeSlot>,
         allocate_black_epoch: Option<u32>,
+        external_bytes: usize,
     ) -> Result<u32, GcError> {
         let desc = self
             .descriptors
@@ -868,6 +922,7 @@ impl TrustedSpace {
             align,
             region,
             dom_slot,
+            external_bytes,
             live_index: u32::try_from(self.live_list.len()).unwrap_or(u32::MAX),
             in_extents_map,
         };
@@ -878,11 +933,21 @@ impl TrustedSpace {
         });
         self.cells.insert(ptr, record);
         self.starts.insert(ptr, descriptor_id);
+        self.total_external_bytes = self.total_external_bytes.saturating_add(external_bytes);
+        if matches!(region, CellRegion::Nursery { .. }) {
+            self.nursery_external_bytes =
+                self.nursery_external_bytes.saturating_add(external_bytes);
+        }
         // Concurrent publication is deliberately a separate second phase. The heap first finishes
         // object initialization, metadata registration, and allocation-edge capture; only then may
         // the background marker observe this cell in the lock-free directory.
         let _ = trace_sync;
         Ok(mark_slot)
+    }
+
+    /// Returns `true` when at least one registered type descriptor supports concurrent `Sync` tracing.
+    pub(crate) fn has_sync_descriptors(&self) -> bool {
+        self.descriptors.iter().any(|d| d.trace_sync_fn.is_some())
     }
 
     /// Synchronizes the sharded concurrent marker directory with the live cells
@@ -980,6 +1045,14 @@ impl TrustedSpace {
             self.live_list.retain(|entry| entry.ptr != ptr);
         }
         self.release_cell_extent(ptr, record.size, record.in_extents_map);
+        self.total_external_bytes = self
+            .total_external_bytes
+            .saturating_sub(record.external_bytes);
+        if matches!(record.region, CellRegion::Nursery { .. }) {
+            self.nursery_external_bytes = self
+                .nursery_external_bytes
+                .saturating_sub(record.external_bytes);
+        }
         if in_directory {
             // Entries persist across inactive cycles, so remove published cells
             // even when the directory is currently inactive; otherwise a later
@@ -1008,8 +1081,19 @@ impl TrustedSpace {
         let new_ptr = destination.ptr;
         self.release_cell_extent(old_ptr, record.size, record.in_extents_map);
         record.in_extents_map = self.record_cell_extent(destination);
+        let was_nursery = matches!(record.region, CellRegion::Nursery { .. });
+        let is_nursery = matches!(new_region, CellRegion::Nursery { .. });
         record.ptr = new_ptr;
         record.region = new_region;
+        if was_nursery && !is_nursery {
+            self.nursery_external_bytes = self
+                .nursery_external_bytes
+                .saturating_sub(record.external_bytes);
+        } else if !was_nursery && is_nursery {
+            self.nursery_external_bytes = self
+                .nursery_external_bytes
+                .saturating_add(record.external_bytes);
+        }
         // The mark slot travels with the object; only the address changes in the dense list.
         let live_index = record.live_index as usize;
         let old_in_directory = self
@@ -1085,6 +1169,8 @@ impl TrustedSpace {
         ];
         self.directory_active = false;
         self.directory.clear();
+        self.total_external_bytes = 0;
+        self.nursery_external_bytes = 0;
     }
 
     #[inline]
@@ -1101,6 +1187,14 @@ impl TrustedSpace {
 
     pub(crate) fn cells_iter(&self) -> impl Iterator<Item = &CellRecord> {
         self.cells.values()
+    }
+
+    pub(crate) fn color_of_slot(&self, mark_slot: u32, current_epoch: u32) -> MarkColor {
+        self.mark_slab.color_of(mark_slot, current_epoch)
+    }
+
+    pub(crate) fn mark_black_slot(&self, mark_slot: u32, current_epoch: u32) {
+        self.mark_slab.mark_black(mark_slot, current_epoch);
     }
 
     pub(crate) fn color_of(&self, ptr: CompressedPtr, current_epoch: u32) -> MarkColor {
@@ -1303,4 +1397,9 @@ fn dom_slot_trampoline<T: Trace + 'static>(
     cage.cell_ref(&verified)
         .map(Trace::dom_node_slot)
         .map_err(GcError::Cage)
+}
+
+fn external_bytes_trampoline<T: Trace + 'static>(cage: &HeapCage, ptr: CompressedPtr) -> usize {
+    let verified = VerifiedCell::<T>::new_verified(ptr);
+    cage.cell_ref(&verified).map_or(0, Trace::external_bytes)
 }

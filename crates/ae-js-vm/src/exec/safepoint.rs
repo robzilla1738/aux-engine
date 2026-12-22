@@ -143,6 +143,15 @@ impl<'gc> Interp<'gc> {
         self.scope
             .collect_minor_with_stack_roots(&mut ptrs)
             .map_err(fail_gc)?;
+        let dead_buffers = self.scope.drain_finalization_registry(self.buffer_registry);
+        for record in dead_buffers {
+            if let Ok(raw) = u32::try_from(record.held_value) {
+                let _removed = self.scope.remove_external::<Vec<u8>>(
+                    ae_gc::ExternalHandle::from_raw(raw),
+                    ae_gc::ExternalTypeTag::BACKING_STORE,
+                );
+            }
+        }
         self.gc_epoch = self.gc_epoch.saturating_add(1);
         self.apply_stack_ptrs(&ptrs)?;
         ptrs.clear();

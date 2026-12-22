@@ -737,3 +737,338 @@ fn h2_reset_stream_emits_rst_frame_on_cancel() -> Result<(), Box<dyn std::error:
     )));
     Ok(())
 }
+
+struct ServiceTempDir(std::path::PathBuf);
+
+impl ServiceTempDir {
+    fn new(label: &str) -> std::io::Result<Self> {
+        static SEQ: AtomicUsize = AtomicUsize::new(1);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("ae-net08-svc-{label}-{}-{id}", std::process::id()));
+        std::fs::create_dir_all(&path)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for ServiceTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RecordedHttpRequest {
+    path: String,
+    headers: Vec<(String, String)>,
+}
+
+impl RecordedHttpRequest {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+type RequestLog = Arc<std::sync::Mutex<Vec<RecordedHttpRequest>>>;
+
+fn spawn_recording_http_server<F>(
+    handler: F,
+) -> std::io::Result<(
+    SocketAddr,
+    RequestLog,
+    Arc<AtomicBool>,
+    thread::JoinHandle<()>,
+)>
+where
+    F: Fn(&RecordedHttpRequest) -> Vec<u8> + Send + Sync + 'static,
+{
+    let listener = StdTcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    listener.set_nonblocking(true)?;
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log_srv = Arc::clone(&log);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let handle = thread::spawn(move || {
+        while !stop_srv.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut sock, _)) => {
+                    let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = vec![0u8; 8192];
+                    let mut total = 0usize;
+                    while total < buf.len() {
+                        match sock.read(&mut buf[total..]) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                total += n;
+                                if buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                thread::sleep(Duration::from_millis(1));
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&buf[..total]);
+                    let mut lines = text.split("\r\n");
+                    let path = lines
+                        .next()
+                        .and_then(|req| req.split_whitespace().nth(1))
+                        .unwrap_or("/")
+                        .to_owned();
+                    let headers = lines
+                        .take_while(|line| !line.is_empty())
+                        .filter_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            Some((k.trim().to_ascii_lowercase(), v.trim().to_owned()))
+                        })
+                        .collect();
+                    let req = RecordedHttpRequest { path, headers };
+                    let resp = handler(&req);
+                    if let Ok(mut guard) = log_srv.lock() {
+                        guard.push(req);
+                    }
+                    let _ = sock.write_all(&resp);
+                    let _ = sock.flush();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    Ok((addr, log, stop, handle))
+}
+
+#[test]
+fn network_service_warm_reload_sends_zero_fresh_and_304_for_stale()
+-> Result<(), Box<dyn std::error::Error>> {
+    const LM: &str = "Sun, 06 Nov 1994 08:49:37 GMT";
+    let (addr, log, stop, srv) = spawn_recording_http_server(|req| match req.path.as_str() {
+        "/fresh.css" => {
+            let body = b"body{color:black}";
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nCache-Control: max-age=3600\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .into_bytes()
+            .into_iter()
+            .chain(body.iter().copied())
+            .collect()
+        }
+        "/stale.js" => {
+            if req.header("if-none-match") == Some("\"etag-v1\"") {
+                b"HTTP/1.1 304 Not Modified\r\nCache-Control: max-age=3600\r\nETag: \"etag-v1\"\r\nConnection: close\r\n\r\n".to_vec()
+            } else {
+                let body = b"console.log(1);";
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nCache-Control: max-age=0\r\nETag: \"etag-v1\"\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .into_bytes()
+                .into_iter()
+                .chain(body.iter().copied())
+                .collect()
+            }
+        }
+        "/lm.txt" => {
+            if req.header("if-modified-since") == Some(LM) {
+                format!(
+                    "HTTP/1.1 304 Not Modified\r\nCache-Control: max-age=3600\r\nLast-Modified: {LM}\r\nConnection: close\r\n\r\n"
+                )
+                .into_bytes()
+            } else {
+                let body = b"last-modified-body";
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nLast-Modified: {LM}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .into_bytes()
+                .into_iter()
+                .chain(body.iter().copied())
+                .collect()
+            }
+        }
+        "/nostore.json" => {
+            let body = b"{\"ok\":true}";
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .into_bytes()
+            .into_iter()
+            .chain(body.iter().copied())
+            .collect()
+        }
+        _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+    })?;
+
+    let dir = ServiceTempDir::new("warm-reload")?;
+    let tls = test_client_config();
+    let partition = make_partition(7, "http", "127.0.0.1", Some(addr.port()))?;
+
+    // Cold load: all 4 resources hit the server.
+    {
+        let svc = NetworkService::with_disk_cache(
+            test_ua(),
+            Arc::clone(&tls),
+            dir.0.clone(),
+            1024 * 1024,
+            4 * 1024 * 1024,
+        )?;
+        for (path, expected) in [
+            ("/fresh.css", &b"body{color:black}"[..]),
+            ("/stale.js", &b"console.log(1);"[..]),
+            ("/lm.txt", &b"last-modified-body"[..]),
+            ("/nostore.json", &b"{\"ok\":true}"[..]),
+        ] {
+            let (_, rx) = svc.start(RequestDescriptor::get(
+                &format!("http://{addr}{path}"),
+                partition.clone(),
+            ))?;
+            let (head, body) = collect_body(&rx, Duration::from_secs(3))?;
+            assert_eq!(head.status, 200);
+            assert!(!head.from_cache, "{path} cold load must hit network");
+            assert_eq!(body, expected);
+        }
+    }
+    let cold_count = log.lock().map_err(|_| "lock poisoned")?.len();
+    assert_eq!(cold_count, 4);
+
+    // Warm reload on a brand-new NetworkService instance using the same disk dir.
+    let svc2 = NetworkService::with_disk_cache(
+        test_ua(),
+        tls,
+        dir.0.clone(),
+        1024 * 1024,
+        4 * 1024 * 1024,
+    )?;
+    for (path, expected, expect_cache) in [
+        ("/fresh.css", &b"body{color:black}"[..], true),
+        ("/stale.js", &b"console.log(1);"[..], true),
+        ("/lm.txt", &b"last-modified-body"[..], true),
+        ("/nostore.json", &b"{\"ok\":true}"[..], false),
+    ] {
+        let (_, rx) = svc2.start(RequestDescriptor::get(
+            &format!("http://{addr}{path}"),
+            partition.clone(),
+        ))?;
+        let (head, body) = collect_body(&rx, Duration::from_secs(3))?;
+        assert_eq!(head.status, 200);
+        assert_eq!(head.from_cache, expect_cache, "{path}");
+        assert_eq!(body, expected);
+    }
+
+    let warm_requests: Vec<RecordedHttpRequest> = log
+        .lock()
+        .map_err(|_| "lock poisoned")?
+        .iter()
+        .skip(cold_count)
+        .cloned()
+        .collect();
+    assert_eq!(
+        warm_requests
+            .iter()
+            .filter(|r| r.path == "/fresh.css")
+            .count(),
+        0,
+        "fresh item must send 0 requests on warm reload"
+    );
+    let stale_req = warm_requests
+        .iter()
+        .find(|r| r.path == "/stale.js")
+        .ok_or("expected conditional request for /stale.js")?;
+    assert_eq!(stale_req.header("if-none-match"), Some("\"etag-v1\""));
+    let lm_req = warm_requests
+        .iter()
+        .find(|r| r.path == "/lm.txt")
+        .ok_or("expected conditional request for /lm.txt")?;
+    assert_eq!(lm_req.header("if-modified-since"), Some(LM));
+    assert_eq!(
+        warm_requests
+            .iter()
+            .filter(|r| r.path == "/nostore.json")
+            .count(),
+        1
+    );
+
+    stop.store(true, Ordering::Release);
+    srv.join().map_err(|_| "server panicked")?;
+    Ok(())
+}
+
+#[test]
+fn network_service_clear_site_data_clears_origin_cache_and_cookies()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (addr, log, stop, srv) = spawn_recording_http_server(|req| {
+        match req.path.as_str() {
+        "/cached.txt" => {
+            let body = b"secret-cached";
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nCache-Control: max-age=3600\r\nSet-Cookie: sid=1; Path=/\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .into_bytes()
+            .into_iter()
+            .chain(body.iter().copied())
+            .collect()
+        }
+        "/logout" => b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nClear-Site-Data: \"cache\", \"cookies\"\r\nConnection: close\r\n\r\n".to_vec(),
+        _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+    }
+    })?;
+
+    let dir = ServiceTempDir::new("csd")?;
+    let svc = NetworkService::with_disk_cache(
+        test_ua(),
+        test_client_config(),
+        dir.0.clone(),
+        1024 * 1024,
+        4 * 1024 * 1024,
+    )?;
+    let partition = make_partition(9, "http", "127.0.0.1", Some(addr.port()))?;
+    let cached_url = format!("http://{addr}/cached.txt");
+
+    let (_, rx1) = svc.start(RequestDescriptor::get(&cached_url, partition.clone()))?;
+    assert!(!collect_body(&rx1, Duration::from_secs(3))?.0.from_cache);
+
+    let (_, rx2) = svc.start(RequestDescriptor::get(&cached_url, partition.clone()))?;
+    assert!(collect_body(&rx2, Duration::from_secs(3))?.0.from_cache);
+
+    let (_, rx_logout) = svc.start(RequestDescriptor::get(
+        &format!("http://{addr}/logout"),
+        partition.clone(),
+    ))?;
+    assert_eq!(
+        collect_body(&rx_logout, Duration::from_secs(3))?.0.status,
+        200
+    );
+
+    let (_, rx3) = svc.start(RequestDescriptor::get(&cached_url, partition))?;
+    assert!(
+        !collect_body(&rx3, Duration::from_secs(3))?.0.from_cache,
+        "Clear-Site-Data cache must evict origin entry"
+    );
+
+    let requests = log.lock().map_err(|_| "lock poisoned")?;
+    let last_cached = requests
+        .iter()
+        .rev()
+        .find(|r| r.path == "/cached.txt")
+        .ok_or("missing final /cached.txt request")?;
+    assert!(
+        last_cached.header("cookie").is_none(),
+        "Clear-Site-Data cookies must clear origin cookie"
+    );
+    drop(requests);
+
+    stop.store(true, Ordering::Release);
+    srv.join().map_err(|_| "server panicked")?;
+    Ok(())
+}

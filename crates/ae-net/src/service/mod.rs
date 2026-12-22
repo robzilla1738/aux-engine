@@ -19,6 +19,7 @@ mod reactor;
 mod tests;
 
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -27,7 +28,6 @@ use std::thread::ThreadId;
 use ae_base::{SiteKey, StoragePartitionId};
 use ae_url::Origin;
 
-use crate::cache::HttpCache;
 use crate::client::{ClientError, NegotiatedProtocol, RedirectMode, Timeouts, shared_tls_config};
 use crate::cookies::{Cookie, CookieStore};
 use crate::headers::Headers;
@@ -222,12 +222,14 @@ pub enum LoadCommand {
 }
 
 /// Shared state owned by the reactor for one [`StoragePartitionId`].
+///
+/// The HTTP cache is held once on the reactor thread keyed by
+/// [`crate::cache::CachePartitionKey`] so one global memory+disk LRU budget
+/// governs all storage partitions.
 #[derive(Debug, Default)]
 pub struct PartitionState {
     /// Partitioned cookie jar (CHIPS-aware).
     pub cookies: CookieStore,
-    /// Partitioned HTTP cache.
-    pub cache: HttpCache,
     /// HSTS host policy cache.
     pub hsts: HstsStore,
 }
@@ -258,7 +260,26 @@ impl NetworkService {
         user_agent: UserAgent,
         tls_config: Arc<rustls::ClientConfig>,
     ) -> Result<Self, ClientError> {
-        let reactor = ReactorHandle::spawn(user_agent, tls_config)?;
+        let reactor = ReactorHandle::spawn(user_agent, tls_config, None)?;
+        Ok(Self {
+            reactor,
+            next_id: AtomicU64::new(1),
+        })
+    }
+
+    /// Creates a service backed by a persistent disk HTTP cache and HSTS store under `dir`.
+    pub fn with_disk_cache(
+        user_agent: UserAgent,
+        tls_config: Arc<rustls::ClientConfig>,
+        dir: PathBuf,
+        max_memory_bytes: usize,
+        max_disk_bytes: usize,
+    ) -> Result<Self, ClientError> {
+        let reactor = ReactorHandle::spawn(
+            user_agent,
+            tls_config,
+            Some((dir, max_memory_bytes, max_disk_bytes)),
+        )?;
         Ok(Self {
             reactor,
             next_id: AtomicU64::new(1),

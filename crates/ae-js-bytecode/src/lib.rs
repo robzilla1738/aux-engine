@@ -126,7 +126,7 @@ mod tests {
 
     #[test]
     fn private_field_chain_is_shared_not_copied_per_initializer() -> Result<(), String> {
-        let (program, small) = private_field_class(128)?;
+        let (program, _) = private_field_class(128)?;
         // Every function defined under the class body captures the same
         // chain allocation; a per-function copy made N fields cost O(N^2).
         let mut chains = program

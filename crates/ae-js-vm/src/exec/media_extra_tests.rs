@@ -43,7 +43,10 @@ fn play_on_unsupported_source_rejects_keeps_paused_and_sets_error() -> Result<()
          + '|' + (video.error && video.error.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED)
          + '|' + (video.error && video.error.message.length > 0)",
     )?;
-    assert_eq!(result.value, "rejected|true|NotSupportedError|true|true|true|true|true");
+    assert_eq!(
+        result.value,
+        "rejected|true|NotSupportedError|true|true|true|true|true"
+    );
     Ok(())
 }
 

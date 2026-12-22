@@ -112,6 +112,8 @@ const KEY_TEXT_TRACK_LIST: &str = "media.textTrackList.proto";
 const KEY_TEXT_TRACK_CUE: &str = "media.textTrackCue.proto";
 const KEY_TEXT_TRACK_CUE_LIST: &str = "media.textTrackCueList.proto";
 const KEY_VTT_CUE: &str = "media.vttCue.proto";
+const MEDIA_ERR_SRC_NOT_SUPPORTED: f64 = 4.0;
+const NO_SUPPORTED_SOURCES: &str = "The element has no supported sources.";
 
 /// Whether `id` belongs to this media extension module.
 pub(crate) fn owns(id: u32) -> bool {
@@ -354,7 +356,7 @@ pub(crate) fn install<'gc>(
                 ("MEDIA_ERR_ABORTED", 1.0),
                 ("MEDIA_ERR_NETWORK", 2.0),
                 ("MEDIA_ERR_DECODE", 3.0),
-                ("MEDIA_ERR_SRC_NOT_SUPPORTED", 4.0),
+                ("MEDIA_ERR_SRC_NOT_SUPPORTED", MEDIA_ERR_SRC_NOT_SUPPORTED),
             ],
         },
         MediaSpec {
@@ -981,12 +983,59 @@ impl<'gc> Interp<'gc> {
         self.construct(date_ctor, vec![Val::number(0.0)])
     }
 
+    /// `HTMLMediaElement.prototype.play()`.
+    ///
+    /// Spec: WHATWG HTML §4.8.11.7 ("Playing the media resource") and
+    /// §4.8.11.1 (`MediaError`). Because this host has no media decoder
+    /// backend, no source is supported: `paused` stays `true`, `error` is set
+    /// to a `MediaError` with `MEDIA_ERR_SRC_NOT_SUPPORTED`, and the returned
+    /// promise rejects with a `NotSupportedError` `DOMException`.
     fn media_element_play(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let _ = self.media_element_handle(this)?;
-        self.set_str(this, "__aeMediaPaused", Val::bool(false), true)?;
-        let promise = self.new_async_promise()?;
-        self.async_resolve_result(promise, Val::undef())?;
-        Ok(Val::from_cell(promise))
+        self.with_native_roots(|vm| {
+            let this_root = vm.root_native(this);
+            let this = this_root.get(vm);
+            vm.set_str(this, "__aeMediaPaused", Val::bool(true), true)?;
+            let existing = vm.get_str(this, "__aeMediaError")?;
+            let already_unsupported = if vm.media_check_any(existing, &["MediaError"]).is_ok() {
+                let code = vm.get_str(existing, "\0code")?;
+                !vm.is_undefined(code)
+                    && vm.to_number(code)?.to_bits() == MEDIA_ERR_SRC_NOT_SUPPORTED.to_bits()
+            } else {
+                false
+            };
+            if !already_unsupported {
+                let (error_cell, error_val) = vm.media_alloc(KEY_MEDIA_ERROR, "MediaError")?;
+                let error_cell_root = vm.root_cell(error_cell);
+                let error_root = vm.root_native(error_val);
+                let message = vm.new_string(NO_SUPPORTED_SOURCES)?;
+                let error_cell = error_cell_root.get(vm);
+                vm.def_val(
+                    error_cell,
+                    &PKey::Str("\0code".into()),
+                    Val::number(MEDIA_ERR_SRC_NOT_SUPPORTED),
+                    true,
+                    false,
+                    true,
+                )?;
+                vm.def_val(
+                    error_cell,
+                    &PKey::Str("\0message".into()),
+                    message,
+                    true,
+                    false,
+                    true,
+                )?;
+                let this = this_root.get(vm);
+                vm.set_str(this, "__aeMediaError", error_root.get(vm), true)?;
+            }
+            let promise = vm.new_async_promise()?;
+            let promise_root = vm.root_cell(promise);
+            let reason = vm.dom_exception_value("NotSupportedError", NO_SUPPORTED_SOURCES)?;
+            let promise = promise_root.get(vm);
+            vm.async_reject_result(promise, reason)?;
+            Ok(Val::from_cell(promise))
+        })
     }
 
     fn media_element_pause(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {

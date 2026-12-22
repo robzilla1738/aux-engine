@@ -76,7 +76,7 @@ impl ServerCertVerifier for PinnedTestCertVerifier {
     }
 }
 
-fn test_server_config(alpn: &[&[u8]]) -> TestResult<Arc<ServerConfig>> {
+pub(crate) fn test_server_config(alpn: &[&[u8]]) -> TestResult<Arc<ServerConfig>> {
     let cert = CertificateDer::from(pem_block_bytes(TEST_CERT_PEM));
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pem_block_bytes(TEST_KEY_PEM)));
     let mut config = ServerConfig::builder()
@@ -86,7 +86,7 @@ fn test_server_config(alpn: &[&[u8]]) -> TestResult<Arc<ServerConfig>> {
     Ok(Arc::new(config))
 }
 
-fn test_client_config() -> Arc<rustls::ClientConfig> {
+pub(crate) fn test_client_config() -> Arc<rustls::ClientConfig> {
     let schemes = rustls::crypto::aws_lc_rs::default_provider()
         .signature_verification_algorithms
         .supported_schemes();

@@ -34,7 +34,7 @@ use crate::cache::{
     CacheDecision, CacheEntry, HttpCache, PartialCacheView, freshness_lifetime,
     is_partial_storable, is_storable, now_unix, partial_response_store_allowed,
 };
-use crate::cookies::{CookieRequest, CookieStore, parse_set_cookie};
+use crate::cookies::CookieStore;
 use crate::h2::{
     CLIENT_INITIAL_CONN_WINDOW, CLIENT_INITIAL_STREAM_WINDOW, H2Connection, H2Event,
     request_headers,
@@ -92,10 +92,13 @@ fn is_document_like(method: &str) -> bool {
 /// An explicit [`FetchRequest::headers`] entry always wins: the default for a
 /// field is withheld when the request already carries it, so exactly one value
 /// reaches the wire.
-fn negotiation_defaults(request: &FetchRequest) -> Vec<(&'static str, &'static str)> {
-    let document_like = is_document_like(&request.method);
+pub(crate) fn negotiation_defaults(
+    method: &str,
+    headers: &Headers,
+) -> Vec<(&'static str, &'static str)> {
+    let document_like = is_document_like(method);
     let mut defaults = Vec::new();
-    if !request.headers.contains("accept") {
+    if !headers.contains("accept") {
         let accept = if document_like {
             DOCUMENT_ACCEPT
         } else {
@@ -103,57 +106,66 @@ fn negotiation_defaults(request: &FetchRequest) -> Vec<(&'static str, &'static s
         };
         defaults.push(("accept", accept));
     }
-    if document_like && !request.headers.contains("accept-language") {
+    if document_like && !headers.contains("accept-language") {
         defaults.push(("accept-language", DOCUMENT_ACCEPT_LANGUAGE));
     }
-    if !request.headers.contains("accept-encoding") {
+    if !headers.contains("accept-encoding") {
         // Byte ranges are defined over the selected representation data,
         // including any content coding (RFC 9110 §14.1.2). When the caller
         // asks for a byte range, advertise identity by default so the offsets
         // refer to the bytes this client decodes and stores; an explicit
         // Accept-Encoding from the caller still wins.
-        let accept_encoding =
-            if request.method.eq_ignore_ascii_case("GET") && request.headers.contains("range") {
-                "identity"
-            } else {
-                DEFAULT_ACCEPT_ENCODING
-            };
+        let accept_encoding = if method.eq_ignore_ascii_case("GET") && headers.contains("range") {
+            "identity"
+        } else {
+            DEFAULT_ACCEPT_ENCODING
+        };
         defaults.push(("accept-encoding", accept_encoding));
     }
     defaults
 }
 
-fn decode_content_encoding(method: &str, response: &mut FetchResponse) -> Result<(), ClientError> {
-    let codings: Vec<String> = response
-        .headers
+pub(crate) fn content_codings(headers: &Headers) -> Vec<String> {
+    headers
         .get_all("content-encoding")
         .into_iter()
         .filter_map(crate::headers::HeaderValue::as_str)
         .flat_map(|v| v.split(','))
         .map(|token| token.trim().to_ascii_lowercase())
         .filter(|token| !token.is_empty() && token != "identity")
-        .collect();
+        .collect()
+}
+
+pub(crate) fn decode_body_codings(
+    codings: &[String],
+    mut decoded: Vec<u8>,
+) -> Result<Vec<u8>, ClientError> {
+    for coding in codings.iter().rev() {
+        decoded = match coding.as_str() {
+            "gzip" | "x-gzip" => ae_codec::inflate_gzip(&decoded, MAX_DECODED_BODY_BYTES)
+                .map_err(|e| ClientError::ContentDecoding(format!("gzip decode: {e}")))?,
+            "deflate" => ae_codec::inflate_http_deflate(&decoded, MAX_DECODED_BODY_BYTES)
+                .map_err(|e| ClientError::ContentDecoding(format!("deflate decode: {e}")))?,
+            "br" => ae_codec::decompress_brotli(&decoded, MAX_DECODED_BODY_BYTES)
+                .map_err(|e| ClientError::ContentDecoding(format!("brotli decode: {e}")))?,
+            other => {
+                return Err(ClientError::ContentDecoding(format!(
+                    "unsupported content-encoding {other}"
+                )));
+            }
+        };
+    }
+    Ok(decoded)
+}
+
+fn decode_content_encoding(method: &str, response: &mut FetchResponse) -> Result<(), ClientError> {
+    let codings = content_codings(&response.headers);
     if codings.is_empty() {
         return Ok(());
     }
     if !method.eq_ignore_ascii_case("HEAD") && !response.body.is_empty() {
-        let mut decoded = std::mem::take(&mut response.body);
-        for coding in codings.iter().rev() {
-            decoded = match coding.as_str() {
-                "gzip" | "x-gzip" => ae_codec::inflate_gzip(&decoded, MAX_DECODED_BODY_BYTES)
-                    .map_err(|e| ClientError::ContentDecoding(format!("gzip decode: {e}")))?,
-                "deflate" => ae_codec::inflate_http_deflate(&decoded, MAX_DECODED_BODY_BYTES)
-                    .map_err(|e| ClientError::ContentDecoding(format!("deflate decode: {e}")))?,
-                "br" => ae_codec::decompress_brotli(&decoded, MAX_DECODED_BODY_BYTES)
-                    .map_err(|e| ClientError::ContentDecoding(format!("brotli decode: {e}")))?,
-                other => {
-                    return Err(ClientError::ContentDecoding(format!(
-                        "unsupported content-encoding {other}"
-                    )));
-                }
-            };
-        }
-        response.body = decoded;
+        let raw = std::mem::take(&mut response.body);
+        response.body = decode_body_codings(&codings, raw)?;
     }
     if let Ok(ce) = crate::headers::HeaderName::new("content-encoding") {
         response.headers.remove(&ce);
@@ -722,23 +734,15 @@ impl FetchRequest {
     }
 }
 
-/// Computes RFC 6265bis §5.2 same-site state from the request's client origin,
-/// top-level site, frame site, and ancestor frame chain. Missing or opaque
-/// context defaults to cross-site.
+/// Computes RFC 6265bis §5.2 same-site state via the single `NetworkService`
+/// cookie implementation.
 fn is_same_site_for_cookies(request: &FetchRequest, target: &Url) -> bool {
-    let Some(target_site) = target.as_site_key() else {
-        return false;
-    };
-    let Some(client_site) = request.client_origin.as_ref().and_then(Origin::to_site_key) else {
-        return false;
-    };
-    target_site == request.partition.top_level_site
-        && target_site == request.partition.frame_site
-        && target_site == client_site
-        && request
-            .ancestor_frame_sites
-            .iter()
-            .all(|site| *site == target_site)
+    crate::service::is_same_site_for_cookies(
+        &request.partition,
+        request.client_origin.as_ref(),
+        &request.ancestor_frame_sites,
+        target,
+    )
 }
 
 /// A client response.
@@ -926,7 +930,7 @@ pub struct HttpClient {
 /// of reloading trust roots for each document/worker client.
 static SHARED_TLS_CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
 
-fn shared_tls_config() -> Result<Arc<rustls::ClientConfig>, ClientError> {
+pub(crate) fn shared_tls_config() -> Result<Arc<rustls::ClientConfig>, ClientError> {
     if let Some(config) = SHARED_TLS_CONFIG.get() {
         return Ok(Arc::clone(config));
     }
@@ -1766,34 +1770,20 @@ impl HttpClient {
         secure: bool,
         same_site_for_cookies: bool,
     ) -> Option<String> {
-        if !request.include_credentials {
-            return None;
-        }
-        let partition_key = format!(
-            "{}://{}",
-            request.partition.top_level_site.scheme(),
-            request.partition.top_level_site.host()
-        );
-        let ctx = CookieRequest {
-            host,
-            path: target.split('?').next().unwrap_or("/"),
-            secure_scheme: secure,
-            same_site_for_cookies,
-            is_top_level_navigation: request.is_top_level_navigation,
-            safe_method: matches!(
-                request.method.as_str(),
-                "GET" | "HEAD" | "OPTIONS" | "TRACE"
-            ),
-            partition: Some(&partition_key),
-            has_storage_access: false,
-            now_unix: now_unix(),
-        };
-        let cookies = self.cookies.cookies_for(&ctx);
-        if cookies.is_empty() {
-            None
-        } else {
-            Some(CookieStore::cookie_header(&cookies))
-        }
+        crate::service::select_cookie_header(
+            &self.cookies,
+            &request.partition,
+            &crate::service::CookieSelection {
+                include_credentials: request.include_credentials,
+                is_top_level_navigation: request.is_top_level_navigation,
+                method: &request.method,
+                host,
+                target,
+                secure,
+                same_site_for_cookies,
+                now_unix: now_unix(),
+            },
+        )
     }
 
     fn process_response_cookies(
@@ -1804,29 +1794,16 @@ impl HttpClient {
         secure: bool,
         headers: &Headers,
     ) {
-        if !request.include_credentials {
-            return;
-        }
-        let now = now_unix();
-        let partition_key = format!(
-            "{}://{}",
-            request.partition.top_level_site.scheme(),
-            request.partition.top_level_site.host()
+        crate::service::store_response_cookies(
+            &mut self.cookies,
+            &request.partition,
+            request.include_credentials,
+            host,
+            target,
+            secure,
+            headers,
+            now_unix(),
         );
-        for value in headers.get_all("set-cookie") {
-            if let Some(text) = value.as_str()
-                && let Ok(cookie) = parse_set_cookie(
-                    text,
-                    host,
-                    target.split('?').next().unwrap_or("/"),
-                    secure,
-                    now,
-                )
-            {
-                self.cookies
-                    .store(cookie, Some(partition_key.clone()), now, secure);
-            }
-        }
     }
 
     /// Performs one round trip, pooling-aware. Returns (response, protocol, connection-to-repool).
@@ -2160,7 +2137,7 @@ impl HttpClient {
         // includes a non-default port.
         drop(headers.append_str("host", authority));
         drop(headers.append_str("user-agent", &self.user_agent.ua_string));
-        for (name, value) in negotiation_defaults(request) {
+        for (name, value) in negotiation_defaults(&request.method, &request.headers) {
             drop(headers.append_str(name, value));
         }
         drop(headers.append_str("connection", "keep-alive"));
@@ -2395,7 +2372,7 @@ impl HttpClient {
             b"user-agent".to_vec(),
             self.user_agent.ua_string.as_bytes().to_vec(),
         ));
-        for (name, value) in negotiation_defaults(request) {
+        for (name, value) in negotiation_defaults(&request.method, &request.headers) {
             fields.push(HpackField::new(
                 name.as_bytes().to_vec(),
                 value.as_bytes().to_vec(),
@@ -2866,7 +2843,13 @@ mod tests {
         );
 
         // Even if a cookie already exists in the jar, include_credentials=false must not send it.
-        let pre = parse_set_cookie("pre=yes; Path=/", "127.0.0.1", "/", false, now_unix())?;
+        let pre = crate::cookies::parse_set_cookie(
+            "pre=yes; Path=/",
+            "127.0.0.1",
+            "/",
+            false,
+            now_unix(),
+        )?;
         client.cookies.store(pre, None, now_unix(), false);
         let mut req2 = FetchRequest::get(&url, p);
         req2.include_credentials = false;

@@ -1353,26 +1353,29 @@ mod tests {
             "extensionless text/plain response must not inline as script: {out}"
         );
 
-        let mut fetcher = super::Fetcher::new(None);
+        let mut fetcher = super::Fetcher::new(&url, None, None);
         let pixel_url = format!("http://{addr}/pixel");
-        assert!(fetcher.get(&pixel_url, super::Destination::Image).is_some());
+        let pixel = fetcher.get(&pixel_url, super::Destination::Image);
         assert!(
-            fetcher
-                .cached_data_url(&pixel_url)
-                .is_some_and(|u| u.starts_with("data:image/png;base64,")),
+            pixel
+                .as_ref()
+                .is_some_and(|res| res.content_type.as_deref() == Some("image/png")),
             "extensionless image/png must preserve header MIME"
         );
         let wrong_png_url = format!("http://{addr}/wrong.png");
+        let wrong_png = fetcher.get(&wrong_png_url, super::Destination::Image);
         assert!(
-            fetcher
-                .get(&wrong_png_url, super::Destination::Image)
-                .is_some()
+            wrong_png
+                .as_ref()
+                .is_some_and(|res| res.content_type.as_deref() == Some("text/plain")),
+            ".png-suffixed text/plain must preserve header MIME"
         );
         assert!(
-            fetcher
-                .cached_data_url(&wrong_png_url)
-                .is_some_and(|u| u.starts_with("data:text/plain;base64,")),
-            ".png-suffixed text/plain must preserve header MIME"
+            fetcher.get(&pixel_url, super::Destination::Other).is_some()
+                && fetcher
+                    .cached_data_url(&pixel_url)
+                    .is_some_and(|u| u.starts_with("data:image/png;base64,")),
+            "cached_data_url must preserve header MIME"
         );
         server.stop();
         Ok(())

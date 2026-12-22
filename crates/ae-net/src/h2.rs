@@ -29,6 +29,8 @@ pub const FRAME_GOAWAY: u8 = 0x7;
 pub const FRAME_WINDOW_UPDATE: u8 = 0x8;
 pub const FRAME_CONTINUATION: u8 = 0x9;
 pub const FRAME_PRIORITY_UPDATE: u8 = 0x10;
+/// RFC 9113 §7 `CANCEL` error code used with `RST_STREAM`.
+pub const ERROR_CANCEL: u32 = 0x8;
 pub const DEFAULT_INITIAL_WINDOW_SIZE: i32 = 65_535;
 pub const MAX_FRAME_SIZE_DEFAULT: u32 = 16_384;
 /// Initial stream receive window used by tuned clients (6 MiB, matching RFC 9113 high-BDP guidance).
@@ -622,6 +624,31 @@ impl H2Connection {
             .ok_or(H2Error::InvalidStreamId)?;
         self.send_headers(id, fields, end_stream, false)?;
         Ok(id)
+    }
+
+    /// Sends `RST_STREAM` for `stream_id` and transitions it to `Closed`.
+    ///
+    /// Spec: RFC 9113 §6.4 (`RST_STREAM`).
+    ///
+    /// # Errors
+    /// Returns [`H2Error::InvalidStreamId`] for stream 0 or [`H2Error::UnknownStream`]
+    /// if `stream_id` has not been opened.
+    pub fn reset_stream(&mut self, stream_id: u32, error_code: u32) -> Result<(), H2Error> {
+        if stream_id == 0 {
+            return Err(H2Error::InvalidStreamId);
+        }
+        let stream = self
+            .streams
+            .get_mut(&stream_id)
+            .ok_or(H2Error::UnknownStream)?;
+        stream.state = StreamState::Closed;
+        self.queue_frame(
+            FRAME_RST_STREAM,
+            0,
+            stream_id,
+            error_code.to_be_bytes().to_vec(),
+        );
+        Ok(())
     }
 
     /// Sends DATA respecting stream and connection flow-control windows.

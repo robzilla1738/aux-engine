@@ -555,6 +555,253 @@ fn vreg_span(insts: &[LInst]) -> usize {
     max
 }
 
+// ---------------------------------------------------------------------------
+// Control-flow SSA lowering (JS-20b): RPO ordering, critical-edge splitting,
+// and target-independent CFG representation consumed by split-range regalloc.
+// ---------------------------------------------------------------------------
+
+use crate::ir::{BlockId, CfgFunction, CfgOp, CfgVal, Terminator, ValueType};
+
+/// Lowered basic block produced by [`lower_cfg`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CfgLBlock {
+    /// Original or trampoline block id (matches index in [`LoweredCfg::blocks`]).
+    pub(crate) id: usize,
+    /// Block parameter SSA values defined on entry.
+    pub(crate) params: Vec<CfgVal>,
+    /// Non-terminator instructions executed sequentially.
+    pub(crate) insts: Vec<CfgLInst>,
+    /// Outgoing control-flow terminator.
+    pub(crate) terminator: CfgLTerminator,
+    /// Single predecessor block if this is a branch-edge trampoline.
+    pub(crate) tramp_pred: Option<usize>,
+}
+
+/// One instruction inside a [`CfgLBlock`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CfgLInst {
+    pub(crate) result: Option<CfgVal>,
+    pub(crate) op: CfgOp,
+}
+
+/// Outgoing edge carrying parallel assignments `(target_param, src_arg)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CfgLEdge {
+    pub(crate) target: usize,
+    pub(crate) moves: Vec<(CfgVal, CfgVal)>,
+}
+
+/// Lowered terminator with critical edges already split into trampoline blocks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CfgLTerminator {
+    Jump(CfgLEdge),
+    Branch {
+        cond: CfgVal,
+        then_edge: CfgLEdge,
+        else_edge: CfgLEdge,
+    },
+    Return(CfgVal),
+    Trap(u32),
+}
+
+impl CfgLTerminator {
+    pub(crate) fn for_each_use(&self, mut f: impl FnMut(CfgVal)) {
+        match self {
+            Self::Jump(edge) => {
+                for &(_, src) in &edge.moves {
+                    f(src);
+                }
+            }
+            Self::Branch {
+                cond,
+                then_edge,
+                else_edge,
+            } => {
+                f(*cond);
+                for &(_, src) in &then_edge.moves {
+                    f(src);
+                }
+                for &(_, src) in &else_edge.moves {
+                    f(src);
+                }
+            }
+            Self::Return(v) => f(*v),
+            Self::Trap(_) => {}
+        }
+    }
+
+    pub(crate) fn successors(&self) -> Vec<usize> {
+        match self {
+            Self::Jump(edge) => vec![edge.target],
+            Self::Branch {
+                then_edge,
+                else_edge,
+                ..
+            } => {
+                if then_edge.target == else_edge.target {
+                    vec![then_edge.target]
+                } else {
+                    vec![then_edge.target, else_edge.target]
+                }
+            }
+            Self::Return(_) | Self::Trap(_) => Vec::new(),
+        }
+    }
+}
+
+/// Validated, RPO-ordered, critical-edge-split lowered CFG.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LoweredCfg {
+    pub(crate) param_types: Vec<ValueType>,
+    pub(crate) return_type: ValueType,
+    pub(crate) val_types: Vec<ValueType>,
+    pub(crate) blocks: Vec<CfgLBlock>,
+    /// Indices into [`Self::blocks`] in reverse-postorder starting from entry `0`.
+    pub(crate) rpo: Vec<usize>,
+}
+
+/// Validates `func`, computes RPO order, and splits critical branch edges that
+/// carry block arguments so parallel copies always sit on single-entry edges.
+pub(crate) fn lower_cfg(func: &CfgFunction) -> Result<LoweredCfg, CodegenError> {
+    func.validate()?;
+    let orig_blocks = func.blocks();
+    let mut blocks: Vec<CfgLBlock> = Vec::with_capacity(orig_blocks.len());
+    for (idx, block) in orig_blocks.iter().enumerate() {
+        let insts = block
+            .insts
+            .iter()
+            .map(|inst| CfgLInst {
+                result: inst.result,
+                op: inst.op.clone(),
+            })
+            .collect();
+        let term = block
+            .terminator
+            .as_ref()
+            .ok_or(CodegenError::MissingReturn)?;
+        let lowered_term = match term {
+            Terminator::Jump { target, args } => {
+                CfgLTerminator::Jump(make_edge(orig_blocks, *target, args)?)
+            }
+            Terminator::Branch {
+                cond,
+                then_block,
+                then_args,
+                else_block,
+                else_args,
+            } => CfgLTerminator::Branch {
+                cond: *cond,
+                then_edge: make_edge(orig_blocks, *then_block, then_args)?,
+                else_edge: make_edge(orig_blocks, *else_block, else_args)?,
+            },
+            Terminator::Return(v) => CfgLTerminator::Return(*v),
+            Terminator::Trap(code) => CfgLTerminator::Trap(*code),
+        };
+        blocks.push(CfgLBlock {
+            id: idx,
+            params: block.params.clone(),
+            insts,
+            terminator: lowered_term,
+            tramp_pred: None,
+        });
+    }
+
+    // Split every branch arm so parallel copies (both block-arg moves and
+    // split-range live-in reconciliations) run strictly on that taken edge.
+    let orig_len = blocks.len();
+    for bi in 0..orig_len {
+        let (cond, then_edge, else_edge) = match &blocks[bi].terminator {
+            CfgLTerminator::Branch {
+                cond,
+                then_edge,
+                else_edge,
+            } => (*cond, then_edge.clone(), else_edge.clone()),
+            _ => continue,
+        };
+        let then_tramp = blocks.len();
+        blocks.push(CfgLBlock {
+            id: then_tramp,
+            params: Vec::new(),
+            insts: Vec::new(),
+            terminator: CfgLTerminator::Jump(then_edge),
+            tramp_pred: Some(bi),
+        });
+        let else_tramp = blocks.len();
+        blocks.push(CfgLBlock {
+            id: else_tramp,
+            params: Vec::new(),
+            insts: Vec::new(),
+            terminator: CfgLTerminator::Jump(else_edge),
+            tramp_pred: Some(bi),
+        });
+        blocks[bi].terminator = CfgLTerminator::Branch {
+            cond,
+            then_edge: CfgLEdge {
+                target: then_tramp,
+                moves: Vec::new(),
+            },
+            else_edge: CfgLEdge {
+                target: else_tramp,
+                moves: Vec::new(),
+            },
+        };
+    }
+
+    let rpo = compute_rpo(&blocks);
+    Ok(LoweredCfg {
+        param_types: func.param_types().to_vec(),
+        return_type: func.return_type(),
+        val_types: func.val_types().to_vec(),
+        blocks,
+        rpo,
+    })
+}
+
+fn make_edge(
+    blocks: &[crate::ir::CfgBlock],
+    target: BlockId,
+    args: &[CfgVal],
+) -> Result<CfgLEdge, CodegenError> {
+    let tgt = blocks
+        .get(target.index())
+        .ok_or(CodegenError::BadValue { raw: target.0 })?;
+    let moves = tgt
+        .params
+        .iter()
+        .copied()
+        .zip(args.iter().copied())
+        .collect();
+    Ok(CfgLEdge {
+        target: target.index(),
+        moves,
+    })
+}
+
+fn compute_rpo(blocks: &[CfgLBlock]) -> Vec<usize> {
+    let mut visited = vec![false; blocks.len()];
+    let mut postorder = Vec::with_capacity(blocks.len());
+    let mut stack: Vec<(usize, bool)> = vec![(0, false)];
+    while let Some((node, expanded)) = stack.pop() {
+        if expanded {
+            postorder.push(node);
+            continue;
+        }
+        if visited.get(node).copied().unwrap_or(true) {
+            continue;
+        }
+        visited[node] = true;
+        stack.push((node, true));
+        let succs = blocks[node].terminator.successors();
+        for succ in succs.into_iter().rev() {
+            if !visited.get(succ).copied().unwrap_or(true) {
+                stack.push((succ, false));
+            }
+        }
+    }
+    postorder.reverse();
+    postorder
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

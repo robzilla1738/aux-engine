@@ -40,8 +40,13 @@ pub use arm64::{
 pub use blind::random_blinding_key;
 pub use emu::{EmuCallback, EmuEnv, EmuOutput, emulate_arm64};
 pub use error::CodegenError;
-pub use ir::{Function, Opcode, Value, interpret, number_remainder};
+pub use ir::{
+    BlockId, CfgBlock, CfgCond, CfgEnv, CfgFunction, CfgInst, CfgMemWidth, CfgOp, CfgOutcome,
+    CfgVal, Function, Opcode, SafepointSnapshot, Terminator, Value, ValueType, interpret,
+    interpret_cfg, number_remainder,
+};
 pub use peak::{PeakStats, SmtProof, optimize_peak, verify_smt};
+pub use regalloc::{CompiledCfg, DeoptPoint, PhysicalHome, RootLocation, StackMap, compile_cfg};
 pub use wx::{
     CompactUnwindEntry, PublishedCode, PublishedLeaves, RuntimeFunction, SavedReg, UnwindData,
     UnwindInfo,

@@ -155,7 +155,7 @@ fn wrapper_of<'gc>(vm: &Interp<'gc>, val: Val<'gc>) -> Result<Option<Wrapper>, F
     let Some(cell) = val.cell() else {
         return Ok(None);
     };
-    let text = vm.scope.get(cell).map_err(fail_gc)?.text.clone();
+    let text = vm.scope.get(cell).map_err(fail_gc)?.text().to_owned();
     Ok(parse_wrapper(&text))
 }
 
@@ -164,7 +164,7 @@ fn receiver_id<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>, what: &str) -> Result<
     let Some(cell) = this.cell() else {
         return Err(vm.type_error("Illegal invocation"));
     };
-    let text = vm.scope.get(cell).map_err(fail_gc)?.text.clone();
+    let text = vm.scope.get(cell).map_err(fail_gc)?.text().to_owned();
     match parse_wrapper(&text) {
         Some(wrapper) => {
             let (brand, id) = match wrapper {
@@ -550,11 +550,11 @@ pub(crate) fn install<'gc>(
         ("RuntimeError", N_RUNTIME_ERROR),
     ] {
         let proto = scope.alloc(JsCell::blank(crate::cell::KIND_ERROR))?;
-        scope.write_field(proto, |cell| &cell.proto, Some(error_proto))?;
+        scope.write_field(proto, |cell| cell.proto(), Some(error_proto))?;
         def_str(scope, proto, string_proto, "name", name, true, false, true)?;
         def_str(scope, proto, string_proto, "message", "", true, false, true)?;
         let ctor = make_fn(scope, name, 1, id, function_proto, true)?;
-        scope.write_field(ctor, |cell| &cell.proto, Some(error_ctor))?;
+        scope.write_field(ctor, |cell| cell.proto(), Some(error_ctor))?;
         def_gc(scope, ctor, "prototype", proto, false, false, false)?;
         def_gc(scope, proto, "constructor", ctor, true, false, true)?;
         def_gc(scope, ns, name, ctor, true, false, true)?;
@@ -563,10 +563,10 @@ pub(crate) fn install<'gc>(
     // The bridge list: one real `ArrayBuffer` per `Memory` wrapper needs the
     // wrapper in a rooted place to be found at a call boundary.
     let list = scope.alloc(JsCell::blank(KIND_ARRAY))?;
-    scope.write_field(list, |cell| &cell.proto, Some(object_proto))?;
+    scope.write_field(list, |cell| cell.proto(), Some(object_proto))?;
     def_gc(scope, ns, MEMORY_LIST, list, false, false, false)?;
     let refs = scope.alloc(JsCell::blank(KIND_ARRAY))?;
-    scope.write_field(refs, |cell| &cell.proto, Some(object_proto))?;
+    scope.write_field(refs, |cell| cell.proto(), Some(object_proto))?;
     def_gc(scope, ns, REF_LIST, refs, false, false, false)?;
     def_tag(scope, ns, string_proto, "WebAssembly")?;
     Ok(ns)
@@ -577,7 +577,7 @@ fn ordinary<'gc>(
     proto: Gc<'gc, JsCell>,
 ) -> Result<Gc<'gc, JsCell>, GcError> {
     let cell = scope.alloc(JsCell::ordinary())?;
-    scope.write_field(cell, |value| &value.proto, Some(proto))?;
+    scope.write_field(cell, |value| value.proto(), Some(proto))?;
     Ok(cell)
 }
 
@@ -642,7 +642,7 @@ fn adopt_new_target<'gc>(
     };
     vm.scope
         .mutate_cell(wrapper_cell, |object, token| {
-            object.proto = token.field(prototype_cell);
+            object.set_proto(token.field(prototype_cell));
         })
         .map_err(fail_gc)
 }
@@ -684,9 +684,9 @@ fn def_tag<'gc>(
 ) -> Result<(), GcError> {
     let tag = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(crate::cell::KIND_STRING);
-        cell.extensible = false;
-        text.clone_into(&mut cell.text);
-        cell.proto = token.field(string_proto);
+        cell.set_extensible(false);
+        cell.assign_text(text);
+        cell.set_proto(token.field(string_proto));
         cell
     })?;
     def_gc_key(
@@ -739,8 +739,8 @@ fn wrap<'gc>(
     let text = brand_text(brand, id);
     let cell = vm.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_ORDINARY);
-        cell.proto = token.field(proto_cell);
-        cell.text = text;
+        cell.set_proto(token.field(proto_cell));
+        cell.set_text(text);
         cell
     })?;
     Ok(Val::from_cell(cell))
@@ -769,7 +769,7 @@ fn wrap_func<'gc>(
     .map_err(fail_gc)?;
     let text = func_text(instance, export);
     vm.scope
-        .mutate_cell(cell, |object, _| object.text = text)
+        .mutate_cell(cell, |object, _| object.set_text(text))
         .map_err(fail_gc)?;
     Ok(Val::from_cell(cell))
 }
@@ -785,7 +785,7 @@ fn wrap_address<'gc>(
         make_fn(&mut vm.scope, "", 0, N_CALL_ADDRESS, function_proto, false).map_err(fail_gc)?;
     let text = address_text(instance, address);
     vm.scope
-        .mutate_cell(cell, |object, _| object.text = text)
+        .mutate_cell(cell, |object, _| object.set_text(text))
         .map_err(fail_gc)?;
     Ok(Val::from_cell(cell))
 }
@@ -797,12 +797,12 @@ fn shadow_buffer<'gc>(
 ) -> Result<Option<Gc<'gc, JsCell>>, Fail<'gc>> {
     let target = vm
         .scope
-        .read_field(wrapper, |cell| &cell.target)
+        .read_field(wrapper, |cell| cell.target())
         .map_err(fail_gc)?;
     let Some(target) = target else {
         return Ok(None);
     };
-    let kind = vm.scope.get(target).map_err(fail_gc)?.kind;
+    let kind = vm.scope.get(target).map_err(fail_gc)?.kind();
     Ok(if kind == KIND_ARRAY_BUFFER {
         Some(target)
     } else {
@@ -817,13 +817,13 @@ fn set_shadow<'gc>(
     target: Gc<'gc, JsCell>,
 ) -> Result<(), Fail<'gc>> {
     vm.scope
-        .mutate_cell(wrapper, |cell, token| cell.target = token.field(target))
+        .mutate_cell(wrapper, |cell, token| cell.set_target(token.field(target)))
         .map_err(fail_gc)
 }
 
 /// Bytes of a real `ArrayBuffer` cell.
 fn array_buffer_bytes<'gc>(vm: &Interp<'gc>, cell: Gc<'gc, JsCell>) -> Result<Vec<u8>, Fail<'gc>> {
-    let handle = vm.scope.get(cell).map_err(fail_gc)?.primitive_id;
+    let handle = vm.scope.get(cell).map_err(fail_gc)?.primitive_id();
     if handle == 0 {
         return Ok(Vec::new());
     }
@@ -849,9 +849,9 @@ fn new_array_buffer<'gc>(
     let proto = vm.array_buffer_proto;
     let cell = vm.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_ARRAY_BUFFER);
-        cell.proto = token.field(proto);
-        cell.primitive_id = handle.raw();
-        cell.length = len;
+        cell.set_proto(token.field(proto));
+        cell.set_primitive_id(handle.raw());
+        cell.set_length(len);
         cell
     })?;
     vm.scope.finalization_register(
@@ -866,14 +866,14 @@ fn new_array_buffer<'gc>(
 
 /// Detaches an `ArrayBuffer`, as `memory.grow` requires (ECMA-262 §25.1.6.4).
 fn detach_array_buffer<'gc>(vm: &mut Interp<'gc>, cell: Gc<'gc, JsCell>) -> Result<(), Fail<'gc>> {
-    let handle = vm.scope.get(cell).map_err(fail_gc)?.primitive_id;
+    let handle = vm.scope.get(cell).map_err(fail_gc)?.primitive_id();
     if handle == 0 {
         return Ok(());
     }
     vm.scope
         .finalization_unregister(vm.buffer_registry, u64::from(handle));
     vm.scope
-        .mutate_cell(cell, |object, _| object.primitive_id = 0)
+        .mutate_cell(cell, |object, _| object.set_primitive_id(0))
         .map_err(fail_gc)
 }
 
@@ -903,7 +903,7 @@ fn buffer_source<'gc>(vm: &mut Interp<'gc>, value: Val<'gc>) -> Result<Option<Ve
     let kind = vm.kind(cell)?;
     match kind {
         KIND_ARRAY_BUFFER | KIND_SHARED_ARRAY_BUFFER => {
-            let handle = vm.scope.get(cell).map_err(fail_gc)?.primitive_id;
+            let handle = vm.scope.get(cell).map_err(fail_gc)?.primitive_id();
             if handle == 0 {
                 return Err(vm.type_error("Cannot compile from a detached ArrayBuffer"));
             }
@@ -912,23 +912,23 @@ fn buffer_source<'gc>(vm: &mut Interp<'gc>, value: Val<'gc>) -> Result<Option<Ve
         KIND_TYPED_ARRAY | KIND_DATA_VIEW => {
             let target = vm
                 .scope
-                .read_field(cell, |object| &object.target)
+                .read_field(cell, |object| object.target())
                 .map_err(fail_gc)?;
             let Some(buffer) = target else {
                 return Err(vm.type_error("Cannot compile from a detached view"));
             };
-            let handle = vm.scope.get(buffer).map_err(fail_gc)?.primitive_id;
+            let handle = vm.scope.get(buffer).map_err(fail_gc)?.primitive_id();
             if handle == 0 {
                 return Err(vm.type_error("Cannot compile from a detached view"));
             }
             let bytes = array_buffer_bytes(vm, buffer)?;
             let (offset, length) = if kind == KIND_DATA_VIEW {
                 let view = vm.scope.get(cell).map_err(fail_gc)?;
-                (view.number, view.length)
+                (view.number(), view.length())
             } else {
                 let (offset, element, count) = {
                     let view = vm.scope.get(cell).map_err(fail_gc)?;
-                    (view.number, view.primitive_id, view.length)
+                    (view.number(), view.primitive_id(), view.length())
                 };
                 let size = crate::buffer::element_size(element) as f64;
                 let count = if count.is_nan() {
@@ -1394,7 +1394,7 @@ fn instantiate<'gc>(
     };
     vm.scope
         .mutate_cell(cell, |object, token| {
-            object.target = token.field(exports_cell)
+            object.set_target(token.field(exports_cell))
         })
         .map_err(fail_gc)?;
     Ok(wrapper)
@@ -1754,7 +1754,7 @@ fn instance_exports<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>) -> Result<Val<'gc
     };
     let exports = vm
         .scope
-        .read_field(cell, |object| &object.target)
+        .read_field(cell, |object| object.target())
         .map_err(fail_gc)?;
     match exports {
         Some(exports) => Ok(Val::from_cell(exports)),
@@ -1915,9 +1915,9 @@ fn sync_from_engine<'gc>(vm: &mut Interp<'gc>) -> Result<(), Fail<'gc>> {
         };
         match shadow_buffer(vm, cell)? {
             Some(buffer) => {
-                let current = vm.scope.get(buffer).map_err(fail_gc)?.length;
+                let current = vm.scope.get(buffer).map_err(fail_gc)?.length();
                 if to_offset(current) == image.len() {
-                    let handle = vm.scope.get(buffer).map_err(fail_gc)?.primitive_id;
+                    let handle = vm.scope.get(buffer).map_err(fail_gc)?.primitive_id();
                     if handle != 0 {
                         if let Ok(bytes) = vm.scope.external_mut::<Vec<u8>>(
                             ExternalHandle::from_raw(handle),
@@ -1944,7 +1944,7 @@ fn memory_wrappers<'gc>(vm: &mut Interp<'gc>) -> Result<Vec<Val<'gc>>, Fail<'gc>
     let Some(cell) = list.cell() else {
         return Ok(Vec::new());
     };
-    let length = vm.scope.get(cell).map_err(fail_gc)?.length;
+    let length = vm.scope.get(cell).map_err(fail_gc)?.length();
     let length = to_offset(length);
     let mut wrappers = Vec::with_capacity(length);
     for index in 0..length {
@@ -2117,7 +2117,7 @@ fn remember_ref<'gc>(
     let Some(cell) = list.cell() else {
         return Ok(());
     };
-    let length = to_offset(vm.scope.get(cell).map_err(fail_gc)?.length);
+    let length = to_offset(vm.scope.get(cell).map_err(fail_gc)?.length());
     let mut index = 0;
     while index + 2 < length {
         let key = vm.read_index(list, u32::try_from(index).unwrap_or(u32::MAX))?;
@@ -2146,7 +2146,7 @@ fn recall_ref<'gc>(
     let Some(cell) = list.cell() else {
         return Ok(None);
     };
-    let length = to_offset(vm.scope.get(cell).map_err(fail_gc)?.length);
+    let length = to_offset(vm.scope.get(cell).map_err(fail_gc)?.length());
     let mut index = 0;
     while index + 2 < length {
         let key = vm.read_index(list, u32::try_from(index).unwrap_or(u32::MAX))?;
@@ -2307,7 +2307,7 @@ fn call_export<'gc>(
     let Some(cell) = callee.cell() else {
         return Err(vm.type_error("Illegal invocation"));
     };
-    let text = vm.scope.get(cell).map_err(fail_gc)?.text.clone();
+    let text = vm.scope.get(cell).map_err(fail_gc)?.text().to_owned();
     let Some(Wrapper::Func { instance, export }) = parse_wrapper(&text) else {
         return Err(vm.type_error("Illegal invocation"));
     };
@@ -2323,7 +2323,7 @@ fn call_address<'gc>(
     let Some(cell) = callee.cell() else {
         return Err(vm.type_error("Illegal invocation"));
     };
-    let text = vm.scope.get(cell).map_err(fail_gc)?.text.clone();
+    let text = vm.scope.get(cell).map_err(fail_gc)?.text().to_owned();
     let Some(Wrapper::Address { instance, address }) = parse_wrapper(&text) else {
         return Err(vm.type_error("Illegal invocation"));
     };

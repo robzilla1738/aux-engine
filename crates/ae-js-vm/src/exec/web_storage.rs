@@ -24,7 +24,7 @@ impl<'gc> Interp<'gc> {
         if self.kind(cell)? != KIND_WEB_STORAGE {
             return Err(self.type_error("Storage method called on an incompatible receiver"));
         }
-        match self.scope.get(cell).map_err(fail_gc)?.primitive_id {
+        match self.scope.get(cell).map_err(fail_gc)?.primitive_id() {
             STORAGE_LOCAL_ID => Ok(WebStorageType::Local),
             STORAGE_SESSION_ID => Ok(WebStorageType::Session),
             _ => Err(host("bad web storage object type")),
@@ -155,7 +155,7 @@ impl<'gc> Interp<'gc> {
         let Some(cell) = callee.cell else {
             return Err(host("bad web storage getter"));
         };
-        let area = match self.scope.get(cell).map_err(fail_gc)?.primitive_id {
+        let area = match self.scope.get(cell).map_err(fail_gc)?.primitive_id() {
             STORAGE_LOCAL_ID => WebStorageType::Local,
             STORAGE_SESSION_ID => WebStorageType::Session,
             _ => return Err(host("bad web storage getter type")),

@@ -61,8 +61,8 @@ impl<'gc> Interp<'gc> {
         let proto = self.dom_interface_proto(interface)?;
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_DOM_SELECTION);
-            cell.proto = token.field(proto);
-            cell.primitive_id = brand;
+            cell.set_proto(token.field(proto));
+            cell.set_primitive_id(brand);
             cell
         })?;
         let value = Val::from_cell(cell);
@@ -85,7 +85,7 @@ impl<'gc> Interp<'gc> {
             return Err(self.type_error("Illegal invocation"));
         };
         if self.kind(cell)? != KIND_DOM_SELECTION
-            || self.scope.get(cell).map_err(fail_gc)?.primitive_id != BRAND_SELECTION
+            || self.scope.get(cell).map_err(fail_gc)?.primitive_id() != BRAND_SELECTION
         {
             return Err(self.type_error("Illegal invocation"));
         }

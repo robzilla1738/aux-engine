@@ -39,7 +39,7 @@ impl<'gc> Interp<'gc> {
             .map_err(fail_gc)?;
         let cell = self.alloc_with(|token| {
             let mut object = JsCell::blank(KIND_DOM_PARSER);
-            object.proto = token.field(proto);
+            object.set_proto(token.field(proto));
             object
         })?;
         apply_new_target(self, Val::from_cell(cell), new_target)
@@ -108,8 +108,8 @@ impl<'gc> Interp<'gc> {
             .ok_or_else(|| host("XMLSerializer lost its prototype"))?;
         let cell = self.alloc_with(|token| {
             let mut object = JsCell::blank(KIND_ORDINARY);
-            object.proto = token.field(proto);
-            XML_SERIALIZER_BRAND.clone_into(&mut object.name);
+            object.set_proto(token.field(proto));
+            object.assign_name(XML_SERIALIZER_BRAND);
             object
         })?;
         apply_new_target(self, Val::from_cell(cell), new_target)
@@ -122,7 +122,7 @@ impl<'gc> Interp<'gc> {
         if self.kind(cell)? != KIND_ORDINARY {
             return Err(self.type_error("Illegal invocation"));
         }
-        if self.scope.get(cell).map_err(fail_gc)?.name != XML_SERIALIZER_BRAND {
+        if self.scope.get(cell).map_err(fail_gc)?.name() != XML_SERIALIZER_BRAND {
             return Err(self.type_error("Illegal invocation"));
         }
         Ok(())

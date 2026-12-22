@@ -679,7 +679,7 @@ impl<'gc> Interp<'gc> {
         if self.kind(cell)? != KIND_DOM_EVENT_TARGET {
             return Err(self.type_error("The provided value is not of type 'MessagePort'"));
         }
-        if self.scope.get(cell).map_err(fail_gc)?.name != "MessagePort" {
+        if self.scope.get(cell).map_err(fail_gc)?.name() != "MessagePort" {
             return Err(self.type_error("The provided value is not of type 'MessagePort'"));
         }
         Ok(value)
@@ -729,7 +729,7 @@ impl<'gc> Interp<'gc> {
             return Err(self.type_error("The provided value is not of type 'MessageEventSource'"));
         };
         if self.kind(cell)? == KIND_DOM_EVENT_TARGET
-            && self.scope.get(cell).map_err(fail_gc)?.name == "MessagePort"
+            && self.scope.get(cell).map_err(fail_gc)?.name() == "MessagePort"
         {
             return Ok(value);
         }

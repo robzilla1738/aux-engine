@@ -358,7 +358,7 @@ impl<'gc> Interp<'gc> {
         let proto = self.dt_proto_cached(KEY_DT_ITEM_PROTO)?;
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_ORDINARY);
-            cell.proto = token.field(proto);
+            cell.set_proto(token.field(proto));
             cell
         })?;
         let kind_val = self.new_string(kind)?;
@@ -401,7 +401,7 @@ impl<'gc> Interp<'gc> {
         };
         self.scope
             .mutate_cell(cell, |cell, _| {
-                cell.props.retain(|prop| {
+                cell.retain_props(|prop| {
                     !matches!(&prop.key, crate::cell::Key::Str(name) if name.parse::<u32>().is_ok())
                 });
             })
@@ -427,7 +427,7 @@ impl<'gc> Interp<'gc> {
         let list_proto = self.dt_proto_cached(KEY_DT_LIST_PROTO)?;
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_ORDINARY);
-            cell.proto = token.field(proto);
+            cell.set_proto(token.field(proto));
             cell
         })?;
         let drop_effect = self.new_string("none")?;
@@ -458,7 +458,7 @@ impl<'gc> Interp<'gc> {
         )?;
         let list_cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_ORDINARY);
-            cell.proto = token.field(list_proto);
+            cell.set_proto(token.field(list_proto));
             cell
         })?;
         let items = self.new_array()?;

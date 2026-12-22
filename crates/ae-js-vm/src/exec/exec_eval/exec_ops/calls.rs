@@ -73,11 +73,11 @@ impl<'gc> Interp<'gc> {
         };
         let cell = self.alloc_with(move |token| {
             let mut cell = JsCell::blank(KIND_ARGUMENTS);
-            cell.proto = token.field(proto);
+            cell.set_proto(token.field(proto));
             if let Some(env) = param_env {
-                cell.target = token.field(env);
+                cell.set_target(token.field(env));
                 if !mapped.is_empty() {
-                    cell.extra_mut().keys = mapped;
+                    cell.extra_mut().set_keys(mapped);
                 }
             }
             cell
@@ -385,7 +385,7 @@ impl<'gc> Interp<'gc> {
                 .and_then(|frame| frame.callee.cell)
                 .and_then(|cell| {
                     self.scope
-                        .read_field(cell, |object| &object.home)
+                        .read_field(cell, |object| object.home())
                         .ok()
                         .flatten()
                 })
@@ -406,7 +406,7 @@ impl<'gc> Interp<'gc> {
                     if self
                         .scope
                         .get(cell)
-                        .map(|object| object.arrow)
+                        .map(|object| object.arrow())
                         .unwrap_or(false) =>
                 {
                     self.scope
@@ -437,7 +437,7 @@ impl<'gc> Interp<'gc> {
         // without swapping intrinsics.
         let realm = if let Some(cell) = self.running_callee_cell() {
             self.scope
-                .read_field(cell, |object| &object.realm)
+                .read_field(cell, |object| object.realm())
                 .ok()
                 .flatten()
                 .unwrap_or(self.global)
@@ -446,18 +446,18 @@ impl<'gc> Interp<'gc> {
         };
         let cell = self.alloc_with(move |token| {
             let mut cell = JsCell::blank(KIND_FUNCTION);
-            cell.proto = token.field(proto);
-            cell.realm = token.field(realm);
-            cell.env = token.field_option(env);
-            cell.func_id = func;
-            cell.name = name;
-            cell.source_text = source;
-            cell.length = length;
-            cell.strict = strict;
-            cell.arrow = arrow;
-            cell.constructable = constructable;
-            cell.derived = derived;
-            cell.class_ctor = meta.class_ctor;
+            cell.set_proto(token.field(proto));
+            cell.set_realm(token.field(realm));
+            cell.set_env(token.field_option(env));
+            cell.set_func_id(func);
+            cell.set_name(name);
+            cell.set_source_text(source);
+            cell.set_length(length);
+            cell.set_strict(strict);
+            cell.set_arrow(arrow);
+            cell.set_constructable(constructable);
+            cell.set_derived(derived);
+            cell.set_class_ctor(meta.class_ctor);
             if this_uninit
                 || this_bits != value::undef()
                 || this_cell.is_some()
@@ -466,17 +466,17 @@ impl<'gc> Interp<'gc> {
                 || captured_ctor.is_some()
             {
                 let extra = cell.extra_mut();
-                extra.captured_this_imm = if this_uninit {
+                extra.set_captured_this_imm(if this_uninit {
                     value::uninit()
                 } else {
                     this_bits
-                };
-                extra.captured_this = token.field_option(this_cell);
-                extra.captured_target_imm = target_bits;
-                extra.captured_target = token.field_option(target_cell);
-                extra.captured_ctor = token.field_option(captured_ctor);
+                });
+                extra.set_captured_this(token.field_option(this_cell));
+                extra.set_captured_target_imm(target_bits);
+                extra.set_captured_target(token.field_option(target_cell));
+                extra.set_captured_ctor(token.field_option(captured_ctor));
             }
-            cell.home = token.field_option(arrow_home);
+            cell.set_home(token.field_option(arrow_home));
             cell
         })?;
         let function = Val::from_cell(cell);
@@ -488,7 +488,7 @@ impl<'gc> Interp<'gc> {
             false,
             true,
         )?;
-        let name = self.scope.get(cell).map_err(fail_gc)?.name.clone();
+        let name = self.scope.get(cell).map_err(fail_gc)?.name().to_owned();
         let name_val = self.new_string(&name)?;
         self.def_val(
             cell,
@@ -545,7 +545,7 @@ impl<'gc> Interp<'gc> {
             return Err(self.type_error("Cannot set home on a primitive"));
         };
         self.scope
-            .write_field(cell, |object| &object.home, home.cell)
+            .write_field(cell, |object| object.home(), home.cell)
             .map_err(fail_gc)?;
         Ok(())
     }
@@ -687,7 +687,7 @@ impl<'gc> Interp<'gc> {
         let name_val = self.get_str(target, "name")?;
         let name = if let Some(cell) = name_val.cell {
             if self.kind(cell)? == KIND_STRING {
-                let text = self.scope.get(cell).map_err(fail_gc)?.text.clone();
+                let text = self.scope.get(cell).map_err(fail_gc)?.text().to_owned();
                 format!("bound {text}")
             } else {
                 "bound ".to_owned()
@@ -705,22 +705,22 @@ impl<'gc> Interp<'gc> {
         let target_realm = match target.cell {
             Some(cell) => self
                 .scope
-                .read_field(cell, |object| &object.realm)
+                .read_field(cell, |object| object.realm())
                 .map_err(fail_gc)?,
             None => None,
         };
         let cell = self.alloc_with(move |token| {
             let mut cell = JsCell::blank(KIND_FUNCTION);
-            cell.proto = token.field(proto);
-            cell.native_id = N_BOUND;
-            cell.constructable = constructable;
-            cell.length = length;
-            cell.name = name;
-            cell.target = token.field(target_cell);
+            cell.set_proto(token.field(proto));
+            cell.set_native_id(N_BOUND);
+            cell.set_constructable(constructable);
+            cell.set_length(length);
+            cell.set_name(name);
+            cell.set_target(token.field(target_cell));
             let extra = cell.extra_mut();
-            extra.captured_this_imm = this_bits;
-            extra.captured_this = token.field_option(this_cell);
-            cell.realm = token.field_option(target_realm);
+            extra.set_captured_this_imm(this_bits);
+            extra.set_captured_this(token.field_option(this_cell));
+            cell.set_realm(token.field_option(target_realm));
             cell
         })?;
         let owned = copied(partial);
@@ -744,7 +744,7 @@ impl<'gc> Interp<'gc> {
             false,
             true,
         )?;
-        let label = self.scope.get(cell).map_err(fail_gc)?.name.clone();
+        let label = self.scope.get(cell).map_err(fail_gc)?.name().to_owned();
         let name_val = self.new_string(&label)?;
         self.def_val(
             cell,
@@ -769,7 +769,7 @@ impl<'gc> Interp<'gc> {
         };
         let target = self
             .scope
-            .read_field(cell, |object| &object.target)
+            .read_field(cell, |object| object.target())
             .map_err(fail_gc)?;
         let Some(target) = target else {
             return Err(host("bound target missing"));
@@ -818,7 +818,7 @@ impl<'gc> Interp<'gc> {
         if self.kind(cell)? != KIND_FUNCTION {
             return Ok(());
         }
-        let current = self.scope.get(cell).map_err(fail_gc)?.name.clone();
+        let current = self.scope.get(cell).map_err(fail_gc)?.name().to_owned();
         if !current.is_empty() {
             return Ok(());
         }
@@ -835,7 +835,7 @@ impl<'gc> Interp<'gc> {
         };
         let name_val = self.new_string(&base)?;
         self.scope
-            .mutate_cell_payload(cell, |object| object.name = base)
+            .mutate_cell_payload(cell, |object| object.set_name(base))
             .map_err(fail_gc)?;
         self.def_val(
             cell,
@@ -851,7 +851,7 @@ impl<'gc> Interp<'gc> {
         let Some(cell) = func.cell else {
             return Ok(String::new());
         };
-        Ok(self.scope.get(cell).map_err(fail_gc)?.name.clone())
+        Ok(self.scope.get(cell).map_err(fail_gc)?.name().to_owned())
     }
 
     /// `[[SourceText]]` of a user-defined function (ECMA-262 §20.2.3.5).
@@ -865,10 +865,10 @@ impl<'gc> Interp<'gc> {
             return Ok(None);
         };
         let object = self.scope.get(cell).map_err(fail_gc)?;
-        if object.kind != KIND_FUNCTION || object.native_id != 0 {
+        if object.kind() != KIND_FUNCTION || object.native_id() != 0 {
             return Ok(None);
         }
-        Ok(object.source_text.as_deref().cloned())
+        Ok(object.source_text().map(|text| String::clone(text)))
     }
 
     /// `CreateDynamicFunction` for `%Function%` and `%AsyncFunction%`
@@ -971,7 +971,7 @@ impl<'gc> Interp<'gc> {
                 let realm = vm.global;
                 vm.scope
                     .mutate_cell(fn_cell, |cell, token| {
-                        cell.realm = token.field(realm);
+                        cell.set_realm(token.field(realm));
                     })
                     .map_err(fail_gc)?;
             }
@@ -1001,7 +1001,7 @@ impl<'gc> Interp<'gc> {
         };
         let (kind, branded) = {
             let guard = self.scope.get(cell).map_err(fail_gc)?;
-            (guard.kind, guard.iter_done)
+            (guard.kind(), guard.iter_done())
         };
         if kind != KIND_ERROR || !branded {
             return Ok(Val::undef());
@@ -1143,7 +1143,7 @@ impl<'gc> Interp<'gc> {
             .unwrap_or(self.function_proto);
         let slots = self
             .scope
-            .read_field(global, |cell| &cell.target)
+            .read_field(global, |cell| cell.target())
             .map_err(fail_gc)?
             .ok_or_else(|| host("realm global lacks its intrinsic table"))?;
         let ams_ctor = self.get_str(Val::from_cell(slots), "ams_ctor")?;
@@ -1181,7 +1181,7 @@ impl<'gc> Interp<'gc> {
             .map_err(fail_gc)?;
         let slots_cell = self
             .scope
-            .read_field(global_handle, |cell| &cell.target)
+            .read_field(global_handle, |cell| cell.target())
             .map_err(fail_gc)?
             .ok_or_else(|| host("realm global lacks its intrinsic table"))?;
         self.install_test262_on(global_handle)?;
@@ -1193,8 +1193,8 @@ impl<'gc> Interp<'gc> {
             .unwrap_or(self.object_proto);
         let realm_cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_ORDINARY);
-            cell.proto = token.field(object_proto);
-            cell.target = token.field(slots_cell);
+            cell.set_proto(token.field(object_proto));
+            cell.set_target(token.field(slots_cell));
             cell
         })?;
         let realm_obj = Val::from_cell(realm_cell);
@@ -1204,10 +1204,10 @@ impl<'gc> Interp<'gc> {
             .unwrap_or(self.function_proto);
         let eval_fn = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_FUNCTION);
-            cell.proto = token.field(function_proto);
-            cell.realm = token.field(global_handle);
-            cell.native_id = crate::native::N_262_REALM_EVAL;
-            cell.length = 1.0;
+            cell.set_proto(token.field(function_proto));
+            cell.set_realm(token.field(global_handle));
+            cell.set_native_id(crate::native::N_262_REALM_EVAL);
+            cell.set_length(1.0);
             cell
         })?;
         self.define_own_property(
@@ -1244,7 +1244,7 @@ impl<'gc> Interp<'gc> {
         };
         let slots = self
             .scope
-            .read_field(this_cell, |c| &c.target)
+            .read_field(this_cell, |c| c.target())
             .map_err(fail_gc)?
             .ok_or_else(|| self.type_error("realm eval requires a realm object receiver"))?;
         self.with_realm_slots(slots, |vm| vm.perform_eval(input, false, false))
@@ -1413,12 +1413,12 @@ impl<'gc> Interp<'gc> {
         let (home_global, home_lexical) = if let Some(cell) = callee.cell {
             let global = self
                 .scope
-                .read_field(cell, |object| &object.realm)
+                .read_field(cell, |object| object.realm())
                 .ok()
                 .flatten();
             let lexical = self
                 .scope
-                .read_field(cell, |object| &object.env)
+                .read_field(cell, |object| object.env())
                 .ok()
                 .flatten();
             (global, lexical)
@@ -1981,7 +1981,7 @@ impl<'gc> Interp<'gc> {
                 .read_field(cell, JsCell::captured_ctor_field)
                 .map_err(fail_gc)?;
             if let Some(ctor) = ctor {
-                let derived = self.scope.get(ctor).map_err(fail_gc)?.derived;
+                let derived = self.scope.get(ctor).map_err(fail_gc)?.derived();
                 if let Some(frame) = self.frames.last_mut() {
                     frame.super_call = derived;
                 }
@@ -2142,7 +2142,7 @@ impl<'gc> Interp<'gc> {
             .cell
             .map(|cell| {
                 self.scope
-                    .read_field(cell, |object| &object.home)
+                    .read_field(cell, |object| object.home())
                     .map(|home| home.is_some())
                     .unwrap_or(false)
             })
@@ -2224,13 +2224,13 @@ impl<'gc> Interp<'gc> {
         ) = {
             let object = self.scope.get(cell).map_err(fail_gc)?;
             (
-                object.native_id,
-                object.func_id,
-                object.strict,
-                object.arrow,
-                object.constructable,
-                object.derived,
-                object.class_ctor,
+                object.native_id(),
+                object.func_id(),
+                object.strict(),
+                object.arrow(),
+                object.constructable(),
+                object.derived(),
+                object.class_ctor(),
                 object.captured_this_imm(),
                 object.captured_this_field().raw().raw(),
                 object.captured_target_imm(),
@@ -2239,7 +2239,7 @@ impl<'gc> Interp<'gc> {
         };
         let env = self
             .scope
-            .read_field(cell, |object| &object.env)
+            .read_field(cell, |object| object.env())
             .map_err(fail_gc)?;
         let this_val = self.read_edge(cell, this_imm, this_raw, JsCell::captured_this_field)?;
         let target_val =
@@ -2274,7 +2274,8 @@ impl<'gc> Interp<'gc> {
         {
             self.scope
                 .mutate_cell_field(record, JsCell::captured_this_field, |cell, token| {
-                    cell.extra_mut().captured_this = token.field_option(value.cell);
+                    cell.extra_mut()
+                        .set_captured_this(token.field_option(value.cell));
                 })
                 .map_err(fail_gc)?;
         }
@@ -2344,8 +2345,8 @@ impl<'gc> Interp<'gc> {
             let async_gen = self.is_async_generator(generator)?;
             self.scope
                 .mutate_cell(generator, |cell, token| {
-                    write_slot(token, &mut cell.extra_mut().promise_result, result);
-                    cell.iter_index = 2;
+                    write_slot(token, cell.extra_mut().promise_result_mut(), result);
+                    cell.set_iter_index(2);
                 })
                 .map_err(fail_gc)?;
             self.envs.truncate(entry);
@@ -2453,7 +2454,7 @@ impl<'gc> Interp<'gc> {
                     .elements_map()
                     .and_then(|map| map.get(index))
                     .map(|element| &element.slot.edge)
-                    .unwrap_or(&object.proto)
+                    .unwrap_or(object.proto())
             })?;
             out.push(value);
         }

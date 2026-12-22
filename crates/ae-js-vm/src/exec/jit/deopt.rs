@@ -950,7 +950,7 @@ impl<'gc> EqualityOperand<'gc> {
                 let object = interp.scope.get(cell).map_err(fail_gc)?;
                 let units = object.code_units_slice();
                 if units.is_empty() {
-                    (None, &[][..], object.text.as_str())
+                    (None, &[][..], object.text())
                 } else {
                     (None, units, "")
                 }
@@ -1644,7 +1644,7 @@ impl<'gc> Interp<'gc> {
         let mut stored = false;
         self.scope
             .mutate_cell(cell, |object, token| {
-                let Some(prop) = object.props.get_mut(slot) else {
+                let Some(prop) = object.props_mut().get_mut(slot) else {
                     return;
                 };
                 // The guard resolved this slot for this name in this entry and
@@ -1987,7 +1987,10 @@ impl<'gc> Interp<'gc> {
                     return Ok(Err(BailoutReason::CalleeMismatch { source: *source }));
                 };
                 let view = self.scope.get(cell).map_err(fail_gc)?;
-                if view.kind != KIND_FUNCTION || view.native_id != 0 || view.func_id != *function {
+                if view.kind() != KIND_FUNCTION
+                    || view.native_id() != 0
+                    || view.func_id() != *function
+                {
                     return Ok(Err(BailoutReason::CalleeMismatch { source: *source }));
                 }
                 Ok(Ok((value, GuardArgs::None)))
@@ -2036,7 +2039,7 @@ impl<'gc> Interp<'gc> {
         };
         {
             let view = self.scope.get(target_cell).map_err(fail_gc)?;
-            if view.kind != KIND_FUNCTION || view.native_id == N_BOUND {
+            if view.kind() != KIND_FUNCTION || view.native_id() == N_BOUND {
                 return Ok(Err(BailoutReason::UnsupportedInstanceof { target }));
             }
         }
@@ -2051,7 +2054,7 @@ impl<'gc> Interp<'gc> {
             let (kind, sym_hit) = {
                 let view = self.scope.get(at).map_err(fail_gc)?;
                 let hit = view
-                    .props
+                    .props()
                     .iter()
                     .enumerate()
                     .find(|(_, prop)| matches!(prop.key, Key::Sym(id) if id == SYM_HAS_INSTANCE))
@@ -2063,7 +2066,7 @@ impl<'gc> Interp<'gc> {
                             prop.value.edge.raw().raw(),
                         )
                     });
-                (view.kind, hit)
+                (view.kind(), hit)
             };
             if kind == KIND_PROXY {
                 return Ok(Err(BailoutReason::UnsupportedInstanceof { target }));
@@ -2078,7 +2081,7 @@ impl<'gc> Interp<'gc> {
                         return Ok(Err(BailoutReason::UnsupportedInstanceof { target }));
                     };
                     let mview = self.scope.get(method_cell).map_err(fail_gc)?;
-                    if mview.kind != KIND_FUNCTION || mview.native_id != N_FN_HAS_INSTANCE {
+                    if mview.kind() != KIND_FUNCTION || mview.native_id() != N_FN_HAS_INSTANCE {
                         return Ok(Err(BailoutReason::UnsupportedInstanceof { target }));
                     }
                 }
@@ -2106,7 +2109,7 @@ impl<'gc> Interp<'gc> {
             let (kind, prop_hit) = {
                 let view = self.scope.get(at).map_err(fail_gc)?;
                 let hit = view
-                    .props
+                    .props()
                     .iter()
                     .enumerate()
                     .find(|(_, prop)| matches!(&prop.key, Key::Str(text) if text == "prototype"))
@@ -2118,7 +2121,7 @@ impl<'gc> Interp<'gc> {
                             prop.value.edge.raw().raw(),
                         )
                     });
-                (view.kind, hit)
+                (view.kind(), hit)
             };
             if !matches!(kind, KIND_FUNCTION | KIND_ORDINARY) {
                 return Ok(Err(BailoutReason::UnsupportedInstanceof { target }));
@@ -2180,7 +2183,7 @@ impl<'gc> Interp<'gc> {
             EqualityOperand::Number(number)
         } else if let Some(cell) = value.cell {
             let object = self.scope.get(cell).map_err(fail_gc)?;
-            if object.kind == KIND_STRING && !object.derived && !object.extensible {
+            if object.kind() == KIND_STRING && !object.derived() && !object.extensible() {
                 EqualityOperand::String(cell)
             } else {
                 // Same identity as Interp::strict_eq. Rebuild from the live
@@ -2265,7 +2268,7 @@ impl<'gc> Interp<'gc> {
             .scope
             .read_field(cell, move |object| {
                 object
-                    .props
+                    .props()
                     .get(index)
                     .map_or(&ABSENT_SLOT_EDGE, |prop| &prop.value.edge)
             })
@@ -2346,7 +2349,7 @@ impl<'gc> Interp<'gc> {
             }
             let next = self
                 .scope
-                .read_field(current, |object| &object.proto)
+                .read_field(current, |object| object.proto())
                 .map_err(fail_gc)?;
             let Some(next) = next else {
                 return Ok(Err(BailoutReason::MissingOwnProperty {
@@ -2368,7 +2371,7 @@ impl<'gc> Interp<'gc> {
         let found = {
             let object = self.scope.get(cell).map_err(fail_gc)?;
             object
-                .props
+                .props()
                 .iter()
                 .enumerate()
                 .find(|(_, prop)| matches!(&prop.key, Key::Str(text) if text == key))
@@ -2405,7 +2408,7 @@ impl<'gc> Interp<'gc> {
     ) -> Result<Option<Result<Val<'gc>, BailoutReason>>, Fail<'gc>> {
         if kind == KIND_ARRAY {
             if key == "length" {
-                let len = self.scope.get(cell).map_err(fail_gc)?.length;
+                let len = self.scope.get(cell).map_err(fail_gc)?.length();
                 return Ok(Some(Ok(Val::number(len))));
             }
             let Some(index) = canonical_index(key) else {
@@ -2414,7 +2417,7 @@ impl<'gc> Interp<'gc> {
             let (prop_hit, elem_hit) = {
                 let object = self.scope.get(cell).map_err(fail_gc)?;
                 let prop_hit = object
-                    .props
+                    .props()
                     .iter()
                     .enumerate()
                     .find(|(_, prop)| matches!(&prop.key, Key::Str(text) if text == key))
@@ -2452,7 +2455,7 @@ impl<'gc> Interp<'gc> {
             if let Some(index) = index {
                 let env = self
                     .scope
-                    .read_field(cell, |object| &object.target)
+                    .read_field(cell, |object| object.target())
                     .map_err(fail_gc)?;
                 let mapped_name = self
                     .scope
@@ -2489,7 +2492,7 @@ impl<'gc> Interp<'gc> {
             let (prop_hit, elem_hit) = {
                 let object = self.scope.get(cell).map_err(fail_gc)?;
                 let prop_hit = object
-                    .props
+                    .props()
                     .iter()
                     .enumerate()
                     .find(|(_, prop)| matches!(&prop.key, Key::Str(text) if text == key))
@@ -2589,7 +2592,7 @@ impl<'gc> Interp<'gc> {
             return Ok(Err(BailoutReason::SourceUnavailable));
         };
         let view = self.scope.get(env).map_err(fail_gc)?;
-        if view.with_obj {
+        if view.with_obj() {
             return Ok(Err(BailoutReason::ObjectEnvironment { name: text }));
         }
         if view
@@ -2599,7 +2602,7 @@ impl<'gc> Interp<'gc> {
         {
             return Ok(Err(BailoutReason::BindingAlreadyDeclared { name: text }));
         }
-        if view.parent.is_null()
+        if view.parent().is_null()
             && let Some(prop) = self.prop_at(self.global, &PKey::Str(text.as_str().into()))?
             && !prop.configurable
         {

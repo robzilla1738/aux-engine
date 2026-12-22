@@ -345,8 +345,8 @@ impl<'gc> Interp<'gc> {
                 };
                 let cell = vm.alloc_with(|token| {
                     let mut cell = JsCell::blank(KIND_DOM_NODE);
-                    cell.proto = token.field(proto);
-                    cell.text = handle.to_string();
+                    cell.set_proto(token.field(proto));
+                    cell.set_text(handle.to_string());
                     cell
                 })?;
                 let wrapper = Val::from_cell(cell);
@@ -1349,10 +1349,10 @@ impl<'gc> Interp<'gc> {
             let proto = vm.function_proto;
             let executor = vm.alloc_with(|token| {
                 let mut cell = JsCell::blank(KIND_FUNCTION);
-                cell.proto = token.field(proto);
-                cell.native_id = crate::native::N_CE_WHEN_DEFINED_EXECUTOR;
-                cell.length = 2.0;
-                cell.target = token.field(state_cell);
+                cell.set_proto(token.field(proto));
+                cell.set_native_id(crate::native::N_CE_WHEN_DEFINED_EXECUTOR);
+                cell.set_length(2.0);
+                cell.set_target(token.field(state_cell));
                 cell
             })?;
             let constructor = Val::from_cell(vm.promise_ctor);
@@ -1378,7 +1378,7 @@ impl<'gc> Interp<'gc> {
         };
         let state = self
             .scope
-            .read_field(cell, |object| &object.target)
+            .read_field(cell, |object| object.target())
             .map_err(fail_gc)?
             .ok_or_else(|| host("promise executor has no state"))?;
         let state = Val::from_cell(state);

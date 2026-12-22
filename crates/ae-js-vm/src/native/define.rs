@@ -62,11 +62,11 @@ pub(crate) fn make_fn<'gc>(
 ) -> Result<Gc<'gc, JsCell>, GcError> {
     let func = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_FUNCTION);
-        cell.proto = token.field(function_proto);
-        cell.native_id = id;
-        cell.constructable = constructable;
-        name.clone_into(&mut cell.name);
-        cell.length = f64::from(length);
+        cell.set_proto(token.field(function_proto));
+        cell.set_native_id(id);
+        cell.set_constructable(constructable);
+        cell.assign_name(name);
+        cell.set_length(f64::from(length));
         cell
     })?;
     def_num(
@@ -158,7 +158,7 @@ pub(crate) fn install_enumerable<'gc>(
     )?;
     scope.mutate_cell(obj, |cell, _| {
         for method in methods {
-            for prop in &mut cell.props {
+            for prop in cell.props_mut() {
                 if matches!(&prop.key, Key::Str(name) if name == method.name) {
                     prop.enumerable = true;
                 }
@@ -193,7 +193,7 @@ fn upsert_prop(cell: &mut JsCell, prop: Prop) {
         Key::Sym(sym) => cell.prop_pos_sym(*sym),
     };
     if let Some(index) = pos {
-        cell.props[index] = prop;
+        cell.props_mut()[index] = prop;
     } else {
         cell.push_prop(prop);
     }
@@ -380,9 +380,9 @@ pub(crate) fn def_str<'gc>(
 ) -> Result<(), GcError> {
     let value = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_STRING);
-        cell.extensible = false;
-        text.clone_into(&mut cell.text);
-        cell.proto = token.field(string_proto);
+        cell.set_extensible(false);
+        cell.assign_text(text);
+        cell.set_proto(token.field(string_proto));
         cell
     })?;
     def_gc(scope, obj, key, value, writable, enumerable, configurable)

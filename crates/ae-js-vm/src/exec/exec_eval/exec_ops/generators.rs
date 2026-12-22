@@ -25,12 +25,12 @@ impl<'gc> Interp<'gc> {
         };
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_ITER);
-            cell.proto = token.field(proto);
+            cell.set_proto(token.field(proto));
             if !keys.is_empty() {
-                cell.extra_mut().keys = keys;
+                cell.extra_mut().set_keys(keys);
             }
             if let Some(retained_cell) = retained.and_then(|value| value.cell) {
-                cell.home = token.field(retained_cell);
+                cell.set_home(token.field(retained_cell));
             }
             cell
         })?;
@@ -52,7 +52,7 @@ impl<'gc> Interp<'gc> {
                 let object = self.scope.get(cell).map_err(fail_gc)?;
                 object
                     .keys_slice()
-                    .get(value::u32_as_usize(object.iter_index))
+                    .get(value::u32_as_usize(object.iter_index()))
                     .cloned()
             };
             let Some(key) = key else {
@@ -77,7 +77,7 @@ impl<'gc> Interp<'gc> {
     fn for_in_live(&mut self, iter: Gc<'gc, JsCell>, key: &str) -> Result<bool, Fail<'gc>> {
         let Some(start) = self
             .scope
-            .read_field(iter, |cell| &cell.home)
+            .read_field(iter, |cell| cell.home())
             .map_err(fail_gc)?
         else {
             return Ok(true);
@@ -142,10 +142,10 @@ impl<'gc> Interp<'gc> {
         let proto = self.iterator_helper_proto;
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_ORDINARY);
-            cell.proto = token.field(proto);
-            cell.target = token.field(state_cell);
-            cell.primitive_id = kind;
-            cell.length = counter;
+            cell.set_proto(token.field(proto));
+            cell.set_target(token.field(state_cell));
+            cell.set_primitive_id(kind);
+            cell.set_length(counter);
             cell
         })?;
         Ok(Val::from_cell(cell))
@@ -616,12 +616,12 @@ impl<'gc> Interp<'gc> {
     ) -> Result<(Val<'gc>, Val<'gc>, Val<'gc>, f64, u32, Val<'gc>), Fail<'gc>> {
         let state_cell = self
             .scope
-            .read_field(cell, |c| &c.target)
+            .read_field(cell, |c| c.target())
             .map_err(fail_gc)?
             .ok_or_else(|| host("iterator helper missing its state"))?;
         let (length, kind) = {
             let c = self.scope.get(cell).map_err(fail_gc)?;
-            (c.length, c.primitive_id)
+            (c.length(), c.primitive_id())
         };
         let state_val = Val::from_cell(state_cell);
         let iterator = self.read_index(state_val, 0)?;
@@ -636,7 +636,7 @@ impl<'gc> Interp<'gc> {
         value: f64,
     ) -> Result<(), Fail<'gc>> {
         self.scope
-            .mutate_cell_payload(cell, |object| object.length = value)
+            .mutate_cell_payload(cell, |object| object.set_length(value))
             .map_err(fail_gc)?;
         Ok(())
     }
@@ -651,12 +651,12 @@ impl<'gc> Interp<'gc> {
     fn iter_mark_exhausted_cell(&mut self, cell: Gc<'gc, JsCell>) {
         let _ = self
             .scope
-            .mutate_cell_payload(cell, |object| object.iter_done = true);
+            .mutate_cell_payload(cell, |object| object.set_iter_done(true));
     }
 
     /// Reads the helper completion bit from its cell.
     fn iter_helper_completed(&mut self, cell: Gc<'gc, JsCell>) -> Result<bool, Fail<'gc>> {
-        Ok(self.scope.get(cell).map_err(fail_gc)?.iter_done)
+        Ok(self.scope.get(cell).map_err(fail_gc)?.iter_done())
     }
 
     /// GetIteratorFlattenable (§27.1.1.2): objects with a callable `next`
@@ -1756,9 +1756,9 @@ impl<'gc> Interp<'gc> {
         let function_proto = self.function_proto;
         let next_fn = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_FUNCTION);
-            cell.proto = token.field(function_proto);
-            cell.native_id = crate::native::N_ITER_NEXT;
-            "next".clone_into(&mut cell.name);
+            cell.set_proto(token.field(function_proto));
+            cell.set_native_id(crate::native::N_ITER_NEXT);
+            cell.assign_name("next");
             cell
         })?;
         // The kinded next is a built-in function object in its own right —
@@ -1822,9 +1822,9 @@ impl<'gc> Interp<'gc> {
         let mut make_forwarder = |name: &str, id: u32| -> Result<Val<'gc>, Fail<'gc>> {
             let f = self.alloc_with(|token| {
                 let mut cell = JsCell::blank(KIND_FUNCTION);
-                cell.proto = token.field(function_proto);
-                cell.native_id = id;
-                name.clone_into(&mut cell.name);
+                cell.set_proto(token.field(function_proto));
+                cell.set_native_id(id);
+                cell.assign_name(name);
                 cell
             })?;
             Ok(Val::from_cell(f))
@@ -1856,7 +1856,7 @@ impl<'gc> Interp<'gc> {
         };
         let state_cell = self
             .scope
-            .read_field(cell, |c| &c.target)
+            .read_field(cell, |c| c.target())
             .map_err(fail_gc)?
             .ok_or_else(|| self.type_error("Iterator wrapper receiver lacks its iterated state"))?;
         let state = Val::from_cell(state_cell);
@@ -1877,7 +1877,7 @@ impl<'gc> Interp<'gc> {
         };
         let state_cell = self
             .scope
-            .read_field(cell, |c| &c.target)
+            .read_field(cell, |c| c.target())
             .map_err(fail_gc)?
             .ok_or_else(|| self.type_error("Iterator wrapper receiver lacks its iterated state"))?;
         let state = Val::from_cell(state_cell);
@@ -1951,8 +1951,8 @@ impl<'gc> Interp<'gc> {
         };
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_ORDINARY);
-            cell.proto = token.field(proto_cell);
-            cell.target = token.field(state_cell);
+            cell.set_proto(token.field(proto_cell));
+            cell.set_target(token.field(state_cell));
             cell
         })?;
         Ok(Val::from_cell(cell))
@@ -2137,9 +2137,9 @@ impl<'gc> Interp<'gc> {
         };
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_ITER);
-            cell.proto = token.field(proto);
-            cell.target = token.field(target);
-            cell.primitive_id = mode;
+            cell.set_proto(token.field(proto));
+            cell.set_target(token.field(target));
+            cell.set_primitive_id(mode);
             cell
         })?;
         Ok(Val::from_cell(cell))
@@ -2152,10 +2152,10 @@ impl<'gc> Interp<'gc> {
         if self.kind(cell)? != KIND_ITER {
             return Err(self.type_error("Iterator is not an object"));
         }
-        if self.scope.get(cell).map_err(fail_gc)?.iter_done {
+        if self.scope.get(cell).map_err(fail_gc)?.iter_done() {
             return self.iter_result(Val::undef(), true);
         }
-        let mode = self.scope.get(cell).map_err(fail_gc)?.primitive_id;
+        let mode = self.scope.get(cell).map_err(fail_gc)?.primitive_id();
         if mode == ITER_RE_MATCHALL {
             return self.regexp_iterator_step(cell);
         }
@@ -2165,10 +2165,10 @@ impl<'gc> Interp<'gc> {
         if mode != 0 && mode != ITER_ARR_KEY && mode != ITER_ARR_ENTRY {
             return self.map_iterator_step(cell, mode);
         }
-        let index = self.scope.get(cell).map_err(fail_gc)?.iter_index;
+        let index = self.scope.get(cell).map_err(fail_gc)?.iter_index();
         let Some(target) = self
             .scope
-            .read_field(cell, |object| &object.target)
+            .read_field(cell, |object| object.target())
             .map_err(fail_gc)?
         else {
             self.finish_iter(cell)?;
@@ -2243,10 +2243,10 @@ impl<'gc> Interp<'gc> {
         iter: Gc<'gc, JsCell>,
         mode: u32,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let index = self.scope.get(iter).map_err(fail_gc)?.iter_index;
+        let index = self.scope.get(iter).map_err(fail_gc)?.iter_index();
         let Some(target) = self
             .scope
-            .read_field(iter, |object| &object.target)
+            .read_field(iter, |object| object.target())
             .map_err(fail_gc)?
         else {
             self.finish_iter(iter)?;
@@ -2433,7 +2433,7 @@ impl<'gc> Interp<'gc> {
     /// count (ECMA-262 §23.1.5.1 step 11).
     fn set_iter_index(&mut self, cell: Gc<'gc, JsCell>, index: u32) -> Result<(), Fail<'gc>> {
         self.scope
-            .mutate_cell_payload(cell, |object| object.iter_index = index)
+            .mutate_cell_payload(cell, |object| object.set_iter_index(index))
             .map_err(fail_gc)?;
         Ok(())
     }
@@ -2441,7 +2441,7 @@ impl<'gc> Interp<'gc> {
     pub(super) fn bump_iter(&mut self, cell: Gc<'gc, JsCell>) -> Result<(), Fail<'gc>> {
         self.scope
             .mutate_cell_payload(cell, |object| {
-                object.iter_index = object.iter_index.saturating_add(1)
+                object.set_iter_index(object.iter_index().saturating_add(1))
             })
             .map_err(fail_gc)?;
         Ok(())
@@ -2454,8 +2454,8 @@ impl<'gc> Interp<'gc> {
         }
         self.scope
             .mutate_cell_payload(cell, |object| {
-                if object.kind == KIND_ITER {
-                    object.iter_done = true;
+                if object.kind() == KIND_ITER {
+                    object.set_iter_done(true);
                 }
             })
             .map_err(fail_gc)?;

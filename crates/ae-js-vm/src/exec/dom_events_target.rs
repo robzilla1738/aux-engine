@@ -104,13 +104,13 @@ impl<'gc> Interp<'gc> {
             .map_err(fail_gc)?;
         let cell = self.alloc_with(|token| {
             let mut object = JsCell::blank(KIND_DOM_EVENT_TARGET);
-            object.proto = token.field(proto);
+            object.set_proto(token.field(proto));
             object
         })?;
         let target = apply_new_target(self, Val::from_cell(cell), new_target)?;
         let key = self.dom_event_target_allocate_key()?;
         self.scope
-            .mutate_cell(cell, |object, _| object.text.clone_from(&key))
+            .mutate_cell(cell, |object, _| object.assign_text(&key))
             .map_err(fail_gc)?;
         let cache = self.dom_cache_value()?;
         self.set_str(cache, &key, target, true)?;
@@ -149,7 +149,7 @@ impl<'gc> Interp<'gc> {
         &mut self,
         cell: Gc<'gc, JsCell>,
     ) -> Result<String, Fail<'gc>> {
-        Ok(self.scope.get(cell).map_err(fail_gc)?.text.clone())
+        Ok(self.scope.get(cell).map_err(fail_gc)?.text().to_owned())
     }
 
     /// `new FileReader()` (W3C File API §6): inherits `EventTarget.prototype`.
@@ -168,13 +168,13 @@ impl<'gc> Interp<'gc> {
             .ok_or_else(|| host("FileReader lost its prototype"))?;
         let cell = self.alloc_with(|token| {
             let mut object = JsCell::blank(KIND_DOM_EVENT_TARGET);
-            object.proto = token.field(default_proto);
+            object.set_proto(token.field(default_proto));
             object
         })?;
         let target = apply_new_target(self, Val::from_cell(cell), new_target)?;
         let key = self.dom_event_target_allocate_key()?;
         self.scope
-            .mutate_cell(cell, |object, _| object.text.clone_from(&key))
+            .mutate_cell(cell, |object, _| object.assign_text(&key))
             .map_err(fail_gc)?;
         let cache = self.dom_cache_value()?;
         self.set_str(cache, &key, target, true)?;
@@ -380,7 +380,7 @@ impl<'gc> Interp<'gc> {
             .map_err(fail_gc)?;
         let cell = self.alloc_with(|token| {
             let mut object = JsCell::blank(KIND_DOM_EVENT);
-            object.proto = token.field(proto);
+            object.set_proto(token.field(proto));
             object
         })?;
         if custom {

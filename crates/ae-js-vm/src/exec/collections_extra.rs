@@ -302,7 +302,7 @@ pub(crate) fn install<'gc>(
 
 impl<'gc> Interp<'gc> {
     fn collection_primitive(&self, cell: Gc<'gc, JsCell>) -> Result<u32, Fail<'gc>> {
-        Ok(self.scope.get(cell).map_err(fail_gc)?.primitive_id)
+        Ok(self.scope.get(cell).map_err(fail_gc)?.primitive_id())
     }
 
     fn collection_kind_cell(
@@ -390,10 +390,10 @@ impl<'gc> Interp<'gc> {
         let length = u32::try_from(values.len()).unwrap_or(u32::MAX);
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_DOM_COLLECTION);
-            cell.proto = token.field(proto);
-            cell.target = token.field(items_cell);
-            cell.length = f64::from(length);
-            cell.primitive_id = PRIMITIVE_STRING_LIST;
+            cell.set_proto(token.field(proto));
+            cell.set_target(token.field(items_cell));
+            cell.set_length(f64::from(length));
+            cell.set_primitive_id(PRIMITIVE_STRING_LIST);
             cell
         })?;
         for (index, string) in strings.into_iter().enumerate() {
@@ -506,13 +506,13 @@ impl<'gc> Interp<'gc> {
         let length = u32::try_from(wrappers.len()).unwrap_or(u32::MAX);
         self.scope
             .mutate_cell(cell, |cell, token| {
-                cell.target = token.field(items_cell);
-                cell.length = f64::from(length);
+                cell.set_target(token.field(items_cell));
+                cell.set_length(f64::from(length));
             })
             .map_err(fail_gc)?;
         self.scope
             .mutate_cell(cell, |cell, _| {
-                cell.props.retain(|prop| {
+                cell.retain_props(|prop| {
                     !matches!(&prop.key, crate::cell::Key::Str(name) if name.parse::<u32>().is_ok())
                 });
             })

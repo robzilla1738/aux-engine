@@ -100,7 +100,7 @@ pub(crate) fn restore_promise_intrinsics(
     let (proto, ctor) = install_promise(scope, object_proto, string_proto, function_proto)?;
     mutate(scope, global, |cell, token| {
         if let Some(prop) = cell
-            .props
+            .props_mut()
             .iter_mut()
             .find(|prop| matches!(&prop.key, Key::Str(name) if name == "Promise"))
         {

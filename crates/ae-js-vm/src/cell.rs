@@ -334,6 +334,82 @@ pub(crate) const BIND_CONST: u8 = 2;
 /// Immutable indirect import binding (ECMA-262 §9.1.1.6).
 pub(crate) const BIND_IMPORT: u8 = 3;
 
+/// Generates by-value getters and setters, the only way to reach a scalar cell field.
+macro_rules! scalar_accessors {
+    ($($(#[$doc:meta])* $field:ident, $set:ident: $ty:ty;)*) => {$(
+        $(#[$doc])*
+        #[inline]
+        #[must_use]
+        pub(crate) const fn $field(&self) -> $ty {
+            self.$field
+        }
+
+        /// Stores the field read by the getter of the same name.
+        #[inline]
+        pub(crate) const fn $set(&mut self, value: $ty) {
+            self.$field = value;
+        }
+    )*};
+}
+
+/// Generates borrowing getters for traced edges and slots.
+macro_rules! edge_accessors {
+    ($($(#[$doc:meta])* $field:ident: $ty:ty;)*) => {$(
+        $(#[$doc])*
+        #[inline]
+        #[must_use]
+        pub(crate) const fn $field(&self) -> &$ty {
+            &self.$field
+        }
+    )*};
+}
+
+/// Generates replacing setters. An edge value comes from a write-barrier token.
+macro_rules! setters {
+    ($($(#[$doc:meta])* $field:ident, $set:ident: $ty:ty;)*) => {$(
+        $(#[$doc])*
+        #[inline]
+        pub(crate) fn $set(&mut self, value: $ty) {
+            self.$field = value;
+        }
+    )*};
+}
+
+/// Generates in-place access for edges and slots written through a barrier helper.
+macro_rules! edge_mut_accessors {
+    ($($(#[$doc:meta])* $field:ident, $get_mut:ident: $ty:ty;)*) => {$(
+        $(#[$doc])*
+        #[inline]
+        pub(crate) const fn $get_mut(&mut self) -> &mut $ty {
+            &mut self.$field
+        }
+    )*};
+}
+
+/// Generates text access that never exposes how the cell stores its characters.
+macro_rules! text_accessors {
+    ($($(#[$doc:meta])* $field:ident, $set:ident, $assign:ident;)*) => {$(
+        $(#[$doc])*
+        #[inline]
+        #[must_use]
+        pub(crate) fn $field(&self) -> &str {
+            &self.$field
+        }
+
+        /// Takes ownership of the new text.
+        #[inline]
+        pub(crate) fn $set(&mut self, value: String) {
+            self.$field = value;
+        }
+
+        /// Copies the new text into the existing storage.
+        #[inline]
+        pub(crate) fn $assign(&mut self, value: &str) {
+            value.clone_into(&mut self.$field);
+        }
+    )*};
+}
+
 /// Property or binding key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Key {
@@ -847,48 +923,153 @@ pub(crate) struct EnvBindings {
 #[derive(Debug)]
 pub(crate) struct CellExtra {
     /// RegExp flags source, Intl Segmenter table, or cached CSS sheet text.
-    pub flags: String,
+    flags: String,
     /// Enumerated keys for `for-in`, iterator state, Intl slots, or DOM handles.
-    pub keys: Vec<String>,
+    keys: Vec<String>,
     /// Arrow-captured `this` bits.
-    pub captured_this_imm: u64,
+    captured_this_imm: u64,
     /// Arrow-captured `this` object.
-    pub captured_this: GcField<JsCell>,
+    captured_this: GcField<JsCell>,
     /// Arrow-captured `new.target` bits.
-    pub captured_target_imm: u64,
+    captured_target_imm: u64,
     /// Arrow-captured `new.target` object.
-    pub captured_target: GcField<JsCell>,
+    captured_target: GcField<JsCell>,
     /// Constructor function an arrow's `super()` must invoke. Lexical, so it
     /// survives after the constructor frame is gone (ECMA-262 §13.3.7.1).
-    pub captured_ctor: GcField<JsCell>,
+    captured_ctor: GcField<JsCell>,
     /// `[[MapData]]` in insertion order. Empty on every other kind.
-    pub entries: Vec<MapEntry>,
+    entries: Vec<MapEntry>,
     /// Lazy O(1) hash index over [`Self::entries`] for `Map`/`Set` lookups.
-    pub entry_index: Option<Box<MapHashIndex>>,
+    entry_index: Option<Box<MapHashIndex>>,
     /// RegExp `lastIndex`. A data property holds whatever value was assigned
     /// — coercion to a length happens only when a matcher reads it — so the
     /// slot keeps the raw value (ECMA-262 §22.2.7.2 step 4).
-    pub regexp_last: Slot,
+    regexp_last: Slot,
     /// Promise `[[PromiseResult]]` (ECMA-262 §27.2).
-    pub promise_result: Slot,
+    promise_result: Slot,
     /// Promise `[[PromiseFulfillReactions]]`, in FIFO order.
-    pub promise_fulfill_reactions: Vec<PromiseReaction>,
+    promise_fulfill_reactions: Vec<PromiseReaction>,
     /// Promise `[[PromiseRejectReactions]]`, in FIFO order.
-    pub promise_reject_reactions: Vec<PromiseReaction>,
+    promise_reject_reactions: Vec<PromiseReaction>,
     /// PromiseCapability `[[Resolve]]` storage (ECMA-262 §27.2.1.1).
-    pub capability_resolve: Slot,
+    capability_resolve: Slot,
     /// PromiseCapability `[[Reject]]` storage (ECMA-262 §27.2.1.1).
-    pub capability_reject: Slot,
+    capability_reject: Slot,
     /// UTF-16 code units of a string that is not valid Unicode. Empty means
     /// `text` is the canonical scalar content and `encode_utf16` is exact.
     /// Lone surrogates cannot live in a Rust `String` (ECMA-262 §6.1.4).
-    pub code_units: Vec<u16>,
+    code_units: Vec<u16>,
     /// The Temporal internal slots of a [`KIND_TEMPORAL`] object. The value
     /// owns no GC edges, so tracing has nothing to visit here.
-    pub temporal: Option<Box<crate::temporal::TemporalSlot>>,
+    temporal: Option<Box<crate::temporal::TemporalSlot>>,
 }
 
 impl CellExtra {
+    edge_accessors! {
+        /// Promise result, or the value captured by an internal closure.
+        promise_result: Slot;
+        /// Capability resolve function.
+        capability_resolve: Slot;
+    }
+
+    edge_mut_accessors! {
+        /// Captured `this` edge, in place.
+        captured_this, captured_this_mut: GcField<JsCell>;
+        /// RegExp `lastIndex` value, in place.
+        regexp_last, regexp_last_mut: Slot;
+        /// Promise result, in place.
+        promise_result, promise_result_mut: Slot;
+        /// Capability resolve function, in place.
+        capability_resolve, capability_resolve_mut: Slot;
+        /// Capability reject function, in place.
+        capability_reject, capability_reject_mut: Slot;
+        /// Map and Set entries in insertion order, in place.
+        entries, entries_mut: Vec<MapEntry>;
+        /// Auxiliary string slots, in place.
+        keys, keys_mut: Vec<String>;
+        /// Exact UTF-16 code units, in place.
+        code_units, code_units_mut: Vec<u16>;
+        /// Fulfillment reactions, in place.
+        promise_fulfill_reactions, promise_fulfill_reactions_mut: Vec<PromiseReaction>;
+        /// Rejection reactions, in place.
+        promise_reject_reactions, promise_reject_reactions_mut: Vec<PromiseReaction>;
+    }
+
+    setters! {
+        /// NaN-box bits of the captured `this`.
+        captured_this_imm, set_captured_this_imm: u64;
+        /// Captured `this` edge.
+        captured_this, set_captured_this: GcField<JsCell>;
+        /// NaN-box bits of the captured `new.target`.
+        captured_target_imm, set_captured_target_imm: u64;
+        /// Captured `new.target` edge.
+        captured_target, set_captured_target: GcField<JsCell>;
+        /// Captured active constructor edge.
+        captured_ctor, set_captured_ctor: GcField<JsCell>;
+        /// RegExp flags, or the secondary text of a platform object.
+        flags, set_flags: String;
+        /// Auxiliary string slots.
+        keys, set_keys: Vec<String>;
+        /// Map and Set entries in insertion order.
+        entries, set_entries: Vec<MapEntry>;
+        /// Exact UTF-16 code units of a string with unpaired surrogates.
+        code_units, set_code_units: Vec<u16>;
+        /// Temporal value slot.
+        temporal, set_temporal: Option<Box<crate::temporal::TemporalSlot>>;
+    }
+
+    /// Copies RegExp flags, or the secondary text, into the existing storage.
+    #[inline]
+    pub(crate) fn assign_flags(&mut self, value: &str) {
+        value.clone_into(&mut self.flags);
+    }
+
+    /// Lazy Map/Set lookup index.
+    #[inline]
+    #[must_use]
+    pub(crate) fn entry_index(&self) -> Option<&MapHashIndex> {
+        self.entry_index.as_deref()
+    }
+
+    /// Lookup index, created empty on first use.
+    #[inline]
+    pub(crate) fn entry_index_or_default(&mut self) -> &mut MapHashIndex {
+        self.entry_index.get_or_insert_default()
+    }
+
+    /// Drops the lookup index after an edit that moved entries.
+    #[inline]
+    pub(crate) fn clear_entry_index(&mut self) {
+        self.entry_index = None;
+    }
+
+    /// Entries together with their lookup index, for repairing the index in place.
+    #[inline]
+    pub(crate) fn entries_with_index_mut(&mut self) -> (&[MapEntry], Option<&mut MapHashIndex>) {
+        (&self.entries, self.entry_index.as_deref_mut())
+    }
+
+    /// Fulfillment reactions of a pending promise.
+    #[inline]
+    #[must_use]
+    pub(crate) fn promise_fulfill_reactions(&self) -> &[PromiseReaction] {
+        &self.promise_fulfill_reactions
+    }
+
+    /// Rejection reactions of a pending promise.
+    #[inline]
+    #[must_use]
+    pub(crate) fn promise_reject_reactions(&self) -> &[PromiseReaction] {
+        &self.promise_reject_reactions
+    }
+
+    /// Temporal value slot.
+    #[inline]
+    #[must_use]
+    pub(crate) fn temporal(&self) -> Option<&crate::temporal::TemporalSlot> {
+        self.temporal.as_deref()
+    }
+
     #[must_use]
     pub(crate) fn new() -> Self {
         Self {
@@ -919,83 +1100,214 @@ const INDEX_THRESHOLD: usize = 16;
 #[derive(Debug)]
 pub(crate) struct JsCell {
     /// [`KIND_ORDINARY`] and the other kind tags.
-    pub kind: u8,
+    kind: u8,
     /// `[[Extensible]]`.
-    pub extensible: bool,
+    extensible: bool,
     /// Strict function.
-    pub strict: bool,
+    strict: bool,
     /// Arrow function.
-    pub arrow: bool,
+    arrow: bool,
     /// `[[Construct]]` is present.
-    pub constructable: bool,
+    constructable: bool,
     /// Derived constructor.
-    pub derived: bool,
+    derived: bool,
     /// Class constructor — never callable without `new` (ECMA-262 §15.7.1).
-    pub class_ctor: bool,
+    class_ctor: bool,
     /// `with` environment.
-    pub with_obj: bool,
+    with_obj: bool,
     /// Iterator exhausted.
-    pub iter_done: bool,
+    iter_done: bool,
     /// A function's initial virtual `name` own property has been deleted.
-    pub fn_name_deleted: bool,
+    fn_name_deleted: bool,
     /// `JSON.rawJSON` brand — the object serializes as its raw JSON text.
-    pub raw_json: bool,
+    raw_json: bool,
     /// Immutable backing-store buffers (`transferToImmutable`): writes gate
     /// on this bit exactly as IsImmutableBuffer requires.
-    pub immutable: bool,
+    immutable: bool,
     /// Native function id. Zero is a bytecode function.
-    pub native_id: u32,
+    native_id: u32,
     /// Bytecode function index.
-    pub func_id: u32,
+    func_id: u32,
     /// Boxed BigInt index, or a [`KIND_ITER`] cursor kind (`0`, [`ITER_MAP_KEY`]).
-    pub primitive_id: u32,
+    primitive_id: u32,
     /// Iterator cursor.
-    pub iter_index: u32,
+    iter_index: u32,
     /// Array length, or `Function.length`.
-    pub length: f64,
+    length: f64,
     /// Writable attribute of an array length property. Other kinds keep the default.
-    pub length_writable: bool,
+    length_writable: bool,
     /// RegExp `lastIndex` writability — the value lives in `extra.regexp_last`, so
     /// its attribute mutations need a dedicated bit.
-    pub regexp_li_writable: bool,
+    regexp_li_writable: bool,
     /// Boxed number.
-    pub number: f64,
+    number: f64,
     /// Function name, error name, or binding name cache.
-    pub name: String,
+    name: String,
     /// String contents, error message, or regexp source.
-    pub text: String,
+    text: String,
     /// Exact source text of the production that created this function
     /// (`[[SourceText]]`, ECMA-262 §20.2.3.5), shared with the compiled
     /// function and every other closure over it. `None` for built-ins, bound
     /// functions, other engine-made callables, and every non-function cell.
-    pub source_text: Option<SourceText>,
+    source_text: Option<SourceText>,
     /// `[[Prototype]]`.
-    pub proto: GcField<JsCell>,
+    proto: GcField<JsCell>,
     /// Own string and symbol properties, in insertion order.
-    pub props: Vec<Prop>,
+    props: Vec<Prop>,
     /// Lazy hash index for [`Self::props`], built once `props.len() >= 16`.
-    pub prop_index: Option<Box<PropIndex>>,
+    prop_index: Option<Box<PropIndex>>,
     /// Array-index elements, lazily boxed on first indexed property write.
-    pub elements: Option<Box<ElementTable>>,
+    elements: Option<Box<ElementTable>>,
     /// Captured environment for a closure.
-    pub env: GcField<JsCell>,
+    env: GcField<JsCell>,
     /// `[[HomeObject]]`.
-    pub home: GcField<JsCell>,
+    home: GcField<JsCell>,
     /// Outer environment.
-    pub parent: GcField<JsCell>,
+    parent: GcField<JsCell>,
     /// `with` object, iterator target, or related object.
-    pub target: GcField<JsCell>,
+    target: GcField<JsCell>,
     /// The realm-global object captured at function creation — the
     /// GetFunctionRealm identity for prototype fallback resolution.
-    pub realm: GcField<JsCell>,
+    realm: GcField<JsCell>,
     /// Environment bindings (`KIND_ENV` only), lazily boxed on first binding.
-    pub env_bindings: Option<Box<EnvBindings>>,
+    env_bindings: Option<Box<EnvBindings>>,
     /// Rare-kind storage (RegExp, Promise, Map/Set, arrow captures, lone
     /// surrogates, Temporal, iterators, etc.), allocated lazily on demand.
-    pub extra: Option<Box<CellExtra>>,
+    extra: Option<Box<CellExtra>>,
 }
 
 impl JsCell {
+    scalar_accessors! {
+        /// `[[Extensible]]`.
+        extensible, set_extensible: bool;
+        /// Strict function, or resizable buffer.
+        strict, set_strict: bool;
+        /// Arrow function.
+        arrow, set_arrow: bool;
+        /// `[[Construct]]` is present.
+        constructable, set_constructable: bool;
+        /// Derived constructor.
+        derived, set_derived: bool;
+        /// Class constructor, never callable without `new`.
+        class_ctor, set_class_ctor: bool;
+        /// `with` environment.
+        with_obj, set_with_obj: bool;
+        /// Iterator exhausted, or a kind-specific latch.
+        iter_done, set_iter_done: bool;
+        /// The initial virtual `name` property was deleted.
+        fn_name_deleted, set_fn_name_deleted: bool;
+        /// `JSON.rawJSON` brand.
+        raw_json, set_raw_json: bool;
+        /// Immutable backing-store buffer.
+        immutable, set_immutable: bool;
+        /// Native function id. Zero is a bytecode function.
+        native_id, set_native_id: u32;
+        /// Bytecode function index.
+        func_id, set_func_id: u32;
+        /// Primitive index or kind-specific id.
+        primitive_id, set_primitive_id: u32;
+        /// Iterator cursor.
+        iter_index, set_iter_index: u32;
+        /// Array length, or `Function.length`.
+        length, set_length: f64;
+        /// `[[Writable]]` of an array `length`.
+        length_writable, set_length_writable: bool;
+        /// `[[Writable]]` of a RegExp `lastIndex`.
+        regexp_li_writable, set_regexp_li_writable: bool;
+        /// Boxed number.
+        number, set_number: f64;
+    }
+
+    edge_accessors! {
+        /// `[[Prototype]]`.
+        proto: GcField<JsCell>;
+        /// Captured closure environment.
+        env: GcField<JsCell>;
+        /// `[[HomeObject]]`.
+        home: GcField<JsCell>;
+        /// Outer environment.
+        parent: GcField<JsCell>;
+        /// `with` object, iterator target, or related object.
+        target: GcField<JsCell>;
+        /// Realm global captured at function creation.
+        realm: GcField<JsCell>;
+    }
+
+    setters! {
+        /// `[[Prototype]]`.
+        proto, set_proto: GcField<JsCell>;
+        /// Captured closure environment.
+        env, set_env: GcField<JsCell>;
+        /// `[[HomeObject]]`.
+        home, set_home: GcField<JsCell>;
+        /// Outer environment.
+        parent, set_parent: GcField<JsCell>;
+        /// `with` object, iterator target, or related object.
+        target, set_target: GcField<JsCell>;
+        /// Realm global captured at function creation.
+        realm, set_realm: GcField<JsCell>;
+        /// `[[SourceText]]` of a source-defined function.
+        source_text, set_source_text: Option<SourceText>;
+    }
+
+    edge_mut_accessors! {
+        /// Captured closure environment, in place.
+        env, env_mut: GcField<JsCell>;
+        /// Outer environment, in place.
+        parent, parent_mut: GcField<JsCell>;
+        /// `with` object, iterator target, or related object, in place.
+        target, target_mut: GcField<JsCell>;
+    }
+
+    text_accessors! {
+        /// Function name, error name, or binding name cache.
+        name, set_name, assign_name;
+        /// String contents, error message, or regexp source.
+        text, set_text, assign_text;
+    }
+
+    /// Kind tag, one of the `KIND_*` constants. A cell never changes kind.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn kind(&self) -> u8 {
+        self.kind
+    }
+
+    /// Own string and symbol properties, in insertion order.
+    #[inline]
+    #[must_use]
+    pub(crate) fn props(&self) -> &[Prop] {
+        &self.props
+    }
+
+    /// Own properties for in-place edits. Adding, removing, or renaming one goes
+    /// through [`Self::push_prop`], [`Self::remove_prop`], or [`Self::retain_props`]
+    /// so the lookup index stays correct.
+    #[inline]
+    pub(crate) fn props_mut(&mut self) -> &mut [Prop] {
+        &mut self.props
+    }
+
+    /// True once own properties have a hash index.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn has_prop_index(&self) -> bool {
+        self.prop_index.is_some()
+    }
+
+    /// `[[SourceText]]` of a source-defined function.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn source_text(&self) -> Option<&SourceText> {
+        self.source_text.as_ref()
+    }
+
+    /// Borrow rare-kind storage mutably without allocating it.
+    #[inline]
+    pub(crate) fn allocated_extra_mut(&mut self) -> Option<&mut CellExtra> {
+        self.extra.as_deref_mut()
+    }
+
     /// Extensible ordinary object with a null prototype.
     #[must_use]
     pub(crate) fn ordinary() -> Self {
@@ -2180,6 +2492,27 @@ fn decode_key(cur: &mut Cursor<'_>) -> Result<Key, SnapshotError> {
 #[cfg(test)]
 mod tests {
     use super::JsCell;
+
+    /// Heap cells are reached only through accessors, so their layout can change
+    /// without touching the rest of the VM. A visible field would undo that.
+    #[test]
+    fn cell_fields_stay_private() {
+        let source = include_str!("cell.rs");
+        for name in ["JsCell", "CellExtra"] {
+            let header = format!("pub(crate) struct {name} {{\n");
+            let body = source
+                .split_once(&header)
+                .and_then(|(_, rest)| rest.split_once("\n}\n"))
+                .map_or("", |(body, _)| body);
+            assert!(!body.is_empty(), "struct {name} not found in cell.rs");
+            for line in body.lines().map(str::trim_start) {
+                assert!(
+                    !line.starts_with("pub"),
+                    "{name} exposes a field directly: {line}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn js_cell_inline_size_stays_compact() {

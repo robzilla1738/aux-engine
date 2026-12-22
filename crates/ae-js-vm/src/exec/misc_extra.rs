@@ -279,7 +279,7 @@ impl<'gc> Interp<'gc> {
             .ok_or_else(|| host("FileList.prototype is not installed"))?;
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_ORDINARY);
-            cell.proto = token.field(proto);
+            cell.set_proto(token.field(proto));
             cell
         })?;
         let array = self.new_array()?;
@@ -346,7 +346,7 @@ impl<'gc> Interp<'gc> {
             .ok_or_else(|| host("FileList.prototype is not installed"))?;
         let actual = self
             .scope
-            .read_field(cell, |cell| &cell.proto)
+            .read_field(cell, |cell| cell.proto())
             .map_err(fail_gc)?;
         if actual != Some(proto) {
             return Err(self.type_error("Illegal invocation"));

@@ -43,9 +43,9 @@ pub(super) fn install_shadow_realm<'gc>(
     // true }.
     let tag = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(crate::cell::KIND_STRING);
-        cell.extensible = false;
-        "ShadowRealm".clone_into(&mut cell.text);
-        cell.proto = token.field(string_proto);
+        cell.set_extensible(false);
+        cell.assign_text("ShadowRealm");
+        cell.set_proto(token.field(string_proto));
         cell
     })?;
     def_gc_key(

@@ -516,9 +516,9 @@ impl<'gc> Interp<'gc> {
         }
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_DOM_XPATH_EXPRESSION);
-            cell.proto = token.field(proto);
-            source.clone_into(&mut cell.text);
-            cell.extra_mut().keys = keys;
+            cell.set_proto(token.field(proto));
+            cell.assign_text(source);
+            cell.extra_mut().set_keys(keys);
             cell
         })?;
         Ok(Val::from_cell(cell))
@@ -860,7 +860,7 @@ impl<'gc> Interp<'gc> {
             .map_err(|error| self.xpath_error(error))?;
         let reuse_cell = if let Some(reuse) = reuse {
             let cell = self.xpath_result_brand(reuse)?;
-            let existing_type = self.scope.get(cell).map_err(fail_gc)?.primitive_id;
+            let existing_type = self.scope.get(cell).map_err(fail_gc)?.primitive_id();
             if requested != 0 && u32::from(requested) != existing_type {
                 return Err(self.type_error("The existing XPathResult has a different result type"));
             }
@@ -898,16 +898,16 @@ impl<'gc> Interp<'gc> {
         if let (Some(reuse), Some(cell)) = (reuse, reuse_cell) {
             self.scope
                 .mutate_cell(cell, |object, token| {
-                    object.primitive_id = result_type;
-                    object.number = number;
-                    object.text = string;
-                    object.iter_done = boolean;
-                    object.iter_index = 0;
-                    object.extra_mut().keys = keys;
-                    object.target = match target_cell {
+                    object.set_primitive_id(result_type);
+                    object.set_number(number);
+                    object.set_text(string);
+                    object.set_iter_done(boolean);
+                    object.set_iter_index(0);
+                    object.extra_mut().set_keys(keys);
+                    object.set_target(match target_cell {
                         Some(target) => token.field(target),
                         None => GcField::null(),
-                    };
+                    });
                 })
                 .map_err(fail_gc)?;
             return Ok(reuse);
@@ -915,15 +915,15 @@ impl<'gc> Interp<'gc> {
         let proto = self.xpath_proto(KEY_RESULT_PROTO)?;
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_DOM_XPATH_RESULT);
-            cell.proto = token.field(proto);
-            cell.primitive_id = result_type;
-            cell.number = number;
-            cell.text = string;
-            cell.iter_done = boolean;
-            cell.iter_index = 0;
-            cell.extra_mut().keys = keys;
+            cell.set_proto(token.field(proto));
+            cell.set_primitive_id(result_type);
+            cell.set_number(number);
+            cell.set_text(string);
+            cell.set_iter_done(boolean);
+            cell.set_iter_index(0);
+            cell.extra_mut().set_keys(keys);
             if let Some(target) = target_cell {
-                cell.target = token.field(target);
+                cell.set_target(token.field(target));
             }
             cell
         })?;
@@ -941,7 +941,7 @@ impl<'gc> Interp<'gc> {
         let proto = self.xpath_proto(KEY_EVALUATOR_PROTO)?;
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_DOM_XPATH_EVALUATOR);
-            cell.proto = token.field(proto);
+            cell.set_proto(token.field(proto));
             cell
         })?;
         apply_new_target(self, Val::from_cell(cell), new_target)
@@ -1015,7 +1015,7 @@ impl<'gc> Interp<'gc> {
         let cell = self.xpath_expression_brand(this)?;
         let (source, keys) = {
             let object = self.scope.get(cell).map_err(fail_gc)?;
-            (object.text.clone(), object.keys_slice().to_vec())
+            (object.text().to_owned(), object.keys_slice().to_vec())
         };
         if keys.len() % 2 != 0 {
             return Err(host("XPathExpression lost its namespace table"));
@@ -1046,27 +1046,27 @@ impl<'gc> Interp<'gc> {
 
     fn xpath_result_result_type(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.xpath_result_brand(this)?;
-        let result_type = self.scope.get(cell).map_err(fail_gc)?.primitive_id;
+        let result_type = self.scope.get(cell).map_err(fail_gc)?.primitive_id();
         Ok(Val::number(f64::from(result_type)))
     }
 
     fn xpath_result_number_value(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.xpath_result_brand(this)?;
         let object = self.scope.get(cell).map_err(fail_gc)?;
-        if object.primitive_id != u32::from(NUMBER_TYPE) {
+        if object.primitive_id() != u32::from(NUMBER_TYPE) {
             return Err(self.type_error("XPathResult is not a NUMBER_TYPE result"));
         }
-        Ok(Val::number(object.number))
+        Ok(Val::number(object.number()))
     }
 
     fn xpath_result_string_value(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.xpath_result_brand(this)?;
         let text = {
             let object = self.scope.get(cell).map_err(fail_gc)?;
-            if object.primitive_id != u32::from(STRING_TYPE) {
+            if object.primitive_id() != u32::from(STRING_TYPE) {
                 return Err(self.type_error("XPathResult is not a STRING_TYPE result"));
             }
-            object.text.clone()
+            object.text().to_owned()
         };
         self.new_string(&text)
     }
@@ -1074,15 +1074,15 @@ impl<'gc> Interp<'gc> {
     fn xpath_result_boolean_value(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.xpath_result_brand(this)?;
         let object = self.scope.get(cell).map_err(fail_gc)?;
-        if object.primitive_id != u32::from(BOOLEAN_TYPE) {
+        if object.primitive_id() != u32::from(BOOLEAN_TYPE) {
             return Err(self.type_error("XPathResult is not a BOOLEAN_TYPE result"));
         }
-        Ok(Val::bool(object.iter_done))
+        Ok(Val::bool(object.iter_done()))
     }
 
     fn xpath_result_single_node_value(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.xpath_result_brand(this)?;
-        let result_type = self.scope.get(cell).map_err(fail_gc)?.primitive_id;
+        let result_type = self.scope.get(cell).map_err(fail_gc)?.primitive_id();
         if result_type != u32::from(ANY_UNORDERED_NODE_TYPE)
             && result_type != u32::from(FIRST_ORDERED_NODE_TYPE)
         {
@@ -1093,7 +1093,7 @@ impl<'gc> Interp<'gc> {
         }
         let Some(array) = self
             .scope
-            .read_field(cell, |object| &object.target)
+            .read_field(cell, |object| object.target())
             .map_err(fail_gc)?
         else {
             return Ok(Val::null());
@@ -1114,7 +1114,7 @@ impl<'gc> Interp<'gc> {
         let (result_type, epoch_text) = {
             let object = self.scope.get(cell).map_err(fail_gc)?;
             (
-                object.primitive_id,
+                object.primitive_id(),
                 object.keys_slice().first().cloned().unwrap_or_default(),
             )
         };
@@ -1131,7 +1131,7 @@ impl<'gc> Interp<'gc> {
 
     fn xpath_result_snapshot_length(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.xpath_result_brand(this)?;
-        let result_type = self.scope.get(cell).map_err(fail_gc)?.primitive_id;
+        let result_type = self.scope.get(cell).map_err(fail_gc)?.primitive_id();
         if result_type != u32::from(UNORDERED_NODE_SNAPSHOT_TYPE)
             && result_type != u32::from(ORDERED_NODE_SNAPSHOT_TYPE)
         {
@@ -1146,8 +1146,8 @@ impl<'gc> Interp<'gc> {
         let (result_type, cursor, epoch_text) = {
             let object = self.scope.get(cell).map_err(fail_gc)?;
             (
-                object.primitive_id,
-                object.iter_index,
+                object.primitive_id(),
+                object.iter_index(),
                 object.keys_slice().first().cloned().unwrap_or_default(),
             )
         };
@@ -1168,7 +1168,7 @@ impl<'gc> Interp<'gc> {
         }
         let Some(array) = self
             .scope
-            .read_field(cell, |object| &object.target)
+            .read_field(cell, |object| object.target())
             .map_err(fail_gc)?
         else {
             return Err(host("XPathResult lost its node array"));
@@ -1179,7 +1179,7 @@ impl<'gc> Interp<'gc> {
         }
         self.scope
             .mutate_cell(cell, |object, _| {
-                object.iter_index = cursor.saturating_add(1);
+                object.set_iter_index(cursor.saturating_add(1));
             })
             .map_err(fail_gc)?;
         Ok(value)
@@ -1191,7 +1191,7 @@ impl<'gc> Interp<'gc> {
         index: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.xpath_result_brand(this)?;
-        let result_type = self.scope.get(cell).map_err(fail_gc)?.primitive_id;
+        let result_type = self.scope.get(cell).map_err(fail_gc)?.primitive_id();
         if result_type != u32::from(UNORDERED_NODE_SNAPSHOT_TYPE)
             && result_type != u32::from(ORDERED_NODE_SNAPSHOT_TYPE)
         {
@@ -1205,7 +1205,7 @@ impl<'gc> Interp<'gc> {
         }
         let Some(array) = self
             .scope
-            .read_field(cell, |object| &object.target)
+            .read_field(cell, |object| object.target())
             .map_err(fail_gc)?
         else {
             return Err(host("XPathResult lost its node array"));

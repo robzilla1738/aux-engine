@@ -100,7 +100,7 @@ impl<'gc> Interp<'gc> {
             return Err(host("TextEncoder allocation returned no cell"));
         };
         self.scope
-            .mutate_cell(cell, |state, _| state.primitive_id = ENCODER_BRAND)
+            .mutate_cell(cell, |state, _| state.set_primitive_id(ENCODER_BRAND))
             .map_err(fail_gc)?;
         crate::native::apply_new_target(self, object, new_target)
     }
@@ -145,9 +145,9 @@ impl<'gc> Interp<'gc> {
         };
         self.scope
             .mutate_cell(cell, |state, _| {
-                state.primitive_id = DECODER_BRAND;
-                state.iter_index = flags;
-                state.text = name;
+                state.set_primitive_id(DECODER_BRAND);
+                state.set_iter_index(flags);
+                state.set_text(name);
             })
             .map_err(fail_gc)?;
         crate::native::apply_new_target(self, object, new_target)
@@ -204,7 +204,7 @@ impl<'gc> Interp<'gc> {
         // `source` is required, so `undefined` converts to "undefined".
         let source = self.text_codec_usv_string(source)?;
         let (buffer, offset, length) = self.text_codec_uint8_destination(destination)?;
-        let raw = self.scope.get(buffer).map_err(fail_gc)?.primitive_id;
+        let raw = self.scope.get(buffer).map_err(fail_gc)?.primitive_id();
         if raw == 0 {
             return Err(self.type_error("The destination Uint8Array is detached"));
         }
@@ -329,9 +329,9 @@ impl<'gc> Interp<'gc> {
         let (flags, pending, emitted) = {
             let state = self.scope.get(cell).map_err(fail_gc)?;
             (
-                state.iter_index,
+                state.iter_index(),
                 state.code_units_slice().to_vec(),
-                state.number,
+                state.number(),
             )
         };
         let do_not_flush = flags & FLAG_DO_NOT_FLUSH != 0;
@@ -413,7 +413,7 @@ impl<'gc> Interp<'gc> {
         let valid = match this.cell {
             Some(cell) => {
                 let state = self.scope.get(cell).map_err(fail_gc)?;
-                state.kind == KIND_ORDINARY && state.primitive_id == ENCODER_BRAND
+                state.kind() == KIND_ORDINARY && state.primitive_id() == ENCODER_BRAND
             }
             None => false,
         };
@@ -433,10 +433,10 @@ impl<'gc> Interp<'gc> {
         };
         let name = {
             let state = self.scope.get(cell).map_err(fail_gc)?;
-            if state.kind != KIND_ORDINARY || state.primitive_id != DECODER_BRAND {
+            if state.kind() != KIND_ORDINARY || state.primitive_id() != DECODER_BRAND {
                 return Err(self.type_error("TextDecoder method called on incompatible receiver"));
             }
-            state.text.clone()
+            state.text().to_owned()
         };
         let encoding = Encoding::for_label_no_replacement(name.as_bytes())
             .ok_or_else(|| host("TextDecoder carries an unknown encoding"))?;
@@ -447,7 +447,7 @@ impl<'gc> Interp<'gc> {
         let Some(cell) = this.cell else {
             return Err(self.type_error("TextDecoder method called on incompatible receiver"));
         };
-        Ok(self.scope.get(cell).map_err(fail_gc)?.iter_index)
+        Ok(self.scope.get(cell).map_err(fail_gc)?.iter_index())
     }
 
     fn text_decoder_store(
@@ -459,11 +459,11 @@ impl<'gc> Interp<'gc> {
     ) -> Result<(), Fail<'gc>> {
         self.scope
             .mutate_cell(cell, |state, _| {
-                state.iter_index = flags;
-                let units = &mut state.extra_mut().code_units;
+                state.set_iter_index(flags);
+                let units = state.extra_mut().code_units_mut();
                 units.clear();
                 units.extend_from_slice(pending);
-                state.number = emitted;
+                state.set_number(emitted);
             })
             .map_err(fail_gc)
     }
@@ -480,14 +480,19 @@ impl<'gc> Interp<'gc> {
         };
         let (kind, element, offset, stored) = {
             let state = self.scope.get(cell).map_err(fail_gc)?;
-            (state.kind, state.primitive_id, state.number, state.length)
+            (
+                state.kind(),
+                state.primitive_id(),
+                state.number(),
+                state.length(),
+            )
         };
         match kind {
             KIND_ARRAY_BUFFER | KIND_SHARED_ARRAY_BUFFER => self.text_codec_buffer_bytes(cell),
             KIND_TYPED_ARRAY => {
                 let buffer = self
                     .scope
-                    .read_field(cell, |state| &state.target)
+                    .read_field(cell, |state| state.target())
                     .map_err(fail_gc)?
                     .ok_or_else(|| self.type_error("TypedArray has no buffer"))?;
                 let bytes = self.text_codec_buffer_bytes(buffer)?;
@@ -503,7 +508,7 @@ impl<'gc> Interp<'gc> {
             KIND_DATA_VIEW => {
                 let buffer = self
                     .scope
-                    .read_field(cell, |state| &state.target)
+                    .read_field(cell, |state| state.target())
                     .map_err(fail_gc)?
                     .ok_or_else(|| self.type_error("DataView has no buffer"))?;
                 let bytes = self.text_codec_buffer_bytes(buffer)?;
@@ -519,7 +524,7 @@ impl<'gc> Interp<'gc> {
 
     /// The bytes of an attached `ArrayBuffer` or `SharedArrayBuffer`.
     fn text_codec_buffer_bytes(&mut self, buffer: Gc<'gc, JsCell>) -> Result<Vec<u8>, Fail<'gc>> {
-        let raw = self.scope.get(buffer).map_err(fail_gc)?.primitive_id;
+        let raw = self.scope.get(buffer).map_err(fail_gc)?.primitive_id();
         if raw == 0 {
             return Err(self.type_error("ArrayBuffer is detached"));
         }
@@ -544,21 +549,26 @@ impl<'gc> Interp<'gc> {
         };
         let (kind, element, offset, stored) = {
             let state = self.scope.get(cell).map_err(fail_gc)?;
-            (state.kind, state.primitive_id, state.number, state.length)
+            (
+                state.kind(),
+                state.primitive_id(),
+                state.number(),
+                state.length(),
+            )
         };
         if kind != KIND_TYPED_ARRAY || element != EL_UINT8 {
             return Err(self.type_error("The destination must be a Uint8Array"));
         }
         let buffer = self
             .scope
-            .read_field(cell, |state| &state.target)
+            .read_field(cell, |state| state.target())
             .map_err(fail_gc)?
             .ok_or_else(|| self.type_error("Uint8Array has no buffer"))?;
-        if self.scope.get(buffer).map_err(fail_gc)?.immutable {
+        if self.scope.get(buffer).map_err(fail_gc)?.immutable() {
             return Err(self.type_error("The destination Uint8Array is immutable"));
         }
         let buffer_len = {
-            let raw = self.scope.get(buffer).map_err(fail_gc)?.primitive_id;
+            let raw = self.scope.get(buffer).map_err(fail_gc)?.primitive_id();
             if raw == 0 {
                 return Err(self.type_error("The destination Uint8Array is detached"));
             }
@@ -598,9 +608,9 @@ impl<'gc> Interp<'gc> {
         let buffer_proto = self.array_buffer_proto;
         let buffer = match self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_ARRAY_BUFFER);
-            cell.proto = token.field(buffer_proto);
-            cell.primitive_id = handle.raw();
-            cell.length = len as f64;
+            cell.set_proto(token.field(buffer_proto));
+            cell.set_primitive_id(handle.raw());
+            cell.set_length(len as f64);
             cell
         }) {
             Ok(cell) => cell,
@@ -627,10 +637,10 @@ impl<'gc> Interp<'gc> {
         };
         let view = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_TYPED_ARRAY);
-            cell.proto = token.field(proto);
-            cell.primitive_id = EL_UINT8;
-            cell.length = len as f64;
-            cell.target = token.field(buffer);
+            cell.set_proto(token.field(proto));
+            cell.set_primitive_id(EL_UINT8);
+            cell.set_length(len as f64);
+            cell.set_target(token.field(buffer));
             cell
         })?;
         Ok(Val::from_cell(view))

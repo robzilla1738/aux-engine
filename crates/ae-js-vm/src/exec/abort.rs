@@ -96,7 +96,7 @@ const EVENT_PHASE_AT_TARGET: f64 = 2.0;
 impl<'gc> Interp<'gc> {
     /// The brand stored in `primitive_id`.
     fn abort_marker(&mut self, cell: Gc<'gc, JsCell>) -> Result<u32, Fail<'gc>> {
-        Ok(self.scope.get(cell).map_err(fail_gc)?.primitive_id)
+        Ok(self.scope.get(cell).map_err(fail_gc)?.primitive_id())
     }
 
     /// `true` when `cell` is an `AbortSignal` object.
@@ -215,7 +215,7 @@ impl<'gc> Interp<'gc> {
         let Some(cell) = callee.cell else {
             return Err(host(format!("{name} interface object is missing")));
         };
-        match self.abort_read_edge(cell, |cell| &cell.target)? {
+        match self.abort_read_edge(cell, |cell| cell.target())? {
             Some(proto) => Ok(proto),
             None => Err(host(format!("{name} interface object lost its prototype"))),
         }
@@ -226,7 +226,7 @@ impl<'gc> Interp<'gc> {
         &mut self,
         signal_proto: Gc<'gc, JsCell>,
     ) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
-        match self.abort_read_edge(signal_proto, |cell| &cell.home)? {
+        match self.abort_read_edge(signal_proto, |cell| cell.home())? {
             Some(event_proto) => Ok(event_proto),
             None => Err(host("AbortSignal.prototype lost its Event prototype")),
         }
@@ -239,21 +239,21 @@ impl<'gc> Interp<'gc> {
     ) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
         self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_ORDINARY);
-            cell.proto = token.field(proto);
-            cell.primitive_id = ABORT_SIGNAL_BRAND;
-            cell.home = token.field(event_proto);
+            cell.set_proto(token.field(proto));
+            cell.set_primitive_id(ABORT_SIGNAL_BRAND);
+            cell.set_home(token.field(event_proto));
             cell
         })
     }
 
     /// `true` when `signal` was created by `AbortSignal.any` as a dependent.
     fn abort_is_dependent(&mut self, signal: Gc<'gc, JsCell>) -> Result<bool, Fail<'gc>> {
-        Ok(self.scope.get(signal).map_err(fail_gc)?.iter_index == SIGNAL_DEPENDENT)
+        Ok(self.scope.get(signal).map_err(fail_gc)?.iter_index() == SIGNAL_DEPENDENT)
     }
 
     fn abort_set_dependent(&mut self, signal: Gc<'gc, JsCell>) -> Result<(), Fail<'gc>> {
         self.scope
-            .mutate_cell(signal, |cell, _| cell.iter_index = SIGNAL_DEPENDENT)
+            .mutate_cell(signal, |cell, _| cell.set_iter_index(SIGNAL_DEPENDENT))
             .map_err(fail_gc)
     }
 
@@ -269,7 +269,7 @@ impl<'gc> Interp<'gc> {
         this: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let controller = self.abort_controller_cell(this)?;
-        match self.abort_read_edge(controller, |cell| &cell.target)? {
+        match self.abort_read_edge(controller, |cell| cell.target())? {
             Some(signal) => Ok(Val::from_cell(signal)),
             None => Err(host("AbortController lost its signal")),
         }
@@ -290,7 +290,7 @@ impl<'gc> Interp<'gc> {
             return Err(self.type_error("Constructor AbortController requires 'new'"));
         }
         let controller_proto = self.abort_interface_proto(callee, "AbortController")?;
-        let Some(signal_proto) = self.abort_read_edge(controller_proto, |cell| &cell.target)?
+        let Some(signal_proto) = self.abort_read_edge(controller_proto, |cell| cell.target())?
         else {
             return Err(host(
                 "AbortController.prototype lost its AbortSignal prototype",
@@ -300,9 +300,9 @@ impl<'gc> Interp<'gc> {
         let signal = self.abort_new_signal(signal_proto, event_proto)?;
         let controller = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_ORDINARY);
-            cell.proto = token.field(controller_proto);
-            cell.primitive_id = ABORT_CONTROLLER_BRAND;
-            cell.target = token.field(signal);
+            cell.set_proto(token.field(controller_proto));
+            cell.set_primitive_id(ABORT_CONTROLLER_BRAND);
+            cell.set_target(token.field(signal));
             cell
         })?;
         apply_new_target(self, Val::from_cell(controller), new_target)
@@ -319,7 +319,7 @@ impl<'gc> Interp<'gc> {
         arg_count: usize,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let controller = self.abort_controller_cell(this)?;
-        let Some(signal) = self.abort_read_edge(controller, |cell| &cell.target)? else {
+        let Some(signal) = self.abort_read_edge(controller, |cell| cell.target())? else {
             return Err(host("AbortController lost its signal"));
         };
         let reason = if arg_count == 0 || self.is_undefined(reason) {
@@ -343,7 +343,7 @@ impl<'gc> Interp<'gc> {
         if !self.abort_state(signal)? {
             return Ok(Val::undef());
         }
-        self.abort_read_extra_slot(signal, |extra| &extra.promise_result)
+        self.abort_read_extra_slot(signal, |extra| extra.promise_result())
     }
 
     /// `AbortSignal.throwIfAborted()`.
@@ -359,14 +359,14 @@ impl<'gc> Interp<'gc> {
             return Ok(Val::undef());
         }
         Err(Fail::Throw(
-            self.abort_read_extra_slot(signal, |extra| &extra.promise_result)?,
+            self.abort_read_extra_slot(signal, |extra| extra.promise_result())?,
         ))
     }
 
     /// `AbortSignal.prototype.onabort` getter.
     pub(crate) fn abort_signal_onabort(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let signal = self.abort_signal_cell(this)?;
-        let stored = self.abort_read_extra_slot(signal, |extra| &extra.capability_resolve)?;
+        let stored = self.abort_read_extra_slot(signal, |extra| extra.capability_resolve())?;
         if self.is_undefined(stored) {
             return Ok(Val::null());
         }
@@ -399,7 +399,7 @@ impl<'gc> Interp<'gc> {
             self.set_str(record, "2", Val::number(f64::from(LISTENER_HANDLER)), true)?;
             self.array_push_val(registry, record)?;
         }
-        self.abort_write_extra_slot(signal, stored, |extra| &mut extra.capability_resolve)?;
+        self.abort_write_extra_slot(signal, stored, |extra| extra.capability_resolve_mut())?;
         Ok(Val::undef())
     }
 
@@ -476,9 +476,9 @@ impl<'gc> Interp<'gc> {
         let function_proto = self.function_proto;
         let callback = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_FUNCTION);
-            cell.proto = token.field(function_proto);
-            cell.native_id = N_ABORT_TIMEOUT_FIRE;
-            cell.target = token.field(signal);
+            cell.set_proto(token.field(function_proto));
+            cell.set_native_id(N_ABORT_TIMEOUT_FIRE);
+            cell.set_target(token.field(signal));
             cell
         })?;
         Ok(Val::from_cell(callback))
@@ -493,7 +493,7 @@ impl<'gc> Interp<'gc> {
         let Some(function) = callee.cell else {
             return Err(host("AbortSignal.timeout lost its timer callback"));
         };
-        let Some(signal) = self.abort_read_edge(function, |cell| &cell.target)? else {
+        let Some(signal) = self.abort_read_edge(function, |cell| cell.target())? else {
             return Err(host("AbortSignal.timeout lost its signal"));
         };
         let reason = self.dom_exception_value("TimeoutError", "signal timed out")?;
@@ -521,7 +521,7 @@ impl<'gc> Interp<'gc> {
         let result = self.abort_new_signal(signal_proto, event_proto)?;
         for source in &sources {
             if self.abort_state(*source)? {
-                let reason = self.abort_read_extra_slot(*source, |extra| &extra.promise_result)?;
+                let reason = self.abort_read_extra_slot(*source, |extra| extra.promise_result())?;
                 self.abort_set_reason(result, reason)?;
                 return Ok(Val::from_cell(result));
             }
@@ -529,7 +529,7 @@ impl<'gc> Interp<'gc> {
         self.abort_set_dependent(result)?;
         for source in sources {
             if self.abort_is_dependent(source)? {
-                if let Some(originals) = self.abort_read_edge(source, |cell| &cell.env)? {
+                if let Some(originals) = self.abort_read_edge(source, |cell| cell.env())? {
                     let length = self.abort_array_length(Val::from_cell(originals))?;
                     for index in 0..length {
                         let original =
@@ -682,9 +682,9 @@ impl<'gc> Interp<'gc> {
         let function_proto = self.function_proto;
         let callback = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_FUNCTION);
-            cell.proto = token.field(function_proto);
-            cell.native_id = N_ABORT_SIGNAL_OPTION_FIRED;
-            cell.target = token.field(record);
+            cell.set_proto(token.field(function_proto));
+            cell.set_native_id(N_ABORT_SIGNAL_OPTION_FIRED);
+            cell.set_target(token.field(record));
             cell
         })?;
         let algorithms = self.abort_ensure_algorithms(option)?;
@@ -701,13 +701,13 @@ impl<'gc> Interp<'gc> {
         let Some(function) = callee.cell else {
             return Err(host("abort listener option lost its callback"));
         };
-        let Some(record) = self.abort_read_edge(function, |cell| &cell.target)? else {
+        let Some(record) = self.abort_read_edge(function, |cell| cell.target())? else {
             return Err(host("abort listener option lost its record"));
         };
         let record = Val::from_cell(record);
         let flags = self.abort_record_flags(record)?;
         self.abort_set_record_flags(record, flags | LISTENER_REMOVED)?;
-        self.abort_write_edge(function, None, |cell| &mut cell.target)?;
+        self.abort_write_edge(function, None, |cell| cell.target_mut())?;
         Ok(Val::undef())
     }
 
@@ -731,7 +731,7 @@ impl<'gc> Interp<'gc> {
             return Ok(Val::undef());
         };
         let capture = self.abort_capture_option(options)?;
-        let Some(registry) = self.abort_read_edge(signal, |cell| &cell.target)? else {
+        let Some(registry) = self.abort_read_edge(signal, |cell| cell.target())? else {
             return Ok(Val::undef());
         };
         let length = self.abort_array_length(Val::from_cell(registry))?;
@@ -786,14 +786,16 @@ impl<'gc> Interp<'gc> {
             );
         }
         self.scope
-            .mutate_cell(cell, |c, _| c.primitive_id &= !EVENT_FLAG_TRUSTED)
+            .mutate_cell(cell, |c, _| {
+                c.set_primitive_id(c.primitive_id() & !EVENT_FLAG_TRUSTED)
+            })
             .map_err(fail_gc)?;
         let dispatched = self.abort_dispatch(signal, Some(event))?;
         Ok(Val::bool(dispatched))
     }
 
     fn abort_event_flags(&mut self, event: Gc<'gc, JsCell>) -> Result<u32, Fail<'gc>> {
-        Ok(self.scope.get(event).map_err(fail_gc)?.primitive_id)
+        Ok(self.scope.get(event).map_err(fail_gc)?.primitive_id())
     }
 
     /// Sets or clears the dispatch flag. Entering a dispatch also clears the two
@@ -807,17 +809,19 @@ impl<'gc> Interp<'gc> {
         self.scope
             .mutate_cell(event, |cell, _| {
                 if dispatching {
-                    cell.primitive_id |= EVENT_FLAG_DISPATCHING;
-                    cell.primitive_id &= !(EVENT_FLAG_STOP | EVENT_FLAG_STOP_IMMEDIATE);
+                    cell.set_primitive_id(cell.primitive_id() | EVENT_FLAG_DISPATCHING);
+                    cell.set_primitive_id(
+                        cell.primitive_id() & !(EVENT_FLAG_STOP | EVENT_FLAG_STOP_IMMEDIATE),
+                    );
                 } else {
-                    cell.primitive_id &= !EVENT_FLAG_DISPATCHING;
+                    cell.set_primitive_id(cell.primitive_id() & !EVENT_FLAG_DISPATCHING);
                 }
             })
             .map_err(fail_gc)
     }
 
     fn abort_state(&mut self, signal: Gc<'gc, JsCell>) -> Result<bool, Fail<'gc>> {
-        Ok(self.scope.get(signal).map_err(fail_gc)?.iter_done)
+        Ok(self.scope.get(signal).map_err(fail_gc)?.iter_done())
     }
 
     /// The DOMException an `abort()` without an explicit reason installs.
@@ -839,9 +843,9 @@ impl<'gc> Interp<'gc> {
         reason: Val<'gc>,
     ) -> Result<(), Fail<'gc>> {
         self.scope
-            .mutate_cell(signal, |cell, _| cell.iter_done = true)
+            .mutate_cell(signal, |cell, _| cell.set_iter_done(true))
             .map_err(fail_gc)?;
-        self.abort_write_extra_slot(signal, reason, |extra| &mut extra.promise_result)
+        self.abort_write_extra_slot(signal, reason, |extra| extra.promise_result_mut())
     }
 
     /// Runs the abort steps for `signal`: the registered abort algorithms run,
@@ -878,7 +882,7 @@ impl<'gc> Interp<'gc> {
                     }
                 }
                 vm.abort_write_edge(fresh_signal(vm)?, None, |cell| {
-                    &mut cell.extra_mut().captured_this
+                    cell.extra_mut().captured_this_mut()
                 })?;
             }
             vm.abort_dispatch(fresh_signal(vm)?, None)?;
@@ -920,7 +924,7 @@ impl<'gc> Interp<'gc> {
             let reason = vm.root_native(reason);
             vm.abort_set_reason(fresh_signal(vm)?, reason.get(vm))?;
             let mut dependents_to_abort = Vec::new();
-            if let Some(dependents) = vm.abort_read_edge(fresh_signal(vm)?, |cell| &cell.parent)? {
+            if let Some(dependents) = vm.abort_read_edge(fresh_signal(vm)?, |cell| cell.parent())? {
                 let dependents = vm.root_native(Val::from_cell(dependents));
                 let length = vm.abort_array_length(dependents.get(vm))?;
                 for index in 0..length {
@@ -1014,8 +1018,8 @@ impl<'gc> Interp<'gc> {
                 .scope
                 .get(fresh_event(vm)?)
                 .map_err(fail_gc)?
-                .text
-                .clone();
+                .text()
+                .to_owned();
             vm.abort_def_own(fresh_event(vm)?, "target", signal_value.get(vm))?;
             vm.abort_def_own(fresh_event(vm)?, "currentTarget", signal_value.get(vm))?;
             vm.abort_def_own(
@@ -1024,7 +1028,7 @@ impl<'gc> Interp<'gc> {
                 Val::number(EVENT_PHASE_AT_TARGET),
             )?;
             vm.abort_set_event_dispatching(fresh_event(vm)?, true)?;
-            if let Some(registry) = vm.abort_read_edge(fresh_signal(vm)?, |cell| &cell.target)? {
+            if let Some(registry) = vm.abort_read_edge(fresh_signal(vm)?, |cell| cell.target())? {
                 let registry = vm.root_native(Val::from_cell(registry));
                 let length = vm.abort_array_length(registry.get(vm))?;
                 for capture in [true, false] {
@@ -1090,16 +1094,16 @@ impl<'gc> Interp<'gc> {
 
     /// The trusted `abort` event for `signal`.
     fn abort_event(&mut self, signal: Gc<'gc, JsCell>) -> Result<Val<'gc>, Fail<'gc>> {
-        let Some(event_proto) = self.abort_read_edge(signal, |cell| &cell.home)? else {
+        let Some(event_proto) = self.abort_read_edge(signal, |cell| cell.home())? else {
             return Err(host("AbortSignal lost its Event prototype"));
         };
         let time_stamp = (self.performance.now_ms() * 200.0).floor() / 200.0;
         let event = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_DOM_EVENT);
-            cell.proto = token.field(event_proto);
-            "abort".clone_into(&mut cell.text);
-            cell.primitive_id = EVENT_FLAG_INITIALIZED | EVENT_FLAG_TRUSTED;
-            cell.number = time_stamp;
+            cell.set_proto(token.field(event_proto));
+            cell.assign_text("abort");
+            cell.set_primitive_id(EVENT_FLAG_INITIALIZED | EVENT_FLAG_TRUSTED);
+            cell.set_number(time_stamp);
             cell
         })?;
         let val = Val::from_cell(event);
@@ -1125,27 +1129,27 @@ impl<'gc> Interp<'gc> {
 
     /// The signal's listener record array, created on first use.
     fn abort_ensure_registry(&mut self, signal: Gc<'gc, JsCell>) -> Result<Val<'gc>, Fail<'gc>> {
-        if let Some(registry) = self.abort_read_edge(signal, |cell| &cell.target)? {
+        if let Some(registry) = self.abort_read_edge(signal, |cell| cell.target())? {
             return Ok(Val::from_cell(registry));
         }
         let registry = self.new_array()?;
         let Some(cell) = registry.cell else {
             return Err(host("abort listener registry is not an object"));
         };
-        self.abort_write_edge(signal, Some(cell), |cell| &mut cell.target)?;
+        self.abort_write_edge(signal, Some(cell), |cell| cell.target_mut())?;
         Ok(registry)
     }
 
     /// The dependent signal array of an `AbortSignal.any` source.
     fn abort_ensure_dependents(&mut self, signal: Gc<'gc, JsCell>) -> Result<Val<'gc>, Fail<'gc>> {
-        if let Some(dependents) = self.abort_read_edge(signal, |cell| &cell.parent)? {
+        if let Some(dependents) = self.abort_read_edge(signal, |cell| cell.parent())? {
             return Ok(Val::from_cell(dependents));
         }
         let dependents = self.new_array()?;
         let Some(cell) = dependents.cell else {
             return Err(host("abort dependent list is not an object"));
         };
-        self.abort_write_edge(signal, Some(cell), |cell| &mut cell.parent)?;
+        self.abort_write_edge(signal, Some(cell), |cell| cell.parent_mut())?;
         Ok(dependents)
     }
 
@@ -1155,14 +1159,14 @@ impl<'gc> Interp<'gc> {
         &mut self,
         signal: Gc<'gc, JsCell>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        if let Some(sources) = self.abort_read_edge(signal, |cell| &cell.env)? {
+        if let Some(sources) = self.abort_read_edge(signal, |cell| cell.env())? {
             return Ok(Val::from_cell(sources));
         }
         let sources = self.new_array()?;
         let Some(cell) = sources.cell else {
             return Err(host("abort source list is not an object"));
         };
-        self.abort_write_edge(signal, Some(cell), |cell| &mut cell.env)?;
+        self.abort_write_edge(signal, Some(cell), |cell| cell.env_mut())?;
         Ok(sources)
     }
 
@@ -1181,7 +1185,7 @@ impl<'gc> Interp<'gc> {
             return Err(host("abort algorithm list is not an object"));
         };
         self.abort_write_edge(signal, Some(cell), |cell| {
-            &mut cell.extra_mut().captured_this
+            cell.extra_mut().captured_this_mut()
         })?;
         Ok(algorithms)
     }
@@ -1330,7 +1334,7 @@ impl<'gc> Interp<'gc> {
             return Ok(Val::null());
         }
         let controller_proto = self.abort_interface_proto(ctor, "AbortController")?;
-        let Some(signal_proto) = self.abort_read_edge(controller_proto, |cell| &cell.target)?
+        let Some(signal_proto) = self.abort_read_edge(controller_proto, |cell| cell.target())?
         else {
             return Ok(Val::null());
         };
@@ -1341,13 +1345,14 @@ impl<'gc> Interp<'gc> {
         {
             let src_cell = self.abort_signal_cell(src_val)?;
             if self.abort_state(src_cell)? {
-                let reason = self.abort_read_extra_slot(src_cell, |extra| &extra.promise_result)?;
+                let reason =
+                    self.abort_read_extra_slot(src_cell, |extra| extra.promise_result())?;
                 self.abort_set_reason(result, reason)?;
                 return Ok(Val::from_cell(result));
             }
             self.abort_set_dependent(result)?;
             if self.abort_is_dependent(src_cell)? {
-                if let Some(originals) = self.abort_read_edge(src_cell, |cell| &cell.env)? {
+                if let Some(originals) = self.abort_read_edge(src_cell, |cell| cell.env())? {
                     let length = self.abort_array_length(Val::from_cell(originals))?;
                     for index in 0..length {
                         let original =

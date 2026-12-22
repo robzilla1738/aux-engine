@@ -33,7 +33,7 @@ impl<'gc> Interp<'gc> {
         cell: Gc<'gc, JsCell>,
         handle: u64,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        if self.scope.get(cell).map_err(fail_gc)?.iter_index == COLLECTION_STYLE_SHEETS {
+        if self.scope.get(cell).map_err(fail_gc)?.iter_index() == COLLECTION_STYLE_SHEETS {
             self.dom_sheet_wrap(handle)
         } else {
             self.dom_wrap(handle)
@@ -59,8 +59,8 @@ impl<'gc> Interp<'gc> {
             .map_err(fail_gc)?;
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_DOM_STYLE_SHEET);
-            cell.proto = token.field(proto);
-            cell.text = owner.to_string();
+            cell.set_proto(token.field(proto));
+            cell.set_text(owner.to_string());
             cell
         })?;
         self.cssom_ensure_dom_sheet_initialized(cell, owner)?;
@@ -84,7 +84,7 @@ impl<'gc> Interp<'gc> {
         let cell = self.dom_sheet_cell(this)?;
         let (mode, local_disabled) = {
             let view = self.scope.get(cell).map_err(fail_gc)?;
-            (view.primitive_id, view.iter_done)
+            (view.primitive_id(), view.iter_done())
         };
         if mode == SHEET_CONSTRUCTED {
             return Ok(Val::bool(local_disabled));
@@ -103,10 +103,10 @@ impl<'gc> Interp<'gc> {
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.dom_sheet_cell(this)?;
         let disabled = self.to_boolean(value)?;
-        let mode = self.scope.get(cell).map_err(fail_gc)?.primitive_id;
+        let mode = self.scope.get(cell).map_err(fail_gc)?.primitive_id();
         self.scope
             .mutate_cell(cell, |c, _| {
-                c.iter_done = disabled;
+                c.set_iter_done(disabled);
             })
             .map_err(fail_gc)?;
         if mode == SHEET_CONSTRUCTED {
@@ -125,7 +125,7 @@ impl<'gc> Interp<'gc> {
 
     pub(crate) fn dom_sheet_owner_node(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.dom_sheet_cell(this)?;
-        if self.scope.get(cell).map_err(fail_gc)?.primitive_id == SHEET_CONSTRUCTED {
+        if self.scope.get(cell).map_err(fail_gc)?.primitive_id() == SHEET_CONSTRUCTED {
             return Ok(Val::null());
         }
         let owner = self.dom_cell_handle(cell)?;

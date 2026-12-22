@@ -83,8 +83,8 @@ fn stores_plain_properties(kind: u8) -> bool {
 /// A String wrapper, such as `String.prototype`, adds only `length` and its
 /// indices to the property list (ECMA-262 §10.4.3).
 fn is_plain_for(object: &JsCell, key: &PKey) -> bool {
-    stores_plain_properties(object.kind)
-        || (object.kind == KIND_STRING
+    stores_plain_properties(object.kind())
+        || (object.kind() == KIND_STRING
             && !object.is_primitive_string()
             && !matches!(key, PKey::Index(_))
             && !is_length(key))
@@ -93,15 +93,15 @@ fn is_plain_for(object: &JsCell, key: &PKey) -> bool {
 /// Whether `key` names the function's own `name` while that property is still
 /// implied by the cell instead of stored in the property list.
 fn is_implied_name(object: &JsCell, key: &PKey) -> bool {
-    object.kind == KIND_FUNCTION && !object.fn_name_deleted && is_named(key, "name")
+    object.kind() == KIND_FUNCTION && !object.fn_name_deleted() && is_named(key, "name")
 }
 
 fn plain_own(object: &JsCell, key: &PKey) -> PlainOwn {
-    if !stores_plain_properties(object.kind) {
+    if !stores_plain_properties(object.kind()) {
         return PlainOwn::Defer;
     }
     let position = prop_pos_pkey(object, key);
-    if object.kind == KIND_ARRAY {
+    if object.kind() == KIND_ARRAY {
         if is_length(key) {
             return PlainOwn::Defer;
         }
@@ -117,7 +117,7 @@ fn plain_own(object: &JsCell, key: &PKey) -> PlainOwn {
             };
         }
     }
-    match position.and_then(|at| object.props.get(at).map(|prop| (at, prop))) {
+    match position.and_then(|at| object.props().get(at).map(|prop| (at, prop))) {
         Some((at, prop)) if prop.writable && !prop.accessor => PlainOwn::Property(at),
         Some(_) => PlainOwn::Defer,
         None if is_implied_name(object, key) => PlainOwn::Defer,
@@ -141,7 +141,7 @@ impl<'gc> Interp<'gc> {
             if !is_plain_for(object, key) {
                 return Ok(PlainRead::Defer);
             }
-            let found = prop_pos_pkey(object, key).and_then(|at| object.props.get(at));
+            let found = prop_pos_pkey(object, key).and_then(|at| object.props().get(at));
             if let Some(prop) = found
                 && prop.accessor
             {
@@ -151,9 +151,9 @@ impl<'gc> Interp<'gc> {
                     None => PlainRead::Value(Val::undef()),
                 });
             }
-            if object.kind == KIND_ARRAY {
+            if object.kind() == KIND_ARRAY {
                 if is_length(key) {
-                    return Ok(PlainRead::Value(Val::number(object.length)));
+                    return Ok(PlainRead::Value(Val::number(object.length())));
                 }
                 if let PKey::Index(index) = key
                     && let Some(element) = object.elements_map().and_then(|map| map.get(*index))
@@ -167,11 +167,11 @@ impl<'gc> Interp<'gc> {
             // A function object answers an own-less `caller` itself, ahead of the
             // accessor it inherits.
             if is_implied_name(object, key)
-                || (link == 0 && object.kind == KIND_FUNCTION && is_named(key, "caller"))
+                || (link == 0 && object.kind() == KIND_FUNCTION && is_named(key, "caller"))
             {
                 return Ok(PlainRead::Defer);
             }
-            match self.scope.resolve_field(&object.proto).map_err(fail_gc)? {
+            match self.scope.resolve_field(object.proto()).map_err(fail_gc)? {
                 Some(proto) => current = proto,
                 // The global object also answers for elements by `id` and `name`
                 // (WHATWG HTML §7.3.3), which only the general walk consults.
@@ -270,7 +270,7 @@ impl<'gc> Interp<'gc> {
                 });
             };
             let object = self.scope.get(env).map_err(fail_gc)?;
-            if object.with_obj {
+            if object.with_obj() {
                 return Ok(None);
             }
             if let Some(at) = object.binding_pos(name) {
@@ -281,7 +281,7 @@ impl<'gc> Interp<'gc> {
                     _ => None,
                 });
             }
-            current = self.scope.resolve_field(&object.parent).map_err(fail_gc)?;
+            current = self.scope.resolve_field(object.parent()).map_err(fail_gc)?;
         }
         Ok(None)
     }
@@ -303,7 +303,7 @@ impl<'gc> Interp<'gc> {
                         cell,
                         |object| prop_value_edge(object, at),
                         |object, token| {
-                            if let Some(prop) = object.props.get_mut(at) {
+                            if let Some(prop) = object.props_mut().get_mut(at) {
                                 write_slot(token, &mut prop.value, value);
                             }
                         },
@@ -327,13 +327,13 @@ impl<'gc> Interp<'gc> {
             PlainOwn::Absent => {
                 // OrdinarySet consults the whole chain before it adds a
                 // property: an inherited setter or a read-only property wins.
-                let mut parent = self.scope.resolve_field(&object.proto).map_err(fail_gc)?;
+                let mut parent = self.scope.resolve_field(object.proto()).map_err(fail_gc)?;
                 for _ in 0..MAX_LINKS {
                     let Some(proto) = parent else {
                         return self.plain_append(cell, key, value);
                     };
                     let object = self.scope.get(proto).map_err(fail_gc)?;
-                    let implied = object.kind == KIND_ARRAY
+                    let implied = object.kind() == KIND_ARRAY
                         && (is_length(key)
                             || matches!(key, PKey::Index(index)
                                 if object.elements_map().is_some_and(|map| map.get(*index).is_some())));
@@ -344,7 +344,7 @@ impl<'gc> Interp<'gc> {
                     {
                         return Ok(false);
                     }
-                    parent = self.scope.resolve_field(&object.proto).map_err(fail_gc)?;
+                    parent = self.scope.resolve_field(object.proto()).map_err(fail_gc)?;
                 }
                 Ok(false)
             }
@@ -377,15 +377,15 @@ impl<'gc> Interp<'gc> {
         value: Val<'gc>,
     ) -> Result<bool, Fail<'gc>> {
         let object = self.scope.get(cell).map_err(fail_gc)?;
-        if !object.extensible {
+        if !object.extensible() {
             return Ok(false);
         }
-        if object.kind == KIND_ARRAY
+        if object.kind() == KIND_ARRAY
             && let PKey::Index(index) = *key
         {
             // ECMA-262 §10.4.2.1: an element past the end extends the length.
             let grown = f64::from(index.saturating_add(1));
-            if object.length < grown && !object.length_writable {
+            if object.length() < grown && !object.length_writable() {
                 return Ok(false);
             }
             self.scope
@@ -398,8 +398,8 @@ impl<'gc> Interp<'gc> {
                         element.writable = true;
                         element.enumerable = true;
                         element.configurable = true;
-                        if object.length < grown {
-                            object.length = grown;
+                        if object.length() < grown {
+                            object.set_length(grown);
                         }
                     },
                 )

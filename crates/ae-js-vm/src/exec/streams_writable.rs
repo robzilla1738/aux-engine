@@ -506,7 +506,7 @@ impl<'gc> Interp<'gc> {
         let Some(cell) = val.cell else {
             return Err(self.type_error(&format!("Illegal invocation on {iface}")));
         };
-        if self.scope.get(cell).map_err(fail_gc)?.primitive_id != brand {
+        if self.scope.get(cell).map_err(fail_gc)?.primitive_id() != brand {
             return Err(self.type_error(&format!("Illegal invocation on {iface}")));
         }
         Ok(cell)
@@ -516,7 +516,7 @@ impl<'gc> Interp<'gc> {
         let Some(cell) = val.cell else {
             return Ok(false);
         };
-        Ok(self.scope.get(cell).map_err(fail_gc)?.primitive_id == brand)
+        Ok(self.scope.get(cell).map_err(fail_gc)?.primitive_id() == brand)
     }
 
     fn ws_resolved_undef(&mut self) -> Result<Val<'gc>, Fail<'gc>> {
@@ -614,9 +614,9 @@ impl<'gc> Interp<'gc> {
             };
             let cell = vm.alloc_with(|token| {
                 let mut obj = JsCell::blank(KIND_ORDINARY);
-                obj.proto = token.field(proto);
-                obj.primitive_id = brand;
-                obj.number = hwm;
+                obj.set_proto(token.field(proto));
+                obj.set_primitive_id(brand);
+                obj.set_number(hwm);
                 obj
             })?;
             let inst_root = vm.root_native(Val::from_cell(cell));
@@ -626,7 +626,7 @@ impl<'gc> Interp<'gc> {
 
     fn qs_hwm(&mut self, this: Val<'gc>, brand: u32, iface: &str) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.check_brand(this, brand, iface)?;
-        let hwm = self.scope.get(cell).map_err(fail_gc)?.number;
+        let hwm = self.scope.get(cell).map_err(fail_gc)?.number();
         Ok(Val::number(hwm))
     }
 
@@ -670,9 +670,9 @@ impl<'gc> Interp<'gc> {
             let ws_proto = vm.sb_proto(KEY_WS_PROTO)?;
             let ws_cell = vm.alloc_with(|token| {
                 let mut obj = JsCell::blank(KIND_ORDINARY);
-                obj.proto = token.field(ws_proto);
-                obj.primitive_id = BRAND_WRITABLE_STREAM;
-                obj.number = hwm;
+                obj.set_proto(token.field(ws_proto));
+                obj.set_primitive_id(BRAND_WRITABLE_STREAM);
+                obj.set_number(hwm);
                 obj
             })?;
             let ws_root = vm.root_native(Val::from_cell(ws_cell));
@@ -700,8 +700,8 @@ impl<'gc> Interp<'gc> {
             let ctrl_proto = vm.sb_proto(KEY_WS_CTRL_PROTO)?;
             let ctrl_cell = vm.alloc_with(|token| {
                 let mut obj = JsCell::blank(KIND_ORDINARY);
-                obj.proto = token.field(ctrl_proto);
-                obj.primitive_id = BRAND_WS_CTRL;
+                obj.set_proto(token.field(ctrl_proto));
+                obj.set_primitive_id(BRAND_WS_CTRL);
                 obj
             })?;
             let ctrl_root = vm.root_native(Val::from_cell(ctrl_cell));
@@ -817,8 +817,8 @@ impl<'gc> Interp<'gc> {
             let proto = vm.sb_proto(KEY_WS_WRITER_PROTO)?;
             let cell = vm.alloc_with(|token| {
                 let mut obj = JsCell::blank(KIND_ORDINARY);
-                obj.proto = token.field(proto);
-                obj.primitive_id = BRAND_WS_WRITER;
+                obj.set_proto(token.field(proto));
+                obj.set_primitive_id(BRAND_WS_WRITER);
                 obj
             })?;
             let writer_root = vm.root_native(Val::from_cell(cell));
@@ -1383,8 +1383,8 @@ impl<'gc> Interp<'gc> {
             let ts_ctrl_proto = vm.sb_proto(KEY_TS_CTRL_PROTO)?;
             let ts_ctrl_cell = vm.alloc_with(|token| {
                 let mut obj = JsCell::blank(KIND_ORDINARY);
-                obj.proto = token.field(ts_ctrl_proto);
-                obj.primitive_id = BRAND_TS_CTRL;
+                obj.set_proto(token.field(ts_ctrl_proto));
+                obj.set_primitive_id(BRAND_TS_CTRL);
                 obj
             })?;
             let ts_ctrl_root = vm.root_native(Val::from_cell(ts_ctrl_cell));
@@ -1461,8 +1461,8 @@ impl<'gc> Interp<'gc> {
             let ts_proto = vm.sb_proto(KEY_TS_PROTO)?;
             let ts_cell = vm.alloc_with(|token| {
                 let mut obj = JsCell::blank(KIND_ORDINARY);
-                obj.proto = token.field(ts_proto);
-                obj.primitive_id = BRAND_TRANSFORM_STREAM;
+                obj.set_proto(token.field(ts_proto));
+                obj.set_primitive_id(BRAND_TRANSFORM_STREAM);
                 obj
             })?;
             let ts_root = vm.root_native(Val::from_cell(ts_cell));

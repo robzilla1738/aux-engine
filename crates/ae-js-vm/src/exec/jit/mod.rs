@@ -994,7 +994,7 @@ impl<'gc> Interp<'gc> {
                 return Ok(Err(DeoptReason::UnresolvedName { name: text }));
             }
             let object = self.scope.get(env).map_err(fail_gc)?;
-            if object.with_obj {
+            if object.with_obj() {
                 return Ok(Err(DeoptReason::ObjectEnvironment { name: text }));
             }
             if let Some(binding) = object
@@ -1018,18 +1018,18 @@ impl<'gc> Interp<'gc> {
                     value: value.map_or_else(|| Val::bits(binding.slot.imm), Val::from_cell),
                 }));
             }
-            current = self.scope.resolve_field(&object.parent).map_err(fail_gc)?;
+            current = self.scope.resolve_field(object.parent()).map_err(fail_gc)?;
         }
         let global = match self.frames.last().and_then(|frame| frame.callee.cell) {
             Some(callee) => self.realm_global_of(callee)?.unwrap_or(self.global),
             None => self.global,
         };
         let object = self.scope.get(global).map_err(fail_gc)?;
-        if object.kind != KIND_ORDINARY {
+        if object.kind() != KIND_ORDINARY {
             return Ok(Err(DeoptReason::ObjectEnvironment { name: text }));
         }
         let Some(property) = object
-            .props
+            .props()
             .iter()
             .find(|property| matches!(&property.key, Key::Str(key) if *key == text))
         else {

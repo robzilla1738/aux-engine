@@ -328,6 +328,7 @@ pub(in crate::builder) fn emit_svg(
     corners: Corners,
     draws: &[ae_layout::SvgDraw],
     slot: NodeSlot,
+    images: Option<&crate::display::ImagePaintStore>,
     text: &mut super::text::TextDiagnostics,
     diagnostics: &mut BuildDiagnostics,
     items: &mut Vec<DisplayItem>,
@@ -404,6 +405,12 @@ pub(in crate::builder) fn emit_svg(
                     continue;
                 }
                 if svg::emit_path_draw(viewport, path_draw, slot, diagnostics, items) {
+                    overflows = true;
+                }
+                draw_idx += 1;
+            }
+            ae_layout::SvgDraw::Image(image_draw) => {
+                if svg::emit_image_draw(viewport, image_draw, images, slot, diagnostics, items) {
                     overflows = true;
                 }
                 draw_idx += 1;

@@ -289,7 +289,7 @@ impl Viewport<'_> {
                 }
             }
             "text" | "rect" if contents => {}
-            "path" | "circle" | "ellipse" | "line" | "polyline" | "polygon" | "rect" => {
+            "path" | "circle" | "ellipse" | "line" | "polyline" | "polygon" | "rect" | "image" => {
                 let ctx = match vector_ctx.as_mut() {
                     Some(ctx) => ctx,
                     None => vector_ctx.insert(VectorContext::build(self, root)?),

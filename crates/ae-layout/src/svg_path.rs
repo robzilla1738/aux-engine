@@ -139,6 +139,29 @@ pub struct SvgStroke {
     pub path_length: Option<f64>,
 }
 
+/// One `<image>` placement inside an SVG viewport (SVG 2 §12.3).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SvgImageDraw {
+    /// The raw `href`, resolved to pixels by the painter's image store.
+    pub href: String,
+    /// Destination X in the element's user coordinate system.
+    pub x: f64,
+    /// Destination Y in the element's user coordinate system.
+    pub y: f64,
+    /// Destination width in user units; `None` is `auto` (the natural width).
+    pub width: Option<f64>,
+    /// Destination height in user units; `None` is `auto`.
+    pub height: Option<f64>,
+    /// How the natural size maps into the destination rectangle.
+    pub preserve: SvgPreserveAspectRatio,
+    /// Cumulative affine mapping user coordinates to CSS pixels.
+    pub transform: [f64; 6],
+    /// Resolved opacity multiplier.
+    pub opacity: f64,
+    /// Alpha-mask shapes from masks, clip paths, or viewport clips.
+    pub mask: Option<Arc<[SvgPathDraw]>>,
+}
+
 /// One filled and/or stroked vector path inside an SVG viewport.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SvgPathDraw {
@@ -1476,12 +1499,61 @@ fn viewport_clip_mask(tx: [f64; 6], w: f64, h: f64) -> Arc<[SvgPathDraw]> {
 /// Attaches `mask` to every collected draw that does not already carry one.
 fn attach_mask(draws: &mut [SvgDraw], mask: &Arc<[SvgPathDraw]>) {
     for draw in draws {
-        if let SvgDraw::Path(path) = draw
-            && path.mask.is_none()
-        {
-            path.mask = Some(Arc::clone(mask));
+        match draw {
+            SvgDraw::Path(path) if path.mask.is_none() => {
+                path.mask = Some(Arc::clone(mask));
+            }
+            SvgDraw::Image(image) if image.mask.is_none() => {
+                image.mask = Some(Arc::clone(mask));
+            }
+            _ => {}
         }
     }
+}
+
+/// Spec: SVG 2 §12.3 — collect an `<image>` placement; the painter resolves
+/// the referenced pixels and applies `preserveAspectRatio`.
+fn push_svg_image_draw(
+    node: &SvgNode<'_>,
+    state: &DrawState,
+    tx: [f64; 6],
+    viewport: (f64, f64),
+    out: &mut Vec<SvgDraw>,
+) {
+    if !state.visible {
+        return;
+    }
+    let Some(href) = node
+        .attribute("href")
+        .or_else(|| node.attribute("xlink:href"))
+        .map(str::trim)
+        .filter(|href| !href.is_empty())
+    else {
+        return;
+    };
+    let width = attr_len(node, "width", viewport.0).filter(|w| *w > 0.0);
+    let height = attr_len(node, "height", viewport.1).filter(|h| *h > 0.0);
+    if node.attribute("width").is_some() && width.is_none()
+        || node.attribute("height").is_some() && height.is_none()
+    {
+        // An explicit zero or negative size disables rendering (SVG 2 §12.3).
+        return;
+    }
+    let preserve = node
+        .attribute("preserveAspectRatio")
+        .and_then(SvgPreserveAspectRatio::parse)
+        .unwrap_or(SvgPreserveAspectRatio::DEFAULT);
+    out.push(SvgDraw::Image(Box::new(SvgImageDraw {
+        href: href.to_owned(),
+        x: attr_len(node, "x", viewport.0).unwrap_or(0.0),
+        y: attr_len(node, "y", viewport.1).unwrap_or(0.0),
+        width,
+        height,
+        preserve,
+        transform: tx,
+        opacity: state.opacity,
+        mask: None,
+    })));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1732,6 +1804,7 @@ fn walk_svg_node<'a>(
         }
         "svg" => walk_nested_svg(node, &state, tx, viewport, ctx, depth, target_out),
         "use" => walk_svg_use(node, &state, tx, viewport, ctx, depth, target_out),
+        "image" => push_svg_image_draw(node, &state, tx, viewport, target_out),
         // Spec: SVG 2 §5.8 — `switch` renders the first direct child whose
         // conditional processing attributes all evaluate to true.
         "switch" => {
@@ -2374,7 +2447,7 @@ fn resolve_svg_mask(
                 }
                 Some(*path)
             }
-            SvgDraw::Text(_) => None,
+            SvgDraw::Text(_) | SvgDraw::Image(_) => None,
         })
         .collect();
     Some(Arc::from(paths))
@@ -2444,8 +2517,14 @@ fn shape_ops(node: &SvgNode<'_>, viewport: (f64, f64)) -> Option<Vec<SvgPathOp>>
         "ellipse" => {
             let cx = attr_len(node, "cx", vp_w).unwrap_or(0.0);
             let cy = attr_len(node, "cy", vp_h).unwrap_or(0.0);
-            let rx = attr_len(node, "rx", vp_w).unwrap_or(0.0);
-            let ry = attr_len(node, "ry", vp_h).unwrap_or(0.0);
+            // Spec: SVG 2 §10.4 — an `auto` (or missing) radius mirrors the
+            // other axis; both `auto` disables rendering.
+            let (rx, ry) = match (attr_len(node, "rx", vp_w), attr_len(node, "ry", vp_h)) {
+                (Some(rx), Some(ry)) => (rx, ry),
+                (Some(rx), None) => (rx, rx),
+                (None, Some(ry)) => (ry, ry),
+                (None, None) => (0.0, 0.0),
+            };
             Some(ellipse_to_svg_ops(cx, cy, rx, ry))
         }
         "line" => {

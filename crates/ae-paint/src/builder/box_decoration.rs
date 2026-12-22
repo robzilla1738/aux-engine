@@ -90,7 +90,7 @@ pub(super) mod svg_filter;
 mod tests;
 
 pub(super) use mask::build_group_mask;
-pub use svg::rasterize_svg_draws;
+pub use svg::{rasterize_svg_draws, rasterize_svg_draws_with_images};
 
 use std::collections::HashSet;
 
@@ -389,6 +389,7 @@ pub(super) fn emit_box(
                 corners,
                 draws,
                 slot,
+                images,
                 paint.text,
                 diagnostics,
                 items,

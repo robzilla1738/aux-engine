@@ -63,8 +63,8 @@ pub use svg_filter::{
     SvgFilterPrimitive, SvgLightSource, SvgTransferFn,
 };
 pub use svg_path::{
-    SampledSvgPath, SvgDrawStats, SvgFillRule, SvgLineCap, SvgLineJoin, SvgPathDraw, SvgPathOp,
-    SvgRadialGradient, SvgStroke, circle_to_svg_ops, collect_svg_node_draws,
+    SampledSvgPath, SvgDrawStats, SvgFillRule, SvgImageDraw, SvgLineCap, SvgLineJoin, SvgPathDraw,
+    SvgPathOp, SvgRadialGradient, SvgStroke, circle_to_svg_ops, collect_svg_node_draws,
     collect_svg_node_draws_with_stats, ellipse_to_svg_ops, line_to_svg_ops, mul_svg_affine,
     parse_svg_path_data, parse_svg_transform, poly_to_svg_ops, rect_to_svg_ops,
     svg_viewport_affine,

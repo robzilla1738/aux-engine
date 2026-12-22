@@ -496,6 +496,11 @@ fn parse_svg_fragment(raw: &str) -> Option<SvgFragment> {
         .strip_prefix("svgView(")
         .and_then(|s| s.strip_suffix(')'))
     {
+        // Spec: SVG 2 linking — spaces are not allowed anywhere in an SVG
+        // fragment specification; an invalid one is discarded entirely.
+        if inner.chars().any(char::is_whitespace) {
+            return None;
+        }
         return parse_svg_view(inner).map(SvgFragment::View);
     }
     Some(SvgFragment::ViewId(raw.to_owned()))
@@ -512,7 +517,8 @@ fn parse_xywh(value: &str) -> Option<SvgFragment> {
     };
     let mut numbers = Vec::new();
     for token in rest.split(',') {
-        let token = token.trim();
+        // Spec: Media Fragments URI 1.0 §4.2.1 — exactly four unsigned
+        // integers with no spaces or signs.
         if token.is_empty() || !token.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
@@ -541,7 +547,10 @@ fn parse_svg_view(inner: &str) -> Option<SvgFragmentView> {
         let args = args.strip_suffix(')')?;
         match name {
             "viewBox" => {
-                view.view_box = Some(args.replace(',', " "));
+                let value = args.replace(',', " ");
+                // An unparsable viewBox invalidates the whole specification.
+                ae_layout::ViewBox::parse(&value)?;
+                view.view_box = Some(value);
             }
             "preserveAspectRatio" => view.preserve = Some(args.to_owned()),
             "transform" => view.transform = Some(args.to_owned()),
@@ -590,8 +599,16 @@ fn resolve_view_fragment(
                     .find(|(k, _)| k == name)
                     .map(|(_, v)| v.clone())
             };
+            // Spec: SVG 2 linking — a `view` whose viewBox does not parse
+            // falls back to the document's own view.
+            let view_box = attr("viewBox");
+            if let Some(vb) = &view_box
+                && ae_layout::ViewBox::parse(vb).is_none()
+            {
+                return None;
+            }
             Some(SvgFragmentView {
-                view_box: attr("viewBox"),
+                view_box,
                 preserve: attr("preserveAspectRatio"),
                 transform: None,
             })

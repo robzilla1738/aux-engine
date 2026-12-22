@@ -40,6 +40,9 @@ pub enum SvgDraw {
     /// A filled and/or stroked vector path (`<path>`, `<circle>`, `<ellipse>`,
     /// `<line>`, `<polyline>`, `<polygon>`, `<rect>`, `<use>`).
     Path(Box<crate::svg_path::SvgPathDraw>),
+    /// An `<image>` reference placed in the viewport (SVG 2 §12.3); the
+    /// painter resolves the pixels by URL.
+    Image(Box<crate::svg_path::SvgImageDraw>),
 }
 
 /// Default object width when no intrinsic dimension exists (CSS Images 3 §4.3.1).

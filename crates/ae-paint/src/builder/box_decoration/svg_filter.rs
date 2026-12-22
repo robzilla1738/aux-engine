@@ -222,7 +222,9 @@ fn evaluate_graph(ctx: &EvalCtx, source: &Buffer, graph: &SvgFilterGraph) -> Opt
     let mut named: HashMap<&str, Buffer> = HashMap::new();
     let mut previous: Option<Buffer> = None;
     if graph.primitives.is_empty() {
-        return Some(source.clone());
+        // Spec: Filter Effects 1 §5 — a filter with no primitives has no
+        // filter primitive tree, so the element renders nothing.
+        return Some(ctx.blank());
     }
     for primitive in &graph.primitives {
         let mut result = apply_primitive(ctx, source, primitive, previous.as_ref(), &named)?;

@@ -22,6 +22,188 @@ use super::{
 // Cap the aggregate allocation per display list, including many small SVGs.
 pub(super) const MAX_SURFACE_PIXELS: usize = 16 * 1024 * 1024;
 
+/// Device-space destination and content rectangles for an `<image>` draw.
+///
+/// Spec: SVG 2 §12.3 and §8.7 — `preserveAspectRatio` scales the natural
+/// size into the destination, aligning the slack or slicing the overflow.
+fn image_draw_rects(
+    draw: &ae_layout::SvgImageDraw,
+    natural: (f64, f64),
+    viewport: BoxRect,
+) -> Option<(BoxRect, BoxRect)> {
+    use ae_layout::{SvgAlign, SvgAlignX, SvgAlignY, SvgMeetOrSlice};
+    let t = draw.transform;
+    // Only axis-aligned placements map onto one image command.
+    if t[1].abs() > 1e-9 || t[2].abs() > 1e-9 || t[0] <= 0.0 || t[3] <= 0.0 {
+        return None;
+    }
+    let (nat_w, nat_h) = natural;
+    if !(nat_w > 0.0 && nat_h > 0.0) {
+        return None;
+    }
+    let dw = draw.width.unwrap_or(nat_w);
+    let dh = draw.height.unwrap_or(nat_h);
+    if !(dw > 0.0 && dh > 0.0) {
+        return None;
+    }
+    let x0 = t[0] * draw.x + t[4] + viewport.x0;
+    let y0 = t[3] * draw.y + t[5] + viewport.y0;
+    let dest = BoxRect {
+        x0,
+        y0,
+        x1: x0 + dw * t[0],
+        y1: y0 + dh * t[3],
+    };
+    let (mut scale_x, mut scale_y) = (dest.width() / nat_w, dest.height() / nat_h);
+    if draw.preserve.align != SvgAlign::None {
+        let uniform = match draw.preserve.meet_or_slice {
+            SvgMeetOrSlice::Meet => scale_x.min(scale_y),
+            SvgMeetOrSlice::Slice => scale_x.max(scale_y),
+        };
+        scale_x = uniform;
+        scale_y = uniform;
+    }
+    let (content_w, content_h) = (nat_w * scale_x, nat_h * scale_y);
+    let (mut cx, mut cy) = (dest.x0, dest.y0);
+    if let SvgAlign::Aligned { x, y } = draw.preserve.align {
+        cx += match x {
+            SvgAlignX::Min => 0.0,
+            SvgAlignX::Mid => (dest.width() - content_w) / 2.0,
+            SvgAlignX::Max => dest.width() - content_w,
+        };
+        cy += match y {
+            SvgAlignY::Min => 0.0,
+            SvgAlignY::Mid => (dest.height() - content_h) / 2.0,
+            SvgAlignY::Max => dest.height() - content_h,
+        };
+    }
+    let content = BoxRect {
+        x0: cx,
+        y0: cy,
+        x1: cx + content_w,
+        y1: cy + content_h,
+    };
+    Some((dest, content))
+}
+
+/// Emits one SVG `<image>` draw as image display items, clipping the content
+/// to the destination rectangle (and any mask) through an alpha-masked group.
+pub(super) fn emit_image_draw(
+    viewport: BoxRect,
+    draw: &ae_layout::SvgImageDraw,
+    images: Option<&crate::display::ImagePaintStore>,
+    slot: NodeSlot,
+    diagnostics: &mut BuildDiagnostics,
+    items: &mut Vec<DisplayItem>,
+) -> bool {
+    let Some(store) = images else {
+        diagnostics.unresolved_images += 1;
+        return false;
+    };
+    let key = store
+        .resolve_url
+        .as_ref()
+        .and_then(|resolve| resolve(&draw.href))
+        .unwrap_or_else(|| draw.href.clone());
+    let Some(image) = store.by_url.get(&key) else {
+        diagnostics.unresolved_images += 1;
+        return false;
+    };
+    let natural = (f64::from(image.width), f64::from(image.height));
+    let Some((dest, content)) = image_draw_rects(draw, natural, viewport) else {
+        diagnostics.unresolved_images += 1;
+        return false;
+    };
+    let (Some(dest_rect), Some(content_rect)) = (dest.raster(), content.raster()) else {
+        diagnostics.invalid_rects += 1;
+        return false;
+    };
+    let image_kind = DisplayItemKind::Image(crate::display::ImageTile {
+        rect: content_rect,
+        image: Arc::clone(image),
+    });
+    #[allow(clippy::cast_possible_truncation)]
+    let opacity = (draw.opacity as f32).clamp(0.0, 1.0);
+    if opacity <= 0.0 {
+        return false;
+    }
+    let needs_dest_clip = content.x0 < dest.x0 - 1e-6
+        || content.y0 < dest.y0 - 1e-6
+        || content.x1 > dest.x1 + 1e-6
+        || content.y1 > dest.y1 + 1e-6
+        || opacity < 1.0;
+    let kind = if needs_dest_clip || draw.mask.is_some() {
+        // The destination rectangle clips sliced content, and its alpha
+        // carries the element opacity into the masked composite.
+        let Some(dest_fill) = dest_fill_kind(dest_rect, opacity) else {
+            diagnostics.invalid_rects += 1;
+            return false;
+        };
+        let inner = DisplayItemKind::AlphaMaskedGroup {
+            layers: vec![image_kind],
+            mask_layers: vec![dest_fill],
+            bounds: dest_rect,
+        };
+        if let Some(mask) = &draw.mask {
+            let mut mask_layers = Vec::new();
+            for mask_draw in mask.iter() {
+                let _ = collect_path_draw_kinds(viewport, mask_draw, diagnostics, &mut mask_layers);
+            }
+            if mask_layers.is_empty() {
+                return false;
+            }
+            DisplayItemKind::AlphaMaskedGroup {
+                layers: vec![inner],
+                mask_layers,
+                bounds: dest_rect,
+            }
+        } else {
+            inner
+        }
+    } else {
+        image_kind
+    };
+    push_image_item(slot, kind, diagnostics, items);
+    overflows_viewport(dest, viewport)
+}
+
+fn overflows_viewport(dest: BoxRect, viewport: BoxRect) -> bool {
+    dest.x0 < viewport.x0 || dest.y0 < viewport.y0 || dest.x1 > viewport.x1 || dest.y1 > viewport.y1
+}
+
+fn dest_fill_kind(rect: ae_raster::Rect, alpha: f32) -> Option<DisplayItemKind> {
+    let mut builder = PathBuilder::new();
+    builder.move_to(rect.x0, rect.y0).ok()?;
+    builder.line_to(rect.x1, rect.y0).ok()?;
+    builder.line_to(rect.x1, rect.y1).ok()?;
+    builder.line_to(rect.x0, rect.y1).ok()?;
+    builder.close();
+    let mut color = LinearColor::WHITE;
+    color.a = alpha;
+    Some(DisplayItemKind::FillPath {
+        path: builder.finish(),
+        fill_rule: FillRule::NonZero,
+        color,
+    })
+}
+
+fn push_image_item(
+    slot: NodeSlot,
+    kind: DisplayItemKind,
+    diagnostics: &mut BuildDiagnostics,
+    items: &mut Vec<DisplayItem>,
+) {
+    diagnostics.image_items += 1;
+    items.push(DisplayItem {
+        node: slot,
+        kind,
+        transform: TransformNodeId::ROOT,
+        clip: None,
+        effect: EffectNodeId::ROOT,
+        scroll: ScrollNodeId::ROOT,
+    });
+}
+
 pub(super) fn emit_path_draw(
     viewport: BoxRect,
     draw: &SvgPathDraw,
@@ -351,6 +533,19 @@ fn apply_spread(stops: Vec<GradientStop>, spread: SvgSpread) -> (Vec<GradientSto
 /// Rasterizes a standalone list of [`SvgDraw`] primitives into an RGBA [`Image`].
 #[must_use]
 pub fn rasterize_svg_draws(width: u32, height: u32, draws: &[SvgDraw]) -> Option<Image> {
+    rasterize_svg_draws_with_images(width, height, draws, &std::collections::HashMap::new())
+}
+
+/// [`rasterize_svg_draws`] with pre-decoded pixels for `<image>` references
+/// (standalone `.svg` documents may only reference `data:` images).
+#[must_use]
+#[allow(clippy::implicit_hasher)]
+pub fn rasterize_svg_draws_with_images(
+    width: u32,
+    height: u32,
+    draws: &[SvgDraw],
+    image_pixels: &std::collections::HashMap<String, Arc<Image>>,
+) -> Option<Image> {
     if width == 0
         || height == 0
         || usize::try_from(width)
@@ -369,6 +564,11 @@ pub fn rasterize_svg_draws(width: u32, height: u32, draws: &[SvgDraw]) -> Option
     let mut commands = Vec::new();
     let mut idx = 0;
     while idx < draws.len() {
+        if let SvgDraw::Image(image_draw) = &draws[idx] {
+            push_image_draw_commands(image_draw, viewport, image_pixels, &mut commands);
+            idx += 1;
+            continue;
+        }
         let SvgDraw::Path(path_draw) = &draws[idx] else {
             idx += 1;
             continue;
@@ -391,7 +591,7 @@ pub fn rasterize_svg_draws(width: u32, height: u32, draws: &[SvgDraw]) -> Option
                 .iter()
                 .filter_map(|draw| match draw {
                     SvgDraw::Path(p) => Some(p.as_ref()),
-                    SvgDraw::Text(_) => None,
+                    SvgDraw::Text(_) | SvgDraw::Image(_) => None,
                 })
                 .collect();
             let mut scratch = BuildDiagnostics::default();
@@ -458,6 +658,56 @@ pub fn rasterize_svg_draws(width: u32, height: u32, draws: &[SvgDraw]) -> Option
     }
     let scene = DisplayScene::new(width, height, LinearColor::TRANSPARENT, commands).ok()?;
     CpuRasterizer::new().rasterize(&scene).ok()
+}
+
+/// Emits one `<image>` draw as display commands, using pre-decoded pixels.
+fn push_image_draw_commands(
+    draw: &ae_layout::SvgImageDraw,
+    viewport: BoxRect,
+    image_pixels: &std::collections::HashMap<String, Arc<Image>>,
+    commands: &mut Vec<DisplayCommand>,
+) {
+    let Some(image) = image_pixels.get(&draw.href) else {
+        return;
+    };
+    let natural = (f64::from(image.width), f64::from(image.height));
+    let Some((dest, content)) = image_draw_rects(draw, natural, viewport) else {
+        return;
+    };
+    let (Some(dest_rect), Some(content_rect)) = (dest.raster(), content.raster()) else {
+        return;
+    };
+    #[allow(clippy::cast_possible_truncation)]
+    let opacity = (draw.opacity as f32).clamp(0.0, 1.0);
+    if opacity <= 0.0 {
+        return;
+    }
+    let image_cmd = DisplayCommand::Image {
+        rect: content_rect,
+        image: Arc::clone(image),
+        opacity,
+        clip: Some(dest_rect),
+    };
+    if let Some(mask) = &draw.mask {
+        let mut mask_cmds = Vec::new();
+        for mask_draw in mask.iter() {
+            push_path_draw_commands(mask_draw, viewport, &mut mask_cmds);
+        }
+        if mask_cmds.is_empty() {
+            return;
+        }
+        commands.push(DisplayCommand::BeginLayer);
+        commands.push(image_cmd);
+        commands.push(DisplayCommand::BeginAlphaMask);
+        commands.extend(mask_cmds);
+        commands.push(DisplayCommand::EndAlphaMask);
+        commands.push(DisplayCommand::EndLayer {
+            opacity: 1.0,
+            filter: ae_raster::LayerFilter::None,
+        });
+    } else {
+        commands.push(image_cmd);
+    }
 }
 
 fn push_path_draw_commands(

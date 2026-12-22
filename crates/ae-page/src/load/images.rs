@@ -362,9 +362,61 @@ fn decode_asset_on_worker(
             image,
         });
     }
+    decode_svg_asset(bytes, fragment, 0)
+}
+
+/// Rasterizes one standalone `.svg` asset, resolving nested `data:` `<image>`
+/// references up to a small depth (SVG-as-image loads no external resources).
+fn decode_svg_asset(bytes: &[u8], fragment: Option<&str>, depth: usize) -> Option<DecodedAsset> {
     let render = ae_runtime::dom::svg::rasterizable_svg_image(bytes, fragment)?;
     let (full_w, full_h) = render.full_size;
-    let image = ae_paint::rasterize_svg_draws(full_w, full_h, &render.draws)?;
+    let mut nested: HashMap<String, Arc<ae_raster::scene::Image>> = HashMap::new();
+    if depth < 3 {
+        for draw in &render.draws {
+            let ae_layout::SvgDraw::Image(image_draw) = draw else {
+                continue;
+            };
+            let href = image_draw.href.as_str();
+            if !href
+                .get(..5)
+                .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+                || nested.contains_key(href)
+            {
+                continue;
+            }
+            let (data_bytes, data_fragment) = match href.split_once('#') {
+                Some((head, frag)) => (
+                    ae_runtime::dom::replaced::parse_data_url_bytes(head)
+                        .ok()
+                        .map(|(_, bytes)| bytes),
+                    Some(frag),
+                ),
+                None => (
+                    ae_runtime::dom::replaced::parse_data_url_bytes(href)
+                        .ok()
+                        .map(|(_, bytes)| bytes),
+                    None,
+                ),
+            };
+            let Some(data_bytes) = data_bytes else {
+                continue;
+            };
+            let decoded = if let Ok(image) = ae_codec::decode_image(&data_bytes) {
+                ae_raster::scene::Image::new(image.width(), image.height(), image.rgba().to_vec())
+                    .ok()
+                    .map(|img| DecodedAsset {
+                        natural_size: (img.width, img.height),
+                        image: Arc::new(img),
+                    })
+            } else {
+                decode_svg_asset(&data_bytes, data_fragment, depth + 1)
+            };
+            if let Some(asset) = decoded {
+                nested.insert(href.to_owned(), asset.image);
+            }
+        }
+    }
+    let image = ae_paint::rasterize_svg_draws_with_images(full_w, full_h, &render.draws, &nested)?;
     let image = match render.crop {
         Some(crop) => crop_image(&image, crop)?,
         None => image,
@@ -524,6 +576,32 @@ pub(crate) fn load_page_images(
             target_hints.insert(key, None);
         }
     }
+    // SVG `<image>` references paint through the vector pipeline's URL store
+    // at their natural resolution (SVG 2 §12.3).
+    document.visit_shadow_including_elements(|node, _| {
+        if document.element_namespace_uri(node)? != Some("http://www.w3.org/2000/svg")
+            || document.element_local_name(node)? != "image"
+        {
+            return Ok(());
+        }
+        let href = match document.attribute(node, "href")? {
+            Some(value) => Some(value),
+            None => match document.get_attribute_ns(
+                node,
+                Some("http://www.w3.org/1999/xlink"),
+                "href",
+            )? {
+                Some(value) => Some(value),
+                None => document.attribute(node, "xlink:href")?,
+            },
+        };
+        if let Some(href) = href.map(str::trim).filter(|href| !href.is_empty())
+            && let Some(key) = record_url(href)
+        {
+            target_hints.entry(key).or_insert(None);
+        }
+        Ok(())
+    })?;
 
     let mut pending_jobs: Vec<PendingImageJob> = Vec::new();
     let mut record_natural = |loader: &dyn PageLoader, raw: &str, key: &str| {

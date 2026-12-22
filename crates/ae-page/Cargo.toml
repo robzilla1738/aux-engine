@@ -1,0 +1,28 @@
+[package]
+name = "ae-page"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ae-base = { workspace = true }
+ae-codec = { workspace = true }
+ae-css = { workspace = true }
+ae-dom = { workspace = true }
+ae-embed = { workspace = true }
+ae-encoding = { workspace = true }
+ae-layout = { workspace = true }
+ae-net = { workspace = true }
+ae-paint = { workspace = true }
+ae-raster = { workspace = true }
+ae-render-tree = { workspace = true }
+ae-runtime = { workspace = true }
+ae-style = { workspace = true }
+ae-text = { workspace = true }
+ae-url = { workspace = true }
+ae-xml = { workspace = true }
+
+[lints]
+workspace = true

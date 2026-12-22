@@ -14,12 +14,11 @@ ae-ipc.workspace = true
 ae-ipc-schema.workspace = true
 ae-js-vm.workspace = true
 ae-layout.workspace = true
+ae-page.workspace = true
 ae-raster.workspace = true
 ae-render-tree.workspace = true
 ae-runtime.workspace = true
 ae-sandbox.workspace = true
-# Not in workspace.dependencies yet; requested from the integrator (root manifest).
-ae-shell-headless = { path = "../ae-shell-headless" }
 ae-url.workspace = true
 
 [lints]

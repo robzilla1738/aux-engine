@@ -16,10 +16,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use ae_embed::Embed;
+use ae_page::render::{InteractionProbe, RenderOptions, RenderedPage, render_html, render_url};
 use ae_runtime::ScriptTier;
-use ae_shell_headless::render::{
-    InteractionProbe, RenderOptions, RenderedPage, render_html, render_url,
-};
 use ae_url::Url;
 
 const USAGE: &str = "usage: ae-shell-headless <expression> | \

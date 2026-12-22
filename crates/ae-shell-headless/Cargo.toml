@@ -8,24 +8,17 @@ publish.workspace = true
 
 [dependencies]
 ae-base = { workspace = true }
-ae-codec = { workspace = true }
-ae-css = { workspace = true }
-ae-dom = { workspace = true }
 ae-embed = { workspace = true }
-ae-encoding = { workspace = true }
-ae-net = { workspace = true }
-ae-url = { workspace = true }
-ae-layout = { workspace = true }
-ae-paint = { workspace = true }
-ae-raster = { workspace = true }
-ae-render-tree = { workspace = true }
+ae-page = { workspace = true }
 ae-runtime = { workspace = true }
-ae-style = { workspace = true }
-ae-text = { workspace = true }
-ae-xml = { workspace = true }
+ae-url = { workspace = true }
 
 [dev-dependencies]
 ae-codec = { workspace = true }
+ae-dom = { workspace = true }
+ae-net = { workspace = true }
+ae-raster = { workspace = true }
+ae-text = { workspace = true }
 
 [lints]
 workspace = true

@@ -155,6 +155,10 @@ name = "ipc_schema_decode"
 path = "fuzz_targets/ipc_schema_decode.rs"
 
 [[bin]]
+name = "ipc_storage"
+path = "fuzz_targets/ipc_storage.rs"
+
+[[bin]]
 name = "jit_diff"
 path = "targets/jit_diff/main.rs"
 

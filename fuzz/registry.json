@@ -33,7 +33,8 @@
       "ipc_frame",
       "ipc_input",
       "ipc_loader",
-      "ipc_schema_decode"
+      "ipc_schema_decode",
+      "ipc_storage"
     ],
     "ae-js-bytecode": [
       "js_bytecode_decode"

@@ -808,22 +808,22 @@ pub fn decode_producer_to_compositor(
     Ok(msg)
 }
 
-/// Decodes and dispatches one [`ProducerToCompositor`] message to `endpoint`.
+/// Decodes and dispatches one [`ProducerToCompositor`] message to `receiver`.
 pub fn dispatch_producer_to_compositor<H: ProducerToCompositorHandler>(
-    endpoint: &mut H,
+    receiver: &mut H,
     bytes: &[u8],
     handles: &[RawHandle],
 ) -> Result<(), H::Error> {
     let msg = decode_producer_to_compositor(bytes, handles)?;
     match msg {
         ProducerToCompositor::RegisterSurface { view, import } => {
-            endpoint.on_register_surface(view, import)
+            receiver.on_register_surface(view, import)
         }
         ProducerToCompositor::RegisterShm { view, import } => {
-            endpoint.on_register_shm(view, import)
+            receiver.on_register_shm(view, import)
         }
         ProducerToCompositor::UnregisterSurface { view, surface_id } => {
-            endpoint.on_unregister_surface(view, surface_id)
+            receiver.on_unregister_surface(view, surface_id)
         }
         ProducerToCompositor::CommitFrame {
             view,
@@ -833,7 +833,7 @@ pub fn dispatch_producer_to_compositor<H: ProducerToCompositorHandler>(
             acquire_fence_value,
             damage,
             stats,
-        } => endpoint.on_commit_frame(
+        } => receiver.on_commit_frame(
             view,
             nav,
             frame,
@@ -846,14 +846,14 @@ pub fn dispatch_producer_to_compositor<H: ProducerToCompositorHandler>(
             parent_view,
             child_view,
             channel,
-        } => endpoint.on_attach_child_frame(parent_view, child_view, channel),
+        } => receiver.on_attach_child_frame(parent_view, child_view, channel),
         ProducerToCompositor::Resize {
             view,
             width,
             height,
             scale_milli,
-        } => endpoint.on_resize(view, width, height, scale_milli),
-        ProducerToCompositor::DestroyView { view } => endpoint.on_destroy_view(view),
+        } => receiver.on_resize(view, width, height, scale_milli),
+        ProducerToCompositor::DestroyView { view } => receiver.on_destroy_view(view),
     }
 }
 
@@ -1164,16 +1164,16 @@ pub fn decode_compositor_to_producer(
     Ok(msg)
 }
 
-/// Decodes and dispatches one [`CompositorToProducer`] message to `endpoint`.
+/// Decodes and dispatches one [`CompositorToProducer`] message to `receiver`.
 pub fn dispatch_compositor_to_producer<H: CompositorToProducerHandler>(
-    endpoint: &mut H,
+    receiver: &mut H,
     bytes: &[u8],
     handles: &[RawHandle],
 ) -> Result<(), H::Error> {
     let msg = decode_compositor_to_producer(bytes, handles)?;
     match msg {
         CompositorToProducer::SurfaceRegistered { view, surface_id } => {
-            endpoint.on_surface_registered(view, surface_id)
+            receiver.on_surface_registered(view, surface_id)
         }
         CompositorToProducer::FramePresented {
             view,
@@ -1182,7 +1182,7 @@ pub fn dispatch_compositor_to_producer<H: CompositorToProducerHandler>(
             surface_id,
             present_time_us,
             target_interval_us,
-        } => endpoint.on_frame_presented(
+        } => receiver.on_frame_presented(
             view,
             nav,
             frame,
@@ -1196,14 +1196,14 @@ pub fn dispatch_compositor_to_producer<H: CompositorToProducerHandler>(
             frame,
             release_fence,
             reason,
-        } => endpoint.on_release_buffer(view, surface_id, frame, release_fence, reason),
+        } => receiver.on_release_buffer(view, surface_id, frame, release_fence, reason),
         CompositorToProducer::BeginFrame {
             view,
             frame_time_us,
             deadline_us,
             target_interval_us,
-        } => endpoint.on_begin_frame(view, frame_time_us, deadline_us, target_interval_us),
-        CompositorToProducer::Error { view, code, detail } => endpoint.on_error(view, code, detail),
+        } => receiver.on_begin_frame(view, frame_time_us, deadline_us, target_interval_us),
+        CompositorToProducer::Error { view, code, detail } => receiver.on_error(view, code, detail),
     }
 }
 

@@ -572,12 +572,12 @@ fn emit_group_codecs(
 fn emit_group_dispatch(out: &mut String, group: &MessageGroup, snake: &str) {
     let _ = writeln!(
         out,
-        "/// Decodes and dispatches one [`{}`] message to `endpoint`.",
+        "/// Decodes and dispatches one [`{}`] message to `receiver`.",
         group.name
     );
     let _ = writeln!(
         out,
-        "pub fn dispatch_{snake}<H: {}Handler>(endpoint: &mut H, bytes: &[u8], handles: &[RawHandle]) -> Result<(), H::Error> {{",
+        "pub fn dispatch_{snake}<H: {}Handler>(receiver: &mut H, bytes: &[u8], handles: &[RawHandle]) -> Result<(), H::Error> {{",
         group.name
     );
     let _ = writeln!(out, "    let msg = decode_{snake}(bytes, handles)?;");
@@ -586,7 +586,7 @@ fn emit_group_dispatch(out: &mut String, group: &MessageGroup, snake: &str) {
         let fnames: Vec<&str> = m.fields.iter().map(|f| f.name.as_str()).collect();
         let _ = writeln!(
             out,
-            "        {}::{} {{ {} }} => endpoint.on_{}({}),",
+            "        {}::{} {{ {} }} => receiver.on_{}({}),",
             group.name,
             m.name,
             fnames.join(", "),

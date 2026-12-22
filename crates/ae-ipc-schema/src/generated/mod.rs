@@ -5,5 +5,6 @@
 pub mod frame;
 pub mod input;
 pub mod loader;
+pub mod storage;
 pub mod types;
 pub mod wire;

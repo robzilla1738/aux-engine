@@ -170,6 +170,10 @@ pub(crate) fn raw_waitpid(pid: i32, status: &mut i32) -> i32 {
 
 const F_SETFD: i32 = 2;
 
+/// Environment variable carrying the optional scoped read/write directory for
+/// `Storage` or `Network` child processes.
+pub const SANDBOX_RW_DIR_ENV: &str = "AE_SANDBOX_RW_DIR";
+
 /// Spawns `executable` with a fresh Unix socket pair inherited on [`INHERITED_IPC_FD`].
 ///
 /// The child process MUST call [`apply_current_process_sandbox`] immediately at startup
@@ -181,6 +185,27 @@ pub fn spawn_sandboxed_child(
     executable: &Path,
     profile: SandboxProfile,
 ) -> Result<SandboxedChild, SandboxError> {
+    spawn_sandboxed_child_with_scope(executable, profile, &SandboxScope::default(), &[])
+}
+
+/// Spawns `executable` for `profile` with an explicit [`SandboxScope`] and
+/// optional allowlisted environment pairs passed before sandbox lockdown.
+///
+/// # Errors
+/// Returns [`SandboxError::PolicyFailed`] if `scope` is disallowed for `profile`,
+/// or [`SandboxError::Io`] if socket creation or process spawn fails.
+pub fn spawn_sandboxed_child_with_scope(
+    executable: &Path,
+    profile: SandboxProfile,
+    scope: &SandboxScope,
+    extra_env: &[(&str, &str)],
+) -> Result<SandboxedChild, SandboxError> {
+    let allows_dir = matches!(profile, SandboxProfile::Network | SandboxProfile::Storage);
+    if scope.allowed_rw_dir.is_some() && !allows_dir {
+        return Err(SandboxError::PolicyFailed(format!(
+            "{profile:?} role does not permit a scoped filesystem directory"
+        )));
+    }
     let (kernel_stream, child_stream) = UnixStream::pair()?;
     let child_fd = child_stream.as_raw_fd();
 
@@ -191,6 +216,12 @@ pub fn spawn_sandboxed_child(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::inherit());
+    if let Some(dir) = scope.allowed_rw_dir.as_deref() {
+        cmd.env(SANDBOX_RW_DIR_ENV, dir);
+    }
+    for (key, value) in extra_env {
+        cmd.env(key, value);
+    }
 
     // SAFETY: The closure runs in the forked child immediately before `exec` and performs
     // only async-signal-safe syscalls (`dup2` / `fcntl`) to bind `child_fd` onto
@@ -619,9 +650,9 @@ mod os_sandbox {
 
     pub(super) fn apply_with_scope(
         profile: SandboxProfile,
-        _scope: &SandboxScope,
+        scope: &SandboxScope,
     ) -> Result<(), SandboxError> {
-        linux::apply(profile)
+        linux::apply(profile, scope)
     }
 
     pub(super) fn check_ptrace_blocked(_fork_blocked: bool) -> bool {

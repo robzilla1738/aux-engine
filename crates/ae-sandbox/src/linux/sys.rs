@@ -10,7 +10,9 @@ use std::sync::Mutex;
 
 use super::seccomp::{LinuxArch, SockFilter, build_filter};
 use super::status::{LinuxSandboxStatus, NamespaceMode};
-use crate::{LandlockScope, Namespace, SandboxError, SandboxProfile, linux_restrictions};
+use crate::{
+    LandlockScope, Namespace, SandboxError, SandboxProfile, SandboxScope, linux_restrictions,
+};
 
 /// `unshare(2)` namespace flags (`include/uapi/linux/sched.h`).
 const CLONE_NEWNS: i32 = 0x0002_0000;
@@ -28,8 +30,11 @@ const EINTR: i32 = 4;
 
 /// Landlock syscall numbers (identical on x86-64 and aarch64).
 const SYS_LANDLOCK_CREATE_RULESET: i64 = 444;
+const SYS_LANDLOCK_ADD_RULE: i64 = 445;
 const SYS_LANDLOCK_RESTRICT_SELF: i64 = 446;
 const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1;
+const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
+const LANDLOCK_FS_EXECUTE: u64 = 1;
 
 /// `seccomp(2)` syscall number and mode flag.
 #[cfg(target_arch = "x86_64")]
@@ -59,6 +64,12 @@ const PTRACE_SEIZE: i32 = 0x4206;
 #[repr(C)]
 struct LandlockRulesetAttr {
     handled_access_fs: u64,
+}
+
+#[repr(C, packed)]
+struct LandlockPathBeneathAttr {
+    allowed_access: u64,
+    parent_fd: i32,
 }
 
 #[repr(C)]
@@ -159,14 +170,25 @@ fn landlock_abi_version() -> u32 {
     }
 }
 
-fn apply_landlock_deny_all(abi: u32) -> Result<(), SandboxError> {
+fn apply_landlock(
+    abi: u32,
+    profile: SandboxProfile,
+    scope: &SandboxScope,
+) -> Result<(), SandboxError> {
     if abi == 0 {
         return Err(SandboxError::PolicyFailed(
             "kernel does not support Landlock".to_owned(),
         ));
     }
+    let allows_dir = matches!(profile, SandboxProfile::Network | SandboxProfile::Storage);
+    if scope.allowed_rw_dir.is_some() && !allows_dir {
+        return Err(SandboxError::PolicyFailed(format!(
+            "{profile:?} role does not permit a scoped filesystem directory"
+        )));
+    }
+    let mask = landlock_fs_mask(abi);
     let attr = LandlockRulesetAttr {
-        handled_access_fs: landlock_fs_mask(abi),
+        handled_access_fs: mask,
     };
     // SAFETY: `attr` is a valid initialized `landlock_ruleset_attr` living for the
     // duration of the syscall and its exact byte size is passed.
@@ -190,16 +212,81 @@ fn apply_landlock_deny_all(abi: u32) -> Result<(), SandboxError> {
             "landlock_create_ruleset returned out-of-range fd".to_owned(),
         ));
     };
-    // SAFETY: `fd` is a valid open Landlock ruleset descriptor and `flags == 0`.
-    #[allow(unsafe_code)]
-    let restrict_rc = unsafe { syscall(SYS_LANDLOCK_RESTRICT_SELF, fd, 0_u32) };
-    let restrict_err = io::Error::last_os_error();
+    let rule_res = if let Some(dir) = scope.allowed_rw_dir.as_deref() {
+        add_landlock_rw_dir_rule(fd, dir, mask & !LANDLOCK_FS_EXECUTE)
+    } else {
+        Ok(())
+    };
+    let restrict_res = rule_res.and_then(|()| {
+        // SAFETY: `fd` is a valid open Landlock ruleset descriptor and `flags == 0`.
+        #[allow(unsafe_code)]
+        let restrict_rc = unsafe { syscall(SYS_LANDLOCK_RESTRICT_SELF, fd, 0_u32) };
+        if restrict_rc != 0 {
+            Err(SandboxError::PolicyFailed(format!(
+                "landlock_restrict_self failed: {}",
+                io::Error::last_os_error()
+            )))
+        } else {
+            Ok(())
+        }
+    });
     // SAFETY: `fd` is owned exclusively by this function and closed exactly once.
     #[allow(unsafe_code)]
     let _ = unsafe { close(fd) };
-    if restrict_rc != 0 {
+    restrict_res
+}
+
+fn add_landlock_rw_dir_rule(
+    ruleset_fd: i32,
+    dir: &std::path::Path,
+    allowed_access: u64,
+) -> Result<(), SandboxError> {
+    use std::os::fd::AsRawFd;
+
+    if !dir.is_absolute() {
+        return Err(SandboxError::PolicyFailed(
+            "scoped directory must be an absolute path".to_owned(),
+        ));
+    }
+    let canon_dir = fs::canonicalize(dir).map_err(|err| {
+        SandboxError::PolicyFailed(format!("failed to canonicalize scoped directory: {err}"))
+    })?;
+    if let Some(home) = std::env::var_os("HOME") {
+        let home_path = std::path::Path::new(&home);
+        let canon_home = fs::canonicalize(home_path).unwrap_or_else(|_| home_path.to_path_buf());
+        if home_path.starts_with(dir) || canon_home.starts_with(&canon_dir) {
+            return Err(SandboxError::PolicyFailed(
+                "scoped directory must not be `$HOME` or an ancestor of `$HOME`".to_owned(),
+            ));
+        }
+    }
+    let dir_file = fs::File::open(&canon_dir).map_err(|err| {
+        SandboxError::PolicyFailed(format!(
+            "failed to open scoped directory for Landlock: {err}"
+        ))
+    })?;
+    let attr = LandlockPathBeneathAttr {
+        allowed_access,
+        parent_fd: dir_file.as_raw_fd(),
+    };
+    // SAFETY: `ruleset_fd` is an open Landlock ruleset descriptor, `dir_file` keeps
+    // `attr.parent_fd` open for the syscall duration, and `attr` is the exact packed
+    // 12-byte `landlock_path_beneath_attr` ABI struct (`flags == 0`).
+    #[allow(unsafe_code)]
+    let rc = unsafe {
+        syscall(
+            SYS_LANDLOCK_ADD_RULE,
+            ruleset_fd,
+            LANDLOCK_RULE_PATH_BENEATH,
+            &raw const attr,
+            0_u32,
+        )
+    };
+    drop(dir_file);
+    if rc != 0 {
         return Err(SandboxError::PolicyFailed(format!(
-            "landlock_restrict_self failed: {restrict_err}"
+            "landlock_add_rule failed: {}",
+            io::Error::last_os_error()
         )));
     }
     Ok(())
@@ -292,7 +379,7 @@ fn enter_pid_namespace() -> Result<(), SandboxError> {
 /// `enter_pid_namespace()` invokes `fork(2)` when `CLONE_NEWPID` is unshared.
 /// There is a brief window between `fork(2)` and `prctl(PR_SET_PDEATHSIG)` if
 /// the parent is killed simultaneously; the kernel IPC socket EOF handles it.
-pub(crate) fn apply(profile: SandboxProfile) -> Result<(), SandboxError> {
+pub(crate) fn apply(profile: SandboxProfile, scope: &SandboxScope) -> Result<(), SandboxError> {
     let restrictions = linux_restrictions(profile);
     let mut status =
         LinuxSandboxStatus::initial(profile, restrictions.landlock, restrictions.seccomp);
@@ -340,9 +427,7 @@ pub(crate) fn apply(profile: SandboxProfile) -> Result<(), SandboxError> {
 
     let abi = landlock_abi_version();
     status.landlock.abi = abi;
-    // Storage partition directories are not passed into `apply` yet, so fail
-    // closed with deny-all Landlock until partition handles are wired.
-    if let Err(err) = apply_landlock_deny_all(abi) {
+    if let Err(err) = apply_landlock(abi, profile, scope) {
         record_status(status);
         return Err(err);
     }

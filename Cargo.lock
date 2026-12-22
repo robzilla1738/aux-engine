@@ -248,6 +248,7 @@ dependencies = [
  "ae-ipc-schema",
  "ae-net",
  "ae-sandbox",
+ "ae-storage",
  "ae-url",
 ]
 

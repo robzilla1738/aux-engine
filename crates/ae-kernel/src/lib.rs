@@ -31,6 +31,7 @@ mod history;
 mod inbound;
 mod partition;
 mod session;
+pub mod storage_proc;
 mod trace;
 mod view;
 
@@ -51,6 +52,7 @@ pub use session::{
     ChildExit, ChildFrame, EvalOutcome, HitTargetInfo, InputOutcome, IsolatedSession,
     NavigationOutcome, Outcome, RequestId, Settled, TickOutcome, error_code_name,
 };
+pub use storage_proc::{StorageProcessClient, StorageScopeHeader};
 pub use trace::{CounterKind, Counters, SCHEMA, Trace, Val, redact_url};
 pub use view::{StaleReason, ViewBook};
 

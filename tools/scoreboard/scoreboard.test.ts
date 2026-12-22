@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
 
-import type { JsonObject } from "../compat/json-schema.ts";
+import { asObject, parseJsonValue, type JsonObject } from "../compat/json-schema.ts";
 import { buildDashboardAndStatus, checkResult, type CliOptions } from "./cli.ts";
 import { buildScoreboard } from "./engine.ts";
 import {
@@ -129,9 +129,10 @@ function gateById(dashboard: ScoreboardDashboard, id: string) {
   return gate;
 }
 
-test("aggregates pass, fail, pending, and unmeasured gate states without claiming unrun gates", () => {
+test("aggregates pass, fail, unrun, stale, inconclusive, and unmeasured gate states without claiming unrun gates", () => {
   const root = makeRepo();
-  writeJson(root, "evidence/moonshot05/pass.json", m05Receipt("custom/pass", "pass", TIP_A, {
+  writeJson(root, "evidence/conformance/pass.receipt.json", makeV2Receipt({ gate: "custom/pass" }));
+  writeJson(root, "evidence/moonshot05/legacy-pass.json", m05Receipt("custom/legacy-pass", "pass", TIP_A, {
     counts: { passed: 10, failed: 0, errors: 0, skipped: 0, total: 10 },
   }));
   writeJson(root, "evidence/moonshot05/fail.json", m05Receipt("custom/fail", "fail", TIP_A, {
@@ -139,14 +140,17 @@ test("aggregates pass, fail, pending, and unmeasured gate states without claimin
     failures: [{ id: "f1", detail: "two tests fail", testsBlocked: 2, sitesBlocked: 0 }],
   }));
   writeJson(root, "evidence/moonshot05/pending.json", m05Receipt("custom/pending", "pending", TIP_A));
-  writeJson(root, "evidence/moonshot05/wpt-full.json", m05Receipt("wpt/full-corpus", "pass", TIP_A));
-  writeJson(root, "evidence/moonshot05/tier0.json", m05Receipt("test262/full/tier0-interpreter", "pass", TIP_A));
-  writeJson(root, "evidence/moonshot05/tier2.json", m05Receipt("test262/full/tier2-fast-optimizing-jit", "fail", TIP_A));
+  writeJson(root, "evidence/conformance/wpt-full.receipt.json", makeV2Receipt({ gate: "wpt/full-corpus" }));
+  writeJson(root, "evidence/conformance/tier0.receipt.json", makeV2Receipt({ gate: "test262/full/tier0-interpreter" }));
+  writeJson(root, "evidence/moonshot05/tier2.json", m05Receipt("test262/full/tier2-fast-optimizing-jit", "fail", TIP_A, {
+    counts: { passed: 9, failed: 1, errors: 0, skipped: 0, total: 10 },
+  }));
 
   const dashboard = loadAndBuild(root, TIP_A);
   assert.equal(gateById(dashboard, "custom/pass").status, "pass");
+  assert.equal(gateById(dashboard, "custom/legacy-pass").status, "stale");
   assert.equal(gateById(dashboard, "custom/fail").status, "fail");
-  assert.equal(gateById(dashboard, "custom/pending").status, "pending");
+  assert.equal(gateById(dashboard, "custom/pending").status, "inconclusive");
   assert.equal(gateById(dashboard, "ci/linux-arm64").status, "unmeasured");
   assert.equal(gateById(dashboard, "wpt/full-corpus").status, "pass");
   assert.equal(gateById(dashboard, "test262/full/tier1-baseline-jit").status, "unmeasured");
@@ -166,13 +170,18 @@ test("Test262 receipts without an explicit failed field count every non-passing 
       "tier1-baseline-jit": { passed: 0, total: 3, deoptimized: 2, unavailable: 1 },
       "tier2-fast-optimizing-jit": { passed: 2, total: 3, unavailable: 1 },
     },
-    case_results: {},
+    case_results: {
+      "a.js": { "tier0-interpreter": "interpreted", "tier1-baseline-jit": "deoptimized", "tier2-fast-optimizing-jit": "emitted" },
+      "b.js": { "tier0-interpreter": "interpreted", "tier1-baseline-jit": "deoptimized", "tier2-fast-optimizing-jit": "emitted" },
+      "c.js": { "tier0-interpreter": "interpreted", "tier1-baseline-jit": "unavailable", "tier2-fast-optimizing-jit": "unavailable" },
+    },
   });
   const dashboard = loadAndBuild(root, TIP_A);
   const tier0 = gateById(dashboard, "test262/subset/test262-smoke/tier0-interpreter");
   const tier1 = gateById(dashboard, "test262/subset/test262-smoke/tier1-baseline-jit");
   const tier2 = gateById(dashboard, "test262/subset/test262-smoke/tier2-fast-optimizing-jit");
-  assert.equal(tier0.status, "pass");
+  assert.equal(tier0.status, "stale");
+  assert.equal(tier0.reconciliationErrors.length, 0);
   assert.equal(tier0.counts?.failed, 0);
   assert.equal(tier1.status, "fail");
   assert.equal(tier1.counts?.passed, 0);
@@ -203,8 +212,8 @@ test("empty evidence leaves catalogued gates unmeasured, never passing", () => {
 
 test("missing and mismatched engine SHAs are explicit on the gate and in the dashboard tip", () => {
   const root = makeRepo();
-  writeJson(root, "evidence/moonshot05/match.json", m05Receipt("custom/match", "pass", TIP_A));
-  writeJson(root, "evidence/moonshot05/mismatch.json", m05Receipt("custom/mismatch", "pass", TIP_B));
+  writeJson(root, "evidence/conformance/match.receipt.json", makeV2Receipt({ gate: "custom/match" }));
+  writeJson(root, "evidence/conformance/mismatch.receipt.json", makeV2Receipt({ gate: "custom/mismatch", engineSha: TIP_B }));
   writeJson(root, "evidence/moonshot05/missing.json", m05Receipt("custom/missing", "pass", null));
 
   const dashboard = loadAndBuild(root, TIP_A);
@@ -212,15 +221,18 @@ test("missing and mismatched engine SHAs are explicit on the gate and in the das
   const match = gateById(dashboard, "custom/match");
   assert.equal(match.tipMatch, "match");
   assert.equal(match.verification, "verified");
+  assert.equal(match.status, "pass");
   assert.equal(match.receiptEngineSha, TIP_A);
   const mismatch = gateById(dashboard, "custom/mismatch");
   assert.equal(mismatch.tipMatch, "mismatch");
   assert.equal(mismatch.verification, "mismatched");
+  assert.equal(mismatch.status, "stale");
   assert.equal(mismatch.receiptEngineSha, TIP_B);
   assert.equal(mismatch.engineTipSha, TIP_A);
   const missing = gateById(dashboard, "custom/missing");
   assert.equal(missing.tipMatch, "missing");
-  assert.equal(missing.verification, "missing");
+  assert.equal(missing.verification, "stale");
+  assert.equal(missing.status, "stale");
   assert.equal(missing.receiptEngineSha, null);
   assert.equal(dashboard.summary.tipSummary.match, 1);
   assert.equal(dashboard.summary.tipSummary.mismatch, 1);
@@ -427,4 +439,319 @@ test("receipt v2 parses with computed status and legacy receipts remain parseabl
   assert.equal(legacy.isReceiptV2, false);
   assert.equal(legacy.stale, true);
   assert.ok(loaded.parseErrors.some((msg) => msg.includes("v2-dirty.receipt.json")));
+});
+
+function makeV2Receipt(overrides: JsonObject = {}): JsonObject {
+  const fixturePath = resolve(
+    repoRoot,
+    "tools/testing/fixtures/evidence/receipt-v2/golden-valid-conformance.json",
+  );
+  const base = asObject(parseJsonValue(readFileSync(fixturePath, "utf8"), fixturePath), fixturePath);
+  return { ...base, engineSha: TIP_A, ...overrides };
+}
+
+test("TRUTH-02: rejects today's merged tier-0 and tier-2 Test262 files", () => {
+  const tier0Path = resolve(repoRoot, "evidence/test262-full-2026-12-19.json");
+  const tier2Path = resolve(repoRoot, "evidence/test262-full-2026-12-19-tier2.json");
+  const root = makeRepo();
+  writeText(root, "evidence/test262-full-2026-12-19.json", readFileSync(tier0Path, "utf8"));
+  writeText(root, "evidence/test262-full-2026-12-19-tier2.json", readFileSync(tier2Path, "utf8"));
+
+  const dashboard = loadAndBuild(root, TIP_A);
+  const tier0 = gateById(dashboard, "test262/full/tier0-interpreter");
+  const tier2 = gateById(dashboard, "test262/full/tier2-fast-optimizing-jit");
+
+  assert.notEqual(tier0.status, "pass");
+  assert.equal(tier0.verification, "rejected");
+  assert.ok(tier0.reconciliationErrors.length > 0, "tier-0 must report reconciliation errors");
+  assert.ok(
+    tier0.reconciliationErrors.some((msg) => msg.includes("interpreted")),
+    `expected interpreted mismatch, got: ${tier0.reconciliationErrors.join("; ")}`,
+  );
+  assert.ok(
+    tier0.reconciliationErrors.some((msg) => msg.includes("completion")),
+    `expected completion diagnostic mismatch, got: ${tier0.reconciliationErrors.join("; ")}`,
+  );
+
+  assert.notEqual(tier2.status, "pass");
+  assert.equal(tier2.verification, "rejected");
+  assert.ok(tier2.reconciliationErrors.length > 0, "tier-2 must report reconciliation errors");
+  assert.ok(
+    tier2.reconciliationErrors.some((msg) => msg.includes("completion") || msg.includes("passed")),
+    `expected tier-2 mismatch, got: ${tier2.reconciliationErrors.join("; ")}`,
+  );
+});
+
+test("TRUTH-02: rejects skip-pass, subset-pass, and unstamped receipts", () => {
+  const root = makeRepo();
+  writeJson(
+    root,
+    "evidence/conformance/skip-v2.receipt.json",
+    makeV2Receipt({
+      gate: "custom/skip-v2",
+      counts: {
+        total: 10,
+        executed: 9,
+        pass: 9,
+        fail: 0,
+        error: 0,
+        timeout: 0,
+        crash: 0,
+        skip: 1,
+        unrun: 0,
+        manual: 0,
+      },
+      selection: { kind: "full", expression: null, inventoryCount: 10 },
+    }),
+  );
+  writeJson(
+    root,
+    "evidence/conformance/subset-v2.receipt.json",
+    makeV2Receipt({
+      gate: "custom/subset-v2",
+      counts: {
+        total: 5,
+        executed: 5,
+        pass: 5,
+        fail: 0,
+        error: 0,
+        timeout: 0,
+        crash: 0,
+        skip: 0,
+        unrun: 0,
+        manual: 0,
+      },
+      selection: { kind: "subset", expression: "css-color", inventoryCount: 10 },
+    }),
+  );
+  const skipReftest = reftestDoc(2, 0, { skipped: 1 });
+  const skipTests = asObject(skipReftest, "skipReftest")["tests"];
+  if (Array.isArray(skipTests)) {
+    skipTests.push({ name: "skipped-0.html", status: "skip" });
+  }
+  writeJson(
+    root,
+    "evidence/reftests/css-color.json",
+    skipReftest,
+  );
+  writeJson(
+    root,
+    "evidence/reftests/css-unstamped.json",
+    reftestDoc(2, 0, { suite: "css-unstamped" }),
+  );
+  writeJson(
+    root,
+    "evidence/moonshot05/skip-pass-m05.json",
+    m05Receipt("custom/skip-pass-m05", "pass", TIP_A, {
+      counts: { passed: 9, failed: 0, errors: 0, skipped: 1, total: 10 },
+    }),
+  );
+
+  const dashboard = loadAndBuild(root, TIP_A);
+  assert.equal(gateById(dashboard, "custom/skip-v2").status, "inconclusive");
+  assert.equal(gateById(dashboard, "custom/subset-v2").status, "inconclusive");
+  assert.equal(gateById(dashboard, "reftest/css-color").status, "inconclusive");
+  const unstamped = gateById(dashboard, "reftest/css-unstamped");
+  assert.equal(unstamped.status, "stale");
+  assert.equal(unstamped.tipMatch, "missing");
+  assert.ok(
+    dashboard.parseErrors.some((msg) => msg.includes("skip-pass-m05.json")),
+    "moonshot05 pass receipt with skipped > 0 must be rejected",
+  );
+});
+
+test("TRUTH-02: picks newest by time (never pass count) and distinguishes unrun, stale, inconclusive", () => {
+  const root = makeRepo();
+  writeJson(
+    root,
+    "evidence/conformance/older-higher-pass.receipt.json",
+    makeV2Receipt({
+      gate: "custom/newest-wins",
+      startedAt: "2026-12-20T00:00:00Z",
+      endedAt: "2026-12-20T00:01:00Z",
+      counts: {
+        total: 10,
+        executed: 10,
+        pass: 10,
+        fail: 0,
+        error: 0,
+        timeout: 0,
+        crash: 0,
+        skip: 0,
+        unrun: 0,
+        manual: 0,
+      },
+      selection: { kind: "full", expression: null, inventoryCount: 10 },
+    }),
+  );
+  writeJson(
+    root,
+    "evidence/conformance/newer-lower-pass.receipt.json",
+    makeV2Receipt({
+      gate: "custom/newest-wins",
+      startedAt: "2026-12-21T00:00:00Z",
+      endedAt: "2026-12-21T00:01:00Z",
+      counts: {
+        total: 10,
+        executed: 10,
+        pass: 6,
+        fail: 4,
+        error: 0,
+        timeout: 0,
+        crash: 0,
+        skip: 0,
+        unrun: 0,
+        manual: 0,
+      },
+      selection: { kind: "full", expression: null, inventoryCount: 10 },
+    }),
+  );
+  writeJson(
+    root,
+    "evidence/conformance/unrun.receipt.json",
+    makeV2Receipt({
+      gate: "custom/unrun",
+      counts: {
+        total: 10,
+        executed: 0,
+        pass: 0,
+        fail: 0,
+        error: 0,
+        timeout: 0,
+        crash: 0,
+        skip: 0,
+        unrun: 10,
+        manual: 0,
+      },
+      selection: { kind: "full", expression: null, inventoryCount: 10 },
+    }),
+  );
+  writeJson(
+    root,
+    "evidence/conformance/stale-sha.receipt.json",
+    makeV2Receipt({
+      gate: "custom/stale",
+      engineSha: TIP_B,
+    }),
+  );
+  writeJson(
+    root,
+    "evidence/conformance/bad-aa.receipt.json",
+    makeV2Receipt({
+      gate: "custom/bad-aa",
+      aa: { ciLow: 0.96, ciHigh: 1.04 },
+    }),
+  );
+  writeJson(
+    root,
+    "evidence/conformance/frame-no-neg-control.receipt.json",
+    makeV2Receipt({
+      gate: "perf/frame-pacing",
+    }),
+  );
+  writeJson(
+    root,
+    "evidence/conformance/mem-no-neg-control.receipt.json",
+    makeV2Receipt({
+      gate: "perf/memory-energy",
+    }),
+  );
+  writeJson(
+    root,
+    "evidence/moonshot05/receipts/conformance-test262-full-tier1-baseline-jit.json",
+    asObject(
+      parseJsonValue(
+        readFileSync(
+          resolve(repoRoot, "evidence/moonshot05/receipts/conformance-test262-full-tier1-baseline-jit.json"),
+          "utf8",
+        ),
+        "tier1-receipt",
+      ),
+      "tier1-receipt",
+    ),
+  );
+
+  const dashboard = loadAndBuild(root, TIP_A);
+  assert.equal(gateById(dashboard, "custom/newest-wins").status, "fail");
+  assert.equal(gateById(dashboard, "custom/unrun").status, "unrun");
+  assert.equal(gateById(dashboard, "custom/stale").status, "stale");
+  assert.equal(gateById(dashboard, "custom/bad-aa").status, "inconclusive");
+  assert.equal(gateById(dashboard, "perf/frame-pacing").status, "unmeasured");
+  assert.equal(gateById(dashboard, "perf/memory-energy").status, "unmeasured");
+  assert.equal(gateById(dashboard, "test262/full/tier1-baseline-jit").status, "unrun");
+  assert.ok(dashboard.summary.gateCounts.unrun >= 2);
+  assert.ok(dashboard.summary.gateCounts.stale >= 1);
+  assert.ok(dashboard.summary.gateCounts.inconclusive >= 1);
+});
+
+test("TRUTH-02: ancestor commit with no changes in declared input paths stays pass", () => {
+  const root = makeRepo();
+  writeText(root, "crates/ae-demo/src/lib.rs", "pub fn demo() {}\n");
+  writeText(root, "docs/unrelated.md", "hello\n");
+  assert.equal(spawnSync("git", ["init"], { cwd: root, encoding: "utf8" }).status, 0);
+  assert.equal(spawnSync("git", ["-C", root, "config", "user.name", "robzilla1738"], { encoding: "utf8" }).status, 0);
+  assert.equal(spawnSync("git", ["-C", root, "config", "user.email", "135086771+robzilla1738@users.noreply.github.com"], { encoding: "utf8" }).status, 0);
+  assert.equal(spawnSync("git", ["-C", root, "add", "."], { encoding: "utf8" }).status, 0);
+  assert.equal(spawnSync("git", ["-C", root, "commit", "-m", "base"], { encoding: "utf8" }).status, 0);
+  const baseSha = spawnSync("git", ["-C", root, "rev-parse", "HEAD"], { encoding: "utf8" }).stdout.trim();
+
+  writeText(root, "docs/unrelated.md", "world\n");
+  assert.equal(spawnSync("git", ["-C", root, "add", "."], { encoding: "utf8" }).status, 0);
+  assert.equal(spawnSync("git", ["-C", root, "commit", "-m", "unrelated"], { encoding: "utf8" }).status, 0);
+  const tipAfterUnrelated = spawnSync("git", ["-C", root, "rev-parse", "HEAD"], { encoding: "utf8" }).stdout.trim();
+
+  writeJson(
+    root,
+    "evidence/conformance/parser.receipt.json",
+    makeV2Receipt({ gate: "spec/parser-suites", engineSha: baseSha }),
+  );
+  const cleanDash = loadAndBuild(root, tipAfterUnrelated);
+  const cleanGate = gateById(cleanDash, "spec/parser-suites");
+  assert.equal(cleanGate.status, "pass");
+  assert.equal(cleanGate.tipMatch, "ancestor-clean");
+
+  writeText(root, "crates/ae-html/src/lib.rs", "// changed parser input\n");
+  assert.equal(spawnSync("git", ["-C", root, "add", "."], { encoding: "utf8" }).status, 0);
+  assert.equal(spawnSync("git", ["-C", root, "commit", "-m", "touch parser"], { encoding: "utf8" }).status, 0);
+  const tipAfterInput = spawnSync("git", ["-C", root, "rev-parse", "HEAD"], { encoding: "utf8" }).stdout.trim();
+
+  const dirtyDash = loadAndBuild(root, tipAfterInput);
+  const dirtyGate = gateById(dirtyDash, "spec/parser-suites");
+  assert.equal(dirtyGate.status, "stale");
+  assert.equal(dirtyGate.tipMatch, "mismatch");
+});
+
+test("TRUTH-02: defines one gate for every SPEC section 1 row and updates STATUS template wording", () => {
+  const root = makeRepo();
+  const dashboard = loadAndBuild(root, TIP_A);
+  const specRows = dashboard.gates
+    .filter((gate) => gate.specRow !== null)
+    .map((gate) => gate.specRow);
+  assert.equal(specRows.length, 17, `expected 17 SPEC §1 rows, got ${specRows.length}: ${specRows.join(", ")}`);
+  for (const label of [
+    "WPT overall",
+    "WPT per directory",
+    "Interop & Baseline",
+    "Test262",
+    "Spec parser suites",
+    "Speedometer 3.x",
+    "JetStream 3",
+    "MotionMark 1.3",
+    "WebGPU & Wasm bench",
+    "Frame pacing",
+    "Input & startup latency",
+    "Page load",
+    "Memory & energy",
+    "Security",
+    "Accessibility",
+    "Extensions",
+    "Agent-native loop",
+  ]) {
+    assert.ok(specRows.includes(label), `missing SPEC §1 row '${label}'`);
+  }
+  assert.match(templateSource, /unrun/iu);
+  assert.match(templateSource, /skip/iu);
+  assert.match(templateSource, /merge/iu);
+  const status = renderStatus(dashboard, templateSource);
+  assert.ok(status.includes("SPEC.md §1") || status.includes("North-Star"));
 });

@@ -29,7 +29,7 @@ import {
   type TipSummary,
   type VerificationState,
 } from "./model.ts";
-import { isBaselineEvidencePath } from "./receipts.ts";
+import { isAncestorCleanForPaths } from "./receipts.ts";
 
 export interface BuildOptions {
   loaded: LoadedInputs;
@@ -44,6 +44,9 @@ interface StaticGate {
   category: GateCategory;
   required: boolean;
   aggregateIds: string[];
+  specRow: string | null;
+  inputPaths: string[];
+  hasNegativeControl: boolean;
 }
 
 const TEST262_FULL_TIERS = [
@@ -53,6 +56,15 @@ const TEST262_FULL_TIERS = [
   "tier3-peak-optimizing-compiler",
 ];
 
+const JS_CORE_INPUTS = [
+  "crates/ae-js-syntax",
+  "crates/ae-js-bytecode",
+  "crates/ae-js-vm",
+  "crates/ae-gc",
+  "crates/ae-regex",
+  "crates/ae-testing",
+];
+
 const STATIC_GATES: StaticGate[] = [
   {
     id: "ci/macos-arm64",
@@ -60,6 +72,9 @@ const STATIC_GATES: StaticGate[] = [
     category: "ci",
     required: true,
     aggregateIds: [],
+    specRow: null,
+    inputPaths: ["crates", "xtask", "Cargo.toml", "Cargo.lock"],
+    hasNegativeControl: true,
   },
   {
     id: "ci/linux-x86_64",
@@ -67,6 +82,9 @@ const STATIC_GATES: StaticGate[] = [
     category: "ci",
     required: true,
     aggregateIds: [],
+    specRow: null,
+    inputPaths: ["crates", "xtask", "Cargo.toml", "Cargo.lock"],
+    hasNegativeControl: true,
   },
   {
     id: "ci/linux-arm64",
@@ -74,6 +92,9 @@ const STATIC_GATES: StaticGate[] = [
     category: "ci",
     required: true,
     aggregateIds: [],
+    specRow: null,
+    inputPaths: ["crates", "xtask", "Cargo.toml", "Cargo.lock"],
+    hasNegativeControl: true,
   },
   {
     id: "wpt/full-corpus",
@@ -81,6 +102,29 @@ const STATIC_GATES: StaticGate[] = [
     category: "conformance",
     required: true,
     aggregateIds: [],
+    specRow: "WPT overall",
+    inputPaths: ["crates", "tools/conformance", "tools/wptrunner-aux"],
+    hasNegativeControl: true,
+  },
+  {
+    id: "wpt/per-directory",
+    title: "WPT per-directory parity vs best shipping engine",
+    category: "conformance",
+    required: true,
+    aggregateIds: [],
+    specRow: "WPT per directory",
+    inputPaths: ["crates", "tools/conformance", "tools/wptrunner-aux"],
+    hasNegativeControl: true,
+  },
+  {
+    id: "interop/baseline",
+    title: "Interop focus areas and Baseline features (100%)",
+    category: "conformance",
+    required: true,
+    aggregateIds: [],
+    specRow: "Interop & Baseline",
+    inputPaths: ["crates", "tools/conformance"],
+    hasNegativeControl: true,
   },
   {
     id: "test262/full/tier0-interpreter",
@@ -88,6 +132,9 @@ const STATIC_GATES: StaticGate[] = [
     category: "conformance",
     required: true,
     aggregateIds: [],
+    specRow: null,
+    inputPaths: JS_CORE_INPUTS,
+    hasNegativeControl: true,
   },
   {
     id: "test262/full/tier1-baseline-jit",
@@ -95,6 +142,9 @@ const STATIC_GATES: StaticGate[] = [
     category: "conformance",
     required: true,
     aggregateIds: [],
+    specRow: null,
+    inputPaths: [...JS_CORE_INPUTS, "crates/ae-jit", "crates/ae-jit-masm"],
+    hasNegativeControl: true,
   },
   {
     id: "test262/full/tier2-fast-optimizing-jit",
@@ -102,6 +152,9 @@ const STATIC_GATES: StaticGate[] = [
     category: "conformance",
     required: true,
     aggregateIds: [],
+    specRow: null,
+    inputPaths: [...JS_CORE_INPUTS, "crates/ae-jit", "crates/ae-codegen"],
+    hasNegativeControl: true,
   },
   {
     id: "test262/full/tier3-peak-optimizing-compiler",
@@ -109,6 +162,9 @@ const STATIC_GATES: StaticGate[] = [
     category: "conformance",
     required: true,
     aggregateIds: [],
+    specRow: null,
+    inputPaths: [...JS_CORE_INPUTS, "crates/ae-jit", "crates/ae-codegen"],
+    hasNegativeControl: true,
   },
   {
     id: "test262/full/all-tiers",
@@ -116,6 +172,26 @@ const STATIC_GATES: StaticGate[] = [
     category: "conformance",
     required: true,
     aggregateIds: TEST262_FULL_TIERS.map((tier) => `test262/full/${tier}`),
+    specRow: "Test262",
+    inputPaths: [...JS_CORE_INPUTS, "crates/ae-jit", "crates/ae-jit-masm", "crates/ae-codegen"],
+    hasNegativeControl: true,
+  },
+  {
+    id: "spec/parser-suites",
+    title: "Spec parser suites (html5lib, URL, Encoding, MIME, Quirks, Wasm)",
+    category: "conformance",
+    required: true,
+    aggregateIds: [],
+    specRow: "Spec parser suites",
+    inputPaths: [
+      "crates/ae-html",
+      "crates/ae-url",
+      "crates/ae-encoding",
+      "crates/ae-net",
+      "crates/ae-wasm",
+      "crates/ae-specgen",
+    ],
+    hasNegativeControl: true,
   },
   {
     id: "perf/speedometer",
@@ -123,6 +199,9 @@ const STATIC_GATES: StaticGate[] = [
     category: "performance",
     required: true,
     aggregateIds: [],
+    specRow: "Speedometer 3.x",
+    inputPaths: ["crates", "tools/perf"],
+    hasNegativeControl: true,
   },
   {
     id: "perf/jetstream",
@@ -130,6 +209,9 @@ const STATIC_GATES: StaticGate[] = [
     category: "performance",
     required: true,
     aggregateIds: [],
+    specRow: "JetStream 3",
+    inputPaths: [...JS_CORE_INPUTS, "crates/ae-jit", "crates/ae-codegen", "tools/perf"],
+    hasNegativeControl: true,
   },
   {
     id: "perf/motionmark",
@@ -137,20 +219,61 @@ const STATIC_GATES: StaticGate[] = [
     category: "performance",
     required: true,
     aggregateIds: [],
+    specRow: "MotionMark 1.3",
+    inputPaths: ["crates/ae-paint", "crates/ae-raster", "crates/ae-compositor", "crates/ae-gpu", "tools/perf"],
+    hasNegativeControl: true,
   },
   {
-    id: "corpus/sites-10000",
-    title: "10,000-site corpus",
-    category: "corpus",
+    id: "perf/webgpu-wasm",
+    title: "WebGPU compute/render & Wasm GC/SIMD benchmarks",
+    category: "performance",
     required: true,
     aggregateIds: [],
+    specRow: "WebGPU & Wasm bench",
+    inputPaths: ["crates/ae-webgpu", "crates/ae-gpu", "crates/ae-shader", "crates/ae-wasm", "tools/perf"],
+    hasNegativeControl: true,
   },
   {
-    id: "journeys/apps-300",
-    title: "300-app journeys",
-    category: "corpus",
+    id: "perf/frame-pacing",
+    title: "Frame pacing (zero dropped compositor frames at 120–240 Hz)",
+    category: "performance",
     required: true,
     aggregateIds: [],
+    specRow: "Frame pacing",
+    inputPaths: ["crates/ae-compositor", "crates/ae-raster", "crates/ae-gpu", "tools/perf"],
+    // Pending TRUTH-17 negative control (ROADMAP §9.1 / §9.3 #5).
+    hasNegativeControl: false,
+  },
+  {
+    id: "perf/input-startup",
+    title: "Input-to-photon latency, cold start < 150 ms, spare launch < 5 ms",
+    category: "performance",
+    required: true,
+    aggregateIds: [],
+    specRow: "Input & startup latency",
+    inputPaths: ["crates/ae-shell", "crates/ae-shell-headless", "crates/ae-kernel", "crates/ae-runtime", "tools/perf"],
+    hasNegativeControl: true,
+  },
+  {
+    id: "perf/page-load",
+    title: "Page load LCP, INP, and CLS vs best shipping engine",
+    category: "performance",
+    required: true,
+    aggregateIds: [],
+    specRow: "Page load",
+    inputPaths: ["crates", "tools/perf"],
+    hasNegativeControl: true,
+  },
+  {
+    id: "perf/memory-energy",
+    title: "Memory (<= 70% Chromium RSS) & energy (<= Safari on Apple Silicon)",
+    category: "performance",
+    required: true,
+    aggregateIds: [],
+    specRow: "Memory & energy",
+    inputPaths: ["crates", "tools/perf"],
+    // Pending TRUTH-16 and TRUTH-18 negative controls (ROADMAP §9.1 / §9.3 #5).
+    hasNegativeControl: false,
   },
   {
     id: "security/unsafe-ledger",
@@ -158,42 +281,99 @@ const STATIC_GATES: StaticGate[] = [
     category: "security",
     required: true,
     aggregateIds: [],
+    specRow: null,
+    inputPaths: ["crates", "security/unsafe-ledger.toml"],
+    hasNegativeControl: true,
+  },
+  {
+    id: "security/north-star",
+    title: "Security (ledger, zero C/C++ surface, fuzzing, proofs, red team)",
+    category: "security",
+    required: true,
+    aggregateIds: [],
+    specRow: "Security",
+    inputPaths: ["crates", "security", "fuzz", "proofs"],
+    hasNegativeControl: true,
+  },
+  {
+    id: "a11y/full",
+    title: "Accessibility WPT suites & platform AT coverage",
+    category: "conformance",
+    required: true,
+    aggregateIds: [],
+    specRow: "Accessibility",
+    inputPaths: ["crates/ae-a11y", "crates/ae-dom", "crates/ae-layout"],
+    hasNegativeControl: true,
+  },
+  {
+    id: "extensions/full",
+    title: "WPT WebExtensions & real-world extension compatibility",
+    category: "conformance",
+    required: true,
+    aggregateIds: [],
+    specRow: "Extensions",
+    inputPaths: ["crates/ae-extensions", "crates/ae-kernel", "crates/ae-net"],
+    hasNegativeControl: true,
+  },
+  {
+    id: "agent/loop",
+    title: "Agent-native loop (diff < 0.5 ms, quiescence, fork < 10 ms, replay)",
+    category: "performance",
+    required: true,
+    aggregateIds: [],
+    specRow: "Agent-native loop",
+    inputPaths: ["crates/ae-agent", "crates/ae-runtime", "crates/ae-kernel"],
+    hasNegativeControl: true,
+  },
+  {
+    id: "corpus/sites-10000",
+    title: "10,000-site corpus",
+    category: "corpus",
+    required: true,
+    aggregateIds: [],
+    specRow: null,
+    inputPaths: ["crates", "tools/compat"],
+    hasNegativeControl: true,
+  },
+  {
+    id: "journeys/apps-300",
+    title: "300-app journeys",
+    category: "corpus",
+    required: true,
+    aggregateIds: [],
+    specRow: null,
+    inputPaths: ["crates", "tools/compat"],
+    hasNegativeControl: true,
   },
 ];
 
-function isPreferredObservation(a: ReceiptObservation, b: ReceiptObservation, tipSha: string): boolean {
-  if (a.isMoonshotReceipt !== b.isMoonshotReceipt) return a.isMoonshotReceipt;
-  const aMatch = a.engineSha.length > 0 && a.engineSha === tipSha;
-  const bMatch = b.engineSha.length > 0 && b.engineSha === tipSha;
-  if (aMatch !== bMatch) return aMatch;
-  if (a.recordedAt.length > 0 || b.recordedAt.length > 0) {
-    if (a.recordedAt !== b.recordedAt) {
-      if (a.recordedAt.length === 0) return false;
-      if (b.recordedAt.length === 0) return true;
-      return a.recordedAt > b.recordedAt;
-    }
-  }
-  if (!a.isMoonshotReceipt && !b.isMoonshotReceipt) {
-    if (a.counts !== null && b.counts !== null) {
-      if (a.counts.passed !== b.counts.passed) return a.counts.passed > b.counts.passed;
-      if (a.counts.total !== b.counts.total) return a.counts.total > b.counts.total;
-    }
-    const aBase = isBaselineEvidencePath(a.path);
-    const bBase = isBaselineEvidencePath(b.path);
-    if (aBase !== bBase) return aBase;
-    const aVersion = lastNumericToken(a.path);
-    const bVersion = lastNumericToken(b.path);
-    if (aVersion !== bVersion) return aVersion > bVersion;
-  }
-  return a.path.localeCompare(b.path) < 0;
+function timestampMs(recordedAt: string): number {
+  if (recordedAt.length === 0) return Number.NEGATIVE_INFINITY;
+  const parsed = Date.parse(recordedAt);
+  return Number.isNaN(parsed) ? Number.NEGATIVE_INFINITY : parsed;
 }
 
-function lastNumericToken(path: string): number {
-  const name = path.split("/").pop() ?? path;
-  const matches = name.match(/\d+/gu);
-  if (matches === null || matches.length === 0) return 0;
-  const last = matches[matches.length - 1];
-  return last === undefined ? 0 : Number(last);
+function tipFreshnessRank(observation: ReceiptObservation, tipSha: string): number {
+  if (observation.engineSha.length === 0) return 0;
+  return observation.engineSha === tipSha ? 2 : 1;
+}
+
+function isPreferredObservation(a: ReceiptObservation, b: ReceiptObservation, tipSha: string): boolean {
+  // Per ROADMAP §9.2: prefer v2 schema, tip freshness, then newest timestamp.
+  // Never pick by pass count or denominator size.
+  if (a.isReceiptV2 !== b.isReceiptV2) return a.isReceiptV2;
+  const aFresh = tipFreshnessRank(a, tipSha);
+  const bFresh = tipFreshnessRank(b, tipSha);
+  if (aFresh !== bFresh) return aFresh > bFresh;
+  const aTime = timestampMs(a.recordedAt);
+  const bTime = timestampMs(b.recordedAt);
+  if (aTime !== bTime) return aTime > bTime;
+  if (a.recordedAt !== b.recordedAt) {
+    if (a.recordedAt.length === 0) return false;
+    if (b.recordedAt.length === 0) return true;
+    return a.recordedAt > b.recordedAt;
+  }
+  return a.path.localeCompare(b.path) < 0;
 }
 
 function choosePreferred(observations: ReceiptObservation[], tipSha: string): ReceiptObservation | null {
@@ -206,28 +386,103 @@ function choosePreferred(observations: ReceiptObservation[], tipSha: string): Re
   return best;
 }
 
-function tipMatchFor(observation: ReceiptObservation, tipSha: string): TipMatch {
+function tipMatchFor(
+  observation: ReceiptObservation,
+  tipSha: string,
+  repoRoot: string,
+  inputPaths: string[],
+  ancestorCache: Map<string, boolean>,
+): TipMatch {
   if (observation.engineSha.length === 0) return "missing";
-  return observation.engineSha === tipSha ? "match" : "mismatch";
+  if (observation.engineSha === tipSha) return "match";
+  if (repoRoot.length > 0 && inputPaths.length > 0) {
+    const key = `${observation.engineSha}:${inputPaths.join(",")}`;
+    let clean = ancestorCache.get(key);
+    if (clean === undefined) {
+      clean = isAncestorCleanForPaths(repoRoot, observation.engineSha, tipSha, inputPaths);
+      ancestorCache.set(key, clean);
+    }
+    if (clean) return "ancestor-clean";
+  }
+  return "mismatch";
 }
 
-function verificationFor(tipMatch: TipMatch): VerificationState {
-  if (tipMatch === "match") return "verified";
+function verificationFor(
+  tipMatch: TipMatch,
+  reconciliationErrors: string[],
+  stale: boolean,
+  hasNegativeControl: boolean,
+): VerificationState {
+  if (!hasNegativeControl) return "missing";
+  if (reconciliationErrors.length > 0) return "rejected";
+  if (stale) return "stale";
+  if (tipMatch === "match" || tipMatch === "ancestor-clean") return "verified";
   if (tipMatch === "mismatch") return "mismatched";
   return "missing";
+}
+
+function computeVerdict(
+  observation: ReceiptObservation,
+  tipMatch: TipMatch,
+  hasNegativeControl: boolean,
+): GateStatus {
+  if (!hasNegativeControl) return "unmeasured";
+  if (observation.reconciliationErrors.length > 0) return "fail";
+  if (observation.explicitUnrun && observation.counts !== null && observation.counts.passed === 0) {
+    return "unrun";
+  }
+  if (
+    observation.counts !== null &&
+    (observation.counts.total === 0 ||
+      observation.executed === 0 ||
+      observation.counts.unrun === observation.counts.total)
+  ) {
+    return "unrun";
+  }
+  if (observation.status === "fail") return "fail";
+  if (observation.explicitUnrun) return "inconclusive";
+  if (
+    observation.counts !== null &&
+    (observation.counts.skipped > 0 || observation.counts.unrun > 0 || observation.counts.manual > 0)
+  ) {
+    return "inconclusive";
+  }
+  if (
+    observation.selectionKind === "subset" ||
+    observation.aaInconclusive ||
+    observation.estimateInconclusive ||
+    observation.status === "inconclusive" ||
+    observation.status === "pending" ||
+    observation.status === "unmeasured"
+  ) {
+    return "inconclusive";
+  }
+  if (observation.stale || tipMatch === "missing" || tipMatch === "mismatch") return "stale";
+  return "pass";
 }
 
 function gateFromObservation(
   observation: ReceiptObservation,
   tipSha: string,
   existing: StaticGate | undefined,
+  repoRoot: string,
+  ancestorCache: Map<string, boolean>,
 ): GateResult {
-  const tipMatch = tipMatchFor(observation, tipSha);
+  const hasNegativeControl = existing?.hasNegativeControl ?? true;
+  const inputPaths = existing?.inputPaths ?? [];
+  const tipMatch = tipMatchFor(observation, tipSha, repoRoot, inputPaths, ancestorCache);
+  const verdict = computeVerdict(observation, tipMatch, hasNegativeControl);
+  const isStale =
+    observation.stale || tipMatch === "missing" || tipMatch === "mismatch";
+  const summary = !hasNegativeControl
+    ? "unmeasured (no negative control; pending TRUTH-16/17/18)"
+    : observation.summary;
   return {
     id: observation.gateId,
     title: existing?.title ?? observation.title,
     category: existing?.category ?? observation.category,
-    status: observation.status,
+    status: verdict,
+    specRow: existing?.specRow ?? null,
     required:
       existing?.required ??
       (observation.category === "ci" ||
@@ -235,7 +490,10 @@ function gateFromObservation(
         observation.category === "security" ||
         observation.category === "corpus"),
     tipMatch,
-    verification: verificationFor(tipMatch),
+    verification: verificationFor(tipMatch, observation.reconciliationErrors, observation.stale, hasNegativeControl),
+    stale: isStale,
+    hasNegativeControl,
+    reconciliationErrors: observation.reconciliationErrors,
     engineTipSha: tipSha,
     receiptEngineSha: observation.engineSha.length > 0 ? observation.engineSha : null,
     receiptPath: observation.path,
@@ -243,7 +501,7 @@ function gateFromObservation(
     recordedAt: observation.recordedAt.length > 0 ? observation.recordedAt : null,
     counts: observation.counts,
     numbers: observation.numbers,
-    summary: observation.summary,
+    summary,
     checks: observation.checks,
     subgateIds: [],
   };
@@ -255,9 +513,13 @@ function unmeasuredGate(definition: StaticGate, tipSha: string): GateResult {
     title: definition.title,
     category: definition.category,
     status: "unmeasured",
+    specRow: definition.specRow,
     required: definition.required,
     tipMatch: "unmeasured",
     verification: "missing",
+    stale: false,
+    hasNegativeControl: definition.hasNegativeControl,
+    reconciliationErrors: [],
     engineTipSha: tipSha,
     receiptEngineSha: null,
     receiptPath: null,
@@ -265,7 +527,9 @@ function unmeasuredGate(definition: StaticGate, tipSha: string): GateResult {
     recordedAt: null,
     counts: null,
     numbers: [],
-    summary: "not measured (no receipt)",
+    summary: definition.hasNegativeControl
+      ? "not measured (no receipt)"
+      : "unmeasured (no negative control; pending TRUTH-16/17/18)",
     checks: [],
     subgateIds: definition.aggregateIds,
   };
@@ -275,7 +539,18 @@ function aggregateStatus(subgates: GateResult[]): GateStatus {
   if (subgates.length === 0) return "unmeasured";
   if (subgates.every((gate) => gate.status === "unmeasured")) return "unmeasured";
   if (subgates.some((gate) => gate.status === "fail")) return "fail";
-  if (subgates.some((gate) => gate.status === "unmeasured" || gate.status === "pending")) return "pending";
+  if (subgates.some((gate) => gate.status === "unrun")) return "unrun";
+  if (
+    subgates.some(
+      (gate) =>
+        gate.status === "inconclusive" ||
+        gate.status === "unmeasured" ||
+        gate.status === "pending",
+    )
+  ) {
+    return "inconclusive";
+  }
+  if (subgates.some((gate) => gate.status === "stale")) return "stale";
   return "pass";
 }
 
@@ -286,6 +561,7 @@ function aggregateTipMatch(subgates: GateResult[]): TipMatch {
   if (subgates.some((gate) => gate.tipMatch === "missing" || gate.tipMatch === "unmeasured")) {
     return "missing";
   }
+  if (subgates.some((gate) => gate.tipMatch === "ancestor-clean")) return "ancestor-clean";
   return "match";
 }
 
@@ -295,6 +571,10 @@ function aggregateGate(definition: StaticGate, byId: Map<string, GateResult>, ti
     .filter((gate): gate is GateResult => gate !== undefined);
   const status = aggregateStatus(subgates);
   const tipMatch = aggregateTipMatch(subgates);
+  const stale = subgates.some((gate) => gate.stale);
+  const reconciliationErrors = subgates.flatMap((gate) =>
+    gate.reconciliationErrors.map((err) => `${gate.id}: ${err}`),
+  );
   const parts = subgates.map((gate) => `${gate.id.split("/").pop() ?? gate.id}=${gate.status}`);
   const receiptPaths = subgates
     .map((gate) => gate.receiptPath)
@@ -306,9 +586,13 @@ function aggregateGate(definition: StaticGate, byId: Map<string, GateResult>, ti
     title: definition.title,
     category: definition.category,
     status,
+    specRow: definition.specRow,
     required: definition.required,
     tipMatch,
-    verification: verificationFor(tipMatch),
+    verification: verificationFor(tipMatch, reconciliationErrors, stale, definition.hasNegativeControl),
+    stale,
+    hasNegativeControl: definition.hasNegativeControl,
+    reconciliationErrors,
     engineTipSha: tipSha,
     receiptEngineSha: firstReceipt?.receiptEngineSha ?? null,
     receiptPath: receiptPaths.length > 0 ? receiptPaths.join(",") : null,
@@ -316,7 +600,7 @@ function aggregateGate(definition: StaticGate, byId: Map<string, GateResult>, ti
     recordedAt: firstReceipt?.recordedAt ?? null,
     counts: null,
     numbers: [],
-    summary: `${subgates.filter((gate) => gate.status !== "unmeasured").length}/${definition.aggregateIds.length} tiers have receipts: ${parts.join(", ")}`,
+    summary: `${subgates.filter((gate) => gate.status !== "unmeasured" && gate.status !== "unrun").length}/${definition.aggregateIds.length} tiers executed: ${parts.join(", ")}`,
     checks: [],
     subgateIds: definition.aggregateIds,
   };
@@ -326,6 +610,8 @@ function unsafeLedgerGate(
   observations: ReceiptObservation[],
   tipSha: string,
   definition: StaticGate,
+  repoRoot: string,
+  ancestorCache: Map<string, boolean>,
 ): GateResult {
   const candidates: Array<{ observation: ReceiptObservation; point: DataPoint }> = [];
   for (const observation of observations) {
@@ -338,16 +624,22 @@ function unsafeLedgerGate(
   for (const candidate of candidates.slice(1)) {
     if (isPreferredObservation(candidate.observation, best.observation, tipSha)) best = candidate;
   }
-  const status: GateStatus = best.point.value === 0 ? "pass" : "fail";
-  const tipMatch = tipMatchFor(best.observation, tipSha);
+  const tipMatch = tipMatchFor(best.observation, tipSha, repoRoot, definition.inputPaths, ancestorCache);
+  const rawFail = best.point.value !== 0;
+  const stale = best.observation.stale || tipMatch === "missing" || tipMatch === "mismatch";
+  const status: GateStatus = rawFail ? "fail" : stale ? "stale" : "pass";
   return {
     id: definition.id,
     title: definition.title,
     category: definition.category,
     status,
+    specRow: definition.specRow,
     required: definition.required,
     tipMatch,
-    verification: verificationFor(tipMatch),
+    verification: verificationFor(tipMatch, [], best.observation.stale, definition.hasNegativeControl),
+    stale,
+    hasNegativeControl: definition.hasNegativeControl,
+    reconciliationErrors: [],
     engineTipSha: tipSha,
     receiptEngineSha: best.observation.engineSha.length > 0 ? best.observation.engineSha : null,
     receiptPath: best.observation.path,
@@ -923,6 +1215,8 @@ function summarizeReceipts(observations: ReceiptObservation[]): ReceiptSummary[]
     engineSha: observation.engineSha,
     recordedAt: observation.recordedAt,
     status: observation.status,
+    stale: observation.stale,
+    reconciliationErrorCount: observation.reconciliationErrors.length,
     baselinePath: observation.baselinePath,
   }));
 }
@@ -986,6 +1280,8 @@ export function buildScoreboard(options: BuildOptions): ScoreboardDashboard {
     STATIC_GATES.filter((definition) => definition.aggregateIds.length > 0).map((definition) => definition.id),
   );
 
+  const repoRoot = loaded.repoRoot ?? "";
+  const ancestorCache = new Map<string, boolean>();
   for (const gateId of gateIds) {
     const observations = byGate.get(gateId) ?? [];
     const selected = choosePreferred(observations, tipSha);
@@ -993,7 +1289,7 @@ export function buildScoreboard(options: BuildOptions): ScoreboardDashboard {
     if (selected === null) {
       if (definition !== undefined) {
         if (definition.id === "security/unsafe-ledger") {
-          gateById.set(gateId, unsafeLedgerGate(loaded.observations, tipSha, definition));
+          gateById.set(gateId, unsafeLedgerGate(loaded.observations, tipSha, definition, repoRoot, ancestorCache));
         } else {
           gateById.set(gateId, unmeasuredGate(definition, tipSha));
         }
@@ -1001,7 +1297,7 @@ export function buildScoreboard(options: BuildOptions): ScoreboardDashboard {
       continue;
     }
     if (definition !== undefined && definition.id === "security/unsafe-ledger" && !selected.isMoonshotReceipt) {
-      const derived = unsafeLedgerGate(observations, tipSha, definition);
+      const derived = unsafeLedgerGate(observations, tipSha, definition, repoRoot, ancestorCache);
       gateById.set(gateId, derived);
       const obs = choosePreferred(
         observations.filter((item) => item.numbers.some((point) => point.id.endsWith(".unsafe_violations"))),
@@ -1010,8 +1306,8 @@ export function buildScoreboard(options: BuildOptions): ScoreboardDashboard {
       if (obs !== null) selectedByGate.set(gateId, obs);
       continue;
     }
-    if (definition !== undefined && aggregateIds.has(definition.id) && selected.isMoonshotReceipt) {
-      const result = gateFromObservation(selected, tipSha, definition);
+    if (definition !== undefined && aggregateIds.has(definition.id) && selected.isReceiptV2) {
+      const result = gateFromObservation(selected, tipSha, definition, repoRoot, ancestorCache);
       result.subgateIds = definition.aggregateIds;
       gateById.set(gateId, result);
       selectedByGate.set(gateId, selected);
@@ -1021,7 +1317,7 @@ export function buildScoreboard(options: BuildOptions): ScoreboardDashboard {
       gateById.set(gateId, aggregateGate(definition, gateById, tipSha));
       continue;
     }
-    gateById.set(gateId, gateFromObservation(selected, tipSha, definition));
+    gateById.set(gateId, gateFromObservation(selected, tipSha, definition, repoRoot, ancestorCache));
     selectedByGate.set(gateId, selected);
   }
   for (const definition of STATIC_GATES) {
@@ -1057,11 +1353,26 @@ export function buildScoreboard(options: BuildOptions): ScoreboardDashboard {
 
   const failureQueue = rankFailures(selectedByGate);
   const metrics = buildMetrics(gates);
-  const gateCounts: GateCounts = { pass: 0, fail: 0, pending: 0, unmeasured: 0 };
-  const tipSummary: TipSummary = { match: 0, mismatch: 0, missing: 0, unmeasured: 0 };
+  const gateCounts: GateCounts = {
+    pass: 0,
+    fail: 0,
+    unrun: 0,
+    stale: 0,
+    inconclusive: 0,
+    unmeasured: 0,
+    pending: 0,
+  };
+  const tipSummary: TipSummary = {
+    match: 0,
+    ancestorClean: 0,
+    mismatch: 0,
+    missing: 0,
+    unmeasured: 0,
+  };
   for (const gate of gates) {
     gateCounts[gate.status]++;
-    tipSummary[gate.tipMatch]++;
+    if (gate.tipMatch === "ancestor-clean") tipSummary.ancestorClean++;
+    else tipSummary[gate.tipMatch]++;
   }
   const summary: ScoreboardSummary = {
     gateCounts,
@@ -1074,7 +1385,7 @@ export function buildScoreboard(options: BuildOptions): ScoreboardDashboard {
   return {
     schema: SCOREBOARD_SCHEMA,
     generator: "aux-engine/tools/scoreboard",
-    generatorVersion: 1,
+    generatorVersion: 2,
     engineTipSha: tipSha,
     engineTipSource: tipSource,
     baselineRef,

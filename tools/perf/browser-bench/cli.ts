@@ -112,6 +112,10 @@ function parseArgs(argv: string[]): CliOptions {
   if (!Number.isInteger(runs) || runs < 1) {
     throw new Error(`invalid --runs '${String(runs)}'`);
   }
+  const mode = parseRunMode(get("--mode") ?? "aa");
+  if (mode === "aa" && runs < 2) {
+    throw new Error("--mode aa requires --runs >= 2 to estimate a 95% confidence interval");
+  }
   const timeoutRaw = get("--timeout-ms");
   const timeoutMs = timeoutRaw ? Number(timeoutRaw) : null;
   if (timeoutMs !== null && (!Number.isInteger(timeoutMs) || timeoutMs < 1_000)) {
@@ -125,7 +129,7 @@ function parseArgs(argv: string[]): CliOptions {
   const chromeFlagsRaw = get("--chrome-flag");
   return {
     suite: parseSuiteChoice(get("--suite") ?? "all"),
-    mode: parseRunMode(get("--mode") ?? "aa"),
+    mode,
     corporaRoot: resolve(get("--corpora-root") ?? defaultCorpora),
     runs,
     auxBin: get("--aux-bin") ? resolve(get("--aux-bin") ?? "") : null,
@@ -248,6 +252,7 @@ async function runSuite(
         throw new Error(`--aux-bin missing or not found: ${String(opts.auxBin)}`);
       }
       auxResult = await runAuxSuite(opts.auxBin, pin, url, timeoutMs);
+      if (!auxResult.ok) ok = false;
     }
   } finally {
     await server.close();

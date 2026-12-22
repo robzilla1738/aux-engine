@@ -1,11 +1,20 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 
+import {
+  asArray,
+  asBoolean,
+  asNumber,
+  asObject,
+  asString,
+  parseJsonValue,
+  requiredField,
+} from "../../compat/json-schema.ts";
 import { buildSuiteUrl, formatAuxResult, pollExpressionFor } from "./driver.ts";
 import { startStaticServer } from "./server.ts";
 import { checkAaBand, computeSuiteStats, computeTreeDigest, parseBenchPins } from "./stats.ts";
@@ -66,6 +75,7 @@ test("checkAaBand passes tight A/A pairs and rejects drifted or noisy runs (nega
   const noisy = checkAaBand([108, 92, 109, 91], [100, 100, 100, 100], 0.02);
   assert.equal(noisy.pass, false, noisy.reason);
 
+  assert.throws(() => checkAaBand([100], [100], 0.02), /at least 2 pairs/);
   assert.throws(() => checkAaBand([0], [100], 0.02), /non-positive/);
   assert.throws(() => checkAaBand([Number.NaN], [100], 0.02), /non-finite/);
   assert.throws(() => checkAaBand([100], [100, 100], 0.02), /mismatched/);
@@ -250,6 +260,97 @@ test("provision-corpora verifies [bench.*] tree digest and rejects tampering", (
       { cwd: root, encoding: "utf8" },
     );
     assert.equal(badRun.status, 1, "tampered bench checkout must fail digest check");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("cli propagates Aux failure to suite.ok, receipt counts, and exit code, and rejects aa --runs 1", () => {
+  const root = mkdtempSync(join(tmpdir(), "aux-bench-cli-"));
+  const repoDir = join(root, "repo");
+  const corpora = join(root, "corpora");
+  const benchDir = join(corpora, "benches", "speedometer");
+  const fakeAux = join(root, "fake-aux.sh");
+  const outPath = join(root, "aux-fail.json");
+  const receiptPath = join(root, "aux-fail.receipt.json");
+  mkdirSync(repoDir, { recursive: true });
+  mkdirSync(benchDir, { recursive: true });
+  try {
+    const gitEnv = {
+      ...process.env,
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_CONFIG_NOSYSTEM: "1",
+    };
+    const gitIn = (cwd: string, ...args: string[]) =>
+      execFileSync("git", args, { cwd, env: gitEnv, encoding: "utf8" }).trim();
+
+    gitIn(benchDir, "init", "-q");
+    writeFileSync(join(benchDir, "index.html"), "<!doctype html><title>sp</title>");
+    gitIn(benchDir, "add", "index.html");
+    gitIn(benchDir, "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", "commit", "-qm", "init");
+    const rev = gitIn(benchDir, "rev-parse", "HEAD");
+    const digest = computeTreeDigest(benchDir);
+
+    gitIn(repoDir, "init", "-q");
+    writeFileSync(
+      join(repoDir, "corpus-pins.toml"),
+      `[bench.speedometer]\nsuite = "Speedometer 3.1"\nurl = "file:///unused"\nrevision = "${rev}"\ndigest = "${digest}"\nentry = "index.html"\n`,
+    );
+    gitIn(repoDir, "add", "corpus-pins.toml");
+    gitIn(repoDir, "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", "commit", "-qm", "init");
+
+    writeFileSync(fakeAux, "#!/bin/sh\necho 'simulated aux error' >&2\nexit 1\n");
+    chmodSync(fakeAux, 0o755);
+
+    const cliScript = resolve("tools/perf/browser-bench/cli.ts");
+    const aaOne = spawnSync(
+      "node",
+      [cliScript, "--suite", "speedometer", "--mode", "aa", "--runs", "1", "--out", outPath],
+      { cwd: repoDir, encoding: "utf8" },
+    );
+    assert.notEqual(aaOne.status, 0);
+    assert.match(aaOne.stderr, /--runs >= 2/);
+
+    // Keep corpora and output outside repoDir so receipt provenance sees a clean tree.
+    const failRun = spawnSync(
+      "node",
+      [
+        cliScript,
+        "--suite",
+        "speedometer",
+        "--mode",
+        "aux",
+        "--corpora-root",
+        corpora,
+        "--aux-bin",
+        fakeAux,
+        "--out",
+        outPath,
+        "--emit-receipt",
+      ],
+      { cwd: repoDir, encoding: "utf8" },
+    );
+    assert.equal(failRun.status, 1, `expected exit 1, got ${String(failRun.status)}: ${failRun.stderr}`);
+
+    const report = asObject(parseJsonValue(readFileSync(outPath, "utf8"), "aux-fail.json"), "report");
+    assert.equal(asBoolean(requiredField(report, "ok", "report"), "report.ok"), false);
+    const suites = asArray(requiredField(report, "suites", "report"), "report.suites");
+    assert.equal(suites.length, 1);
+    const suite = asObject(suites[0], "report.suites[0]");
+    assert.equal(asBoolean(requiredField(suite, "ok", "suite"), "suite.ok"), false);
+    const aux = asObject(requiredField(suite, "aux", "suite"), "suite.aux");
+    assert.equal(asBoolean(requiredField(aux, "ok", "aux"), "aux.ok"), false);
+    assert.equal(asString(requiredField(aux, "firstError", "aux"), "aux.firstError"), "simulated aux error");
+
+    const receipt = asObject(
+      parseJsonValue(readFileSync(receiptPath, "utf8"), "aux-fail.receipt.json"),
+      "receipt",
+    );
+    const counts = asObject(requiredField(receipt, "counts", "receipt"), "receipt.counts");
+    assert.equal(asNumber(requiredField(counts, "total", "counts"), "counts.total"), 1);
+    assert.equal(asNumber(requiredField(counts, "executed", "counts"), "counts.executed"), 1);
+    assert.equal(asNumber(requiredField(counts, "pass", "counts"), "counts.pass"), 0);
+    assert.equal(asNumber(requiredField(counts, "fail", "counts"), "counts.fail"), 1);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

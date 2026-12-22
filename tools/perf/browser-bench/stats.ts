@@ -163,12 +163,8 @@ function tCritical95(df: number): number {
 /**
  * Checks an A/A run against a symmetric multiplicative band `[1 - tolerance, 1 + tolerance]`.
  *
- * Uses the paired log-ratio geometric mean and two-sided 95% t-interval when
- * `samplesA.length >= 2`. For a single A/A pair (`n === 1`), no interval can be
- * estimated, so the raw ratio itself is checked and the interval stays `[ratio, ratio]`
- * only if the caller explicitly accepts `n === 1`? Better: report `reason` explicitly
- * and mark single-pair runs as requiring `n >= 2` unless exact spread is inside tolerance
- * with explicit `singlePair` note.
+ * Uses the paired log-ratio geometric mean and two-sided 95% t-interval; requires
+ * at least 2 pairs so the confidence interval is always estimated.
  */
 export function checkAaBand(
   samplesA: number[],
@@ -184,24 +180,12 @@ export function checkAaBand(
     throw new Error(`mismatched A/A pair counts: ${samplesA.length} vs ${samplesB.length}`);
   }
   const n = samplesA.length;
+  if (n < 2) {
+    throw new Error("A/A confidence interval requires at least 2 pairs");
+  }
   const logRatios = samplesA.map((a, i) => Math.log(a / samplesB[i]));
   const meanLog = logRatios.reduce((acc, v) => acc + v, 0) / n;
   const ratio = Math.exp(meanLog);
-  if (n === 1) {
-    const lowBound = 1 - tolerance;
-    const highBound = 1 + tolerance;
-    const inBand = ratio >= lowBound && ratio <= highBound;
-    return {
-      pass: inBand,
-      ratio,
-      ciLow: ratio,
-      ciHigh: ratio,
-      tolerance,
-      reason: inBand
-        ? `single pair ratio ${ratio.toFixed(4)} within [${lowBound.toFixed(3)}, ${highBound.toFixed(3)}] (interval unestimated for n=1)`
-        : `single pair ratio ${ratio.toFixed(4)} outside [${lowBound.toFixed(3)}, ${highBound.toFixed(3)}]`,
-    };
-  }
   const variance = logRatios.reduce((acc, v) => acc + (v - meanLog) ** 2, 0) / (n - 1);
   const se = Math.sqrt(variance / n);
   const margin = tCritical95(n - 1) * se;

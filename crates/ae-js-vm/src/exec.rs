@@ -176,6 +176,8 @@ pub struct Realm {
     web_storage_host: Option<Box<dyn WebStorageHost>>,
     /// The embedder transport behind `fetch()` (WHATWG Fetch §5.6).
     fetch_host: Option<Box<dyn FetchHost>>,
+    /// In-flight asynchronous `fetch()` / `XMLHttpRequest` operations (no GC refs).
+    pending_fetches: fetch_api::PendingFetches,
     /// The embedder sink for `console` records. `None` drops them: the
     /// namespace object exists in every realm, but nothing captures output
     /// until [`Realm::install_console`] attaches a host.
@@ -500,6 +502,7 @@ impl Realm {
             buffer_registry,
             web_storage_host: None,
             fetch_host: None,
+            pending_fetches: fetch_api::PendingFetches::default(),
             console_host: None,
             dom_host: None,
             module_loader: None,
@@ -640,6 +643,54 @@ impl Realm {
     /// Installs the embedder transport backing `window.fetch(...)` (WHATWG Fetch §5.6).
     pub fn install_fetch_host(&mut self, host: Box<dyn FetchHost>) {
         self.fetch_host = Some(host);
+    }
+
+    /// Whether any asynchronous `fetch()` or `XMLHttpRequest` is still in flight.
+    #[must_use]
+    pub fn has_pending_fetches(&self) -> bool {
+        !self.pending_fetches.is_empty()
+            || self.fetch_host.as_ref().is_some_and(|h| h.has_pending())
+    }
+
+    /// Blocks up to `timeout` until the async `FetchHost` has events ready.
+    ///
+    /// Returns immediately with `false` when no async host is installed or no
+    /// requests are pending.
+    pub fn wait_for_networking(&mut self, timeout: std::time::Duration) -> bool {
+        if !self.has_pending_fetches() {
+            return false;
+        }
+        self.fetch_host
+            .as_mut()
+            .is_some_and(|h| h.wait_for_events(timeout))
+    }
+
+    /// Drains ready asynchronous network events into the realm and runs the
+    /// microtask checkpoint when at least one event was delivered.
+    ///
+    /// # Errors
+    /// Returns [`VmError`] if the interpreter or heap fails while dispatching.
+    pub fn poll_networking(&mut self) -> Result<usize, VmError> {
+        if !self.has_pending_fetches() {
+            return Ok(0);
+        }
+        let Some(mut host) = self.fetch_host.take() else {
+            return Ok(0);
+        };
+        let events = host.poll();
+        self.fetch_host = Some(host);
+        if events.is_empty() {
+            return Ok(0);
+        }
+        self.with_interp(|vm| {
+            let count = vm
+                .dispatch_fetch_events(events)
+                .map_err(|fail| vm.fail_to_vm(fail))?;
+            if count > 0 {
+                let _ = vm.drain_microtasks();
+            }
+            Ok(count)
+        })
     }
 
     /// Installs a global `document` and the DOM wrapper prototypes for `host`.
@@ -1249,6 +1300,7 @@ impl Realm {
         let buffer_registry = self.buffer_registry;
         let mut web_storage_host = self.web_storage_host.take();
         let mut fetch_host = self.fetch_host.take();
+        let mut pending_fetches = std::mem::take(&mut self.pending_fetches);
         let mut console_host = self.console_host.take();
         let mut dom_host = self.dom_host.take();
         let mut module_loader = self.module_loader.take();
@@ -1293,6 +1345,7 @@ impl Realm {
             )?;
             vm.web_storage_host = web_storage_host.take();
             vm.fetch_host = fetch_host.take();
+            vm.pending_fetches = std::mem::take(&mut pending_fetches);
             vm.console_host = console_host.take();
             vm.dom_host = dom_host.take();
             vm.module_loader = module_loader.take();
@@ -1445,6 +1498,7 @@ impl Realm {
                 vm.prng,
                 vm.web_storage_host.take(),
                 vm.fetch_host.take(),
+                std::mem::take(&mut vm.pending_fetches),
                 vm.console_host.take(),
                 vm.dom_host.take(),
                 vm.module_loader.take(),
@@ -1471,6 +1525,7 @@ impl Realm {
                 prng,
                 host,
                 fetch,
+                pending_fetches_out,
                 console,
                 dom,
                 loader,
@@ -1493,6 +1548,7 @@ impl Realm {
                 self.prng = prng;
                 self.web_storage_host = host.or(web_storage_host);
                 self.fetch_host = fetch.or(fetch_host);
+                self.pending_fetches = pending_fetches_out;
                 self.console_host = console.or(console_host);
                 self.dom_host = dom.or(dom_host);
                 self.module_loader = loader.or(module_loader);
@@ -1514,6 +1570,7 @@ impl Realm {
             Err(error) => {
                 self.web_storage_host = web_storage_host;
                 self.fetch_host = fetch_host;
+                self.pending_fetches = pending_fetches;
                 self.console_host = console_host;
                 self.dom_host = dom_host;
                 self.module_loader = module_loader;
@@ -2548,6 +2605,7 @@ pub(crate) struct Interp<'gc> {
     pub(crate) canvas2d: std::collections::BTreeMap<u64, canvas2d::Canvas2dState>,
     pub(crate) web_storage_host: Option<Box<dyn WebStorageHost>>,
     pub(crate) fetch_host: Option<Box<dyn FetchHost>>,
+    pub(crate) pending_fetches: fetch_api::PendingFetches,
     /// The embedder console sink for the active evaluation.
     pub(crate) console_host: Option<Box<dyn ConsoleHost>>,
     /// The embedder document for `document` and DOM wrappers. `None` means the
@@ -2717,6 +2775,8 @@ pub use console::{ConsoleHost, ConsoleLevel, ConsoleRecord};
 pub(crate) use dom::DomConstructor;
 pub use dom_event::HostMouseEvent;
 pub(crate) use exec_run::fail_gc;
-pub use fetch_api::{FetchHost, HostFetchRequest, HostFetchResponse};
+pub use fetch_api::{
+    FetchEvent, FetchHost, FetchId, HostFetchHead, HostFetchRequest, HostFetchResponse,
+};
 pub(crate) use promise::CombinatorKind;
 pub use timers::TimerOutcome;

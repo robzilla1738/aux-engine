@@ -167,6 +167,12 @@ impl EventLoop {
         let mut idle = false;
         for _ in 0..max_steps {
             let mut worked = false;
+            let net_events = self.window.poll_networking()?;
+            if net_events > 0 {
+                trace.record_microtask_checkpoint();
+                worked = true;
+            }
+            let mut frame_only = false;
             if !policy.hidden {
                 let before_styles = self.window.style_builds();
                 #[allow(clippy::cast_possible_truncation)]
@@ -178,7 +184,10 @@ impl EventLoop {
                 for _ in before_styles..after_styles {
                     trace.record_style_pass();
                 }
-                worked |= frames > 0 || more_work;
+                if frames > 0 || more_work {
+                    worked = true;
+                    frame_only = net_events == 0;
+                }
                 if frames > 0 {
                     report.turns.push(PumpTurn::Frame(frames));
                 }
@@ -194,6 +203,7 @@ impl EventLoop {
                     }
                     report.turns.push(PumpTurn::Timer(outcome));
                     worked = true;
+                    frame_only = false;
                 }
             }
             let turn = self.run_one();
@@ -201,10 +211,19 @@ impl EventLoop {
             if !matches!(turn, Turn::Checkpoint) {
                 report.turns.push(PumpTurn::Task(turn));
                 worked = true;
+                frame_only = false;
             }
-            if !worked {
-                idle = true;
-                break;
+            if !worked || frame_only {
+                if self.window.has_pending_fetches() {
+                    let _ = self
+                        .window
+                        .wait_for_networking(std::time::Duration::from_millis(1));
+                    continue;
+                }
+                if !worked {
+                    idle = true;
+                    break;
+                }
             }
         }
         report.exhausted = !idle;

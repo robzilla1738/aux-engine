@@ -3739,10 +3739,13 @@ fn authority_for(host: &str, port: u16, scheme: &str) -> String {
 }
 
 fn request_target(url: &Url) -> String {
-    let target = url.serialize_path();
+    let mut target = url.serialize_path();
     if target.is_empty() {
-        "/".to_owned()
-    } else {
-        target
+        target.push('/');
     }
+    if let Some(query) = url.query() {
+        target.push('?');
+        target.push_str(query);
+    }
+    target
 }

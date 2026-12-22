@@ -1306,7 +1306,10 @@ impl<'gc> Interp<'gc> {
         Ok(self.readable_stream_is_disturbed(v)? || self.readable_stream_is_locked(v)?)
     }
 
-    fn alloc_blank_readable_stream(&mut self, hwm: f64) -> Result<(Val<'gc>, Val<'gc>), Fail<'gc>> {
+    pub(crate) fn alloc_blank_readable_stream(
+        &mut self,
+        hwm: f64,
+    ) -> Result<(Val<'gc>, Val<'gc>), Fail<'gc>> {
         let rs_proto = self.sb_proto(KEY_RS_PROTO)?;
         let ctrl_proto = self.sb_proto(KEY_RS_CTRL_PROTO)?;
         let stream_cell = self.alloc_with(|token| {
@@ -2177,7 +2180,7 @@ impl<'gc> Interp<'gc> {
         Ok(self.string_property(stream, "\0state")? == "readable")
     }
 
-    fn rs_ctrl_close(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+    pub(crate) fn rs_ctrl_close(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.rs_ctrl_cell(this)?;
         let ctrl = Val::from_cell(cell);
         if !self.rs_ctrl_can_close_or_enqueue(ctrl)? {
@@ -2192,7 +2195,11 @@ impl<'gc> Interp<'gc> {
         Ok(Val::undef())
     }
 
-    fn rs_ctrl_enqueue(&mut self, this: Val<'gc>, chunk: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+    pub(crate) fn rs_ctrl_enqueue(
+        &mut self,
+        this: Val<'gc>,
+        chunk: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.rs_ctrl_cell(this)?;
         let ctrl = Val::from_cell(cell);
         if !self.rs_ctrl_can_close_or_enqueue(ctrl)? {

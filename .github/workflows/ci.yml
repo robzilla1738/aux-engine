@@ -29,10 +29,13 @@ jobs:
         include:
           - name: macOS arm64
             os: macos-15
+            platform: macos-arm64
           - name: Linux x86-64
             os: ubuntu-24.04
+            platform: linux-x86_64
           - name: Linux arm64
             os: ubuntu-24.04-arm
+            platform: linux-arm64
     steps:
       - uses: actions/checkout@v4
 
@@ -64,28 +67,31 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .corpora
-          key: workspace-tests-${{ runner.os }}-${{ hashFiles('corpus-pins.toml') }}
+          key: verify-corpora-${{ runner.os }}-${{ hashFiles('corpus-pins.toml') }}
+          restore-keys: verify-corpora-${{ runner.os }}-
 
-      - name: Provision pinned workspace tests
-        run: node tools/ci/provision-corpora.ts --workspace-tests --corpora-root .corpora --out target/workspace-pins.json
+      - name: Provision pinned workspace tests and Test262 harness
+        run: |
+          node tools/ci/provision-corpora.ts --workspace-tests --corpora-root .corpora --out target/workspace-pins.json
+          node tools/ci/provision-corpora.ts --test262-only --corpora-root .corpora --out target/test262-pins.json
 
       - name: Check roadmap packet state and WPT ownership
         run: python3 -B tools/ci/check_packets.py --require-wpt-css
 
-      - name: Check formatting
-        run: cargo fmt --all -- --check
+      - name: Run cargo xtask verify
+        run: cargo xtask verify
 
-      - name: Build workspace
-        run: cargo build --workspace --all-targets
-
-      - name: Clippy (-D warnings)
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: Run workspace tests (including sandboxed renderer gate)
-        run: |
-          cargo test --workspace --exclude ae-shell-headless
-          # Keep concurrent raster jobs out of the animation timing measurement.
-          cargo test -p ae-shell-headless -- --test-threads=1
+      - name: Upload verify and smoke receipts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: verify-receipts-${{ matrix.platform }}
+          path: |
+            target/verify/*.json
+            target/smoke/*.json
+            target/workspace-pins.json
+            target/test262-pins.json
+          retention-days: 30
 
       - name: Preserve prior rendering and native execution baselines
         if: matrix.os == 'ubuntu-24.04' && (github.event_name == 'pull_request' || github.event_name == 'push')
@@ -110,7 +116,6 @@ jobs:
       - name: Check native Test262 execution on Apple Silicon
         if: matrix.os == 'macos-15'
         run: |
-          node tools/ci/provision-corpora.ts --test262-only --corpora-root .corpora --out target/test262-pins.json
           suites=(
             arguments:language/arguments-object
             while:language/statements/while
@@ -126,8 +131,10 @@ jobs:
             name=${pair%%:*}
             suite=${pair#*:}
             report="target/test262-$name-all.json"
+            receipt="target/test262-$name-all.receipt.json"
             target/debug/test262_runner --tests ".corpora/test262/test/$suite" \
               --harness .corpora/test262/harness --tier all --jobs 3 --out "$report"
+            python3 -B tools/evidence/receipt.py --check "$receipt" --verify-raw
             python3 -B tools/evidence/test262_ratchet.py "evidence/test262-$name-all.json" "$report"
           done
 
@@ -139,6 +146,8 @@ jobs:
           path: |
             target/test262-pins.json
             target/test262-*-all.json
+            target/test262-*-all.receipt.json
+          retention-days: 30
 
       - name: Check WPT rendering against the recorded cases
         run: |
@@ -147,8 +156,10 @@ jobs:
           for baseline in evidence/reftests/*.json; do
             suite=$(basename "$baseline" .json)
             report="target/reftests/$suite.json"
+            receipt="target/reftests/$suite.receipt.json"
             target/debug/wpt_reftest_runner --corpus-root .corpora/wpt \
               --tests ".corpora/wpt/css/$suite" --artifact-paths none --out "$report"
+            python3 -B tools/evidence/receipt.py --check "$receipt" --verify-raw
             python3 -B tools/evidence/reftest_ratchet.py "$baseline" "$report"
           done
 
@@ -160,17 +171,8 @@ jobs:
           path: |
             target/workspace-pins.json
             target/reftests/*.json
-
-      - name: Supply-chain & license check (cargo-deny)
-        run: cargo-deny check
-
-      - name: Unsafe-ledger & anti-slop ratchet
-        run: cargo xtask ledger
-
-      - name: JS/TS anti-slop lint & manifest checks
-        run: |
-          pnpm lint
-          pnpm check:wpt-exclusions
+            target/reftests/*.receipt.json
+          retention-days: 30
 
   miri-provenance:
     name: Miri Strict Provenance
@@ -267,6 +269,9 @@ jobs:
           ./target/release/ae-specgen --emit target/specgen-run2
           diff -r target/specgen-run1 target/specgen-run2
 
+      - name: Validate differential oracle receipt
+        run: python3 -B tools/evidence/receipt.py --check target/oracle-differential.receipt.json --verify-raw
+
       - name: Upload oracle & provisioning evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -276,4 +281,5 @@ jobs:
             target/provision-report.json
             target/provision-verify.json
             target/oracle-differential.json
+            target/oracle-differential.receipt.json
           retention-days: 30

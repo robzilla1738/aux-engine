@@ -1,9 +1,17 @@
 //! Subresource loading, prefetching, image decoding, and srcset selection.
 
 pub(crate) mod fetch_pool;
+pub(crate) mod images;
 pub mod net_loader;
 pub(crate) mod page_loader;
 pub mod progressive;
+
+pub use self::images::{DEFAULT_IMAGE_CACHE_BYTES, ImageDecodeStats, image_decode_stats};
+pub(crate) use self::images::{
+    PageImages, decode_image_bytes, is_supported_image_mime, load_page_images,
+};
+#[cfg(test)]
+pub(crate) use self::images::{style_image_references, svg_natural_intrinsic_px};
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -20,346 +28,7 @@ use crate::paint::{DocumentCharset, format_is_supported};
 use crate::render::{RenderError, RenderOptions};
 use crate::script::XHTML_NAMESPACE;
 
-/// Decoded raster images referenced by one page: intrinsic sizes for layout
-/// plus shared pixels and URL resolution for paint.
-pub(crate) struct PageImages {
-    /// Intrinsic sizes for layout, keyed by `img` DOM slot.
-    pub(crate) intrinsic: std::collections::HashMap<NodeSlot, (u32, u32)>,
-    /// Decoded alpha masks for `shape-outside` images, keyed by float slot.
-    pub(crate) shape_images: ae_layout::ShapeImageMap,
-    /// Paint store: shared pixels plus slot/URL resolution.
-    pub(crate) paint: ae_paint::ImagePaintStore,
-}
-
-/// Decodes every raster image the page references.
-///
-/// Walks `img[src]` elements and computed `content` and background URLs, resolving
-/// each through the file roots. PNG decodes through `ae-codec` with any
-/// embedded ICC profile applied; anything else stays unloadable and keeps
-/// the typed refusal its use site always produced.
-#[allow(clippy::too_many_lines)]
-pub(crate) fn load_page_images(
-    document: &Document,
-    styles: &ae_render_tree::StyleMap,
-    media: &MediaEnvironment,
-    loader: Option<&dyn PageLoader>,
-    mut cache: Option<
-        &mut std::collections::HashMap<String, std::sync::Arc<ae_raster::scene::Image>>,
-    >,
-) -> Result<PageImages, DomError> {
-    let mut pixels: std::collections::HashMap<String, std::sync::Arc<ae_raster::scene::Image>> =
-        std::collections::HashMap::new();
-    let mut by_slot: std::collections::HashMap<NodeSlot, String> = std::collections::HashMap::new();
-    let mut intrinsic: std::collections::HashMap<NodeSlot, (u32, u32)> =
-        std::collections::HashMap::new();
-    // Every native source plus every `background-image` / `content` URL in the
-    // computed cascade is independent, so they are warmed together before the
-    // decode loop. The loop, its keys, and its type decisions stay unchanged.
-    if let Some(loader) = loader {
-        let mut hrefs = img_references(document, media)?;
-        hrefs.extend(style_image_references(styles));
-        if let Some(cached) = cache.as_deref() {
-            hrefs.retain(|raw| {
-                loader
-                    .resolve_key(raw)
-                    .is_none_or(|key| !cached.contains_key(&key))
-            });
-        }
-        if !hrefs.is_empty() {
-            loader.prefetch(&hrefs);
-        }
-    }
-    let mut svg_intrinsic: std::collections::HashMap<String, (u32, u32)> =
-        std::collections::HashMap::new();
-    // Natural intrinsic axes per paint key for CSS `background-size: auto`
-    // (CSS Images 3 §4.3.1): a `None` axis is an image without an intrinsic
-    // dimension there, which resolves to the positioning area instead of the
-    // decoded fallback raster.
-    #[allow(clippy::type_complexity)]
-    let mut image_natural: std::collections::HashMap<
-        String,
-        (Option<f64>, Option<f64>, Option<f64>),
-    > = std::collections::HashMap::new();
-    // Key URLs by their resolved absolute form so layout, paint, and the
-    // `background-image` resolver all name one decode. A missing loader or a
-    // failed read leaves the image out of the store.
-    let mut load_url = |raw: &str| -> Option<String> {
-        let loader = loader?;
-        let key = loader.resolve_key(raw)?;
-        let mut record_natural = |key: &str| {
-            let bytes = loader.read_bytes(raw)?;
-            let size = ae_runtime::dom::svg::svg_intrinsic_size(&bytes)?;
-            let fragment_ratio = svg_view_fragment_ratio(&bytes, raw);
-            image_natural.insert(
-                key.to_owned(),
-                (
-                    size.width,
-                    size.height,
-                    size.aspect_ratio.or(fragment_ratio),
-                ),
-            );
-            if let Some(dims) = svg_natural_intrinsic_px(&bytes) {
-                svg_intrinsic.insert(key.to_owned(), dims);
-            }
-            Some(())
-        };
-        if !pixels.contains_key(&key) {
-            if let Some(image) = cache.as_deref().and_then(|c| c.get(&key)).cloned() {
-                pixels.insert(key.clone(), image);
-                record_natural(&key);
-            } else if let Some(image) = loader.read_decoded_image(&key) {
-                if let Some(cached) = cache.as_deref_mut() {
-                    cached.insert(key.clone(), std::sync::Arc::clone(&image));
-                }
-                pixels.insert(key.clone(), image);
-                record_natural(&key);
-            } else {
-                let bytes = loader.read_bytes(raw)?;
-                if let Some(size) = ae_runtime::dom::svg::svg_intrinsic_size(&bytes) {
-                    image_natural.insert(
-                        key.clone(),
-                        (
-                            size.width,
-                            size.height,
-                            size.aspect_ratio
-                                .or_else(|| svg_view_fragment_ratio(&bytes, raw)),
-                        ),
-                    );
-                }
-                if let Some(dims) = svg_natural_intrinsic_px(&bytes) {
-                    svg_intrinsic.insert(key.clone(), dims);
-                }
-                let (width, height, rgba) = decode_image_bytes(&bytes)?;
-                let image =
-                    std::sync::Arc::new(ae_raster::scene::Image::new(width, height, rgba).ok()?);
-                if let Some(cached) = cache.as_deref_mut() {
-                    cached.insert(key.clone(), std::sync::Arc::clone(&image));
-                }
-                pixels.insert(key.clone(), image);
-            }
-        }
-        Some(key)
-    };
-    collect_img_urls(document, Some(styles), media, &mut load_url, &mut by_slot)?;
-    for url in style_image_references(styles) {
-        load_url(&url);
-    }
-    // Intrinsic sizes for layout come from the natural SVG dimensions when
-    // available (CSS Images 3 §4.3.1 / SVG 2 §8.12), otherwise the decoded
-    // raster pixel dimensions.
-    for (slot, key) in &by_slot {
-        if let Some(&dims) = svg_intrinsic.get(key) {
-            intrinsic.insert(*slot, dims);
-        } else if let Some(image) = pixels.get(key) {
-            intrinsic.insert(*slot, (image.width, image.height));
-        }
-    }
-    let mut shape_images = ae_layout::ShapeImageMap::new();
-    for (&slot, element_style) in styles.map() {
-        let Some(ae_style::computed::PropertyValue::Tokens(tokens)) =
-            element_style.get("shape-outside")
-        else {
-            continue;
-        };
-        let mut hrefs = Vec::new();
-        collect_page_urls(tokens, &mut hrefs);
-        let Some(raw) = hrefs.first() else {
-            continue;
-        };
-        let Some(key) = loader.and_then(|loader| loader.resolve_key(raw)) else {
-            continue;
-        };
-        let Some(image) = pixels.get(&key) else {
-            continue;
-        };
-        if let Some(mask) =
-            ae_layout::ShapeImage::from_rgba(image.width, image.height, &image.pixels)
-        {
-            shape_images.insert(slot, mask);
-        }
-    }
-    let mut canvas = collect_canvas_bitmaps(document);
-    canvas.retain(|slot, _| !by_slot.contains_key(slot));
-    Ok(PageImages {
-        intrinsic,
-        shape_images,
-        paint: ae_paint::ImagePaintStore {
-            by_url: pixels,
-            by_slot,
-            natural: image_natural,
-            resolve_url: loader.map(PageLoader::url_resolver),
-            canvas,
-            frames: std::collections::HashMap::new(),
-            svg: std::collections::HashMap::new(),
-        },
-    })
-}
-
-/// Image URLs named by computed background, mask, list-marker, and generated
-/// content image properties across elements and `::before`/`::after`
-/// pseudo-elements, in style-map order (CSS Pseudo-Elements 4 §2.1, CSS Images
-/// 3 §2). The paint store resolves each through the loader.
-pub(crate) fn style_image_references(styles: &ae_render_tree::StyleMap) -> Vec<String> {
-    let mut hrefs = Vec::new();
-    for (&slot, element_style) in styles.map() {
-        for style in [Some(element_style), styles.before(slot), styles.after(slot)]
-            .into_iter()
-            .flatten()
-        {
-            for property in [
-                "background-image",
-                "background",
-                "mask-image",
-                "-webkit-mask-image",
-                "mask",
-                "-webkit-mask",
-                "list-style-image",
-                "content",
-                "shape-outside",
-            ] {
-                let Some(ae_style::computed::PropertyValue::Tokens(tokens)) = style.get(property)
-                else {
-                    continue;
-                };
-                collect_page_urls(tokens, &mut hrefs);
-            }
-        }
-    }
-    hrefs
-}
-
-/// Copies canvas 2D bitmaps onto the paint store, keyed by DOM slot.
-fn collect_canvas_bitmaps(
-    document: &Document,
-) -> std::collections::HashMap<NodeSlot, std::sync::Arc<ae_raster::Image>> {
-    let mut canvas = std::collections::HashMap::new();
-    for (slot, bitmap) in document.canvas_bitmaps() {
-        if bitmap.width == 0 || bitmap.height == 0 {
-            continue;
-        }
-        let rgba = if bitmap.color_space == ae_dom::CanvasColorSpace::DisplayP3 {
-            let mut converted = bitmap.rgba.clone();
-            for px in converted.as_chunks_mut::<4>().0 {
-                let mapped = ae_css::color::convert_pixel_color_space(
-                    [px[0], px[1], px[2], px[3]],
-                    ae_css::color::PredefinedColorSpace::DisplayP3,
-                    ae_css::color::PredefinedColorSpace::Srgb,
-                );
-                px.copy_from_slice(&mapped);
-            }
-            converted
-        } else {
-            bitmap.rgba.clone()
-        };
-        let Ok(image) = ae_raster::Image::new(bitmap.width, bitmap.height, rgba) else {
-            continue;
-        };
-        canvas.insert(*slot, std::sync::Arc::new(image));
-    }
-    canvas
-}
-
-/// Computes the CSS Images 3 §4.3.1 / SVG 2 §8.12 natural intrinsic size (in
-/// CSS px) for a standalone `.svg` image asset, preventing ratio-only `viewBox`
-/// SVGs from expanding to the rasterizer's fallback bitmap dimensions.
-pub(crate) fn svg_natural_intrinsic_px(bytes: &[u8]) -> Option<(u32, u32)> {
-    let size = ae_runtime::dom::svg::svg_intrinsic_size(bytes)?;
-    let ratio = size.aspect_ratio.filter(|r| r.is_finite() && *r > 0.0);
-    let (w, h) = match (size.width, size.height, ratio) {
-        (Some(w), Some(h), _) => (w, h),
-        (Some(w), None, Some(r)) => (w, w / r),
-        (None, Some(h), Some(r)) => (h * r, h),
-        (Some(w), None, None) => (w, 150.0),
-        (None, Some(h), None) => (300.0, h),
-        (None, None, Some(r)) => {
-            // CSS Images 3 §4.3.1 default object size (300×150) constrained by
-            // the natural aspect ratio.
-            if r >= 2.0 {
-                (300.0, 300.0 / r)
-            } else {
-                (150.0 * r, 150.0)
-            }
-        }
-        (None, None, None) => (300.0, 150.0),
-    };
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let w_px = w.round().clamp(1.0, 16_384.0) as u32;
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let h_px = h.round().clamp(1.0, 16_384.0) as u32;
-    Some((w_px, h_px))
-}
-
-/// Aspect ratio of the `<view>` element named by a `#fragment`, when a root
-/// `<svg>` has no `viewBox` of its own.
-///
-/// Spec: SVG 2 §7.2 (`<view>` establishes a viewport), SVG 2 §14.1.2 (SVG view
-/// fragment identifiers select that viewport).
-fn svg_view_fragment_ratio(bytes: &[u8], raw_url: &str) -> Option<f64> {
-    let fragment = raw_url.split_once('#')?.1;
-    let text = std::str::from_utf8(bytes).ok()?;
-    let mut rest = text;
-    while let Some(offset) = rest.find("<view") {
-        let tag = &rest[offset..];
-        let end = tag.find('>')?;
-        let tag = &tag[..end];
-        rest = &tag[end..];
-        let attribute = |name: &str| -> Option<&str> {
-            let start = tag.find(name)? + name.len();
-            let value = tag
-                .get(start..)?
-                .trim_start()
-                .strip_prefix('=')?
-                .trim_start();
-            let quote = value.chars().next().filter(|c| *c == '"' || *c == '\'')?;
-            let value = value.get(1..)?;
-            value.split_once(quote).map(|(value, _)| value)
-        };
-        if attribute("id") != Some(fragment) {
-            continue;
-        }
-        let view_box = attribute("viewBox")?;
-        let mut numbers = view_box
-            .split(|c: char| c.is_ascii_whitespace() || c == ',')
-            .filter(|part| !part.is_empty());
-        let _min_x = numbers.next()?.parse::<f64>().ok()?;
-        let _min_y = numbers.next()?.parse::<f64>().ok()?;
-        let width = numbers.next()?.parse::<f64>().ok()?;
-        let height = numbers.next()?.parse::<f64>().ok()?;
-        return (width > 0.0 && height > 0.0).then_some(width / height);
-    }
-    None
-}
-
-/// Decodes one raster image or standalone `.svg` asset to straight RGBA8.
-pub(crate) fn decode_image_bytes(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
-    if let Ok(image) = ae_codec::decode_image(bytes) {
-        let mut rgba = image.rgba().to_vec();
-        if let Ok(Some(profile)) = ae_codec::extract_icc_profile(bytes)
-            && let Ok(matrix) = ae_codec::parse_icc_profile(&profile)
-        {
-            matrix.apply_rgba(&mut rgba);
-        }
-        return Some((image.width(), image.height(), rgba));
-    }
-    let (width, height, draws) = ae_runtime::dom::svg::rasterizable_svg_draws(bytes)?;
-    let image = ae_paint::rasterize_svg_draws(width, height, &draws)?;
-    Some((image.width, image.height, image.pixels))
-}
-
-/// Whether the headless decoder supports an image MIME type on `<picture><source type>`.
-///
-/// Spec: WHATWG HTML §4.8.4.3.5 (skipping `<source>` elements whose `type` is an
-/// unsupported MIME type so formats like `image/avif` fall through to WebP/PNG).
-fn is_supported_image_mime(raw: &str) -> bool {
-    let essence = raw.split(';').next().unwrap_or("").trim();
-    essence.is_empty()
-        || essence.eq_ignore_ascii_case("image/png")
-        || essence.eq_ignore_ascii_case("image/jpeg")
-        || essence.eq_ignore_ascii_case("image/jpg")
-        || essence.eq_ignore_ascii_case("image/gif")
-        || essence.eq_ignore_ascii_case("image/webp")
-        || essence.eq_ignore_ascii_case("image/svg+xml")
-}
+// Image loading, decoding, downscaling, and LRU caching live in `images.rs`.
 
 #[derive(Debug, Clone, PartialEq)]
 enum SrcsetDescriptor {
@@ -666,7 +335,7 @@ fn select_img_source(
 }
 
 /// Appends every `url()` reference in a token stream to `out`.
-fn collect_page_urls(tokens: &[ae_css::ComponentValue], out: &mut Vec<String>) {
+pub(crate) fn collect_page_urls(tokens: &[ae_css::ComponentValue], out: &mut Vec<String>) {
     for token in tokens {
         match token {
             ae_css::ComponentValue::PreservedToken(ae_css::Token::Url(url)) => {
@@ -690,7 +359,7 @@ fn collect_page_urls(tokens: &[ae_css::ComponentValue], out: &mut Vec<String>) {
 
 /// Spec: CSS Content 3 §1. An HTML element's replacement image wins over
 /// its own source. Unboxing discards the replacement along with the box.
-fn collect_img_urls(
+pub(crate) fn collect_img_urls(
     document: &Document,
     styles: Option<&ae_render_tree::StyleMap>,
     media: &MediaEnvironment,

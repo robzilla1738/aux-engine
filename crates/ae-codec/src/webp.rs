@@ -11,7 +11,9 @@
 
 use std::io::Cursor;
 
-use image_webp::{DecodingError, WebPDecoder};
+use image_webp::{DecodingError, LoopCount as WebpLoopCount, WebPDecoder};
+
+use crate::animation::{AnimatedImage, AnimationFrame, LoopCount, check_animation_budget};
 
 use crate::error::CodecError;
 use crate::icc::MAX_PROFILE_BYTES;
@@ -148,6 +150,76 @@ pub(crate) fn decode_webp(input: &[u8]) -> Result<Image, CodecError> {
     } else {
         Image::from_rgba(width, height, rgba)
     }
+}
+
+/// Decodes all frames of an animated WebP (or wraps a still WebP as one frame).
+pub(crate) fn decode_webp_animation(input: &[u8]) -> Result<AnimatedImage, CodecError> {
+    let chunks = riff_chunks(input)?;
+    let mut decoder = WebPDecoder::new(Cursor::new(input)).map_err(|error| map_error(&error))?;
+    if !decoder.is_animated() {
+        return Ok(AnimatedImage::still(decode_webp(input)?));
+    }
+    let (width, height) = decoder.dimensions();
+    let rgba_len = Image::checked_rgba_len(width, height)?;
+    decoder.set_memory_limit(MAX_IMAGE_BYTES);
+    let has_alpha = decoder.has_alpha();
+    let buffer_size = if has_alpha {
+        rgba_len
+    } else {
+        rgba_len / 4 * 3
+    };
+    if decoder.output_buffer_size() != Some(buffer_size) {
+        return Err(CodecError::Malformed("webp pixel layout"));
+    }
+    let orientation = exif_orientation(&chunks).unwrap_or(1);
+    let loop_count = match decoder.loop_count() {
+        WebpLoopCount::Forever => LoopCount::Infinite,
+        WebpLoopCount::Times(count) => LoopCount::Finite(u32::from(count.get())),
+    };
+    let num_frames = usize::try_from(decoder.num_frames()).unwrap_or(usize::MAX);
+    let mut frames = Vec::with_capacity(num_frames.min(64));
+    let mut accumulated_bytes = 0_usize;
+    let mut buffer = Vec::new();
+    buffer
+        .try_reserve_exact(buffer_size)
+        .map_err(|_| CodecError::OversizedImage)?;
+    buffer.resize(buffer_size, 0);
+    loop {
+        let duration_ms = match decoder.read_frame(&mut buffer) {
+            Ok(ms) => ms,
+            Err(DecodingError::NoMoreFrames) => break,
+            Err(error) => return Err(map_error(&error)),
+        };
+        accumulated_bytes = check_animation_budget(accumulated_bytes, frames.len(), rgba_len)?;
+        let rgba = if has_alpha {
+            buffer.clone()
+        } else {
+            let mut rgba = Vec::new();
+            rgba.try_reserve_exact(rgba_len)
+                .map_err(|_| CodecError::OversizedImage)?;
+            for rgb in buffer.as_chunks::<3>().0 {
+                rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+            }
+            rgba
+        };
+        let image = if orientation > 1 {
+            crate::jpeg::orient(width, height, rgba, orientation)?
+        } else {
+            Image::from_rgba(width, height, rgba)?
+        };
+        frames.push(AnimationFrame { image, duration_ms });
+    }
+    if frames.is_empty() {
+        return Err(CodecError::Malformed("webp animation"));
+    }
+    let out_w = frames[0].image.width();
+    let out_h = frames[0].image.height();
+    Ok(AnimatedImage {
+        width: out_w,
+        height: out_h,
+        loop_count,
+        frames,
+    })
 }
 
 fn map_error(error: &DecodingError) -> CodecError {

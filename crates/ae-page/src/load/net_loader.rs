@@ -284,7 +284,7 @@ impl From<ReadyBody> for Slot {
 #[derive(Clone, Default)]
 pub struct SharedSubresourceCache {
     entries: Arc<std::sync::Mutex<HashMap<String, Slot>>>,
-    decoded_images: Arc<std::sync::Mutex<HashMap<String, Arc<ae_raster::scene::Image>>>>,
+    decoded_images: Arc<std::sync::Mutex<super::images::ImageLruCache>>,
     pending_misses: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
@@ -388,23 +388,30 @@ impl SharedSubresourceCache {
     /// decoded `key` off the window thread.
     #[must_use]
     pub fn get_decoded_image(&self, key: &str) -> Option<Arc<ae_raster::scene::Image>> {
-        let guard = self
-            .decoded_images
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.get(key).cloned()
-    }
-
-    /// Stores a pre-decoded image produced off the window thread (bounded).
-    pub(crate) fn insert_decoded_image(&self, key: String, image: Arc<ae_raster::scene::Image>) {
-        const MAX_SHARED_DECODED_IMAGES: usize = 512;
         let mut guard = self
             .decoded_images
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.len() < MAX_SHARED_DECODED_IMAGES || guard.contains_key(&key) {
-            guard.insert(key, image);
-        }
+        guard.get(key)
+    }
+
+    /// Stores a pre-decoded image produced off the window thread inside the
+    /// byte-budget LRU cache.
+    pub(crate) fn insert_decoded_image(&self, key: String, image: Arc<ae_raster::scene::Image>) {
+        let mut guard = self
+            .decoded_images
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.insert(key, image);
+    }
+
+    /// Total decoded RGBA8 bytes currently retained in the shared image LRU.
+    #[must_use]
+    pub fn decoded_image_bytes(&self) -> usize {
+        self.decoded_images
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .byte_len()
     }
 
     /// Records a resolved subresource URL that missed during a non-blocking

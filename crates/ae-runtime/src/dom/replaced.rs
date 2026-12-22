@@ -72,15 +72,23 @@ const SVG_SNIFF_BYTES: usize = 1024;
 /// The container format of an encoded image, sniffed from its first bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ImageFormat {
-    /// PNG, decoded by `ae-codec`.
+    /// PNG (including APNG), decoded by `ae-codec`.
     Png,
-    /// JPEG (JFIF/EXIF). No decoder in this tier.
+    /// JPEG (JFIF/EXIF), decoded by `ae-codec`.
     Jpeg,
-    /// `GIF87a` or `GIF89a`. No decoder in this tier.
+    /// `GIF87a` or `GIF89a`, decoded by `ae-codec`.
     Gif,
-    /// WebP (RIFF container). No decoder in this tier.
+    /// WebP (RIFF container), decoded by `ae-codec`.
     WebP,
-    /// SVG (XML text). No decoder in this tier; `ae-layout` sizes inline SVG.
+    /// AVIF/AVIS (ISO BMFF `ftyp`), decoded by `ae-codec`.
+    Avif,
+    /// JPEG XL (codestream or container), decoded by `ae-codec`.
+    Jxl,
+    /// Windows BMP, decoded by `ae-codec`.
+    Bmp,
+    /// Windows ICO/CUR, decoded by `ae-codec`.
+    Ico,
+    /// SVG (XML text). No raster decoder in this tier; `ae-layout` sizes inline SVG.
     Svg,
     /// No image signature matched.
     Unknown,
@@ -95,6 +103,10 @@ impl ImageFormat {
             Self::Jpeg => "JPEG",
             Self::Gif => "GIF",
             Self::WebP => "WebP",
+            Self::Avif => "AVIF",
+            Self::Jxl => "JPEG XL",
+            Self::Bmp => "BMP",
+            Self::Ico => "ICO",
             Self::Svg => "SVG",
             Self::Unknown => "unknown",
         }
@@ -103,9 +115,9 @@ impl ImageFormat {
 
 /// Identifies the container format of `bytes` without decoding them.
 ///
-/// The signature tests are the format specifications': the PNG signature
-/// (PNG Specification §5.2), the JPEG `SOI`+marker prefix, `GIF87a`/`GIF89a`,
-/// the WebP `RIFF`/`WEBP` tags, and an SVG root element in the leading text.
+/// The signature tests are the format specifications': PNG (§5.2), JPEG
+/// (`SOI`+marker), `GIF87a`/`GIF89a`, WebP (`RIFF`/`WEBP`), AVIF (`ftyp`),
+/// JPEG XL (codestream/container), BMP, ICO, and an SVG root element.
 #[must_use]
 pub fn sniff_format(bytes: &[u8]) -> ImageFormat {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
@@ -116,11 +128,60 @@ pub fn sniff_format(bytes: &[u8]) -> ImageFormat {
         ImageFormat::Gif
     } else if is_webp(bytes) {
         ImageFormat::WebP
+    } else if is_avif(bytes) {
+        ImageFormat::Avif
+    } else if is_jxl(bytes) {
+        ImageFormat::Jxl
+    } else if bytes.starts_with(b"BM") {
+        ImageFormat::Bmp
+    } else if bytes.len() >= 6
+        && bytes
+            .get(..4)
+            .is_some_and(|magic| magic == [0, 0, 1, 0] || magic == [0, 0, 2, 0])
+        && bytes.get(4..6) != Some([0, 0].as_slice())
+    {
+        ImageFormat::Ico
     } else if looks_like_svg(bytes) {
         ImageFormat::Svg
     } else {
         ImageFormat::Unknown
     }
+}
+
+fn is_avif(bytes: &[u8]) -> bool {
+    if bytes.len() < 16 || bytes.get(4..8) != Some(b"ftyp".as_slice()) {
+        return false;
+    }
+    let box_size =
+        usize::try_from(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])).unwrap_or(0);
+    let end = if box_size == 0 {
+        bytes.len()
+    } else if box_size < 16 {
+        return false;
+    } else {
+        box_size.min(bytes.len())
+    };
+    let matches_avif = |brand: &[u8]| matches!(brand, b"avif" | b"avis");
+    if bytes.get(8..12).is_some_and(matches_avif) {
+        return true;
+    }
+    if matches!(bytes.get(8..12), Some(b"mif1" | b"msf1" | b"miaf")) {
+        let mut pos = 16_usize;
+        while pos.saturating_add(4) <= end {
+            if bytes.get(pos..pos + 4).is_some_and(matches_avif) {
+                return true;
+            }
+            pos += 4;
+        }
+    }
+    false
+}
+
+fn is_jxl(bytes: &[u8]) -> bool {
+    const JXL_CONTAINER: [u8; 12] = [
+        0x00, 0x00, 0x00, 0x0C, b'J', b'X', b'L', b' ', 0x0D, 0x0A, 0x87, 0x0A,
+    ];
+    bytes.starts_with(&[0xFF, 0x0A]) || bytes.starts_with(&JXL_CONTAINER)
 }
 
 /// Whether `bytes` is a RIFF container tagged `WEBP`.
@@ -303,11 +364,16 @@ pub fn decode_image(bytes: &[u8]) -> Result<DecodedImage, ImageError> {
         return Err(ImageError::Decode(CodecError::Truncated));
     }
     match sniff_format(bytes) {
-        ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Gif | ImageFormat::WebP => {
-            codec_decode_image(bytes)
-                .map(DecodedImage::from_codec_image)
-                .map_err(ImageError::Decode)
-        }
+        ImageFormat::Png
+        | ImageFormat::Jpeg
+        | ImageFormat::Gif
+        | ImageFormat::WebP
+        | ImageFormat::Avif
+        | ImageFormat::Jxl
+        | ImageFormat::Bmp
+        | ImageFormat::Ico => codec_decode_image(bytes)
+            .map(DecodedImage::from_codec_image)
+            .map_err(ImageError::Decode),
         format => Err(ImageError::UnsupportedFormat(format)),
     }
 }

@@ -1,0 +1,89 @@
+{
+  "aa": null,
+  "argv": [
+    "/Volumes/1TB/aux-swarm-targets/r19/release/raster_bench",
+    "--out",
+    "/Users/robert/.gemini/antigravity/brain/5210fa67-7fb8-4742-be5a-f86d9bf974db/scratch/raster-bench-1080p.json",
+    "--width",
+    "1920",
+    "--height",
+    "1080",
+    "--threads",
+    "1,2,4,8,10",
+    "--iterations",
+    "5",
+    "--warmup",
+    "1"
+  ],
+  "binarySha256": "bdc60ca1d7582a8e64b528fb20b1ffadec3a5bb3b97ec2998aba680a47c26977",
+  "buildProfile": "release",
+  "corpus": {
+    "digest": null,
+    "name": "synthetic-raster-scenes",
+    "patchDigest": null,
+    "revision": null
+  },
+  "counts": {
+    "crash": 0,
+    "error": 0,
+    "executed": 30,
+    "fail": 0,
+    "manual": 0,
+    "pass": 30,
+    "skip": 0,
+    "timeout": 0,
+    "total": 30,
+    "unrun": 0
+  },
+  "design": {
+    "launches": 30,
+    "order": "sequential-per-config",
+    "runs": 5,
+    "seed": null
+  },
+  "dirty": false,
+  "endedAt": "2026-12-22T17:21:07Z",
+  "engineSha": "ab9847ae914370ed55f658932943a8ee6c51bfa9",
+  "estimate": {
+    "ciHigh": null,
+    "ciLow": null,
+    "method": "median",
+    "metric": "page_best_mpix_per_sec",
+    "value": 305.72234201360095
+  },
+  "gate": "raster-bench",
+  "host": {
+    "cpu": "Apple M1 Pro",
+    "governor": null,
+    "gpu": "Apple M1 Pro",
+    "kernel": "27.3.0",
+    "os": "macos",
+    "ramBytes": 34359738368,
+    "virtualized": false
+  },
+  "processModel": "isolated-subprocess-per-config",
+  "rawSamples": {
+    "path": "raster-bench-1080p.json",
+    "sha256": "81a39fb2e74997a6e8d7b5e4fc17057998a8dc0b3e0c174083df1d18f594c266"
+  },
+  "reference": {
+    "flags": [],
+    "name": "ae-raster-cpu-oracle-8x8",
+    "sha256": null,
+    "version": null
+  },
+  "runId": "2026-12-22T17:21:01Z-ab9847ae",
+  "rustc": "rustc 1.99.0 (b940084d7 2026-09-28)",
+  "rustflags": null,
+  "schema": "aux-engine/receipt/2",
+  "selection": {
+    "expression": null,
+    "inventoryCount": 30,
+    "kind": "full"
+  },
+  "startedAt": "2026-12-22T17:21:01Z",
+  "timeoutMs": null,
+  "tolerance": "<=1 LSB vs 8x8 oracle except analytic AA edges",
+  "toolSha": "ab9847ae914370ed55f658932943a8ee6c51bfa9",
+  "treeHash": "3b04ae42760a0494ce721965d36f2c88e75f9c4d"
+}

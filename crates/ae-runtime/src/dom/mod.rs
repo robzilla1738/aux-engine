@@ -165,18 +165,21 @@ pub(crate) struct SharedDocuments {
     /// Connected HTML `<link rel="stylesheet">` handles whose linked resource
     /// load task must be queued on the realm event loop (WHATWG HTML §4.2.4.11).
     pending_stylesheet_links: Vec<u64>,
-    /// Monotonic revision bumped whenever primary-document tree/CSSOM state changes.
-    doc_epoch: u64,
+    /// Monotonic sequence advanced only when a typed [`ae_dom::DomDelta`] affecting
+    /// layout/style state is recorded for the primary document.
+    delta_seq: u64,
+    /// Pending typed mutation deltas awaiting style/layout/accessibility consumers.
+    pending_deltas: Vec<ae_dom::DomDelta>,
     /// Monotonic revision bumped on paint-only mutations (e.g. `<canvas>` 2D
     /// draws) that require repaint without invalidating DOM layout caches.
     paint_epoch: u64,
     cached_layout: Option<(LayoutCacheKey, Arc<StyledLayout>)>,
     /// Classified layout/geometry impact of active `@keyframes` animations for
-    /// `(doc_epoch, style_epoch)`.
+    /// `(delta_seq, style_epoch)`.
     layout_anim_impact: Option<(u64, u64, AnimationLayoutImpact)>,
     cached_styles: Option<(LayoutCacheKey, Arc<ae_render_tree::StyleMap>)>,
     cached_cssom_styles: Option<(LayoutCacheKey, Arc<ae_render_tree::StyleMap>)>,
-    /// Cached first HTML `<base href>` attribute in primary document (`(doc_epoch, raw_href)`).
+    /// Cached first HTML `<base href>` attribute in primary document (`(delta_seq, raw_href)`).
     cached_base_href: Option<(u64, Option<String>)>,
 }
 
@@ -336,12 +339,48 @@ const CDATA_NODE: u16 = 4;
 const DOCUMENT_FRAGMENT_NODE: u16 = 11;
 
 impl SharedDocuments {
-    pub(crate) fn bump_layout_epoch(&mut self) {
-        self.doc_epoch = self.doc_epoch.wrapping_add(1);
-        self.cached_layout = None;
-        self.cached_styles = None;
-        self.cached_cssom_styles = None;
-        self.cached_base_href = None;
+    /// Records one typed mutation delta and invalidates only the caches it affects.
+    pub(crate) fn record_delta(&mut self, delta: ae_dom::DomDelta) {
+        let invalidates_layout = delta.invalidates_layout();
+        let invalidates_base_href = delta.invalidates_base_href();
+        self.pending_deltas.push(delta);
+        if invalidates_layout {
+            self.delta_seq = self.delta_seq.wrapping_add(1);
+            self.cached_layout = None;
+            self.cached_styles = None;
+            self.cached_cssom_styles = None;
+        }
+        if invalidates_base_href {
+            self.cached_base_href = None;
+        }
+    }
+
+    /// Drains any deltas queued directly on the primary [`Document`] into [`Self::pending_deltas`].
+    pub(crate) fn sync_deltas(&mut self) {
+        let Some(doc_ref) = self.documents.first() else {
+            return;
+        };
+        let Ok(mut doc) = doc_ref.try_borrow_mut() else {
+            return;
+        };
+        let drained = doc.take_deltas();
+        drop(doc);
+        for delta in drained {
+            self.record_delta(delta);
+        }
+    }
+
+    /// Syncs and drains all pending primary-document deltas in emission order.
+    pub(crate) fn take_deltas(&mut self) -> Vec<ae_dom::DomDelta> {
+        self.sync_deltas();
+        if self.pending_deltas.is_empty() {
+            return Vec::new();
+        }
+        std::mem::take(&mut self.pending_deltas)
+    }
+
+    pub(crate) const fn pending_deltas_len(&self) -> usize {
+        self.pending_deltas.len()
     }
 
     pub(crate) fn clear_primary_nested(&mut self) {
@@ -353,7 +392,8 @@ impl SharedDocuments {
         // stale once the new document body is installed.
         self.pending_scripts.clear();
         self.pending_stylesheet_links.clear();
-        self.bump_layout_epoch();
+        self.pending_deltas.clear();
+        self.record_delta(ae_dom::DomDelta::DocumentReplaced);
     }
 
     /// Records `slot` for classic-script preparation unless it is already queued.
@@ -408,9 +448,15 @@ impl SharedDocuments {
         let child_idx = self.documents.len();
         self.documents.push(Rc::clone(&child_ref));
         self.meta.push(DocumentMeta::html());
-        self.nested
-            .insert((0, host_slot), (source.to_owned(), child_idx));
-        self.bump_layout_epoch();
+        let old_source = self
+            .nested
+            .insert((0, host_slot), (source.to_owned(), child_idx))
+            .map(|(prev, _)| prev);
+        self.record_delta(ae_dom::DomDelta::NestedDocumentChanged {
+            host: Some(host_slot),
+            old_source,
+            new_source: Some(source.to_owned()),
+        });
         Ok((child_ref, true))
     }
 }

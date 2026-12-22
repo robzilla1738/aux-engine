@@ -339,8 +339,61 @@ pub struct Document {
     hovered_element: Option<NodeSlot>,
     /// Document cookie store (`document.cookie`, HTML §3.1.3 / RFC 6265).
     cookies: Vec<(String, String)>,
+    /// `Some(log)` while recording typed [`crate::DomDelta`] entries for
+    /// incremental style, layout, and accessibility consumers; `None` when disabled.
+    deltas: Option<Vec<crate::DomDelta>>,
     root_node: NodeSlot,
     wrappers: Vec<Option<Root<DomNodeCell<()>>>>,
+}
+
+impl Document {
+    /// Enables or disables recording of typed [`crate::DomDelta`] entries.
+    pub fn set_delta_recording(&mut self, enabled: bool) {
+        if enabled {
+            if self.deltas.is_none() {
+                self.deltas = Some(Vec::new());
+            }
+        } else {
+            self.deltas = None;
+        }
+    }
+
+    /// Whether typed mutation delta recording is currently enabled.
+    #[must_use]
+    pub const fn delta_recording(&self) -> bool {
+        self.deltas.is_some()
+    }
+
+    /// Whether one or more recorded deltas await draining.
+    #[must_use]
+    pub fn has_pending_deltas(&self) -> bool {
+        self.deltas.as_ref().is_some_and(|log| !log.is_empty())
+    }
+
+    /// Drains all recorded [`crate::DomDelta`] entries in emission order.
+    pub fn take_deltas(&mut self) -> Vec<crate::DomDelta> {
+        let Some(log) = &mut self.deltas else {
+            return Vec::new();
+        };
+        if log.is_empty() {
+            return Vec::new();
+        }
+        std::mem::take(log)
+    }
+
+    /// Appends `delta` when delta recording is active.
+    pub(crate) fn record_delta(&mut self, delta: crate::DomDelta) {
+        if let Some(log) = &mut self.deltas {
+            log.push(delta);
+        }
+    }
+
+    /// Reconstructs the live [`NodeSlot`] for `index` from the generation column.
+    pub(crate) fn delta_slot_at(&self, index: usize) -> Option<NodeSlot> {
+        let generation = *self.columns.generation.get(index)?;
+        let raw = u32::try_from(index).ok()?;
+        Some(NodeSlot::new(raw, generation))
+    }
 }
 
 /// Per-element CSS Transitions state for the `display` and `opacity` longhands.

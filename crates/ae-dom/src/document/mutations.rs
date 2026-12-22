@@ -1068,6 +1068,11 @@ impl Document {
             }
             self.columns.last_child[parent_index] = Some(node);
         }
+        self.record_delta(crate::DomDelta::ChildInserted {
+            parent,
+            node,
+            before: child,
+        });
         Ok(())
     }
 
@@ -1089,6 +1094,13 @@ impl Document {
         } else if let Some(parent) = parent {
             let parent_index = self.must(parent)?;
             self.columns.last_child[parent_index] = previous;
+        }
+        if let Some(parent) = parent {
+            self.record_delta(crate::DomDelta::ChildRemoved {
+                parent,
+                node,
+                next_sibling: next,
+            });
         }
         Ok(())
     }

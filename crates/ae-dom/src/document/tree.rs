@@ -142,6 +142,7 @@ impl Document {
             manual_slot_assignments: std::collections::HashMap::new(),
             hovered_element: None,
             cookies: Vec::new(),
+            deltas: None,
             root_node: NodeSlot::new(0, 0),
             wrappers: Vec::new(),
         };
@@ -193,7 +194,14 @@ impl Document {
 
     /// Sets the deepest hovered element for CSS `:hover` evaluation.
     pub fn set_hovered_element(&mut self, slot: Option<NodeSlot>) {
+        let old_element = self.hovered_element;
         self.hovered_element = slot;
+        if old_element != slot {
+            self.record_delta(crate::DomDelta::HoverChanged {
+                old_element,
+                new_element: slot,
+            });
+        }
     }
 
     /// Serialized non-`HttpOnly` document cookies separated by `"; "`.
@@ -356,9 +364,18 @@ impl Document {
         let slot = self.create_node(NodeKind::Element)?;
         let index = self.must(slot)?;
         self.columns.namespace[index] = namespace;
-        self.columns.namespace_uri[index] = namespace_uri;
-        self.columns.prefix[index] = prefix;
+        self.columns.namespace_uri[index].clone_from(&namespace_uri);
+        self.columns.prefix[index].clone_from(&prefix);
         self.columns.local_name[index] = Some(local.to_owned());
+        self.record_delta(crate::DomDelta::NodeCreated {
+            node: slot,
+            kind: crate::DeltaNodeKind::Element {
+                namespace,
+                namespace_uri,
+                prefix,
+                local_name: local.to_owned(),
+            },
+        });
         if valid_custom_element_name(local) {
             self.columns.ce_state[index] = CustomElementState::Undefined;
             if self.definitions_by_name.contains_key(local) {
@@ -394,9 +411,28 @@ impl Document {
     /// # Errors
     /// Returns a table allocation error.
     pub fn create_text(&mut self, data: &str) -> Result<NodeSlot, DomError> {
+        self.create_text_with_cdata(data, false)
+    }
+
+    fn create_text_with_cdata(&mut self, data: &str, cdata: bool) -> Result<NodeSlot, DomError> {
         let slot = self.create_node(NodeKind::Text)?;
         let index = self.must(slot)?;
         self.columns.text[index] = Some(data.to_owned());
+        if cdata {
+            self.columns.cdata[index] = true;
+        }
+        self.record_delta(crate::DomDelta::NodeCreated {
+            node: slot,
+            kind: if cdata {
+                crate::DeltaNodeKind::Cdata {
+                    data: data.to_owned(),
+                }
+            } else {
+                crate::DeltaNodeKind::Text {
+                    data: data.to_owned(),
+                }
+            },
+        });
         Ok(slot)
     }
 
@@ -427,10 +463,7 @@ impl Document {
     /// section, which the HTML-document check in
     /// [`Self::create_cdata_section`] would otherwise reject.
     fn create_cdata_section_raw(&mut self, data: &str) -> Result<NodeSlot, DomError> {
-        let slot = self.create_text(data)?;
-        let index = self.must(slot)?;
-        self.columns.cdata[index] = true;
-        Ok(slot)
+        self.create_text_with_cdata(data, true)
     }
 
     /// Whether the row is a `CDATASection` rather than a plain `Text` node.
@@ -445,7 +478,12 @@ impl Document {
     /// # Errors
     /// Returns a table allocation error.
     pub fn create_document_fragment(&mut self) -> Result<NodeSlot, DomError> {
-        self.create_node(NodeKind::DocumentFragment)
+        let slot = self.create_node(NodeKind::DocumentFragment)?;
+        self.record_delta(crate::DomDelta::NodeCreated {
+            node: slot,
+            kind: crate::DeltaNodeKind::DocumentFragment,
+        });
+        Ok(slot)
     }
 
     /// Creates a comment. `data` is stored verbatim; comments do not validate it.
@@ -459,6 +497,12 @@ impl Document {
         let slot = self.create_node(NodeKind::Comment)?;
         let index = self.must(slot)?;
         self.columns.comment[index] = Some(data.to_owned());
+        self.record_delta(crate::DomDelta::NodeCreated {
+            node: slot,
+            kind: crate::DeltaNodeKind::Comment {
+                data: data.to_owned(),
+            },
+        });
         Ok(slot)
     }
 
@@ -490,6 +534,13 @@ impl Document {
         let index = self.must(slot)?;
         self.columns.local_name[index] = Some(target.to_owned());
         self.columns.comment[index] = Some(data.to_owned());
+        self.record_delta(crate::DomDelta::NodeCreated {
+            node: slot,
+            kind: crate::DeltaNodeKind::ProcessingInstruction {
+                target: target.to_owned(),
+                data: data.to_owned(),
+            },
+        });
         Ok(slot)
     }
 
@@ -536,6 +587,14 @@ impl Document {
             name: name.to_owned(),
             public_id: public_id.to_owned(),
             system_id: system_id.to_owned(),
+        });
+        self.record_delta(crate::DomDelta::NodeCreated {
+            node: slot,
+            kind: crate::DeltaNodeKind::DocumentType {
+                name: name.to_owned(),
+                public_id: public_id.to_owned(),
+                system_id: system_id.to_owned(),
+            },
         });
         Ok(slot)
     }
@@ -691,12 +750,22 @@ impl Document {
         index: usize,
         data: String,
     ) -> Result<(), DomError> {
-        match self.columns.kind[index] {
-            NodeKind::Text => self.columns.text[index] = Some(data),
+        let old = match self.columns.kind[index] {
+            NodeKind::Text => self.columns.text[index].replace(data.clone()),
             NodeKind::Comment | NodeKind::ProcessingInstruction => {
-                self.columns.comment[index] = Some(data);
+                self.columns.comment[index].replace(data.clone())
             }
             _ => return Err(DomError::TypeMismatch),
+        };
+        if let Some(old_value) = old
+            && old_value != data
+            && let Some(node) = self.delta_slot_at(index)
+        {
+            self.record_delta(crate::DomDelta::CharacterDataChanged {
+                node,
+                old_value,
+                new_value: data,
+            });
         }
         Ok(())
     }
@@ -1443,12 +1512,13 @@ impl Document {
         // by qualified name even when that attribute is in a namespace, and
         // changes only its value.
         let located = self.locate_attribute_by_qualified_name(index, &stored)?;
-        let (old, local_name) = match &located {
+        let (old, local_name, attr_namespace) = match &located {
             Some((position, local_name)) => (
                 Some(self.attrs[*position].value.clone()),
                 local_name.clone(),
+                self.attrs[*position].namespace.clone(),
             ),
-            None => (None, stored),
+            None => (None, stored, None),
         };
         match located {
             Some((position, _)) => value.clone_into(&mut self.attrs[position].value),
@@ -1459,6 +1529,13 @@ impl Document {
         // unconditionally (a same-value `classList.replace` still mutates).
         self.queue_attribute(element, &local_name, None, old.clone());
         self.note_attribute(element, &local_name, old.clone(), Some(value.to_owned()));
+        self.record_delta(crate::DomDelta::AttributeChanged {
+            element,
+            namespace: attr_namespace,
+            local_name: local_name.clone(),
+            old_value: old.clone(),
+            new_value: Some(value.to_owned()),
+        });
         self.forms_attribute_changed(element, &local_name, old.as_deref(), Some(value))?;
         if local_name == "popover" {
             self.popover_attribute_changed(element, old.as_deref(), Some(value))?;
@@ -1519,6 +1596,13 @@ impl Document {
             old.clone(),
             Some(value.to_owned()),
         );
+        self.record_delta(crate::DomDelta::AttributeChanged {
+            element,
+            namespace: namespace.clone(),
+            local_name: attribute.local_name.clone(),
+            old_value: old.clone(),
+            new_value: Some(value.to_owned()),
+        });
         // WHATWG HTML's attribute change steps only act on attributes in no
         // namespace; a namespaced `style` or `open` must not reach them.
         if namespace.is_none() {
@@ -1566,6 +1650,13 @@ impl Document {
         };
         self.queue_attribute(element, &stored, None, Some(old.clone()));
         self.note_attribute(element, &stored, Some(old.clone()), None);
+        self.record_delta(crate::DomDelta::AttributeChanged {
+            element,
+            namespace: None,
+            local_name: stored.clone(),
+            old_value: Some(old.clone()),
+            new_value: None,
+        });
         self.forms_attribute_changed(element, &stored, Some(&old), None)?;
         if stored == "popover" {
             self.popover_attribute_changed(element, Some(&old), None)?;
@@ -1791,6 +1882,13 @@ impl Document {
         // the (possibly null) namespace.
         self.queue_attribute(element, local_name, namespace, Some(old.clone()));
         self.note_attribute(element, local_name, Some(old.clone()), None);
+        self.record_delta(crate::DomDelta::AttributeChanged {
+            element,
+            namespace: namespace.map(str::to_owned),
+            local_name: local_name.to_owned(),
+            old_value: Some(old.clone()),
+            new_value: None,
+        });
         if namespace.is_none() {
             self.forms_attribute_changed(element, local_name, Some(&old), None)?;
             if local_name == "popover" {
@@ -2055,6 +2153,15 @@ impl Document {
             clonable: options.clonable,
             serializable: options.serializable,
             slot_assignment: options.slot_assignment,
+        });
+        self.record_delta(crate::DomDelta::NodeCreated {
+            node: root,
+            kind: crate::DeltaNodeKind::ShadowRoot,
+        });
+        self.record_delta(crate::DomDelta::ShadowAttached {
+            host,
+            root,
+            mode: options.mode,
         });
         Ok(root)
     }

@@ -1,0 +1,43 @@
+/// Shared identifiers and geometry primitives used across frozen Aux Engine IPC interfaces.
+interface Types @id(0) @version(1) {
+    /// Non-zero renderer view generation.
+    id ViewId @nonzero;
+    /// Kernel-assigned navigation identifier.
+    id NavId;
+    /// Non-zero cancellable task identifier.
+    id TaskId @nonzero;
+    /// Non-zero frame sequence within `(view, nav)`.
+    id FrameSeq @nonzero;
+    /// Non-zero network load identifier.
+    id LoadId @nonzero;
+    /// Non-zero exported surface identifier.
+    id SurfaceId @nonzero;
+    /// Storage partition identifier.
+    id StoragePartitionId;
+    /// Non-zero policy container identifier.
+    id PolicyContainerId @nonzero;
+    /// Process identifier.
+    id ProcessId;
+
+    /// Damage rectangle in device pixels relative to the frame origin.
+    struct DamageRect {
+        /// Left edge.
+        x: u32,
+        /// Top edge.
+        y: u32,
+        /// Width in pixels.
+        width: u32,
+        /// Height in pixels.
+        height: u32,
+    }
+
+    /// Surface pixel layout.
+    enum PixelFormat {
+        /// sRGB straight-alpha RGBA8888, rows top-down.
+        Rgba8 = 0,
+        /// sRGB straight-alpha BGRA8888, rows top-down.
+        Bgra8 = 1,
+        /// Linear extended-range RGBA16F.
+        Rgba16F = 2,
+    }
+}

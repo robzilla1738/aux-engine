@@ -153,6 +153,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ae-idl"
+version = "0.1.0"
+
+[[package]]
 name = "ae-ipc"
 version = "0.1.0"
 dependencies = [

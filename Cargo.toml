@@ -19,6 +19,7 @@ members = [
     "crates/ae-text",
     "crates/ae-layout",
     "crates/ae-ipc-schema",
+    "crates/ae-idl",
     "crates/ae-ipc",
     "crates/ae-sandbox",
     "crates/ae-kernel",

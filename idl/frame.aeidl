@@ -1,0 +1,243 @@
+import types;
+
+/// Frozen frame presentation and shared-surface IPC interface.
+///
+/// Exportable GPU textures and timeline fences travel as move-only `owned` handles
+/// transferred out-of-band alongside the wire frame, never cloned or copied by value.
+interface Frame @id(2) @version(1) {
+    /// Maximum damage rectangles reported per committed frame.
+    const MAX_DAMAGE_RECTS = 64;
+    /// Maximum UTF-8 bytes in a frame error detail string.
+    const MAX_ERROR_BYTES = 1024;
+
+    /// Exportable GPU texture handle (IOSurface, DMA-BUF, or D3D shared handle).
+    handle SurfaceHandle;
+    /// Timeline synchronization fence handle.
+    handle FenceHandle;
+    /// Sealed shared-memory pixel region handle for software fallback surfaces.
+    handle ShmRegionHandle;
+    /// Endpoint channel handle for child-frame (OOPIF) delegation.
+    handle ChannelHandle;
+
+    /// Backing transport for a registered surface.
+    enum PresentationMode {
+        /// Zero-copy shared GPU surface.
+        SharedSurface = 0,
+        /// Sealed shared-memory software buffer.
+        SharedMemory = 1,
+    }
+
+    /// Reason a previously committed buffer was released back to the producer.
+    enum BufferReleaseReason {
+        /// Buffer finished presentation on screen.
+        Presented = 0,
+        /// Replaced by a newer commit before presentation.
+        Superseded = 1,
+        /// Owning view was destroyed.
+        ViewDestroyed = 2,
+        /// GPU process reset invalidated imported surfaces.
+        GpuReset = 3,
+    }
+
+    /// Stable frame-channel failure code.
+    enum FrameErrorCode {
+        /// Surface handle failed validation or was unknown.
+        InvalidSurface = 0,
+        /// Width, height, or stride was invalid.
+        InvalidDimensions = 1,
+        /// Commit referenced a stale navigation generation.
+        StaleGeneration = 2,
+        /// View id is not live in the compositor.
+        UnknownView = 3,
+        /// Fence import or wait failed.
+        FenceFailed = 4,
+        /// Buffer pool limit exceeded for this view.
+        TooManyBuffers = 5,
+    }
+
+    /// Immutable geometry and layout metadata for one imported buffer.
+    struct SurfaceDescriptor {
+        /// Producer-chosen surface identifier unique within the view.
+        surface_id: SurfaceId,
+        /// Pixel width.
+        width: u32,
+        /// Pixel height.
+        height: u32,
+        /// Row stride in bytes.
+        stride: u32,
+        /// Pixel layout.
+        format: PixelFormat,
+        /// Device pixel scale in thousandths (`2000` = 2.0x).
+        scale_milli: u32,
+        /// Shared GPU surface or sealed shared-memory region.
+        mode: PresentationMode,
+        /// Whether pixel values are sRGB-encoded.
+        color_space_srgb: bool,
+    }
+
+    /// Ownership-transferring import of one exportable GPU surface.
+    struct BufferImport {
+        /// Surface metadata.
+        descriptor: SurfaceDescriptor,
+        /// Move-only GPU surface handle.
+        surface: owned SurfaceHandle,
+        /// Optional move-only timeline fence handle paired with this buffer.
+        fence: option<owned FenceHandle>,
+    }
+
+    /// Ownership-transferring import of one sealed shared-memory fallback surface.
+    struct ShmImport {
+        /// Surface metadata.
+        descriptor: SurfaceDescriptor,
+        /// Move-only shared-memory region handle.
+        region: owned ShmRegionHandle,
+    }
+
+    /// Damage summary attached to a committed frame.
+    struct FrameDamage {
+        /// Damaged rectangles in device pixels.
+        rects: vec<DamageRect>[MAX_DAMAGE_RECTS],
+        /// When `true`, the full surface extent must be sampled.
+        full_frame: bool,
+    }
+
+    /// Producer-side timing metadata for frame-pacing telemetry.
+    struct FrameStats {
+        /// Monotonic frame begin timestamp in microseconds.
+        begin_us: u64,
+        /// Monotonic commit timestamp in microseconds.
+        submit_us: u64,
+        /// Paint recording duration in microseconds.
+        paint_us: u64,
+        /// Raster duration in microseconds (`0` when raster happens in GPU process).
+        raster_us: u64,
+        /// DOM mutations applied since the previous frame.
+        dom_mutations: u32,
+    }
+
+    /// Messages sent from a renderer producer to the compositor/GPU process.
+    messages ProducerToCompositor {
+        /// Registers a shared GPU surface buffer for `view`.
+        RegisterSurface = 1 {
+            /// Target view.
+            view: ViewId,
+            /// Ownership-transferring surface import.
+            import: BufferImport,
+        }
+        /// Registers a sealed shared-memory fallback buffer for `view`.
+        RegisterShm = 2 {
+            /// Target view.
+            view: ViewId,
+            /// Ownership-transferring shared-memory import.
+            import: ShmImport,
+        }
+        /// Unregisters a previously imported surface.
+        UnregisterSurface = 3 {
+            /// Target view.
+            view: ViewId,
+            /// Surface to unregister.
+            surface_id: SurfaceId,
+        }
+        /// Commits a rendered buffer for presentation.
+        CommitFrame = 4 {
+            /// Target view.
+            view: ViewId,
+            /// Navigation generation the frame belongs to.
+            nav: NavId,
+            /// Monotonic frame sequence within `(view, nav)`.
+            frame: FrameSeq,
+            /// Registered buffer containing the rendered pixels.
+            surface_id: SurfaceId,
+            /// Timeline fence value that must signal before sampling.
+            acquire_fence_value: u64,
+            /// Damaged device-pixel region.
+            damage: FrameDamage,
+            /// Frame timing stats.
+            stats: FrameStats,
+        }
+        /// Transfers an OOPIF child frame endpoint channel to the compositor.
+        AttachChildFrame = 5 {
+            /// Embedding parent view.
+            parent_view: ViewId,
+            /// Embedded child view.
+            child_view: ViewId,
+            /// Move-only endpoint capability for the child frame.
+            channel: owned ChannelHandle,
+        }
+        /// Updates view device-pixel extent and scale.
+        Resize = 6 {
+            /// Target view.
+            view: ViewId,
+            /// Device-pixel width.
+            width: u32,
+            /// Device-pixel height.
+            height: u32,
+            /// Device scale in thousandths.
+            scale_milli: u32,
+        }
+        /// Destroys a view and releases all of its imported buffers.
+        DestroyView = 7 {
+            /// Target view.
+            view: ViewId,
+        }
+    }
+
+    /// Messages sent from the compositor/GPU process back to the producer.
+    messages CompositorToProducer {
+        /// Confirms a surface or shared-memory buffer was imported.
+        SurfaceRegistered = 1 {
+            /// Target view.
+            view: ViewId,
+            /// Registered surface id.
+            surface_id: SurfaceId,
+        }
+        /// Reports presentation completion and vsync timing for a committed frame.
+        FramePresented = 2 {
+            /// Target view.
+            view: ViewId,
+            /// Navigation generation.
+            nav: NavId,
+            /// Presented frame sequence.
+            frame: FrameSeq,
+            /// Presented surface id.
+            surface_id: SurfaceId,
+            /// Actual presentation timestamp in microseconds.
+            present_time_us: u64,
+            /// Nominal display interval in microseconds.
+            target_interval_us: u64,
+        }
+        /// Releases a buffer back to the producer for reuse exactly once.
+        ReleaseBuffer = 3 {
+            /// Target view.
+            view: ViewId,
+            /// Released surface id.
+            surface_id: SurfaceId,
+            /// Last frame sequence that used this buffer.
+            frame: FrameSeq,
+            /// Optional move-only release fence to wait on before writing.
+            release_fence: option<owned FenceHandle>,
+            /// Why the buffer was released.
+            reason: BufferReleaseReason,
+        }
+        /// Signals the start of a new vsync interval.
+        BeginFrame = 4 {
+            /// Target view.
+            view: ViewId,
+            /// Interval start timestamp in microseconds.
+            frame_time_us: u64,
+            /// Commit deadline in microseconds.
+            deadline_us: u64,
+            /// Nominal display interval in microseconds.
+            target_interval_us: u64,
+        }
+        /// Reports a stable frame-channel error without stalling other views.
+        Error = 5 {
+            /// Target view.
+            view: ViewId,
+            /// Error classification.
+            code: FrameErrorCode,
+            /// Redaction-safe detail.
+            detail: string[MAX_ERROR_BYTES],
+        }
+    }
+}

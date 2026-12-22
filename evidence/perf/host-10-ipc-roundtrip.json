@@ -1,0 +1,14 @@
+{
+  "messageBytes": 64,
+  "warmupPerRound": 2000,
+  "rounds": 5,
+  "iterations": 20000,
+  "os": "macos",
+  "arch": "aarch64",
+  "codecEncodeDecodeNs": 154,
+  "rawSocketNs": {"p50": 4541, "p95": 27792, "p99": 140667},
+  "idlSocketNs": {"p50": 5667, "p95": 40167, "p99": 149292},
+  "p50Ratio": 1.2480,
+  "gateLimitRatio": 2.0,
+  "passes": true
+}

@@ -9,8 +9,10 @@ publish.workspace = true
 [dependencies]
 brotli-decompressor.workspace = true
 gif.workspace = true
+heifer.workspace = true
 image-webp.workspace = true
 jpeg-decoder.workspace = true
+jxl.workspace = true
 
 [lints]
 workspace = true

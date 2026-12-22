@@ -462,7 +462,9 @@ pub fn extract_icc_profile(bytes: &[u8]) -> Result<Option<Vec<u8>>, CodecError> 
         Some(
             crate::image::Container::Gif
             | crate::image::Container::Bmp
-            | crate::image::Container::Ico,
+            | crate::image::Container::Ico
+            | crate::image::Container::Avif
+            | crate::image::Container::Jxl,
         ) => Ok(None),
         None => Err(CodecError::UnknownFormat),
     }

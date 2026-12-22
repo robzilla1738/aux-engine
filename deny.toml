@@ -31,6 +31,9 @@ wildcards = "deny"
 allow-wildcard-paths = true
 highlight = "all"
 deny = []
+skip = [
+    { crate = "syn@2.0.119", reason = "build-time proc-macro dep of jxl_macros 0.8.0 / num-derive 0.4.2 (IMG-01 jxl-rs 2.48x speedup)" },
+]
 
 [sources]
 unknown-registry = "deny"

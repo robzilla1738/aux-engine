@@ -4,11 +4,13 @@
 //! marker stream); `GIF89a` §17 (header); WebP Container Specification §2
 //! (RIFF layout).
 
+use crate::avif::{decode_avif, is_avif};
 use crate::bmp::{BMP_PREFIX, decode_bmp};
 use crate::error::CodecError;
 use crate::gif_image::decode_gif;
 use crate::ico::decode_ico;
 use crate::jpeg::{JPEG_PREFIX, decode_jpeg};
+use crate::jxl::{decode_jxl, is_jxl};
 use crate::png::{Image, SIGNATURE as PNG_SIGNATURE, decode_png};
 use crate::webp::decode_webp;
 
@@ -26,6 +28,8 @@ pub(crate) enum Container {
     Webp,
     Bmp,
     Ico,
+    Avif,
+    Jxl,
 }
 
 /// Identifies a supported container without decoding it.
@@ -50,6 +54,12 @@ pub(crate) fn sniff(bytes: &[u8]) -> Option<Container> {
         .is_some_and(|magic| magic == [0, 0, 1, 0] || magic == [0, 0, 2, 0]);
     if bytes.len() >= 6 && ico_magic && bytes.get(4..6) != Some([0, 0].as_slice()) {
         return Some(Container::Ico);
+    }
+    if is_avif(bytes) {
+        return Some(Container::Avif);
+    }
+    if is_jxl(bytes) {
+        return Some(Container::Jxl);
     }
     None
 }
@@ -76,6 +86,8 @@ pub fn decode_image(bytes: &[u8]) -> Result<Image, CodecError> {
         Some(Container::Webp) => decode_webp(bytes),
         Some(Container::Bmp) => decode_bmp(bytes),
         Some(Container::Ico) => decode_ico(bytes),
+        Some(Container::Avif) => decode_avif(bytes),
+        Some(Container::Jxl) => decode_jxl(bytes),
         None => Err(CodecError::UnknownFormat),
     }
 }

@@ -1,0 +1,56 @@
+{
+  "schema": "aux-engine/jxl-decoder-bench/1",
+  "corpus": "wpt/jpegxl/resources/*.jxl",
+  "corpus_files": 52,
+  "profile": "release",
+  "host": "darwin-arm64 (shared swarm host)",
+  "candidates": [
+    {
+      "crate": "jxl",
+      "repo": "https://github.com/libjxl/jxl-rs",
+      "version": "0.8.0",
+      "license": "BSD-3-Clause",
+      "unsafe_policy": "#![deny(unsafe_code)]",
+      "features": "default-features=false, all-simd (no brotli feature to avoid brotli-decompressor 6 vs 5 dup)",
+      "ok": 47,
+      "fail": 5,
+      "total_ms": 1235.68,
+      "failures": [
+        "custom-primaries-icc-overflow.jxl",
+        "incomplete-codestream-trailing-box.jxl",
+        "progressive-1.jxl",
+        "progressive-2.jxl",
+        "progressive-3.jxl"
+      ]
+    },
+    {
+      "crate": "jxl-oxide",
+      "repo": "https://github.com/tirr-c/jxl-oxide",
+      "version": "0.12.6",
+      "license": "MIT OR Apache-2.0",
+      "features": "default-features=false (no rayon)",
+      "ok": 47,
+      "fail": 5,
+      "total_ms": 3059.35,
+      "failures": [
+        "custom-primaries-icc-overflow.jxl",
+        "incomplete-codestream-trailing-box.jxl",
+        "progressive-1.jxl",
+        "progressive-2.jxl",
+        "progressive-3.jxl"
+      ]
+    }
+  ],
+  "selected": "jxl 0.8.0",
+  "speedup_ratio_oxide_over_jxl_rs": 2.48,
+  "avif_smoke": {
+    "crate": "heifer",
+    "version": "1.9.0",
+    "license": "MIT OR Apache-2.0",
+    "unsafe_policy": "#![forbid(unsafe_code)]",
+    "features": "default-features=false, avif",
+    "fixture": "wpt/avif/resources/lsel-layer-id-ffff.avif",
+    "result": "ok 100x100 alpha=false px0=[0,255,0,255]",
+    "decode_ms": 1.29
+  }
+}

@@ -77,12 +77,12 @@ impl Image {
     }
 }
 
-struct Header {
-    width: usize,
-    height: usize,
-    color: u8,
-    bit_depth: u8,
-    interlace: u8,
+pub(crate) struct Header {
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+    pub(crate) color: u8,
+    pub(crate) bit_depth: u8,
+    pub(crate) interlace: u8,
 }
 
 impl Header {
@@ -133,11 +133,11 @@ impl Header {
     }
 }
 
-struct DecodedChunks {
-    header: Header,
-    palette: Option<Vec<u8>>,
-    trns: Option<Vec<u8>>,
-    idat: Vec<u8>,
+pub(crate) struct DecodedChunks {
+    pub(crate) header: Header,
+    pub(crate) palette: Option<Vec<u8>>,
+    pub(crate) trns: Option<Vec<u8>>,
+    pub(crate) idat: Vec<u8>,
 }
 
 /// Decodes a PNG file into RGBA8.
@@ -259,21 +259,21 @@ fn read_chunks(input: &[u8]) -> Result<DecodedChunks, CodecError> {
     })
 }
 
-fn kind_array(kind: &[u8]) -> Result<[u8; 4], CodecError> {
+pub(crate) fn kind_array(kind: &[u8]) -> Result<[u8; 4], CodecError> {
     let mut array = [0_u8; 4];
     let bytes = kind.get(..4).ok_or(CodecError::Truncated)?;
     array.copy_from_slice(bytes);
     Ok(array)
 }
 
-fn read_u32(input: &[u8], pos: usize) -> Result<u32, CodecError> {
+pub(crate) fn read_u32(input: &[u8], pos: usize) -> Result<u32, CodecError> {
     let end = pos.checked_add(4).ok_or(CodecError::Truncated)?;
     let mut bytes = [0_u8; 4];
     bytes.copy_from_slice(input.get(pos..end).ok_or(CodecError::Truncated)?);
     Ok(u32::from_be_bytes(bytes))
 }
 
-fn png_crc(kind: &[u8], data: &[u8]) -> u32 {
+pub(crate) fn png_crc(kind: &[u8], data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFF_u32;
     for &byte in kind.iter().chain(data) {
         crc ^= u32::from(byte);
@@ -285,7 +285,7 @@ fn png_crc(kind: &[u8], data: &[u8]) -> u32 {
     !crc
 }
 
-fn read_header(data: &[u8]) -> Result<Header, CodecError> {
+pub(crate) fn read_header(data: &[u8]) -> Result<Header, CodecError> {
     if data.len() != 13 {
         return Err(CodecError::Invalid("IHDR"));
     }
@@ -336,7 +336,7 @@ fn read_header(data: &[u8]) -> Result<Header, CodecError> {
 }
 
 /// Spec: PNG (Second Edition) §11.2.3 (PLTE).
-fn read_palette(data: &[u8], header: Option<&Header>) -> Result<Vec<u8>, CodecError> {
+pub(crate) fn read_palette(data: &[u8], header: Option<&Header>) -> Result<Vec<u8>, CodecError> {
     let header = header.ok_or(CodecError::Invalid("PLTE"))?;
     let max_entries = if header.color == 3 {
         1_usize << header.bit_depth
@@ -353,7 +353,7 @@ fn read_palette(data: &[u8], header: Option<&Header>) -> Result<Vec<u8>, CodecEr
     Ok(data.to_vec())
 }
 
-fn read_trns(
+pub(crate) fn read_trns(
     data: &[u8],
     header: Option<&Header>,
     palette: Option<&[u8]>,
@@ -371,7 +371,7 @@ fn read_trns(
     Ok(data.to_vec())
 }
 
-enum Samples {
+pub(crate) enum Samples {
     /// Packed indexed pixels unpacked to one index byte per pixel.
     Indexed(Vec<u8>),
     /// Row-major 8-bit or big-endian 16-bit samples without row filter bytes.
@@ -380,7 +380,7 @@ enum Samples {
 
 /// Filters operate on whole bytes even for packed indices.
 /// Spec: PNG (Second Edition) §9.2 (filter types).
-fn decode_samples(chunks: &DecodedChunks) -> Result<Samples, CodecError> {
+pub(crate) fn decode_samples(chunks: &DecodedChunks) -> Result<Samples, CodecError> {
     let header = &chunks.header;
     let bpp = header.bytes_per_pixel()?;
     let indexed = header.color == 3;
@@ -655,7 +655,7 @@ fn paeth(left: u8, up: u8, up_left: u8) -> u8 {
     }
 }
 
-fn expand_rgba(chunks: &DecodedChunks, samples: &Samples) -> Result<Image, CodecError> {
+pub(crate) fn expand_rgba(chunks: &DecodedChunks, samples: &Samples) -> Result<Image, CodecError> {
     let pixel_count = chunks
         .header
         .width

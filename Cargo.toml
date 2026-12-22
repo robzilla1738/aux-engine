@@ -175,6 +175,13 @@ image-webp = "0.2.5"
 # ae-codec RFC 7932 Brotli decompression (WOFF 2.0 streams + HTTP Content-Encoding: br):
 # 100% pure-Rust, no unsafe API, BSD-3-Clause/MIT.
 brotli-decompressor = { version = "5.0.0", default-features = false, features = ["std"] }
+# ae-codec AVIF and JPEG XL decoders (IMG-01):
+# - `heifer`: #![forbid(unsafe_code)] pure-Rust AVIF/AVIS + gain-map decoder (MIT OR Apache-2.0, zero C/nasm).
+# - `jxl` (libjxl/jxl-rs): #![deny(unsafe_code)] pure-Rust JPEG XL decoder (BSD-3-Clause), 2.48x faster
+#   than `jxl-oxide` 0.12.6 on WPT `/jpegxl/resources` (47/52 valid files, 1235.68 ms vs 3059.35 ms).
+#   `brotli` feature stays off to avoid a duplicate `brotli-decompressor` major version (cargo-deny).
+heifer = { version = "=1.9.0", default-features = false, features = ["avif"] }
+jxl = { version = "=0.8.0", default-features = false, features = ["all-simd"] }
 
 
 [workspace.lints.rust]

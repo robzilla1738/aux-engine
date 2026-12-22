@@ -139,6 +139,22 @@ name = "image_webp_decode"
 path = "fuzz_targets/image_webp_decode.rs"
 
 [[bin]]
+name = "img_apng"
+path = "fuzz_targets/img_apng.rs"
+
+[[bin]]
+name = "img_avif"
+path = "fuzz_targets/img_avif.rs"
+
+[[bin]]
+name = "img_gainmap"
+path = "fuzz_targets/img_gainmap.rs"
+
+[[bin]]
+name = "img_jxl"
+path = "fuzz_targets/img_jxl.rs"
+
+[[bin]]
 name = "ipc_frame"
 path = "fuzz_targets/ipc_frame.rs"
 

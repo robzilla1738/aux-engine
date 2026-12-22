@@ -12,6 +12,10 @@
       "image_gif_decode",
       "image_bmp_decode",
       "image_ico_decode",
+      "img_apng",
+      "img_avif",
+      "img_gainmap",
+      "img_jxl",
       "compression_decode"
     ],
     "ae-css": [

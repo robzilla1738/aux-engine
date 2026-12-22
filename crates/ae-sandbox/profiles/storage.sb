@@ -1,0 +1,6 @@
+; Deny-by-default Seatbelt profile for the storage child role.
+; Currently permits sysctl-read only until the storage child process is wired
+; and its exact partition scope is traced.
+(version 1)
+(deny default)
+(allow sysctl-read)

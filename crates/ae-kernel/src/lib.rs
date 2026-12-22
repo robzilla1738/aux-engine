@@ -1121,7 +1121,7 @@ impl RendererPool {
             }) => {
                 handle.kill_and_reap();
                 Err(KernelError::ProtocolViolation(
-                    "renderer failed to enforce OS sandbox",
+                    "renderer sandbox not enforced (not isolated)",
                 ))
             }
             Ok(_) => {

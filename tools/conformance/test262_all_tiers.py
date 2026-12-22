@@ -723,6 +723,10 @@ def _crash_shard_report(test_id: str, reason: str) -> dict[str, Any]:
                 field: (1 if field == "unreported" else 0)
                 for field in COMPILED_COVERAGE_FIELDS
             },
+            "accounting": {
+                field: (1 if field == "not_run" else 0)
+                for field in ACCOUNTING_FIELDS
+            },
         }
         if tier != TIERS[0]:
             summary.update(

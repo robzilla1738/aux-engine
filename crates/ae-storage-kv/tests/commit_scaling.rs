@@ -1,0 +1,128 @@
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use ae_storage_kv::{DurableStore, KvError};
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let ticks = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let name = format!("ae-kv-scaling-{label}-{}-{id}-{ticks}", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        Self { path }
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn fill_inline_db(
+    store: &mut DurableStore,
+    target_bytes: usize,
+    value_size: usize,
+    batch_size: usize,
+) -> Result<(), KvError> {
+    let total_records = target_bytes.div_ceil(value_size);
+    let mut payload = vec![0xA5u8; value_size];
+    let mut index = 0usize;
+    while index < total_records {
+        let mut tx = store.transaction();
+        let end = (index + batch_size).min(total_records);
+        while index < end {
+            let key = format!("k/{index:08}");
+            let byte = u8::try_from(index & 0xff).unwrap_or(0);
+            payload[0] = byte;
+            tx.insert(key.as_bytes(), &payload)?;
+            index += 1;
+        }
+        store.commit(tx)?;
+    }
+    store.compact()?;
+    Ok(())
+}
+
+fn median_commit_time(store: &mut DurableStore, iterations: usize) -> Result<Duration, KvError> {
+    // Warm up once before timing.
+    {
+        let mut tx = store.transaction();
+        tx.insert(b"probe/warm", b"warmup-value-0123456789")?;
+        store.commit(tx)?;
+    }
+    let mut samples = Vec::with_capacity(iterations);
+    for i in 0..iterations {
+        let key = format!("probe/{i:06}");
+        let value = format!("val-{i:06}-0123456789abcdef0123456789abcdef");
+        let start = Instant::now();
+        let mut tx = store.transaction();
+        tx.insert(key.as_bytes(), value.as_bytes())?;
+        store.commit(tx)?;
+        samples.push(start.elapsed());
+    }
+    samples.sort();
+    Ok(samples[samples.len() / 2])
+}
+
+#[test]
+fn commit_cost_does_not_scale_with_db_size_medium() -> Result<(), KvError> {
+    let value_size = 3_584;
+    let small_dir = TempDir::new("1m");
+    let mut small = DurableStore::create(&small_dir.path)?;
+    fill_inline_db(&mut small, 1024 * 1024, value_size, 256)?;
+    let small_median = median_commit_time(&mut small, 25)?;
+    drop(small);
+
+    let medium_dir = TempDir::new("32m");
+    let mut medium = DurableStore::create(&medium_dir.path)?;
+    fill_inline_db(&mut medium, 32 * 1024 * 1024, value_size, 512)?;
+    let medium_median = median_commit_time(&mut medium, 25)?;
+    drop(medium);
+
+    let small_ns = small_median.as_nanos().max(1);
+    let medium_ns = medium_median.as_nanos();
+    let ratio = (medium_ns as f64) / (small_ns as f64);
+    assert!(
+        (0.0..=1.10).contains(&ratio) && ratio >= 0.0,
+        "commit median scaled with DB size: 1 MiB={small_median:?}, 32 MiB={medium_median:?} (ratio={ratio:.3})"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "writes a 1 GiB database; run with --release -- --ignored"]
+fn commit_cost_1mib_vs_1gib_within_10_percent() -> Result<(), KvError> {
+    let value_size = 3_584;
+    let small_dir = TempDir::new("1m-gate");
+    let mut small = DurableStore::create(&small_dir.path)?;
+    fill_inline_db(&mut small, 1024 * 1024, value_size, 512)?;
+    let small_median = median_commit_time(&mut small, 101)?;
+    drop(small);
+
+    let large_dir = TempDir::new("1g-gate");
+    let mut large = DurableStore::create(&large_dir.path)?;
+    fill_inline_db(&mut large, 1024 * 1024 * 1024, value_size, 2_048)?;
+    let large_median = median_commit_time(&mut large, 101)?;
+    drop(large);
+
+    let small_ns = small_median.as_nanos().max(1);
+    let large_ns = large_median.as_nanos();
+    let diff = small_ns.abs_diff(large_ns) as f64 / (small_ns as f64);
+    assert!(
+        diff <= 0.10,
+        "1 MiB vs 1 GiB commit median differs by {:.1}%: 1 MiB={small_median:?}, 1 GiB={large_median:?}",
+        diff * 100.0
+    );
+    Ok(())
+}

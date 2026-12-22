@@ -737,3 +737,676 @@ fn h2_reset_stream_emits_rst_frame_on_cancel() -> Result<(), Box<dyn std::error:
     )));
     Ok(())
 }
+
+type SrvResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+fn field_str(fields: &[HpackField], name: &[u8]) -> Option<String> {
+    fields
+        .iter()
+        .find(|f| f.name == name)
+        .and_then(|f| std::str::from_utf8(&f.value).ok())
+        .map(str::to_owned)
+}
+
+fn send_simple_h2_response(
+    h2: &mut H2Connection,
+    stream_id: u32,
+    status: &str,
+    body: &[u8],
+) -> Result<(), crate::h2::H2Error> {
+    h2.send_headers(
+        stream_id,
+        vec![
+            HpackField::new(b":status".to_vec(), status.as_bytes().to_vec()),
+            HpackField::new(
+                b"content-length".to_vec(),
+                body.len().to_string().into_bytes(),
+            ),
+        ],
+        body.is_empty(),
+        false,
+    )?;
+    if !body.is_empty() {
+        h2.send_data(stream_id, body, true)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn h2_multiplexes_100_parallel_streams_on_one_connection() -> Result<(), Box<dyn std::error::Error>>
+{
+    const STREAMS: usize = 100;
+    let (server_cfg, client_cfg) = localhost_tls_configs()?;
+    let listener = StdTcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_srv = Arc::clone(&accepts);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let server = thread::spawn(move || -> SrvResult {
+        let (mut tcp, _) = listener.accept()?;
+        accepts_srv.fetch_add(1, Ordering::Relaxed);
+        tcp.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let mut tls = ServerConnection::new(server_cfg)?;
+        let mut h2 = H2Connection::new(H2Role::Server);
+        let mut pending: Vec<(u32, String)> = Vec::new();
+        let mut responded = 0usize;
+        let mut buf = vec![0u8; 32 * 1024];
+
+        // Queue all 100 requests before replying to prove true concurrency on 1 socket.
+        while responded < STREAMS {
+            let mut io_conn = rustls::Stream::new(&mut tls, &mut tcp);
+            let n = io_conn.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            for ev in h2.receive(&buf[..n])? {
+                if let H2Event::Headers {
+                    stream_id, fields, ..
+                } = ev
+                {
+                    let path = field_str(&fields, b":path").unwrap_or_default();
+                    pending.push((stream_id, path));
+                }
+            }
+            if pending.len() == STREAMS && responded == 0 {
+                for (sid, path) in pending.drain(..) {
+                    let body = format!("ok:{path}");
+                    send_simple_h2_response(&mut h2, sid, "200", body.as_bytes())?;
+                    responded += 1;
+                }
+            }
+            let out = h2.take_output();
+            if !out.is_empty() {
+                io_conn.write_all(&out)?;
+                io_conn.flush()?;
+            }
+        }
+        // Keep the connection open until the client snapshots `h2_idle_connections`.
+        while !stop_srv.load(Ordering::Acquire) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    });
+
+    let service = NetworkService::new(test_ua(), client_cfg)?;
+    let partition = make_partition(30, "https", "localhost", Some(addr.port()))?;
+    let mut rxs = Vec::with_capacity(STREAMS);
+    for i in 0..STREAMS {
+        let url = format!("https://localhost:{}/s-{i}", addr.port());
+        let (_, rx) = service.start(RequestDescriptor::get(&url, partition.clone()))?;
+        rxs.push((i, rx));
+    }
+
+    for (i, rx) in rxs {
+        let (head, body) = collect_body(&rx, Duration::from_secs(10))?;
+        assert_eq!(head.protocol, NegotiatedProtocol::Http2);
+        assert_eq!(head.status, 200);
+        assert_eq!(String::from_utf8(body)?, format!("ok:/s-{i}"));
+    }
+    let stats = service.pool_stats()?;
+    assert_eq!(accepts.load(Ordering::Relaxed), 1);
+    assert_eq!(stats.tcp_tls_handshakes, 1);
+    assert_eq!(stats.h2_connections_established, 1);
+    assert_eq!(stats.streams_opened, STREAMS as u64);
+    assert_eq!(stats.streams_reused, (STREAMS - 1) as u64);
+    assert_eq!(stats.h2_idle_connections, 1);
+    stop.store(true, Ordering::Release);
+    drop(service);
+    server
+        .join()
+        .map_err(|_| "server panicked")?
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[test]
+fn h2_coalesces_matching_san_origins_and_isolates_partitions()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (server_cfg, client_cfg) = localhost_tls_configs()?;
+    let listener = StdTcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_srv = Arc::clone(&accepts);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+
+    let server = thread::spawn(move || -> SrvResult {
+        listener.set_nonblocking(true)?;
+        let mut workers = Vec::new();
+        while !stop_srv.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut tcp, _)) => {
+                    accepts_srv.fetch_add(1, Ordering::Relaxed);
+                    let cfg = Arc::clone(&server_cfg);
+                    workers.push(thread::spawn(move || -> SrvResult {
+                        tcp.set_nonblocking(false)?;
+                        tcp.set_read_timeout(Some(Duration::from_millis(500)))?;
+                        let mut tls = ServerConnection::new(cfg)?;
+                        let mut h2 = H2Connection::new(H2Role::Server);
+                        let mut buf = [0u8; 16384];
+                        loop {
+                            let mut io_conn = rustls::Stream::new(&mut tls, &mut tcp);
+                            match io_conn.read(&mut buf) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    for ev in h2.receive(&buf[..n])? {
+                                        if let H2Event::Headers {
+                                            stream_id, fields, ..
+                                        } = ev
+                                        {
+                                            let auth = field_str(&fields, b":authority")
+                                                .unwrap_or_default();
+                                            let path =
+                                                field_str(&fields, b":path").unwrap_or_default();
+                                            let body = format!("{auth}{path}");
+                                            send_simple_h2_response(
+                                                &mut h2,
+                                                stream_id,
+                                                "200",
+                                                body.as_bytes(),
+                                            )?;
+                                        }
+                                    }
+                                    let out = h2.take_output();
+                                    if !out.is_empty() {
+                                        io_conn.write_all(&out)?;
+                                        io_conn.flush()?;
+                                    }
+                                }
+                                Err(e)
+                                    if e.kind() == std::io::ErrorKind::WouldBlock
+                                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                                {
+                                    break;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        Ok(())
+                    }));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => return Err(Box::new(e)),
+            }
+        }
+        for w in workers {
+            let _ = w.join();
+        }
+        Ok(())
+    });
+
+    let service = NetworkService::new(test_ua(), client_cfg)?;
+    let p1 = make_partition(31, "https", "localhost", Some(addr.port()))?;
+    let p2 = make_partition(32, "https", "localhost", Some(addr.port()))?;
+
+    // First request establishes TLS/H2 for `localhost`.
+    let (_, rx) = service.start(RequestDescriptor::get(
+        &format!("https://localhost:{}/doc", addr.port()),
+        p1.clone(),
+    ))?;
+    let (_, body) = collect_body(&rx, Duration::from_secs(3))?;
+    assert_eq!(
+        String::from_utf8(body)?,
+        format!("localhost:{}/doc", addr.port())
+    );
+
+    // 12 requests to `127.0.0.1` (same IP + cert SAN + partition) must coalesce onto conn #1.
+    let mut coalesced_rxs = Vec::new();
+    for i in 0..12 {
+        let (_, rx) = service.start(RequestDescriptor::get(
+            &format!("https://127.0.0.1:{}/asset-{i}", addr.port()),
+            p1.clone(),
+        ))?;
+        coalesced_rxs.push((i, rx));
+    }
+    for (i, rx) in coalesced_rxs {
+        let (_, body) = collect_body(&rx, Duration::from_secs(3))?;
+        assert_eq!(
+            String::from_utf8(body)?,
+            format!("127.0.0.1:{}/asset-{i}", addr.port())
+        );
+    }
+    let mid_stats = service.pool_stats()?;
+    assert_eq!(accepts.load(Ordering::Relaxed), 1);
+    assert_eq!(mid_stats.tcp_tls_handshakes, 1);
+    assert_eq!(mid_stats.streams_coalesced, 12);
+
+    // Different StoragePartitionId must NEVER coalesce onto p1's socket.
+    let (_, rx_p2) = service.start(RequestDescriptor::get(
+        &format!("https://127.0.0.1:{}/isolated", addr.port()),
+        p2,
+    ))?;
+    let (_, body_p2) = collect_body(&rx_p2, Duration::from_secs(3))?;
+    assert_eq!(
+        String::from_utf8(body_p2)?,
+        format!("127.0.0.1:{}/isolated", addr.port())
+    );
+    assert_eq!(accepts.load(Ordering::Relaxed), 2);
+    assert_eq!(service.pool_stats()?.tcp_tls_handshakes, 2);
+
+    drop(service);
+    stop.store(true, Ordering::Release);
+    server
+        .join()
+        .map_err(|_| "server panicked")?
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[test]
+fn h2_retries_421_misdirected_uncoalesced_and_goaway_and_refused_stream()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (server_cfg, client_cfg) = localhost_tls_configs()?;
+    let listener = StdTcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let server = thread::spawn(move || -> SrvResult {
+        // Accept connections concurrently so retried /b, /refuse, and /goaway never block on conn 1.
+        listener.set_nonblocking(true)?;
+        let conn_idx = Arc::new(AtomicUsize::new(0));
+        let mut workers = Vec::new();
+        while !stop_srv.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut tcp, _)) => {
+                    let my_idx = conn_idx.fetch_add(1, Ordering::Relaxed);
+                    let cfg = Arc::clone(&server_cfg);
+                    let stop_w = Arc::clone(&stop_srv);
+                    workers.push(thread::spawn(move || -> SrvResult {
+                        tcp.set_nonblocking(false)?;
+                        tcp.set_read_timeout(Some(Duration::from_millis(800)))?;
+                        let mut tls = ServerConnection::new(cfg)?;
+                        let mut h2 = H2Connection::new(H2Role::Server);
+                        let mut buf = [0u8; 16384];
+                        let mut first_stream = 0u32;
+                        let mut refused_once = false;
+                        loop {
+                            let mut io_conn = rustls::Stream::new(&mut tls, &mut tcp);
+                            let n = match io_conn.read(&mut buf) {
+                                Ok(0) => break,
+                                Ok(n) => n,
+                                Err(e)
+                                    if e.kind() == std::io::ErrorKind::WouldBlock
+                                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                                {
+                                    if stop_w.load(Ordering::Acquire) {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                Err(_) => break,
+                            };
+                            for ev in h2.receive(&buf[..n])? {
+                                if let H2Event::Headers {
+                                    stream_id, fields, ..
+                                } = ev
+                                {
+                                    let path = field_str(&fields, b":path").unwrap_or_default();
+                                    let auth =
+                                        field_str(&fields, b":authority").unwrap_or_default();
+                                    if my_idx == 0 {
+                                        match path.as_str() {
+                                            "/a" => {
+                                                first_stream = stream_id;
+                                                send_simple_h2_response(
+                                                    &mut h2, stream_id, "200", b"ok:/a",
+                                                )?;
+                                            }
+                                            "/b" if auth.starts_with("127.0.0.1") => {
+                                                send_simple_h2_response(
+                                                    &mut h2,
+                                                    stream_id,
+                                                    "421",
+                                                    b"misdirected",
+                                                )?;
+                                            }
+                                            "/refuse" => {
+                                                if refused_once {
+                                                    send_simple_h2_response(
+                                                        &mut h2,
+                                                        stream_id,
+                                                        "200",
+                                                        b"retried:/refuse",
+                                                    )?;
+                                                } else {
+                                                    refused_once = true;
+                                                    h2.reset_stream(
+                                                        stream_id,
+                                                        crate::h2::ERROR_REFUSED_STREAM,
+                                                    )?;
+                                                }
+                                            }
+                                            "/goaway" => {
+                                                h2.send_goaway(
+                                                    first_stream,
+                                                    crate::h2::ERROR_NO_ERROR,
+                                                    b"drain",
+                                                );
+                                            }
+                                            _ => {
+                                                send_simple_h2_response(
+                                                    &mut h2, stream_id, "200", b"other",
+                                                )?;
+                                            }
+                                        }
+                                    } else {
+                                        let body = format!("retried:{path}");
+                                        send_simple_h2_response(
+                                            &mut h2,
+                                            stream_id,
+                                            "200",
+                                            body.as_bytes(),
+                                        )?;
+                                    }
+                                }
+                            }
+                            let out = h2.take_output();
+                            if !out.is_empty() {
+                                io_conn.write_all(&out)?;
+                                io_conn.flush()?;
+                            }
+                        }
+                        Ok(())
+                    }));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => return Err(Box::new(e)),
+            }
+        }
+        for w in workers {
+            let _ = w.join();
+        }
+        Ok(())
+    });
+
+    let service = NetworkService::new(test_ua(), client_cfg)?;
+    let p = make_partition(33, "https", "localhost", Some(addr.port()))?;
+
+    let (_, rx_a) = service.start(RequestDescriptor::get(
+        &format!("https://localhost:{}/a", addr.port()),
+        p.clone(),
+    ))?;
+    assert_eq!(
+        String::from_utf8(collect_body(&rx_a, Duration::from_secs(3))?.1)?,
+        "ok:/a"
+    );
+
+    // 421 Misdirected Request retries uncoalesced onto a new connection.
+    let (_, rx_b) = service.start(RequestDescriptor::get(
+        &format!("https://127.0.0.1:{}/b", addr.port()),
+        p.clone(),
+    ))?;
+    assert_eq!(
+        String::from_utf8(collect_body(&rx_b, Duration::from_secs(3))?.1)?,
+        "retried:/b"
+    );
+
+    // RST_STREAM(REFUSED_STREAM) retries transparently.
+    let (_, rx_r) = service.start(RequestDescriptor::get(
+        &format!("https://localhost:{}/refuse", addr.port()),
+        p.clone(),
+    ))?;
+    assert_eq!(
+        String::from_utf8(collect_body(&rx_r, Duration::from_secs(3))?.1)?,
+        "retried:/refuse"
+    );
+
+    // GOAWAY(last_stream_id < stream_id) retries transparently.
+    let (_, rx_g) = service.start(RequestDescriptor::get(
+        &format!("https://localhost:{}/goaway", addr.port()),
+        p,
+    ))?;
+    assert_eq!(
+        String::from_utf8(collect_body(&rx_g, Duration::from_secs(3))?.1)?,
+        "retried:/goaway"
+    );
+
+    let stats = service.pool_stats()?;
+    assert_eq!(stats.streams_retried_misdirected, 1);
+    assert_eq!(stats.streams_retried_refused, 1);
+    assert_eq!(stats.streams_retried_goaway, 1);
+    drop(service);
+    stop.store(true, Ordering::Release);
+    server
+        .join()
+        .map_err(|_| "server panicked")?
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[test]
+fn h2_sends_rfc9218_priority_header_and_priority_update_frame()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (server_cfg, client_cfg) = localhost_tls_configs()?;
+    let listener = StdTcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let (hdr_tx, hdr_rx) = mpsc::channel();
+    let (upd_tx, upd_rx) = mpsc::channel();
+
+    let server = thread::spawn(move || -> SrvResult {
+        let (mut tcp, _) = listener.accept()?;
+        tcp.set_read_timeout(Some(Duration::from_secs(3)))?;
+        let mut tls = ServerConnection::new(server_cfg)?;
+        let mut h2 = H2Connection::new(H2Role::Server);
+        let mut buf = [0u8; 16384];
+        loop {
+            let mut io_conn = rustls::Stream::new(&mut tls, &mut tcp);
+            let n = match io_conn.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            for ev in h2.receive(&buf[..n])? {
+                match ev {
+                    H2Event::Headers {
+                        stream_id, fields, ..
+                    } => {
+                        let prio = field_str(&fields, b"priority");
+                        let _ = hdr_tx.send(prio);
+                        h2.send_headers(
+                            stream_id,
+                            vec![HpackField::new(b":status".to_vec(), b"200".to_vec())],
+                            false,
+                            false,
+                        )?;
+                    }
+                    H2Event::PriorityUpdate {
+                        stream_id,
+                        priority,
+                    } => {
+                        let _ = upd_tx.send(priority.serialize());
+                        h2.send_data(stream_id, b"done", true)?;
+                    }
+                    _ => {}
+                }
+            }
+            let out = h2.take_output();
+            if !out.is_empty() {
+                io_conn.write_all(&out)?;
+                io_conn.flush()?;
+            }
+        }
+        Ok(())
+    });
+
+    let service = NetworkService::new(test_ua(), client_cfg)?;
+    let p = make_partition(34, "https", "localhost", Some(addr.port()))?;
+    let mut desc = RequestDescriptor::get(&format!("https://localhost:{}/prio", addr.port()), p);
+    desc.priority = RequestPriority::new(2, true);
+    let (id, rx) = service.start(desc)?;
+    assert_eq!(
+        hdr_rx.recv_timeout(Duration::from_secs(2))?,
+        Some("u=2, i".to_owned())
+    );
+    match rx.recv_timeout(Duration::from_secs(2))? {
+        LoadEvent::Head { head, .. } => assert_eq!(head.status, 200),
+        other => return Err(format!("expected Head, got {other:?}").into()),
+    }
+    service.set_priority(id, RequestPriority::new(0, false))?;
+    assert_eq!(upd_rx.recv_timeout(Duration::from_secs(2))?, "u=0");
+    let mut body = Vec::new();
+    loop {
+        match rx.recv_timeout(Duration::from_secs(2))? {
+            LoadEvent::Data { chunk, .. } => body.extend_from_slice(&chunk),
+            LoadEvent::End { .. } => break,
+            other => return Err(format!("unexpected event: {other:?}").into()),
+        }
+    }
+    assert_eq!(body, b"done");
+    drop(service);
+    server
+        .join()
+        .map_err(|_| "server panicked")?
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[test]
+fn h2_liveness_ping_closes_unresponsive_connection() -> Result<(), Box<dyn std::error::Error>> {
+    let (server_cfg, client_cfg) = localhost_tls_configs()?;
+    let listener = StdTcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+
+    let server = thread::spawn(move || -> SrvResult {
+        let (mut tcp, _) = listener.accept()?;
+        tcp.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let mut tls = ServerConnection::new(server_cfg)?;
+        let mut h2 = H2Connection::new(H2Role::Server);
+        let mut buf = [0u8; 16384];
+        let mut served = false;
+        while !served {
+            let mut io_conn = rustls::Stream::new(&mut tls, &mut tcp);
+            let n = io_conn.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            for ev in h2.receive(&buf[..n])? {
+                if let H2Event::Headers { stream_id, .. } = ev {
+                    send_simple_h2_response(&mut h2, stream_id, "200", b"hi")?;
+                    served = true;
+                }
+            }
+            let out = h2.take_output();
+            if !out.is_empty() {
+                io_conn.write_all(&out)?;
+                io_conn.flush()?;
+            }
+        }
+        // Black-hole subsequent PINGs by sleeping without calling h2.receive().
+        thread::sleep(Duration::from_millis(400));
+        Ok(())
+    });
+
+    let limits = PoolLimits {
+        idle_ping_interval: Duration::from_millis(50),
+        ping_timeout: Duration::from_millis(80),
+        max_idle_lifetime: Duration::from_secs(10),
+        ..PoolLimits::default()
+    };
+    let service = NetworkService::with_limits(test_ua(), client_cfg, limits)?;
+    let p = make_partition(35, "https", "localhost", Some(addr.port()))?;
+    let (_, rx) = service.start(RequestDescriptor::get(
+        &format!("https://localhost:{}/ping", addr.port()),
+        p,
+    ))?;
+    assert_eq!(collect_body(&rx, Duration::from_secs(2))?.1, b"hi");
+
+    thread::sleep(Duration::from_millis(260));
+    let stats = service.pool_stats()?;
+    assert!(stats.liveness_pings_sent >= 1, "expected PING probe");
+    assert_eq!(stats.liveness_timeouts, 1, "expected PING timeout eviction");
+    assert_eq!(stats.h2_idle_connections, 0);
+    drop(service);
+    server
+        .join()
+        .map_err(|_| "server panicked")?
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[test]
+fn h2_max_concurrent_streams_queues_in_priority_order() -> Result<(), Box<dyn std::error::Error>> {
+    let (server_cfg, client_cfg) = localhost_tls_configs()?;
+    let listener = StdTcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let (order_tx, order_rx) = mpsc::channel();
+
+    let server = thread::spawn(move || -> SrvResult {
+        let (mut tcp, _) = listener.accept()?;
+        tcp.set_read_timeout(Some(Duration::from_secs(3)))?;
+        let mut tls = ServerConnection::new(server_cfg)?;
+        let mut h2 = H2Connection::new(H2Role::Server);
+        // Advertise MAX_CONCURRENT_STREAMS = 1 so excess requests queue in the pool.
+        h2.send_settings(&[(0x3, 1)]);
+        let mut buf = [0u8; 16384];
+        let mut seen = 0usize;
+        while seen < 3 {
+            let mut io_conn = rustls::Stream::new(&mut tls, &mut tcp);
+            let n = io_conn.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            for ev in h2.receive(&buf[..n])? {
+                if let H2Event::Headers {
+                    stream_id, fields, ..
+                } = ev
+                {
+                    let path = field_str(&fields, b":path").unwrap_or_default();
+                    let _ = order_tx.send(path.clone());
+                    send_simple_h2_response(&mut h2, stream_id, "200", path.as_bytes())?;
+                    seen += 1;
+                }
+            }
+            let out = h2.take_output();
+            if !out.is_empty() {
+                io_conn.write_all(&out)?;
+                io_conn.flush()?;
+            }
+        }
+        Ok(())
+    });
+
+    let limits = PoolLimits {
+        max_streams_per_connection: 1,
+        ..PoolLimits::default()
+    };
+    let service = NetworkService::with_limits(test_ua(), client_cfg, limits)?;
+    let p = make_partition(36, "https", "localhost", Some(addr.port()))?;
+    let mut r1 = RequestDescriptor::get(
+        &format!("https://localhost:{}/first", addr.port()),
+        p.clone(),
+    );
+    r1.priority = RequestPriority::new(3, false);
+    let mut r2 =
+        RequestDescriptor::get(&format!("https://localhost:{}/low", addr.port()), p.clone());
+    r2.priority = RequestPriority::new(7, false);
+    let mut r3 = RequestDescriptor::get(&format!("https://localhost:{}/high", addr.port()), p);
+    r3.priority = RequestPriority::new(0, false);
+
+    let (_, rx1) = service.start(r1)?;
+    let (_, rx2) = service.start(r2)?;
+    let (_, rx3) = service.start(r3)?;
+    assert_eq!(collect_body(&rx1, Duration::from_secs(3))?.1, b"/first");
+    assert_eq!(collect_body(&rx2, Duration::from_secs(3))?.1, b"/low");
+    assert_eq!(collect_body(&rx3, Duration::from_secs(3))?.1, b"/high");
+    let order = vec![
+        order_rx.recv_timeout(Duration::from_secs(1))?,
+        order_rx.recv_timeout(Duration::from_secs(1))?,
+        order_rx.recv_timeout(Duration::from_secs(1))?,
+    ];
+    // All 3 waiters queued before handshake finished, so RFC 9218 urgency order
+    // (0 -> 3 -> 7) wins strictly: /high, /first, /low.
+    assert_eq!(order, vec!["/high", "/first", "/low"]);
+    drop(service);
+    server
+        .join()
+        .map_err(|_| "server panicked")?
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}

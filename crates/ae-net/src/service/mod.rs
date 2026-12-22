@@ -14,6 +14,7 @@
 //! Loading), RFC 9110/9112/9113, RFC 9218, RFC 6265bis.
 
 pub(crate) mod loader;
+mod pool;
 mod reactor;
 pub mod resolver;
 #[cfg(test)]
@@ -40,6 +41,7 @@ use crate::ua::UserAgent;
 pub use loader::{
     CookieSelection, is_same_site_for_cookies, select_cookie_header, store_response_cookies,
 };
+pub use pool::{PoolLimits, PoolStats};
 use reactor::{ReactorHandle, ReactorMsg};
 pub use resolver::{InitialTransport, ResolverStats, select_initial_transport};
 
@@ -261,7 +263,12 @@ impl NetworkService {
         user_agent: UserAgent,
         tls_config: Arc<rustls::ClientConfig>,
     ) -> Result<Self, ClientError> {
-        Self::with_resolver_config(user_agent, tls_config, ResolverConfig::system())
+        Self::with_configs(
+            user_agent,
+            tls_config,
+            ResolverConfig::system(),
+            PoolLimits::default(),
+        )
     }
 
     /// Creates a service configured with explicit DNS transports, split-horizon
@@ -271,7 +278,31 @@ impl NetworkService {
         tls_config: Arc<rustls::ClientConfig>,
         resolver_config: ResolverConfig,
     ) -> Result<Self, ClientError> {
-        let reactor = ReactorHandle::spawn(user_agent, tls_config, resolver_config)?;
+        Self::with_configs(
+            user_agent,
+            tls_config,
+            resolver_config,
+            PoolLimits::default(),
+        )
+    }
+
+    /// Creates a service using `tls_config` and custom HTTP/2 pool limits.
+    pub fn with_limits(
+        user_agent: UserAgent,
+        tls_config: Arc<rustls::ClientConfig>,
+        limits: PoolLimits,
+    ) -> Result<Self, ClientError> {
+        Self::with_configs(user_agent, tls_config, ResolverConfig::system(), limits)
+    }
+
+    /// Creates a service with explicit DNS resolver and HTTP/2 pool limits.
+    pub fn with_configs(
+        user_agent: UserAgent,
+        tls_config: Arc<rustls::ClientConfig>,
+        resolver_config: ResolverConfig,
+        limits: PoolLimits,
+    ) -> Result<Self, ClientError> {
+        let reactor = ReactorHandle::spawn(user_agent, tls_config, resolver_config, limits)?;
         Ok(Self {
             reactor,
             next_id: AtomicU64::new(1),
@@ -399,6 +430,15 @@ impl NetworkService {
         })?;
         rx.recv()
             .map_err(|_| ClientError::Transport("reactor stopped before clear reply".to_owned()))
+    }
+
+    /// Returns a snapshot of HTTP/2 pool and coalescing metrics.
+    pub fn pool_stats(&self) -> Result<PoolStats, ClientError> {
+        let (reply, rx) = mpsc::channel();
+        self.reactor.send_msg(ReactorMsg::PoolStats { reply })?;
+        rx.recv().map_err(|_| {
+            ClientError::Transport("reactor stopped before pool stats reply".to_owned())
+        })
     }
 
     /// OS thread id of the single reactor thread.

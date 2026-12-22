@@ -1,0 +1,739 @@
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener as StdTcpListener};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use ae_base::{SiteKey, StoragePartitionId};
+use ae_url::{Host, Origin};
+use mio::net::{TcpListener as MioTcpListener, TcpStream as MioTcpStream};
+use mio::{Events, Interest, Poll, Token};
+use rustls::ServerConnection;
+
+use super::*;
+use crate::h2::{ERROR_CANCEL, H2Connection, H2Event, H2Role};
+use crate::hpack::HpackField;
+use crate::tls::ALPN_H2;
+use crate::tls_loopback_tests::{test_client_config, test_server_config};
+
+fn test_ua() -> UserAgent {
+    UserAgent::chromium_compatible(crate::ua::Platform::MacOs, 140)
+}
+
+fn make_partition(
+    id: u64,
+    scheme: &str,
+    host: &str,
+    port: Option<u16>,
+) -> Result<NetworkPartitionKey, Box<dyn std::error::Error>> {
+    let site = SiteKey::new(scheme, host)?;
+    let origin = Origin::new_tuple(scheme, Host::parse(host, false)?, port);
+    Ok(NetworkPartitionKey::new(
+        StoragePartitionId::new(id),
+        site.clone(),
+        site,
+        origin,
+    ))
+}
+
+fn localhost_tls_configs()
+-> Result<(Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>), Box<dyn std::error::Error>> {
+    let server_cfg =
+        test_server_config(&[ALPN_H2, crate::tls::ALPN_HTTP11]).map_err(|e| e.to_string())?;
+    let client_cfg = test_client_config();
+    Ok((server_cfg, client_cfg))
+}
+
+fn collect_body(
+    rx: &Receiver<LoadEvent>,
+    timeout: Duration,
+) -> Result<(ResponseHead, Vec<u8>), Box<dyn std::error::Error>> {
+    let deadline = Instant::now() + timeout;
+    let mut head = None;
+    let mut body = Vec::new();
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err("timed out waiting for LoadEvent".into());
+        }
+        match rx.recv_timeout(rem)? {
+            LoadEvent::Redirect { .. } => {}
+            LoadEvent::Head { head: h, .. } => head = Some(h),
+            LoadEvent::Data { chunk, .. } => body.extend_from_slice(&chunk),
+            LoadEvent::End { .. } => {
+                return Ok((head.ok_or("End before Head")?, body));
+            }
+            LoadEvent::Failed { error, .. } => return Err(format!("load failed: {error}").into()),
+        }
+    }
+}
+
+#[test]
+fn idle_reactor_blocks_with_zero_wakeups() -> Result<(), Box<dyn std::error::Error>> {
+    let service = NetworkService::with_platform_tls(test_ua())?;
+    thread::sleep(Duration::from_millis(20));
+    let before = service.poll_iterations();
+    thread::sleep(Duration::from_millis(200));
+    let after = service.poll_iterations();
+    assert_eq!(
+        before, after,
+        "idle reactor woke up unexpectedly: before={before} after={after}"
+    );
+    assert_eq!(service.active_loads(), 0);
+    Ok(())
+}
+
+#[test]
+fn thousand_concurrent_loopback_requests_on_one_reactor_thread()
+-> Result<(), Box<dyn std::error::Error>> {
+    const TOTAL: usize = 1000;
+    let listener = StdTcpListener::bind("127.0.0.1:0")?;
+    let addr: SocketAddr = listener.local_addr()?;
+    listener.set_nonblocking(true)?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let served = Arc::new(AtomicUsize::new(0));
+    let served_srv = Arc::clone(&served);
+
+    let server = thread::spawn(move || -> std::io::Result<()> {
+        let mut poll = Poll::new()?;
+        let mut events = Events::with_capacity(1024);
+        let mut listener = MioTcpListener::from_std(listener);
+        poll.registry()
+            .register(&mut listener, Token(0), Interest::READABLE)?;
+        let mut conns: HashMap<usize, (MioTcpStream, Vec<u8>, Vec<u8>, usize)> = HashMap::new();
+        let mut next_tok = 1usize;
+        let mut buf = [0u8; 4096];
+
+        while !stop_srv.load(Ordering::Acquire) {
+            poll.poll(&mut events, Some(Duration::from_millis(10)))?;
+            for ev in &events {
+                if ev.token() == Token(0) {
+                    loop {
+                        match listener.accept() {
+                            Ok((mut stream, _)) => {
+                                let tok = next_tok;
+                                next_tok += 1;
+                                poll.registry().register(
+                                    &mut stream,
+                                    Token(tok),
+                                    Interest::READABLE,
+                                )?;
+                                conns.insert(tok, (stream, Vec::new(), Vec::new(), 0));
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    continue;
+                }
+                let tok = ev.token().0;
+                let mut done = false;
+                if let Some((stream, req, resp, off)) = conns.get_mut(&tok) {
+                    if ev.is_readable() && resp.is_empty() {
+                        loop {
+                            match stream.read(&mut buf) {
+                                Ok(0) => {
+                                    done = true;
+                                    break;
+                                }
+                                Ok(n) => {
+                                    req.extend_from_slice(&buf[..n]);
+                                    if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n")
+                                    {
+                                        let head = String::from_utf8_lossy(&req[..pos]);
+                                        let path = head
+                                            .lines()
+                                            .next()
+                                            .and_then(|l| l.split_whitespace().nth(1))
+                                            .unwrap_or("/");
+                                        let body = format!("ok:{path}");
+                                        *resp = format!(
+                                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                            body.len()
+                                        )
+                                        .into_bytes();
+                                        poll.registry().reregister(
+                                            stream,
+                                            Token(tok),
+                                            Interest::WRITABLE,
+                                        )?;
+                                        break;
+                                    }
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                                Err(_) => {
+                                    done = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if !resp.is_empty() && !done {
+                        while *off < resp.len() {
+                            match stream.write(&resp[*off..]) {
+                                Ok(0) => {
+                                    done = true;
+                                    break;
+                                }
+                                Ok(n) => *off += n,
+                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                                Err(_) => {
+                                    done = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if *off >= resp.len() {
+                            served_srv.fetch_add(1, Ordering::Relaxed);
+                            done = true;
+                        }
+                    }
+                }
+                if done && let Some((mut stream, _, _, _)) = conns.remove(&tok) {
+                    let _ = poll.registry().deregister(&mut stream);
+                }
+            }
+        }
+        Ok(())
+    });
+
+    let service = NetworkService::with_platform_tls(test_ua())?;
+    let reactor_tid = service.reactor_thread_id();
+    let partition = make_partition(1, "http", "127.0.0.1", Some(addr.port()))?;
+
+    let mut handles = Vec::with_capacity(TOTAL);
+    for i in 0..TOTAL {
+        let url = format!("http://{addr}/item-{i}");
+        let (id, rx) = service.start(RequestDescriptor::get(&url, partition.clone()))?;
+        handles.push((i, id, rx));
+    }
+    assert_eq!(service.reactor_thread_id(), reactor_tid);
+
+    for (i, _id, rx) in handles {
+        let (head, body) = collect_body(&rx, Duration::from_secs(20))?;
+        assert_eq!(head.status, 200, "request {i} status");
+        assert_eq!(
+            String::from_utf8(body)?,
+            format!("ok:/item-{i}"),
+            "request {i} body mismatch"
+        );
+    }
+    assert_eq!(service.active_loads(), 0);
+    assert_eq!(served.load(Ordering::Relaxed), TOTAL);
+    stop.store(true, Ordering::Release);
+    server.join().map_err(|_| "server panicked")??;
+    Ok(())
+}
+
+#[test]
+fn cancel_closes_http1_socket_within_5ms() -> Result<(), Box<dyn std::error::Error>> {
+    let listener = StdTcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let (eof_tx, eof_rx) = mpsc::channel();
+    let server = thread::spawn(move || -> std::io::Result<()> {
+        let (mut stream, _) = listener.accept()?;
+        stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let mut req_buf = [0u8; 4096];
+        let _ = stream.read(&mut req_buf)?;
+        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\nhello")?;
+        stream.flush()?;
+        let mut drain = [0u8; 64];
+        loop {
+            match stream.read(&mut drain) {
+                Ok(0) => {
+                    let _ = eof_tx.send(Instant::now());
+                    break;
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        Ok(())
+    });
+
+    let service = NetworkService::with_platform_tls(test_ua())?;
+    let partition = make_partition(2, "http", "127.0.0.1", Some(addr.port()))?;
+    let mut desc = RequestDescriptor::get(&format!("http://{addr}/slow"), partition);
+    desc.initial_credit = 0;
+    let (id, rx) = service.start(desc)?;
+
+    // Wait for Head so the socket is open and stalled in zero-credit idle state.
+    loop {
+        match rx.recv_timeout(Duration::from_secs(2))? {
+            LoadEvent::Head { .. } => break,
+            LoadEvent::Failed { error, .. } => return Err(format!("unexpected: {error}").into()),
+            _ => {}
+        }
+    }
+    // Allow the reactor to finish deregistering the zero-credit socket and park
+    // in `poll.poll`, then verify it stays completely asleep with zero wakeups.
+    thread::sleep(Duration::from_millis(15));
+    let polls_before = service.poll_iterations();
+    thread::sleep(Duration::from_millis(120));
+    let polls_after = service.poll_iterations();
+    assert_eq!(
+        polls_before, polls_after,
+        "paused/zero-credit load busy-spun reactor: {polls_before} -> {polls_after}"
+    );
+
+    let start = Instant::now();
+    service.cancel(id)?;
+    let failed_at = loop {
+        match rx.recv_timeout(Duration::from_secs(1))? {
+            LoadEvent::Failed {
+                error: LoadError::Cancelled,
+                ..
+            } => break Instant::now(),
+            LoadEvent::Failed { error, .. } => return Err(format!("wrong error: {error}").into()),
+            _ => {}
+        }
+    };
+    let eof_at = eof_rx.recv_timeout(Duration::from_secs(1))?;
+    let cancel_ms = failed_at.duration_since(start).as_secs_f64() * 1000.0;
+    let eof_ms = eof_at.duration_since(start).as_secs_f64() * 1000.0;
+    assert!(
+        cancel_ms <= 5.0 && eof_ms <= 5.0,
+        "cancel exceeded 5 ms budget: event={cancel_ms:.3}ms eof={eof_ms:.3}ms"
+    );
+    assert_eq!(service.active_loads(), 0);
+    server.join().map_err(|_| "server panicked")??;
+    Ok(())
+}
+
+#[test]
+fn cancel_resets_h2_stream_within_5ms() -> Result<(), Box<dyn std::error::Error>> {
+    let (server_cfg, client_cfg) = localhost_tls_configs()?;
+    let listener = StdTcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let (rst_tx, rst_rx) = mpsc::channel();
+
+    let server = thread::spawn(
+        move || -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            let (mut tcp, _) = listener.accept()?;
+            tcp.set_read_timeout(Some(Duration::from_secs(2)))?;
+            let mut tls = ServerConnection::new(server_cfg)?;
+            let mut h2 = H2Connection::new(H2Role::Server);
+            let mut sent_headers = false;
+            let mut buf = [0u8; 16384];
+            let mut stream_id = 0u32;
+
+            loop {
+                let mut io_conn = rustls::Stream::new(&mut tls, &mut tcp);
+                let n = match io_conn.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                    Err(_) => break,
+                };
+                let events = h2.receive(&buf[..n])?;
+                for ev in events {
+                    match ev {
+                        H2Event::Headers { stream_id: sid, .. } if !sent_headers => {
+                            stream_id = sid;
+                            h2.send_headers(
+                                sid,
+                                vec![HpackField::new(b":status".to_vec(), b"200".to_vec())],
+                                false,
+                                false,
+                            )?;
+                            sent_headers = true;
+                        }
+                        H2Event::StreamReset {
+                            stream_id: sid,
+                            error_code,
+                        } if sid == stream_id => {
+                            let _ = rst_tx.send((error_code, Instant::now()));
+                            return Ok(());
+                        }
+                        _ => {}
+                    }
+                }
+                let out = h2.take_output();
+                if !out.is_empty() {
+                    io_conn.write_all(&out)?;
+                    io_conn.flush()?;
+                }
+            }
+            Ok(())
+        },
+    );
+
+    let service = NetworkService::new(test_ua(), client_cfg)?;
+    let partition = make_partition(3, "https", "localhost", Some(addr.port()))?;
+    let (id, rx) = service.start(RequestDescriptor::get(
+        &format!("https://localhost:{}/stall", addr.port()),
+        partition,
+    ))?;
+
+    loop {
+        match rx.recv_timeout(Duration::from_secs(3))? {
+            LoadEvent::Head { head, .. } => {
+                assert_eq!(head.protocol, NegotiatedProtocol::Http2);
+                assert_eq!(head.status, 200);
+                break;
+            }
+            LoadEvent::Failed { error, .. } => return Err(format!("unexpected: {error}").into()),
+            _ => {}
+        }
+    }
+
+    let start = Instant::now();
+    service.cancel(id)?;
+    let (code, rst_at) = rst_rx.recv_timeout(Duration::from_secs(2))?;
+    let rst_ms = rst_at.duration_since(start).as_secs_f64() * 1000.0;
+    assert_eq!(code, ERROR_CANCEL);
+    assert!(rst_ms <= 5.0, "H2 RST_STREAM exceeded 5 ms: {rst_ms:.3}ms");
+    assert_eq!(service.active_loads(), 0);
+    server
+        .join()
+        .map_err(|_| "server panicked")?
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[test]
+fn credit_backpressure_and_pause_control_delivery() -> Result<(), Box<dyn std::error::Error>> {
+    const PAYLOAD_LEN: usize = 65_536;
+    let payload: Vec<u8> = (0..PAYLOAD_LEN)
+        .map(|i| u8::try_from(i % 251).unwrap_or(0))
+        .collect();
+    let payload_srv = payload.clone();
+    let listener = StdTcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+
+    let server = thread::spawn(move || -> std::io::Result<()> {
+        let (mut stream, _) = listener.accept()?;
+        let mut req = [0u8; 2048];
+        let _ = stream.read(&mut req)?;
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload_srv.len()
+        );
+        stream.write_all(header.as_bytes())?;
+        stream.write_all(&payload_srv)?;
+        stream.flush()?;
+        Ok(())
+    });
+
+    let service = NetworkService::with_platform_tls(test_ua())?;
+    let partition = make_partition(4, "http", "127.0.0.1", Some(addr.port()))?;
+    let mut desc = RequestDescriptor::get(&format!("http://{addr}/stream"), partition);
+    desc.initial_credit = 0;
+    let (id, rx) = service.start(desc)?;
+
+    match rx.recv_timeout(Duration::from_secs(2))? {
+        LoadEvent::Head { head, .. } => assert_eq!(head.status, 200),
+        other => return Err(format!("expected Head, got {other:?}").into()),
+    }
+    assert!(
+        rx.recv_timeout(Duration::from_millis(80)).is_err(),
+        "zero-credit load must not emit Data"
+    );
+
+    let mut received = Vec::new();
+    service.credit(id, 1024)?;
+    match rx.recv_timeout(Duration::from_secs(2))? {
+        LoadEvent::Data { chunk, .. } => {
+            assert_eq!(chunk.len(), 1024);
+            received.extend_from_slice(&chunk);
+        }
+        other => return Err(format!("expected 1024-byte Data, got {other:?}").into()),
+    }
+    service.pause(id)?;
+    assert!(
+        rx.recv_timeout(Duration::from_millis(60)).is_err(),
+        "paused load must not emit Data"
+    );
+
+    service.credit(id, PAYLOAD_LEN)?;
+    loop {
+        match rx.recv_timeout(Duration::from_secs(2))? {
+            LoadEvent::Data { chunk, .. } => received.extend_from_slice(&chunk),
+            LoadEvent::End { .. } => break,
+            other => return Err(format!("unexpected event: {other:?}").into()),
+        }
+    }
+    assert_eq!(received, payload);
+    server.join().map_err(|_| "server panicked")??;
+    Ok(())
+}
+
+#[test]
+fn h2_backpressure_withholds_window_update_until_credit() -> Result<(), Box<dyn std::error::Error>>
+{
+    let (server_cfg, client_cfg) = localhost_tls_configs()?;
+    let listener = StdTcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let payload = vec![0x42u8; 32 * 1024];
+    let payload_srv = payload.clone();
+    let (wu_tx, wu_rx) = mpsc::channel();
+
+    let server = thread::spawn(
+        move || -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            let (mut tcp, _) = listener.accept()?;
+            tcp.set_read_timeout(Some(Duration::from_secs(3)))?;
+            let mut tls = ServerConnection::new(server_cfg)?;
+            let mut h2 = H2Connection::new(H2Role::Server);
+            let mut buf = [0u8; 16384];
+            let mut sent = false;
+
+            loop {
+                let mut io_conn = rustls::Stream::new(&mut tls, &mut tcp);
+                let n = match io_conn.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(_) => break,
+                };
+                for ev in h2.receive(&buf[..n])? {
+                    match ev {
+                        H2Event::Headers { stream_id, .. } if !sent => {
+                            h2.send_headers(
+                                stream_id,
+                                vec![HpackField::new(b":status".to_vec(), b"200".to_vec())],
+                                false,
+                                false,
+                            )?;
+                            let _ = h2.send_data(stream_id, &payload_srv[..16_384], false);
+                            let _ = h2.send_data(stream_id, &payload_srv[16_384..], true);
+                            sent = true;
+                        }
+                        H2Event::WindowUpdate {
+                            stream_id,
+                            increment,
+                        } if stream_id == 0 && increment < 1_000_000 => {
+                            let _ = wu_tx.send(increment);
+                        }
+                        _ => {}
+                    }
+                }
+                let out = h2.take_output();
+                if !out.is_empty() {
+                    io_conn.write_all(&out)?;
+                    io_conn.flush()?;
+                }
+            }
+            Ok(())
+        },
+    );
+
+    let service = NetworkService::new(test_ua(), client_cfg)?;
+    let partition = make_partition(5, "https", "localhost", Some(addr.port()))?;
+    let mut desc = RequestDescriptor::get(
+        &format!("https://localhost:{}/h2-bp", addr.port()),
+        partition,
+    );
+    desc.initial_credit = 0;
+    let (id, rx) = service.start(desc)?;
+
+    match rx.recv_timeout(Duration::from_secs(3))? {
+        LoadEvent::Head { head, .. } => assert_eq!(head.protocol, NegotiatedProtocol::Http2),
+        other => return Err(format!("expected Head, got {other:?}").into()),
+    }
+    assert!(
+        rx.recv_timeout(Duration::from_millis(80)).is_err(),
+        "zero-credit H2 load must not emit Data"
+    );
+    assert!(
+        wu_rx.recv_timeout(Duration::from_millis(80)).is_err(),
+        "H2 WINDOW_UPDATE must be withheld until credit is granted"
+    );
+
+    service.credit(id, 4096)?;
+    let mut received = Vec::new();
+    match rx.recv_timeout(Duration::from_secs(2))? {
+        LoadEvent::Data { chunk, .. } => {
+            assert_eq!(chunk.len(), 4096);
+            received.extend_from_slice(&chunk);
+        }
+        other => return Err(format!("expected Data, got {other:?}").into()),
+    }
+    let inc = wu_rx.recv_timeout(Duration::from_secs(2))?;
+    assert_eq!(inc, 4096);
+
+    service.credit(id, payload.len())?;
+    loop {
+        match rx.recv_timeout(Duration::from_secs(2))? {
+            LoadEvent::Data { chunk, .. } => received.extend_from_slice(&chunk),
+            LoadEvent::End { .. } => break,
+            other => return Err(format!("unexpected: {other:?}").into()),
+        }
+    }
+    assert_eq!(received, payload);
+    drop(service);
+    server
+        .join()
+        .map_err(|_| "server panicked")?
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[test]
+fn shared_partition_cookies_and_cross_origin_redirect_isolation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let listener_a = StdTcpListener::bind("127.0.0.1:0")?;
+    let addr_a = listener_a.local_addr()?;
+    let listener_b = StdTcpListener::bind("127.0.0.1:0")?;
+    let addr_b = listener_b.local_addr()?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_a = Arc::clone(&stop);
+
+    let srv_a = thread::spawn(move || -> std::io::Result<()> {
+        for stream in listener_a.incoming().flatten() {
+            if stop_a.load(Ordering::Acquire) {
+                break;
+            }
+            let mut s = stream;
+            let mut buf = [0u8; 4096];
+            let n = s.read(&mut buf)?;
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let path = req
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("/");
+            let cookie = req
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("cookie:"))
+                .map(|l| l[7..].trim().to_owned())
+                .unwrap_or_default();
+            let resp = match path {
+                "/login" => {
+                    "HTTP/1.1 200 OK\r\nSet-Cookie: sid=alpha; Path=/\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_owned()
+                }
+                "/Bounce" => {
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://{addr_b}/echo\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                }
+                _ => {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{cookie}",
+                        cookie.len()
+                    )
+                }
+            };
+            let _ = s.write_all(resp.as_bytes());
+        }
+        Ok(())
+    });
+
+    let srv_b = thread::spawn(move || -> std::io::Result<()> {
+        let (mut s, _) = listener_b.accept()?;
+        let mut buf = [0u8; 4096];
+        let n = s.read(&mut buf)?;
+        let req = String::from_utf8_lossy(&buf[..n]);
+        let has_auth = req
+            .lines()
+            .any(|l| l.to_ascii_lowercase().starts_with("authorization:"));
+        let has_cookie = req
+            .lines()
+            .any(|l| l.to_ascii_lowercase().starts_with("cookie:"));
+        let body = format!("auth={has_auth};cookie={has_cookie}");
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        s.write_all(resp.as_bytes())?;
+        Ok(())
+    });
+
+    let service = NetworkService::with_platform_tls(test_ua())?;
+    let p1 = make_partition(10, "http", "127.0.0.1", Some(addr_a.port()))?;
+    let p2 = make_partition(20, "http", "127.0.0.1", Some(addr_a.port()))?;
+
+    let mut login = RequestDescriptor::get(&format!("http://{addr_a}/login"), p1.clone());
+    login.client_origin = Some(p1.origin.clone());
+    let (_, rx) = service.start(login)?;
+    assert_eq!(collect_body(&rx, Duration::from_secs(2))?.0.status, 200);
+
+    // Same partition sees stored cookie.
+    let mut check1 = RequestDescriptor::get(&format!("http://{addr_a}/whoami"), p1.clone());
+    check1.client_origin = Some(p1.origin.clone());
+    let (_, rx) = service.start(check1)?;
+    let (_, body) = collect_body(&rx, Duration::from_secs(2))?;
+    assert_eq!(String::from_utf8(body)?, "sid=alpha");
+
+    // Different StoragePartitionId sees empty jar.
+    let mut check2 = RequestDescriptor::get(&format!("http://{addr_a}/whoami"), p2.clone());
+    check2.client_origin = Some(p2.origin.clone());
+    let (_, rx) = service.start(check2)?;
+    let (_, body) = collect_body(&rx, Duration::from_secs(2))?;
+    assert_eq!(String::from_utf8(body)?, "");
+
+    // Direct query uses the exact same single cookie-selection implementation.
+    assert_eq!(
+        service.select_cookies(
+            p1.clone(),
+            &format!("http://{addr_a}/whoami"),
+            Some(p1.origin.clone()),
+            Vec::new(),
+            false,
+            "GET",
+            crate::cache::now_unix(),
+        )?,
+        Some("sid=alpha".to_owned())
+    );
+
+    // Cross-origin redirect strips Authorization and Cookie headers.
+    let mut bounce = RequestDescriptor::get(&format!("http://{addr_a}/Bounce"), p1.clone());
+    bounce.client_origin = Some(p1.origin);
+    drop(bounce.headers.append_str("authorization", "Bearer secret"));
+    let (_, rx) = service.start(bounce)?;
+    let mut saw_redirect = false;
+    let mut redir_body = Vec::new();
+    loop {
+        match rx.recv_timeout(Duration::from_secs(2))? {
+            LoadEvent::Redirect { status, .. } => {
+                assert_eq!(status, 302);
+                saw_redirect = true;
+            }
+            LoadEvent::Data { chunk, .. } => redir_body.extend_from_slice(&chunk),
+            LoadEvent::End { .. } => break,
+            LoadEvent::Head { .. } => {}
+            LoadEvent::Failed { error, .. } => return Err(format!("bounce failed: {error}").into()),
+        }
+    }
+    assert!(saw_redirect);
+    // RFC 6265bis: cookies are host+scheme scoped (not port scoped), so
+    // `127.0.0.1:a -> 127.0.0.1:b` strips origin-scoped `Authorization` while
+    // keeping same-site host cookies.
+    assert_eq!(String::from_utf8(redir_body)?, "auth=false;cookie=true");
+
+    // Priority command updates cleanly without disturbing active/idle state.
+    let (pri_id, pri_rx) = service.start(RequestDescriptor::get(
+        &format!("http://{addr_a}/whoami"),
+        p2,
+    ))?;
+    service.set_priority(pri_id, RequestPriority::new(0, true))?;
+    assert_eq!(collect_body(&pri_rx, Duration::from_secs(2))?.0.status, 200);
+
+    stop.store(true, Ordering::Release);
+    drop(std::net::TcpStream::connect(addr_a));
+    srv_a.join().map_err(|_| "srv_a panicked")??;
+    srv_b.join().map_err(|_| "srv_b panicked")??;
+    Ok(())
+}
+
+#[test]
+fn h2_reset_stream_emits_rst_frame_on_cancel() -> Result<(), Box<dyn std::error::Error>> {
+    let mut client = H2Connection::new(H2Role::Client);
+    let sid = client.start_stream(
+        crate::h2::request_headers("GET", "https", "example.test", "/", None),
+        false,
+    )?;
+    let opening = client.take_output();
+    let mut server = H2Connection::new(H2Role::Server);
+    let _ = server.receive(&opening)?;
+
+    client.reset_stream(sid, ERROR_CANCEL)?;
+    let wire = client.take_output();
+    let events = server.receive(&wire)?;
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        H2Event::StreamReset { stream_id, error_code } if *stream_id == sid && *error_code == ERROR_CANCEL
+    )));
+    Ok(())
+}

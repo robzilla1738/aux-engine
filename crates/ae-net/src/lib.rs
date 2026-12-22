@@ -83,6 +83,7 @@ pub mod range;
 pub mod realtime;
 pub mod reputation;
 pub mod security;
+pub mod service;
 #[cfg(test)]
 mod test_http_server;
 #[cfg(test)]

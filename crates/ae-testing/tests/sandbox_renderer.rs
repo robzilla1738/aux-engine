@@ -135,3 +135,32 @@ fn cross_site_frame_gets_its_own_process_and_coordinates() -> Result<(), Box<dyn
     session.shutdown()?;
     Ok(())
 }
+
+#[test]
+fn first_frame_5120x2880_arrives_from_sandboxed_child() -> Result<(), Box<dyn std::error::Error>> {
+    let renderer_bin = locate_renderer_binary()?;
+    let mut session = ae_kernel::IsolatedSession::new(
+        renderer_bin,
+        StoragePartitionId::new(1),
+        "https://fivek.example.com/",
+        ae_kernel::IsolationMode::Site,
+    )?;
+    session.set_extent(ae_kernel::Extent {
+        width: 5120,
+        height: 2880,
+        scale_milli: 1000,
+    });
+    let root = session.root_frame();
+    let mut trace = ae_kernel::Trace::sink();
+    let outcome = session.load_in_frame(
+        root,
+        "https://fivek.example.com/",
+        "<!doctype html><html><body style=\"background:#112233\"><h1>5K</h1></body></html>",
+        &mut trace,
+    )?;
+    assert_eq!(outcome.width, 5120);
+    assert_eq!(outcome.height, 2880);
+    assert_eq!(outcome.pixels.len(), 5120 * 2880 * 4);
+    session.shutdown()?;
+    Ok(())
+}

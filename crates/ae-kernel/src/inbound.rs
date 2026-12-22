@@ -212,6 +212,41 @@ mod tests {
     }
 
     #[test]
+    fn assembles_5120x2880_first_frame() -> Result<(), KernelError> {
+        let width = 5120u32;
+        let height = 2880u32;
+        let stride = width * 4;
+        let total = stride * height;
+        let chunks = u16::try_from(total.div_ceil(u32::try_from(MAX_CHUNK_BYTES).unwrap_or(1)))
+            .map_err(|_| KernelError::Inbound("chunk count overflow"))?;
+        let mut assembly = Assembly::begin(
+            view()?,
+            NavId::new(1),
+            seq()?,
+            width,
+            height,
+            stride,
+            PixelFormat::Rgba8,
+            total,
+            chunks,
+            DamageRect::full(width, height),
+            1,
+        )?;
+        let full_chunk = vec![0x2Au8; MAX_CHUNK_BYTES];
+        for index in 0..chunks {
+            let sent = usize::from(index) * MAX_CHUNK_BYTES;
+            let remaining = (total as usize).saturating_sub(sent);
+            let len = remaining.min(MAX_CHUNK_BYTES);
+            assembly.push(seq()?, index, &full_chunk[..len])?;
+        }
+        let done = assembly.finish()?;
+        assert_eq!(done.width, width);
+        assert_eq!(done.height, height);
+        assert_eq!(done.pixels.len(), total as usize);
+        Ok(())
+    }
+
+    #[test]
     fn rejects_broken_headers_and_ordering() -> Result<(), KernelError> {
         // Stride disagrees with width.
         assert!(

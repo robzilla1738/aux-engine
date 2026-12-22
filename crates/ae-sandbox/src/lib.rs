@@ -346,6 +346,18 @@ fn check_fork_blocked() -> bool {
     };
     pid < 0 && io::Error::last_os_error().kind() == io::ErrorKind::PermissionDenied
 }
+/// Explicit CLI flag required to open `http://` or `https://` web content
+/// on platforms where the OS kernel sandbox is not enforced yet (Linux until HOST-05).
+pub const ALLOW_UNSANDBOXED_WEB_FLAG: &str = "--allow-unsandboxed-web";
+
+/// Whether the OS kernel sandbox enforces filesystem and network isolation on this platform.
+///
+/// macOS applies a deny-by-default Seatbelt profile; Linux currently applies
+/// `PR_SET_NO_NEW_PRIVS` only (namespaces, seccomp-BPF, and Landlock land in HOST-05).
+#[must_use]
+pub const fn is_sandbox_enforced() -> bool {
+    cfg!(target_os = "macos")
+}
 
 const fn profile_env_name(profile: SandboxProfile) -> &'static str {
     match profile {
@@ -482,14 +494,14 @@ mod os_sandbox {
     }
 }
 
-/// Linux sandbox policy staged per process profile.
+/// Linux sandbox policy staged per process profile (not yet enforced).
 ///
-/// The kernel floor is applied today by [`apply_current_process_sandbox`]
-/// (`PR_SET_NO_NEW_PRIVS`, irreversible, no pointers). The restriction record
-/// below is the contract the launcher enforces on top of it: user, mount,
-/// network, and PID namespace isolation plus a seccomp-BPF filter and a
-/// Landlock filesystem scope. Profiles that broker a resource keep the host
-/// namespace for exactly that resource and deny everything else.
+/// Only `PR_SET_NO_NEW_PRIVS` is applied today by [`apply_current_process_sandbox`]
+/// (irreversible, no pointers). The restriction record below is staged for
+/// HOST-05 (user, mount, network, and PID namespace isolation plus seccomp-BPF
+/// and Landlock filesystem scope); none of those restrictions are enforced on
+/// Linux yet. Profiles that broker a resource keep the host namespace for
+/// exactly that resource and deny everything else.
 ///
 /// Spec: Aux Engine SPEC §4 (OS sandboxes; Linux namespaces, seccomp-BPF,
 /// Landlock; Wayland as the Linux display protocol).
@@ -852,5 +864,10 @@ mod tests {
     fn display_server_report_never_panics() {
         let _ = super::display_server();
         let _ = super::wayland_socket_candidates();
+    }
+
+    #[test]
+    fn platform_sandbox_enforcement_matches_current_backend() {
+        assert_eq!(super::is_sandbox_enforced(), cfg!(target_os = "macos"));
     }
 }

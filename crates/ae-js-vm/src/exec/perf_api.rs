@@ -206,11 +206,16 @@ impl<'gc> Interp<'gc> {
     /// listener dispatch makes for its own uncaught values (see
     /// `dom_record_listener_error`).
     pub(super) fn perf_record_microtask_error(&mut self, value: Val<'gc>) -> Result<(), Fail<'gc>> {
-        let root = self
-            .scope
-            .handle_from_named_root::<JsCell>(PERF_LAST_ERROR_ROOT)
-            .map_err(fail_gc)?;
-        self.set_str(Val::from_cell(root), "0", value, true)
+        self.with_native_roots(|vm| {
+            let rooted = vm.root_native(value);
+            let root = vm
+                .scope
+                .handle_from_named_root::<JsCell>(PERF_LAST_ERROR_ROOT)
+                .map_err(fail_gc)?;
+            vm.set_str(Val::from_cell(root), "0", rooted.get(vm), true)?;
+            let _ = vm.dom_report_error(rooted.get(vm))?;
+            Ok(())
+        })
     }
 }
 

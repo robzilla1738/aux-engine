@@ -15,9 +15,14 @@
 //! animation timestamps from the window's own virtual frame clock, so the same
 //! schedule always produces the same turns.
 
+mod policy;
+mod trace;
+
 use ae_js_vm::TimerOutcome;
 
 use crate::{EventLoop, RuntimeError, Turn};
+pub use policy::EventLoopPolicy;
+pub use trace::{EventLoopTrace, FrameTrace};
 
 /// One ordered turn of [`EventLoop::pump`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,7 +90,32 @@ impl EventLoop {
             .map_err(RuntimeError::Realm)
     }
 
-    /// Runs the loop on its virtual clocks until a step has nothing to do.
+    /// Sets whether this loop's page is hidden (throttling wakeups to `<= 1/sec`).
+    pub fn set_hidden(&mut self, hidden: bool) {
+        self.policy.hidden = hidden;
+    }
+
+    /// Whether this loop's page is currently hidden.
+    #[must_use]
+    pub const fn is_hidden(&self) -> bool {
+        self.policy.hidden
+    }
+
+    /// Mutable access to this loop's scheduling policy.
+    pub fn policy_mut(&mut self) -> &mut EventLoopPolicy {
+        &mut self.policy
+    }
+
+    /// Trace captured by the most recent [`EventLoop::pump`] or
+    /// [`EventLoop::pump_with_policy`] call.
+    #[must_use]
+    pub const fn last_trace(&self) -> &EventLoopTrace {
+        &self.last_trace
+    }
+
+    /// Runs the loop on its virtual clocks until a step has nothing to do,
+    /// using the configured [`EventLoopPolicy`] and saving the resulting
+    /// [`EventLoopTrace`] in [`EventLoop::last_trace`].
     ///
     /// Spec: WHATWG HTML §8.4. One step is one iteration of the loop:
     ///
@@ -110,25 +140,64 @@ impl EventLoop {
     /// # Errors
     /// Returns [`RuntimeError`] when the interpreter or the document host fails.
     pub fn pump(&mut self, max_steps: usize) -> Result<PumpReport, RuntimeError> {
+        let mut policy = self.policy;
+        let result = self.pump_with_policy(max_steps, &mut policy);
+        self.policy = policy;
+        let (report, trace) = result?;
+        self.last_trace = trace;
+        Ok(report)
+    }
+
+    /// Runs the event loop under `policy` and records per-frame and wakeup
+    /// invariants in [`EventLoopTrace`].
+    ///
+    /// Spec: WHATWG HTML §8.4 and §8.6. When `policy.hidden` is `true`, update
+    /// the rendering is skipped and timer wakeups are throttled to at most one
+    /// per `policy.hidden_wake_interval_ms` (1,000 ms by default).
+    ///
+    /// # Errors
+    /// Returns [`RuntimeError`] when the interpreter or the document host fails.
+    pub fn pump_with_policy(
+        &mut self,
+        max_steps: usize,
+        policy: &mut EventLoopPolicy,
+    ) -> Result<(PumpReport, EventLoopTrace), RuntimeError> {
         let mut report = PumpReport::default();
+        let mut trace = EventLoopTrace::default();
         let mut idle = false;
         for _ in 0..max_steps {
-            // The second result is the host's more-work signal (settled fonts,
-            // running transitions, dispatched transitionend events): like a
-            // frame callback, it keeps an otherwise idle pump advancing.
-            let (frames, more_work) = self.window.update_rendering()?;
-            let mut worked = frames > 0 || more_work;
-            if frames > 0 {
-                report.turns.push(PumpTurn::Frame(frames));
+            let mut worked = false;
+            if !policy.hidden {
+                let before_styles = self.window.style_builds();
+                #[allow(clippy::cast_possible_truncation)]
+                let frame_ts = self.window.animation_clock_ms as i64;
+                trace.begin_frame(frame_ts);
+                let (frames, more_work) = self.window.update_rendering()?;
+                trace.record_raf_callbacks(frames);
+                let after_styles = self.window.style_builds();
+                for _ in before_styles..after_styles {
+                    trace.record_style_pass();
+                }
+                worked |= frames > 0 || more_work;
+                if frames > 0 {
+                    report.turns.push(PumpTurn::Frame(frames));
+                }
             }
             if let Some(deadline) = self.next_timer_deadline()? {
-                let outcome = self.run_due_timers(deadline)?;
+                let wake_ms = policy.align_wakeup_ms(deadline);
+                let outcome = self.run_due_timers(wake_ms)?;
+                trace.record_microtask_checkpoint();
                 if outcome.fired > 0 {
+                    policy.note_wake(wake_ms);
+                    if policy.hidden {
+                        trace.record_hidden_wake(wake_ms);
+                    }
                     report.turns.push(PumpTurn::Timer(outcome));
                     worked = true;
                 }
             }
             let turn = self.run_one();
+            trace.record_microtask_checkpoint();
             if !matches!(turn, Turn::Checkpoint) {
                 report.turns.push(PumpTurn::Task(turn));
                 worked = true;
@@ -139,7 +208,8 @@ impl EventLoop {
             }
         }
         report.exhausted = !idle;
-        Ok(report)
+        self.last_trace = trace.clone();
+        Ok((report, trace))
     }
 }
 
@@ -528,6 +598,149 @@ mod tests {
             "one,two"
         );
         assert_eq!(event_loop.next_timer_deadline()?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn hidden_page_throttles_interval_wakeups_to_at_most_once_per_second() -> TestResult {
+        let mut event_loop = EventLoop::new()?;
+        event_loop.window().eval(
+            "var ticks = 0;
+             var handle = setInterval(function () {
+               ticks += 1;
+               if (ticks >= 4) { clearInterval(handle); }
+             }, 100);",
+        )?;
+        event_loop.set_hidden(true);
+        assert!(event_loop.is_hidden());
+        let report = event_loop.pump(16)?;
+        assert!(!report.exhausted, "{report:?}");
+        assert_eq!(event_loop.window().eval("ticks")?.value, "4");
+        let trace = event_loop.last_trace();
+        assert!(trace.frames.is_empty(), "hidden page must skip rendering");
+        assert_eq!(trace.hidden_wake_timestamps_ms, vec![100, 1100, 2100, 3100]);
+        assert_eq!(trace.max_hidden_wakeups_per_second(), 1);
+        trace.verify_invariants()?;
+        Ok(())
+    }
+
+    #[test]
+    fn visible_pump_trace_caps_style_layout_paint_at_once_per_frame() -> TestResult {
+        let mut event_loop = loop_with_dom()?;
+        // Settle initial styles so frame 0 starts clean before rAF mutates the DOM.
+        let _ = event_loop.pump(4)?;
+        event_loop.window().eval(
+            "var frames = 0;
+             function tick() {
+               frames += 1;
+               if (frames < 3) {
+                 var el = document.createElement('div');
+                 document.body.appendChild(el);
+                 requestAnimationFrame(tick);
+               }
+             }
+             requestAnimationFrame(tick);",
+        )?;
+        let report = event_loop.pump(16)?;
+        assert!(!report.exhausted, "{report:?}");
+        assert_eq!(event_loop.window().eval("frames")?.value, "3");
+        let trace = event_loop.last_trace();
+        // Clean frame where rAF mutated the DOM must record exactly 1 style pass (not 0).
+        assert_eq!(trace.frames[0].style_passes, 1, "{trace:?}");
+        assert_eq!(trace.frames[1].style_passes, 1, "{trace:?}");
+        assert!(trace.max_style_per_frame() <= 1);
+        assert!(trace.max_layout_per_frame() <= 1);
+        assert!(trace.max_paint_per_frame() <= 1);
+        trace.verify_invariants()?;
+        Ok(())
+    }
+
+    #[test]
+    fn trace_verify_invariants_rejects_double_pass_and_hidden_storm() {
+        let mut bad_style = super::EventLoopTrace::default();
+        bad_style.begin_frame(0);
+        bad_style.record_style_pass();
+        bad_style.record_style_pass();
+        assert!(bad_style.verify_invariants().is_err());
+
+        let mut bad_layout = super::EventLoopTrace::default();
+        bad_layout.begin_frame(0);
+        bad_layout.record_layout_pass();
+        bad_layout.record_layout_pass();
+        assert!(bad_layout.verify_invariants().is_err());
+
+        let mut bad_paint = super::EventLoopTrace::default();
+        bad_paint.begin_frame(0);
+        bad_paint.record_paint_pass();
+        bad_paint.record_paint_pass();
+        assert!(bad_paint.verify_invariants().is_err());
+
+        let mut bad_hidden = super::EventLoopTrace::default();
+        bad_hidden.record_hidden_wake(100);
+        bad_hidden.record_hidden_wake(500);
+        assert_eq!(bad_hidden.max_hidden_wakeups_per_second(), 2);
+        assert!(bad_hidden.verify_invariants().is_err());
+    }
+
+    #[test]
+    fn policy_enforces_nesting_clamp_alignment_and_idle_caps() {
+        let mut policy = super::EventLoopPolicy {
+            foreground_timer_alignment_ms: 10,
+            ..super::EventLoopPolicy::default()
+        };
+        assert_eq!(policy.effective_timer_delay_ms(0, 1), 0);
+        assert_eq!(policy.effective_timer_delay_ms(0, 6), 10);
+        assert_eq!(policy.effective_timer_delay_ms(-5, 6), 10);
+        assert_eq!(
+            super::EventLoopPolicy::idle_budget_ms(10.0, 100.0, false, None),
+            50.0
+        );
+        assert!(
+            (super::EventLoopPolicy::idle_budget_ms(10.0, 100.0, true, None) - (1_000.0 / 60.0))
+                .abs()
+                < 1e-9
+        );
+        assert_eq!(
+            super::EventLoopPolicy::idle_budget_ms(10.0, 100.0, true, Some(7.5)),
+            7.5
+        );
+        policy.hidden = true;
+        policy.note_wake(200);
+        assert_eq!(policy.align_wakeup_ms(250), 1_200);
+    }
+
+    #[test]
+    fn timed_idle_callback_preempts_busy_timers_while_unbounded_waits() -> TestResult {
+        let mut event_loop = EventLoop::new()?;
+        event_loop.window().eval(
+            "var events = [];
+             var rem = 4;
+             var scheduled = false;
+             function busy() {
+               var start = performance.now();
+               if (!scheduled) {
+                 scheduled = true;
+                 requestIdleCallback(function (d) {
+                   events.push('idle:' + d.didTimeout + ':' + rem);
+                 });
+                 requestIdleCallback(function (d) {
+                   events.push('timed:' + d.didTimeout + ':' + (d.timeRemaining() === 0) + ':' + (rem > 0));
+                 }, { timeout: 30 });
+               }
+               while (performance.now() - start < 15) {}
+               if (rem > 0) {
+                 rem -= 1;
+                 setTimeout(busy, 0);
+               }
+             }
+             setTimeout(busy, 0);",
+        )?;
+        let report = event_loop.pump(32)?;
+        assert!(!report.exhausted, "{report:?}");
+        assert_eq!(
+            event_loop.window().eval("events.join('|')")?.value,
+            "timed:true:true:true|idle:false:0"
+        );
         Ok(())
     }
 }

@@ -88,10 +88,16 @@ impl<'gc> Interp<'gc> {
         Ok(value::to_uint32(number))
     }
 
-    /// Records a callback exception as data on the hidden registry.
+    /// Records a callback exception as data on the hidden registry and reports
+    /// it via `ErrorEvent("error")` on `Window`.
     fn animation_frame_report_error(&mut self, value: Val<'gc>) -> Result<(), Fail<'gc>> {
-        let registry = self.animation_frame_registry()?;
-        self.set_str(registry, ERROR_KEY, value, true)
+        self.with_native_roots(|vm| {
+            let rooted = vm.root_native(value);
+            let registry = vm.animation_frame_registry()?;
+            vm.set_str(registry, ERROR_KEY, rooted.get(vm), true)?;
+            let _ = vm.dom_report_error(rooted.get(vm))?;
+            Ok(())
+        })
     }
 
     /// `Window.requestAnimationFrame(callback)`, returning the callback handle.
@@ -146,9 +152,23 @@ impl<'gc> Interp<'gc> {
         }
         let wanted = value::to_uint32(self.to_number(handle)?);
         let registry = self.animation_frame_registry()?;
-        let length = self.animation_frame_count(registry)?;
+        if !self.cancel_animation_frame_in_list(registry, wanted)? {
+            let taken = self.get_str(registry, TAKEN_KEY)?;
+            if taken.cell.is_some() {
+                let _ = self.cancel_animation_frame_in_list(taken, wanted)?;
+            }
+        }
+        Ok(Val::undef())
+    }
+
+    fn cancel_animation_frame_in_list(
+        &mut self,
+        list: Val<'gc>,
+        wanted: u32,
+    ) -> Result<bool, Fail<'gc>> {
+        let length = self.animation_frame_count(list)?;
         for index in 0..length {
-            let record = self.get_str(registry, &index.to_string())?;
+            let record = self.get_str(list, &index.to_string())?;
             if record.cell.is_none() {
                 continue;
             }
@@ -164,9 +184,9 @@ impl<'gc> Interp<'gc> {
                 Val::number(f64::from(flags | FRAME_CANCELLED)),
                 true,
             )?;
-            break;
+            return Ok(true);
         }
-        Ok(Val::undef())
+        Ok(false)
     }
 
     /// Runs the queued animation frame callbacks at `now_ms`.
@@ -223,6 +243,9 @@ impl<'gc> Interp<'gc> {
             let registry = self.animation_frame_registry()?;
             let taken = self.get_str(registry, TAKEN_KEY)?;
             let record = self.get_str(taken, &index.to_string())?;
+            if self.animation_frame_record_flags(record)? & FRAME_CANCELLED != 0 {
+                continue;
+            }
             let callback = self.get_str(record, "1")?;
             if !self.is_callable(callback)? {
                 continue;

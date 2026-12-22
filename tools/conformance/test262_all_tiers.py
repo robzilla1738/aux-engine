@@ -31,6 +31,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -592,6 +593,210 @@ def _reset_state_dir(state_dir: Path) -> None:
     shutil.rmtree(state_dir)
 
 
+def _read_proc_rss_kib(pid: int) -> int | None:
+    status_path = Path(f"/proc/{pid}/status")
+    try:
+        for line in status_path.read_text(encoding="utf-8").splitlines():
+            if line.startswith("VmRSS:"):
+                parts = line.split()
+                if len(parts) >= 2:
+                    return int(parts[1])
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _run_runner_checked(
+    command: list[str],
+    *,
+    cwd: Path,
+    max_rss_mib: int,
+) -> tuple[int, str, str, str | None]:
+    if max_rss_mib <= 0:
+        completed = subprocess.run(
+            command,
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return completed.returncode, completed.stdout, completed.stderr, None
+    limit_kib = max_rss_mib * 1024
+    proc = subprocess.Popen(
+        command,
+        cwd=cwd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    rss_reason: str | None = None
+    while proc.poll() is None:
+        rss_kib = _read_proc_rss_kib(proc.pid)
+        if rss_kib is not None and rss_kib > limit_kib:
+            rss_reason = f"runner exceeded --max-rss-mib {max_rss_mib} ({rss_kib // 1024} MiB)"
+            proc.kill()
+            break
+        time.sleep(0.2)
+    stdout, stderr = proc.communicate()
+    return proc.returncode, stdout or "", stderr or "", rss_reason
+
+
+def _crash_shard_report(test_id: str, reason: str) -> dict[str, Any]:
+    message = reason[:500]
+    tiers: dict[str, Any] = {}
+    for tier in TIERS:
+        summary: dict[str, Any] = {
+            "passed": 0,
+            "total": 1,
+            "harness_errors": 1,
+            "interpreted": 0,
+            "failed": 0,
+            "emitted": 0,
+            "deoptimized": 0,
+            "unavailable": 0,
+            "osr": 0,
+            "compiled_coverage": {
+                field: (1 if field == "unreported" else 0)
+                for field in COMPILED_COVERAGE_FIELDS
+            },
+        }
+        if tier != TIERS[0]:
+            summary.update(
+                emitted_passed=0, osr_passed=0, emitted_not_passed=0, osr_not_passed=0
+            )
+        tiers[tier] = summary
+    return {
+        "case_count": 1,
+        "case_results": {test_id: {tier: "error" for tier in TIERS}},
+        "tiers": tiers,
+        "osr": {
+            **{field: 0 for field in OSR_FIELDS},
+            "refusals": {},
+        },
+        "divergent_cases": [],
+        "tier0_failures": [{"id": test_id, "completion": f"harness error: {message}"}],
+        "diagnostic_samples": {
+            tier: [
+                {
+                    "test_id": test_id,
+                    "kind": "harness_error",
+                    "baseline": "unreported",
+                    "message": message,
+                }
+            ]
+            for tier in TIERS
+        },
+        "variant_traces": {},
+    }
+
+
+def _run_chunk_with_bisection(
+    *,
+    index: int,
+    tag: str,
+    chunk_ids: list[str],
+    tests_root: Path,
+    harness: Path,
+    runner: Path,
+    staging_root: Path,
+    reports_dir: Path,
+    support_ids: list[str],
+    jobs: int,
+    max_rss_mib: int,
+    repo_root: Path,
+) -> dict[str, Any]:
+    shard_root = staging_root / tag
+    temporary_report = reports_dir / f".{tag}.tmp.json"
+    temporary_receipt = reports_dir / f".{tag}.tmp.receipt.json"
+    try:
+        build_staging(tests_root, shard_root, chunk_ids, support_ids)
+        for stale in (temporary_report, temporary_receipt):
+            if stale.exists():
+                stale.unlink()
+        command = [
+            str(runner),
+            "--tests",
+            str(shard_root),
+            "--harness",
+            str(harness),
+            "--tier",
+            "all",
+            "--jobs",
+            str(jobs),
+            "--out",
+            str(temporary_report),
+        ]
+        rc, stdout, stderr, rss_reason = _run_runner_checked(
+            command,
+            cwd=repo_root,
+            max_rss_mib=max_rss_mib,
+        )
+        if rc < 0 or rss_reason is not None:
+            reason = rss_reason or f"runner terminated by signal {-rc}"
+            if len(chunk_ids) == 1:
+                print(
+                    f"test262-all-tiers: recording {chunk_ids[0]} as harness_error ({reason})",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return _crash_shard_report(chunk_ids[0], reason)
+            mid = len(chunk_ids) // 2
+            left, right = chunk_ids[:mid], chunk_ids[mid:]
+            print(
+                f"test262-all-tiers: chunk {index + 1} ({tag}, {len(chunk_ids)} cases) "
+                f"{reason}; bisecting into {len(left)} + {len(right)} with --jobs 1",
+                file=sys.stderr,
+                flush=True,
+            )
+            left_report = _run_chunk_with_bisection(
+                index=index,
+                tag=f"{tag}-L",
+                chunk_ids=left,
+                tests_root=tests_root,
+                harness=harness,
+                runner=runner,
+                staging_root=staging_root,
+                reports_dir=reports_dir,
+                support_ids=support_ids,
+                jobs=1,
+                max_rss_mib=max_rss_mib,
+                repo_root=repo_root,
+            )
+            right_report = _run_chunk_with_bisection(
+                index=index,
+                tag=f"{tag}-R",
+                chunk_ids=right,
+                tests_root=tests_root,
+                harness=harness,
+                runner=runner,
+                staging_root=staging_root,
+                reports_dir=reports_dir,
+                support_ids=support_ids,
+                jobs=1,
+                max_rss_mib=max_rss_mib,
+                repo_root=repo_root,
+            )
+            return merge_shard_reports(chunk_ids, [left, right], [left_report, right_report])
+        if rc != 0:
+            detail = (stderr or stdout).strip().splitlines()
+            tail = detail[-1] if detail else ""
+            raise OrchestratorError(
+                f"test262_runner failed on chunk {index} ({len(chunk_ids)} cases) "
+                f"with exit {rc}: {tail[:300]}"
+            )
+        if not temporary_report.is_file():
+            raise OrchestratorError(f"test262_runner wrote no report for chunk {index}")
+        candidate = json.loads(temporary_report.read_text(encoding="utf-8"))
+        validate_shard_report(candidate, chunk_ids)
+        return candidate
+    finally:
+        for stale in (temporary_report, temporary_receipt):
+            if stale.exists():
+                stale.unlink()
+        if shard_root.exists():
+            shutil.rmtree(shard_root, ignore_errors=True)
+
+
 def run_orchestrator(
     *,
     tests_root: Path,
@@ -601,6 +806,7 @@ def run_orchestrator(
     state_dir: Path,
     chunk_size: int = 512,
     jobs: int = 1,
+    max_rss_mib: int = 0,
     fresh: bool = False,
     require_existing_state: bool = False,
     meta_out: Path | None = None,
@@ -617,6 +823,8 @@ def run_orchestrator(
         raise OrchestratorError(f"test262_runner binary does not exist: {runner}")
     if jobs < 1:
         raise OrchestratorError("--jobs must be positive")
+    if max_rss_mib < 0:
+        raise OrchestratorError("--max-rss-mib must be non-negative")
     ids = enumerate_test_ids(tests_root)
     chunks = partition(ids, chunk_size)
     config = _config_document(
@@ -676,60 +884,29 @@ def run_orchestrator(
                 except OSError:
                     pass
         if report is None:
-            shard_root = staging_root / f"chunk-{index:04d}"
-            temporary_report = reports_dir / f".chunk-{index:04d}.tmp.json"
-            temporary_receipt = reports_dir / f".chunk-{index:04d}.tmp.receipt.json"
-            try:
-                build_staging(tests_root, shard_root, chunk_ids, support_ids)
-                for stale in (temporary_report, temporary_receipt):
-                    if stale.exists():
-                        stale.unlink()
-                command = [
-                    str(runner),
-                    "--tests",
-                    str(shard_root),
-                    "--harness",
-                    str(harness),
-                    "--tier",
-                    "all",
-                    "--jobs",
-                    str(jobs),
-                    "--out",
-                    str(temporary_report),
-                ]
-                completed = subprocess.run(
-                    command,
-                    cwd=repo_root,
-                    capture_output=True,
-                    text=True,
-                    check=False,
+            report = _run_chunk_with_bisection(
+                index=index,
+                tag=f"chunk-{index:04d}",
+                chunk_ids=chunk_ids,
+                tests_root=tests_root,
+                harness=harness,
+                runner=runner,
+                staging_root=staging_root,
+                reports_dir=reports_dir,
+                support_ids=support_ids,
+                jobs=jobs,
+                max_rss_mib=max_rss_mib,
+                repo_root=repo_root,
+            )
+            _write_json_atomic(report_path, report)
+            executed_chunks += 1
+            if len(chunks) >= 10:
+                print(
+                    f"test262-all-tiers: chunk {index + 1}/{len(chunks)} done "
+                    f"({len(chunk_ids)} cases)",
+                    file=sys.stderr,
+                    flush=True,
                 )
-                if completed.returncode != 0:
-                    detail = (completed.stderr or completed.stdout).strip().splitlines()
-                    tail = detail[-1] if detail else ""
-                    raise OrchestratorError(
-                        f"test262_runner failed on chunk {index} ({len(chunk_ids)} cases) "
-                        f"with exit {completed.returncode}: {tail[:300]}"
-                    )
-                if not temporary_report.is_file():
-                    raise OrchestratorError(f"test262_runner wrote no report for chunk {index}")
-                candidate = json.loads(temporary_report.read_text(encoding="utf-8"))
-                validate_shard_report(candidate, chunk_ids)
-                os.replace(temporary_report, report_path)
-                report = candidate
-                executed_chunks += 1
-                if len(chunks) >= 10:
-                    print(
-                        f"test262-all-tiers: chunk {index + 1}/{len(chunks)} done "
-                        f"({len(chunk_ids)} cases)",
-                        file=sys.stderr,
-                        flush=True,
-                    )
-            finally:
-                if temporary_receipt.exists():
-                    temporary_receipt.unlink()
-                if shard_root.exists():
-                    shutil.rmtree(shard_root, ignore_errors=True)
         shard_reports.append(report)
 
     aggregate = merge_shard_reports(ids, chunks, shard_reports)
@@ -773,6 +950,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--meta-out", default="")
     parser.add_argument("--chunk-size", type=int, default=512)
     parser.add_argument("--jobs", type=int, default=1)
+    parser.add_argument("--max-rss-mib", type=int, default=0)
     parser.add_argument("--fresh", action="store_true")
     parser.add_argument("--resume", action="store_true")
     args = parser.parse_args(argv)
@@ -809,6 +987,7 @@ def main(argv: list[str] | None = None) -> int:
             state_dir=state_dir,
             chunk_size=args.chunk_size,
             jobs=args.jobs,
+            max_rss_mib=args.max_rss_mib,
             fresh=args.fresh,
             require_existing_state=args.resume,
             meta_out=meta_out,

@@ -60,6 +60,19 @@ if fail_id and any(fail_id in item for item in files):
     print("injected failure", file=sys.stderr)
     raise SystemExit(7)
 
+sigkill_id = os.environ.get("FAKE_T262_SIGKILL_ID", "")
+if sigkill_id and any(sigkill_id in item for item in files):
+    import signal
+    os.kill(os.getpid(), signal.SIGKILL)
+
+sleep_secs = float(os.environ.get("FAKE_T262_SLEEP_SECS", "0") or "0")
+if sleep_secs > 0 and any(os.environ.get("FAKE_T262_RSS_ID", "") in item for item in files):
+    import time
+    marker = os.environ.get("FAKE_T262_RSS_MARKER", "")
+    if marker:
+        Path(marker).write_text("active\n", encoding="utf-8")
+    time.sleep(sleep_secs)
+
 drop_id = os.environ.get("FAKE_T262_DROP_ID", "")
 if drop_id:
     files = [item for item in files if drop_id not in item]
@@ -346,6 +359,60 @@ class OrchestratorTest(unittest.TestCase):
                 require_existing_state=True,
                 repo_root=self.fixture.repo,
             )
+
+    def test_signal_crash_bisects_and_preserves_full_denominator(self) -> None:
+        with mock.patch.dict(os.environ, {"FAKE_T262_SIGKILL_ID": "c.js"}):
+            result, out, _ = self.run_fixture("bisect.json", chunk_size=5)
+        document = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual(document["case_count"], 5)
+        self.assertEqual(len(document["case_results"]), 5)
+        self.assertEqual(len(document["tier0_failures"]), 1)
+        self.assertEqual(document["tier0_failures"][0]["id"], "language/c.js")
+        self.assertIn("signal 9", document["tier0_failures"][0]["completion"])
+        for tier in orch.TIERS:
+            summary = document["tiers"][tier]
+            self.assertEqual(summary["total"], 5)
+            self.assertEqual(summary["passed"], 4)
+            self.assertEqual(summary["harness_errors"], 1)
+            self.assertEqual(document["case_results"]["language/c.js"][tier], "error")
+            samples = [s for s in document["diagnostic_samples"][tier] if s["test_id"] == "language/c.js"]
+            self.assertEqual(len(samples), 1)
+            self.assertEqual(samples[0]["kind"], "harness_error")
+            self.assertIn("signal 9", samples[0]["message"])
+        self.assertEqual(result["meta"]["case_count"], 5)
+
+    def test_max_rss_watchdog_kills_and_bisects_single_case(self) -> None:
+        marker = self.fixture.root / "rss.active"
+
+        def fake_rss(_pid: int) -> int:
+            return (2048 * 1024) if marker.exists() else (64 * 1024)
+
+        real_popen = orch.subprocess.Popen
+
+        def wrapping_popen(*args, **kwargs):
+            marker.unlink(missing_ok=True)
+            return real_popen(*args, **kwargs)
+
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "FAKE_T262_RSS_ID": "d.js",
+                    "FAKE_T262_SLEEP_SECS": "5",
+                    "FAKE_T262_RSS_MARKER": str(marker),
+                },
+            ),
+            mock.patch.object(orch, "_read_proc_rss_kib", side_effect=fake_rss),
+            mock.patch.object(orch.subprocess, "Popen", side_effect=wrapping_popen),
+        ):
+            _, out, _ = self.run_fixture("rss.json", chunk_size=5, max_rss_mib=1024)
+        document = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual(document["case_count"], 5)
+        for tier in orch.TIERS:
+            self.assertEqual(document["case_results"]["language/d.js"][tier], "error")
+            self.assertEqual(document["tiers"][tier]["passed"], 4)
+            self.assertEqual(document["tiers"][tier]["harness_errors"], 1)
+        self.assertIn("max-rss-mib 1024", document["tier0_failures"][0]["completion"])
 
     def test_shard_with_dropped_case_is_rejected(self) -> None:
         with mock.patch.dict(os.environ, {"FAKE_T262_DROP_ID": "e.js"}):

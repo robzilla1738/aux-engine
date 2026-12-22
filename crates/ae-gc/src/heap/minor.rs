@@ -51,6 +51,7 @@ pub(super) struct MinorScratch {
     dead: Vec<CompressedPtr>,
     /// Remembered owners found to point into From-Space.
     owners: Vec<CompressedPtr>,
+    evacuation: MinorEvacuation,
 }
 
 /// One bit per possible cell address in the used part of From-Space.
@@ -101,14 +102,11 @@ struct EvacuationDestination {
     region: CellRegion,
 }
 
-#[derive(Debug)]
-struct YoungEvacuationPlan {
-    record: CellRecord,
-    destination: EvacuationDestination,
-}
-
-#[derive(Debug)]
-struct MinorEvacuationOutcome {
+/// Where the live young cells go, and what moved.
+#[derive(Debug, Default)]
+struct MinorEvacuation {
+    /// Reserved destination of each entry of [`MinorScratch::live`], in the same order.
+    destinations: Vec<EvacuationDestination>,
     forwarding: ForwardingTable,
     /// New addresses of the cells that stay in the nursery.
     survivors: Vec<CompressedPtr>,
@@ -200,19 +198,17 @@ impl GcHeap {
         scratch: &mut MinorScratch,
     ) -> Result<(MinorGcStats, Option<Box<dyn Any + Send>>), GcError> {
         self.discover_minor_live(stack_roots, scratch);
-        let plans = self.plan_minor_evacuation(&scratch.live)?;
-        let evacuation = match self.execute_minor_evacuation(&plans) {
-            Ok(evacuation) => evacuation,
-            Err(err) => {
-                self.nursery.reset_to_space_after_aborted_scavenge();
-                return Err(err);
-            }
-        };
+        let evacuation = &mut scratch.evacuation;
+        self.plan_minor_evacuation(&scratch.live, &mut evacuation.destinations)?;
+        if let Err(err) = self.execute_minor_evacuation(&scratch.live, evacuation) {
+            self.nursery.reset_to_space_after_aborted_scavenge();
+            return Err(err);
+        }
         let forwarding = &evacuation.forwarding;
         for slot in stack_roots {
             *slot = forwarding.resolve(*slot);
         }
-        let remembered_owners = self.update_after_scavenge(&evacuation, &mut scratch.owners);
+        let remembered_owners = self.update_after_scavenge(evacuation, &mut scratch.owners);
         self.apply_forwarding_everywhere(forwarding)?;
 
         scratch.dead.clear();
@@ -361,7 +357,8 @@ impl GcHeap {
     fn plan_minor_evacuation(
         &mut self,
         live: &[CellRecord],
-    ) -> Result<Vec<YoungEvacuationPlan>, GcError> {
+        destinations: &mut Vec<EvacuationDestination>,
+    ) -> Result<(), GcError> {
         let survivor_upper_bound = live.iter().fold(0usize, |bound, record| {
             bound
                 .saturating_add(record.size.max(CAGE_ALIGNMENT))
@@ -372,13 +369,11 @@ impl GcHeap {
         let promote_all = survivor_upper_bound > self.nursery.semi_space_capacity();
 
         let immix_checkpoint = self.immix.checkpoint();
-        let mut plans = Vec::with_capacity(live.len());
+        destinations.clear();
+        destinations.reserve(live.len());
         for record in live {
             match self.reserve_minor_destination(record, promote_all) {
-                Ok(destination) => plans.push(YoungEvacuationPlan {
-                    record: *record,
-                    destination,
-                }),
+                Ok(destination) => destinations.push(destination),
                 Err(err) => {
                     self.nursery.reset_to_space_after_aborted_scavenge();
                     if self
@@ -394,7 +389,7 @@ impl GcHeap {
                 }
             }
         }
-        Ok(plans)
+        Ok(())
     }
 
     fn reserve_minor_destination(
@@ -437,33 +432,33 @@ impl GcHeap {
 
     fn execute_minor_evacuation(
         &mut self,
-        plans: &[YoungEvacuationPlan],
-    ) -> Result<MinorEvacuationOutcome, GcError> {
-        let mut outcome = MinorEvacuationOutcome {
-            forwarding: ForwardingTable::with_capacity(plans.len()),
-            survivors: Vec::with_capacity(plans.len()),
-            promoted: Vec::new(),
-        };
-        for (completed, plan) in plans.iter().enumerate() {
-            let from = plan.record.ptr;
-            let to = plan.destination.ptr;
+        live: &[CellRecord],
+        evacuation: &mut MinorEvacuation,
+    ) -> Result<(), GcError> {
+        let MinorEvacuation {
+            destinations,
+            forwarding,
+            survivors,
+            promoted,
+        } = evacuation;
+        forwarding.reset(live.len());
+        survivors.clear();
+        promoted.clear();
+        for (completed, (record, destination)) in live.iter().zip(&*destinations).enumerate() {
+            let from = record.ptr;
+            let to = destination.ptr;
             let step = (|| -> Result<(), GcError> {
+                let span = self.trusted.validate_non_overlapping(to, record.size)?;
+                self.cage.relocate_bytes(from, to, record.size)?;
                 self.trusted
-                    .validate_non_overlapping(to, plan.record.size)?;
-                self.cage.relocate_bytes(from, to, plan.record.size)?;
-                self.trusted
-                    .relocate_cell(from, to, plan.destination.region)?;
+                    .relocate_cell(from, &span, destination.region)?;
                 Ok(())
             })();
             if let Err(err) = step {
                 // Source bytes are never destroyed by copying. Roll back every completed Trusted
                 // Space move in reverse order so all handles/roots still denote intact source cells.
-                for undo in plans.iter().take(completed).rev() {
-                    if self
-                        .trusted
-                        .relocate_cell(undo.destination.ptr, undo.record.ptr, undo.record.region)
-                        .is_err()
-                    {
+                for (original, moved) in live.iter().zip(&*destinations).take(completed).rev() {
+                    if self.trusted.undo_relocation(moved.ptr, original).is_err() {
                         return Err(GcError::InvalidConfiguration(
                             "minor evacuation rollback failed after relocation error",
                         ));
@@ -471,14 +466,14 @@ impl GcHeap {
                 }
                 return Err(err);
             }
-            outcome.forwarding.insert(from, to);
-            if matches!(plan.destination.region, CellRegion::Immix { .. }) {
-                outcome.promoted.push(to);
+            forwarding.insert(from, to);
+            if matches!(destination.region, CellRegion::Immix { .. }) {
+                promoted.push(to);
             } else {
-                outcome.survivors.push(to);
+                survivors.push(to);
             }
         }
-        Ok(outcome)
+        Ok(())
     }
 
     /// Rewrites every edge that can point at a moved cell and settles the remembered set.
@@ -489,7 +484,7 @@ impl GcHeap {
     /// Returns its size.
     fn update_after_scavenge(
         &mut self,
-        evacuation: &MinorEvacuationOutcome,
+        evacuation: &MinorEvacuation,
         owners: &mut Vec<CompressedPtr>,
     ) -> usize {
         let forwarding = &evacuation.forwarding;

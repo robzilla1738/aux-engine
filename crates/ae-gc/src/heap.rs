@@ -1330,6 +1330,11 @@ impl GcHeap {
         self.audit_region_ownership_and_cell_overlap(&mut violations);
         self.audit_immix_block_metadata(&mut violations);
         self.audit_root_weak_and_ephemeron_references(&mut violations);
+        if !self.trusted.starts_match_records() {
+            violations.push(InvariantViolation::new(
+                "object-start map disagrees with the cell records",
+            ));
+        }
         if let Some(owner) = self.find_unremembered_owner() {
             violations.push(InvariantViolation::new(format!(
                 "old-space cell {owner:?} points into the nursery but is not remembered"
@@ -2233,20 +2238,17 @@ impl GcHeap {
                 line_count: alloc.line_count,
             };
             let step = (|| -> Result<(), GcError> {
-                self.trusted
+                let span = self
+                    .trusted
                     .validate_non_overlapping(alloc.ptr, record.size)?;
                 self.cage
                     .relocate_bytes(record.ptr, alloc.ptr, record.size)?;
-                self.trusted.relocate_cell(record.ptr, alloc.ptr, region)?;
+                self.trusted.relocate_cell(record.ptr, &span, region)?;
                 Ok(())
             })();
             if let Err(err) = step {
-                for (old_ptr, new_ptr, old_region) in completed.iter().rev().copied() {
-                    if self
-                        .trusted
-                        .relocate_cell(new_ptr, old_ptr, old_region)
-                        .is_err()
-                    {
+                for (original, moved_to) in completed.iter().rev() {
+                    if self.trusted.undo_relocation(*moved_to, original).is_err() {
                         return Err(GcError::InvalidConfiguration(
                             "immix evacuation rollback failed after relocation error",
                         ));
@@ -2254,8 +2256,8 @@ impl GcHeap {
                 }
                 return Err(err);
             }
-            completed.push((record.ptr, alloc.ptr, record.region));
             forwarding.insert(record.ptr, alloc.ptr);
+            completed.push((record, alloc.ptr));
         }
         let count = forwarding.len();
         self.update_all_object_pointers(&forwarding, None);

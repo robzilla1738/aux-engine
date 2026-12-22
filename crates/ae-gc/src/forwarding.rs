@@ -21,6 +21,12 @@ pub(crate) struct ForwardingTable {
     max_raw: u32,
 }
 
+impl Default for ForwardingTable {
+    fn default() -> Self {
+        Self::with_capacity(0)
+    }
+}
+
 impl ForwardingTable {
     /// Creates a table sized for `capacity` moved cells.
     pub(crate) fn with_capacity(capacity: usize) -> Self {
@@ -29,6 +35,14 @@ impl ForwardingTable {
             min_raw: u32::MAX,
             max_raw: 0,
         }
+    }
+
+    /// Forgets every move but keeps the storage, and makes room for `capacity` moved cells.
+    pub(crate) fn reset(&mut self, capacity: usize) {
+        self.map.clear();
+        self.map.reserve(capacity);
+        self.min_raw = u32::MAX;
+        self.max_raw = 0;
     }
 
     /// Records that the cell at `from` now lives at `to`.
@@ -84,6 +98,13 @@ mod tests {
         assert_eq!(table.resolve(at(64)?), at(64)?);
         assert_eq!(table.resolve(at(4096)?), at(4096)?);
         assert_eq!(table.resolve(CompressedPtr::NULL), CompressedPtr::NULL);
+
+        table.reset(1);
+        assert!(table.is_empty());
+        assert_eq!(table.get(at(128)?), None);
+        table.insert(at(64)?, at(256)?);
+        assert_eq!(table.get(at(64)?), Some(at(256)?));
+        assert_eq!(table.get(at(128)?), None);
         Ok(())
     }
 }

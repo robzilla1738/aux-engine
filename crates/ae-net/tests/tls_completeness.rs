@@ -30,10 +30,11 @@ use ae_base::StoragePartitionId;
 use ae_net::dns::SvcbRecord;
 use ae_net::tls::{
     ALPN_HTTP11, AuxTlsError, CertErrorCode, CertificateExceptionStore, ClientCertificate,
-    CrliteFilter, CrlitePolicy, CtLog, CtLogList, CtPolicy, CtSignatureAlgorithm, EchPolicy,
-    OriginClientCertResolver, PartitionedClientSessionStore, RevocationStatus, TlsOptions,
-    certificate_interstitial, certificate_sha256, classify_tls_error, client_config_with_options,
-    ech_config_from_https_records, server_name, verify_ech_accepted,
+    CrliteFilter, CrlitePolicy, CtError, CtLog, CtLogList, CtPolicy, CtSignatureAlgorithm,
+    EchPolicy, OriginClientCertResolver, PartitionedClientSessionStore, RevocationStatus,
+    TlsOptions, certificate_interstitial, certificate_sha256, classify_tls_error,
+    client_config_with_options, ech_config_from_https_records, server_name,
+    verify_certificate_transparency, verify_ech_accepted,
 };
 use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, UnboundKey};
 use aws_lc_rs::agreement::{EphemeralPrivateKey, UnparsedPublicKey as DhPublicKey, X25519};
@@ -886,6 +887,19 @@ fn certificate_transparency_rejects_missing_and_accepts_two_operator_scts() -> T
         Some(fixed_dates),
         "sha256",
     )?;
+    // Reject future SCT timestamp (`sct.timestamp_ms > now_ms`).
+    let future_err = verify_certificate_transparency(
+        ct_leaf_der.as_ref(),
+        Some(fx.ca_cert_der.as_ref()),
+        None,
+        &ct_logs,
+        2,
+        now_unix().saturating_sub(10),
+    );
+    assert!(matches!(
+        future_err,
+        Err(CtError::InsufficientScts { valid_scts: 0, .. })
+    ));
     let (addr, srv) = spawn_https_once(server_cfg_for(
         vec![ct_leaf_der, fx.ca_cert_der.clone()],
         leaf_key,
@@ -1821,5 +1835,135 @@ fn chrome_160_rejects_every_invalid_badssl_fixture_matching_aux() -> TestResult 
         !stdout.contains("Secure Renegotiation") && !stdout.contains("CIPHER"),
         "Chrome 160 unexpectedly accepted rsa-1024: {stdout}"
     );
+    Ok(())
+}
+
+fn build_duplicate_sct_cert_der() -> Vec<u8> {
+    let sct_ext_tlv = der_tlv(
+        0x30,
+        &[
+            der_tlv(
+                0x06,
+                &[0x2B, 0x06, 0x01, 0x04, 0x01, 0xD6, 0x79, 0x02, 0x04, 0x02],
+            ),
+            der_tlv(0x04, &der_tlv(0x04, &[0x00, 0x00])),
+        ]
+        .concat(),
+    );
+    let dup_exts = der_tlv(
+        0xA3,
+        &der_tlv(0x30, &[sct_ext_tlv.clone(), sct_ext_tlv].concat()),
+    );
+    let sha256_alg = der_tlv(
+        0x30,
+        &der_tlv(0x06, &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02]),
+    );
+    let empty_name = der_tlv(0x30, &[]);
+    let validity = der_tlv(
+        0x30,
+        &[
+            der_tlv(0x17, b"260101000000Z"),
+            der_tlv(0x17, b"270101000000Z"),
+        ]
+        .concat(),
+    );
+    let tbs = der_tlv(
+        0x30,
+        &[
+            der_tlv(0xA0, &der_tlv(0x02, &[2])),
+            der_tlv(0x02, &[1]),
+            sha256_alg.clone(),
+            empty_name.clone(),
+            validity,
+            empty_name,
+            der_tlv(0x30, &[]),
+            dup_exts,
+        ]
+        .concat(),
+    );
+    der_tlv(0x30, &[tbs, sha256_alg, der_tlv(0x03, &[0])].concat())
+}
+
+#[test]
+fn verifier_hardening_rejects_spoofed_errors_weak_intermediates_and_duplicate_scts()
+-> TestResult<()> {
+    #[derive(Debug)]
+    struct SpoofMsg;
+    impl std::fmt::Display for SpoofMsg {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("self-signed weak SHA-1 SCT spoof")
+        }
+    }
+    impl std::error::Error for SpoofMsg {}
+
+    // 1. Substring spoofing in CertificateError::Other never maps to SelfSigned/MissingSct/WeakKeyOrSignature.
+    let spoofed = rustls::Error::InvalidCertificate(rustls::CertificateError::Other(
+        rustls::OtherError(Arc::new(SpoofMsg)),
+    ));
+    assert_eq!(classify_tls_error(&spoofed), CertErrorCode::Other);
+
+    // 2. Weak intermediate (SHA-1) is rejected even when the leaf uses RSA-2048 + SHA-256.
+    let fx = CertFixtureDir::new("hardening")?;
+    let roots = fx.root_store()?;
+    let san_local = "basicConstraints=CA:FALSE\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n";
+    let (good_leaf, _, _, _) = fx.issue_signed(
+        "good-leaf",
+        &["rsa:2048"],
+        "localhost",
+        san_local,
+        None,
+        None,
+        "sha256",
+    )?;
+    let (weak_inter, _, _, _) = fx.issue_signed(
+        "weak-inter",
+        &["rsa:2048"],
+        "Weak Intermediate",
+        "basicConstraints=CA:TRUE\n",
+        None,
+        None,
+        "sha1",
+    )?;
+    let verifier = ae_net::tls::AuxServerCertVerifier::new(ae_net::tls::webpki_verifier(roots)?);
+    let rerr = rustls::client::danger::ServerCertVerifier::verify_server_cert(
+        &verifier,
+        &good_leaf,
+        std::slice::from_ref(&weak_inter),
+        &server_name("localhost")?,
+        &[],
+        rustls::pki_types::UnixTime::now(),
+    )
+    .err()
+    .ok_or("weak intermediate must be rejected")?;
+    assert_eq!(classify_tls_error(&rerr), CertErrorCode::WeakKeyOrSignature);
+
+    // 3. Duplicate OID_CT_SCT_LIST extensions are rejected as MalformedCertificate.
+    let dup_leaf_der = build_duplicate_sct_cert_der();
+    let dup_res = verify_certificate_transparency(
+        &dup_leaf_der,
+        Some(fx.ca_cert_der.as_ref()),
+        None,
+        &CtLogList::new(Vec::new()),
+        1,
+        now_unix(),
+    );
+    assert_eq!(dup_res, Err(CtError::MalformedCertificate));
+
+    // 4. Atomic private saves leave no leftover `.tmp-*` files across repeated writes.
+    let exc_store = CertificateExceptionStore::new();
+    let exc_path = fx.path.join("exceptions.bin");
+    exc_store.save_to_path(&exc_path, now_unix())?;
+    exc_store.save_to_path(&exc_path, now_unix())?;
+    let sess_store = PartitionedClientSessionStore::new("part-a");
+    let sess_path = fx.path.join("sessions.bin");
+    sess_store.save_to_path(&sess_path)?;
+    sess_store.save_to_path(&sess_path)?;
+    for entry in std::fs::read_dir(&fx.path)? {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        assert!(
+            !name.contains(".tmp-"),
+            "unexpected leftover temp file: {name}"
+        );
+    }
     Ok(())
 }

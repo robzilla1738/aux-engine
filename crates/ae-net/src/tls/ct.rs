@@ -278,10 +278,12 @@ pub fn verify_certificate_transparency(
     tls_sct_list: Option<&[u8]>,
     logs: &CtLogList,
     min_distinct_operators: usize,
+    now_unix_secs: u64,
 ) -> Result<CtVerificationOutcome, CtError> {
     let parsed = parse_certificate(end_entity_der).map_err(|_| CtError::MalformedCertificate)?;
     let required_scts = required_scts_for_validity(parsed.not_before_raw, parsed.not_after_raw);
     let required_ops = min_distinct_operators.max(1);
+    let now_ms = now_unix_secs.saturating_mul(1000);
 
     let mut valid_logs = BTreeSet::new();
     let mut valid_operators = BTreeSet::new();
@@ -296,7 +298,8 @@ pub fn verify_certificate_transparency(
     {
         let issuer_key_hash = sha256_bytes(issuer_parsed.spki_full);
         for sct in &scts {
-            if let Some(log) = verify_single_sct(sct, 1, Some(&issuer_key_hash), precert_tbs, logs)
+            if let Some(log) =
+                verify_single_sct(sct, 1, Some(&issuer_key_hash), precert_tbs, logs, now_ms)
             {
                 valid_logs.insert(log.log_id);
                 valid_operators.insert(log.operator_id.clone());
@@ -309,7 +312,7 @@ pub fn verify_certificate_transparency(
         && let Ok(scts) = parse_sct_list(raw_list)
     {
         for sct in &scts {
-            if let Some(log) = verify_single_sct(sct, 0, None, end_entity_der, logs) {
+            if let Some(log) = verify_single_sct(sct, 0, None, end_entity_der, logs, now_ms) {
                 valid_logs.insert(log.log_id);
                 valid_operators.insert(log.operator_id.clone());
             }
@@ -338,8 +341,9 @@ fn verify_single_sct<'a>(
     issuer_key_hash: Option<&[u8; 32]>,
     cert_or_tbs: &[u8],
     logs: &'a CtLogList,
+    now_ms: u64,
 ) -> Option<&'a CtLog> {
-    if sct.version != 0 || sct.hash_algorithm != 4 {
+    if sct.version != 0 || sct.hash_algorithm != 4 || sct.timestamp_ms > now_ms {
         return None;
     }
     let log = logs.find(&sct.log_id)?;
@@ -373,10 +377,10 @@ fn verify_single_sct<'a>(
 
 fn required_scts_for_validity(not_before_raw: &[u8], not_after_raw: &[u8]) -> usize {
     let Some(start) = parse_asn1_time_unix(not_before_raw) else {
-        return 2;
+        return 3;
     };
     let Some(end) = parse_asn1_time_unix(not_after_raw) else {
-        return 2;
+        return 3;
     };
     if end.saturating_sub(start) > CT_LONG_LIFETIME_SECS {
         3

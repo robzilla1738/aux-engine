@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
-use std::io::{self, Write as _};
+use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -23,6 +23,8 @@ use rustls::client::{
     ClientSessionStore, Resumption, Tls12ClientSessionValue, Tls13ClientSessionValue,
 };
 use rustls::pki_types::ServerName;
+
+use super::exceptions::write_atomic_private;
 
 use super::der::sha256_bytes;
 
@@ -214,19 +216,7 @@ impl PartitionedClientSessionStore {
     /// Saves learned KX hints atomically to `path` (`0o600` on Unix).
     pub fn save_to_path(&self, path: &Path) -> Result<(), SessionStoreError> {
         let bytes = self.encode_kx_hints();
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent).map_err(|e| SessionStoreError::Io(e.to_string()))?;
-        }
-        let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-        let mut file = open_private_file(&tmp).map_err(|e| SessionStoreError::Io(e.to_string()))?;
-        file.write_all(&bytes)
-            .map_err(|e| SessionStoreError::Io(e.to_string()))?;
-        file.sync_all()
-            .map_err(|e| SessionStoreError::Io(e.to_string()))?;
-        drop(file);
-        fs::rename(&tmp, path).map_err(|e| SessionStoreError::Io(e.to_string()))
+        write_atomic_private(path, &bytes).map_err(|e| SessionStoreError::Io(e.to_string()))
     }
 
     /// Loads persisted KX hints from `path`, returning an empty store when missing.
@@ -318,26 +308,6 @@ fn server_name_key(server_name: &ServerName<'_>) -> String {
         ServerName::IpAddress(ip) => format!("ip:{}", std::net::IpAddr::from(*ip)),
         _ => String::new(),
     }
-}
-
-#[cfg(unix)]
-fn open_private_file(path: &Path) -> io::Result<fs::File> {
-    use std::os::unix::fs::OpenOptionsExt as _;
-    fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)
-}
-
-#[cfg(not(unix))]
-fn open_private_file(path: &Path) -> io::Result<fs::File> {
-    fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(path)
 }
 
 fn read_u16(cur: &mut &[u8]) -> Result<u16, SessionStoreError> {

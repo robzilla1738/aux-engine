@@ -29,7 +29,7 @@ use rustls::pki_types::{CertificateDer, EchConfigListBytes, PrivateKeyDer, Serve
 use rustls::sign::CertifiedKey;
 use rustls::{
     CertificateError, ClientConfig, ClientConnection, DigitallySignedStruct, Error as TlsError,
-    OtherError, RootCertStore, SignatureScheme,
+    RootCertStore, SignatureScheme,
 };
 
 pub use crlite::{CrliteError, CrliteFilter, CrlitePolicy, RevocationStatus};
@@ -37,6 +37,7 @@ pub use ct::{
     CtError, CtLog, CtLogList, CtPolicy, CtSignatureAlgorithm, CtVerificationOutcome,
     SignedCertificateTimestamp, parse_sct_list, verify_certificate_transparency,
 };
+use exceptions::typed_tls_error;
 pub use exceptions::{
     CertErrorCode, CertificateExceptionKey, CertificateExceptionStore, ExceptionStoreError,
     classify_tls_error,
@@ -467,24 +468,27 @@ impl AuxServerCertVerifier {
         }
     }
 
-    fn check_strong_crypto(end_entity: &CertificateDer<'_>) -> Result<(), TlsError> {
-        let parsed = der::parse_certificate(end_entity.as_ref())
-            .map_err(|_| TlsError::InvalidCertificate(CertificateError::BadEncoding))?;
-        if der::is_weak_signature_oid(parsed.signature_alg_oid) {
-            return Err(TlsError::InvalidCertificate(CertificateError::Other(
-                OtherError(Arc::new(PolicyMsg(
+    fn check_strong_crypto(
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+    ) -> Result<(), TlsError> {
+        for cert in core::iter::once(end_entity).chain(intermediates.iter()) {
+            let parsed = der::parse_certificate(cert.as_ref())
+                .map_err(|_| TlsError::InvalidCertificate(CertificateError::BadEncoding))?;
+            if der::is_weak_signature_oid(parsed.signature_alg_oid) {
+                return Err(typed_tls_error(
+                    CertErrorCode::WeakKeyOrSignature,
                     "certificate uses weak SHA-1 or MD5 signature algorithm",
-                ))),
-            )));
-        }
-        if let Some(bits) = parsed.rsa_key_bits
-            && bits < MIN_RSA_KEY_BITS
-        {
-            return Err(TlsError::InvalidCertificate(CertificateError::Other(
-                OtherError(Arc::new(PolicyMsg(
+                ));
+            }
+            if let Some(bits) = parsed.rsa_key_bits
+                && bits < MIN_RSA_KEY_BITS
+            {
+                return Err(typed_tls_error(
+                    CertErrorCode::WeakKeyOrSignature,
                     "certificate uses weak RSA key smaller than 2048 bits",
-                ))),
-            )));
+                ));
+            }
         }
         Ok(())
     }
@@ -524,6 +528,7 @@ impl AuxServerCertVerifier {
         &self,
         end_entity: &CertificateDer<'_>,
         intermediates: &[CertificateDer<'_>],
+        now_unix: u64,
     ) -> Result<(), TlsError> {
         let CtPolicy::Enforce {
             logs,
@@ -539,33 +544,12 @@ impl AuxServerCertVerifier {
             None,
             logs,
             *min_distinct_operators,
+            now_unix,
         )
-        .map_err(|err| {
-            TlsError::InvalidCertificate(CertificateError::Other(OtherError(Arc::new(
-                OwnedPolicyMsg(err.to_string()),
-            ))))
-        })?;
+        .map_err(|err| typed_tls_error(CertErrorCode::MissingSct, err.to_string()))?;
         Ok(())
     }
 }
-
-#[derive(Debug)]
-struct PolicyMsg(&'static str);
-impl core::fmt::Display for PolicyMsg {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str(self.0)
-    }
-}
-impl core::error::Error for PolicyMsg {}
-
-#[derive(Debug)]
-struct OwnedPolicyMsg(String);
-impl core::fmt::Display for OwnedPolicyMsg {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-impl core::error::Error for OwnedPolicyMsg {}
 
 impl ServerCertVerifier for AuxServerCertVerifier {
     fn verify_server_cert(
@@ -578,7 +562,7 @@ impl ServerCertVerifier for AuxServerCertVerifier {
     ) -> Result<ServerCertVerified, TlsError> {
         let now_unix = now.as_secs();
         if self.enforce_strong_crypto {
-            Self::check_strong_crypto(end_entity)?;
+            Self::check_strong_crypto(end_entity, intermediates)?;
         }
         // Check CRLite before inner verification so revoked certs always fail non-overridably.
         self.check_crlite(end_entity, intermediates, now_unix)?;
@@ -591,7 +575,7 @@ impl ServerCertVerifier for AuxServerCertVerifier {
             now,
         ) {
             Ok(verified) => {
-                self.check_ct(end_entity, intermediates)?;
+                self.check_ct(end_entity, intermediates, now_unix)?;
                 Ok(verified)
             }
             Err(err) => {
@@ -617,11 +601,10 @@ impl ServerCertVerifier for AuxServerCertVerifier {
                     }
                 }
                 if code == CertErrorCode::SelfSigned {
-                    return Err(TlsError::InvalidCertificate(CertificateError::Other(
-                        OtherError(Arc::new(PolicyMsg(
-                            "self-signed certificate is not trusted",
-                        ))),
-                    )));
+                    return Err(typed_tls_error(
+                        CertErrorCode::SelfSigned,
+                        "self-signed certificate is not trusted",
+                    ));
                 }
                 Err(err)
             }

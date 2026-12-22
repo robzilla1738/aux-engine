@@ -192,6 +192,12 @@ pub(crate) fn parse_certificate(der: &[u8]) -> Result<ParsedCertificate<'_>, Der
                 let (ext_tlv, erest) = expect_tag(ecur, TAG_SEQUENCE)?;
                 let (oid_tlv, after_oid) = expect_tag(ext_tlv.content, TAG_OID)?;
                 if oid_tlv.content == OID_CT_SCT_LIST {
+                    // RFC 5280 §4.2: a certificate must not include duplicate extensions.
+                    if found_sct {
+                        return Err(DerError::MalformedCertificate(
+                            "duplicate embedded SCT list extension",
+                        ));
+                    }
                     found_sct = true;
                     // Skip optional `critical BOOLEAN`.
                     let mut val_cur = after_oid;

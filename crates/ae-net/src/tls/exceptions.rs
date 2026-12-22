@@ -7,13 +7,41 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use ae_base::StoragePartitionId;
-use rustls::{CertificateError, Error as TlsError};
+use rustls::{CertificateError, Error as TlsError, OtherError};
 
 use super::der::sha256_bytes;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Typed wrapper carried inside `CertificateError::Other` so classification never
+/// relies on substring matching arbitrary error strings.
+#[derive(Debug)]
+struct TypedCertError {
+    code: CertErrorCode,
+    message: String,
+}
+
+impl core::fmt::Display for TypedCertError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl core::error::Error for TypedCertError {}
+
+pub(crate) fn typed_tls_error(code: CertErrorCode, message: impl Into<String>) -> TlsError {
+    TlsError::InvalidCertificate(CertificateError::Other(OtherError(Arc::new(
+        TypedCertError {
+            code,
+            message: message.into(),
+        },
+    ))))
+}
 
 const EXCEPTIONS_MAGIC: &[u8; 8] = b"AETLSXC\x01";
 const MAX_EXCEPTIONS: usize = 1024;
@@ -116,18 +144,10 @@ pub fn classify_tls_error(err: &TlsError) -> CertErrorCode {
                 CertErrorCode::Revoked
             }
             CertificateError::BadSignature => CertErrorCode::WeakKeyOrSignature,
-            CertificateError::Other(other) => {
-                let msg = other.to_string();
-                if msg.contains("Certificate Transparency") || msg.contains("SCT") {
-                    CertErrorCode::MissingSct
-                } else if msg.contains("weak") || msg.contains("SHA-1") || msg.contains("MD5") {
-                    CertErrorCode::WeakKeyOrSignature
-                } else if msg.contains("self-signed") {
-                    CertErrorCode::SelfSigned
-                } else {
-                    CertErrorCode::Other
-                }
-            }
+            CertificateError::Other(other) => other
+                .0
+                .downcast_ref::<TypedCertError>()
+                .map_or(CertErrorCode::Other, |typed| typed.code),
             _ => CertErrorCode::Other,
         },
         TlsError::InvalidEncryptedClientHello(_) => CertErrorCode::EchRejected,
@@ -402,19 +422,29 @@ fn normalize_host(host: &str) -> Option<String> {
     Some(trimmed.to_ascii_lowercase())
 }
 
-fn write_atomic_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_atomic_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     use std::io::Write as _;
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(format!(".tmp-{}-{seq}", std::process::id()));
+    let tmp = PathBuf::from(tmp_os);
     let mut file = open_private_file(&tmp)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
+    let write_res = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
-    fs::rename(&tmp, path)
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -422,8 +452,7 @@ fn open_private_file(path: &Path) -> io::Result<fs::File> {
     use std::os::unix::fs::OpenOptionsExt as _;
     fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
         .open(path)
 }
@@ -432,8 +461,7 @@ fn open_private_file(path: &Path) -> io::Result<fs::File> {
 fn open_private_file(path: &Path) -> io::Result<fs::File> {
     fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .open(path)
 }
 

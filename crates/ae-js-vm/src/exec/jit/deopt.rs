@@ -2704,7 +2704,7 @@ mod tests {
             script: false,
             field_inits: Vec::new(),
             no_arguments: false,
-            private_names: Vec::new(),
+            private_names: std::sync::Arc::new(Vec::new()),
             mapped_params: Vec::new(),
             non_simple_params: false,
         }

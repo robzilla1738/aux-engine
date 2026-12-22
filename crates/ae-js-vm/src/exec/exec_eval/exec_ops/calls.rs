@@ -1530,14 +1530,14 @@ impl<'gc> Interp<'gc> {
         // running execution context's PrivateEnvironment, so the caller
         // function's captured private-name chain is visible inside the eval
         // source. Indirect eval receives the empty private environment.
-        let caller_private: Vec<(String, String)> = if direct {
+        let caller_private: std::sync::Arc<Vec<(String, String)>> = if direct {
             self.frames
                 .get(caller_index)
                 .and_then(|frame| self.program.functions.get(value::u32_as_usize(frame.func)))
-                .map(|func| func.private_names.clone())
+                .map(|func| std::sync::Arc::clone(&func.private_names))
                 .unwrap_or_default()
         } else {
-            Vec::new()
+            std::sync::Arc::default()
         };
         let compiled = ae_js_bytecode::compile_script_eval(
             &script,

@@ -109,6 +109,56 @@ mod tests {
             .map_err(|_| "the parser panicked".to_owned())?
     }
 
+    /// Compiles a class with `fields` private fields and returns the program
+    /// plus its encoded image length.
+    fn private_field_class(fields: usize) -> Result<(Program, usize), String> {
+        use std::fmt::Write as _;
+        let mut source = String::from("class C {\n");
+        for i in 0..fields {
+            writeln!(source, "  #field{i} = {i};").map_err(|err| err.to_string())?;
+        }
+        source.push_str("}\n");
+        let script = parse_script(&source).map_err(|err| err.to_string())?;
+        let program = compile_script(&script).map_err(|err| err.to_string())?;
+        let len = program.to_bytes().len();
+        Ok((program, len))
+    }
+
+    #[test]
+    fn private_field_chain_is_shared_not_copied_per_initializer() -> Result<(), String> {
+        let (program, small) = private_field_class(128)?;
+        // Every function defined under the class body captures the same
+        // chain allocation; a per-function copy made N fields cost O(N^2).
+        let mut chains = program
+            .functions
+            .iter()
+            .filter(|func| !func.private_names.is_empty())
+            .map(|func| std::sync::Arc::as_ptr(&func.private_names));
+        let first = chains.next().ok_or("no function captured the chain")?;
+        if !chains.all(|ptr| ptr == first) {
+            return Err("field initializers hold separate private-name chain copies".to_owned());
+        }
+        let decoded = Program::from_bytes(&program.to_bytes()).map_err(|err| err.to_string())?;
+        if decoded != program {
+            return Err("private-chain image did not round-trip".to_owned());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn private_field_compile_cost_is_linear() -> Result<(), String> {
+        // 4x the fields must cost about 4x the image, not about 16x: both
+        // the compiler's capture and the encoded image share one chain.
+        let (_, small) = private_field_class(128)?;
+        let (_, large) = private_field_class(512)?;
+        if large > small.saturating_mul(8) {
+            return Err(format!(
+                "bytecode image grows superlinearly with private fields: {small} -> {large}"
+            ));
+        }
+        Ok(())
+    }
+
     #[test]
     fn a_tree_too_tall_for_the_stack_is_a_compile_error() -> Result<(), String> {
         let (depth, links) = (1_000, 6_000);

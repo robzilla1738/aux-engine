@@ -20,8 +20,11 @@ const CLONE_NEWPID: i32 = 0x2000_0000;
 const CLONE_NEWNET: i32 = 0x4000_0000;
 
 /// `prctl(2)` options (`include/uapi/linux/prctl.h`).
+const PR_SET_PDEATHSIG: i32 = 1;
 const PR_SET_DUMPABLE: i32 = 4;
 const PR_SET_NO_NEW_PRIVS: i32 = 38;
+const SIGKILL: u64 = 9;
+const EINTR: i32 = 4;
 
 /// Landlock syscall numbers (identical on x86-64 and aarch64).
 const SYS_LANDLOCK_CREATE_RULESET: i64 = 444;
@@ -232,9 +235,63 @@ fn apply_seccomp(filter: &[SockFilter]) -> Result<(), SandboxError> {
     Ok(())
 }
 
+fn prctl_checked(option: i32, arg2: u64, label: &str) -> Result<(), SandboxError> {
+    // SAFETY: Every caller passes a pointer-free scalar `prctl(2)` option with trailing zeros.
+    #[allow(unsafe_code)]
+    let rc = unsafe { prctl(option, arg2, 0, 0, 0) };
+    if rc != 0 {
+        return Err(SandboxError::PolicyFailed(format!(
+            "{label} failed: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    Ok(())
+}
+
+/// Forks into the newly unshared PID namespace so the continuing process is
+/// PID 1 inside that namespace (`active_pid_ns == pid_ns_for_children`), which
+/// allows `clone(CLONE_THREAD)` for in-process GC marker threads.
+///
+/// The parent process waits and forwards the child's exit status; `PR_SET_PDEATHSIG`
+/// ensures killing the parent terminates the child immediately.
+fn enter_pid_namespace() -> Result<(), SandboxError> {
+    let pid = crate::raw_fork();
+    if pid < 0 {
+        return Err(SandboxError::PolicyFailed(format!(
+            "fork into PID namespace failed: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    if pid == 0 {
+        return prctl_checked(PR_SET_PDEATHSIG, SIGKILL, "prctl(PR_SET_PDEATHSIG)");
+    }
+    let mut status = 0_i32;
+    loop {
+        let rc = crate::raw_waitpid(pid, &mut status);
+        if rc >= 0 {
+            break;
+        }
+        if io::Error::last_os_error().raw_os_error() != Some(EINTR) {
+            crate::raw_exit(1);
+        }
+    }
+    let sig = status & 0x7f;
+    let code = if sig == 0 {
+        (status >> 8) & 0xff
+    } else {
+        128 + sig
+    };
+    crate::raw_exit(code);
+}
+
 /// Applies Linux namespaces (with explicit fallback when unprivileged userns are
 /// blocked), non-dumpable, `PR_SET_NO_NEW_PRIVS`, Landlock deny-all, and the
 /// role's seccomp-BPF allowlist.
+///
+/// Must be called while the process is still single-threaded because
+/// `enter_pid_namespace()` invokes `fork(2)` when `CLONE_NEWPID` is unshared.
+/// There is a brief window between `fork(2)` and `prctl(PR_SET_PDEATHSIG)` if
+/// the parent is killed simultaneously; the kernel IPC socket EOF handles it.
 pub(crate) fn apply(profile: SandboxProfile) -> Result<(), SandboxError> {
     let restrictions = linux_restrictions(profile);
     let mut status =
@@ -255,6 +312,12 @@ pub(crate) fn apply(profile: SandboxProfile) -> Result<(), SandboxError> {
                 "failed to write namespace id maps: {err}"
             )));
         }
+        if (flags & CLONE_NEWPID) != 0
+            && let Err(err) = enter_pid_namespace()
+        {
+            record_status(status);
+            return Err(err);
+        }
         status.namespace_mode = NamespaceMode::Full;
         status.isolated_namespaces = restrictions.isolated_namespaces.to_vec();
     } else {
@@ -263,29 +326,15 @@ pub(crate) fn apply(profile: SandboxProfile) -> Result<(), SandboxError> {
         status.fallback_reason = Some(format!("unshare(0x{flags:x}) denied: {err}"));
     }
 
-    // SAFETY: `PR_SET_DUMPABLE` with `(0, 0, 0, 0)` takes no pointers and prevents
-    // non-privileged core dumps and external ptrace attachment.
-    #[allow(unsafe_code)]
-    let dump_rc = unsafe { prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) };
-    if dump_rc != 0 {
+    if let Err(err) = prctl_checked(PR_SET_DUMPABLE, 0, "prctl(PR_SET_DUMPABLE, 0)") {
         record_status(status);
-        return Err(SandboxError::PolicyFailed(format!(
-            "prctl(PR_SET_DUMPABLE, 0) failed: {}",
-            io::Error::last_os_error()
-        )));
+        return Err(err);
     }
     status.non_dumpable = true;
 
-    // SAFETY: `PR_SET_NO_NEW_PRIVS` with `(1, 0, 0, 0)` takes no pointers and
-    // irreversibly forbids privilege elevation prior to Landlock/seccomp.
-    #[allow(unsafe_code)]
-    let nnp_rc = unsafe { prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
-    if nnp_rc != 0 {
+    if let Err(err) = prctl_checked(PR_SET_NO_NEW_PRIVS, 1, "prctl(PR_SET_NO_NEW_PRIVS)") {
         record_status(status);
-        return Err(SandboxError::PolicyFailed(format!(
-            "prctl(PR_SET_NO_NEW_PRIVS) failed: {}",
-            io::Error::last_os_error()
-        )));
+        return Err(err);
     }
     status.no_new_privs = true;
 

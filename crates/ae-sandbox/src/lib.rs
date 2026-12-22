@@ -144,6 +144,30 @@ unsafe extern "C" {
     ) -> *mut std::ffi::c_void;
 }
 
+pub(crate) fn raw_fork() -> i32 {
+    // SAFETY: `fork()` takes no pointers; callers handle child (`0`), parent (`> 0`), and error (`< 0`).
+    #[allow(unsafe_code)]
+    unsafe {
+        fork()
+    }
+}
+
+pub(crate) fn raw_exit(status: i32) -> ! {
+    // SAFETY: `_exit` is async-signal-safe and immediately terminates the calling process.
+    #[allow(unsafe_code)]
+    unsafe {
+        _exit(status)
+    }
+}
+
+pub(crate) fn raw_waitpid(pid: i32, status: &mut i32) -> i32 {
+    // SAFETY: `status` is a valid exclusive mutable stack integer for the duration of `waitpid`.
+    #[allow(unsafe_code)]
+    unsafe {
+        waitpid(pid, status, 0)
+    }
+}
+
 const F_SETFD: i32 = 2;
 
 /// Spawns `executable` with a fresh Unix socket pair inherited on [`INHERITED_IPC_FD`].
@@ -415,21 +439,14 @@ pub fn run_sandbox_self_test_for(profile: SandboxProfile, scope: &SandboxScope) 
 }
 
 fn check_fork_blocked() -> bool {
-    // SAFETY: `fork()` takes no pointers. If the kernel unexpectedly allows it,
-    // the child exits immediately via async-signal-safe `_exit(0)` and the
-    // parent reaps it with `waitpid` before returning `false`.
-    #[allow(unsafe_code, clippy::multiple_unsafe_ops_per_block)]
-    let pid = unsafe {
-        let pid = fork();
-        if pid == 0 {
-            _exit(0);
-        }
-        if pid > 0 {
-            let mut status = 0_i32;
-            let _ = waitpid(pid, &raw mut status, 0);
-        }
-        pid
-    };
+    let pid = raw_fork();
+    if pid == 0 {
+        raw_exit(0);
+    }
+    if pid > 0 {
+        let mut status = 0_i32;
+        let _ = raw_waitpid(pid, &mut status);
+    }
     pid < 0 && io::Error::last_os_error().kind() == io::ErrorKind::PermissionDenied
 }
 

@@ -70,8 +70,8 @@ pub const PROT_EXEC: u32 = 0x4;
 /// `clone(2)` flags required for in-process threads (e.g., GC marker threads).
 const CLONE_VM: u32 = 0x0000_0100;
 const CLONE_THREAD: u32 = 0x0001_0000;
-/// `clone(2)` namespace flags forbidden inside a sandboxed process.
-const FORBIDDEN_CLONE_FLAGS: u32 = 0x7E02_0000;
+/// `clone(2)` namespace flags forbidden inside a sandboxed process (incl. `CLONE_NEWTIME`).
+const FORBIDDEN_CLONE_FLAGS: u32 = 0x7E02_0080;
 
 /// Maximum classic BPF program length accepted by Linux (`BPF_MAXINSNS`).
 pub const MAX_BPF_INSNS: usize = 4096;
@@ -191,8 +191,6 @@ const X86_64_TABLE: SyscallTable = SyscallTable {
         232, // epoll_wait
         233, // epoll_ctl
         234, // tgkill
-        257, // openat (NOTE: removed from allow_always below via deny_eacces when !allow_fs)
-        262, // newfstatat (denied when !allow_fs via Landlock/deny)
         270, // pselect6
         271, // ppoll
         273, // set_robust_list
@@ -232,6 +230,7 @@ const X86_64_TABLE: SyscallTable = SyscallTable {
         87,  // unlink
         89,  // readlink
         257, // openat
+        258, // mkdirat
         262, // newfstatat
         263, // unlinkat
         264, // renameat
@@ -259,6 +258,7 @@ const X86_64_TABLE: SyscallTable = SyscallTable {
         87,  // unlink
         89,  // readlink
         257, // openat
+        258, // mkdirat
         262, // newfstatat
         263, // unlinkat
         264, // renameat
@@ -305,6 +305,7 @@ const AARCH64_TABLE: SyscallTable = SyscallTable {
         29,  // ioctl
         32,  // flock
         46,  // ftruncate
+        57,  // close
         59,  // pipe2
         61,  // getdents64
         62,  // lseek
@@ -650,6 +651,7 @@ mod tests {
         mmap: u32,
         mprotect: u32,
         memfd: u32,
+        close: u32,
         sendto: u32,
         recvfrom: u32,
         getcwd: u32,
@@ -714,7 +716,7 @@ mod tests {
                 Ok(SECCOMP_RET_ERRNO | ERRNO_EPERM)
             );
         }
-        for allowed in [case.memfd, case.sendto, case.recvfrom] {
+        for allowed in [case.memfd, case.close, case.sendto, case.recvfrom] {
             assert_eq!(eval_filter(&prog, a, allowed, 0, 0), Ok(SECCOMP_RET_ALLOW));
         }
         assert_eq!(
@@ -738,6 +740,7 @@ mod tests {
             mmap: 9,
             mprotect: 10,
             memfd: 319,
+            close: 3,
             sendto: 44,
             recvfrom: 45,
             getcwd: 79,
@@ -755,6 +758,7 @@ mod tests {
             mmap: 222,
             mprotect: 226,
             memfd: 279,
+            close: 57,
             sendto: 206,
             recvfrom: 207,
             getcwd: 17,

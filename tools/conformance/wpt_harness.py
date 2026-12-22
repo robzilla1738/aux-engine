@@ -41,6 +41,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import wpt_inventory
+import wpt_serve_runner
 from crashtest_runner import CRASHTEST_TIMEOUT_MS, _signal_name, run_crashtest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -344,13 +345,15 @@ def probe_dependencies(
     corpus_root: Path,
     runner_dir: Path,
     headless_override: Path | None = None,
+    *,
+    wptserve_probe: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Path]]:
     binaries = resolve_binaries(runner_dir, repo_root, headless_override)
     paths = {
         key: (Path(headless_override) if key == "crashtest" and headless_override is not None else runner_dir / filename)
         for key, filename in RUNNER_FILES.items()
     }
-    wptserve = probe_wptserve(corpus_root)
+    wptserve = wptserve_probe if wptserve_probe is not None else probe_wptserve(corpus_root)
     wptrunner = probe_wptrunner(corpus_root)
     browsers = probe_browsers(repo_root)
     receipts: list[dict[str, Any]] = []
@@ -366,16 +369,41 @@ def probe_dependencies(
         {
             "id": "wptserve:http",
             "available": bool(wptserve.get("available")),
-            "detail": wptserve.get("reason") or f"HTTP {wptserve.get('http_status')}",
+            "detail": wptserve.get("reason") or f"HTTP {wptserve.get('http_status') or wptserve.get('http', {}).get('status')}",
         }
     )
-    receipts.append(
-        {
-            "id": "wptserve:aux-http-transport",
-            "available": False,
-            "detail": "Aux in-process runners load from disk; no HTTP/wptserve-backed runner exists",
-        }
-    )
+    if wptserve_probe is not None:
+        https_info = wptserve.get("https", {})
+        h2_info = wptserve.get("h2", {})
+        receipts.append(
+            {
+                "id": "wptserve:https",
+                "available": bool(https_info.get("ok")),
+                "detail": str(https_info.get("status_line") or "HTTPS CA-verified probe"),
+            }
+        )
+        receipts.append(
+            {
+                "id": "wptserve:h2",
+                "available": bool(h2_info.get("ok")),
+                "detail": f"ALPN {h2_info.get('alpn')}",
+            }
+        )
+        receipts.append(
+            {
+                "id": "wptserve:aux-http-transport",
+                "available": bool(wptserve.get("available")),
+                "detail": "wpt_dom_runner --wptserve-* uses ae-net HTTP/1.1, TLS, HTTP/2, and CookieStore",
+            }
+        )
+    else:
+        receipts.append(
+            {
+                "id": "wptserve:aux-http-transport",
+                "available": False,
+                "detail": "Aux in-process runners load from disk; no HTTP/wptserve-backed runner exists",
+            }
+        )
     receipts.append(
         {
             "id": "wptrunner:import",
@@ -398,11 +426,24 @@ def probe_dependencies(
                 "detail": record.get("reason") or "ready",
             }
         )
+    testdriver_subset = (
+        [
+            "click",
+            "get_computed_label",
+            "get_computed_role",
+            "delete_all_cookies",
+            "get_all_cookies",
+            "get_named_cookie",
+            "set_test_context",
+        ]
+        if wptserve_probe is not None and wptserve.get("available")
+        else ["click", "get_computed_label", "get_computed_role"]
+    )
     receipts.append(
         {
             "id": "testdriver:in-process-subset",
             "available": True,
-            "detail": "DOM prelude implements click, get_computed_label, get_computed_role",
+            "detail": f"DOM prelude implements {', '.join(testdriver_subset)}",
         }
     )
     receipts.append(
@@ -423,7 +464,7 @@ def probe_dependencies(
         "wptrunner": wptrunner,
         "browsers": browsers,
         "testdriver": {
-            "in_process_subset": ["click", "get_computed_label", "get_computed_role"],
+            "in_process_subset": testdriver_subset,
             "full_browser": False,
         },
         "receipts": receipts,
@@ -503,7 +544,13 @@ def _variant_info(item: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def plan_item(item: dict[str, Any], *, binaries: dict[str, Any], excluded_dirs: set[str]) -> dict[str, Any]:
+def plan_item(
+    item: dict[str, Any],
+    *,
+    binaries: dict[str, Any],
+    excluded_dirs: set[str],
+    wptserve_enabled: bool = False,
+) -> dict[str, Any]:
     """Decide the honest execution path for one manifest test item."""
     source = str(item["source"])
     directory = source.split("/", 1)[0] if "/" in source else "."
@@ -537,6 +584,25 @@ def plan_item(item: dict[str, Any], *, binaries: dict[str, Any], excluded_dirs: 
         return base
 
     if item_type == "testharness":
+        if wptserve_enabled:
+            if info["kind"] == "jsshell":
+                return unrun(_static_reason("jsshell-runner"))
+            if info["kind"] == "extension":
+                return unrun(_static_reason("extension-runner"))
+            offline_compatible = (
+                not info["has_variant"]
+                and not info["is_https"]
+                and ".sub." not in info["filename"]
+            )
+            if offline_compatible:
+                if info["kind"] == "window-js" and _is_idlharness_source(info["filename"]):
+                    return run("idlharness")
+                if info["kind"] == "window" and source.endswith(".any.js"):
+                    if _is_idlharness_source(info["filename"]):
+                        return run("idlharness")
+                    if source.startswith("wasm/jsapi/"):
+                        return run("wasm")
+            return run("dom")
         if info["kind"] == "jsshell":
             return unrun(_static_reason("jsshell-runner"))
         if info["kind"] == "module":
@@ -875,8 +941,21 @@ def _invoke_dom_like(
     repo_root: Path,
     *,
     timeout_ms: int = CRASHTEST_TIMEOUT_MS,
+    wptserve_url: str | None = None,
+    wptserve_args: list[str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    if runner == "wasm":
+    if wptserve_url is not None and wptserve_args is not None:
+        command = [
+            str(binary),
+            "--wptserve-url",
+            wptserve_url,
+            *wptserve_args,
+            "--corpus-root",
+            str(corpus_root),
+            "--out",
+            str(report_path),
+        ]
+    elif runner == "wasm":
         command = [
             str(binary),
             "--tests",
@@ -918,14 +997,20 @@ def execute_planned(
     resume: bool = False,
     items_digest: str = "",
     runner_hashes: dict[str, str] | None = None,
+    wptserve_session: wpt_serve_runner.WptServeSession | None = None,
+    wptserve_https_by_url: dict[str, bool] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Execute planned `run` rows with per-file isolation, timeouts, sharding, and resume."""
     del selection_mode
     run_rows = [row for row in plan_rows if row["action"] == "run"]
     results: dict[str, dict[str, Any]] = {}
     sources_by_runner: dict[str, dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
+    url_source_map: dict[str, str] = {}
     for row in run_rows:
-        sources_by_runner[row["runner"]][row["source"]].append(row["id"])
+        target = row["url"] if (wptserve_session is not None and row["runner"] == "dom") else row["source"]
+        sources_by_runner[row["runner"]][target].append(row["id"])
+        if wptserve_session is not None and row["runner"] == "dom":
+            url_source_map[target] = row["source"]
 
     work_dir.mkdir(parents=True, exist_ok=True)
     effective_hashes = runner_hashes or {
@@ -933,14 +1018,39 @@ def execute_planned(
     }
 
     def run_dom_like(runner: str, source: str) -> dict[str, dict[str, Any]]:
-        source_path = corpus_root / source
+        use_wptserve = wptserve_session is not None and runner == "dom"
         report_path = work_dir / f"{runner}-{hashlib.sha256(source.encode()).hexdigest()[:16]}.json"
         binary = runners[runner]
         stage_dir: Path | None = None
+        source_path = corpus_root / source
         invocation_source = source_path
         item_ids = sources_by_runner[runner][source]
+        wptserve_url: str | None = None
+        wptserve_args: list[str] | None = None
+        expected_label = os.path.basename(source)
         try:
-            if runner == "wasm":
+            if use_wptserve:
+                assert wptserve_session is not None
+                orig_source = url_source_map.get(source, source)
+                is_h2 = ".h2." in orig_source or ".h2." in source
+                is_https = (
+                    is_h2
+                    or (wptserve_https_by_url or {}).get(source, False)
+                    or ".https." in orig_source
+                    or ".https." in source
+                )
+                wptserve_url = wpt_serve_runner.url_for_item(
+                    source,
+                    is_https=is_https,
+                    is_h2=is_h2,
+                    http_port=wptserve_session.http_port,
+                    https_port=wptserve_session.https_port,
+                    h2_port=wptserve_session.h2_port,
+                )
+                wptserve_args = wptserve_session.runner_args()
+                parsed_item = urlsplit(source)
+                expected_label = parsed_item.path + (f"?{parsed_item.query}" if parsed_item.query else "")
+            elif runner == "wasm":
                 stage_dir = work_dir / f"wasm-stage-{hashlib.sha256(source.encode()).hexdigest()[:16]}"
                 if stage_dir.exists():
                     shutil.rmtree(stage_dir)
@@ -959,6 +1069,8 @@ def execute_planned(
                 report_path,
                 repo_root,
                 timeout_ms=timeout_ms,
+                wptserve_url=wptserve_url,
+                wptserve_args=wptserve_args,
             )
         except subprocess.TimeoutExpired:
             outcome = _timeout_outcome(runner, timeout_ms)
@@ -974,7 +1086,7 @@ def execute_planned(
         if completed.returncode != 0:
             outcome = _exit_failure_outcome(runner, completed.returncode)
             return {item_id: dict(outcome) for item_id in item_ids}
-        mapped = _parse_dom_like_report(report_path, [(source, os.path.basename(source))])
+        mapped = _parse_dom_like_report(report_path, [(source, expected_label)])
         item_outcome = mapped[source]
         return {item_id: dict(item_outcome) for item_id in item_ids}
 
@@ -1578,6 +1690,7 @@ def run_harness(
     shard_index: int = 0,
     shard_count: int = 1,
     resume: bool = False,
+    wptserve_session: wpt_serve_runner.WptServeSession | None = None,
 ) -> dict[str, Any]:
     if timeout_ms < 1:
         raise HarnessError("--timeout-ms must be >= 1")
@@ -1591,11 +1704,31 @@ def run_harness(
     denominator_summary["exclusion_notes"] = exclusions_data["exclusion_manifest"]["entries"]
     denominator_summary["missing_exclusion_directories"] = exclusions_data["missing_exclusion_directories"]
 
-    dependencies, runner_paths = probe_dependencies(repo_root, corpus_root, runner_dir, headless_override)
+    wptserve_probe = wptserve_session.probe() if wptserve_session is not None else None
+    if wptserve_probe is not None and not wptserve_probe.get("available"):
+        raise HarnessError(f"wptserve live probe failed: {wptserve_probe}")
+    dependencies, runner_paths = probe_dependencies(
+        repo_root,
+        corpus_root,
+        runner_dir,
+        headless_override,
+        wptserve_probe=wptserve_probe,
+    )
     excluded_dirs = set(exclusions_data["excluded_directories"])
     items = inventory["items"]
+    wptserve_enabled = wptserve_session is not None
+    wptserve_https_by_url = {
+        str(item["url"]): bool(item.get("https"))
+        for item in items
+        if wptserve_enabled and item.get("https")
+    }
     plan_rows = [
-        plan_item(item, binaries=dependencies["binaries"], excluded_dirs=excluded_dirs)
+        plan_item(
+            item,
+            binaries=dependencies["binaries"],
+            excluded_dirs=excluded_dirs,
+            wptserve_enabled=wptserve_enabled,
+        )
         for item in items
     ]
 
@@ -1639,6 +1772,8 @@ def run_harness(
         resume=resume,
         items_digest=str(inventory["items_digest"]),
         runner_hashes=runner_hashes,
+        wptserve_session=wptserve_session,
+        wptserve_https_by_url=wptserve_https_by_url,
     )
 
     combined_rows: list[dict[str, Any]] = []
@@ -1849,6 +1984,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--reference", default="")
     parser.add_argument("--compare-results", default="")
     parser.add_argument("--probe-only", action="store_true")
+    parser.add_argument("--wptserve", action="store_true")
     args = parser.parse_args(argv)
     repo_root = Path(args.repo_root).resolve()
     corpus_root = Path(args.corpus_root)
@@ -1908,7 +2044,17 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 0
         if args.probe_only:
-            deps, _ = probe_dependencies(repo_root, corpus_root, runner_dir, headless)
+            if args.wptserve:
+                with wpt_serve_runner.WptServeSession(corpus_root) as srv:
+                    deps, _ = probe_dependencies(
+                        repo_root,
+                        corpus_root,
+                        runner_dir,
+                        headless,
+                        wptserve_probe=srv.probe(),
+                    )
+            else:
+                deps, _ = probe_dependencies(repo_root, corpus_root, runner_dir, headless)
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_text(json.dumps(deps, indent=2, sort_keys=True) + "\n", encoding="utf-8")
             print(
@@ -1945,26 +2091,31 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 1 if comparison["regressions"] > 0 else 0
         git_state = receipt_v2.probe_git(repo_root)
-        receipt = run_harness(
-            repo_root=repo_root,
-            corpus_root=corpus_root,
-            exclusions_path=exclusions_path,
-            out_path=out_path,
-            runner_dir=runner_dir,
-            work_dir=work_dir,
-            headless_override=headless,
-            classifier=args.classifier,
-            jobs=max(1, args.jobs),
-            select_source_prefixes=args.select_source,
-            select_url_prefixes=args.select_url,
-            include_results=args.include_results or reference_path is not None,
-            results_out=Path(args.results_out) if args.results_out else None,
-            inventory_jobs=args.inventory_jobs or None,
-            timeout_ms=args.timeout_ms,
-            shard_index=args.shard_index,
-            shard_count=args.shard_count,
-            resume=args.resume,
-        )
+        run_kwargs: dict[str, Any] = {
+            "repo_root": repo_root,
+            "corpus_root": corpus_root,
+            "exclusions_path": exclusions_path,
+            "out_path": out_path,
+            "runner_dir": runner_dir,
+            "work_dir": work_dir,
+            "headless_override": headless,
+            "classifier": args.classifier,
+            "jobs": max(1, args.jobs),
+            "select_source_prefixes": args.select_source,
+            "select_url_prefixes": args.select_url,
+            "include_results": args.include_results or reference_path is not None,
+            "results_out": Path(args.results_out) if args.results_out else None,
+            "inventory_jobs": args.inventory_jobs or None,
+            "timeout_ms": args.timeout_ms,
+            "shard_index": args.shard_index,
+            "shard_count": args.shard_count,
+            "resume": args.resume,
+        }
+        if args.wptserve:
+            with wpt_serve_runner.WptServeSession(corpus_root) as srv:
+                receipt = run_harness(**run_kwargs, wptserve_session=srv)
+        else:
+            receipt = run_harness(**run_kwargs)
         if reference_path is not None:
             comparison = compare_against_reference(
                 reference_path,

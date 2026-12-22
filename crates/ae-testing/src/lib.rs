@@ -23,6 +23,7 @@ pub mod url_suite;
 pub mod wasm_suite;
 pub mod wpt;
 pub mod wpt_dom;
+pub mod wpt_server;
 pub mod wpt_wasm;
 
 /// Pass/total summary for a single test directory (for example `css-break` or `dom`).

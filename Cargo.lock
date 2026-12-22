@@ -488,6 +488,7 @@ dependencies = [
  "ae-js-vm",
  "ae-kernel",
  "ae-layout",
+ "ae-net",
  "ae-paint",
  "ae-raster",
  "ae-runtime",
@@ -496,6 +497,8 @@ dependencies = [
  "ae-url",
  "ae-wasm",
  "ae-webidl",
+ "rustls",
+ "rustls-pki-types",
 ]
 
 [[package]]

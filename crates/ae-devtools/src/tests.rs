@@ -274,10 +274,9 @@ fn cdp_runtime_target_and_input_protocol() -> Result<(), String> {
     let props = parsed(
         &session.cdp(r#"{"id":3,"method":"Runtime.getProperties","params":{"objectId":"node-1"}}"#),
     )?;
-    assert_eq!(array_at(&props, &["result", "result"])?.len(), 0);
-    let missing_object =
-        parsed(&session.cdp(r#"{"id":4,"method":"Runtime.getProperties","params":{}}"#))?;
-    assert_eq!(number_at(&missing_object, &["error", "code"])?, "-32602");
+    assert_eq!(number_at(&props, &["error", "code"])?, "-32000");
+    let lexical = parsed(&session.cdp(r#"{"id":4,"method":"Runtime.globalLexicalScopeNames"}"#))?;
+    assert_eq!(number_at(&lexical, &["error", "code"])?, "-32000");
 
     let compiled = parsed(&session.cdp(
         r#"{"id":5,"method":"Runtime.compileScript","params":{"expression":"6*7","sourceURL":""}}"#,
@@ -318,12 +317,54 @@ fn cdp_runtime_target_and_input_protocol() -> Result<(), String> {
         ))?;
     assert_eq!(
         string_at(&attached, &["result", "sessionId"])?,
-        "aux-session-1"
+        "aux-session-2"
     );
     let missing_target = parsed(
         &session.cdp(r#"{"id":12,"method":"Target.attachToTarget","params":{"flatten":true}}"#),
     )?;
     assert_eq!(number_at(&missing_target, &["error", "code"])?, "-32602");
+    let unknown_target = parsed(&session.cdp(
+            r#"{"id":120,"method":"Target.attachToTarget","params":{"targetId":"missing","flatten":true}}"#,
+        ))?;
+    assert_eq!(number_at(&unknown_target, &["error", "code"])?, "-32000");
+    let prior_events = session.take_events();
+    assert_eq!(prior_events.len(), 1);
+    assert_eq!(
+        string_at(&parsed(&prior_events[0])?, &["method"])?,
+        "Target.attachedToTarget"
+    );
+    let debugger_on = parsed(&session.cdp(r#"{"id":121,"method":"Debugger.enable"}"#))?;
+    assert!(debugger_on.field("error").is_none());
+    let parsed_events = session.take_events();
+    assert_eq!(
+        parsed_events.len(),
+        1,
+        "Debugger.enable reports the real compiled script-1"
+    );
+    assert_eq!(
+        string_at(&parsed(&parsed_events[0])?, &["params", "scriptId"])?,
+        "script-1"
+    );
+    let mut fresh = self::session()?;
+    let fresh_dbg = parsed(&fresh.cdp(r#"{"id":1,"method":"Debugger.enable"}"#))?;
+    assert!(fresh_dbg.field("error").is_none());
+    assert!(
+        fresh.take_events().is_empty(),
+        "Debugger.enable must not fabricate scriptParsed events when no scripts exist"
+    );
+    let bad_session = parsed(&session.cdp(
+            r#"{"id":122,"sessionId":"missing-session","method":"Runtime.evaluate","params":{"expression":"1"}}"#,
+        ))?;
+    assert_eq!(number_at(&bad_session, &["error", "code"])?, "-32001");
+    let flat_eval = parsed(&session.cdp(&format!(
+            r#"{{"id":123,"sessionId":"{}","method":"Runtime.evaluate","params":{{"expression":"2+2"}}}}"#,
+            string_at(&attached, &["result", "sessionId"])?
+        )))?;
+    assert_eq!(
+        string_at(&flat_eval, &["sessionId"])?,
+        string_at(&attached, &["result", "sessionId"])?
+    );
+    assert_eq!(number_at(&flat_eval, &["result", "result", "value"])?, "4");
 
     let mouse = parsed(&session.cdp(
             r#"{"id":13,"method":"Input.dispatchMouseEvent","params":{"type":"mousePressed","x":4,"y":5,"button":"left","clickCount":1}}"#,
@@ -359,6 +400,12 @@ fn cdp_dom_extensions_and_network_shapes() -> Result<(), String> {
         ))?;
     let ids = array_at(&pushed, &["result", "nodeIds"])?;
     assert_eq!(ids.len(), 2);
+    let missing_pushed = parsed(&session.cdp(
+            r#"{"id":30,"method":"DOM.pushNodesByBackendIdsToFrontend","params":{"backendNodeIds":[999]}}"#,
+        ))?;
+    assert_eq!(number_at(&missing_pushed, &["error", "code"])?, "-32000");
+    let focus = parsed(&session.cdp(r#"{"id":31,"method":"DOM.focus","params":{"nodeId":1}}"#))?;
+    assert_eq!(number_at(&focus, &["error", "code"])?, "-32000");
     let missing_ids = parsed(
         &session.cdp(r#"{"id":4,"method":"DOM.pushNodesByBackendIdsToFrontend","params":{}}"#),
     )?;
@@ -454,6 +501,14 @@ fn cdp_accessibility_tree_shapes() -> Result<(), String> {
     let missing =
         parsed(&session.cdp(r#"{"id":7,"method":"Accessibility.getPartialAXTree","params":{}}"#))?;
     assert_eq!(number_at(&missing, &["error", "code"])?, "-32602");
+    let missing_child_id =
+        parsed(&session.cdp(r#"{"id":8,"method":"Accessibility.getChildAXNodes","params":{}}"#))?;
+    assert_eq!(number_at(&missing_child_id, &["error", "code"])?, "-32602");
+    let children = parsed(
+        &session
+            .cdp(r#"{"id":9,"method":"Accessibility.getChildAXNodes","params":{"nodeId":"ax-1"}}"#),
+    )?;
+    assert_eq!(array_at(&children, &["result", "nodes"])?.len(), 0);
     Ok(())
 }
 

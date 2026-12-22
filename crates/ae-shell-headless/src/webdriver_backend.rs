@@ -755,7 +755,7 @@ fn path_resolver_js(path: &[usize]) -> String {
     )
 }
 
-fn js_str_literal(value: &str) -> String {
+pub(crate) fn js_str_literal(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
     out.push('"');
     for ch in value.chars() {
@@ -799,7 +799,7 @@ fn unquote_json_string(raw: &str) -> Option<String> {
     Some(out)
 }
 
-fn percent_decode(input: &str) -> String {
+pub(crate) fn percent_decode(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0usize;

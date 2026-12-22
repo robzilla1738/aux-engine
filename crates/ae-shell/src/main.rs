@@ -50,7 +50,8 @@ const USAGE: &str = "usage: ae-shell [open <html-file> [--headless] | demo-tabs 
                      eval <expression> | snapshot <html-file> | \
                      window [<html-file|url>...] [--timeout-ms N] [--width N] [--height N] [--theme light|dark] [--script <path>] [--allow-unsandboxed-web] | \
                      replay [--surface auto|macos|wayland|headless] [--renderer <bin>] [--window] [--json] | \
-                     webdriver [--host <ip>] [--port <n>]]";
+                     webdriver [--host <ip>] [--port <n>] | \
+                     (--remote-debugging-port=<n> | --remote-debugging-pipe) [--remote-debugging-host=<ip>] [<url>]]";
 
 fn main() -> ExitCode {
     ae_base::stack::declare_main_thread();
@@ -91,6 +92,9 @@ fn is_app_bundle_exe(exe: &std::path::Path) -> bool {
 
 fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<String, String> {
     let collected: Vec<std::ffi::OsString> = args.into_iter().collect();
+    if ae_shell_headless::cdp_backend::has_remote_debugging_flag(&collected) {
+        return ae_shell_headless::cdp_backend::run_cdp_cli(collected);
+    }
     if std::env::current_exe().is_ok_and(|exe| is_app_bundle_exe(&exe)) {
         let first = collected.first().and_then(|s| s.to_str());
         if !matches!(

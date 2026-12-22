@@ -238,6 +238,7 @@ impl IndexCursor {
 ///
 /// Object store keys are unique, so `NextUnique` and `PrevUnique` select the
 /// same rows as `Next` and `Prev`.
+#[cfg(test)]
 pub(crate) fn select_record(
     entries: &[(Vec<u8>, Vec<u8>)],
     position: Option<&[u8]>,

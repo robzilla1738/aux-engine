@@ -633,6 +633,7 @@ impl<'gc> Interp<'gc> {
             microtasks: std::collections::VecDeque::new(),
             performance: super::perf_api::PerformanceClock::process(),
             canvas2d: std::collections::BTreeMap::new(),
+            idb: super::indexeddb::IdbState::default(),
             web_storage_host: None,
             fetch_host: None,
             pending_fetches: super::fetch_api::PendingFetches::default(),

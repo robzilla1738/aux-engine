@@ -1,0 +1,147 @@
+//! End-to-end W3C `IndexedDB` 3.0 JavaScript runtime tests over `WindowProxy`.
+
+use ae_runtime::WindowProxy;
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+fn idb_page() -> TestResult<WindowProxy> {
+    let mut window = WindowProxy::new()?;
+    window.install_dom()?;
+    window.set_url_base("https://idb.example/app.html")?;
+    Ok(window)
+}
+
+#[test]
+fn indexed_db_full_lifecycle_indexes_cursors_and_rollback() -> TestResult {
+    let mut page = idb_page()?;
+    page.eval(
+        r#"
+        var log = [];
+        var cmpOk = (
+            indexedDB.cmp(1, new Date(0)) === -1 &&
+            indexedDB.cmp(new Date(0), "a") === -1 &&
+            indexedDB.cmp("a", new Uint8Array([1])) === -1 &&
+            indexedDB.cmp(new Uint8Array([1]), [1]) === -1 &&
+            indexedDB.cmp([1, "x"], [1, "x"]) === 0
+        );
+        var range = IDBKeyRange.bound(2, 5, false, true);
+        var rangeOk = (
+            range.includes(2) === true &&
+            range.includes(4) === true &&
+            range.includes(5) === false &&
+            IDBKeyRange.only("k").includes("k") === true
+        );
+        log.push("globals:" + (
+            window.indexedDB instanceof IDBFactory &&
+            typeof IDBDatabase === "function" &&
+            typeof IDBTransaction === "function" &&
+            typeof IDBObjectStore === "function" &&
+            typeof IDBIndex === "function" &&
+            typeof IDBCursor === "function" &&
+            typeof IDBCursorWithValue === "function" &&
+            typeof IDBRequest === "function" &&
+            typeof IDBOpenDBRequest === "function" &&
+            typeof IDBVersionChangeEvent === "function"
+        ));
+        log.push("cmp:" + cmpOk + ":range:" + rangeOk);
+
+        var openReq = indexedDB.open("shop", 1);
+        log.push("openReady:" + openReq.readyState);
+        openReq.onupgradeneeded = function (e) {
+            log.push("upgrade:" + e.oldVersion + "->" + e.newVersion + ":" + (e instanceof IDBVersionChangeEvent));
+            var db = openReq.result;
+            var store = db.createObjectStore("items", { keyPath: "id", autoIncrement: true });
+            store.createIndex("bySku", "sku", { unique: true });
+            store.createIndex("byTag", "tags", { multiEntry: true });
+            store.add({ sku: "A1", name: "alpha", tags: ["x", "y"] });
+            store.add({ sku: "B2", name: "beta", tags: ["y", "z"] });
+        };
+        openReq.onsuccess = function () {
+            var db = openReq.result;
+            log.push("openDone:" + db.name + ":" + db.version + ":" + db.objectStoreNames.contains("items"));
+
+            // Duplicate unique key with preventDefault keeps transaction alive.
+            var rw = db.transaction(["items"], "readwrite", { durability: "relaxed" });
+            log.push("durability:" + rw.durability + ":mode:" + rw.mode);
+            var st = rw.objectStore("items");
+            var dup = st.add({ sku: "A1", name: "dup", tags: [] });
+            dup.onerror = function (ev) {
+                log.push("dupErr:" + dup.error.name);
+                ev.preventDefault();
+            };
+            var p3 = st.put({ sku: "C3", name: "gamma", tags: ["z"] });
+            p3.onsuccess = function () {
+                log.push("put3Key:" + p3.result);
+            };
+            var gIdx = st.index("byTag").getAll("y");
+            gIdx.onsuccess = function () {
+                log.push("byTagY:" + gIdx.result.map(function (r) { return r.sku; }).join(","));
+            };
+            var cnt = st.count();
+            cnt.onsuccess = function () {
+                log.push("count:" + cnt.result);
+            };
+            var keys = [];
+            var curReq = st.openCursor(IDBKeyRange.lowerBound(1));
+            curReq.onsuccess = function () {
+                var c = curReq.result;
+                if (c) {
+                    keys.push(c.key + ":" + c.value.sku);
+                    c.continue();
+                } else {
+                    log.push("cursor:" + keys.join("|"));
+                }
+            };
+            rw.oncomplete = function () {
+                log.push("rwComplete");
+                // Explicit abort rolls back writes.
+                var bad = db.transaction("items", "readwrite");
+                bad.objectStore("items").put({ sku: "D4", name: "delta", tags: [] });
+                bad.onabort = function () {
+                    log.push("aborted");
+                    var ro = db.transaction("items", "readonly");
+                    var c2 = ro.objectStore("items").count();
+                    c2.onsuccess = function () {
+                        log.push("afterAbortCount:" + c2.result);
+                    };
+                    ro.oncomplete = function () {
+                        db.close();
+                        var del = indexedDB.deleteDatabase("shop");
+                        del.onsuccess = function () {
+                            log.push("deleted");
+                        };
+                    };
+                };
+                bad.abort();
+            };
+        };
+        "#,
+    )?;
+    let _ = page.run_due_timers(0)?;
+    let out = page.eval("log.join(';')")?.value;
+    assert_eq!(
+        out,
+        "globals:true;cmp:true:range:true;openReady:pending;upgrade:0->1:true;openDone:shop:1:true;durability:relaxed:mode:readwrite;dupErr:ConstraintError;put3Key:3;byTagY:A1,B2;count:3;cursor:1:A1|2:B2|3:C3;rwComplete;aborted;afterAbortCount:3;deleted"
+    );
+    Ok(())
+}
+
+#[test]
+fn indexed_db_blocks_opaque_origin_with_security_error() -> TestResult {
+    let mut page = WindowProxy::new()?;
+    page.install_dom()?;
+    let err_name = page
+        .eval(
+            r#"(() => {
+                try {
+                    indexedDB.open("x", 1);
+                    return "no-error";
+                } catch (e) {
+                    return e.name;
+                }
+            })()"#,
+        )?
+        .value;
+    assert_eq!(err_name, "SecurityError");
+    Ok(())
+}

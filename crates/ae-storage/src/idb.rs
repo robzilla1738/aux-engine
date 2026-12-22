@@ -11,17 +11,22 @@
 //! database removes its records and index entries even when index keys are
 //! sparse.
 
-use ae_storage_kv::{Snapshot, Transaction};
+use ae_storage_kv::{KeyRange, Scan, Snapshot, Transaction};
 
+use crate::clone::{Graph, NodeId};
 use crate::codec::{
-    self, TAG_DATABASE, TAG_INDEX, TAG_RECORD, TAG_STORE, key_with, prefix_range, prefix_scan,
-    read_bytes, valid_name, write_bytes,
+    self, TAG_DATABASE, TAG_INDEX, TAG_KEY_GEN, TAG_RECORD, TAG_STORE, key_with, prefix_range,
+    prefix_scan, read_bytes, valid_name, write_bytes,
 };
 use crate::error::StorageError;
+use crate::idb_key::{IdbKey, IdbKeyPath};
 use crate::idb_range::IdbKeyRange;
 use crate::{StorageSnapshot, StorageTx};
 
-type RecordList = Vec<(Vec<u8>, Vec<u8>)>;
+const META_V2_MAGIC: [u8; 4] = [0xAE, 0x1D, 0xB2, 0x01];
+
+type RecordPair = (Vec<u8>, Vec<u8>);
+type RecordList = Vec<RecordPair>;
 
 struct Framed {
     value: Vec<u8>,
@@ -37,6 +42,43 @@ pub struct IndexSpec {
     pub unique: bool,
 }
 
+/// Full W3C `IndexedDB` 3.0 secondary index definition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexOptions {
+    /// Index name.
+    pub name: String,
+    /// Optional key path extracted from structured-clone records.
+    pub key_path: Option<IdbKeyPath>,
+    /// When set, only one primary key may carry a given index key.
+    pub unique: bool,
+    /// When set, array values emit one index entry per valid unique element key.
+    pub multi_entry: bool,
+}
+
+impl IndexOptions {
+    /// Converts a legacy [`IndexSpec`] into explicit-key [`IndexOptions`].
+    #[must_use]
+    pub fn from_spec(spec: &IndexSpec) -> Self {
+        Self {
+            name: spec.name.clone(),
+            key_path: None,
+            unique: spec.unique,
+            multi_entry: false,
+        }
+    }
+}
+
+/// Full W3C `IndexedDB` 3.0 object-store creation options.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StoreOptions {
+    /// Optional inline key path (`IDBObjectStoreParameters.keyPath`).
+    pub key_path: Option<IdbKeyPath>,
+    /// Whether missing numeric keys allocate from a persistent key generator.
+    pub auto_increment: bool,
+    /// Indexes declared atomically with the store.
+    pub indexes: Vec<IndexOptions>,
+}
+
 /// One record reached through a secondary index.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexedRecord {
@@ -49,12 +91,15 @@ pub struct IndexedRecord {
 }
 
 struct StoreMeta {
-    indexes: Vec<(String, bool)>,
+    key_path: Option<IdbKeyPath>,
+    auto_increment: bool,
+    indexes: Vec<IndexOptions>,
 }
 
 pub(crate) trait KvRead {
     fn load(&self, key: &[u8]) -> Option<Vec<u8>>;
     fn prefix(&self, prefix: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)>;
+    fn scan_range(&self, range: &KeyRange) -> Scan;
 }
 
 impl KvRead for Transaction {
@@ -65,6 +110,10 @@ impl KvRead for Transaction {
     fn prefix(&self, prefix: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
         prefix_scan(self.scan(&prefix_range(prefix)), prefix)
     }
+
+    fn scan_range(&self, range: &KeyRange) -> Scan {
+        self.scan(range)
+    }
 }
 
 impl KvRead for Snapshot {
@@ -74,6 +123,10 @@ impl KvRead for Snapshot {
 
     fn prefix(&self, prefix: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
         prefix_scan(self.scan(&prefix_range(prefix)), prefix)
+    }
+
+    fn scan_range(&self, range: &KeyRange) -> Scan {
+        self.scan(range)
     }
 }
 
@@ -157,7 +210,7 @@ impl StorageTx {
     pub fn delete_database(&mut self, database: &str) -> Result<(), StorageError> {
         self.mutate(|tx| {
             require_database(tx, database)?;
-            for tag in [TAG_STORE, TAG_RECORD, TAG_INDEX] {
+            for tag in [TAG_STORE, TAG_RECORD, TAG_INDEX, TAG_KEY_GEN] {
                 remove_prefix(tx, &key_with(tag, &[database.as_bytes()]))?;
             }
             if !tx.remove(&database_key(database))? {
@@ -165,6 +218,26 @@ impl StorageTx {
             }
             Ok(())
         })
+    }
+
+    /// Names and versions of every database in this partition, in name order.
+    ///
+    /// Spec: W3C `IndexedDB` 3.0 §3.2 (`IDBFactory.databases`).
+    ///
+    /// # Errors
+    /// Returns [`StorageError::Corrupt`] when any database record is malformed.
+    pub fn database_names(&self) -> Result<Vec<(String, u64)>, StorageError> {
+        let mut out = Vec::new();
+        for (key, value) in self.read().prefix(&[TAG_DATABASE]) {
+            let parts =
+                crate::codec::rest_parts(&key, TAG_DATABASE).ok_or(StorageError::Corrupt)?;
+            if parts.len() != 1 {
+                return Err(StorageError::Corrupt);
+            }
+            let name = String::from_utf8(parts[0].clone()).map_err(|_| StorageError::Corrupt)?;
+            out.push((name, decode_version(&value)?));
+        }
+        Ok(out)
     }
 
     /// Names of the stores in `database`, in name order.
@@ -194,11 +267,71 @@ impl StorageTx {
             load_meta(tx, database, store)?;
             remove_prefix(tx, &record_prefix(database, store))?;
             remove_prefix(tx, &index_store_prefix(database, store))?;
+            let _ = tx.remove(&key_gen_key(database, store))?;
             if !tx.remove(&store_key(database, store))? {
                 return Err(StorageError::Corrupt);
             }
             Ok(())
         })
+    }
+
+    /// Creates an object store using full W3C `IndexedDB` 3.0 [`StoreOptions`]
+    /// (`keyPath`, `autoIncrement`, and `multiEntry`/key-path indexes).
+    ///
+    /// # Errors
+    /// Returns [`StorageError::InvalidName`], [`StorageError::UnknownDatabase`],
+    /// [`StorageError::AlreadyExists`], or quota/read-only errors.
+    pub fn create_store_with_options(
+        &mut self,
+        database: &str,
+        store: &str,
+        options: &StoreOptions,
+    ) -> Result<(), StorageError> {
+        if !valid_name(database) || !valid_name(store) {
+            return Err(StorageError::InvalidName);
+        }
+        if options.auto_increment && matches!(options.key_path, Some(IdbKeyPath::Sequence(_))) {
+            return Err(StorageError::InvalidName);
+        }
+        for idx in &options.indexes {
+            validate_index_options(idx)?;
+        }
+        self.mutate(|tx| {
+            require_database(tx, database)?;
+            let key = store_key(database, store);
+            if tx.get(&key).is_some() {
+                return Err(StorageError::AlreadyExists);
+            }
+            let meta = StoreMeta {
+                key_path: options.key_path.clone(),
+                auto_increment: options.auto_increment,
+                indexes: options.indexes.clone(),
+            };
+            tx.insert(&key, &encode_meta_v2(&meta)?)?;
+            Ok(())
+        })
+    }
+
+    /// Returns the full [`StoreOptions`] for `store` (including `keyPath` and `autoIncrement`).
+    ///
+    /// # Errors
+    /// Returns catalog and decode errors.
+    pub fn store_options(&self, database: &str, store: &str) -> Result<StoreOptions, StorageError> {
+        let meta = load_meta(self.read(), database, store)?;
+        Ok(StoreOptions {
+            key_path: meta.key_path,
+            auto_increment: meta.auto_increment,
+            indexes: meta.indexes,
+        })
+    }
+
+    /// Returns the current key-generator counter for `store` (`1` initially).
+    ///
+    /// # Errors
+    /// Returns catalog and decode errors.
+    pub fn key_generator_current(&self, database: &str, store: &str) -> Result<u64, StorageError> {
+        load_meta(self.read(), database, store)?;
+        read_key_gen(self.read(), database, store)
     }
 
     /// Adds an index. Existing records are not re-scanned: index keys are
@@ -214,17 +347,38 @@ impl StorageTx {
         store: &str,
         index: &IndexSpec,
     ) -> Result<(), StorageError> {
-        if !valid_name(&index.name) {
-            return Err(StorageError::InvalidName);
-        }
+        self.create_index_with_options(database, store, &IndexOptions::from_spec(index))
+    }
+
+    /// Adds a W3C `IndexedDB` 3.0 index and backfills all existing records when
+    /// `index.key_path` is set (rejecting with [`StorageError::Constraint`] if
+    /// `unique` collides on existing records).
+    ///
+    /// # Errors
+    /// Returns [`StorageError::UnknownStore`], [`StorageError::InvalidName`],
+    /// [`StorageError::AlreadyExists`], [`StorageError::Constraint`], or
+    /// catalog/quota errors.
+    pub fn create_index_with_options(
+        &mut self,
+        database: &str,
+        store: &str,
+        index: &IndexOptions,
+    ) -> Result<(), StorageError> {
+        validate_index_options(index)?;
         self.mutate(|tx| {
-            let meta = load_meta(tx, database, store)?;
-            let mut indexes = meta.indexes;
-            if indexes.iter().any(|(name, _)| name == &index.name) {
+            let mut meta = load_meta(tx, database, store)?;
+            if meta
+                .indexes
+                .iter()
+                .any(|existing| existing.name == index.name)
+            {
                 return Err(StorageError::AlreadyExists);
             }
-            indexes.push((index.name.clone(), index.unique));
-            tx.insert(&store_key(database, store), &encode_meta_pairs(&indexes)?)?;
+            meta.indexes.push(index.clone());
+            tx.insert(&store_key(database, store), &encode_meta_v2(&meta)?)?;
+            if let Some(kp) = index.key_path.as_ref() {
+                backfill_index(tx, database, store, index, kp)?;
+            }
             Ok(())
         })
     }
@@ -241,13 +395,12 @@ impl StorageTx {
         index: &str,
     ) -> Result<(), StorageError> {
         self.mutate(|tx| {
-            let meta = load_meta(tx, database, store)?;
-            let mut indexes = meta.indexes;
-            let Some(position) = indexes.iter().position(|(name, _)| name == index) else {
+            let mut meta = load_meta(tx, database, store)?;
+            let Some(position) = meta.indexes.iter().position(|entry| entry.name == index) else {
                 return Err(StorageError::UnknownIndex);
             };
-            indexes.remove(position);
-            tx.insert(&store_key(database, store), &encode_meta_pairs(&indexes)?)?;
+            meta.indexes.remove(position);
+            tx.insert(&store_key(database, store), &encode_meta_v2(&meta)?)?;
             remove_prefix(tx, &index_name_prefix(database, store, index))
         })
     }
@@ -279,10 +432,49 @@ impl StorageTx {
         })
     }
 
+    /// Stores a structured-clone value with full W3C `IndexedDB` 3.0 `keyPath`,
+    /// `autoIncrement`, `unique`/`multiEntry` index extraction, and `add` vs `put`
+    /// semantics. Returns the resolved primary [`IdbKey`].
+    ///
+    /// # Errors
+    /// Returns [`StorageError::Constraint`], [`StorageError::InvalidKeyRange`],
+    /// [`StorageError::DataClone`], or catalog/quota errors.
+    pub fn put_value(
+        &mut self,
+        database: &str,
+        store: &str,
+        explicit_key: Option<&IdbKey>,
+        graph: &mut Graph,
+        root: NodeId,
+        overwrite: bool,
+    ) -> Result<IdbKey, StorageError> {
+        self.mutate(|tx| {
+            let meta = load_meta(tx, database, store)?;
+            let (primary_key, next_gen) =
+                resolve_primary_key(tx, database, store, &meta, explicit_key, graph, root)?;
+            let encoded_key = primary_key.encode()?;
+            if !overwrite && tx.get(&record_key(database, store, &encoded_key)).is_some() {
+                return Err(StorageError::Constraint);
+            }
+            let computed = compute_index_keys(&meta, graph, root)?;
+            let borrowed: Vec<(&str, &[u8])> = computed
+                .iter()
+                .map(|(n, k)| (n.as_str(), k.as_slice()))
+                .collect();
+            let bytes =
+                crate::clone::serialize(graph, root).map_err(crate::clone::storage_clone_error)?;
+            write_record(tx, database, store, &encoded_key, &bytes, &borrowed)?;
+            if let Some(next) = next_gen {
+                tx.insert(&key_gen_key(database, store), &next.to_be_bytes())?;
+            }
+            Ok(primary_key)
+        })
+    }
+
     /// Inserts or replaces a record and the index entries in `indexes`.
     ///
-    /// An index omitted from `indexes` is sparse for this record. The previous
-    /// record, if any, is replaced only after the unique-index check succeeds.
+    /// Supports multiple entries per index name for `multiEntry` indexes.
+    /// The previous record, if any, is replaced only after the unique-index check succeeds.
     ///
     /// # Errors
     /// Returns [`StorageError::Constraint`] when a unique index collides,
@@ -539,8 +731,12 @@ pub(crate) fn records_in(
 ) -> Result<RecordList, StorageError> {
     load_meta(reader, database, store)?;
     let prefix = record_prefix(database, store);
+    let kv_range = range.to_kv_range(&prefix, false);
     let mut out = Vec::new();
-    for (key, framed) in reader.prefix(&prefix) {
+    for (key, framed) in reader.scan_range(&kv_range) {
+        if !key.starts_with(&prefix) {
+            break;
+        }
         let parts = codec::rest_parts(&key, TAG_RECORD).ok_or(StorageError::Corrupt)?;
         let primary = parts.get(2).ok_or(StorageError::Corrupt)?;
         if !range.contains(primary) {
@@ -558,7 +754,21 @@ pub(crate) fn count_records(
     store: &str,
     range: &IdbKeyRange,
 ) -> Result<usize, StorageError> {
-    records_in(reader, database, store, range).map(|rows| rows.len())
+    load_meta(reader, database, store)?;
+    let prefix = record_prefix(database, store);
+    let kv_range = range.to_kv_range(&prefix, false);
+    let mut count = 0_usize;
+    for (key, _) in reader.scan_range(&kv_range) {
+        if !key.starts_with(&prefix) {
+            break;
+        }
+        let parts = codec::rest_parts(&key, TAG_RECORD).ok_or(StorageError::Corrupt)?;
+        let primary = parts.get(2).ok_or(StorageError::Corrupt)?;
+        if range.contains(primary) {
+            count = count.saturating_add(1);
+        }
+    }
+    Ok(count)
 }
 
 pub(crate) fn record_keys_in(
@@ -570,8 +780,12 @@ pub(crate) fn record_keys_in(
 ) -> Result<Vec<Vec<u8>>, StorageError> {
     load_meta(reader, database, store)?;
     let prefix = record_prefix(database, store);
+    let kv_range = range.to_kv_range(&prefix, false);
     let mut out = Vec::new();
-    for (key, _) in reader.prefix(&prefix) {
+    for (key, _) in reader.scan_range(&kv_range) {
+        if !key.starts_with(&prefix) {
+            break;
+        }
         let parts = codec::rest_parts(&key, TAG_RECORD).ok_or(StorageError::Corrupt)?;
         if parts.len() != 3 {
             return Err(StorageError::Corrupt);
@@ -588,6 +802,79 @@ pub(crate) fn record_keys_in(
         out.push(primary.clone());
     }
     Ok(out)
+}
+
+pub(crate) fn step_record_seek(
+    reader: &impl KvRead,
+    database: &str,
+    store: &str,
+    range: &IdbKeyRange,
+    position: Option<&[u8]>,
+    reverse: bool,
+    skip: usize,
+) -> Result<Option<RecordPair>, StorageError> {
+    load_meta(reader, database, store)?;
+    let prefix = record_prefix(database, store);
+    let effective = tighten_range(range, position, reverse);
+    let Some(effective) = effective else {
+        return Ok(None);
+    };
+    let kv_range = effective.to_kv_range(&prefix, false);
+    if !reverse {
+        let mut seen = 0_usize;
+        for (key, framed) in reader.scan_range(&kv_range) {
+            if !key.starts_with(&prefix) {
+                break;
+            }
+            let parts = codec::rest_parts(&key, TAG_RECORD).ok_or(StorageError::Corrupt)?;
+            let primary = parts.get(2).ok_or(StorageError::Corrupt)?;
+            if !effective.contains(primary) {
+                continue;
+            }
+            if seen == skip {
+                let decoded = decode_record(&framed)?;
+                return Ok(Some((primary.clone(), decoded.value)));
+            }
+            seen = seen.saturating_add(1);
+        }
+        return Ok(None);
+    }
+    let rows = records_in(reader, database, store, &effective)?;
+    let Some(idx) = rows.len().checked_sub(skip + 1) else {
+        return Ok(None);
+    };
+    Ok(rows.into_iter().nth(idx))
+}
+
+fn tighten_range(
+    range: &IdbKeyRange,
+    position: Option<&[u8]>,
+    reverse: bool,
+) -> Option<IdbKeyRange> {
+    let Some(pos) = position else {
+        return Some(range.clone());
+    };
+    if reverse {
+        let (upper, u_open) = match range.upper() {
+            Some(existing) if existing < pos => (existing.to_vec(), range.upper_open()),
+            Some(existing) if existing == pos => (existing.to_vec(), true),
+            _ => (pos.to_vec(), true),
+        };
+        if let Some(lower) = range.lower() {
+            return IdbKeyRange::bound(lower.to_vec(), upper, range.lower_open(), u_open).ok();
+        }
+        Some(IdbKeyRange::upper_bound(upper, u_open))
+    } else {
+        let (lower, l_open) = match range.lower() {
+            Some(existing) if existing > pos => (existing.to_vec(), range.lower_open()),
+            Some(existing) if existing == pos => (existing.to_vec(), true),
+            _ => (pos.to_vec(), true),
+        };
+        if let Some(upper) = range.upper() {
+            return IdbKeyRange::bound(lower, upper.to_vec(), l_open, range.upper_open()).ok();
+        }
+        Some(IdbKeyRange::lower_bound(lower, l_open))
+    }
 }
 
 pub(crate) fn clear_records(
@@ -622,12 +909,16 @@ pub(crate) fn index_entries_in(
     range: &IdbKeyRange,
 ) -> Result<Vec<IndexedRecord>, StorageError> {
     let meta = load_meta(reader, database, store)?;
-    if !meta.indexes.iter().any(|(name, _)| name == index) {
+    if !meta.indexes.iter().any(|entry| entry.name == index) {
         return Err(StorageError::UnknownIndex);
     }
     let prefix = index_name_prefix(database, store, index);
+    let kv_range = range.to_kv_range(&prefix, true);
     let mut out = Vec::new();
-    for (key, _) in reader.prefix(&prefix) {
+    for (key, _) in reader.scan_range(&kv_range) {
+        if !key.starts_with(&prefix) {
+            break;
+        }
         let parts = codec::rest_parts(&key, TAG_INDEX).ok_or(StorageError::Corrupt)?;
         if parts.len() != 5 {
             return Err(StorageError::Corrupt);
@@ -665,15 +956,25 @@ fn read_index(
 }
 
 fn check_index_names(meta: &StoreMeta, indexes: &[(&str, &[u8])]) -> Result<(), StorageError> {
-    let mut seen = Vec::new();
-    for (name, _) in indexes {
-        if !valid_name(name) || seen.contains(name) {
+    let mut seen: Vec<(&str, &[u8])> = Vec::new();
+    for (name, index_key) in indexes {
+        if !valid_name(name) {
             return Err(StorageError::InvalidName);
         }
-        if !meta.indexes.iter().any(|(declared, _)| declared == name) {
+        let Some(spec) = meta.indexes.iter().find(|declared| declared.name == *name) else {
             return Err(StorageError::UnknownIndex);
+        };
+        if spec.multi_entry {
+            if seen
+                .iter()
+                .any(|(s_name, s_key)| s_name == name && s_key == index_key)
+            {
+                return Err(StorageError::InvalidName);
+            }
+        } else if seen.iter().any(|(s_name, _)| s_name == name) {
+            return Err(StorageError::InvalidName);
         }
-        seen.push(*name);
+        seen.push((*name, *index_key));
     }
     Ok(())
 }
@@ -690,8 +991,8 @@ fn check_unique(
         let unique = meta
             .indexes
             .iter()
-            .find(|(declared, _)| declared == name)
-            .is_some_and(|(_, unique)| *unique);
+            .find(|declared| declared.name == *name)
+            .is_some_and(|declared| declared.unique);
         if !unique {
             continue;
         }
@@ -778,11 +1079,161 @@ fn object_store_names(reader: &impl KvRead, database: &str) -> Result<Vec<String
 fn index_specs(meta: &StoreMeta) -> Vec<IndexSpec> {
     meta.indexes
         .iter()
-        .map(|(name, unique)| IndexSpec {
-            name: name.clone(),
-            unique: *unique,
+        .map(|entry| IndexSpec {
+            name: entry.name.clone(),
+            unique: entry.unique,
         })
         .collect()
+}
+
+fn validate_index_options(index: &IndexOptions) -> Result<(), StorageError> {
+    if !valid_name(&index.name) {
+        return Err(StorageError::InvalidName);
+    }
+    if index.multi_entry && matches!(index.key_path, Some(IdbKeyPath::Sequence(_))) {
+        return Err(StorageError::InvalidName);
+    }
+    Ok(())
+}
+
+fn backfill_index(
+    tx: &mut Transaction,
+    database: &str,
+    store: &str,
+    index: &IndexOptions,
+    key_path: &IdbKeyPath,
+) -> Result<(), StorageError> {
+    let prefix = record_prefix(database, store);
+    let existing = tx.prefix(&prefix);
+    for (raw_key, raw_framed) in existing {
+        let parts = codec::rest_parts(&raw_key, TAG_RECORD).ok_or(StorageError::Corrupt)?;
+        let primary = parts.get(2).ok_or(StorageError::Corrupt)?;
+        let mut framed = decode_record(&raw_framed)?;
+        let Ok((graph, root)) = crate::clone::deserialize(&framed.value) else {
+            continue;
+        };
+        let keys = extract_index_keys(index, key_path, &graph, root)?;
+        for encoded in &keys {
+            if index.unique {
+                let idx_pref = index_prefix(database, store, &index.name, encoded);
+                for (stored, _) in tx.prefix(&idx_pref) {
+                    let stored_parts =
+                        codec::rest_parts(&stored, TAG_INDEX).ok_or(StorageError::Corrupt)?;
+                    let other_primary = stored_parts.get(4).ok_or(StorageError::Corrupt)?;
+                    if other_primary != primary {
+                        return Err(StorageError::Constraint);
+                    }
+                }
+            }
+            tx.insert(
+                &index_entry_key(database, store, &index.name, encoded, primary),
+                b"",
+            )?;
+            framed.indexes.push((index.name.clone(), encoded.clone()));
+        }
+        if !keys.is_empty() {
+            let borrowed: Vec<(&str, &[u8])> = framed
+                .indexes
+                .iter()
+                .map(|(n, k)| (n.as_str(), k.as_slice()))
+                .collect();
+            tx.insert(&raw_key, &encode_record(&framed.value, &borrowed)?)?;
+        }
+    }
+    Ok(())
+}
+
+fn resolve_primary_key(
+    tx: &Transaction,
+    database: &str,
+    store: &str,
+    meta: &StoreMeta,
+    explicit_key: Option<&IdbKey>,
+    graph: &mut Graph,
+    root: NodeId,
+) -> Result<(IdbKey, Option<u64>), StorageError> {
+    let cur_gen = if meta.auto_increment {
+        read_key_gen(tx, database, store)?
+    } else {
+        1
+    };
+    if let Some(kp) = meta.key_path.as_ref() {
+        if explicit_key.is_some() {
+            return Err(StorageError::InvalidKeyRange);
+        }
+        if let Some(key) = kp.evaluate(graph, root)? {
+            let next_gen = meta.auto_increment.then(|| key.advance_generator(cur_gen));
+            return Ok((key, next_gen));
+        }
+        if !meta.auto_increment {
+            return Err(StorageError::InvalidKeyRange);
+        }
+        let gen_key = IdbKey::from_generator(cur_gen)?;
+        kp.inject(graph, root, &gen_key)?;
+        return Ok((gen_key, Some(cur_gen.saturating_add(1))));
+    }
+    if let Some(key) = explicit_key {
+        key.validate()?;
+        let next_gen = meta.auto_increment.then(|| key.advance_generator(cur_gen));
+        return Ok((key.clone(), next_gen));
+    }
+    if meta.auto_increment {
+        let gen_key = IdbKey::from_generator(cur_gen)?;
+        return Ok((gen_key, Some(cur_gen.saturating_add(1))));
+    }
+    Err(StorageError::InvalidKeyRange)
+}
+
+fn compute_index_keys(
+    meta: &StoreMeta,
+    graph: &Graph,
+    root: NodeId,
+) -> Result<Vec<(String, Vec<u8>)>, StorageError> {
+    let mut out = Vec::new();
+    for idx in &meta.indexes {
+        let Some(kp) = idx.key_path.as_ref() else {
+            continue;
+        };
+        for encoded in extract_index_keys(idx, kp, graph, root)? {
+            out.push((idx.name.clone(), encoded));
+        }
+    }
+    Ok(out)
+}
+
+fn extract_index_keys(
+    index: &IndexOptions,
+    key_path: &IdbKeyPath,
+    graph: &Graph,
+    root: NodeId,
+) -> Result<Vec<Vec<u8>>, StorageError> {
+    if index.multi_entry {
+        match key_path.evaluate_multi_entry(graph, root) {
+            Ok(keys) => keys.iter().map(IdbKey::encode).collect(),
+            Err(_) => Ok(Vec::new()),
+        }
+    } else {
+        match key_path.evaluate(graph, root) {
+            Ok(Some(key)) => Ok(vec![key.encode()?]),
+            Ok(None) | Err(_) => Ok(Vec::new()),
+        }
+    }
+}
+
+fn read_key_gen(reader: &impl KvRead, database: &str, store: &str) -> Result<u64, StorageError> {
+    let Some(bytes) = reader.load(&key_gen_key(database, store)) else {
+        return Ok(1);
+    };
+    let raw: [u8; 8] = bytes.try_into().map_err(|_| StorageError::Corrupt)?;
+    let value = u64::from_be_bytes(raw);
+    if value == 0 {
+        return Err(StorageError::Corrupt);
+    }
+    Ok(value)
+}
+
+fn key_gen_key(database: &str, store: &str) -> Vec<u8> {
+    codec::key_with(TAG_KEY_GEN, &[database.as_bytes(), store.as_bytes()])
 }
 
 fn remove_prefix(tx: &mut Transaction, prefix: &[u8]) -> Result<(), StorageError> {
@@ -804,32 +1255,56 @@ fn load_meta(reader: &impl KvRead, database: &str, store: &str) -> Result<StoreM
 }
 
 fn encode_meta(indexes: &[IndexSpec]) -> Result<Vec<u8>, StorageError> {
-    let pairs: Vec<(String, bool)> = indexes
-        .iter()
-        .map(|index| (index.name.clone(), index.unique))
-        .collect();
-    encode_meta_pairs(&pairs)
+    let meta = StoreMeta {
+        key_path: None,
+        auto_increment: false,
+        indexes: indexes.iter().map(IndexOptions::from_spec).collect(),
+    };
+    encode_meta_v2(&meta)
 }
 
-fn encode_meta_pairs(indexes: &[(String, bool)]) -> Result<Vec<u8>, StorageError> {
+fn encode_meta_v2(meta: &StoreMeta) -> Result<Vec<u8>, StorageError> {
     let mut seen: Vec<&str> = Vec::new();
-    for (name, _) in indexes {
-        if !valid_name(name) || seen.contains(&name.as_str()) {
+    for index in &meta.indexes {
+        validate_index_options(index)?;
+        if seen.contains(&index.name.as_str()) {
             return Err(StorageError::InvalidName);
         }
-        seen.push(name.as_str());
+        seen.push(index.name.as_str());
     }
     let mut out = Vec::new();
-    let count = u32::try_from(indexes.len()).map_err(|_| StorageError::TooLarge)?;
+    out.extend_from_slice(&META_V2_MAGIC);
+    out.push(u8::from(meta.auto_increment));
+    match meta.key_path.as_ref() {
+        Some(kp) => {
+            out.push(1);
+            let encoded = kp.encode()?;
+            write_bytes(&mut out, &encoded)?;
+        }
+        None => out.push(0),
+    }
+    let count = u32::try_from(meta.indexes.len()).map_err(|_| StorageError::TooLarge)?;
     out.extend_from_slice(&count.to_be_bytes());
-    for (name, unique) in indexes {
-        write_bytes(&mut out, name.as_bytes())?;
-        out.push(u8::from(*unique));
+    for index in &meta.indexes {
+        write_bytes(&mut out, index.name.as_bytes())?;
+        out.push(u8::from(index.unique));
+        out.push(u8::from(index.multi_entry));
+        match index.key_path.as_ref() {
+            Some(kp) => {
+                out.push(1);
+                let encoded = kp.encode()?;
+                write_bytes(&mut out, &encoded)?;
+            }
+            None => out.push(0),
+        }
     }
     Ok(out)
 }
 
 fn decode_meta(bytes: &[u8]) -> Result<StoreMeta, StorageError> {
+    if bytes.starts_with(&META_V2_MAGIC) {
+        return decode_meta_v2(&bytes[META_V2_MAGIC.len()..]);
+    }
     let (count, mut rest) = read_u32(bytes)?;
     let mut indexes = Vec::new();
     for _ in 0..count {
@@ -843,13 +1318,94 @@ fn decode_meta(bytes: &[u8]) -> Result<StoreMeta, StorageError> {
         let name = std::str::from_utf8(name)
             .map_err(|_| StorageError::Corrupt)?
             .to_owned();
-        indexes.push((name, unique));
+        indexes.push(IndexOptions {
+            name,
+            key_path: None,
+            unique,
+            multi_entry: false,
+        });
         rest = next.get(1..).ok_or(StorageError::Corrupt)?;
     }
     if !rest.is_empty() {
         return Err(StorageError::Corrupt);
     }
-    Ok(StoreMeta { indexes })
+    Ok(StoreMeta {
+        key_path: None,
+        auto_increment: false,
+        indexes,
+    })
+}
+
+fn decode_meta_v2(bytes: &[u8]) -> Result<StoreMeta, StorageError> {
+    let (&auto_flag, rest) = bytes.split_first().ok_or(StorageError::Corrupt)?;
+    let auto_increment = match auto_flag {
+        0 => false,
+        1 => true,
+        _ => return Err(StorageError::Corrupt),
+    };
+    let (&has_kp, mut rest) = rest.split_first().ok_or(StorageError::Corrupt)?;
+    let key_path = match has_kp {
+        0 => None,
+        1 => {
+            let (raw, tail) = read_bytes(rest).ok_or(StorageError::Corrupt)?;
+            let (kp, leftover) = IdbKeyPath::decode(raw)?;
+            if !leftover.is_empty() {
+                return Err(StorageError::Corrupt);
+            }
+            rest = tail;
+            Some(kp)
+        }
+        _ => return Err(StorageError::Corrupt),
+    };
+    let (count, mut rest) = read_u32(rest)?;
+    let mut indexes = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+    for _ in 0..count {
+        let (name_raw, next) = read_bytes(rest).ok_or(StorageError::Corrupt)?;
+        let name = std::str::from_utf8(name_raw)
+            .map_err(|_| StorageError::Corrupt)?
+            .to_owned();
+        let (&u_flag, next) = next.split_first().ok_or(StorageError::Corrupt)?;
+        let (&m_flag, next) = next.split_first().ok_or(StorageError::Corrupt)?;
+        let (&kp_flag, mut next) = next.split_first().ok_or(StorageError::Corrupt)?;
+        let unique = match u_flag {
+            0 => false,
+            1 => true,
+            _ => return Err(StorageError::Corrupt),
+        };
+        let multi_entry = match m_flag {
+            0 => false,
+            1 => true,
+            _ => return Err(StorageError::Corrupt),
+        };
+        let idx_kp = match kp_flag {
+            0 => None,
+            1 => {
+                let (raw, tail) = read_bytes(next).ok_or(StorageError::Corrupt)?;
+                let (kp, leftover) = IdbKeyPath::decode(raw)?;
+                if !leftover.is_empty() {
+                    return Err(StorageError::Corrupt);
+                }
+                next = tail;
+                Some(kp)
+            }
+            _ => return Err(StorageError::Corrupt),
+        };
+        indexes.push(IndexOptions {
+            name,
+            key_path: idx_kp,
+            unique,
+            multi_entry,
+        });
+        rest = next;
+    }
+    if !rest.is_empty() {
+        return Err(StorageError::Corrupt);
+    }
+    Ok(StoreMeta {
+        key_path,
+        auto_increment,
+        indexes,
+    })
 }
 
 fn encode_record(value: &[u8], indexes: &[(&str, &[u8])]) -> Result<Vec<u8>, StorageError> {

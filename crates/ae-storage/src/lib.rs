@@ -38,7 +38,9 @@ mod clone;
 mod codec;
 mod error;
 mod idb;
+mod idb_bulk;
 mod idb_cursor;
+mod idb_key;
 mod idb_range;
 mod idb_tx;
 mod opfs;
@@ -51,10 +53,15 @@ pub use clone::{
     serialize, structured_clone,
 };
 pub use error::StorageError;
-pub use idb::{IndexSpec, IndexedRecord};
+pub use idb::{IndexOptions, IndexSpec, IndexedRecord, StoreOptions};
+pub use idb_bulk::{BulkProgress, BulkRecord, IdbBulkWriter};
 pub use idb_cursor::{CursorDirection, IndexCursor, IndexEntry, RecordEntry, StoreCursor};
+pub use idb_key::{
+    IdbKey, IdbKeyPath, MAX_KEY_DEPTH, MAX_KEY_GENERATOR_VALUE, convert_value_to_key,
+    convert_value_to_multi_entry_keys,
+};
 pub use idb_range::IdbKeyRange;
-pub use idb_tx::{IdbMode, IdbTransaction};
+pub use idb_tx::{DetachedIdbTx, IdbDurability, IdbMode, IdbTransaction};
 pub use opfs::{OpfsEntry, OpfsStat, SyncHandle};
 pub use quota::{StorageEstimate, StorageManager};
 pub use service::{DEFAULT_BUCKET_NAME, DEFAULT_STORAGE_QUOTA, StorageBucketKey, StorageService};

@@ -10,7 +10,9 @@ use std::cmp::Ordering;
 
 use ae_storage_kv::{Bound, KeyRange};
 
+use crate::codec;
 use crate::error::StorageError;
+use crate::idb_key::IdbKey;
 
 /// A bounded or unbounded range over record keys (`IDBKeyRange`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +41,14 @@ impl IdbKeyRange {
         }
     }
 
+    /// Exactly the canonical encoding of `key` (`IDBKeyRange.only`).
+    ///
+    /// # Errors
+    /// Returns [`StorageError::InvalidKeyRange`] when `key` is invalid.
+    pub fn only_key(key: &IdbKey) -> Result<Self, StorageError> {
+        Ok(Self::only(key.encode()?))
+    }
+
     /// Keys at or above `key`; `open` excludes `key` itself.
     #[must_use]
     pub fn lower_bound(key: impl Into<Vec<u8>>, open: bool) -> Self {
@@ -50,6 +60,14 @@ impl IdbKeyRange {
         }
     }
 
+    /// Keys at or above the canonical encoding of `key`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::InvalidKeyRange`] when `key` is invalid.
+    pub fn lower_bound_key(key: &IdbKey, open: bool) -> Result<Self, StorageError> {
+        Ok(Self::lower_bound(key.encode()?, open))
+    }
+
     /// Keys at or below `key`; `open` excludes `key` itself.
     #[must_use]
     pub fn upper_bound(key: impl Into<Vec<u8>>, open: bool) -> Self {
@@ -59,6 +77,28 @@ impl IdbKeyRange {
                 upper: edge(key.into(), open),
             },
         }
+    }
+
+    /// Keys at or below the canonical encoding of `key`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::InvalidKeyRange`] when `key` is invalid.
+    pub fn upper_bound_key(key: &IdbKey, open: bool) -> Result<Self, StorageError> {
+        Ok(Self::upper_bound(key.encode()?, open))
+    }
+
+    /// Keys between the canonical encodings of `lower` and `upper`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::InvalidKeyRange`] on invalid keys, inverted bounds,
+    /// or equal keys with either edge open.
+    pub fn bound_keys(
+        lower: &IdbKey,
+        upper: &IdbKey,
+        lower_open: bool,
+        upper_open: bool,
+    ) -> Result<Self, StorageError> {
+        Self::bound(lower.encode()?, upper.encode()?, lower_open, upper_open)
     }
 
     /// Keys between the two bounds.
@@ -135,6 +175,47 @@ impl IdbKeyRange {
         };
         above && below
     }
+
+    /// Translates this range into a tightened B+ tree [`KeyRange`] under `prefix`.
+    ///
+    /// When `suffix_follows_key` is `true` (secondary index entries carry a
+    /// trailing primary-key part after the index key), closed upper bounds and
+    /// open lower bounds advance via `prefix_successor` so all duplicate index
+    /// entries are included or skipped cleanly.
+    pub(crate) fn to_kv_range(&self, prefix: &[u8], suffix_follows_key: bool) -> KeyRange {
+        let lower = match &self.inner.lower {
+            Bound::Unbounded => Bound::Included(prefix.to_vec()),
+            Bound::Included(k) => Bound::Included(encoded_with_prefix(prefix, k)),
+            Bound::Excluded(k) => {
+                let full = encoded_with_prefix(prefix, k);
+                if suffix_follows_key {
+                    codec::prefix_successor(&full).map_or(Bound::Excluded(full), Bound::Included)
+                } else {
+                    Bound::Excluded(full)
+                }
+            }
+        };
+        let upper = match &self.inner.upper {
+            Bound::Unbounded => codec::prefix_range(prefix).upper,
+            Bound::Included(k) => {
+                let full = encoded_with_prefix(prefix, k);
+                if suffix_follows_key {
+                    codec::prefix_successor(&full).map_or(Bound::Unbounded, Bound::Excluded)
+                } else {
+                    Bound::Included(full)
+                }
+            }
+            Bound::Excluded(k) => Bound::Excluded(encoded_with_prefix(prefix, k)),
+        };
+        KeyRange { lower, upper }
+    }
+}
+
+fn encoded_with_prefix(prefix: &[u8], key: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(prefix.len() + key.len() + 2);
+    out.extend_from_slice(prefix);
+    codec::push_part(&mut out, key);
+    out
 }
 
 fn edge(key: Vec<u8>, open: bool) -> Bound {

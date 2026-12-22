@@ -11,14 +11,31 @@
 //! [`IdbTransaction::step_index`] re-read the overlay: a record inserted
 //! between two steps is reached by the next step.
 
+use crate::clone::{Graph, NodeId};
 use crate::codec::valid_name;
 use crate::error::StorageError;
-use crate::idb::{IndexSpec, IndexedRecord, index_entries_in, record_keys_in, records_in};
-use crate::idb_cursor::{
-    CursorDirection, IndexCursor, IndexEntry, RecordEntry, StoreCursor, select_index, select_record,
+use crate::idb::{
+    IndexOptions, IndexSpec, IndexedRecord, StoreOptions, index_entries_in, record_keys_in,
+    records_in, step_record_seek,
 };
+use crate::idb_cursor::{
+    CursorDirection, IndexCursor, IndexEntry, RecordEntry, StoreCursor, select_index,
+};
+use crate::idb_key::IdbKey;
 use crate::idb_range::IdbKeyRange;
 use crate::{Partition, StorageTx, TxMode};
+
+/// Durability hint (`IDBTransactionDurability`, W3C `IndexedDB` 3.0 §3.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IdbDurability {
+    /// Browser default (relaxed durability matching Chromium).
+    #[default]
+    Default,
+    /// Strict `fsync` before acknowledging commit.
+    Strict,
+    /// Relaxed OS-buffered commit.
+    Relaxed,
+}
 
 /// Transaction mode (`IDBTransaction.mode`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +57,23 @@ impl IdbMode {
     }
 }
 
+/// Detached `IndexedDB` transaction owning a copy-on-write [`StorageTx`] overlay.
+///
+/// Embedders (such as a JS VM) hold this across event-loop callbacks while a
+/// transaction remains open and commit it later with
+/// [`Partition::commit_idb_tx`]. Dropping it aborts every uncommitted write and
+/// schema change in `O(1)`.
+#[derive(Debug)]
+pub struct DetachedIdbTx {
+    database: String,
+    mode: IdbMode,
+    durability: IdbDurability,
+    scope: Vec<String>,
+    old_version: u64,
+    new_version: u64,
+    inner: Option<StorageTx>,
+}
+
 /// One `IndexedDB` transaction.
 ///
 /// Dropping it before [`IdbTransaction::commit`] aborts it: the overlay and a
@@ -47,31 +81,31 @@ impl IdbMode {
 #[derive(Debug)]
 pub struct IdbTransaction<'a> {
     partition: &'a mut Partition,
-    database: String,
-    mode: IdbMode,
-    scope: Vec<String>,
-    old_version: u64,
-    new_version: u64,
-    inner: Option<StorageTx>,
+    core: DetachedIdbTx,
 }
 
 impl Partition {
-    /// Starts a read-only or read-write transaction scoped to `store` names.
+    /// Names and versions of every database in this partition, in name order.
     ///
-    /// Duplicate scope names collapse. A versionchange transaction is started
-    /// with [`Partition::upgrade`] instead.
+    /// Spec: W3C `IndexedDB` 3.0 §3.2 (`IDBFactory.databases`).
     ///
     /// # Errors
-    /// Returns [`StorageError::UnknownDatabase`] when `database` is absent,
-    /// [`StorageError::UnknownStore`] for a scope name that is absent,
-    /// [`StorageError::InvalidName`] for an empty scope name, and
-    /// [`StorageError::InvalidMode`] for [`IdbMode::VersionChange`].
-    pub fn transaction(
-        &mut self,
+    /// Returns [`StorageError::Corrupt`] when any database record is malformed.
+    pub fn database_names(&self) -> Result<Vec<(String, u64)>, StorageError> {
+        self.begin(TxMode::ReadOnly).database_names()
+    }
+
+    /// Starts a detached read-only or read-write transaction scoped to `scope`.
+    ///
+    /// # Errors
+    /// Same as [`Self::transaction`].
+    pub fn begin_idb_tx(
+        &self,
         database: &str,
         mode: IdbMode,
         scope: &[&str],
-    ) -> Result<IdbTransaction<'_>, StorageError> {
+        durability: IdbDurability,
+    ) -> Result<DetachedIdbTx, StorageError> {
         if mode == IdbMode::VersionChange {
             return Err(StorageError::InvalidMode);
         }
@@ -93,10 +127,10 @@ impl Partition {
             (version, wanted)
         };
         let inner = self.begin(mode.overlay());
-        Ok(IdbTransaction {
-            partition: self,
+        Ok(DetachedIdbTx {
             database: database.to_owned(),
             mode,
+            durability,
             scope: wanted,
             old_version: version,
             new_version: version,
@@ -104,20 +138,15 @@ impl Partition {
         })
     }
 
-    /// Starts a versionchange transaction that upgrades `database` to `version`.
-    ///
-    /// A missing database is created at `version`, with `old_version` 0. The
-    /// new version becomes visible only when the transaction commits.
+    /// Starts a detached versionchange transaction upgrading `database` to `version`.
     ///
     /// # Errors
-    /// Returns [`StorageError::InvalidName`], [`StorageError::InvalidVersion`]
-    /// for version 0, and [`StorageError::VersionError`] when `version` is not
-    /// above the stored version.
-    pub fn upgrade(
-        &mut self,
+    /// Same as [`Self::upgrade`].
+    pub fn begin_idb_upgrade(
+        &self,
         database: &str,
         version: u64,
-    ) -> Result<IdbTransaction<'_>, StorageError> {
+    ) -> Result<DetachedIdbTx, StorageError> {
         if !valid_name(database) {
             return Err(StorageError::InvalidName);
         }
@@ -149,23 +178,97 @@ impl Partition {
                 });
             }
         };
-        Ok(IdbTransaction {
-            partition: self,
+        Ok(DetachedIdbTx {
             database: database.to_owned(),
             mode: IdbMode::VersionChange,
+            durability: IdbDurability::Default,
             scope: Vec::new(),
             old_version,
             new_version: version,
             inner: Some(inner),
         })
     }
+
+    /// Commits a [`DetachedIdbTx`] into this partition and returns the new revision.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::TransactionInactive`] if already finished, or
+    /// the partition commit error.
+    pub fn commit_idb_tx(&mut self, mut tx: DetachedIdbTx) -> Result<u64, StorageError> {
+        let inner = tx.inner.take().ok_or(StorageError::TransactionInactive)?;
+        self.commit(inner)
+    }
+
+    /// Starts a read-only or read-write transaction scoped to `store` names.
+    ///
+    /// Duplicate scope names collapse. A versionchange transaction is started
+    /// with [`Partition::upgrade`] instead.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::UnknownDatabase`] when `database` is absent,
+    /// [`StorageError::UnknownStore`] for a scope name that is absent,
+    /// [`StorageError::InvalidName`] for an empty scope name, and
+    /// [`StorageError::InvalidMode`] for [`IdbMode::VersionChange`].
+    pub fn transaction(
+        &mut self,
+        database: &str,
+        mode: IdbMode,
+        scope: &[&str],
+    ) -> Result<IdbTransaction<'_>, StorageError> {
+        self.transaction_with_durability(database, mode, scope, IdbDurability::Default)
+    }
+
+    /// Starts a read-only or read-write transaction with an explicit durability hint.
+    ///
+    /// # Errors
+    /// Same as [`Self::transaction`].
+    pub fn transaction_with_durability(
+        &mut self,
+        database: &str,
+        mode: IdbMode,
+        scope: &[&str],
+        durability: IdbDurability,
+    ) -> Result<IdbTransaction<'_>, StorageError> {
+        let core = self.begin_idb_tx(database, mode, scope, durability)?;
+        Ok(IdbTransaction {
+            partition: self,
+            core,
+        })
+    }
+
+    /// Starts a versionchange transaction that upgrades `database` to `version`.
+    ///
+    /// A missing database is created at `version`, with `old_version` 0. The
+    /// new version becomes visible only when the transaction commits.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::InvalidName`], [`StorageError::InvalidVersion`]
+    /// for version 0, and [`StorageError::VersionError`] when `version` is not
+    /// above the stored version.
+    pub fn upgrade(
+        &mut self,
+        database: &str,
+        version: u64,
+    ) -> Result<IdbTransaction<'_>, StorageError> {
+        let core = self.begin_idb_upgrade(database, version)?;
+        Ok(IdbTransaction {
+            partition: self,
+            core,
+        })
+    }
 }
 
-impl IdbTransaction<'_> {
+impl DetachedIdbTx {
     /// Transaction mode.
     #[must_use]
     pub const fn mode(&self) -> IdbMode {
         self.mode
+    }
+
+    /// Transaction durability hint (`IDBTransaction.durability`).
+    #[must_use]
+    pub const fn durability(&self) -> IdbDurability {
+        self.durability
     }
 
     /// Database this transaction changes.
@@ -214,6 +317,25 @@ impl IdbTransaction<'_> {
     /// or a catalog error.
     pub fn index_specs(&self, store: &str) -> Result<Vec<IndexSpec>, StorageError> {
         self.readable(store)?.index_specs(&self.database, store)
+    }
+
+    /// Full [`StoreOptions`] for `store`, including `keyPath`, `autoIncrement`,
+    /// and declared indexes.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::TransactionInactive`], [`StorageError::OutOfScope`],
+    /// or a catalog error.
+    pub fn store_options(&self, store: &str) -> Result<StoreOptions, StorageError> {
+        self.readable(store)?.store_options(&self.database, store)
+    }
+
+    /// Object store names currently present in the database (seeing uncommitted
+    /// `versionchange` creations/deletions).
+    ///
+    /// # Errors
+    /// Returns [`StorageError::TransactionInactive`] or a catalog error.
+    pub fn object_store_names(&self) -> Result<Vec<String>, StorageError> {
+        self.active()?.object_store_names(&self.database)
     }
 
     /// Record bytes for `key`, or `None` when the record is absent.
@@ -326,6 +448,29 @@ impl IdbTransaction<'_> {
         inner.put_record(&self.database, store, key, value, indexes)
     }
 
+    /// Stores a structured-clone value using `keyPath`, `autoIncrement`, and
+    /// declared index key paths (`IDBObjectStore.put` / `IDBObjectStore.add`).
+    ///
+    /// # Errors
+    /// Returns [`StorageError::ReadOnly`], [`StorageError::TransactionInactive`],
+    /// [`StorageError::OutOfScope`], [`StorageError::Constraint`],
+    /// [`StorageError::InvalidKeyRange`], or [`StorageError::DataClone`].
+    pub fn put_value(
+        &mut self,
+        store: &str,
+        explicit_key: Option<&IdbKey>,
+        graph: &mut Graph,
+        root: NodeId,
+        overwrite: bool,
+    ) -> Result<IdbKey, StorageError> {
+        self.writable(store)?;
+        let inner = self
+            .inner
+            .as_mut()
+            .ok_or(StorageError::TransactionInactive)?;
+        inner.put_value(&self.database, store, explicit_key, graph, root, overwrite)
+    }
+
     /// Deletes a record. Returns whether it existed.
     ///
     /// # Errors
@@ -373,6 +518,24 @@ impl IdbTransaction<'_> {
         inner.create_store(&self.database, store, indexes)
     }
 
+    /// Creates an object store with full W3C `IndexedDB` 3.0 [`StoreOptions`].
+    ///
+    /// # Errors
+    /// Returns [`StorageError::InvalidMode`], [`StorageError::TransactionInactive`],
+    /// [`StorageError::AlreadyExists`], or a name/quota error.
+    pub fn create_store_with_options(
+        &mut self,
+        store: &str,
+        options: &StoreOptions,
+    ) -> Result<(), StorageError> {
+        self.versionchange()?;
+        let inner = self
+            .inner
+            .as_mut()
+            .ok_or(StorageError::TransactionInactive)?;
+        inner.create_store_with_options(&self.database, store, options)
+    }
+
     /// Deletes an object store and its records. Versionchange transactions only.
     ///
     /// # Errors
@@ -400,6 +563,26 @@ impl IdbTransaction<'_> {
             .as_mut()
             .ok_or(StorageError::TransactionInactive)?;
         inner.create_index(&self.database, store, index)
+    }
+
+    /// Adds a W3C `IndexedDB` 3.0 index and backfills existing records when
+    /// `index.key_path` is set. Versionchange transactions only.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::InvalidMode`], [`StorageError::TransactionInactive`],
+    /// [`StorageError::UnknownStore`], [`StorageError::AlreadyExists`],
+    /// [`StorageError::Constraint`], or name/quota errors.
+    pub fn create_index_with_options(
+        &mut self,
+        store: &str,
+        index: &IndexOptions,
+    ) -> Result<(), StorageError> {
+        self.versionchange()?;
+        let inner = self
+            .inner
+            .as_mut()
+            .ok_or(StorageError::TransactionInactive)?;
+        inner.create_index_with_options(&self.database, store, index)
     }
 
     /// Deletes an index and its entries. Versionchange transactions only.
@@ -432,6 +615,8 @@ impl IdbTransaction<'_> {
 
     /// Advances `cursor` to its next record, or marks it done.
     ///
+    /// Forward steps seek directly in the B+ tree (`O(log N)` per step).
+    ///
     /// # Errors
     /// Returns [`StorageError::TransactionInactive`], [`StorageError::OutOfScope`],
     /// or a catalog/decode error.
@@ -440,15 +625,19 @@ impl IdbTransaction<'_> {
         if cursor.is_done() {
             return Ok(None);
         }
-        let rows = records_in(inner.read(), &self.database, cursor.store(), cursor.range())?;
-        let Some(position) = select_record(&rows, cursor.position(), cursor.direction()) else {
+        let Some((key, value)) = step_record_seek(
+            inner.read(),
+            &self.database,
+            cursor.store(),
+            cursor.range(),
+            cursor.position(),
+            cursor.direction().is_reverse(),
+            0,
+        )?
+        else {
             cursor.finish();
             return Ok(None);
         };
-        let (key, value) = rows
-            .into_iter()
-            .nth(position)
-            .ok_or(StorageError::Corrupt)?;
         Ok(Some(cursor.advance(RecordEntry { key, value })))
     }
 
@@ -473,27 +662,20 @@ impl IdbTransaction<'_> {
         if cursor.is_done() {
             return Ok(None);
         }
-        let rows = records_in(inner.read(), &self.database, cursor.store(), cursor.range())?;
-        let Some(start) = select_record(&rows, cursor.position(), cursor.direction()) else {
+        let skip = usize::try_from(count - 1).map_err(|_| StorageError::TooLarge)?;
+        let Some((key, value)) = step_record_seek(
+            inner.read(),
+            &self.database,
+            cursor.store(),
+            cursor.range(),
+            cursor.position(),
+            cursor.direction().is_reverse(),
+            skip,
+        )?
+        else {
             cursor.finish();
             return Ok(None);
         };
-        let skip = usize::try_from(count - 1).map_err(|_| StorageError::TooLarge)?;
-        let index = if cursor.direction().is_reverse() {
-            let Some(index) = start.checked_sub(skip) else {
-                cursor.finish();
-                return Ok(None);
-            };
-            index
-        } else {
-            let index = start.checked_add(skip).ok_or(StorageError::TooLarge)?;
-            if index >= rows.len() {
-                cursor.finish();
-                return Ok(None);
-            }
-            index
-        };
-        let (key, value) = rows.into_iter().nth(index).ok_or(StorageError::Corrupt)?;
         Ok(Some(cursor.advance(RecordEntry { key, value })))
     }
 
@@ -598,18 +780,8 @@ impl IdbTransaction<'_> {
         })))
     }
 
-    /// Publishes the overlay and returns the new committed revision.
-    ///
-    /// # Errors
-    /// Returns [`StorageError::TransactionInactive`] when the transaction
-    /// already finished, or the partition commit error.
-    pub fn commit(mut self) -> Result<u64, StorageError> {
-        let inner = self.inner.take().ok_or(StorageError::TransactionInactive)?;
-        self.partition.commit(inner)
-    }
-
     /// Discards every write and a pending version change.
-    pub fn abort(mut self) {
+    pub fn abort(&mut self) {
         self.inner = None;
     }
 
@@ -641,6 +813,380 @@ impl IdbTransaction<'_> {
         } else {
             Err(StorageError::InvalidMode)
         }
+    }
+
+    /// Replaces the structured-clone value at `cursor`'s current primary key
+    /// (`IDBCursor.update`), maintaining all declared indexes.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::ReadOnly`], [`StorageError::TransactionInactive`],
+    /// [`StorageError::OutOfScope`], [`StorageError::NotFound`],
+    /// [`StorageError::Constraint`], [`StorageError::InvalidKeyRange`], or
+    /// [`StorageError::DataClone`].
+    pub fn update_current_value(
+        &mut self,
+        cursor: &StoreCursor,
+        graph: &mut Graph,
+        root: NodeId,
+    ) -> Result<IdbKey, StorageError> {
+        self.writable(cursor.store())?;
+        let entry = cursor.current().ok_or(StorageError::NotFound)?;
+        let key = IdbKey::decode(&entry.key)?;
+        let store = cursor.store().to_owned();
+        let inner = self
+            .inner
+            .as_mut()
+            .ok_or(StorageError::TransactionInactive)?;
+        inner.put_value(&self.database, &store, Some(&key), graph, root, true)
+    }
+
+    /// Replaces the structured-clone value at `index_cursor`'s current primary key.
+    ///
+    /// # Errors
+    /// Same as [`Self::update_current_value`].
+    pub fn update_current_index_value(
+        &mut self,
+        cursor: &IndexCursor,
+        graph: &mut Graph,
+        root: NodeId,
+    ) -> Result<IdbKey, StorageError> {
+        self.writable(cursor.store())?;
+        let pk_bytes = cursor.primary_key().ok_or(StorageError::NotFound)?;
+        let key = IdbKey::decode(pk_bytes)?;
+        let store = cursor.store().to_owned();
+        let inner = self
+            .inner
+            .as_mut()
+            .ok_or(StorageError::TransactionInactive)?;
+        inner.put_value(&self.database, &store, Some(&key), graph, root, true)
+    }
+
+    /// Deletes the record at `index_cursor`'s current primary key.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::ReadOnly`], [`StorageError::TransactionInactive`],
+    /// [`StorageError::OutOfScope`], [`StorageError::NotFound`], or catalog errors.
+    pub fn delete_current_index(&mut self, cursor: &IndexCursor) -> Result<bool, StorageError> {
+        self.writable(cursor.store())?;
+        let pk_bytes = cursor.primary_key().ok_or(StorageError::NotFound)?.to_vec();
+        let store = cursor.store().to_owned();
+        let inner = self
+            .inner
+            .as_mut()
+            .ok_or(StorageError::TransactionInactive)?;
+        inner.delete_record(&self.database, &store, &pk_bytes)
+    }
+}
+
+impl IdbTransaction<'_> {
+    /// Transaction mode.
+    #[must_use]
+    pub const fn mode(&self) -> IdbMode {
+        self.core.mode()
+    }
+
+    /// Transaction durability hint (`IDBTransaction.durability`).
+    #[must_use]
+    pub const fn durability(&self) -> IdbDurability {
+        self.core.durability()
+    }
+
+    /// Database this transaction changes.
+    #[must_use]
+    pub fn database(&self) -> &str {
+        self.core.database()
+    }
+
+    /// Stores this transaction reaches, in declared order.
+    ///
+    /// # Errors
+    /// Same as [`DetachedIdbTx::scope`].
+    pub fn scope(&self) -> Result<Vec<String>, StorageError> {
+        self.core.scope()
+    }
+
+    /// Version the database had when the transaction started.
+    #[must_use]
+    pub const fn old_version(&self) -> u64 {
+        self.core.old_version()
+    }
+
+    /// Version the database has after the transaction commits.
+    #[must_use]
+    pub const fn new_version(&self) -> u64 {
+        self.core.new_version()
+    }
+
+    /// Whether the transaction can still run requests.
+    #[must_use]
+    pub const fn is_active(&self) -> bool {
+        self.core.is_active()
+    }
+
+    /// Declared indexes of `store`, in declaration order.
+    ///
+    /// # Errors
+    /// Same as [`DetachedIdbTx::index_specs`].
+    pub fn index_specs(&self, store: &str) -> Result<Vec<IndexSpec>, StorageError> {
+        self.core.index_specs(store)
+    }
+
+    /// Record bytes for `key`, or `None` when the record is absent.
+    ///
+    /// # Errors
+    /// Same as [`DetachedIdbTx::get`].
+    pub fn get(&self, store: &str, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+        self.core.get(store, key)
+    }
+
+    /// Primary keys inside `range`, truncated to `limit` when given.
+    ///
+    /// # Errors
+    /// Same as [`DetachedIdbTx::keys`].
+    pub fn keys(
+        &self,
+        store: &str,
+        range: &IdbKeyRange,
+        limit: Option<usize>,
+    ) -> Result<Vec<Vec<u8>>, StorageError> {
+        self.core.keys(store, range, limit)
+    }
+
+    /// Records inside `range`, in primary-key order.
+    ///
+    /// # Errors
+    /// Same as [`DetachedIdbTx::records`].
+    pub fn records(
+        &self,
+        store: &str,
+        range: &IdbKeyRange,
+    ) -> Result<Vec<RecordEntry>, StorageError> {
+        self.core.records(store, range)
+    }
+
+    /// Records inside `range`, truncated to `limit` when one is given.
+    ///
+    /// # Errors
+    /// Same as [`DetachedIdbTx::get_all`].
+    pub fn get_all(
+        &self,
+        store: &str,
+        range: &IdbKeyRange,
+        limit: Option<usize>,
+    ) -> Result<Vec<RecordEntry>, StorageError> {
+        self.core.get_all(store, range, limit)
+    }
+
+    /// Number of records inside `range`.
+    ///
+    /// # Errors
+    /// Same as [`DetachedIdbTx::count`].
+    pub fn count(&self, store: &str, range: &IdbKeyRange) -> Result<usize, StorageError> {
+        self.core.count(store, range)
+    }
+
+    /// Records reached through `index` whose index key is inside `range`.
+    ///
+    /// # Errors
+    /// Same as [`DetachedIdbTx::index_entries`].
+    pub fn index_entries(
+        &self,
+        store: &str,
+        index: &str,
+        range: &IdbKeyRange,
+    ) -> Result<Vec<IndexedRecord>, StorageError> {
+        self.core.index_entries(store, index, range)
+    }
+
+    /// Stores or replaces a record with its explicit index keys.
+    ///
+    /// # Errors
+    /// Same as [`DetachedIdbTx::put`].
+    pub fn put(
+        &mut self,
+        store: &str,
+        key: &[u8],
+        value: &[u8],
+        indexes: &[(&str, &[u8])],
+    ) -> Result<(), StorageError> {
+        self.core.put(store, key, value, indexes)
+    }
+
+    /// Stores a structured-clone value using `keyPath`, `autoIncrement`, and indexes.
+    ///
+    /// # Errors
+    /// Same as [`DetachedIdbTx::put_value`].
+    pub fn put_value(
+        &mut self,
+        store: &str,
+        explicit_key: Option<&IdbKey>,
+        graph: &mut Graph,
+        root: NodeId,
+        overwrite: bool,
+    ) -> Result<IdbKey, StorageError> {
+        self.core
+            .put_value(store, explicit_key, graph, root, overwrite)
+    }
+
+    /// Deletes a record. Returns whether it existed.
+    ///
+    /// # Errors
+    /// Same as [`DetachedIdbTx::delete`].
+    pub fn delete(&mut self, store: &str, key: &[u8]) -> Result<bool, StorageError> {
+        self.core.delete(store, key)
+    }
+
+    /// Removes every record and index entry in `store`.
+    ///
+    /// # Errors
+    /// Same as [`DetachedIdbTx::clear`].
+    pub fn clear(&mut self, store: &str) -> Result<usize, StorageError> {
+        self.core.clear(store)
+    }
+
+    /// Creates an object store. Versionchange transactions only.
+    ///
+    /// # Errors
+    /// Same as [`DetachedIdbTx::create_store`].
+    pub fn create_store(&mut self, store: &str, indexes: &[IndexSpec]) -> Result<(), StorageError> {
+        self.core.create_store(store, indexes)
+    }
+
+    /// Creates an object store with full W3C `IndexedDB` 3.0 [`StoreOptions`].
+    ///
+    /// # Errors
+    /// Same as [`DetachedIdbTx::create_store_with_options`].
+    pub fn create_store_with_options(
+        &mut self,
+        store: &str,
+        options: &StoreOptions,
+    ) -> Result<(), StorageError> {
+        self.core.create_store_with_options(store, options)
+    }
+
+    /// Deletes an object store and its records. Versionchange transactions only.
+    ///
+    /// # Errors
+    /// Same as [`DetachedIdbTx::delete_store`].
+    pub fn delete_store(&mut self, store: &str) -> Result<(), StorageError> {
+        self.core.delete_store(store)
+    }
+
+    /// Adds an index to a store. Versionchange transactions only.
+    ///
+    /// # Errors
+    /// Same as [`DetachedIdbTx::create_index`].
+    pub fn create_index(&mut self, store: &str, index: &IndexSpec) -> Result<(), StorageError> {
+        self.core.create_index(store, index)
+    }
+
+    /// Adds a W3C `IndexedDB` 3.0 index and backfills existing records.
+    ///
+    /// # Errors
+    /// Same as [`DetachedIdbTx::create_index_with_options`].
+    pub fn create_index_with_options(
+        &mut self,
+        store: &str,
+        index: &IndexOptions,
+    ) -> Result<(), StorageError> {
+        self.core.create_index_with_options(store, index)
+    }
+
+    /// Deletes an index and its entries. Versionchange transactions only.
+    ///
+    /// # Errors
+    /// Same as [`DetachedIdbTx::delete_index`].
+    pub fn delete_index(&mut self, store: &str, index: &str) -> Result<(), StorageError> {
+        self.core.delete_index(store, index)
+    }
+
+    /// Opens a cursor over the records of `store` inside `range`.
+    ///
+    /// # Errors
+    /// Same as [`DetachedIdbTx::store_cursor`].
+    pub fn store_cursor(
+        &self,
+        store: &str,
+        range: IdbKeyRange,
+        direction: CursorDirection,
+    ) -> Result<StoreCursor, StorageError> {
+        self.core.store_cursor(store, range, direction)
+    }
+
+    /// Advances `cursor` to its next record, or marks it done.
+    ///
+    /// # Errors
+    /// Same as [`DetachedIdbTx::step`].
+    pub fn step(&self, cursor: &mut StoreCursor) -> Result<Option<RecordEntry>, StorageError> {
+        self.core.step(cursor)
+    }
+
+    /// Advances `cursor` `count` times and returns the record it lands on.
+    ///
+    /// # Errors
+    /// Same as [`DetachedIdbTx::advance`].
+    pub fn advance(
+        &self,
+        cursor: &mut StoreCursor,
+        count: u32,
+    ) -> Result<Option<RecordEntry>, StorageError> {
+        self.core.advance(cursor, count)
+    }
+
+    /// Deletes the record at the cursor's current position.
+    ///
+    /// # Errors
+    /// Same as [`DetachedIdbTx::delete_current`].
+    pub fn delete_current(&mut self, cursor: &StoreCursor) -> Result<bool, StorageError> {
+        self.core.delete_current(cursor)
+    }
+
+    /// Replaces the value at the cursor's current key.
+    ///
+    /// # Errors
+    /// Same as [`DetachedIdbTx::update_current`].
+    pub fn update_current(
+        &mut self,
+        cursor: &StoreCursor,
+        value: &[u8],
+        indexes: &[(&str, &[u8])],
+    ) -> Result<(), StorageError> {
+        self.core.update_current(cursor, value, indexes)
+    }
+
+    /// Opens a cursor over the entries of `index` whose index key is inside `range`.
+    ///
+    /// # Errors
+    /// Same as [`DetachedIdbTx::index_cursor`].
+    pub fn index_cursor(
+        &self,
+        store: &str,
+        index: &str,
+        range: IdbKeyRange,
+        direction: CursorDirection,
+    ) -> Result<IndexCursor, StorageError> {
+        self.core.index_cursor(store, index, range, direction)
+    }
+
+    /// Advances `cursor` to its next index entry, or marks it done.
+    ///
+    /// # Errors
+    /// Same as [`DetachedIdbTx::step_index`].
+    pub fn step_index(&self, cursor: &mut IndexCursor) -> Result<Option<IndexEntry>, StorageError> {
+        self.core.step_index(cursor)
+    }
+
+    /// Publishes the overlay and returns the new committed revision.
+    ///
+    /// # Errors
+    /// Same as [`Partition::commit_idb_tx`].
+    pub fn commit(self) -> Result<u64, StorageError> {
+        self.partition.commit_idb_tx(self.core)
+    }
+
+    /// Discards every write and a pending version change.
+    pub fn abort(mut self) {
+        self.core.abort();
     }
 }
 

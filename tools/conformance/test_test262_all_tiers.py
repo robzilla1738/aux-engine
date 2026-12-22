@@ -95,6 +95,16 @@ for tier_name in tiers:
             "deoptimized_failed": 0,
             "unavailable_failed": 0,
         },
+        "accounting": {
+            "correct": len(files),
+            "wrong": 0,
+            "not_compiled": 0,
+            "not_run": 0,
+            "native_entered": 0 if tier_name == tiers[0] else len(files),
+            "native_correct": 0 if tier_name == tiers[0] else len(files),
+            "native_wrong": 0,
+            "native_error": 0,
+        },
     }
     if tier_name != tiers[0]:
         summary.update(emitted_passed=len(files), osr_passed=0, emitted_not_passed=0, osr_not_passed=0)
@@ -375,6 +385,16 @@ class OrchestratorTest(unittest.TestCase):
                     "deoptimized_failed": 0,
                     "unavailable_failed": 0,
                 },
+                "accounting": {
+                    "correct": 1,
+                    "wrong": 0,
+                    "not_compiled": 0,
+                    "not_run": 0,
+                    "native_entered": 0 if tier == orch.TIERS[0] else 1,
+                    "native_correct": 0 if tier == orch.TIERS[0] else 1,
+                    "native_wrong": 0,
+                    "native_error": 0,
+                },
             }
             if tier != orch.TIERS[0]:
                 summary.update(
@@ -432,6 +452,40 @@ class OrchestratorTest(unittest.TestCase):
         bad_cov["tiers"][orch.TIERS[1]]["compiled_coverage"]["deoptimized_failed"] = 1
         with self.assertRaises(orch.OrchestratorError):
             orch.validate_shard_report(bad_cov, ["language/a.js"])
+
+        # Negative control: a native-executed wrong answer cannot be reported as correct.
+        bad_native = self._valid_shard()
+        bad_native["tiers"][orch.TIERS[1]]["accounting"].update(
+            correct=1, wrong=0, native_entered=1, native_correct=0, native_wrong=1
+        )
+        with self.assertRaises(orch.OrchestratorError):
+            orch.validate_shard_report(bad_native, ["language/a.js"])
+
+        # Valid wrong native result: native_entered=1, native_wrong=1, wrong=1, correct=0.
+        wrong_native = self._valid_shard()
+        wrong_native["case_results"]["language/a.js"][orch.TIERS[1]] = "failed"
+        wrong_native["tiers"][orch.TIERS[1]].update(
+            passed=0, failed=1, emitted=1, emitted_passed=0, emitted_not_passed=1
+        )
+        wrong_native["tiers"][orch.TIERS[1]]["accounting"].update(
+            correct=0, wrong=1, native_entered=1, native_correct=0, native_wrong=1
+        )
+        orch.validate_shard_report(wrong_native, ["language/a.js"])
+
+        # Negative control: accounting.wrong cannot hide an uncompiled failed case.
+        hidden_wrong = self._valid_shard()
+        hidden_wrong["case_results"]["language/a.js"][orch.TIERS[2]] = "failed"
+        hidden_wrong["tiers"][orch.TIERS[2]].update(
+            passed=0, failed=1, emitted=0, emitted_passed=0, emitted_not_passed=0
+        )
+        hidden_wrong["tiers"][orch.TIERS[2]]["compiled_coverage"].update(
+            emitted=0, deoptimized=1, deoptimized_failed=1
+        )
+        hidden_wrong["tiers"][orch.TIERS[2]]["accounting"].update(
+            correct=0, wrong=0, not_compiled=1, native_entered=0, native_correct=0
+        )
+        with self.assertRaises(orch.OrchestratorError):
+            orch.validate_shard_report(hidden_wrong, ["language/a.js"])
 
     def test_main_emits_v2_receipt_and_refuses_dirty_tree(self) -> None:
         sys.path.insert(0, str(HERE.parent / "evidence"))

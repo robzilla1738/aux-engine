@@ -109,6 +109,16 @@ COMPILED_COVERAGE_FIELDS = (
     "deoptimized_failed",
     "unavailable_failed",
 )
+ACCOUNTING_FIELDS = (
+    "correct",
+    "wrong",
+    "not_compiled",
+    "not_run",
+    "native_entered",
+    "native_correct",
+    "native_wrong",
+    "native_error",
+)
 DIAGNOSTIC_KIND_STATES = {
     "completion": "failed",
     "harness_error": "error",
@@ -339,6 +349,52 @@ def _reconcile_tier(
         raise OrchestratorError(f"shard tier {tier}.compiled_coverage.deoptimized disagrees")
     if coverage["unavailable"] != summary["unavailable"] + coverage["unavailable_failed"]:
         raise OrchestratorError(f"shard tier {tier}.compiled_coverage.unavailable disagrees")
+    accounting = summary.get("accounting")
+    if not isinstance(accounting, dict):
+        raise OrchestratorError(f"shard tier {tier}.accounting is not an object")
+    for field in ACCOUNTING_FIELDS:
+        if not _is_count(accounting.get(field)):
+            raise OrchestratorError(f"shard tier {tier}.accounting.{field} is not a count")
+    outcome_total = (
+        accounting["correct"]
+        + accounting["wrong"]
+        + accounting["not_compiled"]
+        + accounting["not_run"]
+    )
+    if outcome_total != expected_total:
+        raise OrchestratorError(
+            f"shard tier {tier}.accounting sum {outcome_total} != {expected_total}"
+        )
+    native_total = (
+        accounting["native_correct"]
+        + accounting["native_wrong"]
+        + accounting["native_error"]
+    )
+    if accounting["native_entered"] != native_total:
+        raise OrchestratorError(f"shard tier {tier}.accounting native breakdown disagrees")
+    if accounting["correct"] != summary["passed"]:
+        raise OrchestratorError(f"shard tier {tier}.accounting.correct disagrees with passed")
+    if accounting["wrong"] > summary["failed"]:
+        raise OrchestratorError(f"shard tier {tier}.accounting.wrong exceeds failed")
+    if accounting["wrong"] < coverage["deoptimized_failed"] + coverage["unavailable_failed"]:
+        raise OrchestratorError(
+            f"shard tier {tier}.accounting.wrong drops uncompiled failed cases"
+        )
+    if accounting["not_run"] < summary["harness_errors"]:
+        raise OrchestratorError(f"shard tier {tier}.accounting.not_run below harness_errors")
+    expected_native_correct = (
+        0 if tier == TIERS[0] else summary["emitted_passed"] + summary["osr_passed"]
+    )
+    if accounting["native_correct"] != expected_native_correct:
+        raise OrchestratorError(f"shard tier {tier}.accounting.native_correct disagrees")
+    if accounting["native_entered"] > summary["emitted"] + summary["osr"]:
+        raise OrchestratorError(f"shard tier {tier}.accounting.native_entered exceeds compiled")
+    if accounting["native_wrong"] > accounting["wrong"]:
+        raise OrchestratorError(f"shard tier {tier}.accounting.native_wrong exceeds wrong")
+    if accounting["native_error"] > summary["harness_errors"]:
+        raise OrchestratorError(
+            f"shard tier {tier}.accounting.native_error exceeds harness_errors"
+        )
 
 
 def validate_shard_report(report: Any, expected_ids: list[str]) -> None:
@@ -421,6 +477,7 @@ def merge_shard_reports(
         tier: {
             **{field: 0 for field in fields},
             "compiled_coverage": {field: 0 for field in COMPILED_COVERAGE_FIELDS},
+            "accounting": {field: 0 for field in ACCOUNTING_FIELDS},
         }
         for tier, fields in TIER_SUMMARY_FIELDS.items()
     }
@@ -444,6 +501,10 @@ def merge_shard_reports(
                 merged_tiers[tier]["compiled_coverage"][field] += report["tiers"][tier][
                     "compiled_coverage"
                 ][field]
+            for field in ACCOUNTING_FIELDS:
+                merged_tiers[tier]["accounting"][field] += report["tiers"][tier]["accounting"][
+                    field
+                ]
         osr = report["osr"]
         for field in OSR_FIELDS:
             merged_osr[field] += osr[field]
@@ -498,6 +559,9 @@ def merge_shard_reports(
                 "compiled_coverage": {
                     field: merged_tiers[tier]["compiled_coverage"][field]
                     for field in COMPILED_COVERAGE_FIELDS
+                },
+                "accounting": {
+                    field: merged_tiers[tier]["accounting"][field] for field in ACCOUNTING_FIELDS
                 },
             }
             for tier, fields in TIER_SUMMARY_FIELDS.items()
@@ -818,10 +882,16 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     ended_at = receipt_v2.now_rfc3339_utc()
     meta = result["meta"]
-    passed = sum(int(meta["tiers"][tier]["passed"]) for tier in TIERS)
+    correct = sum(int(meta["tiers"][tier]["accounting"]["correct"]) for tier in TIERS)
+    wrong = sum(int(meta["tiers"][tier]["accounting"]["wrong"]) for tier in TIERS)
+    not_compiled = sum(int(meta["tiers"][tier]["accounting"]["not_compiled"]) for tier in TIERS)
     errors = sum(int(meta["tiers"][tier]["harness_errors"]) for tier in TIERS)
+    unrun = sum(
+        int(meta["tiers"][tier]["accounting"]["not_run"])
+        - int(meta["tiers"][tier]["harness_errors"])
+        for tier in TIERS
+    )
     total = sum(int(meta["tiers"][tier]["total"]) for tier in TIERS)
-    failed = max(0, total - passed - errors)
     scope = str(meta["denominator_scope"])
     selection_kind = "full" if scope == "full-corpus" else "subset"
     try:
@@ -839,7 +909,13 @@ def main(argv: list[str] | None = None) -> int:
                 digest=str(meta["tests_manifest_digest"]),
             ),
             selection=receipt_v2.make_selection(selection_kind, scope, total if selection_kind == "full" else None),
-            counts=receipt_v2.make_counts(passed=passed, failed=failed, error=errors),
+            counts=receipt_v2.make_counts(
+                passed=correct,
+                failed=wrong,
+                error=errors,
+                skip=not_compiled,
+                unrun=unrun,
+            ),
             process_model="subprocess-sharded",
             git_state=git_state,
         )
@@ -854,9 +930,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     for tier in TIERS:
         row = meta["tiers"][tier]
+        acc = row["accounting"]
         print(
-            f"  {tier}: passed {row['passed']}/{row['total']} "
-            f"failed {row['failed']} harness_errors {row['harness_errors']}",
+            f"  {tier}: correct {acc['correct']}/{row['total']} "
+            f"wrong {acc['wrong']} not_compiled {acc['not_compiled']} "
+            f"not_run {acc['not_run']} native_entered {acc['native_entered']} "
+            f"harness_errors {row['harness_errors']}",
             file=sys.stderr,
         )
     return 0

@@ -943,15 +943,11 @@ impl AeJsVmTest262Executor {
                 outcome: Err(err),
             };
         }
-        if case.metadata.flags.contains("module") {
-            return unavailable(
-                tier,
-                "module tests need module evaluation, which a compiled script region cannot run",
-                None,
-            );
-        }
         if let Some(reason) = unavailable_capability(case) {
             return unavailable(tier, reason, None);
+        }
+        if case.metadata.flags.contains("module") {
+            return self.execute_module_for_tier(case, tier);
         }
         self.execute_guarded_variants(case, tier)
     }
@@ -1235,13 +1231,11 @@ impl AeJsVmTest262Executor {
                 outcome: Err(err),
             };
         }
-        if case.metadata.flags.contains("module") {
-            return tier1_unavailable(
-                "module tests need module evaluation, which the baseline leaf cannot run",
-            );
-        }
         if let Some(reason) = unavailable_capability(case) {
             return tier1_unavailable(reason);
+        }
+        if case.metadata.flags.contains("module") {
+            return self.execute_module_for_tier(case, Test262Tier::Tier1BaselineJit);
         }
         let mut variants = Vec::new();
         for strict in strict_modes(&case.metadata) {
@@ -1302,59 +1296,57 @@ impl AeJsVmTest262Executor {
     }
 
     fn execute_module(&self, case: &Test262Case) -> Result<JsCompletion, Test262ExecutionError> {
-        let mut realm = Realm::new().map_err(|err| {
-            execution_error(format!(
-                "create an ae-js-vm realm for {}: {err}",
-                case.test_id
-            ))
-        })?;
-        realm.set_instruction_fuel(1_000_000_000);
-        install_module_loader(&mut realm, case);
-        if let Err(err) = realm.eval(PRINT_PRELUDE) {
-            return Err(execution_error(format!(
-                "host print prelude did not complete normally: {err}"
-            )));
-        }
-        if let Err(err) = realm.eval(AGENT_PRELUDE) {
-            return Err(execution_error(format!(
-                "host agent prelude did not complete normally: {err}"
-            )));
-        }
-        if case.metadata.flags.contains("CanBlockIsFalse")
-            && let Err(err) = realm.eval(CANNOT_BLOCK_PRELUDE)
-        {
-            return Err(execution_error(format!(
-                "host cannot-block prelude did not complete normally: {err}"
-            )));
-        }
-        if case.metadata.flags.contains("CanBlockIsTrue")
-            && let Err(err) = realm.eval(CAN_BLOCK_PRELUDE)
-        {
-            return Err(execution_error(format!(
-                "host can-block prelude did not complete normally: {err}"
-            )));
-        }
-        if !case.metadata.flags.contains("raw") {
-            for include in harness_include_names(&case.metadata) {
-                let key = normalize_include_name(include)?;
-                let source = self.harness_files.get(&key).ok_or_else(|| {
-                    execution_error(format!(
-                        "harness include '{include}' was not found below {}",
-                        self.harness_dir.display()
-                    ))
-                })?;
-                if let Err(err) = realm.eval(source) {
-                    return Err(execution_error(format!(
-                        "harness include '{include}' did not complete normally: {err}"
-                    )));
-                }
-            }
-        }
+        let mut realm = self.prepare_realm(case)?;
         let completion = load_module_graph(&mut realm, case);
-        if case.metadata.flags.contains("async") {
-            async_completion_from_vm(&mut realm, completion)
-        } else {
-            completion_from_vm(completion)
+        Self::variant_completion(&mut realm, case, completion)
+    }
+
+    fn execute_module_for_tier(&self, case: &Test262Case, tier: Test262Tier) -> Test262TierRun {
+        let compiler: Box<dyn ae_js_vm::jit::LoopCompiler> = match tier {
+            Test262Tier::Tier1BaselineJit => Box::new(NumericLoopCompiler),
+            Test262Tier::Tier3PeakOptimizingCompiler => Box::new(PeakLoopCompiler),
+            Test262Tier::Tier0Interpreter | Test262Tier::Tier2FastOptimizingJit => {
+                return unavailable(
+                    tier,
+                    "module tests need per-module guarded region planning",
+                    None,
+                );
+            }
+        };
+        let mut realm = match self.prepare_realm(case) {
+            Ok(realm) => realm,
+            Err(err) => {
+                return Test262TierRun {
+                    baseline: Test262BaselineState::Unreported,
+                    osr: None,
+                    variants: Vec::new(),
+                    outcome: Err(err),
+                };
+            }
+        };
+        realm.set_loop_compiler_for_new_scripts(compiler);
+        let _ = realm.take_osr_report();
+        let completion = load_module_graph(&mut realm, case);
+        let outcome = Self::variant_completion(&mut realm, case, completion);
+        let observation = osr_observation(&realm.take_osr_report());
+        let baseline = match &outcome {
+            Err(_) => Test262BaselineState::Unreported,
+            Ok(_) if observation.executed_compiled() => Test262BaselineState::Osr,
+            Ok(_) => Test262BaselineState::Unavailable,
+        };
+        let trace = Test262VariantTrace {
+            strict: true,
+            baseline,
+            regions: Vec::new(),
+            refusals: Vec::new(),
+            osr_entries: observation.compiled_entries,
+            osr_iterations: observation.compiled_iterations,
+        };
+        Test262TierRun {
+            baseline,
+            osr: Some(observation),
+            variants: vec![trace],
+            outcome,
         }
     }
 
@@ -3089,26 +3081,68 @@ assert.sameValue(eval('1 + 2'), 3);
     }
 
     #[test]
-    fn tier1_reports_module_cases_as_unavailable_but_runs_async()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let fixture = Fixture::new("tier1-unavailable")?;
+    fn tier1_runs_modules_honestly_and_runs_async() -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = Fixture::new("tier1-modules")?;
         let executor = fixture.executor()?;
-        // A module needs module evaluation, which a compiled script region
-        // cannot run: the tier has no cell at all.
+        // A module without a hot loop executes under Tier 1 loop OSR with zero
+        // compiled entries: not_compiled (Unavailable + Ok(Normal)), never a
+        // native pass and never a hidden failure.
         let module = case_with_id(
             "language/module.js",
             "/*---\ndescription: module\nflags: [module]\n---*/\nexport var x = 1;\n",
         )?;
         let run = executor.execute_detailed(Test262Tier::Tier1BaselineJit, &module);
         assert_eq!(run.baseline, Test262BaselineState::Unavailable);
-        assert!(
-            matches!(
-                &run.outcome,
-                Err(error) if error.message.contains("tier1-baseline-jit unavailable")
-            ),
-            "{:?}",
-            run.outcome
+        assert_eq!(run.outcome, Ok(JsCompletion::Normal));
+        assert!(run.osr.is_some());
+        let plain_matrix =
+            run_test262_single_tier_matrix(&[module], &executor, Test262Tier::Tier1BaselineJit);
+        let plain_acc = plain_matrix.tier_summaries[&Test262Tier::Tier1BaselineJit].accounting;
+        assert_eq!(plain_acc.correct, 0);
+        assert_eq!(plain_acc.wrong, 0);
+        assert_eq!(plain_acc.not_compiled, 1);
+        assert_eq!(plain_acc.not_run, 0);
+        assert_eq!(plain_acc.native_entered, 0);
+
+        // A failing uncompiled module is strictly wrong, never not_compiled/not_run.
+        let failing_module = case_with_id(
+            "language/module-fail.js",
+            "/*---\ndescription: failing module\nflags: [module]\n---*/\nexport var x = 1; throw new Test262Error('boom');\n",
+        )?;
+        let fail_matrix = run_test262_single_tier_matrix(
+            &[failing_module],
+            &executor,
+            Test262Tier::Tier1BaselineJit,
         );
+        let fail_acc = fail_matrix.tier_summaries[&Test262Tier::Tier1BaselineJit].accounting;
+        assert_eq!(fail_acc.correct, 0);
+        assert_eq!(fail_acc.wrong, 1);
+        assert_eq!(fail_acc.not_compiled, 0);
+        assert_eq!(fail_acc.not_run, 0);
+
+        // A module with a hot numeric loop compiles and runs via loop OSR on
+        // Tier 1 (and Tier 3 on W^X hosts), earning an honest Osr pass.
+        let loop_module = case_with_id(
+            "language/module-loop.js",
+            "/*---\ndescription: looping module\nflags: [module]\n---*/\n\
+             var sum = 0;\n\
+             for (var i = 0; i < 1000; i = i + 1) { sum = sum + i; }\n\
+             export { sum };\n\
+             if (sum !== 499500) throw new Error('bad sum');\n",
+        )?;
+        let t1_loop = executor.execute_detailed(Test262Tier::Tier1BaselineJit, &loop_module);
+        assert_eq!(t1_loop.outcome, Ok(JsCompletion::Normal));
+        assert_eq!(t1_loop.baseline, Test262BaselineState::Osr, "{t1_loop:?}");
+        assert!(
+            t1_loop
+                .osr
+                .as_ref()
+                .is_some_and(crate::test262::Test262OsrObservation::executed_compiled)
+        );
+        let t2_loop = executor.execute_detailed(Test262Tier::Tier2FastOptimizingJit, &loop_module);
+        assert_eq!(t2_loop.baseline, Test262BaselineState::Unavailable);
+        assert!(t2_loop.outcome.is_err());
+
         // An async case is evaluated like any other script and completes
         // through `$DONE`, so the tier is consulted; `$DONE()` alone leaves no
         // compiled entry, which is a deopt rather than an absent tier.

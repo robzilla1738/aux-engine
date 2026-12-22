@@ -408,21 +408,55 @@ enum TierComparison {
 
 fn compare_cell(cell: &Test262TierCell, reference: Option<&JsCompletion>) -> TierComparison {
     match cell.baseline {
-        Test262BaselineState::Unavailable => TierComparison::Unavailable {
-            reason: match &cell.outcome {
-                Ok(_) => "tier reported unavailable but produced a completion".to_owned(),
-                Err(reason) => reason.clone(),
+        Test262BaselineState::Unavailable => match &cell.outcome {
+            Err(reason) => TierComparison::Unavailable {
+                reason: reason.clone(),
+            },
+            // A completion returned by an uncompiled tier must still be checked
+            // against Tier 0 so a wrong result is never masked as `unavailable`.
+            Ok(actual) => match reference {
+                None => TierComparison::Unverified {
+                    actual: actual.clone(),
+                },
+                Some(expected) if CompletionClass::of(expected) != CompletionClass::of(actual) => {
+                    TierComparison::Diverged {
+                        expected: expected.clone(),
+                        actual: actual.clone(),
+                    }
+                }
+                Some(_) => TierComparison::Unavailable {
+                    reason: "tier reported unavailable but produced a matching completion"
+                        .to_owned(),
+                },
             },
         },
-        Test262BaselineState::Deoptimized => {
-            if reference.is_some() {
-                // The deopt re-enters the Tier 0 interpreter; its result *is* the
-                // reference, so the tier cannot diverge on this case.
-                TierComparison::DeoptFallback
-            } else {
-                TierComparison::DeoptWithoutReference
+        Test262BaselineState::Deoptimized => match &cell.outcome {
+            Err(_) => {
+                if reference.is_some() {
+                    TierComparison::DeoptFallback
+                } else {
+                    TierComparison::DeoptWithoutReference
+                }
             }
-        }
+            // Never assume a deoptimized cell matched Tier 0 when it supplied an
+            // explicit completion: a wrong result is always `Diverged`.
+            Ok(actual) => match reference {
+                None => TierComparison::Unverified {
+                    actual: actual.clone(),
+                },
+                Some(expected) if CompletionClass::of(expected) != CompletionClass::of(actual) => {
+                    TierComparison::Diverged {
+                        expected: expected.clone(),
+                        actual: actual.clone(),
+                    }
+                }
+                Some(expected) if expected != actual => TierComparison::DiagnosticDrift {
+                    expected: expected.clone(),
+                    actual: actual.clone(),
+                },
+                Some(_) => TierComparison::DeoptFallback,
+            },
+        },
         Test262BaselineState::Unreported
         | Test262BaselineState::Emitted
         | Test262BaselineState::Osr => match &cell.outcome {
@@ -479,6 +513,14 @@ struct TierDiffSummary {
     unavailable: u64,
     unverified: u64,
     tier_errors: u64,
+    correct: u64,
+    wrong: u64,
+    not_compiled: u64,
+    not_run: u64,
+    native_entered: u64,
+    native_correct: u64,
+    native_wrong: u64,
+    native_not_run: u64,
 }
 
 impl TierDiffSummary {
@@ -503,7 +545,12 @@ impl TierDiffSummary {
             + self.tier_errors
     }
 
-    fn record(&mut self, comparison: &TierComparison) {
+    fn record_cell(
+        &mut self,
+        comparison: &TierComparison,
+        tier: Test262Tier,
+        cell: &Test262TierCell,
+    ) {
         self.total += 1;
         match comparison {
             TierComparison::Agreed => self.agreed += 1,
@@ -514,6 +561,54 @@ impl TierDiffSummary {
             TierComparison::Unavailable { .. } => self.unavailable += 1,
             TierComparison::Unverified { .. } => self.unverified += 1,
             TierComparison::TierError { .. } => self.tier_errors += 1,
+        }
+        let native_entered = match tier {
+            Test262Tier::Tier0Interpreter => false,
+            Test262Tier::Tier1BaselineJit | Test262Tier::Tier3PeakOptimizingCompiler => {
+                match cell.baseline {
+                    Test262BaselineState::Emitted => true,
+                    Test262BaselineState::Osr => cell
+                        .osr
+                        .as_ref()
+                        .is_some_and(ae_testing::test262::Test262OsrObservation::executed_compiled),
+                    Test262BaselineState::Unreported
+                    | Test262BaselineState::Deoptimized
+                    | Test262BaselineState::Unavailable => false,
+                }
+            }
+            Test262Tier::Tier2FastOptimizingJit => cell.baseline == Test262BaselineState::Emitted,
+        };
+        if native_entered {
+            self.native_entered += 1;
+        }
+        match comparison {
+            TierComparison::Agreed | TierComparison::DiagnosticDrift { .. } => {
+                self.correct += 1;
+                if native_entered {
+                    self.native_correct += 1;
+                }
+            }
+            TierComparison::Diverged { .. } => {
+                self.wrong += 1;
+                if native_entered {
+                    self.native_wrong += 1;
+                }
+            }
+            TierComparison::DeoptFallback | TierComparison::Unavailable { .. }
+                if cell.outcome.is_ok() =>
+            {
+                self.not_compiled += 1;
+            }
+            TierComparison::DeoptFallback
+            | TierComparison::DeoptWithoutReference
+            | TierComparison::Unavailable { .. }
+            | TierComparison::Unverified { .. }
+            | TierComparison::TierError { .. } => {
+                self.not_run += 1;
+                if native_entered {
+                    self.native_not_run += 1;
+                }
+            }
         }
     }
 }
@@ -554,17 +649,23 @@ impl JitDiffReport {
                     continue;
                 }
                 let comparison = compare_cell(cell, reference);
-                report.record(&case.test_id, *tier, comparison);
+                report.record(&case.test_id, *tier, cell, comparison);
             }
         }
         report
     }
 
-    fn record(&mut self, test_id: &str, tier: Test262Tier, comparison: TierComparison) {
+    fn record(
+        &mut self,
+        test_id: &str,
+        tier: Test262Tier,
+        cell: &Test262TierCell,
+        comparison: TierComparison,
+    ) {
         self.tier_summaries
             .entry(tier)
             .or_default()
-            .record(&comparison);
+            .record_cell(&comparison, tier, cell);
         if let TierComparison::Unavailable { reason } = &comparison {
             let sample = truncate_detail(reason);
             let samples = self.unavailable_samples.entry(tier).or_default();
@@ -780,6 +881,25 @@ fn tiers_json(report: &JitDiffReport) -> JsonValue {
             })
             .unwrap_or_default();
         row.insert("unavailable_samples".to_owned(), JsonValue::Array(samples));
+        let mut accounting = BTreeMap::new();
+        accounting.insert("correct".to_owned(), json_u64(summary.correct));
+        accounting.insert("wrong".to_owned(), json_u64(summary.wrong));
+        accounting.insert("not_compiled".to_owned(), json_u64(summary.not_compiled));
+        accounting.insert("not_run".to_owned(), json_u64(summary.not_run));
+        accounting.insert(
+            "native_entered".to_owned(),
+            json_u64(summary.native_entered),
+        );
+        accounting.insert(
+            "native_correct".to_owned(),
+            json_u64(summary.native_correct),
+        );
+        accounting.insert("native_wrong".to_owned(), json_u64(summary.native_wrong));
+        accounting.insert(
+            "native_not_run".to_owned(),
+            json_u64(summary.native_not_run),
+        );
+        row.insert("accounting".to_owned(), JsonValue::Object(accounting));
         tiers.insert(tier.report_label().to_owned(), JsonValue::Object(row));
     }
     JsonValue::Object(tiers)
@@ -1462,6 +1582,51 @@ mod tests {
             source: source.to_owned(),
             metadata: parse_test262_frontmatter(source)?,
         })
+    }
+
+    #[test]
+    fn wrong_completion_cannot_hide_behind_deopt_or_unavailable() {
+        let report = JitDiffReport::build(&matrix(vec![row(
+            "language/wrong-uncompiled.js",
+            vec![
+                (TIER0, cell(Ok(normal()), Test262BaselineState::Unreported)),
+                (
+                    TIER1,
+                    cell(
+                        Ok(thrown("TypeError", "wrong deopt")),
+                        Test262BaselineState::Deoptimized,
+                    ),
+                ),
+                (
+                    TIER2,
+                    cell(
+                        Ok(thrown("TypeError", "wrong unavailable")),
+                        Test262BaselineState::Unavailable,
+                    ),
+                ),
+                (
+                    TIER3,
+                    cell(
+                        Ok(thrown("TypeError", "wrong native")),
+                        Test262BaselineState::Emitted,
+                    ),
+                ),
+            ],
+        )]));
+        assert!(!report.is_clean());
+        assert_eq!(report.divergences.len(), 3);
+        for tier in [TIER1, TIER2, TIER3] {
+            let summary = report.tier_summaries[&tier];
+            assert_eq!(summary.diverged, 1, "{tier:?}");
+            assert_eq!(summary.wrong, 1, "{tier:?}");
+            assert_eq!(summary.correct, 0, "{tier:?}");
+            assert_eq!(summary.not_compiled, 0, "{tier:?}");
+            assert_eq!(summary.not_run, 0, "{tier:?}");
+        }
+        assert_eq!(report.tier_summaries[&TIER1].native_entered, 0);
+        assert_eq!(report.tier_summaries[&TIER2].native_entered, 0);
+        assert_eq!(report.tier_summaries[&TIER3].native_entered, 1);
+        assert_eq!(report.tier_summaries[&TIER3].native_wrong, 1);
     }
 
     #[test]

@@ -4,7 +4,7 @@
 //! Every strong edge is a [`GcField`]. The NaN-box bits stored beside an edge are a cache;
 //! after a moving collection the VM rebuilds them from the field.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use ae_gc::cage::CompressedPtr;
 use ae_gc::snapshot::{SnapshotCodec, SnapshotEdgeBuilder};
@@ -430,6 +430,15 @@ pub(crate) struct Element {
     pub configurable: bool,
 }
 
+impl Element {
+    /// True when this slot is a plain writable, enumerable, configurable data element.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_plain_data(&self) -> bool {
+        self.writable && self.enumerable && self.configurable
+    }
+}
+
 impl Default for Element {
     fn default() -> Self {
         Self {
@@ -522,20 +531,21 @@ pub(crate) struct BindingIndex {
 /// Larger jumps land in `sparse` so sparse arrays (`a[1e9] = 1`) use O(1) memory.
 const DENSE_GAP_LIMIT: usize = 64;
 /// Upper bound on dense element storage length before spilling to `sparse`.
-const DENSE_MAX_LEN: usize = 1_048_576;
+pub(crate) const DENSE_MAX_LEN: usize = 1_048_576;
 
 /// Indexed element table boxed off [`JsCell`] so non-array cells keep their
 /// nursery footprint compact.
 ///
 /// Spec: ECMA-262 §10.4.2 (Array exotic objects). Contiguous dense indices
-/// `0..dense.len()` live in a flat `Vec<Option<Element>>` for O(1) lookup and
-/// cache-local GC scanning, while sparse indices `>= dense.len()` live in a
-/// sorted `BTreeMap<u32, Element>`. Invariant: every key in `sparse` is
-/// strictly `>= dense.len() as u32`.
+/// `0..dense.len()` live in a `VecDeque<Option<Element>>` for O(1) lookup,
+/// O(1) amortized `shift`/`unshift`, and cache-local GC scanning, while sparse
+/// indices `>= dense.len()` live in a sorted `BTreeMap<u32, Element>`.
+/// Invariant: every key in `sparse` is strictly `>= dense.len() as u32`.
 #[derive(Debug, Default)]
 pub(crate) struct ElementTable {
-    dense: Vec<Option<Element>>,
+    dense: VecDeque<Option<Element>>,
     sparse: BTreeMap<u32, Element>,
+    dense_special: bool,
 }
 
 impl ElementTable {
@@ -572,15 +582,107 @@ impl ElementTable {
     pub(crate) fn insert(&mut self, index: u32, element: Element) {
         let idx = index as usize;
         if idx < self.dense.len() {
+            if !element.is_plain_data() {
+                self.dense_special = true;
+            }
             self.dense[idx] = Some(element);
             return;
         }
         if idx < DENSE_MAX_LEN && idx <= self.dense.len().saturating_add(DENSE_GAP_LIMIT) {
+            if !element.is_plain_data() {
+                self.dense_special = true;
+            }
             self.grow_dense_to(idx + 1);
             self.dense[idx] = Some(element);
             return;
         }
         self.sparse.insert(index, element);
+    }
+
+    /// Marks dense storage as potentially containing non-default element attributes.
+    #[inline]
+    pub(crate) fn mark_dense_special(&mut self) {
+        self.dense_special = true;
+    }
+
+    /// True when all elements live in `dense` with default data attributes and `dense.len() <= len`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_dense_plain(&self, len: usize) -> bool {
+        self.sparse.is_empty() && !self.dense_special && self.dense.len() <= len
+    }
+
+    /// Number of slots currently tracked in dense storage (including leading/interior holes).
+    #[inline]
+    #[must_use]
+    pub(crate) fn dense_len(&self) -> usize {
+        self.dense.len()
+    }
+
+    /// Borrow the dense slot at `index`, if present.
+    #[inline]
+    #[must_use]
+    pub(crate) fn dense_get(&self, index: usize) -> Option<&Element> {
+        self.dense.get(index).and_then(Option::as_ref)
+    }
+
+    /// Removes index 0 from plain dense storage in O(1) amortized time.
+    pub(crate) fn pop_front_dense(&mut self) -> Option<Element> {
+        let removed = self.dense.pop_front().flatten();
+        while matches!(self.dense.back(), Some(None)) {
+            self.dense.pop_back();
+        }
+        if self.dense.is_empty() {
+            self.dense_special = false;
+        }
+        removed
+    }
+
+    /// Prepends plain data elements (given in reverse order so the first yielded lands at index 0).
+    pub(crate) fn push_front_dense_rev(&mut self, values: impl Iterator<Item = Element>) {
+        for element in values {
+            if !element.is_plain_data() {
+                self.dense_special = true;
+            }
+            self.dense.push_front(Some(element));
+        }
+    }
+
+    /// Replaces `start..end` inside plain dense storage with `insert`, trimming trailing holes.
+    pub(crate) fn splice_dense(
+        &mut self,
+        start: usize,
+        delete_end: usize,
+        insert: impl IntoIterator<Item = Option<Element>>,
+    ) {
+        let s = start.min(self.dense.len());
+        let e = delete_end.min(self.dense.len()).max(s);
+        if s == 0 && e == 1 && start == 0 {
+            let mut iter = insert.into_iter();
+            let Some(first) = iter.next() else {
+                let _ = self.pop_front_dense();
+                return;
+            };
+            let rest: Vec<_> = self.dense.drain(1..).collect();
+            self.dense.clear();
+            self.dense.push_back(first);
+            self.dense.extend(iter);
+            self.dense.extend(rest);
+        } else {
+            let tail: Vec<_> = self.dense.drain(e..).collect();
+            self.dense.truncate(s);
+            if start > self.dense.len() {
+                self.dense.resize_with(start, || None);
+            }
+            self.dense.extend(insert);
+            self.dense.extend(tail);
+        }
+        while matches!(self.dense.back(), Some(None)) {
+            self.dense.pop_back();
+        }
+        if self.dense.is_empty() {
+            self.dense_special = false;
+        }
     }
 
     /// Remove any element at `index`.
@@ -589,8 +691,11 @@ impl ElementTable {
         let idx = index as usize;
         if idx < self.dense.len() {
             let removed = self.dense[idx].take();
-            while matches!(self.dense.last(), Some(None)) {
-                self.dense.pop();
+            while matches!(self.dense.back(), Some(None)) {
+                self.dense.pop_back();
+            }
+            if self.dense.is_empty() {
+                self.dense_special = false;
             }
             return removed;
         }
@@ -719,6 +824,9 @@ impl ElementTable {
             .collect();
         for index in to_move {
             if let Some(element) = self.sparse.remove(&index) {
+                if !element.is_plain_data() {
+                    self.dense_special = true;
+                }
                 self.dense[index as usize] = Some(element);
             }
         }

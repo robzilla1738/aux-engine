@@ -1031,7 +1031,11 @@ impl<'gc> Interp<'gc> {
                     self.scope
                         .mutate_cell(cell, |object, token| {
                             object.retain_props(|prop| !prop_matches(&prop.key, key));
-                            let element = object.elements_map_mut().get_or_insert_default(*index);
+                            let elements = object.elements_map_mut();
+                            if !(writable && enumerable && configurable) {
+                                elements.mark_dense_special();
+                            }
+                            let element = elements.get_or_insert_default(*index);
                             write_slot(token, &mut element.slot, value);
                             element.writable = writable;
                             element.enumerable = enumerable;
@@ -1045,8 +1049,11 @@ impl<'gc> Interp<'gc> {
                             cell,
                             |object| element_edge(object, *index),
                             |object, token| {
-                                let element =
-                                    object.elements_map_mut().get_or_insert_default(*index);
+                                let elements = object.elements_map_mut();
+                                if !(writable && enumerable && configurable) {
+                                    elements.mark_dense_special();
+                                }
+                                let element = elements.get_or_insert_default(*index);
                                 write_slot(token, &mut element.slot, value);
                                 element.writable = writable;
                                 element.enumerable = enumerable;

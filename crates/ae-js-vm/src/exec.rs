@@ -160,6 +160,109 @@ struct PageModuleState {
     waiters: Vec<SavedImportWaiter>,
 }
 
+/// Lazy legacy `RegExp` static properties (`$1`-`$9`, `input`, `lastMatch`,
+/// `lastParen`, `leftContext`, `rightContext`; ECMA-262 §B.2.4).
+///
+/// Stores a GC root to the most recent matched string and its capture spans so
+/// hot `exec()`/`test()` loops never copy the subject string. Slots are
+/// materialized on demand when read or when taking a [`RealmSnapshot`].
+#[derive(Debug)]
+pub(crate) struct PendingRegexpMatch {
+    pub(crate) input: ae_gc::Root<JsCell>,
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) groups: Vec<Option<(usize, usize)>>,
+}
+
+/// Realm-scoped backing store for legacy `RegExp` statics.
+#[derive(Debug)]
+pub(crate) struct RegexpStatics {
+    pub(crate) slots: [String; 14],
+    pub(crate) pending: Option<PendingRegexpMatch>,
+    pub(crate) overridden: u16,
+}
+
+impl Default for RegexpStatics {
+    fn default() -> Self {
+        Self {
+            slots: std::array::from_fn(|_| String::new()),
+            pending: None,
+            overridden: 0,
+        }
+    }
+}
+
+impl RegexpStatics {
+    pub(crate) fn from_slots(slots: [String; 14]) -> Self {
+        Self {
+            slots,
+            pending: None,
+            overridden: 0,
+        }
+    }
+
+    pub(crate) fn materialized(&self, heap: &GcHeap) -> [String; 14] {
+        let mut out = self.slots.clone();
+        if let Some(pending) = &self.pending
+            && let Some(ptr) = pending.input.compressed()
+            && let Ok(cell) = heap.read_cell::<JsCell>(ptr)
+        {
+            let encoded;
+            let units: &[u16] = if !cell.code_units_slice().is_empty() || cell.text.is_empty() {
+                cell.code_units_slice()
+            } else {
+                encoded = cell.text.encode_utf16().collect::<Vec<u16>>();
+                &encoded
+            };
+            for (slot, dst) in out.iter_mut().enumerate() {
+                if self.overridden & (1u16 << slot) == 0 {
+                    *dst = regexp_static_slot_from_units(
+                        units,
+                        pending.start,
+                        pending.end,
+                        &pending.groups,
+                        slot,
+                    );
+                }
+            }
+        }
+        out
+    }
+}
+
+pub(crate) fn regexp_static_slot_from_units(
+    units: &[u16],
+    start: usize,
+    end: usize,
+    groups: &[Option<(usize, usize)>],
+    slot: usize,
+) -> String {
+    let slice = |from: usize, to: usize| {
+        let lo = from.min(units.len());
+        let hi = to.clamp(lo, units.len());
+        String::from_utf16_lossy(&units[lo..hi])
+    };
+    match slot {
+        0..=8 => groups
+            .get(slot + 1)
+            .copied()
+            .flatten()
+            .map(|(s, e)| slice(s, e))
+            .unwrap_or_default(),
+        9 => String::from_utf16_lossy(units),
+        10 => slice(start, end),
+        11 => groups
+            .iter()
+            .skip(1)
+            .rev()
+            .find_map(|span| (*span).filter(|(s, e)| s < e).map(|(s, e)| slice(s, e)))
+            .unwrap_or_default(),
+        12 => slice(0, start),
+        13 => slice(end, units.len()),
+        _ => String::new(),
+    }
+}
+
 /// One JavaScript realm. Objects live in `heap`; symbols and bytecode live beside it.
 pub struct Realm {
     heap: GcHeap,
@@ -168,7 +271,7 @@ pub struct Realm {
     symbols: Vec<Option<String>>,
     symbol_registry: Vec<(String, u32)>,
     bigints: Vec<BigInt>,
-    regexp_statics: [String; 14],
+    regexp_statics: RegexpStatics,
     prng: u64,
     dispatch: Vec<u8>,
     dispatch_offsets: Vec<u32>,
@@ -493,7 +596,7 @@ impl Realm {
             ],
             symbol_registry: Vec::new(),
             bigints: Vec::new(),
-            regexp_statics: std::array::from_fn(|_| String::new()),
+            regexp_statics: RegexpStatics::default(),
             prng: 0xA5A5_5A5A_0123_4567,
             dispatch: image.code,
             dispatch_offsets: image.handler_offsets,
@@ -1560,7 +1663,7 @@ impl Realm {
             push_bytes(&mut bytes, key.as_bytes())?;
             push_u32(&mut bytes, *id);
         }
-        for text in &self.regexp_statics {
+        for text in &self.regexp_statics.materialized(&self.heap) {
             push_bytes(&mut bytes, text.as_bytes())?;
         }
         push_bytes(&mut bytes, &self.dispatch)?;
@@ -1628,11 +1731,12 @@ impl Realm {
             let key = String::from_utf8(key_bytes).map_err(|err| VmError::Host(err.to_string()))?;
             symbol_registry.push((key, cur.u32()?));
         }
-        let mut regexp_statics: [String; 14] = std::array::from_fn(|_| String::new());
-        for slot in &mut regexp_statics {
+        let mut regexp_slots: [String; 14] = std::array::from_fn(|_| String::new());
+        for slot in &mut regexp_slots {
             let bytes = cur.bytes_owned()?;
             *slot = String::from_utf8(bytes).map_err(|err| VmError::Host(err.to_string()))?;
         }
+        let regexp_statics = RegexpStatics::from_slots(regexp_slots);
         let dispatch = cur.bytes_owned()?;
         let offset_len = cur.u32()?;
         let mut dispatch_offsets = Vec::new();
@@ -2556,7 +2660,7 @@ pub(crate) struct Interp<'gc> {
     symbols: Vec<Option<String>>,
     symbol_registry: Vec<(String, u32)>,
     bigints: Vec<BigInt>,
-    regexp_statics: [String; 14],
+    regexp_statics: RegexpStatics,
     /// Compiled patterns reused by `exec`/`test` (ECMA-262 §22.2.7.2).
     regex_cache: crate::regex_cache::RegexCache,
     prng: u64,
@@ -2813,7 +2917,7 @@ pub(crate) use animation_frame::install as install_animation_frames;
 pub use console::{ConsoleHost, ConsoleLevel, ConsoleRecord};
 pub(crate) use dom::DomConstructor;
 pub use dom_event::HostMouseEvent;
-pub(crate) use exec_run::fail_gc;
+pub(crate) use exec_run::{fail_gc, write_slot};
 pub use fetch_api::{FetchHost, HostFetchRequest, HostFetchResponse};
 pub(crate) use promise::CombinatorKind;
 pub use timers::TimerOutcome;

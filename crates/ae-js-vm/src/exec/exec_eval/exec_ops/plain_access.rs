@@ -127,7 +127,7 @@ fn plain_own(object: &JsCell, key: &PKey) -> PlainOwn {
 
 impl<'gc> Interp<'gc> {
     /// The value in `slot` of an object obtained from the current scope.
-    fn read_slot(&self, slot: &Slot) -> Result<Val<'gc>, Fail<'gc>> {
+    pub(crate) fn read_slot(&self, slot: &Slot) -> Result<Val<'gc>, Fail<'gc>> {
         let target = self.scope.resolve_field(&slot.edge).map_err(fail_gc)?;
         Ok(target.map_or_else(|| Val::bits(slot.imm), Val::from_cell))
     }

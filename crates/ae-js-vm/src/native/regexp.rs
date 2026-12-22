@@ -63,9 +63,12 @@ pub(super) fn regexp_test<'gc>(
     this: Val<'gc>,
     text: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
-    let units = vm.string_units(text)?;
-    let found = vm.regexp_exec_abstract(this, &units)?;
-    Ok(Val::bool(!vm.is_null(found)))
+    vm.with_native_roots(|vm| {
+        let this_root = vm.root_native(this);
+        let text_val = vm.coerce_primitive_string(text)?;
+        let found = vm.regexp_exec_abstract_val(this_root.get(vm), text_val)?;
+        Ok(Val::bool(!vm.is_null(found)))
+    })
 }
 
 pub(super) fn regexp_exec_builtin<'gc>(
@@ -73,12 +76,16 @@ pub(super) fn regexp_exec_builtin<'gc>(
     this: Val<'gc>,
     text: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
-    let units = vm.string_units(text)?;
-    let has_indices = vm.regexp_flags(this)?.contains('d');
-    match vm.regexp_test(this, &units)? {
-        None => Ok(Val::null()),
-        Some(found) => vm.regexp_result_flagged(&units, &found, has_indices),
-    }
+    vm.with_native_roots(|vm| {
+        let this_root = vm.root_native(this);
+        let text_val = vm.coerce_primitive_string(text)?;
+        let text_root = vm.root_native(text_val);
+        let has_indices = vm.regexp_flags(this_root.get(vm))?.contains('d');
+        match vm.regexp_test_val(this_root.get(vm), text_root.get(vm))? {
+            None => Ok(Val::null()),
+            Some(found) => vm.regexp_result_flagged_val(text_root.get(vm), &found, has_indices),
+        }
+    })
 }
 
 pub(super) fn regexp_to_string<'gc>(

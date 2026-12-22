@@ -1,4 +1,6 @@
+use super::super::SHORT_TEXT_UNITS;
 use super::*;
+use crate::exec::{PendingRegexpMatch, regexp_static_slot_from_units};
 
 /// The four Unicode normalization forms of UAX #15.
 #[derive(Clone, Copy, Debug)]
@@ -353,6 +355,129 @@ impl<'gc> Interp<'gc> {
     ///
     /// The subject arrives as exact UTF-16 code units: a String value may hold
     /// an unpaired surrogate, which no `&str` can represent (ECMA-262 §6.1.4).
+    /// Ensures a primitive string's UTF-16 code units are cached when longer
+    /// than `SHORT_TEXT_UNITS` or non-ASCII, so repeated regex calls borrow the
+    /// cached buffer instead of re-encoding or copying the whole input.
+    pub(crate) fn ensure_regexp_string_units(
+        &mut self,
+        val: Val<'gc>,
+    ) -> Result<Option<Gc<'gc, JsCell>>, Fail<'gc>> {
+        let Some(cell) = val.cell else {
+            return Ok(None);
+        };
+        if self.kind(cell)? != KIND_STRING {
+            return Ok(None);
+        }
+        let needs_cache = {
+            let object = self.scope.get(cell).map_err(fail_gc)?;
+            object.code_units_slice().is_empty()
+                && !object.text.is_empty()
+                && (!object.text.is_ascii() || object.text.len() > SHORT_TEXT_UNITS)
+        };
+        if needs_cache {
+            let encoded: Vec<u16> = self
+                .scope
+                .get(cell)
+                .map_err(fail_gc)?
+                .text
+                .encode_utf16()
+                .collect();
+            self.scope
+                .mutate_cell_payload(cell, |object| object.extra_mut().code_units = encoded)
+                .map_err(fail_gc)?;
+        }
+        Ok(Some(cell))
+    }
+
+    /// Coerces `val` to a primitive string `Val<'gc>` without allocating when
+    /// it is already a `KIND_STRING`.
+    pub(crate) fn coerce_primitive_string(&mut self, val: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        if self.is_primitive_string(val)? {
+            return Ok(val);
+        }
+        let owned = self.to_string(val)?;
+        self.new_string_owned(owned)
+    }
+
+    /// Zero-copy `RegExpBuiltinExec` matching against a primitive string cell.
+    /// Records lazy match metadata (zero input copy) for Annex B statics.
+    pub(crate) fn regexp_test_val(
+        &mut self,
+        re: Val<'gc>,
+        text_val: Val<'gc>,
+    ) -> Result<Option<ReMatch>, Fail<'gc>> {
+        self.with_native_roots(|vm| {
+            let re_root = vm.root_native(re);
+            let text_root = vm.root_native(text_val);
+            let compiled = vm.compiled_regexp(re_root.get(vm))?;
+            let flag = compiled.flags();
+            let last_index_val = vm.get_str(re_root.get(vm), "lastIndex")?;
+            let mut last_index = vm.to_length(last_index_val)?;
+            let advancing = flag.global || flag.sticky;
+            if !advancing {
+                last_index = 0.0;
+            }
+            let Some(text_cell) = vm.ensure_regexp_string_units(text_root.get(vm))? else {
+                let units = vm.string_units(text_root.get(vm))?;
+                return vm.regexp_test(re_root.get(vm), &units);
+            };
+            let found = {
+                let object = vm.scope.get(text_cell).map_err(fail_gc)?;
+                let mut widened = [0_u16; SHORT_TEXT_UNITS];
+                let units: &[u16] =
+                    if !object.code_units_slice().is_empty() || object.text.is_empty() {
+                        object.code_units_slice()
+                    } else {
+                        let slice = &mut widened[..object.text.len()];
+                        for (unit, byte) in slice.iter_mut().zip(object.text.bytes()) {
+                            *unit = u16::from(byte);
+                        }
+                        slice
+                    };
+                if last_index > units.len() as f64 {
+                    None
+                } else {
+                    let from = last_index as usize;
+                    Some(
+                        compiled
+                            .exec_units(units, from, false)
+                            .map_err(|err| vm.match_error(&err))?,
+                    )
+                }
+            };
+            let Some(found) = found else {
+                if advancing {
+                    vm.set_str(re_root.get(vm), "lastIndex", Val::number(0.0), true)?;
+                }
+                return Ok(None);
+            };
+            match found {
+                Some(item) => {
+                    let matched = to_rematch(&item, &compiled);
+                    if advancing {
+                        let end = u32::try_from(item.end).unwrap_or(u32::MAX);
+                        vm.set_str(
+                            re_root.get(vm),
+                            "lastIndex",
+                            Val::number(f64::from(end)),
+                            true,
+                        )?;
+                    }
+                    if let Some(cell) = text_root.get(vm).cell() {
+                        vm.note_match_lazy(cell, item.start, item.end, &item.group_spans)?;
+                    }
+                    Ok(Some(matched))
+                }
+                None => {
+                    if advancing {
+                        vm.set_str(re_root.get(vm), "lastIndex", Val::number(0.0), true)?;
+                    }
+                    Ok(None)
+                }
+            }
+        })
+    }
+
     pub(crate) fn regexp_test(
         &mut self,
         re: Val<'gc>,
@@ -591,6 +716,39 @@ impl<'gc> Interp<'gc> {
     /// `text` is the subject in exact UTF-16 code units; the custom-`exec`
     /// argument is rebuilt from them so an unpaired surrogate survives the
     /// call (ECMA-262 §6.1.4).
+    /// Zero-copy `RegExpExec` abstract operation taking an already-coerced
+    /// primitive string `Val<'gc>`.
+    pub(crate) fn regexp_exec_abstract_val(
+        &mut self,
+        rx: Val<'gc>,
+        text_val: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        self.with_native_roots(|vm| {
+            let rx_root = vm.root_native(rx);
+            let text_root = vm.root_native(text_val);
+            let exec = vm.get_str(rx_root.get(vm), "exec")?;
+            if vm.is_callable(exec)? {
+                let result =
+                    vm.call_value(exec, rx_root.get(vm), &[text_root.get(vm)], CallMode::Call)?;
+                if !vm.is_object(result)? && !vm.is_null(result) {
+                    return Err(vm.type_error("RegExp exec must return an object or null"));
+                }
+                return Ok(result);
+            }
+            let Some(cell) = rx_root.get(vm).cell else {
+                return Err(vm.type_error("RegExpExec requires a RegExp receiver"));
+            };
+            if vm.kind(cell)? != KIND_REGEXP {
+                return Err(vm.type_error("RegExpExec requires a RegExp receiver"));
+            }
+            let has_indices = vm.regexp_parts(rx_root.get(vm))?.1.contains('d');
+            match vm.regexp_test_val(rx_root.get(vm), text_root.get(vm))? {
+                None => Ok(Val::null()),
+                Some(found) => vm.regexp_result_flagged_val(text_root.get(vm), &found, has_indices),
+            }
+        })
+    }
+
     pub(crate) fn regexp_exec_abstract(
         &mut self,
         rx: Val<'gc>,
@@ -1409,92 +1567,144 @@ impl<'gc> Interp<'gc> {
         found: &ReMatch,
         has_indices: bool,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let array = self.new_array()?;
+        let input = self.new_string_units(units)?;
         let from = found.start.min(units.len());
         let to = found.end.clamp(from, units.len());
-        let full = self.new_string_units(&units[from..to])?;
-        self.create_data_index(array, 0, full)?;
-        for (offset, group) in found.groups.iter().enumerate() {
-            let value = match group {
-                Some(text) => self.new_string_units(text)?,
-                None => Val::undef(),
-            };
-            let index = u32::try_from(offset.saturating_add(1)).unwrap_or(u32::MAX);
-            self.create_data_index(array, index, value)?;
-        }
-        let start = u32::try_from(found.start).unwrap_or(u32::MAX);
-        self.create_data_str(array, "index", Val::number(f64::from(start)))?;
-        let input = self.new_string_units(units)?;
-        self.create_data_str(array, "input", input)?;
-        // ECMA-262 §22.2.7.1 step 33-35: the `groups` property is always a
-        // data property of the result — undefined for nameless patterns, else
-        // a null-prototype object mapping each capture name to its matched
-        // text or undefined.
-        let groups_val = if found.names.is_empty() {
-            Val::undef()
-        } else {
-            let groups_obj = self.new_object()?;
-            self.set_prototype(groups_obj, Val::null(), true)?;
-            for name in named_group_order(&found.names) {
-                let value = match resolved_named_capture(&found.names, name, |index| {
-                    capture_text(&found.groups, index).is_some()
-                })
-                .and_then(|index| capture_text(&found.groups, index))
-                {
-                    Some(units) => self.new_string_units(units)?,
+        let full_slice = units[from..to].to_vec();
+        self.build_regexp_result(input, &full_slice, found, has_indices)
+    }
+
+    /// Zero-copy match result builder that attaches `input_val` directly as
+    /// `result.input` and slices only the matched substring.
+    pub(crate) fn regexp_result_flagged_val(
+        &mut self,
+        input_val: Val<'gc>,
+        found: &ReMatch,
+        has_indices: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let full_slice = self.with_string_units(input_val, |units| {
+            let from = found.start.min(units.len());
+            let to = found.end.clamp(from, units.len());
+            units[from..to].to_vec()
+        })?;
+        self.build_regexp_result(input_val, &full_slice, found, has_indices)
+    }
+
+    fn build_regexp_result(
+        &mut self,
+        input_val: Val<'gc>,
+        full_slice: &[u16],
+        found: &ReMatch,
+        has_indices: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        self.with_native_roots(|vm| {
+            let input_root = vm.root_native(input_val);
+            let array = vm.new_array()?;
+            let array_root = vm.root_native(array);
+            let full = vm.new_string_units(full_slice)?;
+            vm.create_data_index(array_root.get(vm), 0, full)?;
+            for (offset, group) in found.groups.iter().enumerate() {
+                let value = match group {
+                    Some(text) => vm.new_string_units(text)?,
                     None => Val::undef(),
                 };
-                self.create_data_str(groups_obj, name, value)?;
+                let index = u32::try_from(offset.saturating_add(1)).unwrap_or(u32::MAX);
+                vm.create_data_index(array_root.get(vm), index, value)?;
             }
-            groups_obj
-        };
-        self.create_data_str(array, "groups", groups_val)?;
-        if has_indices {
-            let indices = self.new_array()?;
-            for (offset, span) in found.spans.iter().enumerate() {
-                let slot = match span {
-                    Some((start, end)) => {
-                        let pair = self.new_array()?;
-                        let s32 = u32::try_from(*start).unwrap_or(u32::MAX);
-                        let e32 = u32::try_from(*end).unwrap_or(u32::MAX);
-                        self.create_data_index(pair, 0, Val::number(f64::from(s32)))?;
-                        self.create_data_index(pair, 1, Val::number(f64::from(e32)))?;
-                        pair
-                    }
-                    None => Val::undef(),
-                };
-                let index = u32::try_from(offset).unwrap_or(u32::MAX);
-                self.create_data_index(indices, index, slot)?;
-            }
-            let index_groups = if found.names.is_empty() {
+            let start = u32::try_from(found.start).unwrap_or(u32::MAX);
+            vm.create_data_str(array_root.get(vm), "index", Val::number(f64::from(start)))?;
+            vm.create_data_str(array_root.get(vm), "input", input_root.get(vm))?;
+            // ECMA-262 §22.2.7.1 step 33-35: the `groups` property is always a
+            // data property of the result — undefined for nameless patterns, else
+            // a null-prototype object mapping each capture name to its matched
+            // text or undefined.
+            let groups_val = if found.names.is_empty() {
                 Val::undef()
             } else {
-                let groups_obj = self.new_object()?;
-                self.set_prototype(groups_obj, Val::null(), true)?;
+                let groups_obj = vm.new_object()?;
+                let groups_root = vm.root_native(groups_obj);
+                vm.set_prototype(groups_root.get(vm), Val::null(), true)?;
                 for name in named_group_order(&found.names) {
                     let value = match resolved_named_capture(&found.names, name, |index| {
-                        capture_span(&found.spans, index).is_some()
+                        capture_text(&found.groups, index).is_some()
                     })
-                    .and_then(|index| capture_span(&found.spans, index))
+                    .and_then(|index| capture_text(&found.groups, index))
                     {
+                        Some(units) => vm.new_string_units(units)?,
+                        None => Val::undef(),
+                    };
+                    vm.create_data_str(groups_root.get(vm), name, value)?;
+                }
+                groups_root.get(vm)
+            };
+            vm.create_data_str(array_root.get(vm), "groups", groups_val)?;
+            if has_indices {
+                let indices = vm.new_array()?;
+                let indices_root = vm.root_native(indices);
+                for (offset, span) in found.spans.iter().enumerate() {
+                    let slot = match span {
                         Some((start, end)) => {
-                            let pair = self.new_array()?;
-                            let s32 = u32::try_from(start).unwrap_or(u32::MAX);
-                            let e32 = u32::try_from(end).unwrap_or(u32::MAX);
-                            self.create_data_index(pair, 0, Val::number(f64::from(s32)))?;
-                            self.create_data_index(pair, 1, Val::number(f64::from(e32)))?;
-                            pair
+                            let pair = vm.new_array()?;
+                            let pair_root = vm.root_native(pair);
+                            let s32 = u32::try_from(*start).unwrap_or(u32::MAX);
+                            let e32 = u32::try_from(*end).unwrap_or(u32::MAX);
+                            vm.create_data_index(
+                                pair_root.get(vm),
+                                0,
+                                Val::number(f64::from(s32)),
+                            )?;
+                            vm.create_data_index(
+                                pair_root.get(vm),
+                                1,
+                                Val::number(f64::from(e32)),
+                            )?;
+                            pair_root.get(vm)
                         }
                         None => Val::undef(),
                     };
-                    self.create_data_str(groups_obj, name, value)?;
+                    let index = u32::try_from(offset).unwrap_or(u32::MAX);
+                    vm.create_data_index(indices_root.get(vm), index, slot)?;
                 }
-                groups_obj
-            };
-            self.create_data_str(indices, "groups", index_groups)?;
-            self.create_data_str(array, "indices", indices)?;
-        }
-        Ok(array)
+                let index_groups = if found.names.is_empty() {
+                    Val::undef()
+                } else {
+                    let groups_obj = vm.new_object()?;
+                    let groups_root = vm.root_native(groups_obj);
+                    vm.set_prototype(groups_root.get(vm), Val::null(), true)?;
+                    for name in named_group_order(&found.names) {
+                        let value = match resolved_named_capture(&found.names, name, |index| {
+                            capture_span(&found.spans, index).is_some()
+                        })
+                        .and_then(|index| capture_span(&found.spans, index))
+                        {
+                            Some((start, end)) => {
+                                let pair = vm.new_array()?;
+                                let pair_root = vm.root_native(pair);
+                                let s32 = u32::try_from(start).unwrap_or(u32::MAX);
+                                let e32 = u32::try_from(end).unwrap_or(u32::MAX);
+                                vm.create_data_index(
+                                    pair_root.get(vm),
+                                    0,
+                                    Val::number(f64::from(s32)),
+                                )?;
+                                vm.create_data_index(
+                                    pair_root.get(vm),
+                                    1,
+                                    Val::number(f64::from(e32)),
+                                )?;
+                                pair_root.get(vm)
+                            }
+                            None => Val::undef(),
+                        };
+                        vm.create_data_str(groups_root.get(vm), name, value)?;
+                    }
+                    groups_root.get(vm)
+                };
+                vm.create_data_str(indices_root.get(vm), "groups", index_groups)?;
+                vm.create_data_str(array_root.get(vm), "indices", indices_root.get(vm))?;
+            }
+            Ok(array_root.get(vm))
+        })
     }
 
     /// `JSON.stringify` with the replacer argument resolved
@@ -1586,6 +1796,45 @@ impl<'gc> Interp<'gc> {
     /// The statics store display text, so an unpaired surrogate inside a
     /// capture is spelled lossily here — the observable match results built by
     /// `regexp_result_flagged` keep the exact units.
+    fn note_match_lazy(
+        &mut self,
+        input_cell: Gc<'gc, JsCell>,
+        start: usize,
+        end: usize,
+        group_spans: &[Option<(usize, usize)>],
+    ) -> Result<(), Fail<'gc>> {
+        let same_root = self.regexp_statics.pending.as_ref().is_some_and(|pending| {
+            self.scope
+                .handle_from_root(&pending.input)
+                .is_ok_and(|handle| handle == input_cell)
+        });
+        if same_root {
+            if let Some(pending) = &mut self.regexp_statics.pending {
+                pending.start = start;
+                pending.end = end;
+                pending.groups.clear();
+                pending.groups.extend_from_slice(group_spans);
+            }
+        } else {
+            let root = self.scope.root(input_cell).map_err(fail_gc)?;
+            let mut groups = self
+                .regexp_statics
+                .pending
+                .take()
+                .map_or_else(Vec::new, |old| old.groups);
+            groups.clear();
+            groups.extend_from_slice(group_spans);
+            self.regexp_statics.pending = Some(PendingRegexpMatch {
+                input: root,
+                start,
+                end,
+                groups,
+            });
+        }
+        self.regexp_statics.overridden = 0;
+        Ok(())
+    }
+
     fn note_match(
         &mut self,
         groups: &[Option<Vec<u16>>],
@@ -1593,17 +1842,19 @@ impl<'gc> Interp<'gc> {
         start: usize,
         end: usize,
     ) -> Result<(), Fail<'gc>> {
+        self.regexp_statics.pending = None;
+        self.regexp_statics.overridden = 0;
         for index in 0..9 {
             let text = groups
                 .get(index)
                 .and_then(|group| group.as_deref())
                 .map(String::from_utf16_lossy)
                 .unwrap_or_default();
-            self.regexp_statics[index].clone_from(&text);
+            self.regexp_statics.slots[index].clone_from(&text);
         }
         let slice = |from: usize, to: usize| slice_units(units, from, to);
-        String::from_utf16_lossy(units).clone_into(&mut self.regexp_statics[9]);
-        self.regexp_statics[10] = slice(start, end);
+        String::from_utf16_lossy(units).clone_into(&mut self.regexp_statics.slots[9]);
+        self.regexp_statics.slots[10] = slice(start, end);
         let last_paren = groups
             .iter()
             .rev()
@@ -1614,9 +1865,9 @@ impl<'gc> Interp<'gc> {
                     .map(String::from_utf16_lossy)
             })
             .unwrap_or_default();
-        self.regexp_statics[11] = last_paren;
-        self.regexp_statics[12] = slice(0, start);
-        self.regexp_statics[13] = slice(end, units.len());
+        self.regexp_statics.slots[11] = last_paren;
+        self.regexp_statics.slots[12] = slice(0, start);
+        self.regexp_statics.slots[13] = slice(end, units.len());
         Ok(())
     }
 
@@ -1635,7 +1886,31 @@ impl<'gc> Interp<'gc> {
                 self.type_error("Receiver of RegExp static getter must be the RegExp constructor")
             );
         }
-        let text = self.regexp_statics.get(slot).cloned().unwrap_or_default();
+        if slot < 14
+            && self.regexp_statics.overridden & (1u16 << slot) == 0
+            && let Some(pending) = &self.regexp_statics.pending
+        {
+            let input_val = Val::from_cell(
+                self.scope
+                    .handle_from_root(&pending.input)
+                    .map_err(fail_gc)?,
+            );
+            let start = pending.start;
+            let end = pending.end;
+            let groups = pending.groups.clone();
+            let text = self.with_string_units(input_val, |units| {
+                regexp_static_slot_from_units(units, start, end, &groups, slot)
+            })?;
+            self.regexp_statics.slots[slot].clone_from(&text);
+            self.regexp_statics.overridden |= 1u16 << slot;
+            return self.new_string(&text);
+        }
+        let text = self
+            .regexp_statics
+            .slots
+            .get(slot)
+            .cloned()
+            .unwrap_or_default();
         self.new_string(&text)
     }
 
@@ -1653,8 +1928,9 @@ impl<'gc> Interp<'gc> {
             );
         }
         let text = self.to_string(value)?;
-        if let Some(slot) = self.regexp_statics.get_mut(slot) {
-            *slot = text;
+        if let Some(entry) = self.regexp_statics.slots.get_mut(slot) {
+            *entry = text;
+            self.regexp_statics.overridden |= 1u16 << slot;
         }
         Ok(Val::undef())
     }

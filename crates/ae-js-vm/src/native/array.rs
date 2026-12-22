@@ -1,4 +1,123 @@
 use super::*;
+use crate::cell::{DENSE_MAX_LEN, Element, ElementTable};
+use crate::exec::{fail_gc, write_slot};
+
+fn own_has_numeric_prop(object: &JsCell) -> bool {
+    object.props.iter().any(|prop| {
+        matches!(&prop.key, Key::Str(text) if text.as_bytes().first().is_some_and(u8::is_ascii_digit))
+    })
+}
+
+/// Returns `Some((cell, len))` when `val` is an ordinary `Array` whose elements
+/// are plain writable/enumerable/configurable dense slots and whose prototype
+/// chain carries no indexed properties (ECMA-262 §23.1.3).
+fn dense_plain_array<'gc>(
+    vm: &mut Interp<'gc>,
+    val: Val<'gc>,
+    need_writable_len: bool,
+) -> Result<Option<(Gc<'gc, JsCell>, u64)>, Fail<'gc>> {
+    let Some(cell) = val.cell() else {
+        return Ok(None);
+    };
+    let (is_eligible, len) = {
+        let object = vm.scope.get(cell).map_err(fail_gc)?;
+        if object.kind != KIND_ARRAY
+            || (need_writable_len && (!object.length_writable || !object.extensible))
+        {
+            return Ok(None);
+        }
+        let len_f = object.length;
+        if !len_f.is_finite() || len_f < 0.0 || len_f > 4_294_967_294.0 || len_f.fract() != 0.0 {
+            return Ok(None);
+        }
+        let len = len_f as u64;
+        let Ok(len_usize) = usize::try_from(len) else {
+            return Ok(None);
+        };
+        if own_has_numeric_prop(object) {
+            return Ok(None);
+        }
+        let dense_ok = object
+            .elements_map()
+            .is_none_or(|elements| elements.is_dense_plain(len_usize));
+        (dense_ok, len)
+    };
+    if !is_eligible || !vm.sparse_scan_eligible(val)? {
+        return Ok(None);
+    }
+    Ok(Some((cell, len)))
+}
+
+fn read_dense_range<'gc>(
+    vm: &Interp<'gc>,
+    cell: Gc<'gc, JsCell>,
+    start: usize,
+    end: usize,
+) -> Result<Vec<Option<Val<'gc>>>, Fail<'gc>> {
+    let object = vm.scope.get(cell).map_err(fail_gc)?;
+    let Some(elements) = object.elements_map() else {
+        return Ok(Vec::new());
+    };
+    let hi = end.min(elements.dense_len());
+    let lo = start.min(hi);
+    let mut out = Vec::with_capacity(hi - lo);
+    for idx in lo..hi {
+        match elements.dense_get(idx) {
+            Some(element) => out.push(Some(vm.read_slot(&element.slot)?)),
+            None => out.push(None),
+        }
+    }
+    Ok(out)
+}
+
+fn write_dense_slice<'gc>(
+    vm: &mut Interp<'gc>,
+    out_cell: Gc<'gc, JsCell>,
+    dst_start: usize,
+    values: &[Option<Val<'gc>>],
+    final_len: u64,
+) -> Result<(), Fail<'gc>> {
+    vm.scope
+        .mutate_cell(out_cell, |object, token| {
+            let elements = object.elements_map_mut();
+            let items = values.iter().map(|entry| {
+                entry.map(|value| {
+                    let mut element = Element::default();
+                    write_slot(token, &mut element.slot, value);
+                    element
+                })
+            });
+            elements.splice_dense(dst_start, dst_start, items);
+            object.length = final_len as f64;
+        })
+        .map_err(fail_gc)
+}
+
+fn is_fresh_plain_array<'gc>(
+    vm: &mut Interp<'gc>,
+    val: Val<'gc>,
+    max_dense_len: usize,
+    expected_len: u64,
+) -> Result<Option<Gc<'gc, JsCell>>, Fail<'gc>> {
+    let Some(cell) = val.cell() else {
+        return Ok(None);
+    };
+    let ok = {
+        let object = vm.scope.get(cell).map_err(fail_gc)?;
+        object.kind == KIND_ARRAY
+            && object.extensible
+            && object.length_writable
+            && object.length == expected_len as f64
+            && !own_has_numeric_prop(object)
+            && object
+                .elements_map()
+                .is_none_or(|elements| elements.is_dense_plain(max_dense_len))
+    };
+    if !ok || !vm.sparse_scan_eligible(val)? {
+        return Ok(None);
+    }
+    Ok(Some(cell))
+}
 
 pub(super) fn array_ctor<'gc>(
     vm: &mut Interp<'gc>,
@@ -141,6 +260,27 @@ pub(super) fn array_shift<'gc>(
     let this = vm.to_object(this)?;
     vm.with_native_roots(|vm| {
         let this = vm.root_native(this);
+        if let Some((cell, len)) = dense_plain_array(vm, this.get(vm), true)? {
+            if len == 0 {
+                return Ok(Val::undef());
+            }
+            let first = {
+                let object = vm.scope.get(cell).map_err(fail_gc)?;
+                match object.elements_map().and_then(|e| e.dense_get(0)) {
+                    Some(element) => vm.read_slot(&element.slot)?,
+                    None => Val::undef(),
+                }
+            };
+            vm.scope
+                .mutate_cell(cell, |object, _| {
+                    if let Some(elements) = object.elements_map_mut_opt() {
+                        let _ = elements.pop_front_dense();
+                    }
+                    object.length = (len - 1) as f64;
+                })
+                .map_err(fail_gc)?;
+            return Ok(first);
+        }
         let len = array_len64(vm, this.get(vm))?;
         if len == 0 {
             vm.set_length(this.get(vm), 0.0)?;
@@ -167,6 +307,26 @@ pub(super) fn array_unshift<'gc>(
             .iter()
             .map(|argument| vm.root_native(*argument))
             .collect();
+        if !arguments.is_empty()
+            && let Some((cell, len)) = dense_plain_array(vm, this.get(vm), true)?
+            && len.saturating_add(arguments.len() as u64) <= DENSE_MAX_LEN as u64
+        {
+            let add = arguments.len() as u64;
+            let values: Vec<Val<'gc>> = arguments.iter().map(|arg| arg.get(vm)).collect();
+            let new_len = len + add;
+            vm.scope
+                .mutate_cell(cell, |object, token| {
+                    let elements = object.elements_map_mut();
+                    elements.push_front_dense_rev(values.iter().rev().map(|value| {
+                        let mut element = Element::default();
+                        write_slot(token, &mut element.slot, *value);
+                        element
+                    }));
+                    object.length = new_len as f64;
+                })
+                .map_err(fail_gc)?;
+            return Ok(Val::number(new_len as f64));
+        }
         let len = array_len64(vm, this.get(vm))?;
         let add = arguments.len() as u64;
         // §23.1.3.36 step 4.a: the new length may not exceed 2^53-1.
@@ -453,6 +613,18 @@ fn copy_array_segment<'gc>(
 ) -> Result<NativeRoot<'gc>, Fail<'gc>> {
     let out = vm.array_species_create(this.get(vm), count as f64)?;
     let out = vm.root_native(out);
+    if count <= DENSE_MAX_LEN as u64
+        && let Some((src_cell, _)) = dense_plain_array(vm, this.get(vm), false)?
+        && let Some(dst_cell) = is_fresh_plain_array(vm, out.get(vm), 0, count)?
+        && let (Ok(start_usize), Ok(end_usize)) = (
+            usize::try_from(start),
+            usize::try_from(start.saturating_add(count)),
+        )
+    {
+        let values = read_dense_range(vm, src_cell, start_usize, end_usize)?;
+        write_dense_slice(vm, dst_cell, 0, &values, count)?;
+        return Ok(out);
+    }
     let mut index = start;
     let end = start + count;
     while index < end {
@@ -1185,6 +1357,29 @@ pub(super) fn array_splice<'gc>(
         let (start, delete, new_len) = splice_bounds(vm, len, &arguments)?;
         let removed = copy_array_segment(vm, this, start, delete)?;
         let insert = arguments.len().saturating_sub(2) as u64;
+        if new_len <= DENSE_MAX_LEN as u64
+            && let Some((cell, cur_len)) = dense_plain_array(vm, this.get(vm), true)?
+            && cur_len == len
+            && let (Ok(start_usize), Ok(del_end_usize)) = (
+                usize::try_from(start),
+                usize::try_from(start.saturating_add(delete)),
+            )
+        {
+            let inserted: Vec<Val<'gc>> = arguments.iter().skip(2).map(|arg| arg.get(vm)).collect();
+            vm.scope
+                .mutate_cell(cell, |object, token| {
+                    let elements = object.elements_map_mut();
+                    let items = inserted.iter().map(|value| {
+                        let mut element = Element::default();
+                        write_slot(token, &mut element.slot, *value);
+                        Some(element)
+                    });
+                    elements.splice_dense(start_usize, del_end_usize, items);
+                    object.length = new_len as f64;
+                })
+                .map_err(fail_gc)?;
+            return Ok(removed.get(vm));
+        }
         if insert != delete {
             move_array_tail(vm, this, start..len - delete, delete, insert)?;
         }
@@ -1539,6 +1734,38 @@ pub(super) fn array_index_of<'gc>(
                 vm.to_integer(from_value.get(vm))?
             },
         );
+        if let Some((cell, dense_len_u64)) = dense_plain_array(vm, this.get(vm), false)? {
+            let dense_len = {
+                let object = vm.scope.get(cell).map_err(fail_gc)?;
+                object
+                    .elements_map()
+                    .map_or(0, ElementTable::dense_len)
+                    .min(usize::try_from(dense_len_u64).unwrap_or(usize::MAX))
+            };
+            let mut idx = usize::try_from(index).unwrap_or(usize::MAX);
+            while idx < dense_len {
+                if idx.trailing_zeros() >= 12 {
+                    vm.safepoint_poll()?;
+                }
+                let Some(cell) = this.get(vm).cell() else {
+                    return Ok(Val::number(-1.0));
+                };
+                let value = {
+                    let object = vm.scope.get(cell).map_err(fail_gc)?;
+                    match object.elements_map().and_then(|e| e.dense_get(idx)) {
+                        Some(element) => Some(vm.read_slot(&element.slot)?),
+                        None => None,
+                    }
+                };
+                if let Some(value) = value
+                    && vm.strict_eq(value, search.get(vm))?
+                {
+                    return Ok(Val::number(idx as f64));
+                }
+                idx += 1;
+            }
+            return Ok(Val::number(-1.0));
+        }
         while index < len {
             vm.safepoint_poll()?;
             if let Some(jumped) = vm.sparse_jump_fwd64(this.get(vm), index)? {
@@ -1652,6 +1879,21 @@ pub(super) fn array_concat<'gc>(
                     ));
                 }
                 let len = value::to_uint32(raw_len);
+                if usize::try_from(next)
+                    .ok()
+                    .zip(usize::try_from(len).ok())
+                    .is_some_and(|(dst, count)| dst.saturating_add(count) <= DENSE_MAX_LEN)
+                    && let Some((src_cell, _)) = dense_plain_array(vm, part.get(vm), false)?
+                    && let Some(dst_cell) =
+                        is_fresh_plain_array(vm, out.get(vm), next as usize, u64::from(next))?
+                {
+                    let values = read_dense_range(vm, src_cell, 0, len as usize)?;
+                    let dst_start = next as usize;
+                    let new_next = next.saturating_add(len);
+                    write_dense_slice(vm, dst_cell, dst_start, &values, u64::from(new_next))?;
+                    next = new_next;
+                    continue;
+                }
                 let mut index = 0u32;
                 while index < len {
                     vm.safepoint_poll()?;

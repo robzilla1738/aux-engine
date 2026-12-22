@@ -10,6 +10,8 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use ae_base::NodeSlot;
@@ -160,6 +162,12 @@ impl Page {
         (self.width, self.height, self.scale_milli)
     }
 
+    /// Thread-safe handle the renderer reader thread flips on `Cancel`.
+    #[must_use]
+    pub(crate) fn interrupt_handle(&self) -> Arc<AtomicBool> {
+        self.embed.interrupt_handle()
+    }
+
     /// Parses `url`/`html` into a fresh realm, runs the page's scripts, and
     /// renders one frame.
     ///
@@ -177,6 +185,7 @@ impl Page {
         scale_milli: u32,
         scroll: (i32, i32),
         first_frame: u64,
+        on_interrupt_handle: impl FnOnce(Arc<AtomicBool>),
     ) -> Result<(Self, LoadReport), PageError> {
         let started = Instant::now();
         let mut options = render_options(width, height, scale_milli);
@@ -232,6 +241,7 @@ impl Page {
                 .as_deref()
                 .and_then(|dir| read_relative(dir, src))
         };
+        on_interrupt_handle(embed.interrupt_handle());
         let report = embed
             .run_document_scripts(&mut resolve_external)
             .map_err(|err| PageError::new(err.to_string()))?;
@@ -2094,6 +2104,7 @@ mod tests {
             1000,
             (0, 0),
             1,
+            |_| {},
         )
         .map_err(|error| error.to_string())?;
         // First timer fires with no DOM mutation: the callback ran but no frame
@@ -2160,7 +2171,18 @@ mod tests {
         let html =
             r#"<!doctype html><html><body><img src="/slow.png"><input id="search"></body></html>"#;
         let view = ViewId::new(1).ok_or("view id")?;
-        let loaded = Page::load(view, NavId::new(1), &url, html, 640, 480, 1000, (0, 0), 1);
+        let loaded = Page::load(
+            view,
+            NavId::new(1),
+            &url,
+            html,
+            640,
+            480,
+            1000,
+            (0, 0),
+            1,
+            |_| {},
+        );
         let stops = match loaded {
             Ok((mut page, _report)) => page.focusables().map_err(|error| error.to_string()),
             Err(error) => Err(error.to_string()),

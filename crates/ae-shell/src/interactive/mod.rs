@@ -759,6 +759,9 @@ pub struct InteractiveBrowser {
     child_scroll_fallbacks: u64,
     /// In-flight child requests, by kernel request id.
     pending: std::collections::BTreeMap<ae_kernel::RequestId, PendingRequest>,
+    /// Last reported document state per frame, used to avoid blocking UI wake
+    /// queries while a child request is in flight or unresponsive.
+    cached_states: BTreeMap<FrameId, ae_kernel::DocumentState>,
     /// Last hit-test point, for a stale retry.
     pending_hit: Option<(f32, f32)>,
     /// Last eval expression, for a stale retry.
@@ -1012,6 +1015,7 @@ impl InteractiveBrowser {
             child_loads: 0,
             child_scrolls: 0,
             child_handles: HashSet::new(),
+            cached_states: BTreeMap::new(),
         };
         let _ = browser.composite_frame(root_frame)?;
         browser.sync_js_history_len();

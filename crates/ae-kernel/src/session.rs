@@ -123,8 +123,15 @@ struct Pending {
     view: ViewId,
     nav: NavId,
     kind: Kind,
+    task: Option<TaskId>,
     since: Instant,
 }
+
+/// Default age after which an unanswered request marks its frame unresponsive.
+pub const DEFAULT_HANG_THRESHOLD: Duration = Duration::from_secs(2);
+
+/// Default deadline for pointer, key, and IME input acknowledgements.
+pub const DEFAULT_INPUT_ACK_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// A request whose outcome is known.
 #[derive(Debug)]
@@ -401,6 +408,8 @@ pub struct IsolatedSession {
     partition_id: StoragePartitionId,
     extent: Extent,
     request_deadline: Duration,
+    input_ack_timeout: Duration,
+    hang_threshold: Duration,
     killed: Vec<FrameId>,
     /// Last navigation each frame committed, for duplicate-commit detection.
     commits: HashMap<FrameId, NavId>,
@@ -408,6 +417,10 @@ pub struct IsolatedSession {
     frame_ring: HashMap<FrameId, ViewId>,
     /// Requests in flight, by id.
     pending: HashMap<RequestId, Pending>,
+    /// Cancelled requests whose child `Cancelled` ack has not yet been drained.
+    awaiting_cancel: HashMap<RequestId, (FrameId, ViewId)>,
+    /// Frames currently suspected unresponsive, mapped to first observed hang time.
+    unresponsive: HashMap<FrameId, Instant>,
     /// Outcomes collected by a poll but not yet claimed, by id.
     settled: HashMap<RequestId, Settled>,
     next_request: u64,
@@ -492,10 +505,14 @@ impl IsolatedSession {
             partition_id: partition,
             extent: Extent::new(800, 600, 2000),
             request_deadline: DEFAULT_REQUEST_TIMEOUT,
+            input_ack_timeout: DEFAULT_INPUT_ACK_TIMEOUT,
+            hang_threshold: DEFAULT_HANG_THRESHOLD,
             killed: Vec::new(),
             commits: HashMap::new(),
             frame_ring: HashMap::new(),
             pending: HashMap::new(),
+            awaiting_cancel: HashMap::new(),
+            unresponsive: HashMap::new(),
             settled: HashMap::new(),
             next_request: 1,
         })
@@ -520,6 +537,63 @@ impl IsolatedSession {
     /// Bounds every child request.
     pub const fn set_request_deadline(&mut self, deadline: Duration) {
         self.request_deadline = deadline;
+    }
+
+    /// Bounds pointer, key, and IME input acknowledgements independently of
+    /// longer document loads.
+    pub const fn set_input_ack_timeout(&mut self, timeout: Duration) {
+        self.input_ack_timeout = timeout;
+    }
+
+    /// Sets the pending-request age after which a frame is marked unresponsive.
+    pub const fn set_hang_threshold(&mut self, threshold: Duration) {
+        self.hang_threshold = threshold;
+    }
+
+    /// Earliest instant at which `frame` was detected as unresponsive, if any.
+    #[must_use]
+    pub fn frame_unresponsive_since(&self, frame: FrameId) -> Option<Instant> {
+        self.unresponsive.get(&frame).copied()
+    }
+
+    /// Whether the hang monitor currently marks `frame` unresponsive.
+    #[must_use]
+    pub fn is_frame_unresponsive(&self, frame: FrameId) -> bool {
+        self.unresponsive.contains_key(&frame)
+    }
+
+    /// All frames currently marked unresponsive.
+    #[must_use]
+    pub fn unresponsive_frames(&self) -> Vec<FrameId> {
+        self.unresponsive.keys().copied().collect()
+    }
+
+    /// Age of the oldest unanswered request on `frame` at `now`, if any.
+    #[must_use]
+    pub fn oldest_pending_age(&self, frame: FrameId, now: Instant) -> Option<Duration> {
+        self.pending
+            .values()
+            .filter(|entry| entry.frame == frame)
+            .map(|entry| now.saturating_duration_since(entry.since))
+            .max()
+    }
+
+    /// Returns whether any cancelled task on `frame` is still waiting for the
+    /// renderer's `Cancelled` acknowledgement.
+    #[must_use]
+    pub fn awaiting_cancel_ack(&self, frame: FrameId) -> bool {
+        self.awaiting_cancel
+            .values()
+            .any(|(pending_frame, _)| *pending_frame == frame)
+    }
+
+    fn deadline_for(&self, kind: Kind) -> Duration {
+        match kind {
+            Kind::Pointer | Kind::Key | Kind::Ime => {
+                self.input_ack_timeout.min(self.request_deadline)
+            }
+            _ => self.request_deadline,
+        }
     }
 
     /// Pre-warms an idle sandboxed spare renderer in the session pool.
@@ -856,6 +930,7 @@ impl IsolatedSession {
                 view,
                 nav,
                 kind: Kind::Load,
+                task: Some(task),
                 since: now,
             },
         );
@@ -886,7 +961,7 @@ impl IsolatedSession {
             request: id.raw(),
             expr: expr.to_owned(),
         })?;
-        self.record(id, frame, view, nav, Kind::Eval, now);
+        self.record(id, frame, view, nav, Kind::Eval, Some(task), now);
         Ok(id)
     }
 
@@ -914,7 +989,7 @@ impl IsolatedSession {
             x,
             y,
         })?;
-        self.record(id, frame, view, nav, Kind::HitTest, now);
+        self.record(id, frame, view, nav, Kind::HitTest, None, now);
         Ok(id)
     }
 
@@ -938,7 +1013,7 @@ impl IsolatedSession {
             nav,
             request: id.raw(),
         })?;
-        self.record(id, frame, view, nav, Kind::Focusables, now);
+        self.record(id, frame, view, nav, Kind::Focusables, None, now);
         Ok(id)
     }
 
@@ -962,7 +1037,7 @@ impl IsolatedSession {
             nav,
             request: id.raw(),
         })?;
-        self.record(id, frame, view, nav, Kind::Text, now);
+        self.record(id, frame, view, nav, Kind::Text, None, now);
         Ok(id)
     }
 
@@ -986,7 +1061,7 @@ impl IsolatedSession {
             nav,
             request: id.raw(),
         })?;
-        self.record(id, frame, view, nav, Kind::Accessibility, now);
+        self.record(id, frame, view, nav, Kind::Accessibility, None, now);
         Ok(id)
     }
 
@@ -1013,7 +1088,7 @@ impl IsolatedSession {
             x,
             y,
         })?;
-        self.record(id, frame, view, nav, Kind::Scroll, now);
+        self.record(id, frame, view, nav, Kind::Scroll, None, now);
         Ok(id)
     }
 
@@ -1043,7 +1118,15 @@ impl IsolatedSession {
             now_ms,
             advance_clock_only,
         })?;
-        self.record(id, frame, view, nav, Kind::Tick, now);
+        self.record(
+            id,
+            frame,
+            view,
+            nav,
+            Kind::Tick,
+            (!advance_clock_only).then_some(task),
+            now,
+        );
         Ok(id)
     }
 
@@ -1069,7 +1152,7 @@ impl IsolatedSession {
             request: id.raw(),
             op,
         })?;
-        self.record(id, frame, view, nav, Kind::Dom, now);
+        self.record(id, frame, view, nav, Kind::Dom, None, now);
         Ok(id)
     }
 
@@ -1110,7 +1193,7 @@ impl IsolatedSession {
             click_count,
             modifiers,
         })?;
-        self.record(id, frame, view, nav, Kind::Pointer, now);
+        self.record(id, frame, view, nav, Kind::Pointer, None, now);
         Ok(id)
     }
 
@@ -1147,7 +1230,7 @@ impl IsolatedSession {
             modifiers,
             repeat,
         })?;
-        self.record(id, frame, view, nav, Kind::Key, now);
+        self.record(id, frame, view, nav, Kind::Key, None, now);
         Ok(id)
     }
 
@@ -1175,7 +1258,7 @@ impl IsolatedSession {
             ime,
             text: text.to_owned(),
         })?;
-        self.record(id, frame, view, nav, Kind::Ime, now);
+        self.record(id, frame, view, nav, Kind::Ime, None, now);
         Ok(id)
     }
 
@@ -1432,6 +1515,7 @@ impl IsolatedSession {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record(
         &mut self,
         id: RequestId,
@@ -1439,6 +1523,7 @@ impl IsolatedSession {
         view: ViewId,
         nav: NavId,
         kind: Kind,
+        task: Option<TaskId>,
         now: Instant,
     ) {
         self.pending.insert(
@@ -1449,9 +1534,23 @@ impl IsolatedSession {
                 view,
                 nav,
                 kind,
+                task,
                 since: now,
             },
         );
+    }
+
+    fn send_cancel_for(&mut self, entry: &Pending) {
+        let Some(task) = entry.task else {
+            return;
+        };
+        if let Ok(pid) = self.frame_process(entry.frame)
+            && let Ok(handle) = self.processes.handle(pid)
+            && handle.cancel(task).is_ok()
+        {
+            self.awaiting_cancel
+                .insert(entry.id, (entry.frame, entry.view));
+        }
     }
 
     /// Settles every pending request on `frame` with `err`.
@@ -1465,6 +1564,7 @@ impl IsolatedSession {
             .collect();
         for id in ids {
             if let Some(entry) = self.pending.remove(&id) {
+                self.send_cancel_for(&entry);
                 if matches!(err, KernelError::Stale(_)) {
                     let _ = trace.counted(
                         CounterKind::StaleInput,
@@ -1485,18 +1585,49 @@ impl IsolatedSession {
         }
     }
 
+    /// Evaluates pending request ages against `hang_threshold` and returns any
+    /// frames that newly transitioned to unresponsive.
+    pub fn poll_hangs(&mut self, now: Instant, trace: &mut Trace) -> Vec<FrameId> {
+        let hung: Vec<(FrameId, ViewId, Instant)> = self
+            .pending
+            .values()
+            .filter(|entry| now.saturating_duration_since(entry.since) >= self.hang_threshold)
+            .map(|entry| (entry.frame, entry.view, entry.since))
+            .collect();
+        let mut newly = Vec::new();
+        for (frame, view, since) in hung {
+            if let std::collections::hash_map::Entry::Vacant(slot) = self.unresponsive.entry(frame)
+            {
+                slot.insert(since);
+                let _ = trace.event(
+                    "frame_unresponsive",
+                    Some(view.raw()),
+                    self.frame_os_pid(frame).ok(),
+                    &[("frame", Val::Num(frame.raw()))],
+                );
+                newly.push(frame);
+            }
+        }
+        newly
+    }
+
     /// Settles requests whose deadline passed at `now`.
     #[must_use]
     pub fn poll_deadline(&mut self, now: Instant, trace: &mut Trace) -> Vec<Settled> {
+        let _ = self.poll_hangs(now, trace);
         let expired: Vec<RequestId> = self
             .pending
             .values()
-            .filter(|entry| now.saturating_duration_since(entry.since) >= self.request_deadline)
+            .filter(|entry| {
+                now.saturating_duration_since(entry.since) >= self.deadline_for(entry.kind)
+            })
             .map(|entry| entry.id)
             .collect();
         let mut out = Vec::new();
         for id in expired {
             if let Some(entry) = self.pending.remove(&id) {
+                self.unresponsive.entry(entry.frame).or_insert(entry.since);
+                self.send_cancel_for(&entry);
                 let _ = trace.counted(
                     CounterKind::DeadlineExit,
                     Some(entry.view.raw()),
@@ -1522,16 +1653,11 @@ impl IsolatedSession {
         out
     }
 
-    /// Settles one request as cancelled.
+    /// Settles one request as cancelled and sends `Cancel` for its real task id.
     #[must_use]
     pub fn cancel_request(&mut self, id: RequestId) -> Option<Settled> {
         let entry = self.pending.remove(&id)?;
-        let task = self.alloc_task().ok();
-        if let (Some(task), Ok(pid)) = (task, self.frame_process(entry.frame))
-            && let Ok(handle) = self.processes.handle(pid)
-        {
-            let _ = handle.cancel(task);
-        }
+        self.send_cancel_for(&entry);
         let settled = Settled {
             id,
             frame: entry.frame,
@@ -1548,6 +1674,38 @@ impl IsolatedSession {
         Some(settled)
     }
 
+    /// Cancels every pending request on `frame` without blocking the caller.
+    ///
+    /// Returns the number of requests cancelled. The renderer's `Cancelled`
+    /// acknowledgement is drained on subsequent [`Self::try_poll`] calls and
+    /// clears the frame's unresponsive state.
+    pub fn stop_frame(&mut self, frame: FrameId, trace: &mut Trace) -> usize {
+        let ids: Vec<RequestId> = self
+            .pending
+            .values()
+            .filter(|entry| entry.frame == frame)
+            .map(|entry| entry.id)
+            .collect();
+        let mut stopped = 0_usize;
+        for id in ids {
+            if self.cancel_request(id).is_some() {
+                stopped = stopped.saturating_add(1);
+            }
+        }
+        if stopped > 0 {
+            let _ = trace.event(
+                "frame_stop_requested",
+                self.views.current(frame).map(|(view, _, _)| view.raw()),
+                self.frame_os_pid(frame).ok(),
+                &[
+                    ("frame", Val::Num(frame.raw())),
+                    ("cancelled", Val::Num(stopped as u64)),
+                ],
+            );
+        }
+        stopped
+    }
+
     /// Drains every completed request without blocking.
     ///
     /// # Errors
@@ -1557,6 +1715,7 @@ impl IsolatedSession {
             .pending
             .values()
             .map(|entry| entry.view)
+            .chain(self.awaiting_cancel.values().map(|(_, view)| *view))
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect();
@@ -1564,10 +1723,16 @@ impl IsolatedSession {
         // is handed over first.
         let mut out: Vec<Settled> = self.settled.drain().map(|(_, settled)| settled).collect();
         for view in views {
-            let Some(entry) = self.oldest_for(view) else {
+            let frame = self.oldest_for(view).map(|entry| entry.frame).or_else(|| {
+                self.awaiting_cancel
+                    .values()
+                    .find(|(_, cancel_view)| *cancel_view == view)
+                    .map(|(frame, _)| *frame)
+            });
+            let Some(frame) = frame else {
                 continue;
             };
-            let Ok(process_id) = self.frame_process(entry.frame) else {
+            let Ok(process_id) = self.frame_process(frame) else {
                 continue;
             };
             let message = match self
@@ -1578,6 +1743,8 @@ impl IsolatedSession {
                 Ok(Some(message)) => message,
                 Ok(None) => continue,
                 Err(err) => {
+                    self.awaiting_cancel
+                        .retain(|_, (_, cancel_view)| *cancel_view != view);
                     let ids: Vec<RequestId> = self
                         .pending
                         .values()
@@ -1613,6 +1780,7 @@ impl IsolatedSession {
                 view: entry.view,
                 nav: entry.nav,
                 kind: entry.kind,
+                task: entry.task,
                 since: entry.since,
             })
     }
@@ -1707,8 +1875,14 @@ impl IsolatedSession {
         if matches!(message, ae_ipc_schema::RendererToKernel::FrameChunk { .. }) {
             return Ok(());
         }
-        // A request that already settled (deadline/supersede) is not ours.
+        // A request that already settled (deadline/supersede/cancel) is not ours,
+        // except that a matching `Cancelled` ack confirms the child actually stopped.
         if request != 0 && !self.pending.contains_key(&RequestId(request)) {
+            if let Some((frame, _)) = self.awaiting_cancel.remove(&RequestId(request))
+                && !self.awaiting_cancel_ack(frame)
+            {
+                self.unresponsive.remove(&frame);
+            }
             return Ok(());
         }
         let Some(id) = (if request == 0 {
@@ -1721,6 +1895,8 @@ impl IsolatedSession {
         let Some(entry) = self.pending.remove(&id) else {
             return Ok(());
         };
+        self.unresponsive.remove(&entry.frame);
+        self.awaiting_cancel.remove(&id);
         let result = match message {
             M::DocLoaded {
                 nav,
@@ -2236,6 +2412,9 @@ impl IsolatedSession {
             for frame_id in frames {
                 self.views.orphan(frame_id, process_id);
                 self.killed.push(frame_id);
+                self.unresponsive.remove(&frame_id);
+                self.awaiting_cancel
+                    .retain(|_, (cancel_frame, _)| *cancel_frame != frame_id);
                 // A request in flight for the now-dead child can never answer;
                 // settle it immediately as `Exited` instead of leaving it to
                 // expire at its deadline or be misreported as a timeout.
@@ -2314,6 +2493,9 @@ impl IsolatedSession {
             ));
         }
         self.killed.retain(|f| *f != frame);
+        self.unresponsive.remove(&frame);
+        self.awaiting_cancel
+            .retain(|_, (cancel_frame, _)| *cancel_frame != frame);
         self.views.rebind(frame, new_pid);
         Ok(new_pid)
     }
@@ -2729,6 +2911,97 @@ mod tests {
             ),
             Err(KernelError::DuplicateCommit)
         ));
+        session.shutdown()?;
+        Ok(())
+    }
+
+    #[test]
+    fn hang_monitor_input_ack_timeout_and_stop_frame_cancel_real_task()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::time::{Duration, Instant};
+
+        let mut session = stub_session()?;
+        let mut trace = trace("hang-stop")?;
+        let frame = session.root_frame();
+        session.load_in_frame(frame, "https://app.example.com/", "<p>x", &mut trace)?;
+        session.set_request_deadline(Duration::from_secs(10));
+        session.set_input_ack_timeout(Duration::from_millis(50));
+        session.set_hang_threshold(Duration::from_millis(40));
+
+        let submitted_at = Instant::now();
+        let eval_id = session.submit_eval(frame, "1 + 1", &mut trace, submitted_at)?;
+        let expected_task = session.pending.get(&eval_id).and_then(|entry| entry.task);
+        assert!(expected_task.is_some(), "eval must record its real task id");
+        assert!(!session.is_frame_unresponsive(frame));
+        assert_eq!(
+            session.poll_hangs(submitted_at + Duration::from_millis(20), &mut trace),
+            Vec::<ae_base::FrameId>::new()
+        );
+        let hung = session.poll_hangs(submitted_at + Duration::from_millis(50), &mut trace);
+        assert_eq!(hung, vec![frame]);
+        assert!(session.is_frame_unresponsive(frame));
+
+        // Stopping cancels the pending request without blocking and records awaiting_cancel.
+        let stopped = session.stop_frame(frame, &mut trace);
+        assert_eq!(stopped, 1);
+        assert_eq!(session.pending_on(frame), 0);
+        assert!(session.awaiting_cancel_ack(frame));
+        let settled = session.try_poll(&mut trace)?;
+        assert!(settled.iter().any(|item| {
+            item.id == eval_id && matches!(item.result, Ok(crate::Outcome::Cancelled))
+        }));
+
+        // A Cancelled reply referencing the cancelled request clears unresponsive state.
+        let (view, _) = session.frame_view(frame).ok_or(KernelError::MissingView)?;
+        let mut out = Vec::new();
+        session.handle_message(
+            view,
+            ae_ipc_schema::RendererToKernel::Cancelled {
+                task: expected_task.ok_or("missing task")?,
+                request: eval_id.raw(),
+            },
+            &mut trace,
+            &mut out,
+        )?;
+        assert!(!session.awaiting_cancel_ack(frame));
+        assert!(!session.is_frame_unresponsive(frame));
+
+        // Pointer input expires on input_ack_timeout even when request_deadline is 10s.
+        let input_at = Instant::now();
+        let pointer_id = session.submit_pointer(
+            frame,
+            PointerKind::Down,
+            1.0,
+            2.0,
+            0.0,
+            0.0,
+            0,
+            1,
+            0,
+            &mut trace,
+            input_at,
+        )?;
+        assert_eq!(
+            session
+                .poll_deadline(input_at + Duration::from_millis(20), &mut trace)
+                .len(),
+            0
+        );
+        let expired = session.poll_deadline(input_at + Duration::from_millis(60), &mut trace);
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].id, pointer_id);
+        assert!(matches!(expired[0].result, Err(KernelError::Timeout)));
+        assert!(session.is_frame_unresponsive(frame));
+
+        // A real reply clears unresponsive state once the renderer answers again.
+        let _ = session.try_poll(&mut trace)?;
+        let recovery_id = session.submit_visible_text(frame, &mut trace, Instant::now())?;
+        assert!(matches!(
+            session.wait_for(recovery_id, &mut trace)?,
+            crate::Outcome::Text(_)
+        ));
+        assert!(!session.is_frame_unresponsive(frame));
+
         session.shutdown()?;
         Ok(())
     }

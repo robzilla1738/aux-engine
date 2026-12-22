@@ -254,6 +254,7 @@ impl SecurityKind {
 
 /// One tab as the chrome draws it.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct ChromeTab {
     /// Visible title.
     pub title: String,
@@ -263,6 +264,8 @@ pub struct ChromeTab {
     pub loading: bool,
     /// Whether the tab's renderer crashed / requires recovery.
     pub crashed: bool,
+    /// Whether the tab's page stopped answering within the hang threshold.
+    pub unresponsive: bool,
     /// Single-character or short favicon monogram derived from host/title.
     pub badge_char: Option<char>,
 }
@@ -276,6 +279,7 @@ impl ChromeTab {
             has_error: false,
             loading: false,
             crashed: false,
+            unresponsive: false,
             badge_char: None,
         }
     }
@@ -898,6 +902,12 @@ impl ChromeState {
     #[must_use]
     pub fn is_loading(&self) -> bool {
         self.tabs.get(self.active).is_some_and(|t| t.loading)
+    }
+
+    /// Whether the active tab is currently flagged unresponsive.
+    #[must_use]
+    pub fn is_active_unresponsive(&self) -> bool {
+        self.tabs.get(self.active).is_some_and(|t| t.unresponsive)
     }
 
     /// Total height of the chrome band in CSS points (includes find bar if open).
@@ -1590,7 +1600,7 @@ fn tab_html(
     } else {
         "1px solid transparent".to_owned()
     };
-    let title_color = if tab.crashed {
+    let title_color = if tab.crashed || tab.unresponsive {
         pal.danger
     } else if active {
         pal.text
@@ -1615,6 +1625,7 @@ fn tab_html(
     );
     if !tab.loading
         && !tab.crashed
+        && !tab.unresponsive
         && let Some(ch) = tab.badge_char
     {
         let (fill, ink) = badge_tint(ch, state.theme);
@@ -2168,7 +2179,7 @@ fn paint_tab_overlays(
                     color: pal.icon_brand,
                 },
             );
-        } else if tab.crashed {
+        } else if tab.crashed || tab.unresponsive {
             draw_icon(
                 chrome,
                 IconKind::Info,
@@ -2289,7 +2300,7 @@ fn paint_toolbar_overlays(chrome: &mut Image, state: &ChromeState, dpr: f32, pal
     );
     draw_icon(
         chrome,
-        if state.is_loading() {
+        if state.is_loading() || state.is_active_unresponsive() {
             IconKind::Stop
         } else {
             IconKind::Reload

@@ -251,6 +251,7 @@ impl TabScheduleState {
     }
 }
 
+#[allow(clippy::struct_excessive_bools)]
 struct Tab {
     /// Stable monotonic tab identifier (`aux-engine/trace@1` `tab_id`).
     id: u64,
@@ -281,6 +282,7 @@ struct Tab {
     replace_placeholder_history: bool,
     loading: bool,
     crashed: bool,
+    unresponsive: bool,
     zoom_percent: u32,
     cached_page: Option<CachedPageMeta>,
     /// Per-document time origin (`0 ms` when the current document committed),
@@ -333,6 +335,7 @@ impl Tab {
             replace_placeholder_history: false,
             loading: false,
             crashed: false,
+            unresponsive: false,
             zoom_percent: 100,
             cached_page: None,
             nav_started: Instant::now(),
@@ -389,6 +392,7 @@ impl Tab {
             replace_placeholder_history: true,
             loading,
             crashed: false,
+            unresponsive: false,
             zoom_percent: 100,
             cached_page: None,
             nav_started: Instant::now(),
@@ -748,6 +752,19 @@ impl Session {
                 continue;
             };
             let outcomes = tab.browser.poll_requests(Instant::now());
+            let unresponsive = tab.browser.has_unresponsive_frame();
+            let responsiveness_changed = unresponsive != tab.unresponsive;
+            if responsiveness_changed {
+                tab.unresponsive = unresponsive;
+                any_present = true;
+                if idx == self.active {
+                    if unresponsive {
+                        "Page unresponsive — click Stop to interrupt".clone_into(&mut self.status);
+                    } else if self.status.starts_with("Page unresponsive") {
+                        self.status.clear();
+                    }
+                }
+            }
             if outcomes.is_empty() {
                 continue;
             }
@@ -866,6 +883,7 @@ impl Session {
                     has_error: tab.script_errors() > 0,
                     loading: tab.loading,
                     crashed: tab.crashed,
+                    unresponsive: tab.unresponsive,
                     badge_char: badge_char_for_url(&tab.url),
                 })
                 .collect(),
@@ -2377,11 +2395,20 @@ impl Session {
     }
 
     fn stop_active_load(&mut self, window: &mut Window) -> Result<(), String> {
-        if !self.active().loading && !self.active().has_active_progressive_work() {
+        let busy = self.active().unresponsive || self.active().browser.any_frame_busy();
+        if !self.active().loading && !self.active().has_active_progressive_work() && !busy {
             return Ok(());
         }
+        let was_unresponsive = self.active().unresponsive;
         let _ = self.cancel_active_pending_nav("user_stop");
-        "Stopped loading".clone_into(&mut self.status);
+        if busy {
+            let _ = self.active_mut().browser.stop_all_frames();
+        }
+        if was_unresponsive {
+            "Stopping unresponsive page…".clone_into(&mut self.status);
+        } else {
+            "Stopped loading".clone_into(&mut self.status);
+        }
         self.counters.navigations_stopped = self.counters.navigations_stopped.saturating_add(1);
         self.present(window)
     }
@@ -2993,7 +3020,7 @@ impl Session {
                 self.go_forward(window)
             }
             ChromeHit::Reload => {
-                if self.active().loading {
+                if self.active().loading || self.active().unresponsive {
                     self.stop_active_load(window)
                 } else {
                     self.reload(false, window)
@@ -3440,7 +3467,9 @@ impl Session {
                 self.close_tab(idx, window)
             }
             (Some('r'), _) => self.reload(modifiers.shift(), window),
-            (Some('.'), _) if self.active().loading => self.stop_active_load(window),
+            (Some('.'), _) if self.active().loading || self.active().unresponsive => {
+                self.stop_active_load(window)
+            }
             (Some('f'), _) => {
                 self.find_open = true;
                 self.focus = InputFocus::FindBar;
@@ -3952,7 +3981,7 @@ impl Session {
             self.context_menu = None;
             return self.present(window);
         }
-        if self.active().loading {
+        if self.active().loading || self.active().unresponsive {
             return self.stop_active_load(window);
         }
         if self.find_open {
@@ -7142,7 +7171,10 @@ fn schedule_next_visual_wakes(
     tick_mutated: bool,
     next_wake: &mut Option<(Duration, WakeReason)>,
 ) {
-    if session.active().loading {
+    if session.active().loading
+        || session.active().unresponsive
+        || session.active().browser.any_frame_busy()
+    {
         return;
     }
     let anim_settled = session.active().schedule.settled_anim_frames >= 2;
@@ -7291,11 +7323,7 @@ fn idle_tick(
     }
     // Poll in-flight child requests until they all settle, so a frame that
     // arrives while the window is otherwise idle is presented promptly.
-    if session
-        .tabs
-        .iter()
-        .any(|tab| tab.browser.pending_requests() > 0)
-    {
+    if session.tabs.iter().any(|tab| tab.browser.any_frame_busy()) {
         push_wake(&mut next_wake, Duration::from_millis(4), WakeReason::Timer);
     }
 
@@ -7316,7 +7344,9 @@ fn idle_tick(
         && session.animated.get()
         && session.active().schedule.settled_anim_frames < 2
         && session.last_anim_present.elapsed() >= anim_interval;
-    let loading = session.active().loading;
+    let loading = session.active().loading
+        || session.active().unresponsive
+        || session.active().browser.any_frame_busy();
     let settled_anim = session.active().schedule.settled_anim_frames < 2;
     let dom_animating = if !loading && settled_anim {
         session.active_mut().browser.has_active_dom_animations()
@@ -7402,7 +7432,10 @@ fn settle_wake_delay(
 
 fn near_term_script_delay_ms(session: &mut Session) -> Option<u64> {
     const NEAR_TERM_HORIZON_MS: i64 = 50;
-    if session.active().loading {
+    if session.active().loading
+        || session.active().unresponsive
+        || session.active().browser.any_frame_busy()
+    {
         return None;
     }
     let now_ms =
@@ -7416,7 +7449,10 @@ fn near_term_script_delay_ms(session: &mut Session) -> Option<u64> {
 }
 
 fn is_immediate_script_work_due(session: &mut Session) -> bool {
-    if session.active().loading {
+    if session.active().loading
+        || session.active().unresponsive
+        || session.active().browser.any_frame_busy()
+    {
         return false;
     }
     let now_ms =
@@ -7429,7 +7465,10 @@ fn is_immediate_script_work_due(session: &mut Session) -> bool {
 }
 
 fn is_script_tick_due(session: &mut Session) -> bool {
-    if session.active().loading {
+    if session.active().loading
+        || session.active().unresponsive
+        || session.active().browser.any_frame_busy()
+    {
         return false;
     }
     let now_ms =

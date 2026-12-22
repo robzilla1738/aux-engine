@@ -66,7 +66,7 @@ mod storage;
 
 pub use ae_jit::{ScriptTier, host_can_publish_native};
 pub use ae_js_vm::{FetchHost, HostFetchRequest, HostFetchResponse, PendingLocationNavigation};
-pub use event_loop::{PumpReport, PumpTurn};
+pub use event_loop::{EventLoopPolicy, EventLoopTrace, FrameTrace, PumpReport, PumpTurn};
 
 /// Fires the window `load` event (plus any uncompiled `<body onload>` source).
 ///
@@ -105,8 +105,9 @@ pub const WINDOW_NAMED_ELEMENTS: &str = "\
 })()";
 pub use scripts::{ClassicScriptLoad, ClassicScriptReport, SCRIPT_ELEMENT_REFLECTION};
 pub use storage::{
-    StorageContext, TraversableId, WEB_STORAGE_BOTTLE_QUOTA, WebStorage, WebStorageContextId,
-    WebStorageError, WebStorageEvent, WebStorageRuntime,
+    DEFAULT_STORAGE_QUOTA, LocalStorageBackend, StorageContext, StorageEstimate, TraversableId,
+    WEB_STORAGE_BOTTLE_QUOTA, WebStorage, WebStorageContextId, WebStorageError, WebStorageEvent,
+    WebStorageKind, WebStorageRuntime,
 };
 
 /// One `WindowProxy` and its task queues.
@@ -118,6 +119,8 @@ pub struct EventLoop {
     storage_context: Option<StorageContext>,
     performing_checkpoint: bool,
     last_exception: Option<String>,
+    policy: EventLoopPolicy,
+    last_trace: EventLoopTrace,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1277,6 +1280,8 @@ impl EventLoop {
             storage_context: None,
             performing_checkpoint: false,
             last_exception: None,
+            policy: EventLoopPolicy::default(),
+            last_trace: EventLoopTrace::default(),
         })
     }
 

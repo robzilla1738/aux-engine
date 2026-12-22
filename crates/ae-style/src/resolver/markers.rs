@@ -117,7 +117,7 @@ impl MarkerScope {
         if let Some(PropertyValue::Keyword(kw)) = style.properties.get("font-family").cloned() {
             if let Some(scoped) = self.resolve_font_family(&kw.to_ascii_lowercase()) {
                 style.properties.insert(
-                    "font-family".to_owned(),
+                    "font-family",
                     PropertyValue::Tokens(vec![
                         ComponentValue::PreservedToken(Token::String(scoped.to_owned())),
                         ComponentValue::PreservedToken(Token::Comma),
@@ -174,7 +174,7 @@ impl MarkerScope {
         if changed {
             style
                 .properties
-                .insert("font-family".to_owned(), PropertyValue::Tokens(out));
+                .insert("font-family", PropertyValue::Tokens(out));
         }
     }
 
@@ -215,9 +215,7 @@ impl MarkerScope {
         {
             let tokens = ae_css::parser::parse_component_values_str(&value);
             let marker = compute_value("list-style-type", &tokens);
-            style
-                .properties
-                .insert("list-style-type".to_owned(), marker);
+            style.properties.insert("list-style-type", marker);
             source.bind(style);
         }
 
@@ -254,11 +252,9 @@ impl MarkerScope {
                     continue;
                 }
                 let value = compute_value(name, &resolved_tokens);
-                style.properties.insert(name.to_owned(), value);
+                style.properties.insert(name, value);
                 if crate::computed::is_color_property(name) {
-                    style
-                        .cssom_color_tokens
-                        .insert(name.to_owned(), resolved_tokens);
+                    style.cssom_color_tokens.insert(name, resolved_tokens);
                 }
                 if name == "font-family" {
                     scope.bind_font_family(style);

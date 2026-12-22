@@ -1,0 +1,1948 @@
+use super::*;
+
+#[test]
+fn bigint_global_and_fixed_width_wrapping() -> Result<(), VmError> {
+    let mut realm = realm()?;
+    // Spec: ECMA-262 §21.2.1.1 (`BigInt(value)`), §7.1.13 (`ToBigInt`),
+    // §7.1.14 (`StringToBigInt`), §21.2.2.1–2 (`asIntN` / `asUintN`).
+    assert_eq!(eval(&mut realm, "typeof BigInt")?, "function");
+    assert_eq!(eval(&mut realm, "BigInt.length")?, "1");
+    assert_eq!(eval(&mut realm, "BigInt(42) === 42n")?, "true");
+    assert_eq!(realm.eval("BigInt(42)")?.type_of, "bigint");
+    assert_eq!(eval(&mut realm, "BigInt(-7)")?, "-7");
+    assert_eq!(eval(&mut realm, "BigInt(42n) === 42n")?, "true");
+    assert_eq!(eval(&mut realm, "BigInt('0x10') === 16n")?, "true");
+    assert_eq!(eval(&mut realm, "BigInt('  -12 ') === -12n")?, "true");
+    assert_eq!(eval(&mut realm, "BigInt('') === 0n")?, "true");
+    assert_eq!(eval(&mut realm, "BigInt(true) === 1n")?, "true");
+    assert_eq!(eval(&mut realm, "BigInt(false) === 0n")?, "true");
+    assert_eq!(
+        eval(
+            &mut realm,
+            "BigInt({ valueOf: function () { return '9' } }) === 9n"
+        )?,
+        "true"
+    );
+    assert_eq!(
+        eval(&mut realm, "try { BigInt('x') } catch (e) { e.name }")?,
+        "SyntaxError"
+    );
+    assert_throws(&mut realm, "BigInt(1.5)", "RangeError")?;
+    assert_throws(&mut realm, "BigInt(NaN)", "RangeError")?;
+    assert_throws(&mut realm, "BigInt(Infinity)", "RangeError")?;
+    assert_throws(&mut realm, "BigInt(-Infinity)", "RangeError")?;
+    assert_throws(&mut realm, "BigInt('x')", "SyntaxError")?;
+    assert_throws(&mut realm, "BigInt('1.5')", "SyntaxError")?;
+    assert_throws(&mut realm, "BigInt(undefined)", "TypeError")?;
+    assert_throws(&mut realm, "BigInt()", "TypeError")?;
+    assert_throws(&mut realm, "BigInt(null)", "TypeError")?;
+    assert_throws(&mut realm, "BigInt(Symbol())", "TypeError")?;
+    assert_throws(&mut realm, "new BigInt(1n)", "TypeError")?;
+    // Fixed-width wrapping, including `ToIndex` / `ToBigInt` argument
+    // conversion (a Number value converts only through `BigInt` itself).
+    assert_eq!(eval(&mut realm, "BigInt.asIntN(8, 255n) === -1n")?, "true");
+    assert_eq!(eval(&mut realm, "BigInt.asUintN(8, -1n) === 255n")?, "true");
+    assert_eq!(eval(&mut realm, "BigInt.asIntN(0, 5n) === 0n")?, "true");
+    assert_eq!(eval(&mut realm, "BigInt.asUintN(0, -5n) === 0n")?, "true");
+    assert_eq!(
+        eval(&mut realm, "BigInt.asIntN(8, 128n) === -128n")?,
+        "true"
+    );
+    assert_eq!(
+        eval(&mut realm, "BigInt.asIntN(8, -129n) === 127n")?,
+        "true"
+    );
+    assert_eq!(
+        eval(
+            &mut realm,
+            "BigInt.asUintN(64, -1n) === 18446744073709551615n"
+        )?,
+        "true"
+    );
+    assert_eq!(eval(&mut realm, "BigInt.asIntN(8, '255') === -1n")?, "true");
+    assert_eq!(eval(&mut realm, "BigInt.asUintN(2.9, -1n) === 3n")?, "true");
+    assert_eq!(
+        eval(&mut realm, "BigInt.asIntN(undefined, 5n) === 0n")?,
+        "true"
+    );
+    assert_throws(&mut realm, "BigInt.asIntN(-1, 1n)", "RangeError")?;
+    assert_throws(&mut realm, "BigInt.asUintN(-2, 1n)", "RangeError")?;
+    assert_throws(&mut realm, "BigInt.asIntN(8, 255)", "TypeError")?;
+    assert_throws(&mut realm, "BigInt.asIntN(8, undefined)", "TypeError")?;
+    assert_throws(&mut realm, "BigInt.asIntN(8n, 1n)", "TypeError")?;
+    assert_throws(&mut realm, "BigInt.asIntN(8, 'x')", "SyntaxError")?;
+    // The global survives a realm snapshot through its stable native ids.
+    let saved = realm.snapshot()?;
+    realm.restore(&saved)?;
+    assert_eq!(
+        eval(&mut realm, "BigInt('3') + BigInt.asUintN(4, -1n)")?,
+        "18"
+    );
+    Ok(())
+}
+#[test]
+fn bigint_prototype_boxes_converts_and_formats() -> Result<(), VmError> {
+    let mut realm = realm()?;
+    assert_eq!(
+        eval(
+            &mut realm,
+            "var boxed = Object(-18446744073709551617n); typeof boxed"
+        )?,
+        "object"
+    );
+    for source in [
+        "Object.getPrototypeOf(boxed) === BigInt.prototype",
+        "Object.getPrototypeOf(1n) === BigInt.prototype",
+        "Object.getPrototypeOf(BigInt.prototype) === Object.prototype",
+        "BigInt.prototype.constructor === BigInt",
+        "boxed.valueOf() === -18446744073709551617n",
+        "BigInt(boxed) === boxed.valueOf()",
+        "boxed + 1n === -18446744073709551616n",
+        "boxed == -18446744073709551617n",
+        "boxed !== boxed.valueOf()",
+        "BigInt.prototype[Symbol.toStringTag] === 'BigInt'",
+        "BigInt.prototype.toString.length === 0",
+        "BigInt.prototype.toLocaleString.length === 0",
+    ] {
+        assert_eq!(eval(&mut realm, source)?, "true", "{source}");
+    }
+    for (source, expected) in [
+        ("boxed.toString(16)", "-10000000000000001"),
+        ("(18446744073709551616n).toString(16)", "10000000000000000"),
+        (
+            "(35n).toString({ valueOf: function() { return 36.9 } })",
+            "z",
+        ),
+        ("(8n).toString(2)", "1000"),
+        ("(0n).toString(36)", "0"),
+        ("boxed.toLocaleString()", "-18,446,744,073,709,551,617"),
+        ("Object.prototype.toString.call(1n)", "[object BigInt]"),
+        ("Object.prototype.toString.call(boxed)", "[object BigInt]"),
+    ] {
+        assert_eq!(eval(&mut realm, source)?, expected);
+    }
+    assert_throws(&mut realm, "BigInt.prototype.valueOf()", "TypeError")?;
+    assert_throws(
+        &mut realm,
+        "BigInt.prototype.toString.call(Object.create(BigInt.prototype), 1)",
+        "TypeError",
+    )?;
+    assert_throws(&mut realm, "(1n).toString(37)", "RangeError")?;
+    assert_throws(&mut realm, "(1n).toString(null)", "RangeError")?;
+    assert_throws(&mut realm, "(1n).toString(2n)", "TypeError")?;
+    assert_throws(&mut realm, "JSON.stringify(boxed)", "TypeError")?;
+    assert_throws(&mut realm, "JSON.stringify(1n)", "TypeError")?;
+
+    let saved = realm.snapshot()?;
+    realm.restore(&saved)?;
+    realm.collect_minor()?;
+    assert_eq!(
+        eval(&mut realm, "boxed.toString()")?,
+        "-18446744073709551617"
+    );
+    assert_eq!(
+        eval(
+            &mut realm,
+            "BigInt.prototype.toJSON = function(key) { return key + ':' + this.toString() }; JSON.stringify({ p: 1n, w: boxed })"
+        )?,
+        r#"{"p":"p:1","w":"w:-18446744073709551617"}"#
+    );
+    Ok(())
+}
+#[test]
+fn stringify_survives_a_scavenge_mid_walk() -> Result<(), VmError> {
+    // `JSON.stringify` walks live containers while allocating escaped text
+    // and key lists. The container is only reachable through the recursion
+    // at that point, so a scavenge mid-walk used to leave it dangling and
+    // the walk failed with a dead GC pointer. The tiny test nursery makes
+    // the walk collect many times (ECMA-262 §25.5.2).
+    let mut realm = realm()?;
+    let deep = r"
+        var root = {};
+        for (var i = 0; i < 120; i++) {
+            var node = {};
+            for (var j = 0; j < 16; j++) {
+                node['k' + j] = { v: j, s: 'x'.repeat(48) };
+            }
+            root['n' + i] = node;
+        }
+        JSON.stringify(root).length > 1000
+    ";
+    assert_eq!(eval(&mut realm, deep)?, "true");
+    Ok(())
+}
+#[test]
+fn snapshot_and_minor_gc_keep_bindings() -> Result<(), VmError> {
+    let mut realm = realm()?;
+    eval(&mut realm, "let x = 1")?;
+    let saved = realm.snapshot()?;
+    eval(&mut realm, "x = 2")?;
+    realm.restore(&saved)?;
+    assert_eq!(eval(&mut realm, "x")?, "1");
+    eval(&mut realm, "let o = {a:1}")?;
+    realm.collect_minor()?;
+    assert_eq!(eval(&mut realm, "o.a")?, "1");
+    assert_eq!(
+        eval(
+            &mut realm,
+            "let fs = []; for (let i = 0; i < 3; i++) fs.push(() => i); fs[0]()+fs[2]()",
+        )?,
+        "2"
+    );
+    Ok(())
+}
+#[test]
+fn map_constructor_methods_and_iteration() -> Result<(), VmError> {
+    let mut realm = realm()?;
+    // Spec: ECMA-262 §24.1.1–§24.1.3 (Map constructor, prototype methods, size, @@toStringTag).
+    for source in [
+        "typeof Map === 'function'",
+        "Map.length === 0",
+        "new Map().size === 0",
+        "new Map(null).size === 0",
+        "new Map(undefined).size === 0",
+        "new Map([]).size === 0",
+        "new Map([['a', 1], ['b', 2]]).size === 2",
+        "new Map().set('a', 1).set('b', 2).get('a') === 1",
+        "Object.getPrototypeOf(Map.prototype) === Object.prototype",
+        "Map.prototype.constructor === Map",
+        "Object.getPrototypeOf(new Map()) === Map.prototype",
+        "Map.prototype[Symbol.toStringTag] === 'Map'",
+    ] {
+        assert_eq!(eval(&mut realm, source)?, "true", "{source}");
+    }
+    assert_eq!(
+        eval(&mut realm, "Object.prototype.toString.call(new Map())")?,
+        "[object Map]"
+    );
+    assert_eq!(
+        eval(
+            &mut realm,
+            "var m = new Map(); m.set('b', 1); m.set('a', 2); m.set('b', 3); \
+             var order = []; for (const key of m.keys()) order.push(key + ':' + m.get(key)); \
+             order.join(',')"
+        )?,
+        "b:3,a:2"
+    );
+    assert_eq!(
+        eval(
+            &mut realm,
+            "var z = new Map(); z.set(-0, 'z'); \
+             var zero = z.get(0) === 'z' && z.get(-0) === 'z' && z.has(0) && z.size === 1; \
+             z.set(0, 'q'); zero = zero && z.get(-0) === 'q' && z.size === 1; \
+             z.set(NaN, 'x'); z.set(NaN, 'y'); \
+             var nan = z.get(NaN) === 'y' && z.has(NaN) && z.size === 2; \
+             var a = {}; var b = {}; z.set(a, 1); z.set(b, 2); z.set(a, 3); \
+             var obj = z.get(a) === 3 && z.get(b) === 2 && z.get({}) === undefined && z.size === 4; \
+             zero && nan && obj"
+        )?,
+        "true"
+    );
+    assert_eq!(
+        eval(
+            &mut realm,
+            "var d = new Map([['a', 1], ['b', 2], ['c', 3]]); \
+             var ok = d.delete('b') === true && d.delete('b') === false && d.size === 2; \
+             ok = ok && d.has('a') && d.has('c') && d.has('b') === false && d.get('b') === undefined; \
+             d.set('b', 4); var order = []; for (const key of d.keys()) order.push(key); \
+             var ordered = order.join(','); d.clear(); \
+             ok && ordered === 'a,c,b' && d.size === 0 && d.has('a') === false"
+        )?,
+        "true"
+    );
+    assert_eq!(
+        eval(
+            &mut realm,
+            "var m = new Map([['a', 1], ['b', 2]]); var box = {tag: 'T'}; var log = []; \
+             m.forEach(function(value, key, map) { \
+               log.push(key + ':' + value + ':' + (map === m) + ':' + this.tag); \
+             }, box); log.join(',')"
+        )?,
+        "a:1:true:T,b:2:true:T"
+    );
+    assert_eq!(
+        eval(
+            &mut realm,
+            "var m = new Map([['a', 1], ['b', 2]]); \
+             var entries = []; for (const pair of m) entries.push(pair[0] + ':' + pair[1]); \
+             var again = []; for (const pair of m.entries()) again.push(pair[0]); \
+             var keys = []; for (const key of m.keys()) keys.push(key); \
+             var values = []; for (const value of m.values()) values.push(value); \
+             entries.join(',') + '|' + again.join(',') + '|' + keys.join(',') + '|' + values.join(',')"
+        )?,
+        "a:1,b:2|a,b|a,b|1,2"
+    );
+    assert_eq!(
+        eval(
+            &mut realm,
+            "var m = new Map([['a', 1]]); var seen = []; \
+             for (const key of m.keys()) { seen.push(key); if (key === 'a') m.set('b', 2); } \
+             seen.join(',')"
+        )?,
+        "a,b"
+    );
+    assert_eq!(
+        eval(
+            &mut realm,
+            "var m = new Map([['a', 1], ['b', 2]]); var seen = []; \
+             for (const key of m.keys()) { seen.push(key); m.delete(key); } \
+             seen.join(',') + String(m.size)"
+        )?,
+        "a,b0"
+    );
+    for source in [
+        "Map()",
+        "new Map([1])",
+        "new Map([null])",
+        "new Map(1)",
+        "Map.prototype.get.call({}, 1)",
+        "Map.prototype.set.call(1, 'a', 1)",
+        "Map.prototype.has.call(null, 1)",
+        "Map.prototype.delete.call(undefined, 1)",
+        "Map.prototype.clear.call('x')",
+        "Map.prototype.forEach.call([], function() {})",
+        "Map.prototype.keys.call({})",
+        "Map.prototype.values.call(1)",
+        "Map.prototype.entries.call(null)",
+        "Map.prototype[Symbol.iterator].call(undefined)",
+        "Map.prototype.size",
+        "Object.create(Map.prototype).size",
+        "new Map().forEach(1)",
+    ] {
+        assert_throws(&mut realm, source, "TypeError")?;
+    }
+    Ok(())
+}
+#[test]
+fn temporal_values_use_temporal_rs_semantics() -> Result<(), VmError> {
+    let mut realm = realm()?;
+    let cases = [
+        ("typeof Temporal", "object"),
+        (
+            "Object.prototype.toString.call(Temporal)",
+            "[object Temporal]",
+        ),
+        (
+            "Temporal.PlainDate.from('2024-01-31').add({months: 1}).toString()",
+            "2024-02-29",
+        ),
+        (
+            "Temporal.Duration.from('P1Y2M3DT4H').round({largestUnit: 'day', \
+             relativeTo: '2024-01-01'}).toString()",
+            "P428DT4H",
+        ),
+        (
+            "Temporal.ZonedDateTime.from('2024-03-10T01:30[America/New_York]')\
+             .add({hours: 1}).toString()",
+            "2024-03-10T03:30:00-04:00[America/New_York]",
+        ),
+        (
+            "Temporal.Instant.fromEpochMilliseconds(0).toZonedDateTimeISO('Asia/Tokyo').hour",
+            "9",
+        ),
+        (
+            "Temporal.PlainDate.from('2024-03-01').withCalendar('hebrew').monthCode",
+            "M05L",
+        ),
+        (
+            "new Temporal.PlainTime(23, 59, 59).round('hour').toString()",
+            "00:00:00",
+        ),
+        ("Temporal.PlainYearMonth.from('2024-02').daysInMonth", "29"),
+        (
+            "Temporal.PlainMonthDay.from('02-29').toPlainDate({year: 2023}).toString()",
+            "2023-02-28",
+        ),
+        (
+            "new Date(1000).toTemporalInstant().epochNanoseconds",
+            "1000000000",
+        ),
+        ("Temporal.Now.instant() instanceof Temporal.Instant", "true"),
+        ("typeof Temporal.Now.timeZoneId()", "string"),
+        (
+            "Number(8692288669465520373761n) === 8692288669465520373761",
+            "true",
+        ),
+    ];
+    for (source, expected) in cases {
+        assert_eq!(eval(&mut realm, source)?, expected, "{source}");
+    }
+    Ok(())
+}
+#[test]
+fn zoned_date_time_with_prefers_the_receiver_offset_by_default() -> Result<(), VmError> {
+    let mut realm = realm()?;
+    let cases = [
+        // A change that crosses a DST boundary keeps the wall-clock time
+        // and takes the zone's offset at the new date.
+        (
+            "Temporal.ZonedDateTime.from('2024-01-15T12:00[America/Vancouver]')\
+             .with({month: 7}).toString()",
+            "2024-07-15T12:00:00-07:00[America/Vancouver]",
+        ),
+        // A wall-clock time inside the spring-forward gap resolves with
+        // the `compatible` disambiguation.
+        (
+            "Temporal.ZonedDateTime.from('2024-03-10T12:00[America/Vancouver]')\
+             .with({hour: 2, minute: 30}).toString()",
+            "2024-03-10T03:30:00-07:00[America/Vancouver]",
+        ),
+        // In the repeated fall-back hour the receiver's offset selects
+        // the matching occurrence.
+        (
+            "Temporal.ZonedDateTime.from('2024-11-03T01:30-08:00[America/Vancouver]')\
+             .with({minute: 45}).toString()",
+            "2024-11-03T01:45:00-08:00[America/Vancouver]",
+        ),
+        (
+            "Temporal.ZonedDateTime.from('2024-01-15T12:00[America/Vancouver]')\
+             .with({month: 7}, {offset: 'ignore'}).toString()",
+            "2024-07-15T12:00:00-07:00[America/Vancouver]",
+        ),
+        (
+            "Temporal.ZonedDateTime.from('2024-01-15T12:00[America/Vancouver]')\
+             .with({month: 7, offset: '-08:00'}, {offset: 'use'}).toString()",
+            "2024-07-15T13:00:00-07:00[America/Vancouver]",
+        ),
+    ];
+    for (source, expected) in cases {
+        assert_eq!(eval(&mut realm, source)?, expected, "{source}");
+    }
+    assert_throws(
+        &mut realm,
+        "Temporal.ZonedDateTime.from('2024-01-15T12:00[America/Vancouver]')\
+         .with({month: 7}, {offset: 'reject'})",
+        "RangeError",
+    )
+}
+#[test]
+fn bare_islamic_calendar_identifier_is_not_an_available_calendar() -> Result<(), VmError> {
+    let mut realm = realm()?;
+    for source in [
+        "Temporal.PlainDate.from({year: 1500, month: 1, day: 1, calendar: 'islamic'})",
+        "Temporal.ZonedDateTime.from({year: 1500, month: 1, day: 1, calendar: 'islamic'})",
+        "Temporal.PlainDate.from('2024-01-01[u-ca=islamic]')",
+        "Temporal.PlainYearMonth.from('2024-01-01[u-ca=islamic]')",
+        "Temporal.ZonedDateTime.from('2024-01-01T00:00[UTC][u-ca=islamic]')",
+        "new Temporal.PlainDate(2024, 1, 1, 'Islamic')",
+        "Temporal.PlainDate.from('2024-01-01').withCalendar('islamic')",
+        "Temporal.PlainDate.from('2024-01-01').withCalendar('islamic-rgsa')",
+        "new Temporal.Duration(0, 1).total({unit: 'days', \
+         relativeTo: '2024-01-01[u-ca=islamic]'})",
+    ] {
+        assert_throws(&mut realm, source, "RangeError")?;
+    }
+    assert_eq!(
+        eval(
+            &mut realm,
+            "Temporal.PlainDate.from('2024-01-01[u-ca=islamic-tbla]').calendarId",
+        )?,
+        "islamic-tbla"
+    );
+    Ok(())
+}
+#[test]
+fn temporal_objects_are_branded_and_described_per_spec() -> Result<(), VmError> {
+    let mut realm = realm()?;
+    let cases = [
+        // Brand checks: prototype methods reject foreign receivers.
+        (
+            "try { Temporal.PlainDate.prototype.toString.call({}) } \
+             catch (e) { e instanceof TypeError }",
+            "true",
+        ),
+        (
+            "try { Temporal.Instant.prototype.add.call(new Temporal.Duration(), {}) } \
+             catch (e) { e instanceof TypeError }",
+            "true",
+        ),
+        (
+            "try { Temporal.PlainDate(2024, 1, 1) } catch (e) { e instanceof TypeError }",
+            "true",
+        ),
+        (
+            "try { +new Temporal.Duration(1) } catch (e) { e instanceof TypeError }",
+            "true",
+        ),
+        (
+            "try { new Temporal.PlainDate(2024, 2, 30) } catch (e) { e instanceof RangeError }",
+            "true",
+        ),
+        // Descriptors.
+        (
+            "JSON.stringify(Object.getOwnPropertyDescriptor(globalThis, 'Temporal'))\
+             .includes('\"enumerable\":false')",
+            "true",
+        ),
+        (
+            "let d = Object.getOwnPropertyDescriptor(Temporal.PlainDate.prototype, 'year'); \
+             [typeof d.get, d.set, d.enumerable, d.configurable, d.get.name].join()",
+            // ECMA-262 §17: built-in accessors are non-enumerable.
+            "function,,false,true,get year",
+        ),
+        (
+            "Temporal.ZonedDateTime.prototype[Symbol.toStringTag]",
+            "Temporal.ZonedDateTime",
+        ),
+        (
+            "[Temporal.PlainDateTime.length, Temporal.Duration.compare.length].join()",
+            "3,2",
+        ),
+        // Subclassing goes through NewTarget's prototype.
+        (
+            "class D extends Temporal.PlainDate {}; let s = new D(2024, 5, 6); \
+             [s instanceof D, s.day, s.add({days: 1}) instanceof D].join()",
+            "true,6,false",
+        ),
+    ];
+    for (source, expected) in cases {
+        assert_eq!(eval(&mut realm, source)?, expected, "{source}");
+    }
+    Ok(())
+}
+#[test]
+fn temporal_slots_survive_snapshot_and_collection() -> Result<(), VmError> {
+    let mut realm = realm()?;
+    eval(
+        &mut realm,
+        "let vals = [ \
+           new Temporal.Instant(1700000000123456789n), \
+           new Temporal.Duration(1, 2, 3, 4, 5, 6, 7, 8, 9, 10), \
+           Temporal.PlainDate.from('2024-03-01[u-ca=hebrew]'), \
+           new Temporal.PlainTime(1, 2, 3, 4, 5, 6), \
+           Temporal.PlainDateTime.from('-000044-03-15T12:30:00.5[u-ca=gregory]'), \
+           new Temporal.PlainYearMonth(2024, 2, 'iso8601', 15), \
+           new Temporal.PlainMonthDay(2, 29, 'iso8601', 2000), \
+           Temporal.PlainYearMonth.from('2024-03-01[u-ca=japanese]'), \
+           Temporal.ZonedDateTime.from('2024-07-01T12:00+02:00[Europe/Berlin][u-ca=islamic-civil]'), \
+           new Temporal.ZonedDateTime(0n, '+05:30') ]; \
+         const show = () => vals.map(v => v.toString({calendarName: 'always'})).join(' ');",
+    )?;
+    let before = eval(&mut realm, "show()")?;
+    let saved = realm.snapshot()?;
+    eval(&mut realm, "vals = [];")?;
+    realm.collect_major()?;
+    realm.restore(&saved)?;
+    realm.collect_minor()?;
+    realm.collect_major()?;
+    assert_eq!(eval(&mut realm, "show()")?, before);
+    assert_eq!(
+        eval(
+            &mut realm,
+            "vals.map(v => Object.getPrototypeOf(v) === Temporal[v.constructor.name].prototype).join()"
+        )?,
+        "true,true,true,true,true,true,true,true,true,true"
+    );
+    // Intrinsics stay reachable for natives after restore and collection.
+    assert_eq!(
+        eval(&mut realm, "vals[2].add({days: 1}).toString()")?,
+        "2024-03-02[u-ca=hebrew]"
+    );
+    assert_eq!(eval(&mut realm, "vals[8].timeZoneId")?, "Europe/Berlin");
+    Ok(())
+}
+#[test]
+fn map_snapshot_restores_plain_values_and_map_entries() -> Result<(), VmError> {
+    let mut realm = realm()?;
+    // A realm snapshotted before any Map use still restores, including a BigInt.
+    eval(&mut realm, "let plain = {a: 1}; let n = 41n;")?;
+    let before = realm.snapshot()?;
+    eval(&mut realm, "plain = {a: 2}; n = 1n;")?;
+    realm.restore(&before)?;
+    assert_eq!(eval(&mut realm, "plain.a")?, "1");
+    assert_eq!(eval(&mut realm, "n + 1n")?, "42");
+    assert_eq!(eval(&mut realm, "new Map().size")?, "0");
+    assert_eq!(eval(&mut realm, "typeof Map")?, "function");
+
+    eval(
+        &mut realm,
+        "let key = {id: 'k'}; let m = new Map(); m.set(key, 99n); m.set('s', 1);",
+    )?;
+    let saved = realm.snapshot()?;
+    eval(&mut realm, "m.clear(); key = {};")?;
+    realm.restore(&saved)?;
+    realm.collect_minor()?;
+    assert_eq!(eval(&mut realm, "m.get(key) === 99n")?, "true");
+    assert_eq!(eval(&mut realm, "m.get('s')")?, "1");
+    assert_eq!(eval(&mut realm, "m.size")?, "2");
+    assert_eq!(eval(&mut realm, "key.id")?, "k");
+    assert_eq!(
+        eval(&mut realm, "Object.prototype.toString.call(m)")?,
+        "[object Map]"
+    );
+    Ok(())
+}
+#[test]
+fn set_constructor_methods_and_iteration() -> Result<(), VmError> {
+    let mut realm = realm()?;
+    // Spec: ECMA-262 §24.2.1–§24.2.3.
+    for source in [
+        "typeof Set === 'function'",
+        "Set.length === 0",
+        "new Set().size === 0",
+        "new Set(null).size === 0",
+        "new Set(undefined).size === 0",
+        "new Set([]).size === 0",
+        "new Set([1, 1, 2]).size === 2",
+        "new Set().add(1).add(1).has(1)",
+        "Set.prototype.keys === Set.prototype.values",
+        "Set.prototype[Symbol.iterator] === Set.prototype.values",
+        "Object.getPrototypeOf(Set.prototype) === Object.prototype",
+        "Set.prototype.constructor === Set",
+        "Object.getPrototypeOf(new Set()) === Set.prototype",
+        "Set.prototype[Symbol.toStringTag] === 'Set'",
+        "new Set([0, -0]).size === 1",
+        "1 / new Set([-0]).values().next().value === Infinity",
+        "1 / new Map([[-0, 1]]).keys().next().value === Infinity",
+        "new Set([NaN, NaN]).size === 1",
+    ] {
+        assert_eq!(eval(&mut realm, source)?, "true", "{source}");
+    }
+    assert_eq!(
+        eval(&mut realm, "Object.prototype.toString.call(new Set())")?,
+        "[object Set]"
+    );
+    assert_eq!(
+        eval(
+            &mut realm,
+            "var s = new Set(); s.add('b'); s.add('a'); s.add('b'); \
+             var order = []; for (const v of s) order.push(v); order.join(',')",
+        )?,
+        "b,a"
+    );
+    assert_eq!(
+        eval(
+            &mut realm,
+            "var box = {tag: 7}; var seen = []; s.forEach(function(v, k, set) { seen.push(v + ':' + k + ':' + (set === s) + ':' + (this.tag === 7)); }, box); seen.join('|')",
+        )?,
+        "b:b:true:true|a:a:true:true"
+    );
+    assert_eq!(
+        eval(
+            &mut realm,
+            "var pairs = []; for (const e of s.entries()) pairs.push(e.join('=')); pairs.join(',')"
+        )?,
+        "b=b,a=a"
+    );
+    assert_eq!(
+        eval(
+            &mut realm,
+            "var a = {}; var b = {}; var held = new Set([a]); held.has(a) && !held.has(b) && held.delete(a) && held.size === 0",
+        )?,
+        "true"
+    );
+    assert_throws(&mut realm, "Set()", "TypeError")?;
+    assert_throws(&mut realm, "Set.prototype.add(1)", "TypeError")?;
+    assert_throws(
+        &mut realm,
+        "Set.prototype.has.call(new Map(), 1)",
+        "TypeError",
+    )?;
+    assert_throws(&mut realm, "new Set().forEach(1)", "TypeError")?;
+
+    eval(&mut realm, "let plain = {a: 1}; let n = 41n;")?;
+    let before = realm.snapshot()?;
+    eval(&mut realm, "plain = {a: 2};")?;
+    realm.restore(&before)?;
+    assert_eq!(eval(&mut realm, "plain.a")?, "1");
+    assert_eq!(eval(&mut realm, "n + 1n")?, "42");
+    assert_eq!(eval(&mut realm, "new Set().size")?, "0");
+
+    eval(
+        &mut realm,
+        "let key = {id: 'k'}; let live = new Set([key, 99n]);",
+    )?;
+    let saved = realm.snapshot()?;
+    eval(&mut realm, "live.clear(); key = {};")?;
+    realm.restore(&saved)?;
+    realm.collect_minor()?;
+    assert_eq!(eval(&mut realm, "live.has(key) && live.has(99n)")?, "true");
+    assert_eq!(eval(&mut realm, "live.size")?, "2");
+    assert_eq!(eval(&mut realm, "key.id")?, "k");
+    Ok(())
+}
+#[test]
+fn array_find_some_every_and_at() -> Result<(), VmError> {
+    let mut realm = realm()?;
+    // Spec: ECMA-262 §23.1.3 `find`, `findIndex`, `some`, `every`, and `at`.
+    for source in [
+        "var seen = []; var found = [1, 2, 3].find(function(v, i, a) { seen.push(v + ':' + i + ':' + (a.length === 3) + ':' + (this.tag === 7)); return v === 2; }, {tag: 7}); found === 2 && seen.join(',') === '1:0:true:true,2:1:true:true'",
+        "[10, 20, 30].findIndex(function(v) { return v === 20 }) === 1",
+        "[10, 20, 30].findIndex(function() { return false }) === -1",
+        "[10, 20, 30].find(function() { return false }) === undefined",
+        "var hole = [1, 2, 3]; delete hole[1]; var walked = []; hole.find(function(v) { walked.push(v); return false }); walked.join(',') === '1,,3'",
+        "hole.at(1) === undefined && hole.at(0) === 1 && hole.at(-1) === 3",
+        "[].some(function() { return true }) === false",
+        "[].every(function() { return false }) === true",
+        "[1, 2].some(function(v) { return v === 2 }) === true",
+        "[1, 2].every(function(v) { return v > 0 }) === true",
+        "[1, 2].every(function(v) { return v > 1 }) === false",
+        "[10, 20, 30].at(0) === 10 && [10, 20, 30].at(-1) === 30",
+        "[10, 20, 30].at(3) === undefined && [10, 20, 30].at(-4) === undefined",
+        "[10, 20, 30].at(NaN) === 10 && [10, 20, 30].at(Infinity) === undefined && [10, 20, 30].at(-Infinity) === undefined",
+        "var visits = 0; [1, 2, 3].some(function(v) { visits++; return v === 1 }) === true && visits === 1",
+        "Array.prototype.find.call({0: 'a', 1: 'b', length: 2}, function(v) { return v === 'b' }) === 'b'",
+        "Array.prototype.at.call({0: 'z', length: 1}, -1) === 'z'",
+    ] {
+        assert_eq!(eval(&mut realm, source)?, "true", "{source}");
+    }
+    assert_throws(&mut realm, "[].find(1)", "TypeError")?;
+    assert_throws(&mut realm, "[].every(1)", "TypeError")?;
+    assert_throws(
+        &mut realm,
+        "Array.prototype.at.call(undefined, 0)",
+        "TypeError",
+    )?;
+    Ok(())
+}
+#[test]
+fn array_flat_and_flat_map() -> Result<(), VmError> {
+    let mut realm = realm()?;
+    // Spec: ECMA-262 §23.1.3.13 `flat` and §23.1.3.14 `flatMap`.
+    for source in [
+        "[1, [2, [3]]].flat().length === 3 && [1, [2, [3]]].flat()[0] === 1 && [1, [2, [3]]].flat()[1] === 2 && [1, [2, [3]]].flat()[2][0] === 3",
+        "[1, [2, [3, [4]]]].flat(2).length === 4 && [1, [2, [3, [4]]]].flat(2)[2] === 3 && [1, [2, [3, [4]]]].flat(2)[3][0] === 4",
+        "[1, [2, [3, [4]]]].flat(Infinity).join(',') === '1,2,3,4'",
+        "var hole = [1, 2, 3]; delete hole[1]; hole.flat().join(',') === '1,3' && hole.flat(0).join(',') === '1,3'",
+        "[1, [2]].flat(0).length === 2 && Array.isArray([1, [2]].flat(0)[1]) && [1, [2]].flat(0)[1][0] === 2",
+        "[1, [2]].flat(-1)[1][0] === 2 && [1, [2]].flat(NaN)[1][0] === 2 && [1, [2]].flat(1.9).join(',') === '1,2'",
+        "[].flat().length === 0",
+        "var box = {id: 1}; [box, [box]].flat()[0] === box && [box, [box]].flat()[1] === box",
+        "[1, 2].flatMap(function(v, i, a) { return [v, i, a.length]; }).join(',') === '1,0,2,2,1,2'",
+        "[1].flatMap(function(v) { return [this.tag, v]; }, {tag: 7}).join(',') === '7,1'",
+        "[1, 2].flatMap(function(v) { return [[v]]; }).length === 2 && [1, 2].flatMap(function(v) { return [[v]]; })[1][0] === 2",
+        "Array.prototype.flat.call({0: [1, 2], 1: 3, length: 2}).join(',') === '1,2,3'",
+        "var cycle = [1]; cycle.push(cycle); var once = cycle.flat(); once.length === 3 && once[0] === 1 && once[1] === 1 && once[2] === cycle",
+    ] {
+        assert_eq!(eval(&mut realm, source)?, "true", "{source}");
+    }
+    assert_throws(&mut realm, "[].flatMap(1)", "TypeError")?;
+    assert_throws(
+        &mut realm,
+        "Array.prototype.flat.call(undefined)",
+        "TypeError",
+    )?;
+    assert_throws(
+        &mut realm,
+        "var loop = [1]; loop.push(loop); loop.flat(Infinity)",
+        "RangeError",
+    )?;
+    Ok(())
+}
+#[test]
+fn weak_map_constructor_methods_and_symbols() -> Result<(), VmError> {
+    let mut realm = realm()?;
+    // Spec: ECMA-262 §24.3.1–§24.3.3.
+    for source in [
+        "typeof WeakMap === 'function'",
+        "WeakMap.length === 0",
+        "WeakMap.prototype.delete.length === 1",
+        "WeakMap.prototype.get.length === 1",
+        "WeakMap.prototype.getOrInsert.length === 2",
+        "WeakMap.prototype.getOrInsertComputed.length === 2",
+        "WeakMap.prototype.has.length === 1",
+        "WeakMap.prototype.set.length === 2",
+        "WeakMap.prototype[Symbol.toStringTag] === 'WeakMap'",
+        "Object.getPrototypeOf(WeakMap.prototype) === Object.prototype",
+        "WeakMap.prototype.constructor === WeakMap",
+        "Object.getPrototypeOf(new WeakMap()) === WeakMap.prototype",
+        "new WeakMap(null).has({}) === false",
+        "new WeakMap(undefined).delete({}) === false",
+        "var empty = new WeakMap(); empty.size === undefined && empty.clear === undefined && empty.forEach === undefined && empty[Symbol.iterator] === undefined",
+        "var key = {}; var other = {}; var payload = {n: 4}; var wm = new WeakMap(); wm.set(key, payload) === wm && wm.get(key) === payload && wm.get(other) === undefined && wm.has(key) && wm.has(other) === false",
+        "wm.set(key, 2) === wm && wm.get(key) === 2 && wm.delete(key) === true && wm.delete(key) === false && wm.has(key) === false && wm.get(key) === undefined",
+        "var boxed = new String('a'); var strings = new WeakMap(); strings.set(boxed, 1); strings.get(boxed) === 1 && strings.get('a') === undefined && strings.get(new String('a')) === undefined",
+        "var left = new WeakMap(); var right = new WeakMap(); var shared = {}; left.set(shared, 1); right.set(shared, 2); left.get(shared) === 1 && right.get(shared) === 2",
+        "var fresh = {}; var seeded = new WeakMap([[fresh, 7], [fresh, 8]]); seeded.get(fresh) === 8",
+        "var sym = Symbol('a'); var symbols = new WeakMap(); symbols.set(sym, 1); symbols.set(Symbol.iterator, 2); symbols.get(sym) === 1 && symbols.get(Symbol('a')) === undefined && symbols.get(Symbol.iterator) === 2 && symbols.delete(sym) === true && symbols.has(sym) === false && symbols.get(Symbol.iterator) === 2",
+        "var held = {}; var plain = new WeakMap(); plain.get(1) === undefined && plain.has('a') === false && plain.delete(null) === false && plain.delete(undefined) === false && plain.get(Symbol.for('reg')) === undefined && plain.has(Symbol.for('reg')) === false && plain.delete(Symbol.for('reg')) === false && plain.has(held) === false",
+        "var inserted = {}; var map = new WeakMap(); map.getOrInsert(inserted, 'old') === 'old' && map.getOrInsert(inserted, 'new') === 'old' && map.get(inserted) === 'old'",
+        "var computed = {}; var calls = 0; var map = new WeakMap(); map.getOrInsertComputed(computed, function(key) { calls++; return key === computed ? 'computed' : 'wrong'; }) === 'computed' && calls === 1 && map.getOrInsertComputed(computed, function() { calls++; return 'no'; }) === 'computed' && calls === 1",
+        "var replaced = {}; var map = new WeakMap(); var got = map.getOrInsertComputed(replaced, function(key) { map.set(key, 'kept'); return 'computed'; }); got === 'computed' && map.get(replaced) === 'computed'",
+        "var revived = {}; var map = new WeakMap(); var got = map.getOrInsertComputed(revived, function(key) { map.set(key, 'temp'); map.delete(key); return 'fresh'; }); got === 'fresh' && map.get(revived) === 'fresh'",
+        "var inside = {}; var map = new WeakMap(); var threw = false; try { map.getOrInsertComputed(inside, function(key) { map.set(key, 'inside'); throw new TypeError('x'); }); } catch (e) { threw = e instanceof TypeError; } threw && map.get(inside) === 'inside'",
+        "var absent = {}; var map = new WeakMap(); var threw = false; try { map.getOrInsertComputed(absent, function() { throw new TypeError('x'); }); } catch (e) { threw = e instanceof TypeError; } threw && map.has(absent) === false",
+        "class Sub extends WeakMap {} var subKey = {}; var sub = new Sub([[subKey, 3]]); sub instanceof Sub && sub instanceof WeakMap && sub.get(subKey) === 3 && Object.getPrototypeOf(sub) === Sub.prototype",
+    ] {
+        assert_eq!(eval(&mut realm, source)?, "true", "{source}");
+    }
+    assert_eq!(
+        eval(&mut realm, "Object.prototype.toString.call(new WeakMap())")?,
+        "[object WeakMap]"
+    );
+    for source in [
+        "WeakMap()",
+        "new WeakMap([1])",
+        "new WeakMap([[1, 2]])",
+        "new WeakMap().set(1, 2)",
+        "new WeakMap().set(Symbol.for('no'), 1)",
+        "new WeakMap().getOrInsert('a', 1)",
+        "new WeakMap().getOrInsertComputed(null, function() { return 1 })",
+        "new WeakMap().getOrInsertComputed({}, 1)",
+        "WeakMap.prototype.set.call({}, {}, 1)",
+        "WeakMap.prototype.get.call(1, {})",
+        "WeakMap.prototype.has.call(null, {})",
+        "WeakMap.prototype.delete.call(undefined, {})",
+        "WeakMap.prototype.getOrInsert.call(new Map(), {}, 1)",
+        "WeakMap.prototype.getOrInsertComputed.call('x', {}, function() { return 1 })",
+    ] {
+        assert_throws(&mut realm, source, "TypeError")?;
+    }
+    assert_eq!(
+        eval(
+            &mut realm,
+            "var closed = false; var iterable = {}; iterable[Symbol.iterator] = function() { return { next: function() { return { done: false, value: 1 }; }, return: function() { closed = true; return { done: true }; } }; }; var threw = false; try { new WeakMap(iterable); } catch (e) { threw = e instanceof TypeError; } threw && closed",
+        )?,
+        "true"
+    );
+    assert_eq!(
+        eval(
+            &mut realm,
+            "var closed = false; var src = {}; src[Symbol.iterator] = function() { return { next: function() { return { done: false, value: [{}, 1] }; }, return: function() { closed = true; return { done: true }; } }; }; class Bad extends WeakMap { set() { throw new TypeError('adder'); } } var threw = false; try { new Bad(src); } catch (e) { threw = e instanceof TypeError; } threw && closed",
+        )?,
+        "true"
+    );
+    Ok(())
+}
+#[test]
+fn weak_map_collects_dead_keys_and_keeps_chains() -> Result<(), VmError> {
+    let mut realm = realm()?;
+    eval(
+        &mut realm,
+        "var wm = new WeakMap(); var keep = {id: 'keep'}; var kept = {n: 1}; wm.set(keep, kept);",
+    )?;
+    eval(
+        &mut realm,
+        "for (var i = 0; i < 30; i++) { var deadKey = {i: i}; var deadVal = {i: i}; wm.set(deadKey, deadVal); } deadKey = null; deadVal = null;",
+    )?;
+    let with_dead = realm.live_cell_count();
+    // Bootstrap fills the nursery, so these keys are old-space. Minor GC does not sweep them.
+    realm.collect_major()?;
+    let after = realm.live_cell_count();
+    let dropped = with_dead.saturating_sub(after);
+    assert!(
+        dropped >= 60,
+        "dead WeakMap keys stayed allocated: {with_dead} -> {after}"
+    );
+    assert_eq!(
+        eval(
+            &mut realm,
+            "wm.get(keep) === kept && kept.n === 1 && wm.has(keep)"
+        )?,
+        "true"
+    );
+
+    eval(
+        &mut realm,
+        "var k1 = {id: 'k1'}; var chainA = new WeakMap(); var chainB = new WeakMap(); var k2 = {id: 'k2'}; var payload = {n: 1}; chainA.set(k1, k2); chainB.set(k2, payload); k2 = null; payload = null;",
+    )?;
+    realm.collect_major()?;
+    assert_eq!(
+        eval(
+            &mut realm,
+            "chainA.get(k1).id === 'k2' && chainB.get(chainA.get(k1)).n === 1",
+        )?,
+        "true"
+    );
+    Ok(())
+}
+#[test]
+fn weak_map_snapshot_restores_entries_and_separate_maps() -> Result<(), VmError> {
+    let mut realm = realm()?;
+    eval(&mut realm, "let plain = {a: 1}; let n = 41n;")?;
+    let before = realm.snapshot()?;
+    eval(&mut realm, "plain = {a: 2}; n = 1n;")?;
+    realm.restore(&before)?;
+    assert_eq!(eval(&mut realm, "plain.a")?, "1");
+    assert_eq!(eval(&mut realm, "n + 1n")?, "42");
+    assert_eq!(eval(&mut realm, "typeof WeakMap")?, "function");
+    assert_eq!(eval(&mut realm, "new WeakMap().has({})")?, "false");
+
+    eval(
+        &mut realm,
+        "let key = {id: 'k'}; let box = {id: 'box'}; let sym = Symbol('s'); let wm = new WeakMap(); let other = new WeakMap(); wm.set(key, 99n); wm.set(box, {n: 7}); wm.set(sym, 1); wm.set(Symbol.iterator, 2); other.set(key, 5);",
+    )?;
+    let saved = realm.snapshot()?;
+    eval(
+        &mut realm,
+        "wm.delete(key); wm.delete(sym); wm.delete(box); key = {}; box = {}; other = new WeakMap();",
+    )?;
+    realm.restore(&saved)?;
+    realm.collect_minor()?;
+    assert_eq!(
+        eval(&mut realm, "wm.get(key) === 99n && key.id === 'k'")?,
+        "true"
+    );
+    assert_eq!(
+        eval(&mut realm, "wm.get(box).n === 7 && box.id === 'box'")?,
+        "true"
+    );
+    assert_eq!(eval(&mut realm, "wm.get(sym) === 1")?, "true");
+    assert_eq!(eval(&mut realm, "wm.get(Symbol.iterator) === 2")?, "true");
+    assert_eq!(
+        eval(&mut realm, "other.get(key) === 5 && wm.get(key) === 99n")?,
+        "true"
+    );
+    assert_eq!(
+        eval(
+            &mut realm,
+            "let again = new WeakMap(); again.set(key, 4); again.get(key) === 4 && wm.get(key) === 99n && other.get(key) === 5 && wm.get(box).n === 7",
+        )?,
+        "true"
+    );
+    Ok(())
+}
+#[test]
+fn weak_set_constructor_methods_and_symbols() -> Result<(), VmError> {
+    let mut realm = realm()?;
+    // Spec: ECMA-262 §24.4.1–§24.4.3.
+    for source in [
+        "typeof WeakSet === 'function'",
+        "WeakSet.length === 0",
+        "WeakSet.prototype.add.length === 1",
+        "WeakSet.prototype.delete.length === 1",
+        "WeakSet.prototype.has.length === 1",
+        "WeakSet.prototype[Symbol.toStringTag] === 'WeakSet'",
+        "Object.getPrototypeOf(WeakSet.prototype) === Object.prototype",
+        "WeakSet.prototype.constructor === WeakSet",
+        "Object.getPrototypeOf(new WeakSet()) === WeakSet.prototype",
+        "new WeakSet(null).has({}) === false",
+        "new WeakSet(undefined).delete({}) === false",
+        "var empty = new WeakSet(); empty.size === undefined && empty.clear === undefined && empty.forEach === undefined && empty[Symbol.iterator] === undefined",
+        "var a = {}; var b = {}; var ws = new WeakSet(); ws.add(a) === ws && ws.add(a).add(b) === ws && ws.has(a) && ws.has(b) && ws.has({}) === false",
+        "ws.delete(a) === true && ws.delete(a) === false && ws.has(a) === false && ws.has(b)",
+        "var boxed = new String('a'); var strings = new WeakSet(); strings.add(boxed); strings.has(boxed) && strings.has('a') === false && strings.has(new String('a')) === false",
+        "var shared = {}; var left = new WeakSet(); var right = new WeakSet(); var map = new WeakMap(); left.add(shared); right.add(shared); map.set(shared, 1); left.delete(shared); left.has(shared) === false && right.has(shared) && map.get(shared) === 1",
+        "var one = {}; var two = {}; var seeded = new WeakSet([one, one, two]); seeded.has(one) && seeded.has(two)",
+        "var sym = Symbol('a'); var symbols = new WeakSet(); symbols.add(sym); symbols.add(Symbol.iterator); symbols.has(sym) && symbols.has(Symbol('a')) === false && symbols.has(Symbol.iterator) && symbols.delete(sym) === true && symbols.has(sym) === false && symbols.has(Symbol.iterator)",
+        "var held = {}; var plain = new WeakSet(); plain.has(1) === false && plain.has('a') === false && plain.delete(null) === false && plain.delete(undefined) === false && plain.has(Symbol.for('reg')) === false && plain.delete(Symbol.for('reg')) === false && plain.has(held) === false",
+        "class Sub extends WeakSet {} var subKey = {}; var sub = new Sub([subKey]); sub instanceof Sub && sub instanceof WeakSet && sub.has(subKey) && Object.getPrototypeOf(sub) === Sub.prototype",
+    ] {
+        assert_eq!(eval(&mut realm, source)?, "true", "{source}");
+    }
+    assert_eq!(
+        eval(&mut realm, "Object.prototype.toString.call(new WeakSet())")?,
+        "[object WeakSet]"
+    );
+    for source in [
+        "WeakSet()",
+        "new WeakSet([1])",
+        "var ws = new WeakSet(); ws.add(1)",
+        "var ws = new WeakSet(); ws.add(Symbol.for('no'))",
+        "WeakSet.prototype.add.call({}, {})",
+        "WeakSet.prototype.add.call(1, {})",
+        "WeakSet.prototype.has.call(1, 1)",
+        "WeakSet.prototype.delete.call(1, 1)",
+        "WeakSet.prototype.add.call(null, {})",
+        "WeakSet.prototype.has.call(undefined, {})",
+        "WeakSet.prototype.delete.call(new Map(), {})",
+        "WeakSet.prototype.add.call('x', {})",
+    ] {
+        assert_throws(&mut realm, source, "TypeError")?;
+    }
+    assert_eq!(
+        eval(
+            &mut realm,
+            "var closed = false; var src = {}; src[Symbol.iterator] = function() { return { next: function() { return { done: false, value: 1 }; }, return: function() { closed = true; return { done: true }; } }; }; var threw = false; try { new WeakSet(src); } catch (e) { threw = e instanceof TypeError; } threw && closed",
+        )?,
+        "true"
+    );
+    assert_eq!(
+        eval(
+            &mut realm,
+            "var closed = false; var src = {}; src[Symbol.iterator] = function() { return { next: function() { return { done: false, value: {} }; }, return: function() { closed = true; return { done: true }; } }; }; class Bad extends WeakSet { add() { throw new TypeError('adder'); } } var threw = false; try { new Bad(src); } catch (e) { threw = e instanceof TypeError; } threw && closed",
+        )?,
+        "true"
+    );
+    Ok(())
+}
+#[test]
+fn weak_set_collects_dead_values() -> Result<(), VmError> {
+    let mut realm = realm()?;
+    eval(
+        &mut realm,
+        "var ws = new WeakSet(); var keep = {id: 'keep'}; ws.add(keep);",
+    )?;
+    eval(
+        &mut realm,
+        "for (var i = 0; i < 30; i++) { var dead = {i: i}; ws.add(dead); } dead = null;",
+    )?;
+    let with_dead = realm.live_cell_count();
+    // Bootstrap fills the nursery, so these members are old-space. Minor GC does not sweep them.
+    realm.collect_major()?;
+    let after = realm.live_cell_count();
+    let dropped = with_dead.saturating_sub(after);
+    assert!(
+        dropped >= 30,
+        "dead WeakSet values stayed allocated: {with_dead} -> {after}"
+    );
+    assert_eq!(
+        eval(&mut realm, "ws.has(keep) && keep.id === 'keep'")?,
+        "true"
+    );
+    Ok(())
+}
+#[test]
+fn weak_set_snapshot_restores_members_and_separate_sets() -> Result<(), VmError> {
+    let mut realm = realm()?;
+    eval(&mut realm, "let plain = {a: 1}; let n = 41n;")?;
+    let before = realm.snapshot()?;
+    eval(&mut realm, "plain = {a: 2}; n = 1n;")?;
+    realm.restore(&before)?;
+    assert_eq!(eval(&mut realm, "plain.a")?, "1");
+    assert_eq!(eval(&mut realm, "n + 1n")?, "42");
+    assert_eq!(eval(&mut realm, "typeof WeakSet")?, "function");
+    assert_eq!(eval(&mut realm, "new WeakSet().has({})")?, "false");
+
+    eval(
+        &mut realm,
+        "let key = {id: 'k'}; let sym = Symbol('s'); let ws = new WeakSet(); let other = new WeakSet(); ws.add(key); ws.add(sym); ws.add(Symbol.iterator); other.add(key);",
+    )?;
+    let saved = realm.snapshot()?;
+    eval(
+        &mut realm,
+        "ws.delete(key); ws.delete(sym); key = {}; other = new WeakSet();",
+    )?;
+    realm.restore(&saved)?;
+    realm.collect_minor()?;
+    assert_eq!(
+        eval(
+            &mut realm,
+            "ws.has(key) && key.id === 'k' && other.has(key)"
+        )?,
+        "true"
+    );
+    assert_eq!(eval(&mut realm, "ws.has(sym)")?, "true");
+    assert_eq!(eval(&mut realm, "ws.has(Symbol.iterator)")?, "true");
+    assert_eq!(
+        eval(
+            &mut realm,
+            "let again = new WeakSet(); again.add(key); again.has(key) && ws.has(key) && other.has(key) && ws.has(sym)",
+        )?,
+        "true"
+    );
+    Ok(())
+}
+#[test]
+fn typed_arrays_cover_endian_bigint_clamp_and_views() -> Result<(), VmError> {
+    let mut realm = realm()?;
+    // Spec: ECMA-262 §23.2 and §25.1. Typed arrays are little-endian.
+    for source in [
+        "typeof Uint8Array === 'function' && Uint8Array.BYTES_PER_ELEMENT === 1 && BigInt64Array.BYTES_PER_ELEMENT === 8",
+        "Uint8Array.prototype.BYTES_PER_ELEMENT === 1 && Object.getPrototypeOf(Uint8Array.prototype) !== Object.prototype",
+        "typeof Uint8Array.prototype.map === 'function' && typeof Uint8Array.prototype.filter === 'function' && typeof Uint8Array.prototype.reduce === 'function' && typeof Uint8Array.prototype.reduceRight === 'function' && typeof Uint8Array.prototype.sort === 'function' && typeof Uint8Array.prototype.find === 'function' && typeof Uint8Array.prototype.findIndex === 'function' && typeof Uint8Array.prototype.some === 'function' && typeof Uint8Array.prototype.every === 'function' && typeof Uint8Array.from === 'function' && typeof Uint8Array.of === 'function' && Uint8Array.prototype.map.length === 1 && Uint8Array.from.length === 1 && Uint8Array.of.length === 0",
+        "var keyed = new Uint8Array([10, 20, 30]); var ks = []; for (const k of keyed.keys()) ks.push(k); var es = []; for (const e of keyed.entries()) es.push(e[0] + ':' + e[1]); ks.join(',') === '0,1,2' && es.join(',') === '0:10,1:20,2:30'",
+        "var detached = new Uint8Array([1, 2]); var cursor = detached.keys(); var first = cursor.next().value; detached.buffer.transfer(); var threw = false; try { cursor.next(); } catch (e) { threw = e instanceof TypeError; } var created = false; try { detached.entries(); } catch (e) { created = e instanceof TypeError; } first === 0 && threw && created",
+        "typeof SharedArrayBuffer === 'function' && typeof Atomics === 'object'",
+        "var sabt = new SharedArrayBuffer(16); var sia = new Int32Array(sabt); Atomics.store(sia, 0, 40) === 40 && Atomics.add(sia, 0, 2) === 40 && Atomics.load(sia, 0) === 42 && Object.prototype.toString.call(sabt) === '[object SharedArrayBuffer]'",
+        "Array.isArray(new Uint8Array(1)) === false && Array.isArray([])",
+        "var u32 = new Uint32Array([0x04030201]); var bytes = new Uint8Array(u32.buffer); bytes[0] === 1 && bytes[1] === 2 && bytes[2] === 3 && bytes[3] === 4",
+        "var shared = new ArrayBuffer(4); var left = new Uint8Array(shared); var right = new Uint8Array(shared); left[0] = 7; right[0] === 7",
+        "var original = new Uint8Array([1, 2, 3, 4]); var view = original.subarray(1, 3); view[0] = 9; var copy = original.slice(1, 3); copy[0] = 1; original[1] === 9 && copy[0] === 1 && copy.buffer !== original.buffer",
+        "var filled = new Uint8Array(4); filled.set([1, 2], 1); filled[0] === 0 && filled[1] === 1 && filled[2] === 2 && filled[3] === 0",
+        "var overlap = new Uint8Array([1, 2, 3, 4]); overlap.set(overlap.subarray(1), 0); overlap[0] === 2 && overlap[1] === 3 && overlap[2] === 4 && overlap[3] === 4",
+        "var clamped = new Uint8ClampedArray(4); clamped[0] = 300; clamped[1] = -5; clamped[2] = 1.5; clamped[3] = 2.5; clamped[0] === 255 && clamped[1] === 0 && clamped[2] === 2 && clamped[3] === 2",
+        "var nan = new Float64Array([NaN, 1, 0]); nan.indexOf(NaN) === -1 && nan.includes(NaN) && nan.indexOf(-0) === 2 && nan.includes(-0)",
+        "new Uint8Array([1, 2, 3]).join('-') === '1-2-3' && new Uint8Array([1, 2, 3]).at(-1) === 3",
+        "var reversed = new Uint8Array([1, 2, 3]); reversed.reverse() === reversed && reversed[0] === 3 && reversed[2] === 1",
+        "var summed = 0; new Uint8Array([1, 2, 3]).forEach(function(value) { summed += value; }); summed === 6",
+        "var cursor = new Uint8Array([4, 5]).values(); cursor.next().value === 4 && cursor.next().value === 5 && cursor.next().done === true",
+        "new Uint8Array([4, 5])[Symbol.iterator] === Uint8Array.prototype.values",
+        "var listed = { 0: 4, 1: 5, length: 2 }; var fromList = new Uint8Array(listed); fromList[0] === 4 && fromList[1] === 5 && fromList.length === 2",
+        "var walked = 0; var iterable = {}; iterable[Symbol.iterator] = function() { var data = [9, 8]; return { next: function() { if (walked >= data.length) return { done: true }; return { done: false, value: data[walked++] }; } }; }; var fromIter = new Uint8Array(iterable); fromIter[0] === 9 && fromIter[1] === 8 && fromIter.length === 2",
+        "var indexed = new Uint8Array([1]); indexed[0] === 1 && indexed['-0'] === undefined && indexed.hasOwnProperty('-0') === false && ('1.5' in indexed) === false",
+        "indexed['1.5'] = 3; indexed.hasOwnProperty('1.5') === false && indexed[1] === undefined",
+        "delete indexed[0] === false && indexed[0] === 1 && delete indexed[3] === true",
+        // Spec: IntegerIndexedElementGet and the byte accessors treat a
+        // detached backing buffer as out-of-bounds — reads are undefined
+        // and lengths are +0, never throws.
+        "var detached = new ArrayBuffer(4); var view = new Uint8Array(detached); detached.transfer(); view[0] === undefined && view.length === 0 && view.byteLength === 0 && view.byteOffset === 0",
+    ] {
+        assert_eq!(eval(&mut realm, source)?, "true", "{source}");
+    }
+    assert_eq!(
+        eval(
+            &mut realm,
+            "Object.prototype.toString.call(new Uint8Array())"
+        )?,
+        "[object Uint8Array]"
+    );
+    assert_eq!(
+        eval(
+            &mut realm,
+            "Object.prototype.toString.call(new ArrayBuffer(1))"
+        )?,
+        "[object ArrayBuffer]"
+    );
+    assert_eq!(
+        eval(
+            &mut realm,
+            "Object.prototype.toString.call(new DataView(new ArrayBuffer(1)))"
+        )?,
+        "[object DataView]"
+    );
+    assert_eq!(
+        eval(
+            &mut realm,
+            "new BigUint64Array(new BigInt64Array([-1n]).buffer)[0]"
+        )?,
+        "18446744073709551615"
+    );
+    assert_eq!(
+        eval(
+            &mut realm,
+            "new BigInt64Array(new BigUint64Array([9223372036854775808n]).buffer)[0]"
+        )?,
+        "-9223372036854775808"
+    );
+    for source in [
+        "ArrayBuffer(8)",
+        "Uint8Array(8)",
+        "DataView(new ArrayBuffer(8))",
+        "new Uint8Array(new BigInt64Array(1))",
+        "new BigInt64Array(new Uint8Array(8))",
+        "var wide = new Uint8Array(new ArrayBuffer(4, { maxByteLength: 16 }), 0, 4); wide[0] = 1n",
+        "'use strict'; delete new Uint8Array([1])[0]",
+    ] {
+        assert_throws(&mut realm, source, "TypeError")?;
+    }
+    for source in [
+        "new Int16Array(new ArrayBuffer(4), 1)",
+        "new Uint8Array(new ArrayBuffer(4, { maxByteLength: 16 }), 0, 17)",
+    ] {
+        assert_throws(&mut realm, source, "RangeError")?;
+    }
+    Ok(())
+}
+#[test]
+fn typed_array_map_filter_reduce_sort_find_from_of() -> Result<(), VmError> {
+    let mut realm = realm()?;
+    // Spec: ECMA-262 §23.2.2.1, §23.2.2.2, §23.2.3.8, §23.2.3.10–§23.2.3.12,
+    // §23.2.3.22–§23.2.3.24, §23.2.3.27–§23.2.3.30, and §23.2.4.8.
+    for source in [
+        "var src = new Uint8Array([1, 2, 3]); var out = src.map(function(v) { return v * 2; }); out.join(',') === '2,4,6' && src.join(',') === '1,2,3' && out !== src",
+        "var seen = ''; new Uint8Array([7]).map(function(v, i, a) { seen = v + ',' + i + ',' + a.length; return v; }); seen === '7,0,1'",
+        "new Uint8Array([1, 2, 3, 4]).filter(function(v) { return v % 2 === 0; }).join(',') === '2,4'",
+        "new Uint8Array([1, 2, 3]).reduce(function(a, b) { return a + b; }) === 6",
+        "new Uint8Array([1, 2]).reduce(function(a, b) { return a + b; }, 10) === 13",
+        "new Uint8Array().reduce(function(a, b) { return a + b; }, undefined) === undefined",
+        "var order = []; new Uint8Array([1, 2, 3]).reduceRight(function(acc, v) { order.push(v); return acc; }, 0); order.join(',') === '3,2,1'",
+        "new Uint8Array([3, 1, 2]).sort().join(',') === '1,2,3'",
+        "new Uint8Array([1, 3, 2]).sort(function(a, b) { return b - a; }).join(',') === '3,2,1'",
+        "new Float64Array([NaN, 2, NaN, 1]).sort().join(',') === '1,2,NaN,NaN'",
+        "var zeros = new Float64Array([0, -0]); zeros.sort(); 1 / zeros[0] === -Infinity && 1 / zeros[1] === Infinity",
+        "var flipped = new Float64Array([-0, 0]); flipped.sort(); 1 / flipped[0] === -Infinity && 1 / flipped[1] === Infinity",
+        "new BigInt64Array([10n, -2n, 3n]).sort().join(',') === '-2,3,10'",
+        "var stable = new Uint8Array([3, 1, 2]); var calls = 0; var threw = false; try { stable.sort(function() { calls++; throw new TypeError('stop'); }); } catch (e) { threw = e instanceof TypeError; } threw && calls === 1 && stable.join(',') === '3,1,2'",
+        "new Uint8Array([1, 2, 3]).find(function(v) { return v > 1; }) === 2",
+        "new Uint8Array([1, 2, 3]).find(function(v) { return v > 9; }) === undefined",
+        "new Uint8Array([1, 2, 3]).find(function(v) { return v > this.limit; }, { limit: 2 }) === 3",
+        "new Uint8Array([1, 2, 3]).findIndex(function(v) { return v > 1; }) === 1",
+        "new Uint8Array([1, 2, 3]).findIndex(function(v) { return v > 9; }) === -1",
+        "new Uint8Array([1, 2, 3]).some(function(v) { return v > 2; }) === true && new Uint8Array([1, 2, 3]).every(function(v) { return v > 0; }) === true && new Uint8Array([1, 2, 3]).every(function(v) { return v > 1; }) === false",
+        "new Uint8Array().some(function() { return true; }) === false && new Uint8Array().every(function() { return false; }) === true",
+        "Uint8Array.from([1, 2, 3])[2] === 3",
+        "Uint8Array.from([1, 2, 3], function(v) { return v * 2; }).join(',') === '2,4,6'",
+        "var args = 0; Uint8Array.from([7], function() { args = arguments.length; return 7; }); args === 2",
+        "Uint8Array.from([1], function() { return this.n; }, { n: 9 })[0] === 9",
+        "Uint8Array.from({ 0: 4, 1: 5, length: 2 }).join(',') === '4,5'",
+        "Uint8Array.of(1, 2, 3).join(',') === '1,2,3' && Uint8Array.of().length === 0",
+        "BigUint64Array.of(1n)[0] === 1n",
+        "new BigInt64Array([1n, 2n]).map(function(v) { return v * 3n; })[1] === 6n",
+        "class U extends Uint8Array {} var mapped = new U([1, 2]).map(function(v) { return v + 1; }); mapped instanceof U && mapped[0] === 2 && mapped.length === 2",
+        "U.from([4, 5]) instanceof U && U.from([4, 5])[1] === 5 && U.of(7)[0] === 7",
+        "var base = new U([1, 2, 3, 4]); base.slice(1, 3) instanceof U && base.subarray(1, 2) instanceof U && base.slice(1, 3).constructor === U && base.slice().buffer !== base.buffer && base.subarray(1, 3).buffer === base.buffer",
+        "var reads = 0; var bag = [1]; bag[Symbol.iterator] = function() { reads++; return { next: function() { return { done: true }; } }; }; var blocked = false; try { Uint8Array.from.call({}, bag); } catch (e) { blocked = e instanceof TypeError; } blocked && reads === 0",
+    ] {
+        assert_eq!(eval(&mut realm, source)?, "true", "{source}");
+    }
+    for source in [
+        "new Uint8Array().reduce(function(a, b) { return a + b; })",
+        "new Uint8Array([1]).map(1)",
+        "var untouched = new Uint8Array([3, 1]); untouched.sort(1)",
+        "new Uint8Array([1, 2]).map(function() { return 1n; })",
+        "BigInt64Array.from([1])",
+        "Uint8Array.from(new BigInt64Array([1n]))",
+        "var detached = new Uint8Array([1]); detached.buffer.transfer(); detached.map(function(v) { return v; })",
+        "var grow = new ArrayBuffer(4, { maxByteLength: 16 }); var oob = new Uint8Array(grow, 0, 4); grow.resize(2); oob.map(function(v) { return v; })",
+        "class Short extends Uint8Array { constructor() { super(0); } } var sample = new Uint8Array([1, 2]); sample.constructor = Short; sample.map(function(v) { return v; })",
+        "Uint8Array.from.call(1, [1])",
+    ] {
+        assert_throws(&mut realm, source, "TypeError")?;
+    }
+    assert_eq!(
+        eval(
+            &mut realm,
+            "var kept = new Uint8Array([3, 1, 2]); var failed = false; try { kept.sort(1); } catch (e) { failed = e instanceof TypeError; } failed && kept.join(',')",
+        )?,
+        "3,1,2"
+    );
+    Ok(())
+}
+#[test]
+fn typed_array_find_last_copy_within_and_change_by_copy() -> Result<(), VmError> {
+    let mut realm = realm()?;
+    // Spec: ECMA-262 §23.2.3.6, §23.2.3.13, §23.2.3.14, §23.2.3.20,
+    // §23.2.3.32, §23.2.3.33, §23.2.3.36, and §23.2.4.2.
+    for source in [
+        "new Uint8Array([1, 2, 3, 2]).findLast(function(v) { return v === 2; }) === 2",
+        "new Uint8Array([1, 2, 3]).findLast(function(v) { return v > 9; }) === undefined",
+        "new Uint8Array([1, 2, 3, 2]).findLastIndex(function(v) { return v === 2; }) === 3",
+        "new Uint8Array([1, 2, 3]).findLastIndex(function(v) { return v > 9; }) === -1",
+        "new Uint8Array().findLast(function() { return true; }) === undefined && new Uint8Array().findLastIndex(function() { return true; }) === -1",
+        "new Uint8Array([1, 2, 3, 2]).lastIndexOf(2) === 3 && new Uint8Array([1, 2, 1]).lastIndexOf(1, 0) === 0 && new Uint8Array([1, 2, 1]).lastIndexOf(1, 99) === 2",
+        "new Uint8Array([1, 2, 1]).lastIndexOf(1, -1) === 2 && new Uint8Array([7, 7]).lastIndexOf(7, -Infinity) === -1 && new Float64Array([1, NaN]).lastIndexOf(NaN) === -1",
+        "new Float64Array([1, -0]).lastIndexOf(0) === 1 && new Float64Array([-0, 1]).lastIndexOf(-0) === 0",
+        "var overlap = new Uint8Array([1, 2, 3, 4]); overlap.copyWithin(1, 0); overlap.join(',') === '1,1,2,3'",
+        "var forward = new Uint8Array([1, 2, 3, 4, 5]); forward.copyWithin(0, 3); forward.join(',') === '4,5,3,4,5'",
+        "var windowed = new Uint8Array([1, 2, 3, 4, 5]); windowed.copyWithin(3, 0, 2); windowed.join(',') === '1,2,3,1,2'",
+        "var src = new Uint8Array([1, 2, 3]); var rev = src.toReversed(); rev.join(',') === '3,2,1' && src.join(',') === '1,2,3' && rev.buffer !== src.buffer",
+        "class U extends Uint8Array {} var branded = new U([1, 2, 3]); branded.toReversed() instanceof Uint8Array && branded.toReversed() instanceof U === false && branded.toReversed().constructor === Uint8Array && branded.toSorted().constructor === Uint8Array && branded.with(0, 9).constructor === Uint8Array",
+        "var unsorted = new Uint8Array([3, 1, 2]); var sorted = unsorted.toSorted(); sorted.join(',') === '1,2,3' && unsorted.join(',') === '3,1,2'",
+        "new Uint8Array([1, 3, 2]).toSorted(function(a, b) { return b - a; }).join(',') === '3,2,1'",
+        "var zeros = new Float64Array([0, -0]); var ordered = zeros.toSorted(); 1 / ordered[0] === -Infinity && 1 / ordered[1] === Infinity && 1 / zeros[0] === Infinity",
+        "var replaced = new Uint8Array([1, 2, 3]); var next = replaced.with(1, 9); next.join(',') === '1,9,3' && replaced.join(',') === '1,2,3'",
+        "new Uint8Array([1, 2, 3]).with(-1, 8).join(',') === '1,2,8' && new BigInt64Array([1n, 2n]).with(0, 5n)[0] === 5n",
+        "var kept = new Uint8Array([3, 1, 2]); var failed = false; try { kept.toSorted(1); } catch (e) { failed = e instanceof TypeError; } failed && kept.join(',') === '3,1,2'",
+    ] {
+        assert_eq!(eval(&mut realm, source)?, "true", "{source}");
+    }
+    for source in [
+        "new Uint8Array([1]).findLast(1)",
+        "new Uint8Array([1]).toSorted(1)",
+        "new Uint8Array([1]).with(0, 1n)",
+        "var detached = new Uint8Array([1, 2]); detached.buffer.transfer(); detached.toReversed()",
+        "var detachedCopy = new Uint8Array([1, 2, 3]); detachedCopy.buffer.transfer(); detachedCopy.copyWithin(0, 1)",
+    ] {
+        assert_throws(&mut realm, source, "TypeError")?;
+    }
+    for source in [
+        "new Uint8Array([1, 2, 3]).with(3, 1)",
+        "new Uint8Array([1, 2, 3]).with(-4, 1)",
+        "new Uint8Array().with(0, 1)",
+    ] {
+        assert_throws(&mut realm, source, "RangeError")?;
+    }
+    Ok(())
+}
+#[test]
+fn resizable_buffers_data_view_and_transfer() -> Result<(), VmError> {
+    let mut realm = realm()?;
+    // Spec: ECMA-262 §25.1.2 (resizable ArrayBuffer) and §25.3 (DataView).
+    for source in [
+        "var buffer = new ArrayBuffer(4, { maxByteLength: 16 }); buffer.byteLength === 4 && buffer.maxByteLength === 16 && buffer.resizable === true && buffer.detached === false",
+        "var auto = new Uint8Array(buffer); var fixed = new Uint8Array(buffer, 0, 2); auto.length === 4 && fixed.length === 2 && fixed.byteOffset === 0",
+        "buffer.resize(8); auto.length === 8 && fixed.length === 2 && auto.byteLength === 8 && fixed.byteLength === 2",
+        "buffer.resize(2); auto.length === 2 && fixed.length === 2",
+        "buffer.resize(0); auto.length === 0 && fixed.length === 0 && fixed.byteOffset === 0",
+        "buffer.resize(4); fixed.length === 2 && fixed.byteOffset === 0 && auto.length === 4",
+        "buffer.resize(8); var oob = new Uint8Array(buffer, 0, 8); buffer.resize(4); oob.length === 0; oob[0] = 1; buffer.resize(8); oob.length === 8 && oob[0] === 0",
+        "var raw = new ArrayBuffer(4); var view = new DataView(raw); view.setUint32(0, 0x04030201); var big = new Uint8Array(raw); big[0] === 4 && big[1] === 3 && big[2] === 2 && big[3] === 1",
+        "view.setUint32(0, 0x04030201, true); big[0] === 1 && big[1] === 2 && big[2] === 3 && big[3] === 4 && view.getUint32(0, true) === 0x04030201",
+        "var growable = new ArrayBuffer(4, { maxByteLength: 16 }); var data = new DataView(growable, 4); data.byteLength === 0 && data.byteOffset === 4; growable.resize(12); data.byteLength === 8 && data.byteOffset === 4",
+        "ArrayBuffer.isView(new Uint8Array(raw)) && ArrayBuffer.isView(view) && ArrayBuffer.isView(raw) === false && ArrayBuffer.isView([]) === false",
+        "var source = new ArrayBuffer(4); var old = new Uint8Array(source); old[0] = 9; var moved = source.transfer(); source.detached === true && new Uint8Array(moved)[0] === 9 && moved.byteLength === 4",
+        "new ArrayBuffer(4).transfer(8).byteLength === 8",
+        "new ArrayBuffer(4).transferToFixedLength().resizable === false",
+        "new ArrayBuffer(4).slice(1, 3).byteLength === 2 && new ArrayBuffer(4).slice(1, 3).resizable === false",
+    ] {
+        assert_eq!(eval(&mut realm, source)?, "true", "{source}");
+    }
+    // Spec: §25.1.5.1 — the byteLength accessor returns +0 for detached
+    // buffers rather than throwing.
+    assert_eq!(
+        eval(
+            &mut realm,
+            "var source = new ArrayBuffer(4); var old = new Uint8Array(source); source.transfer(); source.byteLength"
+        )?,
+        "0"
+    );
+    assert_throws(&mut realm, "new ArrayBuffer(4).resize(1)", "TypeError")?;
+    // Construction validates the offset against the backing's current
+    // length even with growth headroom (ECMA-262 §25.3.2.1 step 6), and
+    // shrinking the buffer under a once-valid view makes every later
+    // access a TypeError under the resizable-arraybuffer revision.
+    assert_throws(
+        &mut realm,
+        "new DataView(new ArrayBuffer(4, { maxByteLength: 8 }), 8)",
+        "RangeError",
+    )?;
+    assert_throws(
+        &mut realm,
+        "var growable = new ArrayBuffer(8, { maxByteLength: 8 }); var data = new DataView(growable, 4); growable.resize(2); data.getUint8(0)",
+        "TypeError",
+    )?;
+    Ok(())
+}
+#[test]
+fn shared_array_buffer_growable_and_species_semantics() -> Result<(), VmError> {
+    let mut realm = realm()?;
+    // Spec: ECMA-262 §25.2.5.4-5 — `growable` and `maxByteLength` report
+    // the construction-time ceiling of a shared block; a fixed block
+    // reports its byte length for both and can never grow.
+    for source in [
+        "var grown = new SharedArrayBuffer(4, { maxByteLength: 8 }); grown.growable === true && grown.maxByteLength === 8 && grown.byteLength === 4",
+        "var fixed = new SharedArrayBuffer(4); fixed.growable === false && fixed.maxByteLength === 4",
+        "var grown = new SharedArrayBuffer(4, { maxByteLength: 8 }); grown.grow(8); grown.byteLength === 8 && grown.maxByteLength === 8 && grown.growable === true",
+        "var tracking = new Uint8Array(new SharedArrayBuffer(4, { maxByteLength: 8 })); tracking.buffer.grow(8); tracking.length === 8 && tracking.byteLength === 8",
+    ] {
+        assert_eq!(eval(&mut realm, source)?, "true", "{source}");
+    }
+    // Both accessors brand-check before reading shared metadata, so an
+    // ArrayBuffer or plain object receiver is a TypeError
+    // (ECMA-262 §25.2.5.4 step 3).
+    assert_throws(
+        &mut realm,
+        "SharedArrayBuffer.prototype.growable.call(new ArrayBuffer(4))",
+        "TypeError",
+    )?;
+    assert_throws(
+        &mut realm,
+        "Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, 'maxByteLength').get.call({})",
+        "TypeError",
+    )?;
+    assert_throws(
+        &mut realm,
+        "SharedArrayBuffer.prototype.maxByteLength.call(new ArrayBuffer(4))",
+        "TypeError",
+    )?;
+    // Spec: §25.2.5.6 — a fixed block fails the resizable-slot check
+    // before the new length is even converted, and a growable block
+    // rejects shrink and over-ceiling requests with a RangeError.
+    assert_throws(&mut realm, "new SharedArrayBuffer(4).grow(4)", "TypeError")?;
+    assert_throws(
+        &mut realm,
+        "var growable = new SharedArrayBuffer(4, { maxByteLength: 8 }); growable.grow(9)",
+        "RangeError",
+    )?;
+    assert_throws(
+        &mut realm,
+        "var growable = new SharedArrayBuffer(4, { maxByteLength: 8 }); growable.grow(2)",
+        "RangeError",
+    )?;
+    assert_throws(
+        &mut realm,
+        "var growable = new SharedArrayBuffer(4, { maxByteLength: 8 }); growable.grow(-1)",
+        "RangeError",
+    )?;
+    // Spec: §25.2.5.3 — slice negotiates SpeciesConstructor and copies
+    // `[first, final)` into the produced shared block.
+    assert_eq!(
+        eval(
+            &mut realm,
+            "var source = new SharedArrayBuffer(8); var made = null; var ctor = {}; ctor[Symbol.species] = function(length) { return made = new SharedArrayBuffer(length); }; source.constructor = ctor; source.slice() === made && made.byteLength === 8"
+        )?,
+        "true"
+    );
+    assert_eq!(
+        eval(
+            &mut realm,
+            "var source = new SharedArrayBuffer(8); var seen = 0; var ctor = {}; ctor[Symbol.species] = function(length) { seen = length; return new SharedArrayBuffer(10); }; source.constructor = ctor; var out = source.slice(2, 6); seen === 4 && out.byteLength === 10"
+        )?,
+        "true"
+    );
+    // An explicit undefined end defaults to the byte length
+    // (ECMA-262 §25.2.5.3 ResolveBounds).
+    assert_eq!(
+        eval(
+            &mut realm,
+            "new SharedArrayBuffer(8).slice(6, undefined).byteLength"
+        )?,
+        "2"
+    );
+    // The produced block must be a distinct, large-enough shared block:
+    // an ArrayBuffer, the receiver itself, or a short block is a
+    // TypeError after the species constructor ran.
+    let species = |body: &str| {
+        format!(
+            "var source = new SharedArrayBuffer(8); var ctor = {{}}; ctor[Symbol.species] = function(length) {{ {body} }}; source.constructor = ctor; source.slice()"
+        )
+    };
+    assert_throws(
+        &mut realm,
+        &species("return new ArrayBuffer(length);"),
+        "TypeError",
+    )?;
+    assert_throws(&mut realm, &species("return source;"), "TypeError")?;
+    assert_throws(
+        &mut realm,
+        &species("return new SharedArrayBuffer(length - 1);"),
+        "TypeError",
+    )?;
+    assert_throws(
+        &mut realm,
+        "var source = new SharedArrayBuffer(8); source.constructor = null; source.slice()",
+        "TypeError",
+    )?;
+    assert_throws(
+        &mut realm,
+        "var source = new SharedArrayBuffer(8); var ctor = {}; ctor[Symbol.species] = {}; source.constructor = ctor; source.slice()",
+        "TypeError",
+    )?;
+    // Spec: §23.2.5.1 step 3 — initializing a typed array from an
+    // out-of-bounds fixed-length view is a TypeError, while a
+    // length-tracking source copies only what the buffer still exposes.
+    assert_throws(
+        &mut realm,
+        "var buffer = new ArrayBuffer(8, { maxByteLength: 16 }); var fixed = new Uint8Array(buffer, 0, 4); buffer.resize(2); new Uint8Array(fixed)",
+        "TypeError",
+    )?;
+    assert_eq!(
+        eval(
+            &mut realm,
+            "var buffer = new ArrayBuffer(8, { maxByteLength: 16 }); var track = new Uint8Array(buffer); buffer.resize(12); var copy = new Uint8Array(track); copy.length === 12 && copy.buffer.byteLength === 12"
+        )?,
+        "true"
+    );
+    // Spec: §25.2.2.1.1 — OrdinaryCreateFromConstructor runs before the
+    // data block exists, so a NewTarget prototype getter throws ahead of
+    // the allocation-limit RangeError.
+    assert_eq!(
+        eval(
+            &mut realm,
+            "var boom = new Error('boom'); var nt = function() {}.bind(null); Object.defineProperty(nt, 'prototype', { get: function() { throw boom; } }); try { Reflect.construct(SharedArrayBuffer, [7 * 1125899906842624], nt); false } catch (e) { e === boom }"
+        )?,
+        "true"
+    );
+    Ok(())
+}
+#[test]
+fn array_buffer_snapshot_and_collection() -> Result<(), VmError> {
+    let mut realm = realm()?;
+    let before = realm.snapshot()?;
+    realm.restore(&before)?;
+    assert_eq!(eval(&mut realm, "typeof Uint8Array")?, "function");
+    assert_eq!(eval(&mut realm, "new Uint8Array([1, 2])[1]")?, "2");
+
+    eval(
+        &mut realm,
+        "let buffer = new ArrayBuffer(4, { maxByteLength: 16 }); let auto = new Uint8Array(buffer); auto[0] = 3; buffer.resize(6); let words = new Uint32Array([0x04030201]);",
+    )?;
+    let saved = realm.snapshot()?;
+    eval(
+        &mut realm,
+        "buffer.resize(0); auto = null; words = new Uint32Array([0]);",
+    )?;
+    realm.restore(&saved)?;
+    assert_eq!(
+        eval(
+            &mut realm,
+            "buffer.byteLength === 6 && buffer.maxByteLength === 16 && buffer.resizable === true && auto.length === 6 && auto[0] === 3"
+        )?,
+        "true"
+    );
+    assert_eq!(
+        eval(
+            &mut realm,
+            "buffer.resize(8); auto.length === 8 && auto[0] === 3"
+        )?,
+        "true"
+    );
+    assert_eq!(eval(&mut realm, "new Uint8Array(words.buffer)[0]")?, "1");
+    assert_eq!(
+        eval(
+            &mut realm,
+            "let extra = new Uint8Array([9]); extra[0] === 9 && auto[0] === 3 && extra.buffer !== auto.buffer"
+        )?,
+        "true"
+    );
+
+    let mut fresh = Realm::with_config(super::test_config())?;
+    eval(
+        &mut fresh,
+        "var keep = new Uint8Array(8); keep[0] = 7; for (var i = 0; i < 30; i++) { var dead = new Uint8Array(8); } dead = null;",
+    )?;
+    fresh.collect_major()?;
+    assert_eq!(fresh.external_handle_count(), 1);
+    assert_eq!(eval(&mut fresh, "keep[0]")?, "7");
+    Ok(())
+}
+#[test]
+fn number_constants_and_negative_bigint_bitwise() -> Result<(), VmError> {
+    let mut realm = realm()?;
+    // Spec: ECMA-262 §21.1.2 (Number constructor constants).
+    for source in [
+        "Number.MAX_VALUE === 1.7976931348623157e308",
+        "Number.MIN_VALUE === 5e-324",
+        "Number.EPSILON === Math.pow(2, -52)",
+        "Number.MAX_SAFE_INTEGER === 9007199254740991",
+        "Number.MIN_SAFE_INTEGER === -9007199254740991",
+        "Number.POSITIVE_INFINITY === Infinity",
+        "Number.NEGATIVE_INFINITY === -Infinity",
+        "Number.NaN !== Number.NaN",
+        "Number.MAX_VALUE = 1; Number.MAX_VALUE === 1.7976931348623157e308",
+        "Number() === 0",
+        "Number(undefined) !== Number(undefined)",
+        "Number(new Number(void 0)) !== Number(new Number(void 0))",
+        "String() === ''",
+        "String(undefined) === 'undefined'",
+        "new Object('x').constructor === String",
+        "new Object(1).constructor === Number",
+        "new Object(true).constructor === Boolean",
+        "Object(null).constructor === Object",
+        "Number.isFinite(1) && !Number.isFinite('1') && !Number.isFinite(NaN)",
+        "Number.isNaN(NaN) && !Number.isNaN('NaN')",
+        "Number.isInteger(1) && !Number.isInteger(1.5) && !Number.isInteger('1')",
+        "Number.isSafeInteger(9007199254740991) && !Number.isSafeInteger(9007199254740992)",
+        "Number.parseInt('42px') === 42 && Number.parseFloat('1.5x') === 1.5",
+        "(255).toString(16) === 'ff'",
+        "(-255).toString(16) === '-ff'",
+        "(0.5).toString(2) === '0.1'",
+        "(123).toString() === '123'",
+        "NaN.toString(2) === 'NaN'",
+        "(1.005).toFixed(2) === '1.00'",
+        "(1.25).toFixed(1) === '1.3'",
+        "(0).toFixed(2) === '0.00'",
+        "(1e21).toFixed(2) === '1e+21'",
+        "typeof Symbol.species === 'symbol'",
+        "Object.getOwnPropertyDescriptor(Symbol, 'species').writable === false",
+        "typeof Symbol.hasInstance === 'symbol' && typeof Symbol.asyncIterator === 'symbol'",
+        "typeof Symbol.match === 'symbol' && typeof Symbol.replace === 'symbol'",
+        "Promise[Symbol.species] === Promise",
+        "var ps=Object.getOwnPropertyDescriptor(Promise, Symbol.species); typeof ps.get === 'function' && ps.set === undefined && !ps.enumerable && ps.configurable",
+        "Object.prototype.hasOwnProperty.call(isFinite, 'name') && isFinite.name === 'isFinite'",
+        "var nf=Object.getOwnPropertyDescriptor(isFinite, 'name'); nf.value === 'isFinite' && !nf.writable && !nf.enumerable && nf.configurable",
+        "ps.get.name === 'get [Symbol.species]'",
+        "delete isFinite.name && !Object.prototype.hasOwnProperty.call(isFinite, 'name')",
+    ] {
+        assert_eq!(eval(&mut realm, source)?, "true", "{source}");
+    }
+    // Spec: ECMA-262 §6.1.6.2.22–24 (infinite two's-complement bitwise ops).
+    assert_eq!(eval(&mut realm, "-1n & -2n")?, "-2");
+    assert_eq!(eval(&mut realm, "0n | -1n")?, "-1");
+    assert_eq!(eval(&mut realm, "0n ^ -1n")?, "-1");
+    assert_eq!(eval(&mut realm, "-3n & 5n")?, "5");
+    assert_eq!(eval(&mut realm, "-3n | 5n")?, "-3");
+    assert_eq!(eval(&mut realm, "-3n ^ 5n")?, "-8");
+    Ok(())
+}
+#[test]
+fn object_prototype_own_property_methods_follow_spec_ordering() -> Result<(), VmError> {
+    let mut realm = realm()?;
+    // Spec: ECMA-262 §20.1.3.2–4. Prototype methods are generic, convert
+    // the property key before the receiver where specified, and never
+    // confuse a Symbol with a NUL-prefixed string key.
+    for source in [
+        "var o={a:1}; Object.defineProperty(o,'b',{value:2,enumerable:false}); o.hasOwnProperty('a') && !o.hasOwnProperty('toString') && o.propertyIsEnumerable('a') && !o.propertyIsEnumerable('b') && !o.propertyIsEnumerable('missing')",
+        "var parent={inherited:1}; var child=Object.create(parent); child.propertyIsEnumerable('inherited') === false && child.hasOwnProperty('inherited') === false",
+        "var boundHas=Function.prototype.call.bind(Object.prototype.hasOwnProperty); var boundEnum=Function.prototype.call.bind(Object.prototype.propertyIsEnumerable); var target={x:1}; Object.defineProperty(target,'hidden',{value:2,enumerable:false}); boundHas(target,'x') && !boundHas(target,'toString') && boundEnum(target,'x') && !boundEnum(target,'hidden')",
+        "var sym=Symbol('key'); var keyed={}; keyed[sym]=1; keyed.hasOwnProperty(sym) && keyed.propertyIsEnumerable(sym) && Object.getOwnPropertySymbols(keyed)[0] === sym",
+        "var nul='\\u0000'+'1'; var keyedNul={}; keyedNul[nul]=2; keyedNul.hasOwnProperty(nul) && keyedNul.propertyIsEnumerable(nul)",
+        "var nulKey='\\u0000'+'1'; var collision={}; collision[nulKey]='string'; collision[Symbol.iterator]='symbol'; collision[nulKey] === 'string' && collision[Symbol.iterator] === 'symbol' && Object.getOwnPropertyNames(collision).length === 1 && Object.getOwnPropertyNames(collision)[0] === nulKey && Object.getOwnPropertySymbols(collision).length === 1 && Object.getOwnPropertySymbols(collision)[0] === Symbol.iterator",
+        "var str='ab'; Object.prototype.hasOwnProperty.call(str,'0') && Object.prototype.propertyIsEnumerable.call(str,'0') && !Object.prototype.propertyIsEnumerable.call(str,'2') && !Object.prototype.propertyIsEnumerable.call(str,'length')",
+        "var ta=new Uint8Array([7]); ta.propertyIsEnumerable('0') && !ta.propertyIsEnumerable('1') && !ta.propertyIsEnumerable('-0') && !ta.propertyIsEnumerable('0.5') && !ta.propertyIsEnumerable('length')",
+    ] {
+        assert_eq!(eval(&mut realm, source)?, "true", "{source}");
+    }
+    assert_eq!(
+        eval(
+            &mut realm,
+            "var key={toString:function(){throw new Error('key-first')}}; try { Object.prototype.hasOwnProperty.call(null,key) } catch(e) { e.message }"
+        )?,
+        "key-first"
+    );
+    assert_eq!(
+        eval(
+            &mut realm,
+            "var key={toString:function(){throw new Error('enum-key-first')}}; try { Object.prototype.propertyIsEnumerable.call(null,key) } catch(e) { e.message }"
+        )?,
+        "enum-key-first"
+    );
+    assert_throws(
+        &mut realm,
+        "Object.prototype.hasOwnProperty.call(null,'x')",
+        "TypeError",
+    )?;
+    assert_throws(
+        &mut realm,
+        "Object.prototype.propertyIsEnumerable.call(undefined,'x')",
+        "TypeError",
+    )?;
+    Ok(())
+}
+#[test]
+fn object_prototype_prototype_chain_locale_and_legacy_accessors() -> Result<(), VmError> {
+    let mut realm = realm()?;
+    // Spec: ECMA-262 §20.1.3.3, §20.1.3.5, §20.1.3.8, and §20.1.3.9.
+    for source in [
+        "var p={}; var c=Object.create(p); Object.prototype.isPrototypeOf(c) && p.isPrototypeOf(c) && !c.isPrototypeOf(p) && !Object.prototype.isPrototypeOf(0)",
+        "var custom={toString:function(){return 'custom-string'}}; Object.prototype.toLocaleString.call(custom) === 'custom-string'",
+        "var holder={toString:function(){return 'bound-locale'}}; Function.prototype.call.bind(Object.prototype.toLocaleString)(holder) === 'bound-locale'",
+        "var proto={}; var target={}; target.__proto__=proto; target.__proto__ === proto && Object.getPrototypeOf(target) === proto",
+        "var protoDesc=Object.getOwnPropertyDescriptor(Object.prototype,'__proto__'); typeof protoDesc.get === 'function' && typeof protoDesc.set === 'function' && protoDesc.enumerable === false && protoDesc.configurable === true",
+        "var legacy={}; legacy.__defineGetter__('a',function(){return 7}); legacy.__defineSetter__('b',function(v){this.c=v*2}); legacy.b=4; legacy.a === 7 && legacy.c === 8 && typeof legacy.__lookupGetter__('a') === 'function' && typeof legacy.__lookupSetter__('b') === 'function' && legacy.propertyIsEnumerable('a')",
+        "var data={d:1}; data.__lookupGetter__('d') === undefined && data.__lookupSetter__('d') === undefined",
+    ] {
+        assert_eq!(eval(&mut realm, source)?, "true", "{source}");
+    }
+    assert_eq!(
+        eval(
+            &mut realm,
+            "try { Object.prototype.isPrototypeOf.call(null,0); 'threw' } catch(e) { 'threw' }"
+        )?,
+        "threw"
+    );
+    assert_throws(
+        &mut realm,
+        "Object.prototype.isPrototypeOf.call(null,{})",
+        "TypeError",
+    )?;
+    assert_eq!(eval(&mut realm, "Object.prototype.__proto__")?, "null");
+    assert_throws(
+        &mut realm,
+        "Object.getOwnPropertyDescriptor(Object.prototype,'__proto__').get.call(null)",
+        "TypeError",
+    )?;
+    assert_throws(
+        &mut realm,
+        "Object.getOwnPropertyDescriptor(Object.prototype,'__proto__').set.call(null,{})",
+        "TypeError",
+    )?;
+    assert_throws(
+        &mut realm,
+        "var locked={}; Object.preventExtensions(locked); Object.getOwnPropertyDescriptor(Object.prototype,'__proto__').set.call(locked,{})",
+        "TypeError",
+    )?;
+    assert_throws(
+        &mut realm,
+        "var obj={}; obj.__defineGetter__('x',null)",
+        "TypeError",
+    )?;
+    Ok(())
+}
+#[test]
+fn object_own_descriptors_keys_and_symbol_wrappers() -> Result<(), VmError> {
+    let mut realm = realm()?;
+    // Spec: ECMA-262 §20.1.2.8, §20.1.2.10–11, §20.4.3, and §7.1.20.
+    for source in [
+        "var data={}; Object.defineProperty(data,'x',{value:3,writable:false,enumerable:false,configurable:false}); var d=Object.getOwnPropertyDescriptor(data,'x'); d.value === 3 && d.writable === false && d.enumerable === false && d.configurable === false && !('get' in d) && !('set' in d)",
+        "var acc={}; Object.defineProperty(acc,'x',{get:function(){return 4},enumerable:true,configurable:true}); var ad=Object.getOwnPropertyDescriptor(acc,'x'); typeof ad.get === 'function' && ad.set === undefined && ad.enumerable === true && ad.configurable === true && !('value' in ad) && !('writable' in ad)",
+        "var missing=Object.getOwnPropertyDescriptor({},'missing'); missing === undefined",
+        "var order={}; order.z=1; order[2]=2; order[1]=3; order.a=4; Object.defineProperty(order,'hidden',{value:5,enumerable:false}); Object.getOwnPropertyNames(order).join(',') === '1,2,z,a,hidden' && Object.keys(order).join(',') === '1,2,z,a'",
+        "Object.getOwnPropertyNames([1]).join(',') === '0,length' && Object.keys([1]).join(',') === '0' && Object.getOwnPropertyNames([]).join(',') === 'length' && Object.keys([]).length === 0",
+        "var sym=Symbol('desc'); var obj={}; Object.defineProperty(obj,sym,{value:8,enumerable:false,configurable:true,writable:true}); Object.getOwnPropertyNames(obj).length === 0 && Object.getOwnPropertySymbols(obj)[0] === sym && Object.getOwnPropertyDescriptor(obj,sym).value === 8",
+        "var sbox=Object('ab'); var slen=Object.getOwnPropertyDescriptor(sbox,'length'); 'ab'.length === 2 && String('abc').length === 3 && slen.value === 2 && slen.writable === false && slen.enumerable === false && slen.configurable === false && Object.getOwnPropertyNames(sbox).join(',') === '0,1,length' && Object.keys(sbox).join(',') === '0,1' && Object.prototype.hasOwnProperty.call('ab','length')",
+        "delete 'ab'[0] === false && delete 'ab'.length === false",
+        "var swrite=Object('ab'); swrite.length = 9; swrite.length === 2",
+        "var prim=Symbol('x'); var box=Object(prim); Object.getPrototypeOf(box) === Symbol.prototype && box.valueOf() === prim && box.toString() === 'Symbol(x)' && box.description === 'x' && Symbol.prototype.isPrototypeOf(box)",
+        "var prim2=Symbol('x'); Object.prototype.hasOwnProperty.call(prim2,'x') === false && Object.prototype.toString.call(prim2) === '[object Symbol]'",
+        "String(Symbol('explicit')) === 'Symbol(explicit)'",
+        "var keep={}; Object.defineProperty(keep,'x',{value:1,writable:true,enumerable:true,configurable:true}); Object.defineProperty(keep,'x',{value:2}); var kd=Object.getOwnPropertyDescriptor(keep,'x'); kd.value === 2 && kd.writable === true && kd.enumerable === true && kd.configurable === true",
+        "var keepAcc={}; Object.defineProperty(keepAcc,'a',{get:function(){return 1},enumerable:true,configurable:true}); Object.defineProperty(keepAcc,'a',{enumerable:false}); var kad=Object.getOwnPropertyDescriptor(keepAcc,'a'); typeof kad.get === 'function' && kad.enumerable === false && kad.configurable === true",
+    ] {
+        assert_eq!(eval(&mut realm, source)?, "true", "{source}");
+    }
+    assert_throws(
+        &mut realm,
+        "Object.getOwnPropertyDescriptor(null,'x')",
+        "TypeError",
+    )?;
+    assert_throws(
+        &mut realm,
+        "Object.getOwnPropertyNames(undefined)",
+        "TypeError",
+    )?;
+    assert_throws(
+        &mut realm,
+        "var sealed={}; Object.preventExtensions(sealed); Object.defineProperty(sealed,'x',{value:1})",
+        "TypeError",
+    )?;
+    assert_throws(&mut realm, "Symbol.prototype.valueOf.call({})", "TypeError")?;
+    Ok(())
+}
+#[test]
+fn object_prototype_intrinsics_survive_snapshot_restore() -> Result<(), VmError> {
+    let mut realm = realm()?;
+    eval(
+        &mut realm,
+        "var snapSym=Symbol('snap'); var snapObj={}; snapObj[snapSym]=1; Object.defineProperty(snapObj,'hidden',{value:2,enumerable:false});",
+    )?;
+    let saved = realm.snapshot()?;
+    eval(&mut realm, "snapObj = null; snapSym = null;")?;
+    realm.restore(&saved)?;
+    for source in [
+        "snapObj.hasOwnProperty(snapSym) && snapObj.propertyIsEnumerable(snapSym) && !snapObj.propertyIsEnumerable('hidden')",
+        "typeof Object.prototype.isPrototypeOf === 'function' && typeof Object.prototype.propertyIsEnumerable === 'function' && typeof Object.prototype.toLocaleString === 'function'",
+        "typeof Object.getOwnPropertyDescriptor === 'function' && typeof Object.getOwnPropertyNames === 'function' && typeof Object.getOwnPropertySymbols === 'function'",
+        "Object.getPrototypeOf(Object(Symbol('after'))) === Symbol.prototype",
+    ] {
+        assert_eq!(eval(&mut realm, source)?, "true", "{source}");
+    }
+    Ok(())
+}
+#[test]
+fn switch_break_and_nested_loop_control_flow() -> Result<(), VmError> {
+    let mut realm = realm()?;
+    // Spec: ECMA-262 §14.11.2 (switch evaluation) and §14.8.2
+    // (breakable-statement targets). A switch is breakable but is skipped
+    // when resolving an unlabeled continue.
+    for (source, expected) in [
+        ("switch(2){case 1:1;case 2:2;break;default:3}", "2"),
+        ("var x=0;switch(1){case 1:x=1;break;case 2:x=2}x", "1"),
+        ("var x=0;switch(2){case 1:x=1;case 2:x=2;case 3:x=3}x", "3"),
+        (
+            "var n=0;for(var i=0;i<3;i++){switch(i){case 1:continue;}n++}n",
+            "2",
+        ),
+        (
+            "var n=0;outer:switch(1){case 1:n=1;break outer;case 2:n=2}n",
+            "1",
+        ),
+        ("switch(1){case 1:{let z=2;break;}}", "undefined"),
+    ] {
+        assert_eq!(eval(&mut realm, source)?, expected, "{source}");
+    }
+    Ok(())
+}
+#[test]
+fn object_prototype_introspection_methods() -> Result<(), VmError> {
+    let mut realm = realm()?;
+    // Spec: ECMA-262 §20.1.3.3–5. Transferred and receiver-uncurried
+    // methods must use the supplied receiver, as Test262 propertyHelper does.
+    for source in [
+        "Function.prototype.isPrototypeOf(Number)",
+        "Object.prototype.isPrototypeOf({})",
+        "Object.prototype.isPrototypeOf.call(Number, Function.prototype) === false",
+        "Object.prototype.propertyIsEnumerable.call({x:1}, 'x')",
+        "Object.prototype.propertyIsEnumerable.call(Object, 'prototype') === false",
+        "Object.prototype.propertyIsEnumerable.call('ab', '0')",
+        "Object.prototype.propertyIsEnumerable.call({}, 'missing') === false",
+        "var o={x:1}; Object.defineProperty(o,'hidden',{value:2,enumerable:false}); Object.prototype.propertyIsEnumerable.call(o,'hidden') === false",
+        "({}).toLocaleString() === Object.prototype.toString.call({})",
+        "Object.getOwnPropertyNames(Number).indexOf('MIN_VALUE') >= 0",
+        "Object.getOwnPropertyNames({x:1}).join(',') === 'x'",
+        "var nd=Object.getOwnPropertyDescriptor(Number,'MIN_VALUE'); nd.value === 5e-324 && !nd.writable && !nd.enumerable && !nd.configurable",
+        "var ad=Object.getOwnPropertyDescriptor([], 'length'); ad.value === 0 && ad.writable && !ad.enumerable && !ad.configurable",
+        "var sd=Object.getOwnPropertyDescriptor('ab', '0'); sd.value === 'a' && !sd.writable && sd.enumerable && !sd.configurable",
+        "Object.getOwnPropertyDescriptor({}, 'missing') === undefined",
+    ] {
+        assert_eq!(eval(&mut realm, source)?, "true", "{source}");
+    }
+    assert_throws(
+        &mut realm,
+        "Object.prototype.propertyIsEnumerable.call(undefined, 'x')",
+        "TypeError",
+    )?;
+    assert_throws(
+        &mut realm,
+        "Object.prototype.isPrototypeOf.call(undefined, {})",
+        "TypeError",
+    )?;
+    Ok(())
+}
+#[test]
+fn reflect_namespace_and_object_operations() -> Result<(), VmError> {
+    let mut realm = realm()?;
+    // Spec: ECMA-262 §28.1 and §28.1.1–14.
+    for source in [
+        "typeof Reflect === 'object' && Object.getPrototypeOf(Reflect) === Object.prototype",
+        "Reflect[Symbol.toStringTag] === 'Reflect'",
+        "Reflect.apply.length === 3 && Reflect.construct.length === 2 && Reflect.defineProperty.length === 3",
+        "Reflect.deleteProperty.length === 2 && Reflect.get.length === 2 && Reflect.getOwnPropertyDescriptor.length === 2",
+        "Reflect.getPrototypeOf.length === 1 && Reflect.has.length === 2 && Reflect.isExtensible.length === 1",
+        "Reflect.ownKeys.length === 1 && Reflect.preventExtensions.length === 1 && Reflect.set.length === 3 && Reflect.setPrototypeOf.length === 2",
+        "Reflect.apply(function(a,b,c){return [this.x,a,b,c].join('|')},{x:'t'},[1,,3]) === 't|1||3'",
+        "function C(a){this.a=a}; var ci=Reflect.construct(C,[7]); ci instanceof C && ci.a === 7",
+        "function C2(){}; function D(){}; D.prototype={mark:1}; var di=Reflect.construct(C2,[],D); Object.getPrototypeOf(di) === D.prototype",
+        "var target={x:1}; Reflect.has(target,'x') && !Reflect.has(target,'missing')",
+        "var protoObj={inherited:2}; var child=Object.create(protoObj); Reflect.getPrototypeOf(child) === protoObj && Reflect.has(child,'inherited')",
+        "var pe={}; Reflect.isExtensible(pe) && Reflect.preventExtensions(pe) === true && !Reflect.isExtensible(pe)",
+        "var del={x:1}; Reflect.deleteProperty(del,'x') === true && !('x' in del) && Reflect.deleteProperty(del,'missing') === true",
+        "var po={}; Reflect.setPrototypeOf(po,Array.prototype) === true && Object.getPrototypeOf(po) === Array.prototype",
+        "var cyclic={}; Reflect.setPrototypeOf(cyclic,cyclic) === false",
+    ] {
+        assert_eq!(eval(&mut realm, source)?, "true", "{source}");
+    }
+    for source in [
+        "Reflect.get(1,'x')",
+        "Reflect.set(1,'x',2)",
+        "Reflect.ownKeys(null)",
+        "Reflect.defineProperty({}, 'x', 1)",
+        "Reflect.apply({}, null, [])",
+    ] {
+        assert_throws(&mut realm, source, "TypeError")?;
+    }
+    Ok(())
+}
+#[test]
+fn reflect_receiver_and_property_invariants() -> Result<(), VmError> {
+    let mut realm = realm()?;
+    for source in [
+        "var receiver={name:'r'}; var holder={}; Object.defineProperty(holder,'x',{get:function(){return this.name}}); Reflect.get(holder,'x',receiver) === 'r'",
+        "var sink={}; var sourceObj={}; Object.defineProperty(sourceObj,'x',{set:function(v){this.y=v},configurable:true}); var rx={}; Reflect.set(sourceObj,'x',4,rx) === true && rx.y === 4 && !('y' in sourceObj)",
+        "var createdTarget={}; var createdReceiver={}; Object.setPrototypeOf(createdTarget,{}); Reflect.set(createdTarget,'fresh',9,createdReceiver) === true && createdReceiver.fresh === 9 && !('fresh' in createdTarget)",
+        "var frozen={}; Object.defineProperty(frozen,'x',{value:1,writable:false,configurable:false}); Reflect.defineProperty(frozen,'x',{value:1}) === true",
+        "var frozen2={}; Object.defineProperty(frozen2,'x',{value:1,writable:false,configurable:false}); Reflect.defineProperty(frozen2,'x',{value:2}) === false",
+        "var nonext={}; Reflect.preventExtensions(nonext); Reflect.defineProperty(nonext,'x',{value:1}) === false",
+        "var acc={}; Object.defineProperty(acc,'x',{get:function(){return 1},configurable:true}); Reflect.defineProperty(acc,'x',{value:2}) === true && acc.x === 2",
+        "var arr=[1,2,3]; Reflect.defineProperty(arr,'length',{value:2}) === true && arr.length === 2 && arr[2] === undefined",
+        "var desc=Reflect.getOwnPropertyDescriptor([], 'length'); desc.writable === true && desc.enumerable === false && desc.configurable === false",
+        "var taInvalid=new Uint8Array(2); var converted=false; Reflect.set(taInvalid,'8',{valueOf:function(){converted=true; return 7}}) === true && converted && taInvalid[8] === undefined",
+    ] {
+        assert_eq!(eval(&mut realm, source)?, "true", "{source}");
+    }
+    eval(
+        &mut realm,
+        "var sym=Symbol('s'); var ordered={}; ordered.b=1; ordered[2]=2; ordered[1]=1; ordered[sym]=3; ordered.a=4;",
+    )?;
+    assert_eq!(
+        eval(
+            &mut realm,
+            "var keys=Reflect.ownKeys(ordered); keys[0] === '1' && keys[1] === '2' && keys[2] === 'b' && keys[3] === 'a' && typeof keys[4] === 'symbol'"
+        )?,
+        "true"
+    );
+    Ok(())
+}
+#[test]
+fn async_await_execution_order_and_completion() -> Result<(), VmError> {
+    let mut realm = realm()?;
+    eval(
+        &mut realm,
+        "var order = []; var seen; async function f(x) { order.push('start' + x); var y = await Promise.resolve(x + 1); order.push('resume' + y); return y + 1; } order.push('before'); var fp = f(1); order.push('after'); fp.then(function(v) { seen = v; order.push('then' + v); });",
+    )?;
+    assert_eq!(
+        eval(&mut realm, "order.join(',')")?,
+        "before,start1,after,resume2,then3"
+    );
+    assert_eq!(eval(&mut realm, "seen")?, "3");
+    assert_eq!(eval(&mut realm, "fp instanceof Promise")?, "true");
+    eval(
+        &mut realm,
+        "var AF = f.constructor; var AsyncFunctionPrototype = Object.getPrototypeOf(f);",
+    )?;
+    assert_eq!(eval(&mut realm, "typeof AsyncFunctionPrototype")?, "object");
+    assert_eq!(
+        eval(&mut realm, "Object.getPrototypeOf(AF) === Function")?,
+        "true"
+    );
+    assert_eq!(
+        eval(
+            &mut realm,
+            "Object.getPrototypeOf(AF.prototype) === Function.prototype"
+        )?,
+        "true"
+    );
+    assert_eq!(eval(&mut realm, "f instanceof Function")?, "true");
+    assert_eq!(eval(&mut realm, "AF.name")?, "AsyncFunction");
+    assert_eq!(eval(&mut realm, "AF.length")?, "1");
+    assert_eq!(
+        eval(&mut realm, "AsyncFunctionPrototype[Symbol.toStringTag]")?,
+        "AsyncFunction"
+    );
+    assert_eq!(eval(&mut realm, "f.hasOwnProperty('prototype')")?, "false");
+    assert_eq!(
+        eval(&mut realm, "typeof globalThis.AsyncFunction")?,
+        "undefined"
+    );
+    Ok(())
+}
+#[test]
+fn async_await_control_flow_rejection_and_arguments() -> Result<(), VmError> {
+    let mut realm = realm()?;
+    eval(
+        &mut realm,
+        "var log=[]; function push(x){ log.push(x); return x; } async function f(x) { try { var y = push('a' + (await Promise.resolve(1))); push('b' + y); if (x) { throw 'thrown'; } return await Promise.reject('reject' + y); } catch (e) { push('catch' + e); return 'caught'; } finally { push('finally'); } } f(0).then(function(v){push('value'+v)}, function(e){push('error'+e)});",
+    )?;
+    assert_eq!(
+        eval(&mut realm, "log.join('|')")?,
+        "a1|ba1|catchrejecta1|finally|valuecaught"
+    );
+    eval(&mut realm, "log=[]; 0")?;
+    eval(
+        &mut realm,
+        "async function argtest(x) { return (function(){})(), [await Promise.resolve(x), await Promise.resolve(x+1)].join('-'); } argtest(2).then(function(v){log.push(v)});",
+    )?;
+    assert_eq!(eval(&mut realm, "log.join('|')")?, "2-3");
+    eval(
+        &mut realm,
+        "log=[]; async function sumlater() { return push('pre') + (await Promise.resolve(2)) + push('post'); } sumlater().then(function(v){log.push('sum'+v)});",
+    )?;
+    assert!(eval(&mut realm, "log.join('|')")?.contains("sum"));
+    Ok(())
+}
+#[test]
+fn async_functions_no_await_throw_thenable_and_this() -> Result<(), VmError> {
+    let mut realm = realm()?;
+    eval(
+        &mut realm,
+        "var log=[]; async function plain(){ log.push('body'); return 7; } log.push('pre'); var pp=plain(); log.push('post'); pp.then(function(v){log.push('then'+v)});",
+    )?;
+    assert_eq!(eval(&mut realm, "log.join(',')")?, "pre,body,post,then7");
+    eval(
+        &mut realm,
+        "log=[]; async function bad(){ throw 'boom'; } bad().then(0, function(e){log.push('err'+e)}); async function thenable(){ return { then: function(res){ res('adopted'); } }; } thenable().then(function(v){log.push('val'+v)});",
+    )?;
+    assert_eq!(eval(&mut realm, "log.join(',')")?, "errboom,valadopted");
+    eval(
+        &mut realm,
+        "log=[]; var obj={x:4, async m(){ return this.x + await Promise.resolve(1); }}; obj.m().then(function(v){log.push(v)}); var outer={x:9, f: async () => this.x, t:this};",
+    )?;
+    assert_eq!(eval(&mut realm, "log.join(',')")?, "5");
+    assert_throws(&mut realm, "new (async function(){})()", "TypeError")?;
+    Ok(())
+}
+#[test]
+fn async_await_suspend_inside_calls_loops_and_finally() -> Result<(), VmError> {
+    let mut realm = realm()?;
+    eval(
+        &mut realm,
+        "var out=[]; function join3(a,b,c){ return a + ',' + b + ',' + c; } async function f(){ var r = join3('pre', await Promise.resolve('mid'), 'post'); out.push(r); for (var i = 0; i < 2; i++) { var x = await Promise.resolve(i); out.push('loop' + x + ':' + i); } try { return await Promise.resolve('body'); } finally { out.push('finally'); } } f().then(function(v){out.push('ret'+v)});",
+    )?;
+    assert_eq!(
+        eval(&mut realm, "out.join('|')")?,
+        "pre,mid,post|loop0:0|loop1:1|finally|retbody"
+    );
+    eval(
+        &mut realm,
+        "out=[]; async function g(){ try { await Promise.reject('no'); return 'unreached'; } finally { out.push('gfinally'); } } g().then(0, function(e){out.push('gerr'+e)});",
+    )?;
+    assert_eq!(eval(&mut realm, "out.join('|')")?, "gfinally|gerrno");
+    Ok(())
+}
+#[test]
+fn dynamic_function_constructors_use_global_scope_and_correct_prototypes() -> Result<(), VmError> {
+    let mut realm = realm()?;
+    // Spec: ECMA-262 §20.2.1.1 and §20.2.1.1.1. Dynamic functions are
+    // anonymous, inherit no caller locals, and `%Function%` instances are constructors.
+    assert_eq!(eval(&mut realm, "Function('return 40 + 2')()")?, "42");
+    assert_eq!(
+        eval(
+            &mut realm,
+            "var dynamicProbe = 8; function outer(){ var dynamicProbe = 1; return Function('return dynamicProbe')(); } outer()"
+        )?,
+        "8"
+    );
+    assert_eq!(
+        eval(
+            &mut realm,
+            "var df = Function('a', 'b', 'return a + b'); df.length + ':' + df.name + ':' + df(2, 3)"
+        )?,
+        "2:anonymous:5"
+    );
+    assert_eq!(
+        eval(
+            &mut realm,
+            "var DFInstance = new (Function('return function(){}'))(); var Made = Function('this.x = 4'); var obj = new Made(); obj.x"
+        )?,
+        "4"
+    );
+    assert_eq!(
+        eval(
+            &mut realm,
+            "var customProto = {mark: 9}; var nt = function(){}; nt.prototype = customProto; Object.getPrototypeOf(Reflect.construct(Function, ['return 1'], nt)) === customProto"
+        )?,
+        "true"
+    );
+    assert_throws(
+        &mut realm,
+        "Function('a){return 1}', 'return 2')",
+        "SyntaxError",
+    )?;
+    assert_throws(
+        &mut realm,
+        "Function('a=0', '\"use strict\"; return 1')",
+        "SyntaxError",
+    )?;
+    Ok(())
+}

@@ -386,6 +386,8 @@ pub struct LayoutArena {
     texts: usize,
     /// Roots of pruned `display: none` / unrendered subtrees.
     hidden: usize,
+    /// Unsupported elements or depth-guarded subtrees replaced with an empty box.
+    unsupported: usize,
 }
 
 impl LayoutArena {
@@ -445,12 +447,42 @@ impl LayoutArena {
         images: &std::collections::HashMap<NodeSlot, (u32, u32)>,
         shape_images: ae_layout::ShapeImageMap,
     ) -> Result<Self, LayoutTreeError> {
+        Self::build_inner(document, styles, fonts, images, shape_images, false)
+    }
+
+    /// [`Self::build_with_resources`] in tolerant mode: unsupported replaced
+    /// elements, unknown node types, and stack-budget cutoffs fall back to an
+    /// empty box and are counted in [`Self::unsupported_element_count`].
+    ///
+    /// # Errors
+    /// Returns [`LayoutTreeError::NoRootElement`], [`LayoutTreeError::MissingStyle`],
+    /// or [`LayoutTreeError::Dom`] on structural failures.
+    pub fn build_with_resources_tolerant(
+        document: &Document,
+        styles: &StyleMap,
+        fonts: Arc<FontSet>,
+        images: &std::collections::HashMap<NodeSlot, (u32, u32)>,
+        shape_images: ae_layout::ShapeImageMap,
+    ) -> Result<Self, LayoutTreeError> {
+        Self::build_inner(document, styles, fonts, images, shape_images, true)
+    }
+
+    fn build_inner(
+        document: &Document,
+        styles: &StyleMap,
+        fonts: Arc<FontSet>,
+        images: &std::collections::HashMap<NodeSlot, (u32, u32)>,
+        shape_images: ae_layout::ShapeImageMap,
+        tolerant: bool,
+    ) -> Result<Self, LayoutTreeError> {
         let root_slot = document_element(document)?;
         let mut builder = Builder {
             document,
             styles,
             images,
             hidden: 0,
+            unsupported: 0,
+            tolerant,
             counters: std::collections::HashMap::new(),
             quote_depth: 0,
         };
@@ -470,6 +502,7 @@ impl LayoutArena {
             slots,
             texts,
             hidden: builder.hidden,
+            unsupported: builder.unsupported,
         })
     }
 
@@ -510,6 +543,37 @@ impl LayoutArena {
             styles,
             reuse,
         )?)
+    }
+
+    /// [`Self::layout_reusing`] in tolerant mode: unsupported layout values and
+    /// stack-budget cutoffs fall back instead of failing the document, counted
+    /// in [`LayoutResult::unsupported_values`].
+    ///
+    /// # Errors
+    /// Returns [`LayoutTreeError::Layout`] on text/font failures.
+    pub fn layout_tolerant_reusing(
+        &self,
+        constraint: &ConstraintSpace,
+        reuse: &ae_layout::LayoutReuse,
+    ) -> Result<LayoutResult, LayoutTreeError> {
+        let mut styles = Vec::with_capacity(self.slots.len());
+        self.root.collect_styles(&mut styles);
+        let mut result = ae_layout::layout_tolerant_reusing(
+            &self.root(),
+            &self.fonts,
+            constraint,
+            &self.shape_images,
+            styles,
+            reuse,
+        )?;
+        result.unsupported_values = result.unsupported_values.saturating_add(self.unsupported);
+        Ok(result)
+    }
+
+    /// Number of unsupported elements or depth-guarded subtrees replaced with empty boxes.
+    #[must_use]
+    pub fn unsupported_element_count(&self) -> usize {
+        self.unsupported
     }
 
     /// The face set every box of this tree shapes against.
@@ -563,6 +627,8 @@ struct Builder<'a> {
     /// Intrinsic sizes of decoded image resources, keyed by DOM slot.
     images: &'a std::collections::HashMap<NodeSlot, (u32, u32)>,
     hidden: usize,
+    unsupported: usize,
+    tolerant: bool,
     /// Counter scopes visible at the current document-order position.
     counters: std::collections::HashMap<String, Vec<CounterScope>>,
     /// Open generated-content quote nesting depth (CSS 2.2 §12.3.2).
@@ -598,13 +664,37 @@ impl Builder<'_> {
             .ok_or(LayoutTreeError::MissingStyle(slot))
     }
 
+    fn fallback_element(
+        &mut self,
+        name: String,
+        slot: NodeSlot,
+        style: Arc<ComputedStyle>,
+        err: LayoutTreeError,
+    ) -> Result<OwnedElement, LayoutTreeError> {
+        if !self.tolerant {
+            return Err(err);
+        }
+        self.unsupported = self.unsupported.saturating_add(1);
+        Ok(OwnedElement {
+            name,
+            style,
+            node: slot,
+            first_line: None,
+            marker: None,
+            ran_in: false,
+            children: Vec::new(),
+        })
+    }
+
     /// Builds one element box and its children.
     fn element(
         &mut self,
         slot: NodeSlot,
         style: Arc<ComputedStyle>,
     ) -> Result<OwnedElement, LayoutTreeError> {
-        check_stack()?;
+        if let Err(err) = check_stack() {
+            return self.fallback_element(String::new(), slot, style, err);
+        }
         let name = self.document.element_local_name(slot)?.to_owned();
         let html = is_html_element(self.document, slot)?;
         self.apply_counter_actions(slot, &style)?;
@@ -684,8 +774,8 @@ impl Builder<'_> {
             // represent a soft line-break opportunity as U+200B ZERO WIDTH SPACE.
             return Ok(self.generated_element(slot, name, style, "\u{200B}".to_owned()));
         }
-        if html {
-            reject_unsupported_element(&name)?;
+        if html && let Err(err) = reject_unsupported_element(&name) {
+            return self.fallback_element(name, slot, style, err);
         }
         // CSS Generated Content 3 §2: on a non-replaced element a textual
         // `content` value replaces the element's contents with the generated
@@ -793,7 +883,7 @@ impl Builder<'_> {
             if name.starts_with("grid-")
                 || name.starts_with("column-")
                 || matches!(
-                    name.as_str(),
+                    name,
                     "flex-direction"
                         | "flex-wrap"
                         | "align-content"
@@ -806,7 +896,7 @@ impl Builder<'_> {
                         | "overflow-y"
                 )
             {
-                inner_style.properties.insert(name.clone(), value.clone());
+                inner_style.properties.insert(name, value.clone());
             }
         }
         // Anonymous boxes have no DOM slot. Retain the fieldset's text style
@@ -820,7 +910,7 @@ impl Builder<'_> {
         }
         Arc::make_mut(&mut fieldset.style)
             .properties
-            .insert("display".into(), PropertyValue::Keyword(outer.into()));
+            .insert("display", PropertyValue::Keyword(outer.into()));
         let mut content = OwnedElement {
             name: String::new(),
             node: fieldset.node,
@@ -865,14 +955,14 @@ impl Builder<'_> {
         {
             Arc::make_mut(&mut viewport.style)
                 .properties
-                .insert("aspect-ratio".to_owned(), PropertyValue::Number(r));
+                .insert("aspect-ratio", PropertyValue::Number(r));
         }
         for (axis, size) in [("width", sizing.width), ("height", sizing.height)] {
             if let SvgLength::Percent(fraction) = size
                 && is_auto_size(style.get(axis))
             {
                 Arc::make_mut(&mut viewport.style).properties.insert(
-                    axis.to_owned(),
+                    axis,
                     PropertyValue::LengthPercentage(LengthPercentage::Percentage(fraction * 100.0)),
                 );
             }
@@ -944,7 +1034,7 @@ impl Builder<'_> {
                 && is_auto_size(owned.properties.get(axis))
             {
                 owned.properties.insert(
-                    axis.to_owned(),
+                    axis,
                     PropertyValue::LengthPercentage(LengthPercentage::Length(
                         extent,
                         LengthUnit::Px,
@@ -954,13 +1044,13 @@ impl Builder<'_> {
         }
         if width.is_none() && alt.is_empty() && is_auto_size(owned.properties.get("width")) {
             owned.properties.insert(
-                "width".to_owned(),
+                "width",
                 PropertyValue::LengthPercentage(LengthPercentage::Length(16.0, LengthUnit::Px)),
             );
         }
         if height.is_none() && alt.is_empty() && is_auto_size(owned.properties.get("height")) {
             owned.properties.insert(
-                "height".to_owned(),
+                "height",
                 PropertyValue::LengthPercentage(LengthPercentage::Length(16.0, LengthUnit::Px)),
             );
         }
@@ -1072,7 +1162,13 @@ impl Builder<'_> {
         parent: NodeSlot,
         children: &mut Vec<OwnedNode>,
     ) -> Result<(), LayoutTreeError> {
-        check_stack()?;
+        if let Err(err) = check_stack() {
+            if self.tolerant {
+                self.unsupported = self.unsupported.saturating_add(1);
+                return Ok(());
+            }
+            return Err(err);
+        }
         let mut cursor = self.document.first_child(parent)?;
         while let Some(child) = cursor {
             if self.document.node_type(child)? == 1 && is_html_element(self.document, child)? {
@@ -1541,7 +1637,13 @@ impl Builder<'_> {
             }
             3 => self.text(slot, text_parent, children)?,
             8 | 10 => {}
-            other => return Err(unsupported("node-type", &other.to_string())),
+            other => {
+                if self.tolerant {
+                    self.unsupported = self.unsupported.saturating_add(1);
+                } else {
+                    return Err(unsupported("node-type", &other.to_string()));
+                }
+            }
         }
         Ok(())
     }
@@ -1658,10 +1760,9 @@ fn insert_inside_markers(root: &mut OwnedElement) {
         // The marker participates as an inline box regardless of the list item's
         // principal display. Its font, foreground, and content come from ::marker
         // when that pseudo-style exists.
-        style.properties.insert(
-            "display".to_owned(),
-            PropertyValue::Keyword("inline".to_owned()),
-        );
+        style
+            .properties
+            .insert("display", PropertyValue::Keyword("inline".to_owned()));
         style.box_pseudo = Some(ae_style::computed::BoxPseudo::Marker);
         Some(OwnedElement {
             name: "marker".to_owned(),
@@ -1905,10 +2006,9 @@ fn contains_run_in_blocking_box(element: &OwnedElement) -> bool {
 }
 
 fn set_display(style: &mut Arc<ComputedStyle>, display: &str) {
-    Arc::make_mut(style).properties.insert(
-        "display".to_owned(),
-        PropertyValue::Keyword(display.to_owned()),
-    );
+    Arc::make_mut(style)
+        .properties
+        .insert("display", PropertyValue::Keyword(display.to_owned()));
 }
 
 /// Converts a legacy flow run-in containing a block into its final block box.
@@ -2100,7 +2200,7 @@ fn propagate_run_in_clear(target: &mut OwnedElement, run_in: &OwnedElement) {
     let merged = merged_clear(clear_keyword(&target.style), incoming);
     Arc::make_mut(&mut target.style)
         .properties
-        .insert("clear".to_owned(), PropertyValue::Keyword(merged));
+        .insert("clear", PropertyValue::Keyword(merged));
 }
 
 fn marker_insertion_index(target: &OwnedElement) -> usize {
@@ -2359,13 +2459,10 @@ fn append_text_item(
 fn anonymous_style(container: &ComputedStyle, display: &str) -> Arc<ComputedStyle> {
     use ae_style::computed::is_inherited_property;
     let mut properties = ae_style::PropertyMap::default();
-    properties.insert(
-        "display".to_owned(),
-        PropertyValue::Keyword(display.to_owned()),
-    );
+    properties.insert("display", PropertyValue::Keyword(display.to_owned()));
     for (name, value) in &container.properties {
         if is_inherited_property(name) {
-            properties.insert(name.clone(), value.clone());
+            properties.insert(name, value.clone());
         }
     }
     Arc::new(ComputedStyle {
@@ -2412,7 +2509,7 @@ fn first_letter_text_replacement(
         Some(PropertyValue::Keyword(f)) if f == "left" || f == "right"
     );
     fl_style.properties.insert(
-        "display".to_owned(),
+        "display",
         PropertyValue::Keyword(if floated { "block" } else { "inline" }.to_owned()),
     );
     fl_style.box_pseudo = Some(ae_style::computed::BoxPseudo::FirstLetter);
@@ -2649,7 +2746,7 @@ fn inherit_from_inline_ancestor(
         if ae_style::computed::is_inherited_property(name)
             && fl_style.properties.get(name) == originating_style.properties.get(name)
         {
-            fl_style.properties.insert(name.clone(), value.clone());
+            fl_style.properties.insert(name, value.clone());
         }
     }
 }
@@ -2707,17 +2804,17 @@ fn atomic_replaced(
     let has_ratio = width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0;
     if width_auto && height_auto {
         owned.properties.insert(
-            "width".to_owned(),
+            "width",
             PropertyValue::LengthPercentage(LengthPercentage::Length(width, LengthUnit::Px)),
         );
         owned.properties.insert(
-            "height".to_owned(),
+            "height",
             PropertyValue::LengthPercentage(LengthPercentage::Length(height, LengthUnit::Px)),
         );
     } else if width_auto {
         if has_ratio && let Some(h_px) = definite_px(height_val.as_ref()) {
             owned.properties.insert(
-                "width".to_owned(),
+                "width",
                 PropertyValue::LengthPercentage(LengthPercentage::Length(
                     (h_px * (width / height)).max(0.0),
                     LengthUnit::Px,
@@ -2729,21 +2826,20 @@ fn atomic_replaced(
             // and transfer the intrinsic ratio to layout instead of snapping
             // `width` to its unscaled intrinsic pixel size.
             if is_auto_size(owned.properties.get("aspect-ratio")) {
-                owned.properties.insert(
-                    "aspect-ratio".to_owned(),
-                    PropertyValue::Number(width / height),
-                );
+                owned
+                    .properties
+                    .insert("aspect-ratio", PropertyValue::Number(width / height));
             }
         } else {
             owned.properties.insert(
-                "width".to_owned(),
+                "width",
                 PropertyValue::LengthPercentage(LengthPercentage::Length(width, LengthUnit::Px)),
             );
         }
     } else if height_auto {
         if has_ratio && let Some(w_px) = definite_px(width_val.as_ref()) {
             owned.properties.insert(
-                "height".to_owned(),
+                "height",
                 PropertyValue::LengthPercentage(LengthPercentage::Length(
                     (w_px * (height / width)).max(0.0),
                     LengthUnit::Px,
@@ -2751,14 +2847,13 @@ fn atomic_replaced(
             );
         } else if has_ratio {
             if is_auto_size(owned.properties.get("aspect-ratio")) {
-                owned.properties.insert(
-                    "aspect-ratio".to_owned(),
-                    PropertyValue::Number(width / height),
-                );
+                owned
+                    .properties
+                    .insert("aspect-ratio", PropertyValue::Number(width / height));
             }
         } else {
             owned.properties.insert(
-                "height".to_owned(),
+                "height",
                 PropertyValue::LengthPercentage(LengthPercentage::Length(height, LengthUnit::Px)),
             );
         }
@@ -2820,10 +2915,9 @@ fn adjust_atomic_display(style: &mut ComputedStyle) {
         Some(_) => None,
     };
     if let Some(replacement) = replacement {
-        style.properties.insert(
-            "display".to_owned(),
-            PropertyValue::Keyword(replacement.to_owned()),
-        );
+        style
+            .properties
+            .insert("display", PropertyValue::Keyword(replacement.to_owned()));
     }
 }
 
@@ -3177,7 +3271,7 @@ mod tests {
 
         let mut h_only = ComputedStyle::default();
         h_only.properties.insert(
-            "height".to_owned(),
+            "height",
             PropertyValue::LengthPercentage(LengthPercentage::Length(32.0, LengthUnit::Px)),
         );
         let h_el = atomic_replaced("img", slot, &Arc::new(h_only), 540.0, 180.0);
@@ -3186,7 +3280,7 @@ mod tests {
 
         let mut w_only = ComputedStyle::default();
         w_only.properties.insert(
-            "width".to_owned(),
+            "width",
             PropertyValue::LengthPercentage(LengthPercentage::Length(100.0, LengthUnit::Px)),
         );
         let w_el = atomic_replaced("img", slot, &Arc::new(w_only), 200.0, 100.0);

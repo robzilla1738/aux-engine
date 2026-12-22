@@ -1308,6 +1308,9 @@ impl AeJsVmTest262Executor {
                 case.test_id
             ))
         })?;
+        realm.install_test262_host().map_err(|err| {
+            execution_error(format!("install $262 host for {}: {err}", case.test_id))
+        })?;
         realm.set_instruction_fuel(1_000_000_000);
         install_module_loader(&mut realm, case);
         if let Err(err) = realm.eval(PRINT_PRELUDE) {
@@ -1380,6 +1383,9 @@ impl AeJsVmTest262Executor {
                 "create an ae-js-vm realm for {}: {err}",
                 case.test_id
             ))
+        })?;
+        realm.install_test262_host().map_err(|err| {
+            execution_error(format!("install $262 host for {}: {err}", case.test_id))
         })?;
         // A pathological or non-terminating program must not consume a worker
         // forever: one billion bytecode instructions bounds the worst case
@@ -3183,6 +3189,9 @@ assert.sameValue(eval('1 + 2'), 3);
                 .map_err(|err| format!("{expression}: baseline error: {err}"))?
                 .ok_or_else(|| format!("{expression}: baseline declined to publish a leaf"))?;
             let mut realm = Realm::new().map_err(|err| format!("{expression}: realm: {err}"))?;
+            realm
+                .install_test262_host()
+                .map_err(|err| format!("{expression}: $262: {err}"))?;
             let interpreted = realm
                 .eval(&source)
                 .map_err(|err| format!("{expression}: interpreter: {err}"))?;

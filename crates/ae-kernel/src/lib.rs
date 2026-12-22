@@ -27,11 +27,13 @@ use ae_url::UrlError;
 
 mod assign;
 mod browser;
+pub mod decoder;
 mod frame;
 mod history;
 mod inbound;
 mod partition;
 mod session;
+pub mod storage_proc;
 mod trace;
 mod view;
 
@@ -45,6 +47,13 @@ pub use browser::{
     BrowserKernel, BrowserKernelStats, KernelServices, MemoryPressure, SparePolicy, TabId, TabInfo,
     TabRegistration,
 };
+pub use decoder::{
+    DEFAULT_DECODER_OUTPUT_BYTES, DecodedImage, DecodedPdfPage, DecoderError, DecoderErrorCode,
+    DecoderRequest, DecoderResponse, DecoderRole, DecoderService, DecoderStats, FontInfo,
+    MAX_DECODER_INPUT_BYTES, MAX_DECODER_OUTPUT_BYTES, decode_request, decode_response,
+    encode_ready, encode_request, encode_response, encode_set_output, encode_shutdown,
+    inspect_font_bytes,
+};
 pub use frame::{FocusTarget, FrameBox, FrameError, FramePoint, FrameTree, HitTarget};
 pub use history::{
     BfcachePolicy, DocumentSnapshot, HistoryError, HistoryEvent, HistoryOutcome,
@@ -57,6 +66,7 @@ pub use session::{
     HitTargetInfo, InputOutcome, IsolatedSession, NavigationOutcome, Outcome, RequestId, Settled,
     TickOutcome, error_code_name,
 };
+pub use storage_proc::{StorageProcessClient, StorageScopeHeader};
 pub use trace::{CounterKind, Counters, SCHEMA, Trace, Val, redact_url};
 pub use view::{StaleReason, ViewBook};
 

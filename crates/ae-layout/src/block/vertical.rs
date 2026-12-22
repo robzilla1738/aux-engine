@@ -413,24 +413,20 @@ fn transposed_style(
         && let Some(transformed) =
             ae_css::shape::transpose_shape_outside(tokens, reflect_x, reflect_y)
     {
-        out.properties.insert(
-            "shape-outside".to_owned(),
-            PropertyValue::Tokens(transformed),
-        );
+        out.properties
+            .insert("shape-outside", PropertyValue::Tokens(transformed));
     }
     transpose_corner_radii(style, &mut out, reflect_x, reflect_y);
     out.properties.insert(
-        "writing-mode".to_owned(),
+        "writing-mode",
         PropertyValue::Keyword("horizontal-tb".to_owned()),
     );
     // The transposed horizontal formatting context always advances along the
     // original inline progression axis: physical coordinates are reflected in
     // `AxisMap` instead, and line-start alignment follows the original
     // inline-start side from the transposed left edge.
-    out.properties.insert(
-        "direction".to_owned(),
-        PropertyValue::Keyword("ltr".to_owned()),
-    );
+    out.properties
+        .insert("direction", PropertyValue::Keyword("ltr".to_owned()));
     out
 }
 
@@ -477,7 +473,7 @@ fn transpose_corner_radii(
                 }
                 other => other.clone(),
             };
-            out.properties.insert((*name).to_owned(), transformed);
+            out.properties.insert(*name, transformed);
         }
     }
 }
@@ -495,16 +491,14 @@ fn swap_keyword(
     let Some((_, swapped)) = pairs.iter().find(|(from, _)| *from == keyword) else {
         return;
     };
-    out.properties.insert(
-        name.to_owned(),
-        PropertyValue::Keyword((*swapped).to_owned()),
-    );
+    out.properties
+        .insert(name, PropertyValue::Keyword((*swapped).to_owned()));
 }
 
 fn copy_property(out: &mut ComputedStyle, style: &ComputedStyle, target: &str, source: &str) {
     match style.properties.get(source) {
         Some(value) => {
-            out.properties.insert(target.to_owned(), value.clone());
+            out.properties.insert(target, value.clone());
         }
         None => {
             out.properties.remove(target);

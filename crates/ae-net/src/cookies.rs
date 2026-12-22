@@ -711,6 +711,20 @@ impl CookieStore {
         self.cookies
             .retain(|_, c| c.partition_key.as_deref() != Some(serialized.as_str()));
     }
+
+    /// Clears cookies matching `host` (for `Clear-Site-Data: "cookies"`).
+    ///
+    /// Spec: W3C Clear Site Data §4.3 (`clear cookies for origin`).
+    pub fn clear_origin(&mut self, host: &str) {
+        let host = host.to_ascii_lowercase();
+        self.cookies.retain(|_, c| {
+            if c.host_only {
+                !c.domain.eq_ignore_ascii_case(&host)
+            } else {
+                !domain_matches(&host, &c.domain)
+            }
+        });
+    }
 }
 
 #[cfg(test)]

@@ -158,8 +158,9 @@ impl StoragePartition {
         Ok(())
     }
 
-    /// Looks up a cached response. Frame origins inside one top-level site still
-    /// miss each other's entries because the full network key is the cache key.
+    /// Looks up a cached response. Same-site frames sharing
+    /// `(StoragePartitionId, TopLevelSite, FrameSite)` share entries;
+    /// cross-site frames remain isolated.
     ///
     /// # Errors
     /// Returns [`PartitionError::MismatchedSite`] when `network` names another jar.
@@ -317,14 +318,23 @@ mod tests {
         )?;
         assert_eq!(hit, CacheDecision::Fresh);
         assert!(body.is_some());
-        let (miss, _) = registry.partition_mut(&frame_b).lookup(
+        let (same_site_hit, _) = registry.partition_mut(&frame_b).lookup(
             &frame_b,
             "GET",
             uri,
             &headers,
             1_700_000_000,
         )?;
-        assert_eq!(miss, CacheDecision::Miss);
+        assert_eq!(same_site_hit, CacheDecision::Fresh);
+        let cross_site_frame = net(1, "https://example.com/", "https://sub.other.test/b")?;
+        let (cross_site_miss, _) = registry.partition_mut(&cross_site_frame).lookup(
+            &cross_site_frame,
+            "GET",
+            uri,
+            &headers,
+            1_700_000_000,
+        )?;
+        assert_eq!(cross_site_miss, CacheDecision::Miss);
         assert_eq!(registry.partition_mut(&other).response_count(), 0);
         assert!(
             registry

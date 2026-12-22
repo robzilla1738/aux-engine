@@ -934,7 +934,7 @@ impl PaintOnlyAnimationState {
                     continue;
                 }
                 let value = crate::computed::compute_value(name, &resolved_tokens);
-                next.properties.insert(name.to_owned(), value);
+                next.properties.insert(name, value);
             }
         }
         let still_active = !active_names.is_empty();
@@ -1336,7 +1336,7 @@ mod tests {
         let tokens = ae_css::parse_component_values_str("Mark 2s -1s linear paused");
         style
             .properties
-            .insert("animation".into(), compute_value("animation", &tokens));
+            .insert("animation", compute_value("animation", &tokens));
         let sheet = Stylesheet::parse(MARKERS);
         let frames = sheet
             .keyframes
@@ -1347,9 +1347,9 @@ mod tests {
             sample(style, |name| frames.get(name)).map(|(_, marker)| marker)
         };
         assert_eq!(marker(&style).as_deref(), Some("upper-roman"));
-        style.specified.insert("animation-delay".into());
+        style.specified.insert("animation-delay");
         assert_eq!(marker(&style).as_deref(), Some("lower-roman"));
-        style.specified.insert("animation-name".into());
+        style.specified.insert("animation-name");
         assert_eq!(marker(&style), None);
     }
 
@@ -1495,16 +1495,16 @@ mod tests {
     fn missing_keyframe_endpoints_interpolate_against_underlying_style() -> Result<(), String> {
         let mut style = ComputedStyle::default();
         style.properties.insert(
-            "animation".to_owned(),
+            "animation",
             PropertyValue::Tokens(ae_css::parser::parse_component_values_str(
                 "enter 1s linear -250ms paused",
             )),
         );
         style
             .properties
-            .insert("opacity".to_owned(), PropertyValue::Number(0.8));
+            .insert("opacity", PropertyValue::Number(0.8));
         style.properties.insert(
-            "color".to_owned(),
+            "color",
             PropertyValue::Color(ae_css::color::Rgba::from_u8(0, 0, 200, 255)),
         );
         let sheet = Stylesheet::parse(
@@ -1556,13 +1556,13 @@ mod tests {
 
         let mut scroll_style = ComputedStyle::default();
         scroll_style.properties.insert(
-            "animation".to_owned(),
+            "animation",
             PropertyValue::Tokens(ae_css::parser::parse_component_values_str(
                 "linear backwards settle",
             )),
         );
         scroll_style.properties.insert(
-            "animation-timeline".to_owned(),
+            "animation-timeline",
             PropertyValue::Tokens(ae_css::parser::parse_component_values_str("scroll(root)")),
         );
         let (scroll_names, decls) = evaluate_active(&scroll_style, 0.0, |name| {
@@ -1582,7 +1582,7 @@ mod tests {
 
         let mut none_style = scroll_style;
         none_style.properties.insert(
-            "animation-timeline".to_owned(),
+            "animation-timeline",
             PropertyValue::Keyword("none".to_owned()),
         );
         let (none_names, none_decls) =
@@ -1608,12 +1608,12 @@ mod tests {
         let eval = |animation: &str, timeline: Option<&str>, time_ms: f64| {
             let mut style = ComputedStyle::default();
             style.properties.insert(
-                "animation".to_owned(),
+                "animation",
                 PropertyValue::Tokens(ae_css::parser::parse_component_values_str(animation)),
             );
             if let Some(tl) = timeline {
                 style.properties.insert(
-                    "animation-timeline".to_owned(),
+                    "animation-timeline",
                     PropertyValue::Tokens(ae_css::parser::parse_component_values_str(tl)),
                 );
             }

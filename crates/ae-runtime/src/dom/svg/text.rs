@@ -51,24 +51,22 @@ impl Presentation<'_> {
             "unicode-bidi",
         ] {
             if let Some(value) = computed.get(key) {
-                style.properties.insert(key.into(), value.clone());
+                style.properties.insert(key, value.clone());
             }
         }
         if let Some(family) = self.family {
             style.properties.insert(
-                "font-family".into(),
+                "font-family",
                 PropertyValue::Tokens(parse_component_values_str(family)),
             );
         }
         if let Some(size) = self.size {
             style.properties.insert(
-                "font-size".into(),
+                "font-size",
                 PropertyValue::LengthPercentage(LengthPercentage::Length(size, LengthUnit::Px)),
             );
         }
-        style
-            .properties
-            .insert("color".into(), PropertyValue::Color(fill));
+        style.properties.insert("color", PropertyValue::Color(fill));
         style
     }
 }

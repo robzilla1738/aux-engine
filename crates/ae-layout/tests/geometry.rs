@@ -20,7 +20,7 @@ fn styles(pairs: &[(&str, &str)]) -> ComputedStyle {
     let mut properties = ae_style::PropertyMap::default();
     for (name, value) in pairs {
         properties.insert(
-            (*name).to_owned(),
+            name,
             compute_value(name, &parse_component_values_str(value)),
         );
     }
@@ -14973,10 +14973,9 @@ fn flex_text_child_returns_a_frame() -> Result<(), String> {
 #[test]
 fn flex_whitespace_only_text_is_not_an_item() -> Result<(), String> {
     let mut root_style = mono_flex("200px");
-    root_style.properties.insert(
-        "white-space".to_owned(),
-        PropertyValue::Keyword("pre".to_owned()),
-    );
+    root_style
+        .properties
+        .insert("white-space", PropertyValue::Keyword("pre".to_owned()));
     let item = styles(&[
         ("display", "block"),
         ("width", "30px"),

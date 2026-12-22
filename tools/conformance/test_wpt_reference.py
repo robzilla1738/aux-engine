@@ -198,6 +198,45 @@ class WptReferenceTest(unittest.TestCase):
                 exclusions_path=self.exclusions,
             )
 
+    def test_check_verifies_cross_platform_oracle_digests(self) -> None:
+        pins = self.repo / "corpus-pins.toml"
+        pins.write_text(
+            '[corpus.wpt]\n'
+            'url = "https://github.com/web-platform-tests/wpt"\n'
+            f'revision = "{"a" * 40}"\n\n'
+            '[oracle.chrome-for-testing]\n'
+            'version = "160.0.8195.7"\n'
+            f'sha256-linux-x64 = "{"d" * 64}"\n\n'
+            '[oracle.chromedriver]\n'
+            'version = "160.0.8195.7"\n'
+            f'sha256-linux-x64 = "{"e" * 64}"\n',
+            encoding="utf-8",
+        )
+        r1, r2 = self._build_sample()
+        summary = wpt_reference.build_reference_bundle(
+            run1_source=r1,
+            run2_source=r2,
+            out_dir=self.evidence,
+            repo_root=self.repo,
+            corpus_root=self.corpus,
+            exclusions_path=self.exclusions,
+            test_types=["testharness"],
+            platform_override="linux-x64",
+        )
+        self.assertEqual(summary["platform"], "linux-x64")
+        self.assertEqual(summary["chrome_sha256"], "d" * 64)
+        summary_path = self.evidence / "summary.json"
+        tampered = json.loads(summary_path.read_text(encoding="utf-8"))
+        tampered["chrome_sha256"] = "0" * 64
+        summary_path.write_text(json.dumps(tampered), encoding="utf-8")
+        with self.assertRaises(wpt_reference.ReferenceError):
+            wpt_reference.check_reference_bundle(
+                evidence_dir=self.evidence,
+                repo_root=self.repo,
+                corpus_root=self.corpus,
+                exclusions_path=self.exclusions,
+            )
+
     def test_merge_rejects_duplicate_entries(self) -> None:
         r1 = self.root / "dup"
         self._write_shard(r1, "a.json", [{"test": "/dom/a.html", "status": "PASS", "subtests": []}])

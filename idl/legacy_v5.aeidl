@@ -1,0 +1,524 @@
+import types;
+
+/// Byte-exact `.aeidl` schema for the legacy v5 `KernelToRenderer`/`RendererToKernel` wire format.
+///
+/// New callers should use the capability-based `Control`, `Frame`, `Loader`, `Input`, and `A11y`
+/// interfaces, which remove every fixed cap listed in §4.5.
+interface LegacyV5 @id(13) @version(5) @legacy_header {
+    const MAX_STRING_BYTES = 4096;
+    const MAX_HTML_BYTES = 262144;
+    const MAX_EXPR_BYTES = 65536;
+    const MAX_FOCUS_STOPS = 512;
+    const MAX_A11Y_NODES = 1024;
+    const MAX_A11Y_TEXT_BYTES = 256;
+    const MAX_FIND_MATCHES = 1024;
+    const MAX_FORM_BODY_BYTES = 65536;
+    const MAX_CHUNK_BYTES = 65536;
+    const MAX_RING_DAMAGE = 8;
+
+    enum LegacyShutdownReason {
+        Clean = 0,
+        Restart = 1,
+        ParentExit = 2,
+        ProtocolViolation = 3,
+    }
+
+    enum LegacyErrorCode {
+        UnexpectedMessage = 0,
+        UnknownView = 1,
+        TooManyViews = 2,
+        TooManyChunks = 3,
+        SequenceMismatch = 4,
+        RenderFailed = 5,
+        PayloadTooLarge = 6,
+        Cancelled = 7,
+        QueueFull = 8,
+        StaleGeneration = 9,
+    }
+
+    enum LegacyPointerKind {
+        Down = 0,
+        Up = 1,
+        Move = 2,
+        Wheel = 3,
+    }
+
+    enum LegacyKeyKind {
+        Down = 0,
+        Up = 1,
+    }
+
+    enum LegacyImeKind {
+        Preedit = 0,
+        Commit = 1,
+        Cancel = 2,
+    }
+
+    enum LegacyPixelFormat {
+        Rgba8 = 0,
+    }
+
+    struct RawRect {
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+    }
+
+    struct LegacyFocusStop {
+        id: u32,
+        handle: u64,
+        label: string[MAX_STRING_BYTES],
+    }
+
+    struct LegacyA11yNode {
+        id: u32,
+        role: string[MAX_STRING_BYTES],
+        level: u8,
+        name: bytes[MAX_A11Y_TEXT_BYTES],
+        description: bytes[MAX_A11Y_TEXT_BYTES],
+        dom_id: string[MAX_STRING_BYTES],
+        handle: u64,
+        focused: bool,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+    }
+
+    struct LegacyFindMatch {
+        handle: u64,
+        start: u32,
+        end: u32,
+    }
+
+    struct LegacyDocumentState {
+        scroll_x: i32,
+        scroll_y: i32,
+        focused_handle: option<u64>,
+        focused_id: string[MAX_STRING_BYTES],
+        focused_tag: string[MAX_STRING_BYTES],
+        focused_input_type: string[MAX_STRING_BYTES],
+        focused_has_link: bool,
+        focused_is_password: bool,
+        focused_is_text_entry: bool,
+        focused_is_editable: bool,
+        focused_value: bytes[MAX_EXPR_BYTES],
+        selected_text: bytes[MAX_EXPR_BYTES],
+        selected_fragments: u16,
+        hovered_handle: option<u64>,
+        active_transitions: bool,
+        pending_animation_events: bool,
+        next_wake_deadline_ms: option<i64>,
+        title: string[MAX_STRING_BYTES],
+    }
+
+    struct LegacyFocusReq {
+        focused: option<u64>,
+        focused_id: string[MAX_STRING_BYTES],
+    }
+
+    struct LegacyGeometryReport {
+        found: bool,
+        handle: u64,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+    }
+
+    struct LegacySelectionReport {
+        changed: bool,
+        selected_text: bytes[MAX_EXPR_BYTES],
+        copied_text: bytes[MAX_EXPR_BYTES],
+        highlighted_fragments: u16,
+    }
+
+    struct LegacySelectTextById {
+        element_id: string[MAX_STRING_BYTES],
+        start: u32,
+        end: u32,
+    }
+
+    struct LegacySetRange {
+        handle: u64,
+        start: u32,
+        end: u32,
+    }
+
+    struct LegacyDragRange {
+        start_handle: u64,
+        end_handle: u64,
+    }
+
+    struct LegacyControlWrite {
+        handle: option<u64>,
+        value: bytes[MAX_EXPR_BYTES],
+        reflect_attribute: bool,
+    }
+
+    struct LegacyLink {
+        href: string[MAX_STRING_BYTES],
+        target: option<string[MAX_STRING_BYTES]>,
+    }
+
+    struct LegacyForm {
+        action: string[MAX_STRING_BYTES],
+        method: u8,
+        encoding: u8,
+        body: option<bytes[MAX_FORM_BODY_BYTES]>,
+    }
+
+    struct LegacyPendingNavigation {
+        url: string[MAX_STRING_BYTES],
+        replace: bool,
+        reload: bool,
+    }
+
+    enum LegacyFocusAction {
+        None = 0,
+        Handle(u64) = 1,
+        ElementId(string[MAX_STRING_BYTES]) = 2,
+        SetVisible(bool) = 3,
+    }
+
+    enum LegacyGeometryQuery {
+        Handle(u64) = 0,
+        ElementId(string[MAX_STRING_BYTES]) = 1,
+        FragmentTarget(string[MAX_STRING_BYTES]) = 2,
+    }
+
+    enum LegacySelectionOp {
+        Clear = 0,
+        SelectAllText = 1,
+        SelectTextById(LegacySelectTextById) = 2,
+        SetRange(LegacySetRange) = 3,
+        DragRange(LegacyDragRange) = 4,
+        SelectElementText(u64) = 5,
+        Extract = 6,
+    }
+
+    enum LegacyActivationTarget {
+        Handle(u64) = 0,
+        FocusedForm = 1,
+    }
+
+    enum LegacyActivationResult {
+        None = 0,
+        Toggled = 1,
+        Link(LegacyLink) = 2,
+        Form(LegacyForm) = 3,
+    }
+
+    enum LegacyEditableOp {
+        InsertText(bytes[MAX_EXPR_BYTES]) = 0,
+        Backspace = 1,
+    }
+
+    enum LegacyDomOp {
+        State(i64) = 0,
+        Focus(LegacyFocusAction) = 1,
+        Geometry(LegacyGeometryQuery) = 2,
+        Selection(LegacySelectionOp) = 3,
+        FindText(string[MAX_STRING_BYTES]) = 4,
+        Activate(LegacyActivationTarget) = 5,
+        ControlWrite(LegacyControlWrite) = 6,
+        Editable(LegacyEditableOp) = 7,
+        TakeNavigation = 8,
+    }
+
+    enum LegacyDomResult {
+        State(LegacyDocumentState) = 0,
+        Focus(LegacyFocusReq) = 1,
+        Geometry(LegacyGeometryReport) = 2,
+        Selection(LegacySelectionReport) = 3,
+        Find(vec16<LegacyFindMatch>[MAX_FIND_MATCHES]) = 4,
+        Activation(LegacyActivationResult) = 5,
+        Ack(bool) = 6,
+        Text(bytes[MAX_EXPR_BYTES]) = 7,
+        Navigation(option<LegacyPendingNavigation>) = 8,
+    }
+
+    messages LegacyKernel {
+        Hello = 1 @handshake {
+            min_version: u16,
+            max_version: u16,
+        }
+        InitRenderer = 2 {
+            process_id: u64,
+            protocol_version: u16,
+        }
+        AssignSite = 3 {
+            partition_id: u64,
+            scheme: string[MAX_STRING_BYTES],
+            host: string[MAX_STRING_BYTES],
+            capability_token: u64,
+        }
+        CreateView = 4 {
+            view: ViewId,
+            width: u32,
+            height: u32,
+            scale_milli: u32,
+        }
+        LoadDocument = 5 {
+            view: ViewId,
+            nav: NavId,
+            task: TaskId,
+            request: u64,
+            url: string[MAX_STRING_BYTES],
+            html: bytes[MAX_HTML_BYTES],
+            scroll_x: i32,
+            scroll_y: i32,
+            first_frame: u64,
+        }
+        Tick = 6 {
+            view: ViewId,
+            nav: NavId,
+            task: TaskId,
+            request: u64,
+            now_ms: u64,
+            advance_clock_only: bool,
+        }
+        Scroll = 7 {
+            view: ViewId,
+            request: u64,
+            x: i32,
+            y: i32,
+        }
+        Resize = 8 {
+            view: ViewId,
+            width: u32,
+            height: u32,
+            scale_milli: u32,
+        }
+        Cancel = 9 {
+            task: TaskId,
+        }
+        Ping = 10 {
+            nonce: u64,
+        }
+        Shutdown = 11 {
+            reason: LegacyShutdownReason,
+        }
+        Eval = 12 {
+            view: ViewId,
+            nav: NavId,
+            task: TaskId,
+            request: u64,
+            expr: bytes[MAX_EXPR_BYTES],
+        }
+        HitTest = 13 {
+            view: ViewId,
+            nav: NavId,
+            request: u64,
+            x: f32,
+            y: f32,
+        }
+        Focusables = 14 {
+            view: ViewId,
+            nav: NavId,
+            request: u64,
+        }
+        VisibleText = 15 {
+            view: ViewId,
+            nav: NavId,
+            request: u64,
+        }
+        Pointer = 16 {
+            view: ViewId,
+            nav: NavId,
+            request: u64,
+            pointer: LegacyPointerKind,
+            x: f32,
+            y: f32,
+            dx: f32,
+            dy: f32,
+            button: u8,
+            click_count: u8,
+            modifiers: u8,
+        }
+        Key = 17 {
+            view: ViewId,
+            nav: NavId,
+            request: u64,
+            key: LegacyKeyKind,
+            name: string[MAX_STRING_BYTES],
+            code: string[MAX_STRING_BYTES],
+            text: string[MAX_STRING_BYTES],
+            modifiers: u8,
+            repeat: bool,
+        }
+        Ime = 18 {
+            view: ViewId,
+            nav: NavId,
+            request: u64,
+            ime: LegacyImeKind,
+            text: string[MAX_STRING_BYTES],
+        }
+        AttachRing = 19 {
+            view: ViewId,
+            name: string[MAX_STRING_BYTES],
+            bytes: u32,
+        }
+        FrameRelease = 20 {
+            view: ViewId,
+            frame: FrameSeq,
+        }
+        DestroyView = 21 {
+            view: ViewId,
+        }
+        Accessibility = 22 {
+            view: ViewId,
+            nav: NavId,
+            request: u64,
+        }
+        Dom = 23 {
+            view: ViewId,
+            nav: NavId,
+            request: u64,
+            op: LegacyDomOp,
+        }
+    }
+
+    messages LegacyRenderer {
+        HelloAck = 1 @handshake {
+            accepted_version: u16,
+        }
+        Reject = 2 @handshake {
+            min_version: u16,
+            max_version: u16,
+        }
+        RendererReady = 3 {
+            process_id: u64,
+            sandbox_enforced: bool,
+        }
+        SiteAssigned = 4 {
+            scheme: string[MAX_STRING_BYTES],
+            host: string[MAX_STRING_BYTES],
+        }
+        DocLoaded = 5 {
+            view: ViewId,
+            nav: NavId,
+            request: u64,
+            dom_mutations: u32,
+            script_errors: u16,
+            elapsed_us: u64,
+        }
+        FrameHeader = 6 {
+            view: ViewId,
+            nav: NavId,
+            frame: FrameSeq,
+            width: u32,
+            height: u32,
+            stride: u32,
+            format: LegacyPixelFormat,
+            total_bytes: u32,
+            chunks: u16,
+            damage: RawRect,
+            paint_kind: u8,
+        }
+        FrameChunk = 7 {
+            view: ViewId,
+            frame: FrameSeq,
+            index: u16,
+            bytes: bytes[MAX_CHUNK_BYTES],
+        }
+        TickDone = 8 {
+            view: ViewId,
+            nav: NavId,
+            task: TaskId,
+            request: u64,
+            dom_mutations: u32,
+            painted: bool,
+            callbacks_ran: bool,
+            active_dom_animations: bool,
+        }
+        Cancelled = 9 {
+            task: TaskId,
+            request: u64,
+        }
+        Error = 10 {
+            code: LegacyErrorCode,
+            request: u64,
+            detail: string[MAX_STRING_BYTES],
+        }
+        Pong = 11 {
+            nonce: u64,
+        }
+        ShuttingDown = 12 {
+            reason: LegacyShutdownReason,
+        }
+        EvalDone = 13 {
+            view: ViewId,
+            nav: NavId,
+            task: TaskId,
+            request: u64,
+            dom_mutations: u32,
+            painted: bool,
+            value: bytes[MAX_EXPR_BYTES],
+        }
+        HitTestDone = 14 {
+            view: ViewId,
+            nav: NavId,
+            request: u64,
+            found: bool,
+            tag: string[MAX_STRING_BYTES],
+            dom_id: string[MAX_STRING_BYTES],
+            handle: u64,
+            href: string[MAX_STRING_BYTES],
+            x: f32,
+            y: f32,
+            width: f32,
+            height: f32,
+        }
+        FocusablesDone = 15 {
+            view: ViewId,
+            nav: NavId,
+            request: u64,
+            stops: vec16<LegacyFocusStop>[MAX_FOCUS_STOPS],
+        }
+        VisibleTextDone = 16 {
+            view: ViewId,
+            nav: NavId,
+            request: u64,
+            text: bytes[MAX_EXPR_BYTES],
+        }
+        InputDone = 17 {
+            view: ViewId,
+            nav: NavId,
+            request: u64,
+            changed: bool,
+            painted: bool,
+            allowed: bool,
+            hover_changed: bool,
+        }
+        RingAttached = 18 {
+            view: ViewId,
+            name: string[MAX_STRING_BYTES],
+            bytes: u32,
+        }
+        RingFailed = 19 {
+            view: ViewId,
+            detail: string[MAX_STRING_BYTES],
+        }
+        FrameReady = 20 {
+            view: ViewId,
+            nav: NavId,
+            frame: FrameSeq,
+            copied: u32,
+            damage: vec16<RawRect>[MAX_RING_DAMAGE],
+        }
+        AccessibilityDone = 21 {
+            view: ViewId,
+            nav: NavId,
+            request: u64,
+            nodes: vec16<LegacyA11yNode>[MAX_A11Y_NODES],
+        }
+        DomDone = 22 {
+            view: ViewId,
+            nav: NavId,
+            request: u64,
+            result: LegacyDomResult,
+        }
+    }
+}

@@ -30,8 +30,10 @@ use ae_testing::receipt::{
     probe_git, write_receipt_for_report,
 };
 use ae_testing::wpt_dom::{
-    RunOptions, baseline_json, compare_ratchet, parse_baseline, ratchet_json, report_json, run,
+    RunOptions, WptServeRunOptions, baseline_json, compare_ratchet, parse_baseline, ratchet_json,
+    report_json, run, run_wptserve,
 };
+use ae_testing::wpt_server::WptServeConfig;
 
 fn main() {
     if let Err(message) = execute() {
@@ -42,7 +44,14 @@ fn main() {
 
 #[allow(clippy::struct_excessive_bools)]
 struct RunnerArgs {
-    tests: PathBuf,
+    tests: Option<PathBuf>,
+    wptserve_url: Option<String>,
+    wptserve_http_port: Option<u16>,
+    wptserve_http_alt_port: Option<u16>,
+    wptserve_https_port: Option<u16>,
+    wptserve_https_alt_port: Option<u16>,
+    wptserve_h2_port: Option<u16>,
+    wptserve_ca: Option<PathBuf>,
     corpus_root: Option<PathBuf>,
     out: PathBuf,
     filter: Option<String>,
@@ -55,9 +64,23 @@ struct RunnerArgs {
     ratchet_out: Option<PathBuf>,
 }
 
+fn parse_port(args: &[String], index: usize, flag: &str) -> Result<u16, String> {
+    args.get(index)
+        .ok_or_else(|| format!("missing {flag} value"))?
+        .parse::<u16>()
+        .map_err(|_| format!("{flag} must be a valid TCP port"))
+}
+
 #[allow(clippy::too_many_lines)]
 fn parse_args(args: &[String]) -> Result<RunnerArgs, String> {
     let mut tests = None;
+    let mut wptserve_url = None;
+    let mut wptserve_http_port = None;
+    let mut wptserve_http_alt_port = None;
+    let mut wptserve_tls_port = None;
+    let mut wptserve_tls_alt_port = None;
+    let mut wptserve_h2_port = None;
+    let mut wptserve_ca = None;
     let mut corpus_root = None;
     let mut out = None;
     let mut filter = None;
@@ -75,6 +98,40 @@ fn parse_args(args: &[String]) -> Result<RunnerArgs, String> {
                 index += 1;
                 tests = Some(PathBuf::from(
                     args.get(index).ok_or("missing --tests value")?,
+                ));
+            }
+            "--wptserve-url" => {
+                index += 1;
+                wptserve_url = Some(
+                    args.get(index)
+                        .ok_or("missing --wptserve-url value")?
+                        .clone(),
+                );
+            }
+            "--wptserve-http-port" => {
+                index += 1;
+                wptserve_http_port = Some(parse_port(args, index, "--wptserve-http-port")?);
+            }
+            "--wptserve-http-alt-port" => {
+                index += 1;
+                wptserve_http_alt_port = Some(parse_port(args, index, "--wptserve-http-alt-port")?);
+            }
+            "--wptserve-https-port" => {
+                index += 1;
+                wptserve_tls_port = Some(parse_port(args, index, "--wptserve-https-port")?);
+            }
+            "--wptserve-https-alt-port" => {
+                index += 1;
+                wptserve_tls_alt_port = Some(parse_port(args, index, "--wptserve-https-alt-port")?);
+            }
+            "--wptserve-h2-port" => {
+                index += 1;
+                wptserve_h2_port = Some(parse_port(args, index, "--wptserve-h2-port")?);
+            }
+            "--wptserve-ca" => {
+                index += 1;
+                wptserve_ca = Some(PathBuf::from(
+                    args.get(index).ok_or("missing --wptserve-ca value")?,
                 ));
             }
             "--corpus-root" => {
@@ -146,8 +203,32 @@ fn parse_args(args: &[String]) -> Result<RunnerArgs, String> {
     if ratchet_out.is_some() && baseline.is_none() {
         return Err("--ratchet-out requires --baseline".to_owned());
     }
+    if tests.is_none() && wptserve_url.is_none() {
+        return Err("missing --tests".to_owned());
+    }
+    if tests.is_some() && wptserve_url.is_some() {
+        return Err("--tests and --wptserve-url are mutually exclusive".to_owned());
+    }
+    if wptserve_url.is_some()
+        && (wptserve_http_port.is_none()
+            || wptserve_tls_port.is_none()
+            || wptserve_h2_port.is_none()
+            || wptserve_ca.is_none())
+    {
+        return Err(
+            "--wptserve-url requires --wptserve-http-port, --wptserve-https-port, --wptserve-h2-port, and --wptserve-ca"
+                .to_owned(),
+        );
+    }
     Ok(RunnerArgs {
-        tests: tests.ok_or("missing --tests")?,
+        tests,
+        wptserve_url,
+        wptserve_http_port,
+        wptserve_http_alt_port,
+        wptserve_https_port: wptserve_tls_port,
+        wptserve_https_alt_port: wptserve_tls_alt_port,
+        wptserve_h2_port,
+        wptserve_ca,
         corpus_root,
         out: out.ok_or("missing --out")?,
         filter,
@@ -176,16 +257,45 @@ fn execute() -> Result<(), String> {
     let git_state = probe_git(std::path::Path::new("."))
         .map_err(|error| format!("probe git state: {error}"))?;
     let started_at = now_rfc3339_utc();
-    let report = run(&RunOptions {
-        tests: parsed.tests,
-        corpus_root: parsed.corpus_root,
-        filter: parsed.filter.clone(),
-        limit: parsed.limit,
-        top_level_only: parsed.top_level_only,
-        testharness_only: parsed.testharness_only,
-        fuel: parsed.fuel,
-    })
-    .map_err(|error| error.to_string())?;
+    let is_wptserve = parsed.wptserve_url.is_some();
+    let report = if let Some(url) = parsed.wptserve_url {
+        let http_port = parsed
+            .wptserve_http_port
+            .ok_or("missing --wptserve-http-port")?;
+        let tls_port = parsed
+            .wptserve_https_port
+            .ok_or("missing --wptserve-https-port")?;
+        let h2_port = parsed
+            .wptserve_h2_port
+            .ok_or("missing --wptserve-h2-port")?;
+        let ca_cert_pem = parsed.wptserve_ca.ok_or("missing --wptserve-ca")?;
+        run_wptserve(&WptServeRunOptions {
+            url,
+            server: WptServeConfig {
+                http_port,
+                http_alt_port: parsed.wptserve_http_alt_port.unwrap_or(http_port),
+                https_port: tls_port,
+                https_alt_port: parsed.wptserve_https_alt_port.unwrap_or(tls_port),
+                h2_port,
+                ca_cert_pem,
+            },
+            corpus_root: parsed.corpus_root,
+            fuel: parsed.fuel,
+        })
+        .map_err(|error| error.to_string())?
+    } else {
+        let tests = parsed.tests.ok_or("missing --tests")?;
+        run(&RunOptions {
+            tests,
+            corpus_root: parsed.corpus_root,
+            filter: parsed.filter.clone(),
+            limit: parsed.limit,
+            top_level_only: parsed.top_level_only,
+            testharness_only: parsed.testharness_only,
+            fuel: parsed.fuel,
+        })
+        .map_err(|error| error.to_string())?
+    };
     let ended_at = now_rfc3339_utc();
     write_json(&parsed.out, &report_json(&report))?;
     let totals = &report.totals;
@@ -200,7 +310,8 @@ fn execute() -> Result<(), String> {
         0,
     )
     .map_err(|error| error.to_string())?;
-    let is_subset = parsed.filter.is_some()
+    let is_subset = is_wptserve
+        || parsed.filter.is_some()
         || parsed.limit.is_some()
         || parsed.top_level_only
         || parsed.testharness_only;
@@ -333,7 +444,7 @@ mod tests {
             "--baseline-out",
             "out/baseline.json",
         ]))?;
-        assert_eq!(parsed.tests, PathBuf::from("corpus/dom"));
+        assert_eq!(parsed.tests, Some(PathBuf::from("corpus/dom")));
         assert_eq!(parsed.out, PathBuf::from("out/report.json"));
         assert_eq!(parsed.filter.as_deref(), Some("nodes"));
         assert_eq!(parsed.limit, Some(7));

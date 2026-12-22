@@ -3,9 +3,66 @@
 //! Layout failures. Unimplemented layout-affecting values are reported here
 //! instead of being dropped.
 
+use std::cell::Cell;
 use std::fmt;
 
 use ae_text::TextError;
+
+thread_local! {
+    static FALLBACK_DEPTH: Cell<usize> = const { Cell::new(0) };
+    static FALLBACK_COUNT: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Scoped opt-in for falling back and counting [`LayoutError::Unsupported`] values.
+pub(crate) struct FallbackGuard {
+    prev_depth: usize,
+    prev_count: usize,
+}
+
+impl FallbackGuard {
+    pub(crate) fn enter() -> Self {
+        let prev_depth = FALLBACK_DEPTH.get();
+        let prev_count = FALLBACK_COUNT.get();
+        FALLBACK_DEPTH.set(prev_depth.saturating_add(1));
+        FALLBACK_COUNT.set(0);
+        Self {
+            prev_depth,
+            prev_count,
+        }
+    }
+
+    pub(crate) fn count() -> usize {
+        FALLBACK_COUNT.get()
+    }
+}
+
+impl Drop for FallbackGuard {
+    fn drop(&mut self) {
+        FALLBACK_DEPTH.set(self.prev_depth);
+        FALLBACK_COUNT.set(self.prev_count);
+    }
+}
+
+pub(crate) fn fallback_enabled() -> bool {
+    FALLBACK_DEPTH.get() > 0
+}
+
+pub(crate) fn record_fallback() {
+    FALLBACK_COUNT.set(FALLBACK_COUNT.get().saturating_add(1));
+}
+
+pub(crate) fn or_fallback_with<T>(
+    result: Result<T, LayoutError>,
+    default: impl FnOnce() -> T,
+) -> Result<T, LayoutError> {
+    match result {
+        Err(LayoutError::Unsupported { .. }) if fallback_enabled() => {
+            record_fallback();
+            Ok(default())
+        }
+        other => other,
+    }
+}
 
 /// A layout input this engine does not format, or a text failure.
 #[derive(Debug)]

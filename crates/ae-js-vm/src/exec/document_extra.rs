@@ -447,8 +447,8 @@ impl<'gc> Interp<'gc> {
 
     fn doc_current_script(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let _ = self.doc_require(this)?;
-        let global = self.window_object()?;
-        let stack = self.get_str(global, "__aeClassicScriptStack")?;
+        let cache = self.dom_cache_value()?;
+        let stack = self.get_str(cache, "classic_script_stack")?;
         if self.is_undefined(stack) || self.is_null(stack) {
             return Ok(Val::null());
         }
@@ -682,5 +682,70 @@ impl<'gc> Interp<'gc> {
         let _ = options;
         let handle = self.dom_host_call(|host| host.parse_html_document(&markup))?;
         self.dom_wrap(handle)
+    }
+}
+
+impl crate::Realm {
+    /// Pushes a classic `<script>` wrapper onto the hidden evaluation stack read
+    /// by `document.currentScript` (WHATWG HTML §4.12.1), keeping `window` clean.
+    ///
+    /// # Errors
+    /// Returns [`crate::VmError`] when the realm cannot allocate or update the stack.
+    pub fn push_classic_script(&mut self, handle: Option<u64>) -> Result<(), crate::VmError> {
+        self.with_interp(|vm| {
+            vm.with_native_roots(|vm| {
+                let cache = vm.dom_cache_value()?;
+                let existing = vm.get_str(cache, "classic_script_stack")?;
+                let stack = if existing.cell().is_some() {
+                    existing
+                } else {
+                    let array = vm.new_array()?;
+                    let Some(cache_cell) = cache.cell() else {
+                        return Err(super::host("DOM cache lost its object cell"));
+                    };
+                    vm.def_val(
+                        cache_cell,
+                        &crate::exec::PKey::Str("classic_script_stack".into()),
+                        array,
+                        true,
+                        false,
+                        true,
+                    )?;
+                    array
+                };
+                let stack_root = vm.root_native(stack);
+                let value = match handle {
+                    Some(id) => vm.dom_wrap(id)?,
+                    None => Val::null(),
+                };
+                let len = vm.length_of(stack_root.get(vm))?;
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let index = len.max(0.0) as u32;
+                vm.set_index(stack_root.get(vm), index, value)?;
+                Ok(())
+            })
+            .map_err(|fail| vm.fail_to_vm(fail))
+        })
+    }
+
+    /// Pops the top entry pushed by [`Self::push_classic_script`].
+    ///
+    /// # Errors
+    /// Returns [`crate::VmError`] when the realm cannot update the stack.
+    pub fn pop_classic_script(&mut self) -> Result<(), crate::VmError> {
+        self.with_interp(|vm| {
+            let cache = vm.dom_cache_value().map_err(|fail| vm.fail_to_vm(fail))?;
+            let stack = vm
+                .get_str(cache, "classic_script_stack")
+                .map_err(|fail| vm.fail_to_vm(fail))?;
+            if stack.cell().is_some() {
+                let len = vm.length_of(stack).map_err(|fail| vm.fail_to_vm(fail))?;
+                if len > 0.0 {
+                    vm.set_length(stack, len - 1.0)
+                        .map_err(|fail| vm.fail_to_vm(fail))?;
+                }
+            }
+            Ok(())
+        })
     }
 }

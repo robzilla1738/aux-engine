@@ -1484,27 +1484,31 @@ fn collect_component_value_urls(
     base: &Url,
     out: &mut SheetSubresources,
 ) {
-    for cv in values {
-        match cv {
-            ComponentValue::PreservedToken(Token::Url(raw)) => {
-                if let Ok(resolved) = resolve_reference(base, raw) {
-                    out.images.push(resolved);
-                }
-            }
-            ComponentValue::Function { name, value } if name.eq_ignore_ascii_case("url") => {
-                for arg in value {
-                    if let ComponentValue::PreservedToken(Token::String(raw) | Token::Url(raw)) =
-                        arg
-                        && let Ok(resolved) = resolve_reference(base, raw)
-                    {
+    let mut stack = vec![values];
+    while let Some(slice) = stack.pop() {
+        for cv in slice {
+            match cv {
+                ComponentValue::PreservedToken(Token::Url(raw)) => {
+                    if let Ok(resolved) = resolve_reference(base, raw) {
                         out.images.push(resolved);
                     }
                 }
+                ComponentValue::Function { name, value } if name.eq_ignore_ascii_case("url") => {
+                    for arg in value {
+                        if let ComponentValue::PreservedToken(Token::String(raw) | Token::Url(raw)) =
+                            arg
+                            && let Ok(resolved) = resolve_reference(base, raw)
+                        {
+                            out.images.push(resolved);
+                        }
+                    }
+                }
+                ComponentValue::Function { value, .. }
+                | ComponentValue::SimpleBlock { value, .. } => {
+                    stack.push(value);
+                }
+                ComponentValue::PreservedToken(_) => {}
             }
-            ComponentValue::Function { value, .. } | ComponentValue::SimpleBlock { value, .. } => {
-                collect_component_value_urls(value, base, out);
-            }
-            ComponentValue::PreservedToken(_) => {}
         }
     }
 }

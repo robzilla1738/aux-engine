@@ -1,0 +1,130 @@
+import types;
+
+/// Asynchronous DevTools (CDP / WebDriver BiDi) IPC interface.
+///
+/// Unimplemented methods return explicit typed errors (`UnsupportedOperation`),
+/// never silent empty successes. Large payloads stream over `SessionPipeHandle`.
+interface DevTools @id(10) @version(1) {
+    /// Maximum UTF-8 bytes in a protocol method name.
+    const MAX_METHOD_BYTES = 256;
+    /// Maximum UTF-8 bytes in an inline JSON payload chunk.
+    const MAX_INLINE_JSON_BYTES = 65536;
+    /// Maximum UTF-8 bytes in an error message.
+    const MAX_ERROR_BYTES = 1024;
+
+    /// Non-zero DevTools session identifier.
+    id SessionId @nonzero;
+    /// Non-zero command correlation identifier.
+    id CommandId @nonzero;
+
+    /// Move-only credit-controlled pipe for oversized DOM/network/heap/screenshot payloads.
+    handle SessionPipeHandle;
+    /// Move-only target-scoped DevTools attachment capability.
+    handle AttachEndpointHandle;
+
+    /// Wire protocol family spoken on a session.
+    enum ProtocolFlavor {
+        /// Chrome DevTools Protocol (CDP).
+        Cdp = 0,
+        /// W3C WebDriver BiDi.
+        BiDi = 1,
+    }
+
+    /// Explicit DevTools failure codes.
+    enum DevToolsErrorCode {
+        /// Command is not implemented or unavailable on this target.
+        UnsupportedOperation = 0,
+        /// Params JSON failed validation.
+        InvalidParams = 1,
+        /// Session was detached or closed.
+        SessionClosed = 2,
+        /// Target process crashed.
+        TargetCrashed = 3,
+        /// Command timed out.
+        Timeout = 4,
+        /// Internal engine error.
+        InternalError = 5,
+    }
+
+    /// Messages sent from the DevTools broker to a target process.
+    messages BrokerToTarget {
+        /// Attaches a new debugging session with optional bulk payload pipe.
+        Attach = 1 {
+            /// Session id.
+            session_id: SessionId,
+            /// Target view.
+            view: ViewId,
+            /// Protocol flavor.
+            flavor: ProtocolFlavor,
+            /// Optional move-only endpoint capability.
+            endpoint: option<owned AttachEndpointHandle>,
+        }
+        /// Detaches an active session.
+        Detach = 2 {
+            /// Session id.
+            session_id: SessionId,
+        }
+        /// Invokes one CDP or BiDi command.
+        SendCommand = 3 {
+            /// Session id.
+            session_id: SessionId,
+            /// Command correlation id.
+            command_id: CommandId,
+            /// Fully qualified method name (for example `Runtime.evaluate`).
+            method: string[MAX_METHOD_BYTES],
+            /// Inline JSON params (empty when streamed via `pipe`).
+            params_json: string[MAX_INLINE_JSON_BYTES],
+            /// Optional move-only pipe for large params.
+            pipe: option<owned SessionPipeHandle>,
+        }
+        /// Grants additional streaming event credit in bytes.
+        Credit = 4 {
+            /// Session id.
+            session_id: SessionId,
+            /// Additional credit bytes.
+            bytes: u64,
+        }
+    }
+
+    /// Responses and streamed events sent from a target process to the DevTools broker.
+    messages TargetToBroker {
+        /// Delivers a command success payload (inline or via `pipe`).
+        CommandResult = 1 {
+            /// Session id.
+            session_id: SessionId,
+            /// Command correlation id.
+            command_id: CommandId,
+            /// Inline JSON result (empty when streamed via `pipe`).
+            result_json: string[MAX_INLINE_JSON_BYTES],
+            /// Optional move-only pipe for large results (screenshots, heap snapshots, traces).
+            pipe: option<owned SessionPipeHandle>,
+        }
+        /// Reports an explicit command error.
+        CommandError = 2 {
+            /// Session id.
+            session_id: SessionId,
+            /// Command correlation id.
+            command_id: CommandId,
+            /// Typed error code.
+            code: DevToolsErrorCode,
+            /// Error detail message.
+            message: string[MAX_ERROR_BYTES],
+        }
+        /// Emits an asynchronous protocol event.
+        Event = 3 {
+            /// Session id.
+            session_id: SessionId,
+            /// Fully qualified event name.
+            method: string[MAX_METHOD_BYTES],
+            /// Inline JSON payload (empty when streamed via `pipe`).
+            payload_json: string[MAX_INLINE_JSON_BYTES],
+            /// Optional move-only pipe for large event payloads.
+            pipe: option<owned SessionPipeHandle>,
+        }
+        /// Confirms session detachment.
+        Detached = 4 {
+            /// Session id.
+            session_id: SessionId,
+        }
+    }
+}

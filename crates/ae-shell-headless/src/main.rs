@@ -22,7 +22,8 @@ use ae_url::Url;
 
 const USAGE: &str = "usage: ae-shell-headless <expression> | \
                      ae-shell-headless render <file.html|http-url> <out.png> [--width <css-px>] [--height <css-px>] [--report <path.json>] [--trace <path.json>] [--js-tier <0..3|label>] [--builtin-fonts] [--probe-interactions] | \
-                     ae-shell-headless serve";
+                     ae-shell-headless serve | \
+                     ae-shell-headless webdriver [--host <ip>] [--port <n>]";
 
 fn main() -> ExitCode {
     ae_base::stack::declare_main_thread();
@@ -53,6 +54,9 @@ fn run(args: impl IntoIterator<Item = OsString>) -> Result<String, String> {
     }
     if first == "serve" {
         return serve_command(args);
+    }
+    if first == "webdriver" {
+        return ae_shell_headless::webdriver_backend::run_webdriver_cli(args, "aux");
     }
     let expression = one_expression(std::iter::once(OsString::from(first)).chain(args))?;
     let mut embed = Embed::empty().map_err(|error| error.to_string())?;

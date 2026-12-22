@@ -7,11 +7,455 @@
 //! Spec: RFC 9111 (Caching), RFC 9110 §9 (methods), SPEC.md §6 (partitioning).
 
 use std::collections::{HashMap, HashSet};
+use std::io;
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use ae_base::{SiteKey, StoragePartitionId};
+use ae_url::Url;
+
+use crate::cache_disk::{DiskCache, DiskCacheKey, DiskEntryData, DiskIndexRecord, disk_key_hash};
 use crate::headers::{HeaderName, Headers};
 use crate::partition::NetworkPartitionKey;
 use crate::range::{ByteRange, ContentRange};
+
+/// Default in-memory HTTP cache budget (64 MiB).
+pub const DEFAULT_MAX_MEMORY_BYTES: usize = 64 * 1024 * 1024;
+/// Default on-disk HTTP cache budget (512 MiB).
+pub const DEFAULT_MAX_DISK_BYTES: usize = 512 * 1024 * 1024;
+
+/// Partition key for the HTTP cache: `(StoragePartitionId, TopLevelSite, FrameSite)`.
+///
+/// Spec: Aux Engine SPEC §6 (HTTP cache double-keyed partitioning).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CachePartitionKey {
+    /// Storage/profile partition minted by the kernel.
+    pub storage_partition: StoragePartitionId,
+    /// Schemeful top-level site.
+    pub top_level_site: SiteKey,
+    /// Schemeful requesting frame site.
+    pub frame_site: SiteKey,
+}
+
+impl CachePartitionKey {
+    /// Derives the HTTP cache partition key from a [`NetworkPartitionKey`].
+    #[must_use]
+    pub fn from_network(key: &NetworkPartitionKey) -> Self {
+        Self {
+            storage_partition: key.storage_partition,
+            top_level_site: key.top_level_site.clone(),
+            frame_site: key.frame_site.clone(),
+        }
+    }
+}
+
+type CacheBucketKey = (CachePartitionKey, String, String);
+
+/// Kind of compiled side entry attached to an HTTP cache entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CodeCacheKind {
+    /// Compiled JS bytecode/snapshot artifact.
+    JsBytecode = 1,
+    /// Compiled WebAssembly module artifact.
+    WasmModule = 2,
+    /// Embedder-defined compiled side artifact.
+    Other = 3,
+}
+
+impl CodeCacheKind {
+    pub(crate) const fn as_byte(self) -> u8 {
+        self as u8
+    }
+
+    pub(crate) const fn from_byte(raw: u8) -> Option<Self> {
+        match raw {
+            1 => Some(Self::JsBytecode),
+            2 => Some(Self::WasmModule),
+            3 => Some(Self::Other),
+            _ => None,
+        }
+    }
+}
+
+/// Compiled side entry persisted alongside a complete HTTP cache entry.
+///
+/// Automatically invalidated when the owning HTTP response is replaced,
+/// evicted, invalidated, or cleared by `Clear-Site-Data`. Preserved across
+/// `304 Not Modified` revalidations because the resource body is unchanged.
+#[derive(Debug, Clone)]
+pub struct CodeCacheEntry {
+    /// Artifact family.
+    pub kind: CodeCacheKind,
+    /// Engine/version fingerprint checked on lookup so stale artifacts are rejected.
+    pub tag: u64,
+    /// Serialized artifact bytes shared via `Arc`.
+    pub bytes: Arc<[u8]>,
+}
+
+/// Query-parameter matching mode for `No-Vary-Search`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoVarySearchParams {
+    /// All query parameters are significant.
+    None,
+    /// All query parameters are ignored (`params` / `params=?1`).
+    All,
+    /// All query parameters except the listed decoded names are ignored (`params, except=(...)`).
+    Except(Vec<String>),
+    /// Only the listed decoded parameter names are ignored (`params=(...)`).
+    Ignore(Vec<String>),
+}
+
+/// Parsed `No-Vary-Search` response header policy.
+///
+/// Spec: `draft-ietf-httpbis-no-vary-search` (RFC 8941 Structured Fields dictionary).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoVarySearch {
+    /// When true, parameter order differences do not create cache misses (`key-order`).
+    pub key_order: bool,
+    /// Which query parameters are ignored during matching.
+    pub params: NoVarySearchParams,
+}
+
+impl NoVarySearch {
+    /// Parses a `No-Vary-Search` field value. Returns `None` on malformed syntax
+    /// or when `except` is present without `params=?1`.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let mut key_order = false;
+        let mut params_bool: Option<bool> = None;
+        let mut params_list: Option<Vec<String>> = None;
+        let mut except_list: Option<Vec<String>> = None;
+
+        for member in split_top_level(trimmed, ',') {
+            let member = member.trim();
+            if member.is_empty() {
+                return None;
+            }
+            let (raw_key, raw_val) = match split_top_level_once(member, '=') {
+                Some((k, v)) => (k.trim(), Some(v.trim())),
+                None => (member, None),
+            };
+            match raw_key {
+                "key-order" => match raw_val {
+                    None | Some("?1") => key_order = true,
+                    Some("?0") => key_order = false,
+                    _ => return None,
+                },
+                "params" => match raw_val {
+                    None | Some("?1") => {
+                        params_bool = Some(true);
+                        params_list = None;
+                    }
+                    Some("?0") => {
+                        params_bool = Some(false);
+                        params_list = None;
+                    }
+                    Some(list) if list.starts_with('(') && list.ends_with(')') => {
+                        params_bool = None;
+                        params_list = Some(parse_sf_string_list(list)?);
+                    }
+                    _ => return None,
+                },
+                "except" => {
+                    let list = raw_val?;
+                    if !list.starts_with('(') || !list.ends_with(')') {
+                        return None;
+                    }
+                    except_list = Some(parse_sf_string_list(list)?);
+                }
+                _ => {
+                    // Forward-compatibility: ignore unknown dictionary members.
+                }
+            }
+        }
+
+        let params = if let Some(except) = except_list {
+            if params_bool != Some(true) {
+                return None;
+            }
+            NoVarySearchParams::Except(except)
+        } else if let Some(ignore) = params_list {
+            NoVarySearchParams::Ignore(ignore)
+        } else if params_bool == Some(true) {
+            NoVarySearchParams::All
+        } else {
+            NoVarySearchParams::None
+        };
+        Some(Self { key_order, params })
+    }
+
+    /// Parses the combined `No-Vary-Search` header from `headers`, if present.
+    #[must_use]
+    pub fn from_headers(headers: &Headers) -> Option<Self> {
+        let combined = header_combined(headers, "no-vary-search")?;
+        Self::parse(&combined)
+    }
+
+    /// Returns whether `stored_uri` and `request_uri` are equivalent under this rule.
+    #[must_use]
+    pub fn matches_uris(&self, stored_uri: &str, request_uri: &str) -> bool {
+        let (stored_base, stored_query) = split_base_and_query(stored_uri);
+        let (req_base, req_query) = split_base_and_query(request_uri);
+        if stored_base != req_base {
+            return false;
+        }
+        if matches!(self.params, NoVarySearchParams::All) {
+            return true;
+        }
+        let mut stored_pairs = self.filter_query(stored_query);
+        let mut req_pairs = self.filter_query(req_query);
+        if self.key_order {
+            stored_pairs.sort();
+            req_pairs.sort();
+        }
+        stored_pairs == req_pairs
+    }
+
+    fn filter_query(&self, query: Option<&str>) -> Vec<(String, String)> {
+        let Some(query) = query else {
+            return Vec::new();
+        };
+        query
+            .split('&')
+            .filter(|part| !part.is_empty())
+            .filter_map(|part| {
+                let (raw_k, raw_v) = part.split_once('=').unwrap_or((part, ""));
+                let key = decode_query_component(raw_k);
+                let keep = match &self.params {
+                    NoVarySearchParams::None => true,
+                    NoVarySearchParams::All => false,
+                    NoVarySearchParams::Ignore(list) => !list.iter().any(|item| item == &key),
+                    NoVarySearchParams::Except(list) => list.iter().any(|item| item == &key),
+                };
+                keep.then(|| (key, decode_query_component(raw_v)))
+            })
+            .collect()
+    }
+}
+
+/// Returns `uri` stripped of its query string (`?...`) and fragment (`#...`).
+#[must_use]
+pub fn uri_without_query_or_fragment(uri: &str) -> &str {
+    split_base_and_query(uri).0
+}
+
+fn split_base_and_query(uri: &str) -> (&str, Option<&str>) {
+    let without_fragment = uri.split('#').next().unwrap_or(uri);
+    match without_fragment.split_once('?') {
+        Some((base, query)) => (base, Some(query)),
+        None => (without_fragment, None),
+    }
+}
+
+fn split_top_level(input: &str, delim: char) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut paren_depth = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in input.char_indices() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quotes = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_quotes = true,
+            '(' => paren_depth += 1,
+            ')' => paren_depth = paren_depth.saturating_sub(1),
+            c if c == delim && paren_depth == 0 => {
+                parts.push(&input[start..idx]);
+                start = idx + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    parts.push(&input[start..]);
+    parts
+}
+
+fn split_top_level_once(input: &str, delim: char) -> Option<(&str, &str)> {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut paren_depth = 0usize;
+    for (idx, ch) in input.char_indices() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quotes = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_quotes = true,
+            '(' => paren_depth += 1,
+            ')' => paren_depth = paren_depth.saturating_sub(1),
+            c if c == delim && paren_depth == 0 => {
+                return Some((&input[..idx], &input[idx + ch.len_utf8()..]));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn parse_sf_string_list(list: &str) -> Option<Vec<String>> {
+    let inner = list.strip_prefix('(')?.strip_suffix(')')?;
+    let mut out = Vec::new();
+    let mut chars = inner.chars().peekable();
+    while let Some(&ch) = chars.peek() {
+        if ch.is_ascii_whitespace() {
+            let _ = chars.next();
+            continue;
+        }
+        if ch != '"' {
+            return None;
+        }
+        let _ = chars.next();
+        let mut item = String::new();
+        let mut closed = false;
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                item.push(chars.next()?);
+            } else if c == '"' {
+                closed = true;
+                break;
+            } else {
+                item.push(c);
+            }
+        }
+        if !closed {
+            return None;
+        }
+        out.push(item);
+    }
+    Some(out)
+}
+
+fn decode_query_component(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+const fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Checks whether `uri` belongs to `(scheme, host, port)` (for `Clear-Site-Data`).
+#[must_use]
+pub fn uri_matches_origin(uri: &str, scheme: &str, host: &str, port: Option<u16>) -> bool {
+    let Ok(parsed) = Url::parse(uri) else {
+        return false;
+    };
+    let parsed_port = parsed.port_or_known_default();
+    let expected_port = port.or_else(|| default_port(scheme));
+    parsed.scheme().eq_ignore_ascii_case(scheme)
+        && parsed.hostname().eq_ignore_ascii_case(host)
+        && parsed_port == expected_port
+}
+
+fn default_port(scheme: &str) -> Option<u16> {
+    if scheme.eq_ignore_ascii_case("https") {
+        Some(443)
+    } else if scheme.eq_ignore_ascii_case("http") {
+        Some(80)
+    } else {
+        None
+    }
+}
+
+/// Estimates bytes charged against memory and disk LRU budgets for one entry.
+#[must_use]
+pub fn estimate_entry_bytes(
+    method: &str,
+    uri: &str,
+    headers: &Headers,
+    body_len: usize,
+    code_cache: &[CodeCacheEntry],
+) -> usize {
+    let header_bytes: usize = headers
+        .iter()
+        .map(|(k, v)| k.as_str().len().saturating_add(v.as_bytes().len()))
+        .fold(0usize, usize::saturating_add);
+    let code_bytes: usize = code_cache
+        .iter()
+        .map(|side| side.bytes.len())
+        .fold(0usize, usize::saturating_add);
+    method
+        .len()
+        .saturating_add(uri.len())
+        .saturating_add(header_bytes)
+        .saturating_add(body_len)
+        .saturating_add(code_bytes)
+}
+
+/// Whether `headers` carries an `ETag` or `Last-Modified` validator usable for
+/// conditional `304 Not Modified` revalidation.
+///
+/// Spec: RFC 9110 §8.8, RFC 9111 §4.3.1.
+#[must_use]
+pub fn has_validators(headers: &Headers) -> bool {
+    header_text(headers, "etag").is_some_and(|v| !v.trim().is_empty())
+        || header_text(headers, "last-modified").is_some_and(|v| !v.trim().is_empty())
+}
+
+/// Whether a response should be stored in the cache: either it has positive
+/// freshness lifetime or it carries validators (`ETag`/`Last-Modified`) so
+/// future requests can revalidate with `304 Not Modified`.
+///
+/// Spec: RFC 9111 §3 (storing) and §4.3 (validation).
+#[must_use]
+pub fn is_storable_with_validators(
+    method: &str,
+    status: u16,
+    request_cc: Option<&str>,
+    response_headers: &Headers,
+    lifetime_secs: u64,
+) -> bool {
+    is_storable(method, status, request_cc, response_headers)
+        && (lifetime_secs > 0 || has_validators(response_headers))
+}
 
 /// A strong validator usable for combining partial responses.
 ///
@@ -141,6 +585,269 @@ struct PartialSet {
     strong_validator: Option<StrongValidator>,
     segments: Vec<(ByteRange, Vec<u8>)>,
     meta: CacheEntry,
+    lru_seq: u64,
+    byte_size: usize,
+}
+
+/// Zero-copy HTTP cache response holding the body in `Arc<[u8]>`.
+#[derive(Debug, Clone)]
+pub struct CachedResponse {
+    /// HTTP status code.
+    pub status: u16,
+    /// Response headers.
+    pub headers: Headers,
+    /// Shared response body bytes (cloned by reference count, never copied).
+    pub body: Arc<[u8]>,
+    /// Time the response was received (Unix seconds).
+    pub stored_at_unix: u64,
+    /// Freshness lifetime computed at store time.
+    pub freshness_lifetime_secs: u64,
+    /// Serialized request method.
+    pub method: String,
+    /// Serialized request URI (primary cache key component).
+    pub uri: String,
+    /// Vary-selected request header values keyed by header name.
+    pub vary_key: Vec<(String, String)>,
+    /// `Date` header value at receipt (Unix seconds), for age calculation.
+    pub date_unix: Option<u64>,
+    /// `Age` header value at receipt (seconds), for age calculation.
+    pub age_secs: u64,
+    /// Parsed `No-Vary-Search` header policy, if present.
+    pub no_vary_search: Option<NoVarySearch>,
+}
+
+impl CachedResponse {
+    /// Builds a [`CachedResponse`] from a legacy [`CacheEntry`].
+    #[must_use]
+    pub fn from_cache_entry(entry: CacheEntry) -> Self {
+        let no_vary_search = NoVarySearch::from_headers(&entry.headers);
+        Self {
+            status: entry.status,
+            headers: entry.headers,
+            body: Arc::from(entry.body),
+            stored_at_unix: entry.stored_at_unix,
+            freshness_lifetime_secs: entry.freshness_lifetime_secs,
+            method: entry.method,
+            uri: entry.uri,
+            vary_key: entry.vary_key,
+            date_unix: entry.date_unix,
+            age_secs: entry.age_secs,
+            no_vary_search,
+        }
+    }
+
+    /// Materializes a legacy [`CacheEntry`] (copies body bytes).
+    #[must_use]
+    pub fn to_cache_entry(&self) -> CacheEntry {
+        CacheEntry {
+            status: self.status,
+            headers: self.headers.clone(),
+            body: self.body.to_vec(),
+            stored_at_unix: self.stored_at_unix,
+            freshness_lifetime_secs: self.freshness_lifetime_secs,
+            method: self.method.clone(),
+            uri: self.uri.clone(),
+            vary_key: self.vary_key.clone(),
+            date_unix: self.date_unix,
+            age_secs: self.age_secs,
+        }
+    }
+
+    /// RFC 9111 §4.2.3 current-age calculation.
+    #[must_use]
+    pub fn current_age(&self, now_unix: u64) -> u64 {
+        compute_current_age(self.date_unix, self.age_secs, self.stored_at_unix, now_unix)
+    }
+
+    /// RFC 9111 §4.3 conditional revalidation headers derived from stored validators.
+    #[must_use]
+    pub fn revalidation_headers(&self) -> Vec<(String, String)> {
+        extract_revalidation_headers(&self.headers)
+    }
+
+    /// Whether stored validators exist for conditional revalidation.
+    #[must_use]
+    pub fn has_validators(&self) -> bool {
+        has_validators(&self.headers)
+    }
+
+    /// Whether this stale entry satisfies a failure under RFC 5861 §4 `stale-if-error`.
+    #[must_use]
+    pub fn allows_stale_if_error(&self, request_headers: &Headers, now_unix: u64) -> bool {
+        check_stale_if_error(
+            &self.headers,
+            request_headers,
+            self.current_age(now_unix),
+            self.freshness_lifetime_secs,
+        )
+    }
+
+    /// Applies a 304 Not Modified validation response to this entry's metadata.
+    pub fn apply_validation_response(&mut self, response_headers: &Headers, now_unix: u64) {
+        apply_validation_to_fields(
+            self.status,
+            &mut self.headers,
+            &mut self.stored_at_unix,
+            &mut self.age_secs,
+            &mut self.date_unix,
+            &mut self.freshness_lifetime_secs,
+            response_headers,
+            now_unix,
+        );
+        self.no_vary_search = NoVarySearch::from_headers(&self.headers);
+    }
+
+    fn meta_entry(&self) -> CacheEntry {
+        CacheEntry {
+            status: self.status,
+            headers: self.headers.clone(),
+            body: Vec::new(),
+            stored_at_unix: self.stored_at_unix,
+            freshness_lifetime_secs: self.freshness_lifetime_secs,
+            method: self.method.clone(),
+            uri: self.uri.clone(),
+            vary_key: self.vary_key.clone(),
+            date_unix: self.date_unix,
+            age_secs: self.age_secs,
+        }
+    }
+}
+
+fn compute_current_age(
+    date_unix: Option<u64>,
+    age_secs: u64,
+    stored_at_unix: u64,
+    now_unix: u64,
+) -> u64 {
+    let apparent_age = date_unix.map_or(0, |date| stored_at_unix.saturating_sub(date));
+    let corrected_initial_age = apparent_age.max(age_secs);
+    let resident_time = now_unix.saturating_sub(stored_at_unix);
+    corrected_initial_age.saturating_add(resident_time)
+}
+
+fn extract_revalidation_headers(headers: &Headers) -> Vec<(String, String)> {
+    if let Some(etag) = headers.get("etag").and_then(|v| v.as_str()) {
+        return vec![("if-none-match".to_owned(), etag.to_owned())];
+    }
+    if let Some(lm) = headers.get("last-modified").and_then(|v| v.as_str()) {
+        return vec![("if-modified-since".to_owned(), lm.to_owned())];
+    }
+    Vec::new()
+}
+
+fn check_stale_if_error(
+    stored_headers: &Headers,
+    request_headers: &Headers,
+    age: u64,
+    freshness_lifetime_secs: u64,
+) -> bool {
+    let response_forbids = has_cache_directive(stored_headers, "no-cache")
+        || has_cache_directive(stored_headers, "must-revalidate")
+        || has_cache_directive(stored_headers, "proxy-revalidate")
+        || has_cache_directive(stored_headers, "s-maxage");
+    let request_forbids = has_cache_directive(request_headers, "no-cache")
+        || directive_delta_seconds(request_headers, "max-age") == Some(0);
+    if response_forbids || request_forbids {
+        return false;
+    }
+    let response_window = directive_delta_seconds(stored_headers, "stale-if-error");
+    let request_window = directive_delta_seconds(request_headers, "stale-if-error");
+    let window = match (response_window, request_window) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        (None, None) => None,
+    };
+    let Some(window) = window else {
+        return false;
+    };
+    if age < freshness_lifetime_secs {
+        return false;
+    }
+    age.saturating_sub(freshness_lifetime_secs) <= window
+}
+
+fn apply_validation_to_fields(
+    status: u16,
+    headers: &mut Headers,
+    stored_at_unix: &mut u64,
+    age_secs: &mut u64,
+    date_unix: &mut Option<u64>,
+    freshness_lifetime_secs: &mut u64,
+    response_headers: &Headers,
+    now_unix: u64,
+) {
+    merge_stored_header_fields(headers, response_headers);
+    if let Ok(age_name) = crate::headers::HeaderName::new("age") {
+        headers.remove(&age_name);
+    }
+    for (name, value) in response_headers.iter() {
+        if name.as_str() == "age" {
+            headers.append(name.clone(), value.clone());
+        }
+    }
+    *stored_at_unix = now_unix;
+    *age_secs = age_value(headers);
+    *date_unix = header_text(headers, "date").and_then(parse_http_date);
+    *freshness_lifetime_secs = freshness_lifetime(headers, status, now_unix);
+}
+
+#[derive(Debug)]
+struct StoredEntry {
+    meta: CacheEntry,
+    body: Arc<[u8]>,
+    no_vary_search: Option<NoVarySearch>,
+    code_cache: Vec<CodeCacheEntry>,
+    lru_seq: u64,
+    byte_size: usize,
+    disk_key_hash: Option<String>,
+    materialized: OnceLock<CacheEntry>,
+}
+
+impl StoredEntry {
+    fn to_cached_response(&self) -> CachedResponse {
+        CachedResponse {
+            status: self.meta.status,
+            headers: self.meta.headers.clone(),
+            body: Arc::clone(&self.body),
+            stored_at_unix: self.meta.stored_at_unix,
+            freshness_lifetime_secs: self.meta.freshness_lifetime_secs,
+            method: self.meta.method.clone(),
+            uri: self.meta.uri.clone(),
+            vary_key: self.meta.vary_key.clone(),
+            date_unix: self.meta.date_unix,
+            age_secs: self.meta.age_secs,
+            no_vary_search: self.no_vary_search.clone(),
+        }
+    }
+
+    fn as_legacy_entry(&self) -> &CacheEntry {
+        self.materialized.get_or_init(|| {
+            let mut out = self.meta.clone();
+            out.body = self.body.to_vec();
+            out
+        })
+    }
+
+    fn disk_data(&self, partition: &CachePartitionKey) -> DiskEntryData {
+        DiskEntryData {
+            key: DiskCacheKey {
+                partition: partition.clone(),
+                method: self.meta.method.clone(),
+                uri: self.meta.uri.clone(),
+                vary_key: self.meta.vary_key.clone(),
+            },
+            status: self.meta.status,
+            headers: self.meta.headers.clone(),
+            body: Arc::clone(&self.body),
+            stored_at_unix: self.meta.stored_at_unix,
+            freshness_lifetime_secs: self.meta.freshness_lifetime_secs,
+            date_unix: self.meta.date_unix,
+            age_secs: self.meta.age_secs,
+            no_vary_search_header: header_combined(&self.meta.headers, "no-vary-search"),
+            code_cache: self.code_cache.clone(),
+            lru_seq: self.lru_seq,
+        }
+    }
 }
 
 /// A cache entry storing the response head and body with metadata.
@@ -178,12 +885,7 @@ impl CacheEntry {
     /// corrected initial age is `max(apparent_age, age_value)`.
     #[must_use]
     pub fn current_age(&self, now_unix: u64) -> u64 {
-        let apparent_age = self
-            .date_unix
-            .map_or(0, |date| self.stored_at_unix.saturating_sub(date));
-        let corrected_initial_age = apparent_age.max(self.age_secs);
-        let resident_time = now_unix.saturating_sub(self.stored_at_unix);
-        corrected_initial_age.saturating_add(resident_time)
+        compute_current_age(self.date_unix, self.age_secs, self.stored_at_unix, now_unix)
     }
 
     /// RFC 9111 §4.3 conditional revalidation headers derived from stored
@@ -192,13 +894,7 @@ impl CacheEntry {
     /// Spec: RFC 9110 §13.1.1/§13.1.3, RFC 9111 §4.3.1.
     #[must_use]
     pub fn revalidation_headers(&self) -> Vec<(String, String)> {
-        if let Some(etag) = self.headers.get("etag").and_then(|v| v.as_str()) {
-            return vec![("if-none-match".to_owned(), etag.to_owned())];
-        }
-        if let Some(lm) = self.headers.get("last-modified").and_then(|v| v.as_str()) {
-            return vec![("if-modified-since".to_owned(), lm.to_owned())];
-        }
-        Vec::new()
+        extract_revalidation_headers(&self.headers)
     }
 
     /// Response `stale-while-revalidate` window in seconds.
@@ -215,30 +911,12 @@ impl CacheEntry {
     /// prohibits serving stale responses (RFC 9111 §4.2.4).
     #[must_use]
     pub fn allows_stale_if_error(&self, request_headers: &Headers, now_unix: u64) -> bool {
-        let response_forbids = has_cache_directive(&self.headers, "no-cache")
-            || has_cache_directive(&self.headers, "must-revalidate")
-            || has_cache_directive(&self.headers, "proxy-revalidate")
-            || has_cache_directive(&self.headers, "s-maxage");
-        let request_forbids = has_cache_directive(request_headers, "no-cache")
-            || directive_delta_seconds(request_headers, "max-age") == Some(0);
-        if response_forbids || request_forbids {
-            return false;
-        }
-        let response_window = directive_delta_seconds(&self.headers, "stale-if-error");
-        let request_window = directive_delta_seconds(request_headers, "stale-if-error");
-        let window = match (response_window, request_window) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (Some(a), None) | (None, Some(a)) => Some(a),
-            (None, None) => None,
-        };
-        let Some(window) = window else {
-            return false;
-        };
-        let age = self.current_age(now_unix);
-        if age < self.freshness_lifetime_secs {
-            return false;
-        }
-        age.saturating_sub(self.freshness_lifetime_secs) <= window
+        check_stale_if_error(
+            &self.headers,
+            request_headers,
+            self.current_age(now_unix),
+            self.freshness_lifetime_secs,
+        )
     }
 
     /// Applies a 304 Not Modified validation response to this stored entry.
@@ -249,20 +927,16 @@ impl CacheEntry {
     /// `Content-Length`/`Content-Range` are not replaced; the old `Age` field is
     /// discarded because the response has just been validated.
     pub fn apply_validation_response(&mut self, response_headers: &Headers, now_unix: u64) {
-        merge_stored_header_fields(&mut self.headers, response_headers);
-        if let Ok(age_name) = crate::headers::HeaderName::new("age") {
-            self.headers.remove(&age_name);
-        }
-        // Re-add a fresh Age field provided by the 304, if any.
-        for (name, value) in response_headers.iter() {
-            if name.as_str() == "age" {
-                self.headers.append(name.clone(), value.clone());
-            }
-        }
-        self.stored_at_unix = now_unix;
-        self.age_secs = age_value(&self.headers);
-        self.date_unix = header_text(&self.headers, "date").and_then(parse_http_date);
-        self.freshness_lifetime_secs = freshness_lifetime(&self.headers, self.status, now_unix);
+        apply_validation_to_fields(
+            self.status,
+            &mut self.headers,
+            &mut self.stored_at_unix,
+            &mut self.age_secs,
+            &mut self.date_unix,
+            &mut self.freshness_lifetime_secs,
+            response_headers,
+            now_unix,
+        );
     }
 }
 
@@ -712,40 +1386,489 @@ pub fn is_storable(
         || response_headers.contains("expires")
 }
 
-/// Partitioned HTTP cache. Entries never cross partition boundaries.
+/// Partitioned HTTP cache with byte-budgeted LRU eviction, `Arc<[u8]>` bodies,
+/// `No-Vary-Search` matching, code-cache side entries, and optional disk backing.
 ///
+/// Keyed by `(CachePartitionKey { storage_partition, top_level_site, frame_site }, method, uri)`.
 /// Complete responses live in `entries`; stored 206 partial representations
 /// live in `partials` and are assembled per RFC 9111 §3.3/§3.4 without ever
 /// being replayed as complete responses unless the union is promoted.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct HttpCache {
-    entries: HashMap<(NetworkPartitionKey, String, String), Vec<CacheEntry>>,
-    partials: HashMap<(NetworkPartitionKey, String, String), Vec<PartialSet>>,
+    entries: HashMap<CacheBucketKey, Vec<StoredEntry>>,
+    nvs_index: HashMap<CacheBucketKey, Vec<String>>,
+    partials: HashMap<CacheBucketKey, Vec<PartialSet>>,
+    disk: Option<DiskCache>,
+    disk_exact_index: HashMap<CacheBucketKey, Vec<DiskIndexRecord>>,
+    disk_nvs_index: HashMap<CacheBucketKey, Vec<DiskIndexRecord>>,
+    max_bytes: usize,
+    current_bytes: usize,
+    next_lru: u64,
+}
+
+impl Default for HttpCache {
+    fn default() -> Self {
+        Self::with_max_bytes(DEFAULT_MAX_MEMORY_BYTES)
+    }
 }
 
 impl HttpCache {
-    /// Clears all complete and partial entries belonging to `partition`.
-    pub fn clear_partition(&mut self, partition: &NetworkPartitionKey) {
-        self.entries.retain(|(p, _, _), _| p != partition);
-        self.partials.retain(|(p, _, _), _| p != partition);
+    /// Creates an in-memory HTTP cache capped at `max_bytes` with LRU eviction.
+    #[must_use]
+    pub fn with_max_bytes(max_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            nvs_index: HashMap::new(),
+            partials: HashMap::new(),
+            disk: None,
+            disk_exact_index: HashMap::new(),
+            disk_nvs_index: HashMap::new(),
+            max_bytes,
+            current_bytes: 0,
+            next_lru: 1,
+        }
     }
 
-    /// Stores a complete response, replacing same-key variants.
-    /// RFC 9111 §4.1: a stored response is replaced when a newer response selects
-    /// the same secondary key — including the empty vary key, which the previous
-    /// implementation accidentally exempted, letting duplicates accumulate.
+    /// Creates a disk-backed HTTP cache under `dir` with separate memory and disk budgets.
+    ///
+    /// # Errors
+    /// Returns an I/O error if `dir` cannot be initialized.
+    pub fn with_disk(
+        dir: PathBuf,
+        max_memory_bytes: usize,
+        max_disk_bytes: usize,
+    ) -> io::Result<Self> {
+        let disk = DiskCache::open(dir, max_disk_bytes)?;
+        let mut cache = Self::with_max_bytes(max_memory_bytes);
+        cache.attach_disk(disk);
+        Ok(cache)
+    }
+
+    /// Attaches an opened [`DiskCache`] and populates lookup indexes from disk metadata.
+    pub fn attach_disk(&mut self, disk: DiskCache) {
+        self.disk_exact_index.clear();
+        self.disk_nvs_index.clear();
+        for rec in disk.index_records() {
+            self.index_disk_record(rec);
+        }
+        self.disk = Some(disk);
+    }
+
+    /// Persists the disk cache index if disk backing is attached.
+    ///
+    /// # Errors
+    /// Returns an I/O error if writing `index.bin` fails.
+    pub fn flush_disk(&mut self) -> io::Result<()> {
+        if let Some(disk) = self.disk.as_mut() {
+            disk.flush_index()?;
+        }
+        Ok(())
+    }
+
+    /// Current in-memory byte usage.
+    #[must_use]
+    pub const fn current_bytes(&self) -> usize {
+        self.current_bytes
+    }
+
+    /// Configured in-memory byte budget.
+    #[must_use]
+    pub const fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
+    /// Current on-disk byte usage (`0` when memory-only).
+    #[must_use]
+    pub fn disk_bytes(&self) -> usize {
+        self.disk.as_ref().map_or(0, DiskCache::total_bytes)
+    }
+
+    /// Clears all complete, partial, code-cache, and disk entries belonging to `partition`.
+    pub fn clear_partition(&mut self, partition: &NetworkPartitionKey) {
+        let pk = CachePartitionKey::from_network(partition);
+        self.remove_buckets_matching(|(p, _, _)| p == &pk);
+        if let Some(disk) = self.disk.as_mut() {
+            let _ = disk.clear_partition(&pk);
+            self.sync_disk_index();
+        }
+    }
+
+    /// Clears all entries in `storage_partition` whose URI matches `(scheme, host, port)`.
+    ///
+    /// Spec: W3C Clear Site Data §4.2 (`clear cache for origin`).
+    pub fn clear_origin(
+        &mut self,
+        storage_partition: StoragePartitionId,
+        scheme: &str,
+        host: &str,
+        port: Option<u16>,
+    ) {
+        self.remove_buckets_matching(|(p, _, uri)| {
+            p.storage_partition == storage_partition && uri_matches_origin(uri, scheme, host, port)
+        });
+        if let Some(disk) = self.disk.as_mut() {
+            let _ = disk.clear_origin(storage_partition, scheme, host, port);
+            self.sync_disk_index();
+        }
+    }
+
+    /// Stores a complete response (legacy [`CacheEntry`] API), sharing its body via `Arc<[u8]>`.
     pub fn store(&mut self, partition: &NetworkPartitionKey, entry: CacheEntry) {
         if entry.status == 206 {
             let _ = self.store_partial(partition, entry);
             return;
         }
-        let key = (partition.clone(), entry.method.clone(), entry.uri.clone());
-        if let Some(partial_variants) = self.partials.get_mut(&key) {
-            partial_variants.retain(|set| set.meta.vary_key != entry.vary_key);
+        self.store_arc(partition, CachedResponse::from_cache_entry(entry));
+    }
+
+    /// Stores a complete response using an `Arc<[u8]>` body with LRU eviction and
+    /// write-through to disk when attached. Replacing an existing entry drops any
+    /// attached code-cache side entries.
+    pub fn store_arc(&mut self, partition: &NetworkPartitionKey, response: CachedResponse) {
+        if response.status == 206 {
+            let _ = self.store_partial(partition, response.to_cache_entry());
+            return;
         }
-        let variants = self.entries.entry(key).or_default();
-        variants.retain(|e| e.vary_key != entry.vary_key);
-        variants.push(entry);
+        let pk = CachePartitionKey::from_network(partition);
+        let key = (pk.clone(), response.method.clone(), response.uri.clone());
+        let no_vary_search = response
+            .no_vary_search
+            .clone()
+            .or_else(|| NoVarySearch::from_headers(&response.headers));
+        let byte_size = estimate_entry_bytes(
+            &response.method,
+            &response.uri,
+            &response.headers,
+            response.body.len(),
+            &[],
+        );
+
+        let lru_seq = self.bump_lru();
+        let mut stored = StoredEntry {
+            meta: response.meta_entry(),
+            body: response.body,
+            no_vary_search,
+            code_cache: Vec::new(),
+            lru_seq,
+            byte_size,
+            disk_key_hash: None,
+            materialized: OnceLock::new(),
+        };
+
+        // Remove any prior matching partial or complete variant.
+        self.remove_matching_partial_variant(&key, &stored.meta.vary_key);
+        self.remove_matching_entry_variant(&key, &stored.meta.vary_key, true);
+
+        if let Some(disk) = self.disk.as_mut() {
+            let disk_data = stored.disk_data(&pk);
+            if let Ok(Some(hash)) = disk.put_entry(&disk_data) {
+                stored.disk_key_hash = Some(hash);
+            }
+            self.sync_disk_index();
+        }
+
+        if self.max_bytes == 0 || byte_size > self.max_bytes {
+            return;
+        }
+        self.evict_memory_to_fit(byte_size);
+        let has_nvs = stored.no_vary_search.is_some();
+        self.current_bytes = self.current_bytes.saturating_add(byte_size);
+        self.entries.entry(key.clone()).or_default().push(stored);
+        if has_nvs {
+            self.add_nvs_index(&pk, &key.1, &key.2);
+        }
+    }
+
+    /// Applies a `304 Not Modified` validation response in place, preserving
+    /// both the `Arc<[u8]>` body allocation and any attached code-cache side entries.
+    ///
+    /// Spec: RFC 9111 §4.3.4 (freshening stored responses upon validation).
+    pub fn freshen_validated(
+        &mut self,
+        partition: &NetworkPartitionKey,
+        method: &str,
+        uri: &str,
+        vary_key: &[(String, String)],
+        expected_etag: Option<&str>,
+        expected_last_modified: Option<&str>,
+        response_headers: &Headers,
+        request_headers: &Headers,
+        now_unix: u64,
+    ) -> Option<CachedResponse> {
+        let pk = CachePartitionKey::from_network(partition);
+        let key = (pk.clone(), method.to_owned(), uri.to_owned());
+        let lru = self.bump_lru();
+
+        let (found_in_mem, disk_old_hash) = {
+            let Some(variants) = self.entries.get_mut(&key) else {
+                return self.freshen_from_disk(
+                    &pk,
+                    method,
+                    uri,
+                    vary_key,
+                    expected_etag,
+                    expected_last_modified,
+                    response_headers,
+                    request_headers,
+                    now_unix,
+                );
+            };
+            let idx = variants.iter().position(|entry| {
+                entry.meta.vary_key == *vary_key
+                    && header_text(&entry.meta.headers, "etag") == expected_etag
+                    && header_text(&entry.meta.headers, "last-modified") == expected_last_modified
+            })?;
+            let entry = &mut variants[idx];
+            let old_hash = entry.disk_key_hash.clone();
+            let old_size = entry.byte_size;
+            apply_validation_to_fields(
+                entry.meta.status,
+                &mut entry.meta.headers,
+                &mut entry.meta.stored_at_unix,
+                &mut entry.meta.age_secs,
+                &mut entry.meta.date_unix,
+                &mut entry.meta.freshness_lifetime_secs,
+                response_headers,
+                now_unix,
+            );
+            entry.meta.vary_key = Self::vary_key_for(&entry.meta.headers, request_headers);
+            entry.no_vary_search = NoVarySearch::from_headers(&entry.meta.headers);
+            entry.lru_seq = lru;
+            entry.materialized = OnceLock::new();
+            let new_size = estimate_entry_bytes(
+                &entry.meta.method,
+                &entry.meta.uri,
+                &entry.meta.headers,
+                entry.body.len(),
+                &entry.code_cache,
+            );
+            entry.byte_size = new_size;
+            self.current_bytes = self
+                .current_bytes
+                .saturating_sub(old_size)
+                .saturating_add(new_size);
+            (idx, old_hash)
+        };
+
+        let (updated_vary, has_nvs, disk_data, response) = {
+            let entry = self.entries.get(&key)?.get(found_in_mem)?;
+            (
+                entry.meta.vary_key.clone(),
+                entry.no_vary_search.is_some(),
+                entry.disk_data(&pk),
+                entry.to_cached_response(),
+            )
+        };
+
+        // Drop any competing variant if the refreshed Vary header collapsed keys.
+        if let Some(variants) = self.entries.get_mut(&key) {
+            let keep_lru = lru;
+            let mut removed_bytes = 0usize;
+            variants.retain(|e| {
+                let keep = e.lru_seq == keep_lru || e.meta.vary_key != updated_vary;
+                if !keep {
+                    removed_bytes = removed_bytes.saturating_add(e.byte_size);
+                }
+                keep
+            });
+            self.current_bytes = self.current_bytes.saturating_sub(removed_bytes);
+        }
+        if has_nvs {
+            self.add_nvs_index(&pk, method, uri);
+        } else {
+            self.prune_nvs_index_if_unused(&pk, method, uri);
+        }
+
+        if let Some(disk) = self.disk.as_mut() {
+            let new_hash = disk_key_hash(&disk_data.key);
+            if let Some(old) = disk_old_hash
+                && old != new_hash
+            {
+                let _ = disk.remove(&old);
+            }
+            let stored_hash = disk.put_entry(&disk_data).ok().flatten();
+            if let Some(variants) = self.entries.get_mut(&key)
+                && let Some(entry) = variants.iter_mut().find(|e| e.lru_seq == lru)
+            {
+                entry.disk_key_hash = stored_hash;
+            }
+            self.sync_disk_index();
+        }
+        self.evict_memory_to_fit(0);
+        Some(response)
+    }
+
+    fn freshen_from_disk(
+        &mut self,
+        pk: &CachePartitionKey,
+        method: &str,
+        uri: &str,
+        vary_key: &[(String, String)],
+        expected_etag: Option<&str>,
+        expected_last_modified: Option<&str>,
+        response_headers: &Headers,
+        request_headers: &Headers,
+        now_unix: u64,
+    ) -> Option<CachedResponse> {
+        let lookup_key = DiskCacheKey {
+            partition: pk.clone(),
+            method: method.to_owned(),
+            uri: uri.to_owned(),
+            vary_key: vary_key.to_vec(),
+        };
+        let old_hash = disk_key_hash(&lookup_key);
+        let mut data = self.disk.as_mut()?.get_entry(&old_hash)?;
+        if header_text(&data.headers, "etag") != expected_etag
+            || header_text(&data.headers, "last-modified") != expected_last_modified
+        {
+            return None;
+        }
+        apply_validation_to_fields(
+            data.status,
+            &mut data.headers,
+            &mut data.stored_at_unix,
+            &mut data.age_secs,
+            &mut data.date_unix,
+            &mut data.freshness_lifetime_secs,
+            response_headers,
+            now_unix,
+        );
+        data.key.vary_key = Self::vary_key_for(&data.headers, request_headers);
+        data.no_vary_search_header = header_combined(&data.headers, "no-vary-search");
+        data.lru_seq = self.bump_lru();
+        let new_hash = disk_key_hash(&data.key);
+        if let Some(disk) = self.disk.as_mut() {
+            if old_hash != new_hash {
+                let _ = disk.remove(&old_hash);
+            }
+            let _ = disk.put_entry(&data);
+            self.sync_disk_index();
+        }
+        let response = CachedResponse {
+            status: data.status,
+            headers: data.headers.clone(),
+            body: Arc::clone(&data.body),
+            stored_at_unix: data.stored_at_unix,
+            freshness_lifetime_secs: data.freshness_lifetime_secs,
+            method: data.key.method.clone(),
+            uri: data.key.uri.clone(),
+            vary_key: data.key.vary_key.clone(),
+            date_unix: data.date_unix,
+            age_secs: data.age_secs,
+            no_vary_search: data
+                .no_vary_search_header
+                .as_deref()
+                .and_then(NoVarySearch::parse),
+        };
+        // Promote only if it fits `self.max_bytes`; never recurse back into `freshen_validated`.
+        self.promote_disk_entry(data);
+        Some(response)
+    }
+
+    /// Attaches a compiled code-cache side entry to an existing complete HTTP cache entry.
+    ///
+    /// Returns `false` if no matching complete entry exists or the budget rejects it.
+    pub fn store_code_cache(
+        &mut self,
+        partition: &NetworkPartitionKey,
+        method: &str,
+        uri: &str,
+        kind: CodeCacheKind,
+        tag: u64,
+        bytes: Arc<[u8]>,
+    ) -> bool {
+        let pk = CachePartitionKey::from_network(partition);
+        let key = (pk.clone(), method.to_owned(), uri.to_owned());
+        if !self.entries.contains_key(&key) {
+            let Some(hash) = self
+                .disk_exact_index
+                .get(&key)
+                .and_then(|list| list.first())
+                .map(|rec| rec.key_hash.clone())
+            else {
+                return false;
+            };
+            let Some(data) = self.disk.as_mut().and_then(|d| d.get_entry(&hash)) else {
+                return false;
+            };
+            self.promote_disk_entry(data);
+        }
+
+        let side = CodeCacheEntry { kind, tag, bytes };
+        let lru = self.bump_lru();
+        let disk_hash = {
+            let Some(variants) = self.entries.get_mut(&key) else {
+                return false;
+            };
+            let Some(entry) = variants.last_mut() else {
+                return false;
+            };
+            let old_size = entry.byte_size;
+            let mut next_codes = entry.code_cache.clone();
+            next_codes.retain(|existing| existing.kind != kind);
+            next_codes.push(side.clone());
+            let new_size = estimate_entry_bytes(
+                &entry.meta.method,
+                &entry.meta.uri,
+                &entry.meta.headers,
+                entry.body.len(),
+                &next_codes,
+            );
+            if self.max_bytes == 0 || new_size > self.max_bytes {
+                return false;
+            }
+            entry.code_cache = next_codes;
+            entry.byte_size = new_size;
+            entry.lru_seq = lru;
+            self.current_bytes = self
+                .current_bytes
+                .saturating_sub(old_size)
+                .saturating_add(new_size);
+            entry.disk_key_hash.clone()
+        };
+
+        if let Some(hash) = disk_hash
+            && let Some(disk) = self.disk.as_mut()
+        {
+            let _ = disk.update_code_cache(&hash, &side);
+            self.sync_disk_index();
+        }
+        self.evict_memory_to_fit(0);
+        true
+    }
+
+    /// Looks up a compiled code-cache side entry matching `(kind, tag)`.
+    pub fn lookup_code_cache(
+        &mut self,
+        partition: &NetworkPartitionKey,
+        method: &str,
+        uri: &str,
+        kind: CodeCacheKind,
+        tag: u64,
+    ) -> Option<Arc<[u8]>> {
+        let pk = CachePartitionKey::from_network(partition);
+        let key = (pk, method.to_owned(), uri.to_owned());
+        if !self.entries.contains_key(&key) {
+            let hash = self
+                .disk_exact_index
+                .get(&key)
+                .and_then(|list| list.first())
+                .map(|rec| rec.key_hash.clone())?;
+            let data = self.disk.as_mut()?.get_entry(&hash)?;
+            self.promote_disk_entry(data);
+        }
+        let lru = self.bump_lru();
+        let variants = self.entries.get_mut(&key)?;
+        let entry = variants.last_mut()?;
+        let found = entry
+            .code_cache
+            .iter()
+            .find(|side| side.kind == kind && side.tag == tag)
+            .map(|side| Arc::clone(&side.bytes));
+        if found.is_some() {
+            entry.lru_seq = lru;
+        }
+        found
     }
 
     /// Stores a 206 (Partial Content) response as incomplete content and
@@ -781,16 +1904,16 @@ impl HttpCache {
             return None;
         }
         let validator = strong_validator(&entry.headers);
-        let key = (partition.clone(), entry.method.clone(), entry.uri.clone());
+        let pk = CachePartitionKey::from_network(partition);
+        let key = (pk, entry.method.clone(), entry.uri.clone());
 
-        // A complete stored response for the same variant supersedes partials.
-        // If it has the same strong validator the incoming 206 is redundant;
-        // if the 206 carries a different strong validator it belongs to a newer
-        // representation, so drop the stale complete variant.
         let mut drop_complete_variant = false;
         if let Some(variants) = self.entries.get(&key) {
-            for existing in variants.iter().filter(|e| e.vary_key == entry.vary_key) {
-                let existing_validator = strong_validator(&existing.headers);
+            for existing in variants
+                .iter()
+                .filter(|e| e.meta.vary_key == entry.vary_key)
+            {
+                let existing_validator = strong_validator(&existing.meta.headers);
                 if validator.is_some() && existing_validator == validator {
                     return None;
                 }
@@ -801,8 +1924,11 @@ impl HttpCache {
                 }
             }
         }
-        if drop_complete_variant && let Some(variants) = self.entries.get_mut(&key) {
-            variants.retain(|existing| existing.vary_key != entry.vary_key);
+        if drop_complete_variant {
+            self.remove_matching_entry_variant(&key, &entry.vary_key, true);
+            if self.disk.is_some() {
+                self.sync_disk_index();
+            }
         }
 
         let new_body = entry.body.clone();
@@ -810,6 +1936,7 @@ impl HttpCache {
         let new_headers = entry.headers.clone();
         let new_stored_at = entry.stored_at_unix;
         let new_age = entry.age_secs;
+        let initial_lru = self.bump_lru();
         let new_meta = PartialSet {
             complete_length,
             strong_validator: validator.clone(),
@@ -821,8 +1948,12 @@ impl HttpCache {
                 strip_partial_entity_length_headers(&mut meta.headers);
                 meta
             },
+            lru_seq: initial_lru,
+            byte_size: new_body.len(),
         };
 
+        let mut bytes_delta_old = 0usize;
+        let bytes_delta_new;
         let promoted = {
             let variants = self.partials.entry(key.clone()).or_default();
             let matching_index = variants.iter().position(|set| {
@@ -833,10 +1964,15 @@ impl HttpCache {
             });
             if let Some(index) = matching_index {
                 let set = &mut variants[index];
+                bytes_delta_old = set.byte_size;
                 let merged = merge_segments(&set.segments, new_range, new_body);
+                set.byte_size = merged
+                    .iter()
+                    .map(|(_, seg)| seg.len())
+                    .fold(0usize, usize::saturating_add);
+                bytes_delta_new = set.byte_size;
                 set.segments = merged;
-                // RFC 9111 §3.2/§15.3.7.3: update stored header fields from
-                // the new response (Content-Range and Content-Length excluded).
+                set.lru_seq = initial_lru;
                 merge_stored_header_fields(&mut set.meta.headers, &new_headers);
                 strip_partial_entity_length_headers(&mut set.meta.headers);
                 set.meta.stored_at_unix = new_stored_at;
@@ -859,16 +1995,18 @@ impl HttpCache {
                 }
             } else {
                 variants.retain(|set| {
-                    !(set.meta.vary_key == new_meta.meta.vary_key
+                    let drop_it = set.meta.vary_key == new_meta.meta.vary_key
                         && (validator.is_none()
                             || set.strong_validator != validator
-                            || set.complete_length != complete_length))
+                            || set.complete_length != complete_length);
+                    if drop_it {
+                        bytes_delta_old = bytes_delta_old.saturating_add(set.byte_size);
+                    }
+                    !drop_it
                 });
+                bytes_delta_new = new_meta.byte_size;
                 variants.push(new_meta);
-                // A single 206 whose range is the entire representation is
-                // processed as a complete 200 response (§15.3.7.3).
-                let set = variants.last_mut();
-                match set {
+                match variants.last_mut() {
                     Some(set)
                         if set.segments.len() == 1
                             && set.segments[0].0.first == 0
@@ -881,11 +2019,16 @@ impl HttpCache {
                 }
             }
         };
+        self.current_bytes = self
+            .current_bytes
+            .saturating_sub(bytes_delta_old)
+            .saturating_add(bytes_delta_new);
         if let Some(complete) = promoted {
             let complete_clone = complete.clone();
             self.store(partition, complete);
             return Some(complete_clone);
         }
+        self.evict_memory_to_fit(0);
         None
     }
 
@@ -906,7 +2049,11 @@ impl HttpCache {
         request_headers: &Headers,
         now_unix: u64,
     ) -> (CacheDecision, Option<PartialCacheView>) {
-        let key = (partition.clone(), method.to_owned(), uri.to_owned());
+        let key = (
+            CachePartitionKey::from_network(partition),
+            method.to_owned(),
+            uri.to_owned(),
+        );
         let Some(variants) = self.partials.get(&key) else {
             return (CacheDecision::Miss, None);
         };
@@ -959,7 +2106,79 @@ impl HttpCache {
             .collect()
     }
 
-    /// Looks up a cache decision for a request.
+    /// Looks up a cache decision and returns a zero-copy [`CachedResponse`]
+    /// (`Arc<[u8]>` body), updating LRU order and loading from disk on memory miss.
+    ///
+    /// Supports exact URI match plus `No-Vary-Search` equivalence.
+    /// Spec: RFC 9111 §4, `draft-ietf-httpbis-no-vary-search`.
+    pub fn lookup_arc(
+        &mut self,
+        partition: &NetworkPartitionKey,
+        method: &str,
+        uri: &str,
+        request_headers: &Headers,
+        now_unix: u64,
+    ) -> (CacheDecision, Option<CachedResponse>) {
+        let pk = CachePartitionKey::from_network(partition);
+        if let Some((bucket_key, idx)) =
+            self.find_best_memory_match(&pk, method, uri, request_headers)
+        {
+            let lru = self.bump_lru();
+            if let Some(variants) = self.entries.get_mut(&bucket_key)
+                && let Some(entry) = variants.get_mut(idx)
+            {
+                entry.lru_seq = lru;
+                let decision = cache_decision_for_entry(&entry.meta, request_headers, now_unix);
+                return (decision, Some(entry.to_cached_response()));
+            }
+        }
+
+        // Memory miss: check persistent disk index (exact + No-Vary-Search).
+        let disk_candidates = self.disk_candidates(&pk, method, uri);
+        for rec in disk_candidates {
+            let Some(data) = self.disk.as_mut().and_then(|d| d.get_entry(&rec.key_hash)) else {
+                continue;
+            };
+            let meta = CacheEntry {
+                status: data.status,
+                headers: data.headers.clone(),
+                body: Vec::new(),
+                stored_at_unix: data.stored_at_unix,
+                freshness_lifetime_secs: data.freshness_lifetime_secs,
+                method: data.key.method.clone(),
+                uri: data.key.uri.clone(),
+                vary_key: data.key.vary_key.clone(),
+                date_unix: data.date_unix,
+                age_secs: data.age_secs,
+            };
+            if !entry_matches_vary(&meta, request_headers) {
+                continue;
+            }
+            let decision = cache_decision_for_entry(&meta, request_headers, now_unix);
+            let response = CachedResponse {
+                status: meta.status,
+                headers: meta.headers,
+                body: Arc::clone(&data.body),
+                stored_at_unix: meta.stored_at_unix,
+                freshness_lifetime_secs: meta.freshness_lifetime_secs,
+                method: meta.method,
+                uri: meta.uri,
+                vary_key: meta.vary_key,
+                date_unix: meta.date_unix,
+                age_secs: meta.age_secs,
+                no_vary_search: data
+                    .no_vary_search_header
+                    .as_deref()
+                    .and_then(NoVarySearch::parse),
+            };
+            self.promote_disk_entry(data);
+            return (decision, Some(response));
+        }
+
+        (CacheDecision::Miss, None)
+    }
+
+    /// Looks up a cache decision for a request (in-memory view, legacy [`CacheEntry`] API).
     ///
     /// Spec: RFC 9111 §4 — constructing responses from caches: freshness check
     /// uses `current_age` vs `freshness_lifetime`; `no-cache`/`max-age=0` force
@@ -976,53 +2195,74 @@ impl HttpCache {
         request_headers: &Headers,
         now_unix: u64,
     ) -> (CacheDecision, Option<&CacheEntry>) {
-        let key = (partition.clone(), method.to_owned(), uri.to_owned());
-        let Some(variants) = self.entries.get(&key) else {
-            return (CacheDecision::Miss, None);
-        };
-        let matches_request = |entry: &&CacheEntry| entry_matches_vary(entry, request_headers);
-        // RFC 9111 §4/§4.1: when multiple stored responses match, use the most
-        // recent one as determined by the Date header field.
-        let recency = |entry: &CacheEntry| {
-            header_text(&entry.headers, "date")
-                .and_then(parse_http_date)
-                .or(entry.date_unix)
-                .unwrap_or(entry.stored_at_unix)
-        };
-        let Some(entry) = variants
-            .iter()
-            .filter(matches_request)
-            .max_by_key(|entry| recency(entry))
+        let pk = CachePartitionKey::from_network(partition);
+        let Some((bucket_key, idx)) =
+            self.find_best_memory_match(&pk, method, uri, request_headers)
         else {
             return (CacheDecision::Miss, None);
         };
+        let Some(entry) = self.entries.get(&bucket_key).and_then(|v| v.get(idx)) else {
+            return (CacheDecision::Miss, None);
+        };
         (
-            cache_decision_for_entry(entry, request_headers, now_unix),
-            Some(entry),
+            cache_decision_for_entry(&entry.meta, request_headers, now_unix),
+            Some(entry.as_legacy_entry()),
         )
     }
 
     /// Invalidates entries for a URI after non-error unsafe methods.
     /// Spec: RFC 9111 §4.4 + SPEC §6 — invalidation is strictly partition-scoped:
-    /// a POST in one partition must never evict another partition's entries, or
-    /// cross-partition cache probing/destruction becomes possible.
+    /// a POST in one context must never evict another partition's entries.
     pub fn invalidate(&mut self, partition: &NetworkPartitionKey, uri: &str) {
-        self.entries
-            .retain(|(key_partition, _method, entry_uri), _| {
-                !(key_partition == partition && entry_uri == uri)
-            });
-        self.partials
-            .retain(|(key_partition, _method, entry_uri), _| {
-                !(key_partition == partition && entry_uri == uri)
-            });
+        let pk = CachePartitionKey::from_network(partition);
+        let mut disk_hashes = Vec::new();
+        self.entries.retain(|(p, _, entry_uri), variants| {
+            if p == &pk && entry_uri == uri {
+                for v in variants.iter() {
+                    self.current_bytes = self.current_bytes.saturating_sub(v.byte_size);
+                    if let Some(h) = &v.disk_key_hash {
+                        disk_hashes.push(h.clone());
+                    }
+                }
+                false
+            } else {
+                true
+            }
+        });
+        self.partials.retain(|(p, _, entry_uri), variants| {
+            if p == &pk && entry_uri == uri {
+                for v in variants.iter() {
+                    self.current_bytes = self.current_bytes.saturating_sub(v.byte_size);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        let base = uri_without_query_or_fragment(uri);
+        self.nvs_index.retain(|(p, _, b), list| {
+            if p == &pk && b == base {
+                list.retain(|u| u != uri);
+                !list.is_empty()
+            } else {
+                true
+            }
+        });
+        if let Some(disk) = self.disk.as_mut() {
+            for rec in disk.index_records() {
+                if rec.key.partition == pk && rec.key.uri == uri {
+                    disk_hashes.push(rec.key_hash);
+                }
+            }
+            for h in disk_hashes {
+                let _ = disk.remove(&h);
+            }
+            self.sync_disk_index();
+        }
     }
 
     /// Applies a 304 validation response to a stored complete entry whose
     /// secondary key and validator snapshot still match.
-    ///
-    /// Used by asynchronous background revalidation so a completion can never
-    /// overwrite an entry that was replaced or evicted while the refresh was
-    /// in flight.
     ///
     /// Spec: RFC 9111 §4.3.4 (freshening stored responses upon validation),
     /// §3.2 (updating stored header fields).
@@ -1038,36 +2278,25 @@ impl HttpCache {
         request_headers: &Headers,
         now_unix: u64,
     ) -> bool {
-        let key = (partition.clone(), method.to_owned(), uri.to_owned());
-        let Some(variants) = self.entries.get_mut(&key) else {
-            return false;
-        };
-        let Some(entry) = variants.iter_mut().find(|entry| {
-            entry.vary_key == *vary_key
-                && header_text(&entry.headers, "etag") == expected_etag
-                && header_text(&entry.headers, "last-modified") == expected_last_modified
-        }) else {
-            return false;
-        };
-        entry.apply_validation_response(response_headers, now_unix);
-        entry.vary_key = HttpCache::vary_key_for(&entry.headers, request_headers);
-        let updated = entry.clone();
-        self.store(partition, updated);
-        true
+        self.freshen_validated(
+            partition,
+            method,
+            uri,
+            vary_key,
+            expected_etag,
+            expected_last_modified,
+            response_headers,
+            request_headers,
+            now_unix,
+        )
+        .is_some()
     }
 
     /// Builds conditional revalidation headers from a stale entry.
     /// Spec: RFC 9110 §13.2 — If-None-Match / If-Modified-Since.
     #[must_use]
     pub fn revalidation_headers(entry: &CacheEntry) -> Vec<(String, String)> {
-        let mut out = Vec::new();
-        if let Some(etag) = header_text(&entry.headers, "etag") {
-            out.push(("if-none-match".to_owned(), etag.to_owned()));
-        }
-        if let Some(lm) = header_text(&entry.headers, "last-modified") {
-            out.push(("if-modified-since".to_owned(), lm.to_owned()));
-        }
-        out
+        extract_revalidation_headers(&entry.headers)
     }
 
     /// Age header value for a served-from-cache response. Spec: RFC 9111 §4.2.3.
@@ -1076,13 +2305,13 @@ impl HttpCache {
         entry.current_age(now_unix)
     }
 
-    /// Number of stored variant entries (complete and partial sets).
+    /// Number of stored in-memory variant entries (complete and partial sets).
     #[must_use]
     pub fn len(&self) -> usize {
         self.entries.values().map(Vec::len).sum::<usize>() + self.partial_count()
     }
 
-    /// Whether the cache is empty.
+    /// Whether the in-memory cache is empty.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty() && self.partials.is_empty()
@@ -1091,19 +2320,394 @@ impl HttpCache {
     /// Purges entries whose staleness exceeds a multiple of their freshness lifetime.
     pub fn purge_stale(&mut self, now_unix: u64, max_staleness: Duration) {
         let max = max_staleness.as_secs();
-        self.entries.retain(|_, variants| {
+        let mut removed_hashes = Vec::new();
+        let mut removed_nvs = Vec::new();
+        self.entries.retain(|(p, m, u), variants| {
             variants.retain(|entry| {
-                entry.current_age(now_unix) <= entry.freshness_lifetime_secs.saturating_add(max)
+                let keep = entry.meta.current_age(now_unix)
+                    <= entry.meta.freshness_lifetime_secs.saturating_add(max);
+                if !keep {
+                    self.current_bytes = self.current_bytes.saturating_sub(entry.byte_size);
+                    if let Some(h) = &entry.disk_key_hash {
+                        removed_hashes.push(h.clone());
+                    }
+                }
+                keep
             });
-            !variants.is_empty()
+            if variants.is_empty() {
+                removed_nvs.push((p.clone(), m.clone(), u.clone()));
+                false
+            } else {
+                true
+            }
         });
+        for (p, m, u) in removed_nvs {
+            self.prune_nvs_index_if_unused(&p, &m, &u);
+        }
         self.partials.retain(|_, variants| {
             variants.retain(|set| {
-                set.meta.current_age(now_unix)
-                    <= set.meta.freshness_lifetime_secs.saturating_add(max)
+                let keep = set.meta.current_age(now_unix)
+                    <= set.meta.freshness_lifetime_secs.saturating_add(max);
+                if !keep {
+                    self.current_bytes = self.current_bytes.saturating_sub(set.byte_size);
+                }
+                keep
             });
             !variants.is_empty()
         });
+        if let Some(disk) = self.disk.as_mut() {
+            for h in removed_hashes {
+                let _ = disk.remove(&h);
+            }
+            self.sync_disk_index();
+        }
+    }
+
+    fn bump_lru(&mut self) -> u64 {
+        let next = self.next_lru;
+        self.next_lru = self.next_lru.saturating_add(1);
+        next
+    }
+
+    fn find_best_memory_match(
+        &self,
+        pk: &CachePartitionKey,
+        method: &str,
+        uri: &str,
+        request_headers: &Headers,
+    ) -> Option<(CacheBucketKey, usize)> {
+        let exact_key = (pk.clone(), method.to_owned(), uri.to_owned());
+        let recency = |entry: &StoredEntry| {
+            header_text(&entry.meta.headers, "date")
+                .and_then(parse_http_date)
+                .or(entry.meta.date_unix)
+                .unwrap_or(entry.meta.stored_at_unix)
+        };
+
+        let mut best: Option<(u64, CacheBucketKey, usize)> = None;
+        if let Some(variants) = self.entries.get(&exact_key) {
+            for (idx, entry) in variants.iter().enumerate() {
+                if !entry_matches_vary(&entry.meta, request_headers) {
+                    continue;
+                }
+                let r = recency(entry);
+                if best.as_ref().is_none_or(|(br, _, _)| r >= *br) {
+                    best = Some((r, exact_key.clone(), idx));
+                }
+            }
+        }
+        if best.is_some() {
+            return best.map(|(_, k, i)| (k, i));
+        }
+
+        let base_key = (
+            pk.clone(),
+            method.to_owned(),
+            uri_without_query_or_fragment(uri).to_owned(),
+        );
+        let candidate_uris = self.nvs_index.get(&base_key)?;
+        for cand_uri in candidate_uris {
+            if cand_uri == uri {
+                continue;
+            }
+            let cand_key = (pk.clone(), method.to_owned(), cand_uri.clone());
+            let Some(variants) = self.entries.get(&cand_key) else {
+                continue;
+            };
+            for (idx, entry) in variants.iter().enumerate() {
+                let Some(nvs) = entry.no_vary_search.as_ref() else {
+                    continue;
+                };
+                if !nvs.matches_uris(&entry.meta.uri, uri)
+                    || !entry_matches_vary(&entry.meta, request_headers)
+                {
+                    continue;
+                }
+                let r = recency(entry);
+                if best.as_ref().is_none_or(|(br, _, _)| r >= *br) {
+                    best = Some((r, cand_key.clone(), idx));
+                }
+            }
+        }
+        best.map(|(_, k, i)| (k, i))
+    }
+
+    fn disk_candidates(
+        &self,
+        pk: &CachePartitionKey,
+        method: &str,
+        uri: &str,
+    ) -> Vec<DiskIndexRecord> {
+        let mut out = Vec::new();
+        let exact_key = (pk.clone(), method.to_owned(), uri.to_owned());
+        if let Some(list) = self.disk_exact_index.get(&exact_key) {
+            out.extend(list.iter().cloned());
+        }
+        let base_key = (
+            pk.clone(),
+            method.to_owned(),
+            uri_without_query_or_fragment(uri).to_owned(),
+        );
+        if let Some(list) = self.disk_nvs_index.get(&base_key) {
+            for rec in list {
+                if rec.key.uri == uri {
+                    continue;
+                }
+                if let Some(nvs) = rec
+                    .no_vary_search_header
+                    .as_deref()
+                    .and_then(NoVarySearch::parse)
+                    && nvs.matches_uris(&rec.key.uri, uri)
+                {
+                    out.push(rec.clone());
+                }
+            }
+        }
+        out.sort_by_key(|rec| std::cmp::Reverse(rec.date_unix.unwrap_or(rec.stored_at_unix)));
+        out
+    }
+
+    fn promote_disk_entry(&mut self, data: DiskEntryData) {
+        let byte_size = data.byte_size();
+        if self.max_bytes == 0 || byte_size > self.max_bytes {
+            return;
+        }
+        let pk = data.key.partition.clone();
+        let key = (pk.clone(), data.key.method.clone(), data.key.uri.clone());
+        let hash = disk_key_hash(&data.key);
+        let no_vary_search = data
+            .no_vary_search_header
+            .as_deref()
+            .and_then(NoVarySearch::parse);
+        let lru = self.bump_lru();
+        let has_nvs = no_vary_search.is_some();
+        let stored = StoredEntry {
+            meta: CacheEntry {
+                status: data.status,
+                headers: data.headers,
+                body: Vec::new(),
+                stored_at_unix: data.stored_at_unix,
+                freshness_lifetime_secs: data.freshness_lifetime_secs,
+                method: data.key.method,
+                uri: data.key.uri,
+                vary_key: data.key.vary_key,
+                date_unix: data.date_unix,
+                age_secs: data.age_secs,
+            },
+            body: data.body,
+            no_vary_search,
+            code_cache: data.code_cache,
+            lru_seq: lru,
+            byte_size,
+            disk_key_hash: Some(hash),
+            materialized: OnceLock::new(),
+        };
+        self.remove_matching_entry_variant(&key, &stored.meta.vary_key, false);
+        self.evict_memory_to_fit(byte_size);
+        self.current_bytes = self.current_bytes.saturating_add(byte_size);
+        self.entries.entry(key.clone()).or_default().push(stored);
+        if has_nvs {
+            self.add_nvs_index(&pk, &key.1, &key.2);
+        }
+    }
+
+    fn evict_memory_to_fit(&mut self, incoming_bytes: usize) {
+        while self.current_bytes.saturating_add(incoming_bytes) > self.max_bytes {
+            let oldest_entry = self
+                .entries
+                .iter()
+                .flat_map(|(k, variants)| {
+                    variants
+                        .iter()
+                        .enumerate()
+                        .map(move |(i, e)| (e.lru_seq, k.clone(), i))
+                })
+                .min_by_key(|(lru, _, _)| *lru);
+            if let Some((_, key, idx)) = oldest_entry
+                && let Some(variants) = self.entries.get_mut(&key)
+            {
+                let removed = variants.remove(idx);
+                self.current_bytes = self.current_bytes.saturating_sub(removed.byte_size);
+                if variants.is_empty() {
+                    self.entries.remove(&key);
+                    self.prune_nvs_index_if_unused(&key.0, &key.1, &key.2);
+                }
+                continue;
+            }
+            let oldest_partial = self
+                .partials
+                .iter()
+                .flat_map(|(k, variants)| {
+                    variants
+                        .iter()
+                        .enumerate()
+                        .map(move |(i, p)| (p.lru_seq, k.clone(), i))
+                })
+                .min_by_key(|(lru, _, _)| *lru);
+            let Some((_, key, idx)) = oldest_partial else {
+                break;
+            };
+            if let Some(variants) = self.partials.get_mut(&key) {
+                let removed = variants.remove(idx);
+                self.current_bytes = self.current_bytes.saturating_sub(removed.byte_size);
+                if variants.is_empty() {
+                    self.partials.remove(&key);
+                }
+            }
+        }
+    }
+
+    fn remove_matching_entry_variant(
+        &mut self,
+        key: &CacheBucketKey,
+        vary_key: &[(String, String)],
+        remove_from_disk: bool,
+    ) {
+        let mut removed_hashes = Vec::new();
+        let mut became_empty = false;
+        if let Some(variants) = self.entries.get_mut(key) {
+            variants.retain(|e| {
+                if e.meta.vary_key == *vary_key {
+                    self.current_bytes = self.current_bytes.saturating_sub(e.byte_size);
+                    if remove_from_disk && let Some(h) = &e.disk_key_hash {
+                        removed_hashes.push(h.clone());
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+            became_empty = variants.is_empty();
+        }
+        if became_empty {
+            self.entries.remove(key);
+            self.prune_nvs_index_if_unused(&key.0, &key.1, &key.2);
+        }
+        if remove_from_disk && let Some(disk) = self.disk.as_mut() {
+            for h in removed_hashes {
+                let _ = disk.remove(&h);
+            }
+        }
+    }
+
+    fn remove_matching_partial_variant(
+        &mut self,
+        key: &CacheBucketKey,
+        vary_key: &[(String, String)],
+    ) {
+        let mut became_empty = false;
+        if let Some(variants) = self.partials.get_mut(key) {
+            variants.retain(|set| {
+                if set.meta.vary_key == *vary_key {
+                    self.current_bytes = self.current_bytes.saturating_sub(set.byte_size);
+                    false
+                } else {
+                    true
+                }
+            });
+            became_empty = variants.is_empty();
+        }
+        if became_empty {
+            self.partials.remove(key);
+        }
+    }
+
+    fn remove_buckets_matching<F>(&mut self, mut predicate: F)
+    where
+        F: FnMut(&CacheBucketKey) -> bool,
+    {
+        self.entries.retain(|k, variants| {
+            if predicate(k) {
+                for v in variants.iter() {
+                    self.current_bytes = self.current_bytes.saturating_sub(v.byte_size);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        self.partials.retain(|k, variants| {
+            if predicate(k) {
+                for v in variants.iter() {
+                    self.current_bytes = self.current_bytes.saturating_sub(v.byte_size);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        self.nvs_index.retain(|(p, m, base), list| {
+            list.retain(|uri| !predicate(&(p.clone(), m.clone(), uri.clone())));
+            let _ = base;
+            !list.is_empty()
+        });
+    }
+
+    fn add_nvs_index(&mut self, pk: &CachePartitionKey, method: &str, uri: &str) {
+        let base_key = (
+            pk.clone(),
+            method.to_owned(),
+            uri_without_query_or_fragment(uri).to_owned(),
+        );
+        let list = self.nvs_index.entry(base_key).or_default();
+        if !list.iter().any(|u| u == uri) {
+            list.push(uri.to_owned());
+        }
+    }
+
+    fn prune_nvs_index_if_unused(&mut self, pk: &CachePartitionKey, method: &str, uri: &str) {
+        let exact_key = (pk.clone(), method.to_owned(), uri.to_owned());
+        let still_has_nvs = self
+            .entries
+            .get(&exact_key)
+            .is_some_and(|list| list.iter().any(|e| e.no_vary_search.is_some()));
+        if still_has_nvs {
+            return;
+        }
+        let base_key = (
+            pk.clone(),
+            method.to_owned(),
+            uri_without_query_or_fragment(uri).to_owned(),
+        );
+        if let Some(list) = self.nvs_index.get_mut(&base_key) {
+            list.retain(|u| u != uri);
+            if list.is_empty() {
+                self.nvs_index.remove(&base_key);
+            }
+        }
+    }
+
+    fn index_disk_record(&mut self, rec: DiskIndexRecord) {
+        let exact_key = (
+            rec.key.partition.clone(),
+            rec.key.method.clone(),
+            rec.key.uri.clone(),
+        );
+        self.disk_exact_index
+            .entry(exact_key)
+            .or_default()
+            .push(rec.clone());
+        if rec.no_vary_search_header.is_some() {
+            let base_key = (
+                rec.key.partition.clone(),
+                rec.key.method.clone(),
+                rec.base_uri.clone(),
+            );
+            self.disk_nvs_index.entry(base_key).or_default().push(rec);
+        }
+    }
+
+    fn sync_disk_index(&mut self) {
+        self.disk_exact_index.clear();
+        self.disk_nvs_index.clear();
+        let records = self
+            .disk
+            .as_ref()
+            .map(DiskCache::index_records)
+            .unwrap_or_default();
+        for rec in records {
+            self.index_disk_record(rec);
+        }
     }
 }
 
@@ -2556,6 +4160,555 @@ mod tests {
         assert_eq!(view.segments.len(), 1);
         assert_eq!(view.segments[0].0, ByteRange::new(0, 7).ok_or("range")?);
         assert_eq!(&view.segments[0].1, b"HelloWor");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod net08_tests {
+    use super::*;
+    use crate::security::{ClearSiteData, HstsStore, is_potentially_trustworthy_host};
+    use ae_base::{SiteKey, StoragePartitionId};
+    use ae_url::{Host, Origin};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    type TestResult<T> = Result<T, Box<dyn std::error::Error>>;
+
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> io::Result<Self> {
+            let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("ae-net08-{label}-{}-{seq}", std::process::id()));
+            std::fs::create_dir_all(&path)?;
+            Ok(Self(path))
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn key(id: u64, top: &str, frame: &str, origin_host: &str) -> TestResult<NetworkPartitionKey> {
+        Ok(NetworkPartitionKey::new(
+            StoragePartitionId::new(id),
+            SiteKey::new("https", top)?,
+            SiteKey::new("https", frame)?,
+            Origin::new_tuple("https", Host::parse(origin_host, false)?, None),
+        ))
+    }
+
+    fn response(
+        uri: &str,
+        body: &[u8],
+        headers: &[(&str, &str)],
+        stored_at: u64,
+        lifetime: u64,
+    ) -> TestResult<CachedResponse> {
+        let mut h = Headers::new();
+        for (k, v) in headers {
+            h.append_str(k, v).map_err(|e| format!("{e:?}"))?;
+        }
+        let no_vary_search = NoVarySearch::from_headers(&h);
+        Ok(CachedResponse {
+            status: 200,
+            headers: h,
+            body: Arc::from(body),
+            stored_at_unix: stored_at,
+            freshness_lifetime_secs: lifetime,
+            method: "GET".to_owned(),
+            uri: uri.to_owned(),
+            vary_key: Vec::new(),
+            date_unix: Some(stored_at),
+            age_secs: 0,
+            no_vary_search,
+        })
+    }
+
+    #[test]
+    fn double_key_shares_same_site_and_isolates_cross_site_and_partition() -> TestResult<()> {
+        let mut cache = HttpCache::default();
+        let a = key(1, "example.com", "example.com", "example.com")?;
+        let same_site_subdomain = key(1, "example.com", "example.com", "cdn.example.com")?;
+        let cross_frame = key(1, "example.com", "other.test", "other.test")?;
+        let cross_top = key(1, "other.test", "example.com", "example.com")?;
+        let cross_profile = key(2, "example.com", "example.com", "example.com")?;
+
+        let uri = "https://example.com/shared.js";
+        cache.store_arc(
+            &a,
+            response(uri, b"js", &[("cache-control", "max-age=60")], 1000, 60)?,
+        );
+
+        let req = Headers::new();
+        let (dec, hit) = cache.lookup_arc(&same_site_subdomain, "GET", uri, &req, 1001);
+        assert_eq!(dec, CacheDecision::Fresh);
+        assert_eq!(
+            hit.as_ref().map(|r| r.body.as_ref()),
+            Some(b"js".as_slice())
+        );
+        for isolated in [cross_frame, cross_top, cross_profile] {
+            assert_eq!(
+                cache.lookup_arc(&isolated, "GET", uri, &req, 1001).0,
+                CacheDecision::Miss
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn arc_bodies_share_allocation_on_lookup_and_304() -> TestResult<()> {
+        let mut cache = HttpCache::default();
+        let p = key(1, "example.com", "example.com", "example.com")?;
+        let uri = "https://example.com/app.js";
+        let orig = response(
+            uri,
+            b"console.log('hi')",
+            &[("cache-control", "max-age=0"), ("etag", "\"v1\"")],
+            1000,
+            0,
+        )?;
+        let orig_ptr = Arc::clone(&orig.body);
+        cache.store_arc(&p, orig);
+
+        let req = Headers::new();
+        let (dec, hit1) = cache.lookup_arc(&p, "GET", uri, &req, 1001);
+        assert_eq!(dec, CacheDecision::Revalidate);
+        let hit1 = hit1.ok_or("missing stored entry")?;
+        assert!(Arc::ptr_eq(&orig_ptr, &hit1.body));
+
+        let mut reval = Headers::new();
+        reval
+            .append_str("cache-control", "max-age=300")
+            .map_err(|e| format!("{e:?}"))?;
+        reval
+            .append_str("etag", "\"v1\"")
+            .map_err(|e| format!("{e:?}"))?;
+        let updated = cache
+            .freshen_validated(
+                &p,
+                "GET",
+                uri,
+                &[],
+                Some("\"v1\""),
+                None,
+                &reval,
+                &req,
+                1002,
+            )
+            .ok_or("freshen failed")?;
+        assert!(Arc::ptr_eq(&orig_ptr, &updated.body));
+        let (dec2, hit2) = cache.lookup_arc(&p, "GET", uri, &req, 1003);
+        assert_eq!(dec2, CacheDecision::Fresh);
+        assert!(Arc::ptr_eq(&orig_ptr, &hit2.ok_or("missing fresh")?.body));
+        Ok(())
+    }
+
+    #[test]
+    fn memory_byte_budget_evicts_lru_and_rejects_oversized() -> TestResult<()> {
+        let p = key(1, "example.com", "example.com", "example.com")?;
+        let req = Headers::new();
+        let sample = response("https://example.com/a", &[b'a'; 100], &[], 1000, 60)?;
+        let one_size = estimate_entry_bytes(&sample.method, &sample.uri, &sample.headers, 100, &[]);
+        let mut cache = HttpCache::with_max_bytes(one_size * 2 + 10);
+
+        cache.store_arc(&p, sample);
+        cache.store_arc(
+            &p,
+            response("https://example.com/b", &[b'b'; 100], &[], 1000, 60)?,
+        );
+        // Touch /a so /b becomes the LRU victim.
+        assert_eq!(
+            cache
+                .lookup_arc(&p, "GET", "https://example.com/a", &req, 1001)
+                .0,
+            CacheDecision::Fresh
+        );
+        cache.store_arc(
+            &p,
+            response("https://example.com/c", &[b'c'; 100], &[], 1000, 60)?,
+        );
+        assert!(cache.current_bytes() <= cache.max_bytes());
+        assert_eq!(
+            cache
+                .lookup_arc(&p, "GET", "https://example.com/a", &req, 1001)
+                .0,
+            CacheDecision::Fresh
+        );
+        assert_eq!(
+            cache
+                .lookup_arc(&p, "GET", "https://example.com/b", &req, 1001)
+                .0,
+            CacheDecision::Miss
+        );
+        assert_eq!(
+            cache
+                .lookup_arc(&p, "GET", "https://example.com/c", &req, 1001)
+                .0,
+            CacheDecision::Fresh
+        );
+
+        // Oversized entry is dropped without evicting existing entries.
+        let huge = vec![b'x'; one_size * 4];
+        cache.store_arc(
+            &p,
+            response("https://example.com/huge", &huge, &[], 1000, 60)?,
+        );
+        assert_eq!(
+            cache
+                .lookup_arc(&p, "GET", "https://example.com/huge", &req, 1001)
+                .0,
+            CacheDecision::Miss
+        );
+        assert_eq!(
+            cache
+                .lookup_arc(&p, "GET", "https://example.com/a", &req, 1001)
+                .0,
+            CacheDecision::Fresh
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn no_vary_search_matching_and_disk_reload() -> TestResult<()> {
+        let dir = TempDir::new("nvs")?;
+        let p = key(1, "example.com", "example.com", "example.com")?;
+        let req = Headers::new();
+
+        assert!(NoVarySearch::parse("except=(\"id\")").is_none());
+        assert!(NoVarySearch::parse("params=123").is_none());
+        let order = NoVarySearch::parse("key-order").ok_or("parse key-order")?;
+        assert!(order.matches_uris(
+            "https://example.com/s?b=2&a=1#frag",
+            "https://example.com/s?a=1&b=2"
+        ));
+        let except = NoVarySearch::parse("params, except=(\"id\")").ok_or("parse except")?;
+        assert!(except.matches_uris(
+            "https://example.com/s?id=42&utm_source=x",
+            "https://example.com/s?id=42&fbclid=y"
+        ));
+        assert!(!except.matches_uris(
+            "https://example.com/s?id=42&utm_source=x",
+            "https://example.com/s?id=99&utm_source=x"
+        ));
+        let ignore = NoVarySearch::parse("params=(\"utm_source\")").ok_or("parse ignore")?;
+        assert!(ignore.matches_uris(
+            "https://example.com/s?id=1&%75tm_source=a",
+            "https://example.com/s?id=1"
+        ));
+
+        {
+            let mut cache = HttpCache::with_disk(dir.path().to_path_buf(), 4096, 65_536)?;
+            cache.store_arc(
+                &p,
+                response(
+                    "https://example.com/page?id=7&utm_source=mail",
+                    b"nvs-body",
+                    &[
+                        ("cache-control", "max-age=3600"),
+                        ("no-vary-search", "key-order, params=(\"utm_source\")"),
+                    ],
+                    1000,
+                    3600,
+                )?,
+            );
+            assert_eq!(
+                cache
+                    .lookup_arc(
+                        &p,
+                        "GET",
+                        "https://example.com/page?utm_source=ads&id=7",
+                        &req,
+                        1005
+                    )
+                    .0,
+                CacheDecision::Fresh
+            );
+        }
+
+        let mut reloaded = HttpCache::with_disk(dir.path().to_path_buf(), 4096, 65_536)?;
+        let (dec, hit) = reloaded.lookup_arc(
+            &p,
+            "GET",
+            "https://example.com/page?id=7&utm_source=new",
+            &req,
+            1010,
+        );
+        assert_eq!(dec, CacheDecision::Fresh);
+        assert_eq!(
+            hit.as_ref().map(|r| r.body.as_ref()),
+            Some(b"nvs-body".as_slice())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn code_cache_persists_survives_304_and_invalidates_on_replace_and_clear() -> TestResult<()> {
+        let dir = TempDir::new("code-cache")?;
+        let p = key(1, "example.com", "example.com", "example.com")?;
+        let uri = "https://example.com/bundle.js";
+        let req = Headers::new();
+
+        {
+            let mut cache = HttpCache::with_disk(dir.path().to_path_buf(), 65_536, 65_536)?;
+            cache.store_arc(
+                &p,
+                response(
+                    uri,
+                    b"export const x = 1;",
+                    &[("cache-control", "max-age=0"), ("etag", "\"c1\"")],
+                    1000,
+                    0,
+                )?,
+            );
+            assert!(cache.store_code_cache(
+                &p,
+                "GET",
+                uri,
+                CodeCacheKind::JsBytecode,
+                42,
+                Arc::from(&b"bytecode-v42"[..]),
+            ));
+            assert_eq!(
+                cache
+                    .lookup_code_cache(&p, "GET", uri, CodeCacheKind::JsBytecode, 42)
+                    .as_deref(),
+                Some(b"bytecode-v42".as_slice())
+            );
+            assert!(
+                cache
+                    .lookup_code_cache(&p, "GET", uri, CodeCacheKind::JsBytecode, 99)
+                    .is_none(),
+                "mismatched tag must not serve stale bytecode"
+            );
+        }
+
+        // Reopen: bytecode survives restart and 304 revalidation.
+        let mut reloaded = HttpCache::with_disk(dir.path().to_path_buf(), 65_536, 65_536)?;
+        assert_eq!(
+            reloaded
+                .lookup_code_cache(&p, "GET", uri, CodeCacheKind::JsBytecode, 42)
+                .as_deref(),
+            Some(b"bytecode-v42".as_slice())
+        );
+        let mut reval = Headers::new();
+        reval
+            .append_str("cache-control", "max-age=300")
+            .map_err(|e| format!("{e:?}"))?;
+        reval
+            .append_str("etag", "\"c1\"")
+            .map_err(|e| format!("{e:?}"))?;
+        assert!(
+            reloaded
+                .freshen_validated(
+                    &p,
+                    "GET",
+                    uri,
+                    &[],
+                    Some("\"c1\""),
+                    None,
+                    &reval,
+                    &req,
+                    1005
+                )
+                .is_some()
+        );
+        assert_eq!(
+            reloaded
+                .lookup_code_cache(&p, "GET", uri, CodeCacheKind::JsBytecode, 42)
+                .as_deref(),
+            Some(b"bytecode-v42".as_slice())
+        );
+
+        // Replacing HTTP response drops side entry.
+        reloaded.store_arc(
+            &p,
+            response(
+                uri,
+                b"export const x = 2;",
+                &[("cache-control", "max-age=300")],
+                1010,
+                300,
+            )?,
+        );
+        assert!(
+            reloaded
+                .lookup_code_cache(&p, "GET", uri, CodeCacheKind::JsBytecode, 42)
+                .is_none()
+        );
+
+        // Clear-Site-Data origin clear drops both HTTP entry and side entry.
+        assert!(reloaded.store_code_cache(
+            &p,
+            "GET",
+            uri,
+            CodeCacheKind::WasmModule,
+            7,
+            Arc::from(&b"wasm-bin"[..]),
+        ));
+        reloaded.clear_origin(StoragePartitionId::new(1), "https", "example.com", None);
+        assert_eq!(
+            reloaded.lookup_arc(&p, "GET", uri, &req, 1015).0,
+            CacheDecision::Miss
+        );
+        assert!(
+            reloaded
+                .lookup_code_cache(&p, "GET", uri, CodeCacheKind::WasmModule, 7)
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn disk_cache_discards_corrupt_entry_and_rebuilds_index() -> TestResult<()> {
+        let dir = TempDir::new("corrupt")?;
+        let p = key(1, "example.com", "example.com", "example.com")?;
+        let req = Headers::new();
+        {
+            let mut cache = HttpCache::with_disk(dir.path().to_path_buf(), 65_536, 65_536)?;
+            cache.store_arc(
+                &p,
+                response("https://example.com/good", b"good-data", &[], 1000, 3600)?,
+            );
+            cache.store_arc(
+                &p,
+                response("https://example.com/bad", b"bad-data", &[], 1000, 3600)?,
+            );
+        }
+
+        let bad_hash = disk_key_hash(&DiskCacheKey {
+            partition: CachePartitionKey::from_network(&p),
+            method: "GET".to_owned(),
+            uri: "https://example.com/bad".to_owned(),
+            vary_key: Vec::new(),
+        });
+        let bad_path = dir.path().join("entries").join(format!("{bad_hash}.entry"));
+        let mut raw = std::fs::read(&bad_path)?;
+        if let Some(last) = raw.last_mut() {
+            *last ^= 0xFF;
+        }
+        std::fs::write(&bad_path, raw)?;
+        // Also corrupt index.bin to force full checksum-verified rebuild.
+        std::fs::write(dir.path().join("index.bin"), b"garbage")?;
+
+        let mut reloaded = HttpCache::with_disk(dir.path().to_path_buf(), 65_536, 65_536)?;
+        assert!(!bad_path.exists(), "corrupt entry file must be deleted");
+        assert_eq!(
+            reloaded
+                .lookup_arc(&p, "GET", "https://example.com/bad", &req, 1001)
+                .0,
+            CacheDecision::Miss
+        );
+        let (dec, hit) = reloaded.lookup_arc(&p, "GET", "https://example.com/good", &req, 1001);
+        assert_eq!(dec, CacheDecision::Fresh);
+        assert_eq!(
+            hit.as_ref().map(|r| r.body.as_ref()),
+            Some(b"good-data".as_slice())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn hsts_persistence_and_clear_site_data_parsing() -> TestResult<()> {
+        let dir = TempDir::new("hsts")?;
+        let path = dir.path().join("hsts.bin");
+        let mut store = HstsStore::default();
+        store
+            .process_header("Example.COM", "max-age=600; includeSubDomains", 1000)
+            .map_err(|e| format!("{e}"))?;
+        store
+            .process_header("short.example", "max-age=10", 1000)
+            .map_err(|e| format!("{e}"))?;
+        store.save_to_path(&path, 1000)?;
+
+        // Reload at t=1050: short.example expired and pruned, Example.COM active.
+        let reloaded = HstsStore::load_from_path(&path, 1050)?;
+        assert!(reloaded.is_hsts_host("sub.example.com", 1050));
+        assert!(!reloaded.is_hsts_host("short.example", 1050));
+
+        // Corrupt file fails verification instead of panicking.
+        std::fs::write(&path, b"corrupt-hsts")?;
+        assert!(HstsStore::load_from_path(&path, 1050).is_err());
+
+        // Clear-Site-Data parsing and trustworthy-host check.
+        let mut h = Headers::new();
+        h.append_str(
+            "clear-site-data",
+            "\"cache\", cookies, \"Cache\", \"unknown\"",
+        )
+        .map_err(|e| format!("{e:?}"))?;
+        let parsed = ClearSiteData::parse(&h);
+        assert!(parsed.cache && !parsed.cookies && !parsed.storage && !parsed.execution_contexts);
+        let mut star = Headers::new();
+        star.append_str("clear-site-data", "\"*\"")
+            .map_err(|e| format!("{e:?}"))?;
+        let star = ClearSiteData::parse(&star);
+        assert!(star.cache && star.cookies && star.storage && star.execution_contexts);
+        assert!(is_potentially_trustworthy_host(true, "example.com"));
+        assert!(is_potentially_trustworthy_host(false, "127.0.0.1"));
+        assert!(!is_potentially_trustworthy_host(false, "example.com"));
+        Ok(())
+    }
+
+    #[test]
+    fn freshen_validated_on_disk_only_entry_does_not_stack_overflow() -> TestResult<()> {
+        let dir = TempDir::new("disk-only-304")?;
+        let p = key(1, "example.com", "example.com", "example.com")?;
+        let uri = "https://example.com/big.js";
+        let req = Headers::new();
+
+        // max_memory_bytes = 0 forces every entry to live on disk only (never promoted to RAM).
+        let mut cache = HttpCache::with_disk(dir.path().to_path_buf(), 0, 65_536)?;
+        cache.store_arc(
+            &p,
+            response(
+                uri,
+                b"disk-only-body",
+                &[("cache-control", "max-age=0"), ("etag", "\"d1\"")],
+                1000,
+                0,
+            )?,
+        );
+        assert!(cache.is_empty());
+
+        let mut reval = Headers::new();
+        reval
+            .append_str("cache-control", "max-age=600")
+            .map_err(|e| format!("{e:?}"))?;
+        reval
+            .append_str("etag", "\"d1\"")
+            .map_err(|e| format!("{e:?}"))?;
+        let updated = cache
+            .freshen_validated(
+                &p,
+                "GET",
+                uri,
+                &[],
+                Some("\"d1\""),
+                None,
+                &reval,
+                &req,
+                1005,
+            )
+            .ok_or("expected disk-only 304 freshen to succeed")?;
+        assert_eq!(updated.body.as_ref(), b"disk-only-body");
+        assert_eq!(updated.freshness_lifetime_secs, 600);
+
+        let (dec, hit) = cache.lookup_arc(&p, "GET", uri, &req, 1010);
+        assert_eq!(dec, CacheDecision::Fresh);
+        assert_eq!(
+            hit.as_ref().map(|r| r.body.as_ref()),
+            Some(b"disk-only-body".as_slice())
+        );
         Ok(())
     }
 }

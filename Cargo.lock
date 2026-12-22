@@ -76,6 +76,7 @@ dependencies = [
  "ae-gc",
  "ae-jit",
  "ae-js-vm",
+ "ae-net",
 ]
 
 [[package]]
@@ -99,9 +100,12 @@ dependencies = [
  "ae-base",
  "ae-devtools",
  "ae-dom",
+ "ae-ipc-schema",
  "ae-js-vm",
+ "ae-kernel",
  "ae-runtime",
  "ae-sandbox",
+ "ae-storage",
  "ae-url",
 ]
 
@@ -244,10 +248,13 @@ name = "ae-kernel"
 version = "0.1.0"
 dependencies = [
  "ae-base",
+ "ae-codec",
  "ae-ipc",
  "ae-ipc-schema",
  "ae-net",
+ "ae-pdf",
  "ae-sandbox",
+ "ae-storage",
  "ae-url",
 ]
 
@@ -432,6 +439,7 @@ version = "0.1.0"
 dependencies = [
  "ae-base",
  "ae-codec",
+ "ae-devtools",
  "ae-dom",
  "ae-embed",
  "ae-net",
@@ -488,6 +496,7 @@ dependencies = [
  "ae-js-vm",
  "ae-kernel",
  "ae-layout",
+ "ae-net",
  "ae-paint",
  "ae-raster",
  "ae-runtime",
@@ -496,6 +505,8 @@ dependencies = [
  "ae-url",
  "ae-wasm",
  "ae-webidl",
+ "rustls",
+ "rustls-pki-types",
 ]
 
 [[package]]

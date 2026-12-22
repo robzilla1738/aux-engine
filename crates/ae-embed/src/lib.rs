@@ -18,6 +18,7 @@ pub mod host;
 mod json;
 pub mod navigation;
 pub mod sdk;
+mod storage_client;
 
 use std::cell::Ref;
 use std::collections::BTreeMap;
@@ -90,6 +91,34 @@ fn is_eval_deadline_error(err: &EmbedError) -> bool {
     matches!(err, EmbedError::Session(session_err) if session_err.to_string().contains("evaluation wall-clock deadline exceeded"))
 }
 
+fn js_utf16_literal(units: Option<&[u16]>) -> String {
+    let Some(units) = units else {
+        return "null".to_owned();
+    };
+    let mut out = String::with_capacity(units.len() + 2);
+    out.push('"');
+    for &unit in units {
+        match unit {
+            0x22 => out.push_str("\\\""),
+            0x5c => out.push_str("\\\\"),
+            0x0a => out.push_str("\\n"),
+            0x0d => out.push_str("\\r"),
+            0x09 => out.push_str("\\t"),
+            0x20..=0x7e => {
+                if let Ok(byte) = u8::try_from(unit) {
+                    out.push(char::from(byte));
+                }
+            }
+            other => {
+                use std::fmt::Write;
+                let _ = write!(out, "\\u{other:04x}");
+            }
+        }
+    }
+    out.push('"');
+    out
+}
+
 /// One embedder session. JavaScript state and the document survive across
 /// [`Embed::eval_js`].
 #[derive(Debug)]
@@ -100,10 +129,20 @@ pub struct Embed {
     document: Option<DocumentRef>,
     dom_host: Option<RuntimeDomHost>,
     url_base: Option<String>,
+    storage_runtime: ae_runtime::WebStorageRuntime,
+    storage_context: Option<ae_runtime::StorageContext>,
     prepared_scripts: std::collections::HashSet<NodeSlot>,
     loaded_links: std::collections::HashSet<NodeSlot>,
     module_index: usize,
     script_loader: ScriptLoaderSlot,
+}
+
+impl Drop for Embed {
+    fn drop(&mut self) {
+        if let Some(context) = self.storage_context.take() {
+            let _ = self.storage_runtime.close_context(&context);
+        }
+    }
 }
 
 /// A snapshot, session, protocol, or evaluation failure.
@@ -183,6 +222,12 @@ impl Embed {
             document: Some(document),
             dom_host: Some(host),
             url_base: None,
+            storage_runtime: ae_runtime::WebStorageRuntime::in_memory(
+                ae_base::StoragePartitionId::new(0),
+                ae_runtime::DEFAULT_STORAGE_QUOTA,
+                ae_runtime::WEB_STORAGE_BOTTLE_QUOTA,
+            ),
+            storage_context: None,
             prepared_scripts: std::collections::HashSet::new(),
             loaded_links: std::collections::HashSet::new(),
             module_index: 0,
@@ -329,6 +374,69 @@ impl Embed {
         Ok(value)
     }
 
+    /// Replaces the shared [`ae_runtime::WebStorageRuntime`] backing this
+    /// session's `localStorage` and `sessionStorage`, closing any previous
+    /// browsing context on the old runtime.
+    pub fn set_storage_runtime(&mut self, runtime: ae_runtime::WebStorageRuntime) {
+        if let Some(context) = self.storage_context.take() {
+            let _ = self.storage_runtime.close_context(&context);
+        }
+        self.storage_runtime = runtime;
+    }
+
+    /// Returns the active Web Storage context for this session, if a URL base
+    /// has been installed.
+    #[must_use]
+    pub const fn storage_context(&self) -> Option<&ae_runtime::StorageContext> {
+        self.storage_context.as_ref()
+    }
+
+    /// Drains queued cross-tab `storage` events for this session's active
+    /// browsing context (WHATWG HTML §12.2.1).
+    #[must_use]
+    pub fn take_storage_events(&self) -> Vec<ae_runtime::WebStorageEvent> {
+        self.storage_context
+            .as_ref()
+            .and_then(|ctx| ctx.take_storage_events().ok())
+            .unwrap_or_default()
+    }
+
+    /// Drains queued `storage` events and dispatches them as DOM
+    /// `StorageEvent` objects on `window`. Returns the number dispatched.
+    ///
+    /// Spec: WHATWG HTML §12.2.1 & §12.2.4.
+    ///
+    /// # Errors
+    /// Returns [`EmbedError`] if the realm rejects event dispatch.
+    pub fn pump_storage_events(&mut self) -> Result<usize, EmbedError> {
+        let events = self.take_storage_events();
+        let count = events.len();
+        for event in events {
+            let area_expr = match event
+                .storage_area
+                .as_ref()
+                .map(ae_runtime::WebStorage::kind)
+            {
+                Some(ae_runtime::WebStorageKind::Local) => "window.localStorage",
+                Some(ae_runtime::WebStorageKind::Session) => "window.sessionStorage",
+                None => "null",
+            };
+            let url_units: Vec<u16> = event.url.encode_utf16().collect();
+            let script = format!(
+                "window.dispatchEvent(new StorageEvent(\"storage\", {{\
+                    key: {key}, oldValue: {old}, newValue: {new}, url: {url}, storageArea: {area}\
+                }}))",
+                key = js_utf16_literal(event.key.as_deref()),
+                old = js_utf16_literal(event.old_value.as_deref()),
+                new = js_utf16_literal(event.new_value.as_deref()),
+                url = js_utf16_literal(Some(&url_units)),
+                area = area_expr,
+            );
+            let _ = self.eval_js(&script)?;
+        }
+        Ok(count)
+    }
+
     /// Sets the document base URL used by `window.location`, `document.URL`,
     /// `document.domain`, import maps, and module specifier resolution.
     ///
@@ -341,19 +449,30 @@ impl Embed {
             .set_url_base(base)
             .map_err(EmbedError::Session)?;
         self.url_base = Some(base.to_owned());
-        // Install origin-scoped ephemeral Web Storage for HTTP(S) or `about:blank`
-        // documents so SPA hydration using `localStorage`/`sessionStorage` works
-        // identically to headless renders (WHATWG HTML §12.2).
-        let storage_runtime =
-            ae_runtime::WebStorageRuntime::new(ae_base::StoragePartitionId::new(0));
+        // Install partitioned Web Storage for HTTP(S) or `about:blank`
+        // documents using the session's shared storage runtime, reusing the
+        // tab's traversable so same-origin `sessionStorage` survives
+        // navigation (WHATWG HTML §12.2).
+        let previous_traversable = self.storage_context.take().and_then(|old| {
+            let traversable = old.traversable().ok();
+            let _ = self.storage_runtime.close_context(&old);
+            traversable
+        });
         let storage_url = ae_url::Url::parse(base)
             .ok()
             .filter(|u| matches!(u.scheme(), "http" | "https"))
             .map_or("about:blank", |_| base);
-        if let Ok(context) = storage_runtime.create_top_level_context(storage_url) {
+        let created = match previous_traversable {
+            Some(traversable) => self
+                .storage_runtime
+                .create_context_in_traversable(storage_url, traversable),
+            None => self.storage_runtime.create_top_level_context(storage_url),
+        };
+        if let Ok(context) = created {
             let _ = self
                 .session
                 .install_web_storage(ae_runtime::web_storage_host(&context));
+            self.storage_context = Some(context);
         }
         Ok(())
     }
@@ -745,6 +864,12 @@ impl Embed {
             },
             Err(err) => return Err(err),
         };
+        if self.pump_storage_events()? > 0 {
+            report.ran_callbacks = true;
+            if self.session.dom_mutation_epoch() != before_epoch {
+                report.dom_or_style_mutated = true;
+            }
+        }
         let fired_lifecycle = self.dispatch_document_animation_and_transition_events()?;
         if fired_lifecycle {
             report.ran_callbacks = true;

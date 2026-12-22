@@ -13,7 +13,7 @@ use ae_paint::{
     FontFaceId, PaintError, TextProvider,
 };
 use ae_raster::{
-    CpuRasterizer, FaceId, GlyphAtlas, GlyphKey, GlyphMask, OutlineSource, Path, RasterError,
+    FaceId, FastCpuRasterizer, GlyphAtlas, GlyphKey, GlyphMask, OutlineSource, Path, RasterError,
 };
 use ae_style::{ComputedStyle, PropertyValue};
 use ae_text::{Face, FontQuery, FontSet, OutlineCommand};
@@ -245,13 +245,20 @@ pub(crate) fn rasterize_document_image_with_glyph_cache(
             scroll_y,
         );
     }
-    let svg = ae_runtime::dom::svg::layout_viewports(
+    let mut svg_unsupported_layout = 0usize;
+    let svg = match ae_runtime::dom::svg::layout_viewports(
         document,
         &cascade.styles,
         &laid.fragment_tree,
         &fonts,
-    )
-    .map_err(RenderError::Layout)?;
+    ) {
+        Ok(svg) => svg,
+        Err(ae_runtime::dom::layout_tree::LayoutTreeError::Unsupported { .. }) => {
+            svg_unsupported_layout = 1;
+            ae_runtime::dom::svg::SvgContent::default()
+        }
+        Err(err) => return Err(RenderError::Layout(err)),
+    };
     image_store.paint.svg = svg.fills;
     image_store.paint.frames =
         rasterize_nested_frames(&laid.fragment_tree.root, &cascade.styles, base, frames)?;
@@ -320,7 +327,7 @@ pub(crate) fn rasterize_document_image_with_glyph_cache(
 
     let image = {
         let _raster_span = phase_trace::span(Phase::Raster);
-        CpuRasterizer::new()
+        FastCpuRasterizer::new()
             .rasterize(&scene)
             .map_err(RenderError::Raster)?
     };
@@ -339,6 +346,9 @@ pub(crate) fn rasterize_document_image_with_glyph_cache(
         text_fragments_without_style: keying.text_without_style,
         missing_element_styles: keying.missing_element_styles,
         dropped_out_of_flow: laid.dropped_out_of_flow,
+        unsupported_layout_values: laid
+            .unsupported_values
+            .saturating_add(svg_unsupported_layout),
         unsupported_svg_elements: svg.unsupported + builder.diagnostics().unsupported_svg_surfaces,
         display_items: display_list.items.len(),
         glyph_runs: builder.text_diagnostics().glyph_runs,
@@ -1023,21 +1033,24 @@ fn selected_text_slots(
 /// Returns a boundary error when the stored selection or a fragment's node is
 /// not a point in `document`.
 fn collect_selected_text(
-    fragment: &Fragment,
+    root: &Fragment,
     document: &Document,
     index: &mut u32,
     selected: &mut HashSet<NodeSlot>,
 ) -> Result<(), DomError> {
-    let slot = ae_paint::fragment_slot(*index);
-    *index = index.saturating_add(1);
-    if matches!(fragment.kind, FragmentKind::Text)
-        && let Some(node) = fragment.node
-        && text_run_is_selected(document, node)?
-    {
-        let _inserted = selected.insert(slot);
-    }
-    for child in &fragment.children {
-        collect_selected_text(child, document, index, selected)?;
+    let mut stack = vec![root];
+    while let Some(fragment) = stack.pop() {
+        let slot = ae_paint::fragment_slot(*index);
+        *index = index.saturating_add(1);
+        if matches!(fragment.kind, FragmentKind::Text)
+            && let Some(node) = fragment.node
+            && text_run_is_selected(document, node)?
+        {
+            let _inserted = selected.insert(slot);
+        }
+        for child in fragment.children.iter().rev() {
+            stack.push(child);
+        }
     }
     Ok(())
 }
@@ -1113,17 +1126,12 @@ fn paint_styles(
     (styles, keying)
 }
 
-/// Keys one fragment and recurses into its children in pre-order.
-///
-/// Returns whether this subtree consumed a still-seeking ancestor first line.
-/// An element box starts its own search and does not consume its ancestor's.
-fn key_fragment(
+fn key_single_fragment(
     fragment: &Fragment,
-    parent: Option<NodeSlot>,
-    incoming: Option<FirstLine>,
+    inherited: Option<NodeSlot>,
+    incoming: Option<&FirstLine>,
     ctx: &mut KeyCtx<'_>,
-) -> bool {
-    let inherited = parent;
+) -> (Option<NodeSlot>, bool) {
     let generated = fragment
         .node
         .zip(fragment.box_pseudo)
@@ -1178,70 +1186,85 @@ fn key_fragment(
         }
         inherited
     };
-    recolor_first_line(fragment, inherited, incoming.as_ref(), slot, ctx);
-
-    if element_box(&fragment.kind) {
-        let seeking = if generated.is_some() {
-            None
-        } else {
-            fragment.node.and_then(|node| {
-                ctx.cascade.first_line(node).map(|style| FirstLine {
-                    style: Arc::clone(style),
-                    originating: node,
-                    active: false,
-                })
-            })
-        };
-        walk_first_line(fragment, governing, seeking, ctx);
-        return false;
-    }
-    match fragment.kind {
-        FragmentKind::Line => {
-            let active = incoming.map(|mut line| {
-                line.active = true;
-                line
-            });
-            for child in &fragment.children {
-                key_fragment(child, parent, active.clone(), ctx);
-            }
-            false
-        }
-        FragmentKind::AnonymousBlock if incoming.as_ref().is_some_and(|line| !line.active) => {
-            walk_first_line(fragment, parent, incoming, ctx)
-        }
-        FragmentKind::AnonymousBlock => {
-            for child in &fragment.children {
-                key_fragment(child, parent, incoming.clone(), ctx);
-            }
-            false
-        }
-        _ => {
-            let pass = incoming.filter(|line| line.active);
-            for child in &fragment.children {
-                key_fragment(child, governing, pass.clone(), ctx);
-            }
-            false
-        }
-    }
+    recolor_first_line(fragment, inherited, incoming, slot, ctx);
+    (governing, generated.is_some())
 }
 
-/// Walks children while `seeking` is still looking for the first line box.
-fn walk_first_line(
-    fragment: &Fragment,
-    parent: Option<NodeSlot>,
-    mut seeking: Option<FirstLine>,
+/// Keys every fragment in pre-order using an explicit stack so deeply nested
+/// fragment trees never overflow the call stack.
+fn key_fragment(
+    root: &Fragment,
+    root_parent: Option<NodeSlot>,
+    root_incoming: Option<FirstLine>,
     ctx: &mut KeyCtx<'_>,
-) -> bool {
-    let mut consumed = false;
-    for child in &fragment.children {
-        let (incoming, took_line) = assign_first_line(&mut seeking, child);
-        let nested = key_fragment(child, parent, incoming, ctx);
-        if took_line || (matches!(child.kind, FragmentKind::AnonymousBlock) && nested) {
-            seeking = None;
-            consumed = true;
+) {
+    enum Seek {
+        Fixed(Option<FirstLine>),
+        From(usize),
+    }
+
+    let mut seeks: Vec<Option<FirstLine>> = Vec::new();
+    let mut stack = vec![(root, root_parent, Seek::Fixed(root_incoming))];
+    while let Some((fragment, parent, seek)) = stack.pop() {
+        let (incoming, parent_seek) = match seek {
+            Seek::Fixed(line) => (line, None),
+            Seek::From(id) => (assign_first_line(&mut seeks[id], fragment).0, Some(id)),
+        };
+        let (governing, has_generated) =
+            key_single_fragment(fragment, parent, incoming.as_ref(), ctx);
+
+        if element_box(&fragment.kind) {
+            let seeking = if has_generated {
+                None
+            } else {
+                fragment.node.and_then(|node| {
+                    ctx.cascade.first_line(node).map(|style| FirstLine {
+                        style: Arc::clone(style),
+                        originating: node,
+                        active: false,
+                    })
+                })
+            };
+            let seek_id = seeks.len();
+            seeks.push(seeking);
+            for child in fragment.children.iter().rev() {
+                stack.push((child, governing, Seek::From(seek_id)));
+            }
+            continue;
+        }
+        match fragment.kind {
+            FragmentKind::Line => {
+                let active = incoming.map(|mut line| {
+                    line.active = true;
+                    line
+                });
+                for child in fragment.children.iter().rev() {
+                    stack.push((child, parent, Seek::Fixed(active.clone())));
+                }
+            }
+            FragmentKind::AnonymousBlock if incoming.as_ref().is_some_and(|line| !line.active) => {
+                let seek_id = parent_seek.unwrap_or_else(|| {
+                    let id = seeks.len();
+                    seeks.push(incoming);
+                    id
+                });
+                for child in fragment.children.iter().rev() {
+                    stack.push((child, parent, Seek::From(seek_id)));
+                }
+            }
+            FragmentKind::AnonymousBlock => {
+                for child in fragment.children.iter().rev() {
+                    stack.push((child, parent, Seek::Fixed(incoming.clone())));
+                }
+            }
+            _ => {
+                let pass = incoming.filter(|line| line.active);
+                for child in fragment.children.iter().rev() {
+                    stack.push((child, governing, Seek::Fixed(pass.clone())));
+                }
+            }
         }
     }
-    consumed
 }
 
 /// The state a child receives from a block that is still seeking its first line.
@@ -1307,7 +1330,7 @@ fn recolor_first_line(
     let mut owned = (**style).clone();
     owned
         .properties
-        .insert("color".to_owned(), PropertyValue::Color(color));
+        .insert("color", PropertyValue::Color(color));
     ctx.styles.insert(slot, Arc::new(owned));
 }
 

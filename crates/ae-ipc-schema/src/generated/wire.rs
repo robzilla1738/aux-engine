@@ -36,6 +36,12 @@ impl WireWriter<'_> {
         self.bytes.push(tag);
     }
 
+    /// Writes the legacy 3-byte `[version: u16 LE][tag: u8]` frame header.
+    pub fn write_legacy_header(&mut self, version: u16, tag: u8) {
+        self.bytes.extend_from_slice(&version.to_le_bytes());
+        self.bytes.push(tag);
+    }
+
     /// Writes a canonical boolean (`0` or `1`).
     pub fn write_bool(&mut self, value: bool) {
         self.bytes.push(u8::from(value));
@@ -109,6 +115,20 @@ impl WireWriter<'_> {
         Ok(())
     }
 
+    /// Writes a bounded UTF-8 string with a `u16` LE byte-length prefix (legacy v1).
+    ///
+    /// # Errors
+    /// Returns [`WireError::StringTooLong`] if `value.len() > max_bytes` or `u16::MAX`.
+    pub fn write_str16(&mut self, value: &str, max_bytes: usize) -> Result<(), WireError> {
+        if value.len() > max_bytes {
+            return Err(WireError::StringTooLong);
+        }
+        let len = u16::try_from(value.len()).map_err(|_| WireError::StringTooLong)?;
+        self.write_u16(len);
+        self.bytes.extend_from_slice(value.as_bytes());
+        Ok(())
+    }
+
     /// Writes a bounded byte slice with a `u32` LE byte-length prefix.
     ///
     /// # Errors
@@ -123,7 +143,21 @@ impl WireWriter<'_> {
         Ok(())
     }
 
-    /// Writes a bounded vector element count.
+    /// Writes a bounded byte slice with a `u16` LE byte-length prefix.
+    ///
+    /// # Errors
+    /// Returns [`WireError::BlobTooLong`] if `value.len() > max_bytes` or `u16::MAX`.
+    pub fn write_bytes16(&mut self, value: &[u8], max_bytes: usize) -> Result<(), WireError> {
+        if value.len() > max_bytes {
+            return Err(WireError::BlobTooLong);
+        }
+        let len = u16::try_from(value.len()).map_err(|_| WireError::BlobTooLong)?;
+        self.write_u16(len);
+        self.bytes.extend_from_slice(value);
+        Ok(())
+    }
+
+    /// Writes a bounded vector element count (`u32` LE).
     ///
     /// # Errors
     /// Returns [`WireError::InvalidDomainValue`] if `len > max_len`.
@@ -133,6 +167,19 @@ impl WireWriter<'_> {
         }
         let raw = u32::try_from(len).map_err(|_| WireError::InvalidDomainValue)?;
         self.write_u32(raw);
+        Ok(())
+    }
+
+    /// Writes a bounded vector element count (`u16` LE, legacy v5).
+    ///
+    /// # Errors
+    /// Returns [`WireError::BlobTooLong`] if `len > max_len` or `u16::MAX`.
+    pub fn write_len16(&mut self, len: usize, max_len: usize) -> Result<(), WireError> {
+        let raw = u16::try_from(len).map_err(|_| WireError::BlobTooLong)?;
+        if usize::from(raw) > max_len {
+            return Err(WireError::BlobTooLong);
+        }
+        self.write_u16(raw);
         Ok(())
     }
 
@@ -187,6 +234,23 @@ impl<'a> WireReader<'a> {
             return Err(WireError::UnsupportedVersion(got_version));
         }
         self.read_u8()
+    }
+
+    /// Reads and validates the legacy 3-byte header, exempting `handshake_tags` from version match.
+    ///
+    /// # Errors
+    /// Returns [`WireError::UnexpectedEof`] or [`WireError::UnsupportedVersion`].
+    pub fn read_legacy_header(
+        &mut self,
+        version: u16,
+        handshake_tags: &[u8],
+    ) -> Result<u8, WireError> {
+        let got_version = self.read_u16()?;
+        let tag = self.read_u8()?;
+        if got_version != version && !handshake_tags.contains(&tag) {
+            return Err(WireError::UnsupportedVersion(got_version));
+        }
+        Ok(tag)
     }
 
     /// Remaining unread bytes.
@@ -297,7 +361,7 @@ impl<'a> WireReader<'a> {
         Ok(value)
     }
 
-    /// Reads a bounded UTF-8 string.
+    /// Reads a bounded UTF-8 string (`u32` LE length).
     ///
     /// # Errors
     /// Returns [`WireError::StringTooLong`], [`WireError::UnexpectedEof`], or [`WireError::InvalidUtf8`].
@@ -310,7 +374,20 @@ impl<'a> WireReader<'a> {
         std::str::from_utf8(raw).map_err(|_| WireError::InvalidUtf8)
     }
 
-    /// Reads a bounded byte slice.
+    /// Reads a bounded UTF-8 string (`u16` LE length, legacy v1).
+    ///
+    /// # Errors
+    /// Returns [`WireError::StringTooLong`], [`WireError::UnexpectedEof`], or [`WireError::InvalidUtf8`].
+    pub fn read_str16(&mut self, max_bytes: usize) -> Result<&'a str, WireError> {
+        let len = usize::from(self.read_u16()?);
+        if len > max_bytes {
+            return Err(WireError::StringTooLong);
+        }
+        let raw = self.take(len)?;
+        std::str::from_utf8(raw).map_err(|_| WireError::InvalidUtf8)
+    }
+
+    /// Reads a bounded byte slice (`u32` LE length).
     ///
     /// # Errors
     /// Returns [`WireError::BlobTooLong`] or [`WireError::UnexpectedEof`].
@@ -322,7 +399,19 @@ impl<'a> WireReader<'a> {
         self.take(len)
     }
 
-    /// Reads a bounded vector element count, checking remaining bytes before allocation.
+    /// Reads a bounded byte slice (`u16` LE length).
+    ///
+    /// # Errors
+    /// Returns [`WireError::BlobTooLong`] or [`WireError::UnexpectedEof`].
+    pub fn read_bytes16(&mut self, max_bytes: usize) -> Result<&'a [u8], WireError> {
+        let len = usize::from(self.read_u16()?);
+        if len > max_bytes {
+            return Err(WireError::BlobTooLong);
+        }
+        self.take(len)
+    }
+
+    /// Reads a bounded vector element count (`u32` LE), checking remaining bytes before allocation.
     ///
     /// # Errors
     /// Returns [`WireError::InvalidDomainValue`] or [`WireError::UnexpectedEof`].
@@ -330,6 +419,21 @@ impl<'a> WireReader<'a> {
         let len = self.read_u32()? as usize;
         if len > max_len {
             return Err(WireError::InvalidDomainValue);
+        }
+        if len > self.remaining() {
+            return Err(WireError::UnexpectedEof);
+        }
+        Ok(len)
+    }
+
+    /// Reads a bounded vector element count (`u16` LE, legacy v5), checking remaining bytes.
+    ///
+    /// # Errors
+    /// Returns [`WireError::BlobTooLong`] or [`WireError::UnexpectedEof`].
+    pub fn read_vec16_len(&mut self, max_len: usize) -> Result<usize, WireError> {
+        let len = usize::from(self.read_u16()?);
+        if len > max_len {
+            return Err(WireError::BlobTooLong);
         }
         if len > self.remaining() {
             return Err(WireError::UnexpectedEof);

@@ -41,6 +41,16 @@ pub(crate) const N_WIN_ALERT: u32 = 6142;
 pub(crate) const N_WIN_CONFIRM: u32 = 6143;
 pub(crate) const N_WIN_PROMPT: u32 = 6144;
 pub(crate) const N_WIN_PRINT: u32 = 6145;
+pub(crate) const N_WIN_OUTER_WIDTH: u32 = 6146;
+pub(crate) const N_WIN_OUTER_WIDTH_SET: u32 = 6147;
+pub(crate) const N_WIN_OUTER_HEIGHT: u32 = 6148;
+pub(crate) const N_WIN_OUTER_HEIGHT_SET: u32 = 6149;
+pub(crate) const N_WIN_SCREEN_X: u32 = 6150;
+pub(crate) const N_WIN_SCREEN_X_SET: u32 = 6151;
+pub(crate) const N_WIN_SCREEN_Y: u32 = 6152;
+pub(crate) const N_WIN_SCREEN_Y_SET: u32 = 6153;
+pub(crate) const N_WIN_MOVE_TO: u32 = 6154;
+pub(crate) const N_WIN_RESIZE_TO: u32 = 6155;
 
 const BARPROP_NAMES: [&str; 6] = [
     "locationbar",
@@ -60,7 +70,7 @@ const SLOT_BAR_VISIBLE: &str = "\0barProp.visible";
 
 /// Whether `id` belongs to this window extension module.
 pub(crate) fn owns(id: u32) -> bool {
-    (N_WIN_SELF..=N_WIN_PRINT).contains(&id)
+    (N_WIN_SELF..=N_WIN_RESIZE_TO).contains(&id)
 }
 
 /// Requires the receiver to be this realm's `Window` global object.
@@ -207,6 +217,33 @@ pub(crate) fn call<'gc>(
             // HTML §7.2: a suppressed dialog answers null.
             Ok(Val::null())
         }
+        N_WIN_OUTER_WIDTH => {
+            window_this(vm, this, false)?;
+            vm.window_viewport_dimension(true)
+        }
+        N_WIN_OUTER_WIDTH_SET => replace_global_property(vm, this, "outerWidth", arg(0)),
+        N_WIN_OUTER_HEIGHT => {
+            window_this(vm, this, false)?;
+            vm.window_viewport_dimension(false)
+        }
+        N_WIN_OUTER_HEIGHT_SET => replace_global_property(vm, this, "outerHeight", arg(0)),
+        N_WIN_SCREEN_X => {
+            window_this(vm, this, false)?;
+            Ok(Val::number(0.0))
+        }
+        N_WIN_SCREEN_X_SET => replace_global_property(vm, this, "screenX", arg(0)),
+        N_WIN_SCREEN_Y => {
+            window_this(vm, this, false)?;
+            Ok(Val::number(0.0))
+        }
+        N_WIN_SCREEN_Y_SET => replace_global_property(vm, this, "screenY", arg(0)),
+        N_WIN_MOVE_TO | N_WIN_RESIZE_TO => {
+            window_this(vm, this, true)?;
+            // CSSOM View §4: single headless viewport ignores move/resize requests after coercing args.
+            let _ = vm.to_number(arg(0))?;
+            let _ = vm.to_number(arg(1))?;
+            Ok(Val::undef())
+        }
         _ => Err(host("unknown window extension native id")),
     }
 }
@@ -343,14 +380,19 @@ pub(crate) fn install<'gc>(
         def_accessor_pair(scope, global, name, Some(getter), Some(setter))?;
     }
 
-    // Replaceable `self`, `origin`, and `clientInformation`.
+    // Replaceable `self`, `origin`, `clientInformation`, and viewport/window geometry.
     for (name, get_id, set_id) in [
         ("self", N_WIN_SELF, N_WIN_SELF_SET),
+        ("origin", N_WIN_ORIGIN, N_WIN_ORIGIN_SET),
         (
             "clientInformation",
             N_WIN_CLIENT_INFORMATION,
             N_WIN_CLIENT_INFORMATION_SET,
         ),
+        ("outerWidth", N_WIN_OUTER_WIDTH, N_WIN_OUTER_WIDTH_SET),
+        ("outerHeight", N_WIN_OUTER_HEIGHT, N_WIN_OUTER_HEIGHT_SET),
+        ("screenX", N_WIN_SCREEN_X, N_WIN_SCREEN_X_SET),
+        ("screenY", N_WIN_SCREEN_Y, N_WIN_SCREEN_Y_SET),
     ] {
         let getter = make_fn(
             scope,
@@ -372,6 +414,8 @@ pub(crate) fn install<'gc>(
     }
 
     for (name, id) in [
+        ("isSecureContext", N_WIN_IS_SECURE_CONTEXT),
+        ("crossOriginIsolated", N_WIN_CROSS_ORIGIN_ISOLATED),
         ("originAgentCluster", N_WIN_ORIGIN_AGENT_CLUSTER),
         ("customElements", N_WIN_CUSTOM_ELEMENTS),
     ] {
@@ -403,6 +447,8 @@ pub(crate) fn install<'gc>(
         ("confirm", 0, N_WIN_CONFIRM),
         ("prompt", 0, N_WIN_PROMPT),
         ("print", 0, N_WIN_PRINT),
+        ("moveTo", 2, N_WIN_MOVE_TO),
+        ("resizeTo", 2, N_WIN_RESIZE_TO),
     ] {
         let function = make_fn(scope, name, length, id, function_proto, false)?;
         def_gc(scope, global, name, function, true, true, true)?;

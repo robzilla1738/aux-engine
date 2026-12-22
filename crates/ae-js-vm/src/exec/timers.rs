@@ -66,21 +66,18 @@ pub struct TimerOutcome {
     pub errors: Vec<String>,
 }
 
-/// Web IDL `long` conversion for a timer delay, clamped to a non-negative
-/// millisecond count. `NaN` and the infinities become 0, as `ToInt32` requires
-/// (ECMA-262 §7.1.6).
+/// Whether an idle callback record's optional timeout has expired on either the
+/// virtual timer clock (`now`) or the high-resolution clock (`perf_now`).
+#[allow(clippy::cast_precision_loss)]
+fn idle_timeout_expired(timeout_deadline: f64, timeout_perf: f64, now: i64, perf_now: f64) -> bool {
+    (timeout_deadline >= 0.0 && (now as f64) >= timeout_deadline)
+        || (timeout_perf.is_finite() && timeout_perf >= 0.0 && perf_now >= timeout_perf)
+}
+
+/// Web IDL signed 32-bit `long` conversion for a timer delay, clamped to a
+/// non-negative millisecond count (WHATWG HTML §8.6.1, ECMA-262 §7.1.6).
 fn delay_ms(number: f64) -> i64 {
-    if !number.is_finite() || number <= 0.0 {
-        return 0;
-    }
-    // `f64 as i64` saturates, but a deadline that far out is never due on a
-    // host clock, so keep the value far from the overflow edge.
-    if number >= 9_007_199_254_740_992.0 {
-        return i64::MAX / 2;
-    }
-    #[allow(clippy::cast_possible_truncation)]
-    let truncated = number.trunc() as i64;
-    truncated
+    i64::from(value::to_int32(number)).max(0)
 }
 
 /// A stored millisecond value as a host integer, saturated at both ends.
@@ -363,9 +360,12 @@ impl<'gc> Interp<'gc> {
                 1
             };
             #[allow(clippy::cast_precision_loss)]
-            let timeout_deadline = match timeout_ms {
-                Some(t) => now.saturating_add(i64::from(t)) as f64,
-                None => -1.0,
+            let (timeout_deadline, timeout_perf) = match timeout_ms {
+                Some(t) => (
+                    now.saturating_add(i64::from(t)) as f64,
+                    vm.performance.now_ms() + f64::from(t),
+                ),
+                None => (-1.0, -1.0),
             };
             let record = vm.new_object()?;
             let record = vm.root_native(record);
@@ -373,6 +373,7 @@ impl<'gc> Interp<'gc> {
             vm.timer_set_number(record.get(vm), "id", id as f64)?;
             vm.set_str(record.get(vm), "callback", callback.get(vm), true)?;
             vm.timer_set_number(record.get(vm), "timeout", timeout_deadline)?;
+            vm.timer_set_number(record.get(vm), "timeoutPerf", timeout_perf)?;
             let length = vm.timer_len(idle_queue.get(vm))?;
             let mut target_index = length;
             for slot in 0..length {
@@ -463,7 +464,18 @@ impl<'gc> Interp<'gc> {
             return Ok(Val::number(0.0));
         }
         let end_ms = self.timer_number(this, IDLE_DEADLINE_END_MS)?;
-        let remaining = (end_ms - self.performance.now_ms()).clamp(0.0, IDLE_PERIOD_MAX_MS);
+        let mut remaining = (end_ms - self.performance.now_ms()).clamp(0.0, IDLE_PERIOD_MAX_MS);
+        if self.has_pending_animation_frames_inner() {
+            remaining = remaining.min(1_000.0 / 60.0);
+        }
+        if let Some(earliest_timer) = self.timers_only_next_deadline()? {
+            let registry = self.timer_registry()?;
+            #[allow(clippy::cast_precision_loss)]
+            let registry_now = ms(self.timer_number(registry, "now")?) as f64;
+            #[allow(clippy::cast_precision_loss)]
+            let delta = (earliest_timer as f64 - registry_now).max(0.0);
+            remaining = remaining.min(delta);
+        }
         Ok(Val::number(remaining))
     }
 
@@ -503,10 +515,13 @@ impl<'gc> Interp<'gc> {
     }
 
     /// Index of the pending idle callback with the smallest `id <= max_id`.
+    /// When `expired_only` is `Some((now, perf_now))`, only callbacks whose
+    /// timeout option has already expired are eligible.
     fn idle_next_index(
         &mut self,
         idle_queue: Val<'gc>,
         max_id: f64,
+        expired_only: Option<(i64, f64)>,
     ) -> Result<Option<usize>, Fail<'gc>> {
         let length = self.timer_len(idle_queue)?;
         let mut best: Option<(usize, f64)> = None;
@@ -519,6 +534,13 @@ impl<'gc> Interp<'gc> {
             if id > max_id {
                 continue;
             }
+            if let Some((now, perf_now)) = expired_only {
+                let timeout_deadline = self.timer_number(record, "timeout")?;
+                let timeout_perf = self.timer_number(record, "timeoutPerf")?;
+                if !idle_timeout_expired(timeout_deadline, timeout_perf, now, perf_now) {
+                    continue;
+                }
+            }
             match best {
                 Some((_, best_id)) if id >= best_id => {}
                 _ => best = Some((index, id)),
@@ -527,8 +549,8 @@ impl<'gc> Interp<'gc> {
         Ok(best.map(|(index, _)| index))
     }
 
-    /// The earliest pending deadline, if any.
-    pub(crate) fn timers_next_deadline(&mut self) -> Result<Option<i64>, Fail<'gc>> {
+    /// The earliest pending non-idle timer deadline, if any.
+    fn timers_only_next_deadline(&mut self) -> Result<Option<i64>, Fail<'gc>> {
         let registry = self.timer_registry()?;
         let length = self.timer_len(registry)?;
         let mut earliest: Option<i64> = None;
@@ -543,6 +565,53 @@ impl<'gc> Interp<'gc> {
                 None => deadline,
             });
         }
+        Ok(earliest)
+    }
+
+    /// Whether any queued idle callback's timeout option has already expired.
+    fn idle_has_expired_timeout(
+        &mut self,
+        registry: Val<'gc>,
+        now: i64,
+    ) -> Result<bool, Fail<'gc>> {
+        let idle_queue = self.get_str(registry, IDLE_QUEUE_KEY)?;
+        if idle_queue.cell.is_none() {
+            return Ok(false);
+        }
+        let perf_now = self.performance.now_ms();
+        let idle_len = self.timer_len(idle_queue)?;
+        for index in 0..idle_len {
+            let record = self.get_str(idle_queue, &index.to_string())?;
+            if record.cell.is_none() {
+                continue;
+            }
+            let timeout_deadline = self.timer_number(record, "timeout")?;
+            let timeout_perf = self.timer_number(record, "timeoutPerf")?;
+            if idle_timeout_expired(timeout_deadline, timeout_perf, now, perf_now) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Reports a timer or idle callback exception to `Window`'s error handler
+    /// and appends its formatted description to `outcome.errors`.
+    fn report_callback_error(
+        &mut self,
+        reason: Val<'gc>,
+        outcome: &mut TimerOutcome,
+    ) -> Result<(), Fail<'gc>> {
+        let rooted = self.root_native(reason);
+        let _ = self.dom_report_error(rooted.get(self))?;
+        let reported = self.fail_to_vm(Fail::Throw(rooted.get(self)));
+        outcome.errors.push(reported.to_string());
+        Ok(())
+    }
+
+    /// The earliest pending deadline, if any.
+    pub(crate) fn timers_next_deadline(&mut self) -> Result<Option<i64>, Fail<'gc>> {
+        let registry = self.timer_registry()?;
+        let mut earliest = self.timers_only_next_deadline()?;
         let idle_queue = self.get_str(registry, IDLE_QUEUE_KEY)?;
         if idle_queue.cell.is_some() {
             let now = ms(self.timer_number(registry, "now")?);
@@ -599,7 +668,8 @@ impl<'gc> Interp<'gc> {
                     && (vm
                         .task_deadline
                         .is_some_and(|deadline| std::time::Instant::now() >= deadline)
-                        || (task_fuel != u64::MAX && pump_fuel_remaining < task_fuel))
+                        || (task_fuel != u64::MAX && pump_fuel_remaining < task_fuel)
+                        || vm.idle_has_expired_timeout(registry.get(vm), now)?)
                 {
                     break;
                 }
@@ -641,10 +711,7 @@ impl<'gc> Interp<'gc> {
                 vm.timer_nesting = prev_nesting;
                 match call_outcome {
                     Ok(_) => {}
-                    Err(Fail::Throw(reason)) => {
-                        let reported = vm.fail_to_vm(Fail::Throw(reason));
-                        outcome.errors.push(reported.to_string());
-                    }
+                    Err(Fail::Throw(reason)) => vm.report_callback_error(reason, &mut outcome)?,
                     Err(fail @ Fail::Host(_)) => return Err(fail),
                 }
                 if repeating {
@@ -688,6 +755,7 @@ impl<'gc> Interp<'gc> {
                 let max_idle_id = vm.timer_number(idle_queue.get(vm), "next")? - 1.0;
                 let idle_end_ms = vm.performance.now_ms() + IDLE_PERIOD_MAX_MS;
                 let mut deadline_slot = vm.native_slot(Val::undef());
+                let has_due_timer = vm.timers_only_next_deadline()?.is_some_and(|d| d <= now);
                 while outcome.fired < TIMER_PUMP_LIMIT {
                     if outcome.fired > 0
                         && (vm
@@ -697,7 +765,11 @@ impl<'gc> Interp<'gc> {
                     {
                         break;
                     }
-                    let Some(index) = vm.idle_next_index(idle_queue.get(vm), max_idle_id)? else {
+                    let perf_now = vm.performance.now_ms();
+                    let expired_only = has_due_timer.then_some((now, perf_now));
+                    let Some(index) =
+                        vm.idle_next_index(idle_queue.get(vm), max_idle_id, expired_only)?
+                    else {
                         break;
                     };
                     let current = vm.get_str(idle_queue.get(vm), &index.to_string())?;
@@ -707,8 +779,9 @@ impl<'gc> Interp<'gc> {
                     record.set(vm, current);
                     vm.set_str(idle_queue.get(vm), &index.to_string(), Val::undef(), true)?;
                     let timeout_deadline = vm.timer_number(record.get(vm), "timeout")?;
-                    #[allow(clippy::cast_precision_loss)]
-                    let did_timeout = timeout_deadline >= 0.0 && (now as f64) >= timeout_deadline;
+                    let timeout_perf = vm.timer_number(record.get(vm), "timeoutPerf")?;
+                    let did_timeout =
+                        idle_timeout_expired(timeout_deadline, timeout_perf, now, perf_now);
                     let deadline_val =
                         vm.new_idle_deadline(registry.get(vm), did_timeout, idle_end_ms)?;
                     deadline_slot.set(vm, deadline_val);
@@ -724,8 +797,7 @@ impl<'gc> Interp<'gc> {
                     match call_outcome {
                         Ok(_) => {}
                         Err(Fail::Throw(reason)) => {
-                            let reported = vm.fail_to_vm(Fail::Throw(reason));
-                            outcome.errors.push(reported.to_string());
+                            vm.report_callback_error(reason, &mut outcome)?;
                         }
                         Err(fail @ Fail::Host(_)) => return Err(fail),
                     }

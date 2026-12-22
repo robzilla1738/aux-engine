@@ -1,11 +1,13 @@
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+use super::CompositorError;
 use super::{
-    A11yBounds, ClickNavigation, ClipboardCopyOutcome, CompositorError, DEFAULT_VIEWPORT_H,
-    DEFAULT_VIEWPORT_W, Document, DocumentView, DomHit, DomOp, DomResult, EmbedError,
-    FRAME_CENTER_RGBA, FocusStop, FrameId, FrameRaster, GeometryQuery, HostSurface,
-    InteractionError, InteractiveBrowser, IsolatedSession, NodeSlot, ProcessId, Rc, SelectionOp,
-    SharedSubresourceCache, ShellDocumentView, StitchedA11yNode, TILE_EDGE_PX, TickOutcome,
-    ViewportRenderer, a11y, geometry, handle_from_slot, kernel_extent, pixel_offset,
-    present_one_frame, resolve_click_navigation,
+    A11yBounds, ClickNavigation, ClipboardCopyOutcome, DEFAULT_VIEWPORT_H, DEFAULT_VIEWPORT_W,
+    Document, DocumentView, DomHit, DomOp, DomResult, EmbedError, FRAME_CENTER_RGBA, FocusStop,
+    FrameId, FrameRaster, GeometryQuery, HostSurface, InteractionError, InteractiveBrowser,
+    IsolatedSession, NodeSlot, ProcessId, Rc, SelectionOp, SharedSubresourceCache,
+    ShellDocumentView, StitchedA11yNode, TILE_EDGE_PX, TickOutcome, ViewportRenderer, a11y,
+    geometry, handle_from_slot, kernel_extent, pixel_offset, present_one_frame,
+    resolve_click_navigation,
 };
 
 impl InteractiveBrowser {

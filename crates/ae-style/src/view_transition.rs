@@ -537,14 +537,14 @@ mod tests {
     fn named_style(name: &str) -> ComputedStyle {
         let mut style = ComputedStyle::default();
         style.properties.insert(
-            "view-transition-name".to_owned(),
+            "view-transition-name",
             PropertyValue::Keyword(name.to_owned()),
         );
         style
     }
 
     fn with_property(mut style: ComputedStyle, name: &str, value: PropertyValue) -> ComputedStyle {
-        style.properties.insert(name.to_owned(), value);
+        style.properties.insert(name, value);
         style
     }
 
@@ -612,7 +612,7 @@ mod tests {
             ViewTransitionName::None
         );
         style.properties.insert(
-            "view-transition-name".to_owned(),
+            "view-transition-name",
             PropertyValue::Keyword("hero".to_owned()),
         );
         assert_eq!(
@@ -622,7 +622,7 @@ mod tests {
         // The cascade drops `auto`, so a computed style never really contains it; if an
         // embedder injects it anyway, the element does not participate.
         style.properties.insert(
-            "view-transition-name".to_owned(),
+            "view-transition-name",
             PropertyValue::Keyword("auto".to_owned()),
         );
         assert_eq!(

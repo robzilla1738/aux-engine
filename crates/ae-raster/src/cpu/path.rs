@@ -402,7 +402,7 @@ pub fn rect_coverage(rect: Rect, center_x: f32, center_y: f32) -> f32 {
     overlap_x * overlap_y
 }
 
-fn axis_coverage(edge0: f32, edge1: f32, center: f32) -> f32 {
+pub(super) fn axis_coverage(edge0: f32, edge1: f32, center: f32) -> f32 {
     let lo = center - 0.5;
     let hi = center + 0.5;
     (edge1.min(hi) - edge0.max(lo)).clamp(0.0, 1.0)

@@ -318,7 +318,7 @@ Dated checkpoint notes record the original measurements. Use
 
 ### N02 — M1 Formally Verified URL, Encoding & Clean-Room Core Networking
 - **State**: `verified` (checkpoint merged from `lane/n02-url-encoding-net` @ `1d69f25`. Full WPT `/fetch`, a 24-hour fuzz run, and executed Verus proofs are still open.)
-- **Live caller**: `crates/ae-shell/src/interactive/mod.rs`, `crates/ae-dom/src/document.rs`, `crates/ae-js-vm/src/exec/text_codec.rs`
+- **Live caller**: `crates/ae-shell/src/interactive/mod.rs`, `crates/ae-dom/src/document/mod.rs`, `crates/ae-js-vm/src/exec/text_codec.rs`
 - **Requirements covered**: §5 (Verus URL proof), §6 (HTTP/1.1, clean-room `ae-h2`/`ae-h3`, QUIC, TLS/PQ, DNS, Fetch, ORB, cache, cookies, proxies, UA/Client Hints, optional OHTTP reputation hook)
 - **Implementation prerequisites**: `N00` (`ae-base`, `ae-ipc-schema`, `ae-ipc`)
 - **Acceptance prerequisites**: `N01` (WHATWG URL, Encoding, WPT `/fetch`, `/cors`, `/url` suites)
@@ -340,7 +340,7 @@ Dated checkpoint notes record the original measurements. Use
 
 ### N04 — M1 CSS Syntax, Typed Values, Selectors 4 & Serial Cascade
 - **State**: `verified` (checkpoint merged from `lane/n04-css-style` @ `0ed864a`. The 12 cascade findings are fixed on the lane and its verify passed. Container, style, and scroll queries still need a layout engine. Full WPT CSS suites were not run.)
-- **Live caller**: `crates/ae-layout/src/block.rs`, `crates/ae-js-vm/src/exec/cssom.rs`
+- **Live caller**: `crates/ae-layout/src/block.rs`, `crates/ae-js-vm/src/exec/cssom/mod.rs`
 - **Requirements covered**: §7 (CSS Syntax 3, typed values, compiled Selectors 4), §10 (cascade, layers, `@scope`, nesting, custom properties, initial serial restyle)
 - **Implementation prerequisites**: `N00` (`ae-base`), `N01` (`ae-specgen` CSS tables)
 - **Acceptance prerequisites**: `N01` (WPT `/css/css-syntax`, `/css/selectors`, `/css/css-cascade`)
@@ -373,7 +373,7 @@ Dated checkpoint notes record the original measurements. Use
 
 ### N07 — M2 Dual-Region Unified GC & 32 GB Heap Sandbox
 - **State**: `verified` (checkpoint merged from `lane/n07-gc-cage` @ `f8aee93`. `cargo xtask verify` passed on the lane. Acceptance is still open: executed Verus, Miri/TSan, and a real sub-0.5 ms p99 measurement.)
-- **Live caller**: `crates/ae-dom/src/document.rs`
+- **Live caller**: `crates/ae-dom/src/document/mod.rs`
 - **Requirements covered**: §4 (32 GB shift-by-3 compressed cage, External Pointer Table, Trusted Space), §5 (Verus GC & cage safety proofs), §9 (`ae-gc`: nursery scavenger + Immix/LXR mark-region, concurrent SATB marking, compile-time `Gc<'gc, T>`, auto write barriers, ephemerons/WeakRef, snapshots)
 - **Implementation prerequisites**: `N00` (`ae-base`, `security/unsafe-ledger.toml`)
 - **Scope**: `crates/ae-gc` (Tier 2 runtime crate with Verus + Kani harnesses + Miri/HWASan stress suite).

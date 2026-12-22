@@ -1,0 +1,611 @@
+{
+  "height": 2160,
+  "iterations": 3,
+  "rows": [
+    {
+      "aa": "ss8",
+      "config": "oracle",
+      "diffPixels": 0,
+      "format": "rgba-f32-oracle",
+      "madMs": 5.030457999999982,
+      "maxLsbVsOracle": 0,
+      "medianMpixPerSec": 105.91587349795448,
+      "medianMs": 78.311208,
+      "peakRssBytes": 203194368,
+      "rawMs": [
+        78.311208,
+        106.703667,
+        73.28075000000001
+      ],
+      "scene": "page",
+      "simd": "scalar",
+      "threads": 1,
+      "workingBytesEstimate": 132710400
+    },
+    {
+      "aa": "analytic",
+      "config": "fast:rgba-f16:simd:analytic:1",
+      "diffPixels": 0,
+      "format": "rgba-f16",
+      "madMs": 0.7039159999999995,
+      "maxLsbVsOracle": 0,
+      "medianMpixPerSec": 168.9758959380329,
+      "medianMs": 49.086290999999996,
+      "peakRssBytes": 70860800,
+      "rawMs": [
+        53.509667,
+        48.382374999999996,
+        49.086290999999996
+      ],
+      "scene": "page",
+      "simd": "neon",
+      "threads": 1,
+      "workingBytesEstimate": 33243136
+    },
+    {
+      "aa": "analytic",
+      "config": "fast:rgba-f16:simd:analytic:2",
+      "diffPixels": 0,
+      "format": "rgba-f16",
+      "madMs": 0.18016700000000085,
+      "maxLsbVsOracle": 0,
+      "medianMpixPerSec": 273.4222280826095,
+      "medianMs": 30.3355,
+      "peakRssBytes": 70959104,
+      "rawMs": [
+        30.3355,
+        33.437875,
+        30.155333
+      ],
+      "scene": "page",
+      "simd": "neon",
+      "threads": 2,
+      "workingBytesEstimate": 33308672
+    },
+    {
+      "aa": "analytic",
+      "config": "fast:rgba-f16:simd:analytic:4",
+      "diffPixels": 0,
+      "format": "rgba-f16",
+      "madMs": 0.4137490000000028,
+      "maxLsbVsOracle": 0,
+      "medianMpixPerSec": 486.3015449501773,
+      "medianMs": 17.056084,
+      "peakRssBytes": 71385088,
+      "rawMs": [
+        17.056084,
+        17.469833,
+        16.212457999999998
+      ],
+      "scene": "page",
+      "simd": "neon",
+      "threads": 4,
+      "workingBytesEstimate": 33439744
+    },
+    {
+      "aa": "analytic",
+      "config": "fast:rgba-f16:simd:analytic:8",
+      "diffPixels": 0,
+      "format": "rgba-f16",
+      "madMs": 0.7315840000000016,
+      "maxLsbVsOracle": 0,
+      "medianMpixPerSec": 503.09362791742626,
+      "medianMs": 16.486792,
+      "peakRssBytes": 71892992,
+      "rawMs": [
+        22.839042,
+        16.486792,
+        15.755208
+      ],
+      "scene": "page",
+      "simd": "neon",
+      "threads": 8,
+      "workingBytesEstimate": 33701888
+    },
+    {
+      "aa": "analytic",
+      "config": "fast:rgba-f16:simd:analytic:10",
+      "diffPixels": 0,
+      "format": "rgba-f16",
+      "madMs": 1.9762089999999972,
+      "maxLsbVsOracle": 0,
+      "medianMpixPerSec": 262.23758812745115,
+      "medianMs": 31.629333000000003,
+      "peakRssBytes": 72400896,
+      "rawMs": [
+        31.629333000000003,
+        33.605542,
+        23.542707999999998
+      ],
+      "scene": "page",
+      "simd": "neon",
+      "threads": 10,
+      "workingBytesEstimate": 33832960
+    },
+    {
+      "aa": "analytic",
+      "config": "fast:rgba-f16:scalar:analytic:1",
+      "diffPixels": 0,
+      "format": "rgba-f16",
+      "madMs": 0.000542000000002929,
+      "maxLsbVsOracle": 0,
+      "medianMpixPerSec": 170.45827265991025,
+      "medianMs": 48.659416,
+      "peakRssBytes": 70860800,
+      "rawMs": [
+        48.659416,
+        48.659958,
+        47.671958000000004
+      ],
+      "scene": "page",
+      "simd": "scalar",
+      "threads": 1,
+      "workingBytesEstimate": 33243136
+    },
+    {
+      "aa": "ss8",
+      "config": "fast:rgba-f16:simd:ss8:1",
+      "diffPixels": 0,
+      "format": "rgba-f16",
+      "madMs": 0.081707999999999,
+      "maxLsbVsOracle": 0,
+      "medianMpixPerSec": 171.88878175773934,
+      "medianMs": 48.254458,
+      "peakRssBytes": 70860800,
+      "rawMs": [
+        49.986125,
+        48.254458,
+        48.17275
+      ],
+      "scene": "page",
+      "simd": "neon",
+      "threads": 1,
+      "workingBytesEstimate": 33243136
+    },
+    {
+      "aa": "analytic",
+      "config": "fast:rgba8:simd:analytic:1",
+      "diffPixels": 0,
+      "format": "rgba8",
+      "madMs": 2.8302499999999995,
+      "maxLsbVsOracle": 0,
+      "medianMpixPerSec": 161.21582983022307,
+      "medianMs": 51.449042,
+      "peakRssBytes": 70975488,
+      "rawMs": [
+        51.449042,
+        54.279292,
+        46.706292000000005
+      ],
+      "scene": "page",
+      "simd": "neon",
+      "threads": 1,
+      "workingBytesEstimate": 33243136
+    },
+    {
+      "aa": "analytic",
+      "config": "fast:rgba-f32:simd:analytic:1",
+      "diffPixels": 0,
+      "format": "rgba-f32",
+      "madMs": 0.11183400000000887,
+      "maxLsbVsOracle": 0,
+      "medianMpixPerSec": 176.3066961089326,
+      "medianMs": 47.045292,
+      "peakRssBytes": 70860800,
+      "rawMs": [
+        46.933457999999995,
+        48.924334,
+        47.045292
+      ],
+      "scene": "page",
+      "simd": "neon",
+      "threads": 1,
+      "workingBytesEstimate": 33243136
+    },
+    {
+      "aa": "ss8",
+      "config": "oracle",
+      "diffPixels": 0,
+      "format": "rgba-f32-oracle",
+      "madMs": 1.1146660000000281,
+      "maxLsbVsOracle": 0,
+      "medianMpixPerSec": 51.71201276839821,
+      "medianMs": 160.39600000000002,
+      "peakRssBytes": 203390976,
+      "rawMs": [
+        162.803542,
+        160.39600000000002,
+        159.281334
+      ],
+      "scene": "vector",
+      "simd": "scalar",
+      "threads": 1,
+      "workingBytesEstimate": 132710400
+    },
+    {
+      "aa": "analytic",
+      "config": "fast:rgba-f16:simd:analytic:1",
+      "diffPixels": 35365,
+      "format": "rgba-f16",
+      "madMs": 7.739541000000003,
+      "maxLsbVsOracle": 5,
+      "medianMpixPerSec": 44.004660746342786,
+      "medianMs": 188.489125,
+      "peakRssBytes": 70975488,
+      "rawMs": [
+        188.489125,
+        180.749584,
+        206.983958
+      ],
+      "scene": "vector",
+      "simd": "neon",
+      "threads": 1,
+      "workingBytesEstimate": 33243136
+    },
+    {
+      "aa": "analytic",
+      "config": "fast:rgba-f16:simd:analytic:2",
+      "diffPixels": 35365,
+      "format": "rgba-f16",
+      "madMs": 0.5790839999999946,
+      "maxLsbVsOracle": 5,
+      "medianMpixPerSec": 93.28324217568587,
+      "medianMs": 88.916292,
+      "peakRssBytes": 71073792,
+      "rawMs": [
+        88.916292,
+        88.337208,
+        91.768625
+      ],
+      "scene": "vector",
+      "simd": "neon",
+      "threads": 2,
+      "workingBytesEstimate": 33308672
+    },
+    {
+      "aa": "analytic",
+      "config": "fast:rgba-f16:simd:analytic:4",
+      "diffPixels": 35365,
+      "format": "rgba-f16",
+      "madMs": 2.595165999999999,
+      "maxLsbVsOracle": 5,
+      "medianMpixPerSec": 158.4137751228378,
+      "medianMs": 52.359083,
+      "peakRssBytes": 71434240,
+      "rawMs": [
+        52.359083,
+        49.763917,
+        62.345749999999995
+      ],
+      "scene": "vector",
+      "simd": "neon",
+      "threads": 4,
+      "workingBytesEstimate": 33439744
+    },
+    {
+      "aa": "analytic",
+      "config": "fast:rgba-f16:simd:analytic:8",
+      "diffPixels": 35365,
+      "format": "rgba-f16",
+      "madMs": 0.6750830000000008,
+      "maxLsbVsOracle": 5,
+      "medianMpixPerSec": 185.2060752522937,
+      "medianMs": 44.784708,
+      "peakRssBytes": 72155136,
+      "rawMs": [
+        44.109625,
+        49.005167,
+        44.784708
+      ],
+      "scene": "vector",
+      "simd": "neon",
+      "threads": 8,
+      "workingBytesEstimate": 33701888
+    },
+    {
+      "aa": "analytic",
+      "config": "fast:rgba-f16:simd:analytic:10",
+      "diffPixels": 35365,
+      "format": "rgba-f16",
+      "madMs": 2.9527920000000023,
+      "maxLsbVsOracle": 5,
+      "medianMpixPerSec": 194.71431758716506,
+      "medianMs": 42.597792000000005,
+      "peakRssBytes": 72335360,
+      "rawMs": [
+        42.597792000000005,
+        39.645,
+        48.654583
+      ],
+      "scene": "vector",
+      "simd": "neon",
+      "threads": 10,
+      "workingBytesEstimate": 33832960
+    },
+    {
+      "aa": "analytic",
+      "config": "fast:rgba-f16:scalar:analytic:1",
+      "diffPixels": 35365,
+      "format": "rgba-f16",
+      "madMs": 11.944708999999989,
+      "maxLsbVsOracle": 5,
+      "medianMpixPerSec": 47.04687870017569,
+      "medianMs": 176.30075,
+      "peakRssBytes": 71073792,
+      "rawMs": [
+        176.30075,
+        244.559375,
+        164.356041
+      ],
+      "scene": "vector",
+      "simd": "scalar",
+      "threads": 1,
+      "workingBytesEstimate": 33243136
+    },
+    {
+      "aa": "ss8",
+      "config": "fast:rgba-f16:simd:ss8:1",
+      "diffPixels": 0,
+      "format": "rgba-f16",
+      "madMs": 4.853792000000027,
+      "maxLsbVsOracle": 0,
+      "medianMpixPerSec": 43.87168045472523,
+      "medianMs": 189.06045799999998,
+      "peakRssBytes": 71024640,
+      "rawMs": [
+        193.91425,
+        189.06045799999998,
+        183.006833
+      ],
+      "scene": "vector",
+      "simd": "neon",
+      "threads": 1,
+      "workingBytesEstimate": 33243136
+    },
+    {
+      "aa": "analytic",
+      "config": "fast:rgba8:simd:analytic:1",
+      "diffPixels": 35365,
+      "format": "rgba8",
+      "madMs": 3.8305830000000185,
+      "maxLsbVsOracle": 5,
+      "medianMpixPerSec": 42.961863731892365,
+      "medianMs": 193.06425,
+      "peakRssBytes": 70942720,
+      "rawMs": [
+        164.98874999999998,
+        193.06425,
+        196.894833
+      ],
+      "scene": "vector",
+      "simd": "neon",
+      "threads": 1,
+      "workingBytesEstimate": 33243136
+    },
+    {
+      "aa": "analytic",
+      "config": "fast:rgba-f32:simd:analytic:1",
+      "diffPixels": 35365,
+      "format": "rgba-f32",
+      "madMs": 14.261042000000003,
+      "maxLsbVsOracle": 5,
+      "medianMpixPerSec": 39.68874347918691,
+      "medianMs": 208.986208,
+      "peakRssBytes": 70959104,
+      "rawMs": [
+        208.986208,
+        162.55866699999999,
+        223.24725
+      ],
+      "scene": "vector",
+      "simd": "neon",
+      "threads": 1,
+      "workingBytesEstimate": 33243136
+    },
+    {
+      "aa": "ss8",
+      "config": "oracle",
+      "diffPixels": 0,
+      "format": "rgba-f32-oracle",
+      "madMs": 18.259333999999996,
+      "maxLsbVsOracle": 0,
+      "medianMpixPerSec": 91.68299375747844,
+      "medianMs": 90.46825,
+      "peakRssBytes": 288800768,
+      "rawMs": [
+        72.208916,
+        90.46825,
+        111.73183300000001
+      ],
+      "scene": "blur",
+      "simd": "scalar",
+      "threads": 1,
+      "workingBytesEstimate": 132710400
+    },
+    {
+      "aa": "analytic",
+      "config": "fast:rgba-f16:simd:analytic:1",
+      "diffPixels": 0,
+      "format": "rgba-f16",
+      "madMs": 6.977041,
+      "maxLsbVsOracle": 0,
+      "medianMpixPerSec": 104.68624285777085,
+      "medianMs": 79.231041,
+      "peakRssBytes": 288833536,
+      "rawMs": [
+        72.254,
+        79.231041,
+        108.708
+      ],
+      "scene": "blur",
+      "simd": "neon",
+      "threads": 1,
+      "workingBytesEstimate": 132710400
+    },
+    {
+      "aa": "analytic",
+      "config": "fast:rgba-f16:simd:analytic:2",
+      "diffPixels": 0,
+      "format": "rgba-f16",
+      "madMs": 43.99779100000001,
+      "maxLsbVsOracle": 0,
+      "medianMpixPerSec": 55.39719220442675,
+      "medianMs": 149.726,
+      "peakRssBytes": 288817152,
+      "rawMs": [
+        83.197042,
+        193.723791,
+        149.726
+      ],
+      "scene": "blur",
+      "simd": "neon",
+      "threads": 2,
+      "workingBytesEstimate": 132710400
+    },
+    {
+      "aa": "analytic",
+      "config": "fast:rgba-f16:simd:analytic:4",
+      "diffPixels": 0,
+      "format": "rgba-f16",
+      "madMs": 0.534333999999987,
+      "maxLsbVsOracle": 0,
+      "medianMpixPerSec": 101.44023139095991,
+      "medianMs": 81.766375,
+      "peakRssBytes": 288833536,
+      "rawMs": [
+        81.766375,
+        88.26358400000001,
+        81.23204100000001
+      ],
+      "scene": "blur",
+      "simd": "neon",
+      "threads": 4,
+      "workingBytesEstimate": 132710400
+    },
+    {
+      "aa": "analytic",
+      "config": "fast:rgba-f16:simd:analytic:8",
+      "diffPixels": 0,
+      "format": "rgba-f16",
+      "madMs": 0.11145799999999895,
+      "maxLsbVsOracle": 0,
+      "medianMpixPerSec": 109.60464482453895,
+      "medianMs": 75.675625,
+      "peakRssBytes": 288735232,
+      "rawMs": [
+        75.675625,
+        77.32145799999999,
+        75.564167
+      ],
+      "scene": "blur",
+      "simd": "neon",
+      "threads": 8,
+      "workingBytesEstimate": 132710400
+    },
+    {
+      "aa": "analytic",
+      "config": "fast:rgba-f16:simd:analytic:10",
+      "diffPixels": 0,
+      "format": "rgba-f16",
+      "madMs": 1.0183329999999984,
+      "maxLsbVsOracle": 0,
+      "medianMpixPerSec": 106.32147872687872,
+      "medianMs": 78.012459,
+      "peakRssBytes": 288833536,
+      "rawMs": [
+        73.90287500000001,
+        78.012459,
+        79.030792
+      ],
+      "scene": "blur",
+      "simd": "neon",
+      "threads": 10,
+      "workingBytesEstimate": 132710400
+    },
+    {
+      "aa": "analytic",
+      "config": "fast:rgba-f16:scalar:analytic:1",
+      "diffPixels": 0,
+      "format": "rgba-f16",
+      "madMs": 1.5162079999999918,
+      "maxLsbVsOracle": 0,
+      "medianMpixPerSec": 96.66672855183359,
+      "medianMs": 85.804083,
+      "peakRssBytes": 288768000,
+      "rawMs": [
+        73.316541,
+        87.320291,
+        85.804083
+      ],
+      "scene": "blur",
+      "simd": "scalar",
+      "threads": 1,
+      "workingBytesEstimate": 132710400
+    },
+    {
+      "aa": "ss8",
+      "config": "fast:rgba-f16:simd:ss8:1",
+      "diffPixels": 0,
+      "format": "rgba-f16",
+      "madMs": 0.5142499999999899,
+      "maxLsbVsOracle": 0,
+      "medianMpixPerSec": 96.01787332704535,
+      "medianMs": 86.38391700000001,
+      "peakRssBytes": 288833536,
+      "rawMs": [
+        86.38391700000001,
+        86.898167,
+        77.62029199999999
+      ],
+      "scene": "blur",
+      "simd": "neon",
+      "threads": 1,
+      "workingBytesEstimate": 132710400
+    },
+    {
+      "aa": "analytic",
+      "config": "fast:rgba8:simd:analytic:1",
+      "diffPixels": 0,
+      "format": "rgba8",
+      "madMs": 0.4407500000000084,
+      "maxLsbVsOracle": 0,
+      "medianMpixPerSec": 101.96533687487822,
+      "medianMs": 81.345291,
+      "peakRssBytes": 288817152,
+      "rawMs": [
+        96.265416,
+        80.904541,
+        81.345291
+      ],
+      "scene": "blur",
+      "simd": "neon",
+      "threads": 1,
+      "workingBytesEstimate": 132710400
+    },
+    {
+      "aa": "analytic",
+      "config": "fast:rgba-f32:simd:analytic:1",
+      "diffPixels": 0,
+      "format": "rgba-f32",
+      "madMs": 4.003959000000009,
+      "maxLsbVsOracle": 0,
+      "medianMpixPerSec": 91.01510581477169,
+      "medianMs": 91.13212499999999,
+      "peakRssBytes": 288735232,
+      "rawMs": [
+        95.136084,
+        91.13212499999999,
+        71.37579199999999
+      ],
+      "scene": "blur",
+      "simd": "neon",
+      "threads": 1,
+      "workingBytesEstimate": 132710400
+    }
+  ],
+  "schema": "aux-engine/raster-bench/1",
+  "simdDetected": "neon",
+  "tileSize": 64,
+  "warmup": 1,
+  "width": 3840
+}

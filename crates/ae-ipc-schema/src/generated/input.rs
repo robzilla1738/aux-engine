@@ -1331,9 +1331,9 @@ pub fn decode_host_to_renderer(
     Ok(msg)
 }
 
-/// Decodes and dispatches one [`HostToRenderer`] message to `endpoint`.
+/// Decodes and dispatches one [`HostToRenderer`] message to `receiver`.
 pub fn dispatch_host_to_renderer<H: HostToRendererHandler>(
-    endpoint: &mut H,
+    receiver: &mut H,
     bytes: &[u8],
     handles: &[RawHandle],
 ) -> Result<(), H::Error> {
@@ -1344,19 +1344,19 @@ pub fn dispatch_host_to_renderer<H: HostToRendererHandler>(
             nav,
             event_id,
             event,
-        } => endpoint.on_dispatch(view, nav, event_id, event),
+        } => receiver.on_dispatch(view, nav, event_id, event),
         HostToRenderer::SetPointerCapture {
             view,
             pointer_id,
             target_handle,
-        } => endpoint.on_set_pointer_capture(view, pointer_id, target_handle),
+        } => receiver.on_set_pointer_capture(view, pointer_id, target_handle),
         HostToRenderer::ReleasePointerCapture { view, pointer_id } => {
-            endpoint.on_release_pointer_capture(view, pointer_id)
+            receiver.on_release_pointer_capture(view, pointer_id)
         }
         HostToRenderer::SetFocus { view, nav, focused } => {
-            endpoint.on_set_focus(view, nav, focused)
+            receiver.on_set_focus(view, nav, focused)
         }
-        HostToRenderer::Ping { nonce } => endpoint.on_ping(nonce),
+        HostToRenderer::Ping { nonce } => receiver.on_ping(nonce),
     }
 }
 
@@ -1574,9 +1574,9 @@ pub fn decode_renderer_to_host(
     Ok(msg)
 }
 
-/// Decodes and dispatches one [`RendererToHost`] message to `endpoint`.
+/// Decodes and dispatches one [`RendererToHost`] message to `receiver`.
 pub fn dispatch_renderer_to_host<H: RendererToHostHandler>(
-    endpoint: &mut H,
+    receiver: &mut H,
     bytes: &[u8],
     handles: &[RawHandle],
 ) -> Result<(), H::Error> {
@@ -1591,7 +1591,7 @@ pub fn dispatch_renderer_to_host<H: RendererToHostHandler>(
             painted,
             hover_changed,
             timing,
-        } => endpoint.on_ack(
+        } => receiver.on_ack(
             view,
             nav,
             event_id,
@@ -1601,13 +1601,13 @@ pub fn dispatch_renderer_to_host<H: RendererToHostHandler>(
             hover_changed,
             timing,
         ),
-        RendererToHost::SetCursor { view, cursor } => endpoint.on_set_cursor(view, cursor),
+        RendererToHost::SetCursor { view, cursor } => receiver.on_set_cursor(view, cursor),
         RendererToHost::CaptureChanged {
             view,
             pointer_id,
             captured,
-        } => endpoint.on_capture_changed(view, pointer_id, captured),
-        RendererToHost::Pong { nonce } => endpoint.on_pong(nonce),
+        } => receiver.on_capture_changed(view, pointer_id, captured),
+        RendererToHost::Pong { nonce } => receiver.on_pong(nonce),
     }
 }
 

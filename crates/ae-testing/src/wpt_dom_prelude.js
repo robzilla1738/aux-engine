@@ -2069,6 +2069,18 @@
     },
     action_sequence: function (actions, context) {
       return test_driver_call("action_sequence", [actions, context]);
+    },
+    delete_all_cookies: function () {
+      return test_driver_call("delete_all_cookies", []);
+    },
+    get_all_cookies: function () {
+      return test_driver_call("get_all_cookies", []);
+    },
+    get_named_cookie: function (name) {
+      return test_driver_call("get_named_cookie", [name]);
+    },
+    set_test_context: function (context) {
+      return test_driver_call("set_test_context", [context]);
     }
   };
 

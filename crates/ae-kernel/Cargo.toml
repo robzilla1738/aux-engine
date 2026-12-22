@@ -8,10 +8,13 @@ publish.workspace = true
 
 [dependencies]
 ae-base.workspace = true
+ae-codec.workspace = true
 ae-ipc.workspace = true
 ae-ipc-schema.workspace = true
 ae-net.workspace = true
+ae-pdf.workspace = true
 ae-sandbox.workspace = true
+ae-storage.workspace = true
 ae-url.workspace = true
 
 [lints]

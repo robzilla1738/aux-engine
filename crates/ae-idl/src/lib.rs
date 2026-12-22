@@ -13,6 +13,7 @@
 pub mod ast;
 pub mod codegen_fuzz;
 pub mod codegen_rust;
+pub mod codegen_vest;
 pub mod parser;
 pub mod validate;
 
@@ -220,6 +221,46 @@ mod tests {
         assert!(!code.contains("Clone, PartialEq, Eq)]\npub struct Inner"));
         assert!(!code.contains("Clone, PartialEq, Eq)]\npub struct Outer"));
         assert!(!code.contains("Clone, PartialEq, Eq)]\npub enum Client"));
+        Ok(())
+    }
+
+    #[test]
+    fn emits_legacy_header_len16_vest_and_handshake_fuzz_guards() -> Result<(), String> {
+        let src = "
+            interface LegacyDemo @id(9) @version(5) @legacy_header {
+                const MAX_ITEMS = 128;
+                messages Peer {
+                    Hello = 1 @handshake {
+                        min_v: u16,
+                    }
+                    Echo = 2 {
+                        label: string16[64],
+                        blob: bytes16[64],
+                        items: vec16<u8>[MAX_ITEMS],
+                    }
+                }
+            }
+        ";
+        let schema = parse_and_validate(&[src])?;
+        let rust = codegen_rust::generate_rust_modules(&schema);
+        let code = &rust["legacy_demo.rs"];
+        assert!(code.contains("write_legacy_header(INTERFACE_VERSION, 1)"));
+        assert!(code.contains("read_legacy_header(INTERFACE_VERSION, &[1])"));
+        assert!(code.contains("write_str16"));
+        assert!(code.contains("write_bytes16"));
+        assert!(code.contains("write_len16"));
+
+        let vest = codegen_vest::generate_vest_specs(&schema);
+        let spec = &vest["legacy_demo.vest"];
+        assert!(spec.contains("const MAX_ITEMS: u32 = 128;"));
+        assert!(spec.contains("legacy 3-byte header"));
+        assert!(spec.contains("utf8_bytes<len: u16le | { 0..=64 }>"));
+        assert!(spec.contains("Vec<u8, len: u16le | { 0..=MAX_ITEMS }>"));
+
+        let fuzz = codegen_fuzz::generate_fuzz_targets(&schema);
+        let target = &fuzz["ipc_legacy_demo.rs"];
+        assert!(target.contains("re.bytes[2..], data[2..]"));
+        assert!(target.contains("re.bytes[2..], enc.bytes[2..]"));
         Ok(())
     }
 }

@@ -170,6 +170,10 @@ pub(crate) fn raw_waitpid(pid: i32, status: &mut i32) -> i32 {
 
 const F_SETFD: i32 = 2;
 
+/// Environment variable carrying the optional scoped read/write directory for
+/// `Storage` or `Network` child processes.
+pub const SANDBOX_RW_DIR_ENV: &str = "AE_SANDBOX_RW_DIR";
+
 /// Spawns `executable` with a fresh Unix socket pair inherited on [`INHERITED_IPC_FD`].
 ///
 /// The child process MUST call [`apply_current_process_sandbox`] immediately at startup
@@ -181,6 +185,31 @@ pub fn spawn_sandboxed_child(
     executable: &Path,
     profile: SandboxProfile,
 ) -> Result<SandboxedChild, SandboxError> {
+    spawn_sandboxed_child_with_scope(executable, profile, &SandboxScope::default(), &[])
+}
+
+/// Spawns `executable` for `profile` with an explicit [`SandboxScope`] and
+/// optional allowlisted environment pairs passed before sandbox lockdown.
+///
+/// # Errors
+/// Returns [`SandboxError::PolicyFailed`] if `scope` is disallowed for `profile`,
+/// or [`SandboxError::Io`] if socket creation or process spawn fails.
+pub fn spawn_sandboxed_child_with_scope(
+    executable: &Path,
+    profile: SandboxProfile,
+    scope: &SandboxScope,
+    extra_env: &[(&str, &str)],
+) -> Result<SandboxedChild, SandboxError> {
+    let allows_dir = matches!(profile, SandboxProfile::Network | SandboxProfile::Storage);
+    if let Some(dir) = scope.allowed_rw_dir.as_deref() {
+        if !allows_dir {
+            return Err(SandboxError::PolicyFailed(format!(
+                "{profile:?} role does not permit a scoped filesystem directory"
+            )));
+        }
+        validate_scoped_rw_dir(dir)?;
+    }
+    validate_extra_env(extra_env)?;
     let (kernel_stream, child_stream) = UnixStream::pair()?;
     let child_fd = child_stream.as_raw_fd();
 
@@ -191,6 +220,12 @@ pub fn spawn_sandboxed_child(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::inherit());
+    if let Some(dir) = scope.allowed_rw_dir.as_deref() {
+        cmd.env(SANDBOX_RW_DIR_ENV, dir);
+    }
+    for (key, value) in extra_env {
+        cmd.env(key, value);
+    }
 
     // SAFETY: The closure runs in the forked child immediately before `exec` and performs
     // only async-signal-safe syscalls (`dup2` / `fcntl`) to bind `child_fd` onto
@@ -208,6 +243,45 @@ pub fn spawn_sandboxed_child(
         child,
         channel: KernelChannel::from_stream(kernel_stream),
     })
+}
+
+fn validate_scoped_rw_dir(dir: &Path) -> Result<(), SandboxError> {
+    if !dir.is_absolute() {
+        return Err(SandboxError::PolicyFailed(
+            "scoped directory must be an absolute path".to_owned(),
+        ));
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let home_path = Path::new(&home);
+        let canon_home =
+            std::fs::canonicalize(home_path).unwrap_or_else(|_| home_path.to_path_buf());
+        let canon_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        if home_path.starts_with(dir) || canon_home.starts_with(&canon_dir) {
+            return Err(SandboxError::PolicyFailed(
+                "scoped directory must not be `$HOME` or an ancestor of `$HOME`".to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_extra_env(extra_env: &[(&str, &str)]) -> Result<(), SandboxError> {
+    for (key, _) in extra_env {
+        let reserved = matches!(
+            *key,
+            INHERITED_IPC_ENV
+                | "AE_SANDBOX_PROFILE"
+                | SANDBOX_RW_DIR_ENV
+                | "LD_PRELOAD"
+                | "DYLD_INSERT_LIBRARIES"
+        );
+        if reserved || key.is_empty() || key.contains('=') || key.contains('\0') {
+            return Err(SandboxError::PolicyFailed(format!(
+                "extra_env key is reserved or invalid: {key:?}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn install_inherited_fd(child_fd: i32) -> io::Result<()> {
@@ -619,9 +693,9 @@ mod os_sandbox {
 
     pub(super) fn apply_with_scope(
         profile: SandboxProfile,
-        _scope: &SandboxScope,
+        scope: &SandboxScope,
     ) -> Result<(), SandboxError> {
-        linux::apply(profile)
+        linux::apply(profile, scope)
     }
 
     pub(super) fn check_ptrace_blocked(_fork_blocked: bool) -> bool {
@@ -1137,5 +1211,67 @@ mod tests {
     #[test]
     fn platform_sandbox_enforcement_matches_current_backend() {
         assert_eq!(super::is_sandbox_enforced(), cfg!(target_os = "macos"));
+    }
+
+    #[test]
+    fn spawn_rejects_reserved_extra_env_keys() {
+        let exe = std::path::Path::new("/usr/bin/true");
+        let scope = super::SandboxScope::default();
+        for key in [
+            super::INHERITED_IPC_ENV,
+            "AE_SANDBOX_PROFILE",
+            super::SANDBOX_RW_DIR_ENV,
+            "LD_PRELOAD",
+            "DYLD_INSERT_LIBRARIES",
+        ] {
+            let err = super::spawn_sandboxed_child_with_scope(
+                exe,
+                super::SandboxProfile::Storage,
+                &scope,
+                &[(key, "override")],
+            );
+            assert!(
+                matches!(err, Err(super::SandboxError::PolicyFailed(_))),
+                "expected rejection for {key}"
+            );
+        }
+    }
+
+    #[test]
+    fn spawn_rejects_home_and_home_ancestor_scoped_dir() {
+        let exe = std::path::Path::new("/usr/bin/true");
+        assert!(matches!(
+            super::validate_scoped_rw_dir(std::path::Path::new("relative/dir")),
+            Err(super::SandboxError::PolicyFailed(_))
+        ));
+        if let Some(home) = std::env::var_os("HOME") {
+            let home_path = std::path::PathBuf::from(home);
+            let scope_home = super::SandboxScope {
+                allowed_rw_dir: Some(home_path.clone()),
+            };
+            assert!(matches!(
+                super::spawn_sandboxed_child_with_scope(
+                    exe,
+                    super::SandboxProfile::Storage,
+                    &scope_home,
+                    &[],
+                ),
+                Err(super::SandboxError::PolicyFailed(_))
+            ));
+            if let Some(parent) = home_path.parent() {
+                let scope_parent = super::SandboxScope {
+                    allowed_rw_dir: Some(parent.to_path_buf()),
+                };
+                assert!(matches!(
+                    super::spawn_sandboxed_child_with_scope(
+                        exe,
+                        super::SandboxProfile::Storage,
+                        &scope_parent,
+                        &[],
+                    ),
+                    Err(super::SandboxError::PolicyFailed(_))
+                ));
+            }
+        }
     }
 }

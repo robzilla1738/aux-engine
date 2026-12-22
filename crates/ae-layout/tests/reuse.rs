@@ -59,7 +59,7 @@ fn style(declarations: &str) -> Arc<ComputedStyle> {
     for declaration in declarations.split(';') {
         if let Some((name, value)) = declaration.split_once(':') {
             properties.insert(
-                name.to_owned(),
+                name,
                 compute_value(name, &parse_component_values_str(value)),
             );
         }

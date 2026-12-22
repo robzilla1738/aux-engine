@@ -1,0 +1,354 @@
+#![forbid(unsafe_code)]
+
+//! Integration tests for the sandboxed `ae-storage-proc` process (STO-05).
+
+use std::io;
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use ae_base::{SiteKey, StoragePartitionId};
+use ae_ipc_schema::generated::storage::{
+    ClientToStorage, Durability, KvEntry, StorageErrorCode, StorageReqId, StorageToClient,
+    StoreKind, TxId, WriteOp,
+};
+use ae_kernel::storage_proc::{StorageProcessClient, StorageScopeHeader, encode_utf16_le};
+use ae_sandbox::{SandboxProfile, apply_current_process_sandbox};
+
+const RENDERER_PROBE_ENV: &str = "AE_STO05_RENDERER_PROBE_FILE";
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        Self(std::env::temp_dir().join(format!("ae-sto05-{tag}-{}-{nanos}", std::process::id())))
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn u16_bytes(s: &str) -> Vec<u8> {
+    let units: Vec<u16> = s.encode_utf16().collect();
+    encode_utf16_le(&units)
+}
+
+fn req(id: u64) -> Result<StorageReqId, String> {
+    StorageReqId::new(id).ok_or_else(|| "req id must be nonzero".to_owned())
+}
+
+fn tx(id: u64) -> Result<TxId, String> {
+    TxId::new(id).ok_or_else(|| "tx id must be nonzero".to_owned())
+}
+
+fn site(host: &str) -> Result<SiteKey, String> {
+    SiteKey::new("https", host).map_err(|err| err.to_string())
+}
+
+fn seed_scope(client: &mut StorageProcessClient, scope: &StorageScopeHeader) -> Result<(), String> {
+    let opened = client
+        .call(
+            scope,
+            ClientToStorage::OpenBucket {
+                req_id: req(1)?,
+                name: "default".to_owned(),
+                durability: Durability::Relaxed,
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    assert!(matches!(opened, StorageToClient::BucketOpened { .. }));
+
+    let put_relaxed = client
+        .call(
+            scope,
+            ClientToStorage::Put {
+                req_id: req(2)?,
+                kind: StoreKind::LocalStorage,
+                store: "default".to_owned(),
+                key: u16_bytes("session"),
+                value: u16_bytes("relaxed-val"),
+                blob_pipe: None,
+                durability: Durability::Relaxed,
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    assert!(matches!(put_relaxed, StorageToClient::Ack { .. }));
+
+    let put_strict = client
+        .call(
+            scope,
+            ClientToStorage::Put {
+                req_id: req(3)?,
+                kind: StoreKind::LocalStorage,
+                store: "default".to_owned(),
+                key: u16_bytes("token"),
+                value: u16_bytes("strict-val"),
+                blob_pipe: None,
+                durability: Durability::Strict,
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    assert!(matches!(put_strict, StorageToClient::Ack { .. }));
+
+    let batch = client
+        .call(
+            scope,
+            ClientToStorage::CommitWriteSet {
+                req_id: req(4)?,
+                tx_id: tx(1)?,
+                kind: StoreKind::LocalStorage,
+                store: "default".to_owned(),
+                ops: vec![
+                    WriteOp::PutInline(KvEntry {
+                        key: u16_bytes("k1"),
+                        value: u16_bytes("v1"),
+                        total_len: 4,
+                        is_blob: false,
+                    }),
+                    WriteOp::PutInline(KvEntry {
+                        key: u16_bytes("k2"),
+                        value: u16_bytes("v2"),
+                        total_len: 4,
+                        is_blob: false,
+                    }),
+                    WriteOp::Delete(u16_bytes("k2")),
+                ],
+                durability: Durability::Relaxed,
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    assert!(matches!(batch, StorageToClient::Ack { .. }));
+
+    let persisted = client
+        .call(scope, ClientToStorage::Persist { req_id: req(5)? })
+        .map_err(|e| e.to_string())?;
+    assert!(matches!(
+        persisted,
+        StorageToClient::Quota { info, .. } if info.persisted && info.usage_bytes > 0
+    ));
+    Ok(())
+}
+
+fn verify_isolation_and_validation(
+    client: &mut StorageProcessClient,
+    scope_a: &StorageScopeHeader,
+    other_scopes: &[&StorageScopeHeader],
+) -> Result<(), String> {
+    // Other sites and partitions must not observe scope_a's entries.
+    for other in other_scopes {
+        let got = client
+            .call(
+                other,
+                ClientToStorage::Get {
+                    req_id: req(6)?,
+                    kind: StoreKind::LocalStorage,
+                    store: "default".to_owned(),
+                    key: u16_bytes("token"),
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        assert!(matches!(got, StorageToClient::Value { found: false, .. }));
+    }
+
+    // Odd-byte UTF-16 payload returns typed InvalidArgument without crashing the child.
+    let bad = client
+        .call(
+            scope_a,
+            ClientToStorage::Get {
+                req_id: req(7)?,
+                kind: StoreKind::LocalStorage,
+                store: "default".to_owned(),
+                key: vec![1, 2, 3],
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    assert!(matches!(
+        bad,
+        StorageToClient::Failed {
+            code: StorageErrorCode::InvalidArgument,
+            ..
+        }
+    ));
+    Ok(())
+}
+
+fn verify_recovery_after_kill(
+    client: &mut StorageProcessClient,
+    scope_a: &StorageScopeHeader,
+    initial_pid: u32,
+) -> Result<(), String> {
+    let status = Command::new("kill")
+        .args(["-9", &initial_pid.to_string()])
+        .status()
+        .map_err(|e| e.to_string())?;
+    assert!(status.success(), "kill -9 failed");
+
+    for (id, k, expected) in [
+        (8, "session", "relaxed-val"),
+        (9, "token", "strict-val"),
+        (10, "k1", "v1"),
+    ] {
+        let got = client
+            .call(
+                scope_a,
+                ClientToStorage::Get {
+                    req_id: req(id)?,
+                    kind: StoreKind::LocalStorage,
+                    store: "default".to_owned(),
+                    key: u16_bytes(k),
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(
+            got,
+            StorageToClient::Value {
+                req_id: req(id)?,
+                found: true,
+                bytes: u16_bytes(expected),
+                total_len: u16_bytes(expected).len() as u64,
+                blob_pipe: None,
+            }
+        );
+    }
+    assert_eq!(client.restart_count(), 1);
+    assert_ne!(client.child_pid(), initial_pid);
+
+    let scan = client
+        .call(
+            scope_a,
+            ClientToStorage::Scan {
+                req_id: req(11)?,
+                kind: StoreKind::LocalStorage,
+                store: "default".to_owned(),
+                start_key: Vec::new(),
+                end_key: Vec::new(),
+                credit: 16,
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    assert!(matches!(
+        scan,
+        StorageToClient::ScanBatch {
+            entries,
+            done: true,
+            ..
+        } if entries.len() == 3
+    ));
+
+    let quota = client
+        .call(scope_a, ClientToStorage::GetQuota { req_id: req(12)? })
+        .map_err(|e| e.to_string())?;
+    assert!(matches!(
+        quota,
+        StorageToClient::Quota { info, .. } if info.persisted && info.usage_bytes > 0
+    ));
+    Ok(())
+}
+
+#[test]
+fn storage_process_round_trips_isolates_scopes_and_survives_sigkill() -> Result<(), String> {
+    if let Some(target) = std::env::var_os(RENDERER_PROBE_ENV) {
+        apply_current_process_sandbox(SandboxProfile::Renderer)
+            .map_err(|err| format!("apply renderer sandbox: {err}"))?;
+        let denied = matches!(
+            std::fs::File::open(target),
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied
+        );
+        if denied {
+            return Ok(());
+        }
+        return Err("renderer sandbox unexpectedly opened storage profile file".to_owned());
+    }
+
+    let dir = TempDir::new("restart");
+    let exe = PathBuf::from(env!("CARGO_BIN_EXE_ae-storage-proc"));
+    let mut client =
+        StorageProcessClient::spawn(&exe, &dir.0, 1024 * 1024).map_err(|e| e.to_string())?;
+    let initial_pid = client.child_pid();
+
+    let scope_a = StorageScopeHeader::new(
+        StoragePartitionId::new(1),
+        &site("a.example")?,
+        "https://a.example",
+        "default",
+    )
+    .map_err(|e| e.to_string())?;
+    let scope_b = StorageScopeHeader::new(
+        StoragePartitionId::new(1),
+        &site("b.example")?,
+        "https://b.example",
+        "default",
+    )
+    .map_err(|e| e.to_string())?;
+    let scope_p2 = StorageScopeHeader::new(
+        StoragePartitionId::new(2),
+        &site("a.example")?,
+        "https://a.example",
+        "default",
+    )
+    .map_err(|e| e.to_string())?;
+
+    seed_scope(&mut client, &scope_a)?;
+    verify_isolation_and_validation(&mut client, &scope_a, &[&scope_b, &scope_p2])?;
+    verify_recovery_after_kill(&mut client, &scope_a, initial_pid)?;
+    client.shutdown();
+    Ok(())
+}
+
+#[test]
+fn sandboxed_renderer_cannot_open_storage_profile_file() -> Result<(), String> {
+    let dir = TempDir::new("renderer-deny");
+    let exe = PathBuf::from(env!("CARGO_BIN_EXE_ae-storage-proc"));
+    let mut client =
+        StorageProcessClient::spawn(&exe, &dir.0, 1024 * 1024).map_err(|e| e.to_string())?;
+    let scope = StorageScopeHeader::new(
+        StoragePartitionId::new(1),
+        &site("secret.example")?,
+        "https://secret.example",
+        "default",
+    )
+    .map_err(|e| e.to_string())?;
+    let ack = client
+        .call(
+            &scope,
+            ClientToStorage::Put {
+                req_id: req(1)?,
+                kind: StoreKind::LocalStorage,
+                store: "default".to_owned(),
+                key: u16_bytes("k"),
+                value: u16_bytes("secret"),
+                blob_pipe: None,
+                durability: Durability::Strict,
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    assert!(matches!(ack, StorageToClient::Ack { .. }));
+
+    let db_file = client.profile_dir().join("registry").join("data.db");
+    assert!(db_file.exists(), "expected storage registry data.db");
+
+    let current = std::env::current_exe().map_err(|e| e.to_string())?;
+    let probe = Command::new(current)
+        .args([
+            "--exact",
+            "storage_process_round_trips_isolates_scopes_and_survives_sigkill",
+            "--nocapture",
+        ])
+        .env(RENDERER_PROBE_ENV, &db_file)
+        .output()
+        .map_err(|e| e.to_string())?;
+    client.shutdown();
+    assert!(
+        probe.status.success(),
+        "renderer probe failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&probe.stdout),
+        String::from_utf8_lossy(&probe.stderr)
+    );
+    Ok(())
+}

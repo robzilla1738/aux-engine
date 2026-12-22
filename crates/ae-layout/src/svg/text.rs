@@ -40,7 +40,7 @@ impl SvgTextRun {
         let mut used = used::resolve(&style, &Inherited::detached())?;
         used.font.size_px *= scale;
         style.properties.insert(
-            "font-size".into(),
+            "font-size",
             PropertyValue::LengthPercentage(LengthPercentage::Length(
                 used.font.size_px,
                 LengthUnit::Px,
@@ -137,7 +137,7 @@ impl SvgTextRun {
         let mut used = used::resolve(&style, &Inherited::detached())?;
         used.font.size_px *= scale;
         style.properties.insert(
-            "font-size".into(),
+            "font-size",
             PropertyValue::LengthPercentage(LengthPercentage::Length(
                 used.font.size_px,
                 LengthUnit::Px,

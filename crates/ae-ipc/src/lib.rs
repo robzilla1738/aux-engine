@@ -369,6 +369,32 @@ impl KernelChannel {
         self.wire.write_frame(payload)
     }
 
+    /// Sends an already-encoded frame with `fd` attached via `SCM_RIGHTS`.
+    ///
+    /// # Errors
+    /// Returns [`IpcError`] on socket write failure or an oversized payload.
+    pub fn send_raw_with_fd(
+        &mut self,
+        payload: &[u8],
+        fd: std::os::fd::RawFd,
+    ) -> Result<(), IpcError> {
+        self.wire.write_frame_with_fd(payload, fd)
+    }
+
+    /// Takes the oldest descriptor received with a frame.
+    pub fn take_fd(&mut self) -> Option<std::os::fd::OwnedFd> {
+        self.wire.take_fd()
+    }
+
+    /// Receives the next raw frame, giving up after `deadline`.
+    ///
+    /// # Errors
+    /// Returns [`IpcError::Timeout`] when the deadline expires, or [`IpcError`]
+    /// on EOF or an oversized frame.
+    pub fn recv_raw_within(&mut self, deadline: Duration) -> Result<Vec<u8>, IpcError> {
+        self.wire.read_frame(Some(deadline))
+    }
+
     /// Receives the next frame without decoding it.
     ///
     /// # Errors
@@ -462,6 +488,18 @@ impl RendererChannel {
     /// Returns [`IpcError`] on socket write failure or an oversized payload.
     pub fn send_raw(&mut self, payload: &[u8]) -> Result<(), IpcError> {
         self.wire.write_frame(payload)
+    }
+
+    /// Sends an already-encoded frame with `fd` attached via `SCM_RIGHTS`.
+    ///
+    /// # Errors
+    /// Returns [`IpcError`] on socket write failure or an oversized payload.
+    pub fn send_raw_with_fd(
+        &mut self,
+        payload: &[u8],
+        fd: std::os::fd::RawFd,
+    ) -> Result<(), IpcError> {
+        self.wire.write_frame_with_fd(payload, fd)
     }
 
     /// Receives the next frame without decoding it.

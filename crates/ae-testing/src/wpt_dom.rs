@@ -1099,6 +1099,369 @@ fn is_testharness_candidate(path: &Path) -> bool {
         })
 }
 
+/// Options for [`run_wptserve`].
+#[derive(Debug, Clone)]
+pub struct WptServeRunOptions {
+    /// Full live `wptserve` test URL (HTTP, HTTPS, or HTTP/2).
+    pub url: String,
+    /// Local `wptserve` endpoints and trusted test CA certificate path.
+    pub server: crate::wpt_server::WptServeConfig,
+    /// Optional WPT corpus root used for local layout assets (not test fetches).
+    pub corpus_root: Option<PathBuf>,
+    /// Per-script instruction budget; [`INSTRUCTION_FUEL`] when `None`.
+    pub fuel: Option<u64>,
+}
+
+/// Executes a single WPT test URL against a live local `wptserve` instance.
+///
+/// Fetches the test document, external classic `<script>` dependencies, and all
+/// runtime `fetch()` calls through [`crate::wpt_server::WptServeClient`] over
+/// real HTTP/1.1, HTTPS (CA-verified), and HTTP/2, with per-test cookie storage
+/// and nonce-scoped `test_driver` cookie commands.
+///
+/// # Errors
+/// Returns [`WptDomError::Usage`] when `options.url` is invalid or the TLS CA
+/// configuration cannot be loaded.
+#[allow(clippy::too_many_lines)]
+pub fn run_wptserve(options: &WptServeRunOptions) -> Result<RunReport, WptDomError> {
+    let parsed_url = ae_url::Url::parse(&options.url)
+        .map_err(|err| WptDomError::Usage(format!("invalid --wptserve-url: {err}")))?;
+    let label = format!("{}{}", parsed_url.pathname(), parsed_url.search());
+    let fuel = options.fuel.unwrap_or(INSTRUCTION_FUEL);
+    let mut client = crate::wpt_server::WptServeClient::new(options.server.clone())
+        .map_err(WptDomError::Usage)?;
+    let mut result = FileResult {
+        path: label.clone(),
+        executed_scripts: 0,
+        executed_externals: 0,
+        externals: Vec::new(),
+        notes: Vec::new(),
+        subtests: Vec::new(),
+    };
+
+    let doc_req = crate::wpt_server::WptRequest {
+        url: options.url.clone(),
+        method: "GET".to_owned(),
+        headers: Vec::new(),
+        body: Vec::new(),
+        include_credentials: true,
+        is_top_level_navigation: true,
+        document_origin: Some(options.url.clone()),
+        follow_redirects: true,
+    };
+    let doc_resp = match client.fetch(&doc_req) {
+        Ok(resp) => resp,
+        Err(err) => {
+            result.notes.push("wptserve-fetch-error".to_owned());
+            result.subtests.push(harness_row(
+                "<file>",
+                SubtestStatus::Error,
+                format!("wptserve fetch {}: {err}", options.url),
+            ));
+            return Ok(single_file_report(options.url.clone(), result));
+        }
+    };
+    if !(200..300).contains(&doc_resp.status) {
+        result
+            .notes
+            .push(format!("wptserve-status: {}", doc_resp.status));
+        result.subtests.push(harness_row(
+            "<file>",
+            SubtestStatus::Error,
+            format!(
+                "wptserve {} returned HTTP {}",
+                doc_resp.url, doc_resp.status
+            ),
+        ));
+        return Ok(single_file_report(options.url.clone(), result));
+    }
+    let source = match String::from_utf8(doc_resp.body) {
+        Ok(text) => text,
+        Err(err) => {
+            result.notes.push("invalid-utf8".to_owned());
+            String::from_utf8_lossy(err.as_bytes()).into_owned()
+        }
+    };
+    let final_url = ae_url::Url::parse(&doc_resp.url).unwrap_or(parsed_url);
+    let doc_path = final_url.pathname();
+    let doc_origin = final_url.origin();
+    let extracted = extract_test_source(Path::new(&doc_path), &source);
+    let includes = resolve_wptserve_includes(&mut client, &final_url, &extracted.externals);
+    record_extraction(&mut result, &extracted, &includes);
+    if extracted.blocks.is_empty() && !includes.iter().any(ResolvedInclude::is_loaded) {
+        return Ok(single_file_report(options.url.clone(), result));
+    }
+
+    let Ok(mut window) = WindowProxy::with_config(gc_config()) else {
+        result.subtests.push(harness_row(
+            "<realm>",
+            SubtestStatus::Error,
+            "the JavaScript realm could not be created".to_owned(),
+        ));
+        return Ok(single_file_report(options.url.clone(), result));
+    };
+    window.set_instruction_fuel(fuel);
+    let dom_install = match &options.corpus_root {
+        Some(root) => {
+            let view = std::rc::Rc::new(ae_runtime::dom::FileDocumentView::new(
+                Some(root.clone()),
+                Some(root.clone()),
+            ));
+            window.install_dom_with_view(view)
+        }
+        None => window.install_dom(),
+    };
+    if let Err(error) = dom_install {
+        result.subtests.push(harness_row(
+            "<realm>",
+            SubtestStatus::Error,
+            format!("the DOM bridge could not be installed: {error}"),
+        ));
+        return Ok(single_file_report(options.url.clone(), result));
+    }
+    if let Err(error) = window.set_url_base(&final_url.href()) {
+        result.subtests.push(harness_row(
+            "<realm>",
+            SubtestStatus::Error,
+            format!("failed to set document URL base: {error}"),
+        ));
+        return Ok(single_file_report(options.url.clone(), result));
+    }
+
+    let td_prefix = format!("http://test-driver.invalid/{}/", next_test_driver_nonce());
+    let shared_client = std::rc::Rc::new(std::cell::RefCell::new(client));
+    let client_for_fetch = std::rc::Rc::clone(&shared_client);
+    let td_prefix_for_fetch = td_prefix.clone();
+    let doc_url_for_fetch = final_url.href();
+    window.set_fetch_handler(move |request| {
+        let mut client = client_for_fetch.borrow_mut();
+        if let Some(op) = request.url.strip_prefix(&td_prefix_for_fetch) {
+            return Ok(handle_test_driver_request(
+                &mut client,
+                &doc_url_for_fetch,
+                op,
+            ));
+        }
+        let req_origin = ae_url::Url::parse(&request.url).ok().map(|u| u.origin());
+        let include_credentials = match request.credentials.as_str() {
+            "include" => true,
+            "omit" => false,
+            _ => req_origin.as_ref() == Some(&doc_origin),
+        };
+        let wpt_req = crate::wpt_server::WptRequest {
+            url: request.url.clone(),
+            method: request.method.clone(),
+            headers: request.headers.clone(),
+            body: request.body.clone(),
+            include_credentials,
+            is_top_level_navigation: false,
+            document_origin: Some(doc_url_for_fetch.clone()),
+            follow_redirects: false,
+        };
+        let resp = client.fetch(&wpt_req)?;
+        Ok(ae_runtime::HostFetchResponse {
+            url: resp.url,
+            status: resp.status,
+            status_text: resp.status_text,
+            headers: resp.headers,
+            body: resp.body,
+            redirected: resp.redirected,
+        })
+    });
+
+    if !is_any_js(Path::new(&doc_path)) {
+        load_document(&mut window, &source, &mut result);
+    }
+    let uses_testharness = is_any_js(Path::new(&doc_path))
+        || includes
+            .iter()
+            .any(|inc| inc.status() == ExternalStatus::HarnessProvided);
+    if !install_harness(&mut window, &mut result, &label, uses_testharness) {
+        return Ok(single_file_report(options.url.clone(), result));
+    }
+    let td_setup = format!(
+        "(function(){{var f=window.fetch.bind(window);var base={};\
+        var call=function(op){{return f(base+op,{{credentials:'omit'}}).then(function(r){{\
+        if(!r.ok)throw new Error('test_driver '+op+' HTTP '+r.status);return r.text();}});}};\
+        window.test_driver_internal=Object.assign(window.test_driver_internal||{{}},{{\
+        delete_all_cookies:function(){{return call('delete_all_cookies').then(function(){{}});}},\
+        get_all_cookies:function(){{return call('get_all_cookies').then(JSON.parse);}},\
+        get_named_cookie:function(n){{return call('get_named_cookie?name='+encodeURIComponent(String(n))).then(JSON.parse);}},\
+        set_test_context:function(){{return Promise.resolve();}}\
+        }});}})();",
+        js_string_literal(&td_prefix)
+    );
+    if let Err(error) = evaluate(&mut window, &td_setup) {
+        result.subtests.push(harness_row(
+            "<test_driver>",
+            SubtestStatus::Error,
+            format!("failed to install test_driver hooks: {error}"),
+        ));
+    }
+
+    let mut harness_rows = Vec::new();
+    let frame_root = options
+        .corpus_root
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("/nonexistent-wpt-root"));
+    let frame_dir = frame_root.clone();
+    if options.corpus_root.is_some() {
+        let boot_loaded = attach_nested_frames(&mut window, &frame_root, &frame_dir);
+        finish_frame_navigation(&mut window, &boot_loaded);
+    }
+    let steps = execution_plan(&extracted.blocks, &includes);
+    publish_named_elements(&mut window);
+    evaluate_steps(
+        &mut window,
+        &steps,
+        &mut result,
+        &mut harness_rows,
+        &frame_root,
+        &frame_dir,
+    );
+    fire_window_load(&mut window, &mut harness_rows, &frame_root, &frame_dir);
+    finish_harness(&mut window, &mut result, &mut harness_rows);
+    result.subtests.extend(harness_rows);
+    Ok(single_file_report(options.url.clone(), result))
+}
+
+fn single_file_report(tests: String, result: FileResult) -> RunReport {
+    let files = vec![result];
+    let mut totals = Totals {
+        files_selected: files.len(),
+        ..Totals::default()
+    };
+    for file in &files {
+        if file.executed_scripts > 0 || file.executed_externals > 0 {
+            totals.files_executed += 1;
+        }
+        if !file.subtests.is_empty() {
+            totals.files_with_subtests += 1;
+        }
+        totals.subtests += file.subtests.len();
+        totals.pass += file.count(SubtestStatus::Pass);
+        totals.fail += file.count(SubtestStatus::Fail);
+        totals.error += file.count(SubtestStatus::Error);
+        totals.unsupported += file.count(SubtestStatus::Unsupported);
+        totals.unresolved_unsupported += file
+            .subtests
+            .iter()
+            .filter(|row| {
+                row.status == SubtestStatus::Unsupported && missing_api_name(&row.message).is_none()
+            })
+            .count();
+    }
+    RunReport {
+        tests,
+        filter: None,
+        limit: None,
+        directories: directory_counts(&files),
+        missing_apis: collect_missing_apis(&files),
+        files,
+        totals,
+    }
+}
+
+fn resolve_wptserve_includes(
+    client: &mut crate::wpt_server::WptServeClient,
+    doc_url: &ae_url::Url,
+    references: &[ExternalReference],
+) -> Vec<ResolvedInclude> {
+    let mut resolved: Vec<ResolvedInclude> = references
+        .iter()
+        .map(|reference| ResolvedInclude {
+            reference: reference.clone(),
+            outcome: resolve_wptserve_include(client, doc_url, reference),
+        })
+        .collect();
+    resolved.sort_by_key(|include| include.reference.ordinal);
+    resolved
+}
+
+fn resolve_wptserve_include(
+    client: &mut crate::wpt_server::WptServeClient,
+    doc_url: &ae_url::Url,
+    reference: &ExternalReference,
+) -> ResolvedOutcome {
+    let target = reference.url.trim();
+    if target.is_empty() {
+        return ResolvedOutcome::Missing;
+    }
+    let Ok(resolved) = ae_url::Url::parse_with_base(target, Some(doc_url)) else {
+        return ResolvedOutcome::Missing;
+    };
+    if !matches!(resolved.scheme(), "http" | "https") {
+        return ResolvedOutcome::Remote;
+    }
+    if is_harness_resource(Path::new(&resolved.pathname())) {
+        return ResolvedOutcome::HarnessProvided;
+    }
+    let req = crate::wpt_server::WptRequest {
+        url: resolved.href(),
+        method: "GET".to_owned(),
+        headers: Vec::new(),
+        body: Vec::new(),
+        include_credentials: true,
+        is_top_level_navigation: false,
+        document_origin: Some(doc_url.href()),
+        follow_redirects: true,
+    };
+    match client.fetch(&req) {
+        Ok(resp) if (200..300).contains(&resp.status) => match String::from_utf8(resp.body) {
+            Ok(source) => ResolvedOutcome::Loaded {
+                relative: resolved.pathname(),
+                source,
+            },
+            Err(err) => ResolvedOutcome::Loaded {
+                relative: resolved.pathname(),
+                source: String::from_utf8_lossy(err.as_bytes()).into_owned(),
+            },
+        },
+        Ok(resp) if resp.status == 404 => ResolvedOutcome::Missing,
+        Ok(_) | Err(_) => ResolvedOutcome::Unreadable,
+    }
+}
+
+fn next_test_driver_nonce() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    format!("{:x}-{:x}-{seq:x}", std::process::id(), nanos)
+}
+
+fn handle_test_driver_request(
+    client: &mut crate::wpt_server::WptServeClient,
+    doc_url: &str,
+    op: &str,
+) -> ae_runtime::HostFetchResponse {
+    let (status, status_text, body) = if op == "delete_all_cookies" {
+        client.clear_cookies();
+        (200, "OK", "{}".to_owned())
+    } else if op == "get_all_cookies" {
+        (200, "OK", client.all_cookies_json(doc_url))
+    } else if let Some(encoded_name) = op.strip_prefix("get_named_cookie?name=") {
+        let name = ae_url::percent_decode_str(encoded_name);
+        (200, "OK", client.named_cookie_json(doc_url, &name))
+    } else {
+        (404, "Not Found", "null".to_owned())
+    };
+    ae_runtime::HostFetchResponse {
+        url: format!("http://test-driver.invalid/{op}"),
+        status,
+        status_text: status_text.to_owned(),
+        headers: vec![
+            ("content-type".to_owned(), "application/json".to_owned()),
+            ("access-control-allow-origin".to_owned(), "*".to_owned()),
+        ],
+        body: body.into_bytes(),
+        redirected: false,
+    }
+}
+
 /// Executes every selected test file and aggregates the report.
 ///
 /// # Errors

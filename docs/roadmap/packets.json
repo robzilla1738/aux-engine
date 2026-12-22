@@ -248,11 +248,11 @@
       ],
       "wave": 1,
       "product_gate": "G1",
-      "status": "verified",
-      "owner": "prog-01",
-      "branch": "packet/prog-02",
-      "base_commit": "df3d21a800e04f5c1de5e8af09dfc81995cf4c7d",
-      "receipt": "verifier-a board #88 sha=f0bc40c896324549bb07b92284b89178f82028ee",
+      "status": "ready",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
       "blocker": null,
       "old_nodes": [
         "N00"

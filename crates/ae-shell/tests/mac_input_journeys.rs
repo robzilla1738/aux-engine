@@ -147,6 +147,76 @@ fn pointer_hover_drag_selection_and_link_prevent_default() -> TestResult {
 }
 
 #[test]
+fn shell_input_reaches_the_page_as_trusted_native_events() -> TestResult {
+    let html = r#"<!doctype html>
+<html>
+<body style="margin:0;padding:16px;font-family:sans-serif;font-size:16px;">
+  <button id="go" style="padding:12px;">Go</button>
+  <input id="field" type="text" style="display:block;margin-top:12px;padding:8px;">
+  <script>
+    window.__trusted = [];
+    window.__untrusted = [];
+    ["pointerdown","mousedown","pointerup","mouseup","click",
+     "keydown","beforeinput","input","keyup"].forEach(function(name){
+      document.addEventListener(name, function(e){
+        (e.isTrusted ? window.__trusted : window.__untrusted).push(name);
+      }, true);
+    });
+    window.__scriptTrusted = new MouseEvent("click").isTrusted;
+  </script>
+</body>
+</html>"#;
+    let mut browser = open_test_browser("https://example.test/trusted", html)?;
+
+    // A real pointer press through the shell activates the button with
+    // trusted pointer, mouse, and click events (INPUT-01: no evaluated
+    // script text anywhere on the input path).
+    let go = find_element_slot_by_id(&browser, "go")?;
+    let b = browser.node_bounds_in_root(go)?.ok_or("missing #go bounds")?;
+    let _ = browser.pointer_down(b.x + 5.0, b.y + 5.0, 1)?;
+    let _ = browser.pointer_up(b.x + 5.0, b.y + 5.0)?;
+
+    // Focus the text field by pointer and type through the shell key path.
+    let field = find_element_slot_by_id(&browser, "field")?;
+    let fb = browser
+        .node_bounds_in_root(field)?
+        .ok_or("missing #field bounds")?;
+    let _ = browser.pointer_down(fb.x + 5.0, fb.y + 5.0, 1)?;
+    let _ = browser.pointer_up(fb.x + 5.0, fb.y + 5.0)?;
+    assert_eq!(browser.type_into_focused("ok")?, "ok");
+
+    // Script-constructed events stay untrusted; every native one is trusted.
+    assert_eq!(
+        browser.evaluate_in_frame(browser.root_frame(), "String(window.__scriptTrusted)")?,
+        "false"
+    );
+    let trusted =
+        browser.evaluate_in_frame(browser.root_frame(), "window.__trusted.join('|')")?;
+    for expected in [
+        "pointerdown",
+        "mousedown",
+        "pointerup",
+        "mouseup",
+        "click",
+        "keydown",
+        "beforeinput",
+        "input",
+    ] {
+        assert!(
+            trusted.contains(expected),
+            "missing trusted {expected} in {trusted}"
+        );
+    }
+    assert_eq!(
+        browser.evaluate_in_frame(browser.root_frame(), "window.__untrusted.join('|')")?,
+        ""
+    );
+
+    browser.shutdown()?;
+    Ok(())
+}
+
+#[test]
 fn dynamic_tab_order_respects_tabindex_hidden_disabled_and_keyboard_activation() -> TestResult {
     let html = r#"<!doctype html>
 <html>

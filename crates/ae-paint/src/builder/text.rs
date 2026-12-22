@@ -192,6 +192,76 @@ pub struct TextDecoration {
     pub offset: DecorationMetric,
 }
 
+/// One resolved CSS `text-shadow` layer.
+///
+/// Spec: CSS Text Decoration 4 §4.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TextShadow {
+    /// Horizontal offset in CSS pixels.
+    pub offset_x: f32,
+    /// Vertical offset in CSS pixels.
+    pub offset_y: f32,
+    /// Blur radius in CSS pixels (`>= 0.0`, equal to `2 * sigma`).
+    pub blur_radius: f32,
+    /// Straight-alpha linear-light shadow color.
+    pub color: LinearColor,
+}
+
+/// Fill style of a CSS `text-emphasis-style` shape (CSS Text Decoration 4 §3.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextEmphasisFill {
+    /// Solid emphasis mark (`filled`).
+    Filled,
+    /// Hollow emphasis mark (`open`).
+    Open,
+}
+
+/// Shape keyword of CSS `text-emphasis-style` (CSS Text Decoration 4 §3.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextEmphasisShape {
+    /// Small dot (`dot`, U+2022 / U+25E6).
+    Dot,
+    /// Circle (`circle`, U+25CF / U+25CB).
+    Circle,
+    /// Double circle (`double-circle`, U+25C9 / U+25CE).
+    DoubleCircle,
+    /// Triangle (`triangle`, U+25B2 / U+25B3).
+    Triangle,
+    /// Sesame (`sesame`, U+FE45 / U+FE46).
+    Sesame,
+}
+
+/// Mark payload of CSS `text-emphasis-style` (CSS Text Decoration 4 §3.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TextEmphasisMark {
+    /// Built-in emphasis shape rendered as vector geometry.
+    Shape {
+        /// Solid or hollow fill.
+        fill: TextEmphasisFill,
+        /// Shape geometry.
+        shape: TextEmphasisShape,
+    },
+    /// Literal emphasis string (first grapheme cluster per spec).
+    String(String),
+}
+
+/// Resolved CSS emphasis marks for one glyph run (CSS Text Decoration 4 §3).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextEmphasis {
+    /// Mark shape or string.
+    pub mark: TextEmphasisMark,
+    /// Straight-alpha linear-light mark color.
+    pub color: LinearColor,
+    /// `true` for `over` (above horizontal text), `false` for `under`.
+    pub over: bool,
+    /// Center X coordinates (CSS pixels) for each mark in this run.
+    pub centers_x: Vec<f32>,
+    /// Font content-area top Y coordinate (CSS pixels) for `over` placement.
+    pub content_top: f32,
+    /// Font content-area bottom Y coordinate (CSS pixels) for `under` placement.
+    pub content_bottom: f32,
+}
+
 /// One contiguous run of shaped glyphs, with its face and decorations.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GlyphRun {
@@ -207,6 +277,10 @@ pub struct GlyphRun {
     pub glyphs: Vec<ShapedGlyph>,
     /// Decoration lines for this run, painted per CSS Text Decoration 4 §5.1.
     pub decorations: Vec<TextDecoration>,
+    /// Text shadows in CSS declaration order (painted last-to-first behind glyphs).
+    pub shadows: Vec<TextShadow>,
+    /// Emphasis marks for this run, when `text-emphasis-style` is not `none`.
+    pub emphasis: Option<TextEmphasis>,
 }
 
 /// Coverage counters for text painting.
@@ -248,7 +322,7 @@ struct Unresolved;
 /// `in_math` is true when a `MathML` box is an ancestor: layout scales those
 /// glyphs in a way the fragment does not record, so paint counts the fragment
 /// instead of rendering it at the wrong size.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(super) fn emit_text(
     fragment: &Fragment,
     slot: NodeSlot,
@@ -339,6 +413,7 @@ pub(super) fn emit_text(
         Vec::new()
     };
     diagnostics.decoration_lines += decorations.len();
+    let shadows = resolve_text_shadows(style, color, face.size_px);
     // CSS Backgrounds 3 §3.2, CSS 2.2 §9.4.2, and CSS 2.2 §10.6.1. A non-replaced
     // inline paints its background across its font content area on each line rather
     // than the enclosing `line-height` box. The selection overlay uses that same rect.
@@ -353,6 +428,14 @@ pub(super) fn emit_text(
             })
         })
         .unwrap_or(bounds);
+    let emphasis = resolve_text_emphasis(
+        style,
+        color,
+        vertical,
+        bg_bounds,
+        &glyphs,
+        &fragment.emphasis_marks,
+    );
     if !skip_inline_background {
         push_solid(slot, bg_bounds, inline_background(style), items);
     }
@@ -368,6 +451,8 @@ pub(super) fn emit_text(
         &glyphs,
         &face_indices,
         &decorations,
+        &shadows,
+        emphasis.as_ref(),
         diagnostics,
         items,
     );
@@ -383,6 +468,8 @@ fn push_face_runs(
     glyphs: &[ShapedGlyph],
     face_indices: &[Option<usize>],
     decorations: &[TextDecoration],
+    shadows: &[TextShadow],
+    emphasis: Option<&TextEmphasis>,
     diagnostics: &mut TextDiagnostics,
     items: &mut Vec<DisplayItem>,
 ) {
@@ -400,6 +487,7 @@ fn push_face_runs(
         } else {
             Vec::new()
         };
+        let run_emphasis = if start == 0 { emphasis.cloned() } else { None };
         items.push(DisplayItem {
             node: slot,
             kind: DisplayItemKind::GlyphRun(GlyphRun {
@@ -409,6 +497,8 @@ fn push_face_runs(
                 baseline,
                 glyphs: glyphs[start..end].to_vec(),
                 decorations: run_decorations,
+                shadows: shadows.to_vec(),
+                emphasis: run_emphasis,
             }),
             transform: TransformNodeId::ROOT,
             clip: None,
@@ -417,6 +507,299 @@ fn push_face_runs(
         });
         diagnostics.glyph_runs += 1;
         start = end;
+    }
+}
+
+/// Resolves `text-shadow` (`none | <shadow>#`).
+///
+/// Spec: CSS Text Decoration 4 §4.
+fn resolve_text_shadows(
+    style: &ComputedStyle,
+    current_linear: LinearColor,
+    size_px: f32,
+) -> Vec<TextShadow> {
+    let Some(value) = style.get("text-shadow") else {
+        return Vec::new();
+    };
+    let tokens = match value {
+        PropertyValue::Keyword(kw) if kw.eq_ignore_ascii_case("none") => return Vec::new(),
+        PropertyValue::Tokens(tokens) => tokens,
+        _ => return Vec::new(),
+    };
+    let root_font_size = style.root_font_size_px.unwrap_or(16.0);
+    let em_px = f64::from(size_px);
+    let ctx = ae_css::ValueContext {
+        font_size: em_px,
+        root_font_size,
+        line_height: em_px * 1.2,
+        root_line_height: root_font_size * 1.2,
+        percentage_basis: None,
+        ..ae_css::ValueContext::default()
+    };
+    let current = style.current_color();
+    let dark = style.dark_color_scheme;
+    let items = ae_css::parser::split_top_level_commas(tokens);
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(shadow) = parse_text_shadow_item(item, &ctx, current, current_linear, dark) else {
+            return Vec::new();
+        };
+        if shadow.color.a > 0.0 {
+            out.push(shadow);
+        }
+    }
+    out
+}
+
+fn space_groups(values: &[ComponentValue]) -> Vec<&[ComponentValue]> {
+    let mut groups = Vec::new();
+    let mut start = None;
+    for (idx, value) in values.iter().enumerate() {
+        if matches!(value, ComponentValue::PreservedToken(Token::Whitespace)) {
+            if let Some(begin) = start.take() {
+                groups.push(&values[begin..idx]);
+            }
+        } else if start.is_none() {
+            start = Some(idx);
+        }
+    }
+    if let Some(begin) = start {
+        groups.push(&values[begin..]);
+    }
+    groups
+}
+
+fn parse_text_shadow_item(
+    tokens: &[ComponentValue],
+    ctx: &ae_css::ValueContext,
+    current: ae_css::color::Rgba,
+    current_linear: LinearColor,
+    dark: bool,
+) -> Option<TextShadow> {
+    let groups = space_groups(tokens);
+    if groups.is_empty() {
+        return None;
+    }
+    let mut color: Option<LinearColor> = None;
+    let mut lengths: Option<Vec<f64>> = None;
+    let mut idx = 0;
+    while idx < groups.len() {
+        let group = groups[idx];
+        if let Some(px) = text_shadow_length_px(group, ctx) {
+            if lengths.is_some() {
+                return None;
+            }
+            let mut run = vec![px];
+            idx += 1;
+            while idx < groups.len() && run.len() < 3 {
+                if let Some(next_px) = text_shadow_length_px(groups[idx], ctx) {
+                    run.push(next_px);
+                    idx += 1;
+                } else {
+                    break;
+                }
+            }
+            if run.len() < 2 {
+                return None;
+            }
+            lengths = Some(run);
+            continue;
+        }
+        if color.is_none()
+            && let Ok(parsed) = ae_css::color::parse_color_from_values(group)
+        {
+            color = Some(linear(parsed.resolve(current, dark)).ok()?);
+            idx += 1;
+            continue;
+        }
+        return None;
+    }
+    let lengths = lengths?;
+    let blur = lengths.get(2).copied().unwrap_or(0.0);
+    if blur < 0.0 || !blur.is_finite() {
+        return None;
+    }
+    Some(TextShadow {
+        offset_x: narrow(lengths[0])?,
+        offset_y: narrow(lengths[1])?,
+        blur_radius: narrow(blur)?,
+        color: color.unwrap_or(current_linear),
+    })
+}
+
+fn text_shadow_length_px(group: &[ComponentValue], ctx: &ae_css::ValueContext) -> Option<f64> {
+    let lp = LengthPercentage::parse(group).ok()?;
+    if matches!(lp, LengthPercentage::Percentage(_)) {
+        return None;
+    }
+    lp.resolve(ctx).filter(|px| px.is_finite())
+}
+
+/// Resolves `text-emphasis-style`, `text-emphasis-color`, and `text-emphasis-position`.
+///
+/// Spec: CSS Text Decoration 4 §3.1–§3.3.
+fn resolve_text_emphasis(
+    style: &ComputedStyle,
+    current_linear: LinearColor,
+    vertical: bool,
+    bg_bounds: Rect,
+    glyphs: &[ShapedGlyph],
+    fragment_centers: &[f64],
+) -> Option<TextEmphasis> {
+    let (mark, shorthand_color) = parse_emphasis_style_and_color(style, vertical)?;
+    let color = match style.get("text-emphasis-color") {
+        Some(PropertyValue::Color(rgba)) => linear(*rgba).ok()?,
+        Some(PropertyValue::DynamicColor(dynamic)) => {
+            linear(dynamic.resolve(style.current_color(), style.dark_color_scheme)).ok()?
+        }
+        Some(PropertyValue::Keyword(kw)) if kw.eq_ignore_ascii_case("currentcolor") => {
+            current_linear
+        }
+        _ => shorthand_color.unwrap_or(current_linear),
+    };
+    if color.a <= 0.0 {
+        return None;
+    }
+    let over = !emphasis_is_under(style);
+    let centers_x: Vec<f32> = if fragment_centers.is_empty() {
+        glyphs
+            .iter()
+            .filter(|g| !g.missing && g.glyph_id != u32::MAX && g.advance > 0.0)
+            .map(|g| g.x + g.advance * 0.5)
+            .collect()
+    } else {
+        fragment_centers.iter().filter_map(|&x| narrow(x)).collect()
+    };
+    if centers_x.is_empty() {
+        return None;
+    }
+    Some(TextEmphasis {
+        mark,
+        color,
+        over,
+        centers_x,
+        content_top: bg_bounds.y0,
+        content_bottom: bg_bounds.y1,
+    })
+}
+
+fn parse_emphasis_style_and_color(
+    style: &ComputedStyle,
+    vertical: bool,
+) -> Option<(TextEmphasisMark, Option<LinearColor>)> {
+    if let Some(value) = style.get("text-emphasis-style") {
+        let mark = parse_emphasis_style_value(value, vertical)?;
+        return Some((mark, None));
+    }
+    let Some(PropertyValue::Tokens(tokens)) = style.get("text-emphasis") else {
+        return None;
+    };
+    let groups = space_groups(tokens);
+    let mut style_tokens = Vec::new();
+    let mut color = None;
+    let current = style.current_color();
+    let dark = style.dark_color_scheme;
+    for group in groups {
+        if color.is_none()
+            && let Ok(parsed) = ae_css::color::parse_color_from_values(group)
+        {
+            color = Some(linear(parsed.resolve(current, dark)).ok()?);
+            continue;
+        }
+        style_tokens.extend_from_slice(group);
+    }
+    let mark = if style_tokens.is_empty() {
+        return None;
+    } else {
+        parse_emphasis_style_value(&PropertyValue::Tokens(style_tokens), vertical)?
+    };
+    Some((mark, color))
+}
+
+fn parse_emphasis_style_value(value: &PropertyValue, vertical: bool) -> Option<TextEmphasisMark> {
+    let default_shape = if vertical {
+        TextEmphasisShape::Sesame
+    } else {
+        TextEmphasisShape::Circle
+    };
+    let mut fill: Option<TextEmphasisFill> = None;
+    let mut shape: Option<TextEmphasisShape> = None;
+    let apply_kw = |kw: &str, fill: &mut Option<TextEmphasisFill>, shape: &mut Option<TextEmphasisShape>| -> Option<bool> {
+        let lower = kw.to_ascii_lowercase();
+        match lower.as_str() {
+            "none" => Some(false),
+            "filled" if fill.is_none() => {
+                *fill = Some(TextEmphasisFill::Filled);
+                Some(true)
+            }
+            "open" if fill.is_none() => {
+                *fill = Some(TextEmphasisFill::Open);
+                Some(true)
+            }
+            "dot" if shape.is_none() => {
+                *shape = Some(TextEmphasisShape::Dot);
+                Some(true)
+            }
+            "circle" if shape.is_none() => {
+                *shape = Some(TextEmphasisShape::Circle);
+                Some(true)
+            }
+            "double-circle" if shape.is_none() => {
+                *shape = Some(TextEmphasisShape::DoubleCircle);
+                Some(true)
+            }
+            "triangle" if shape.is_none() => {
+                *shape = Some(TextEmphasisShape::Triangle);
+                Some(true)
+            }
+            "sesame" if shape.is_none() => {
+                *shape = Some(TextEmphasisShape::Sesame);
+                Some(true)
+            }
+            _ => None,
+        }
+    };
+    match value {
+        PropertyValue::Keyword(kw) => {
+            if !apply_kw(kw, &mut fill, &mut shape)? {
+                return None;
+            }
+        }
+        PropertyValue::Tokens(tokens) => {
+            let non_ws: Vec<&ComponentValue> = tokens
+                .iter()
+                .filter(|cv| !matches!(cv, ComponentValue::PreservedToken(Token::Whitespace)))
+                .collect();
+            if let [ComponentValue::PreservedToken(Token::String(text))] = non_ws.as_slice() {
+                return (!text.is_empty()).then(|| TextEmphasisMark::String(text.clone()));
+            }
+            if non_ws.is_empty() {
+                return None;
+            }
+            for cv in non_ws {
+                let ComponentValue::PreservedToken(Token::Ident(kw)) = cv else {
+                    return None;
+                };
+                if !apply_kw(kw, &mut fill, &mut shape)? {
+                    return None;
+                }
+            }
+        }
+        _ => return None,
+    }
+    Some(TextEmphasisMark::Shape {
+        fill: fill.unwrap_or(TextEmphasisFill::Filled),
+        shape: shape.unwrap_or(default_shape),
+    })
+}
+
+fn emphasis_is_under(style: &ComputedStyle) -> bool {
+    match style.get("text-emphasis-position") {
+        Some(PropertyValue::Keyword(kw)) => kw.eq_ignore_ascii_case("under"),
+        Some(PropertyValue::Tokens(tokens)) => tokens.iter().any(|cv| {
+            matches!(cv, ComponentValue::PreservedToken(Token::Ident(kw)) if kw.eq_ignore_ascii_case("under"))
+        }),
+        _ => false,
     }
 }
 
@@ -1695,6 +2078,8 @@ mod tests {
             &glyphs,
             &[Some(0), Some(7)],
             &[],
+            &[],
+            None,
             &mut diagnostics,
             &mut items,
         );

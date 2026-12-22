@@ -85,6 +85,8 @@ fn run(glyphs: Vec<ShapedGlyph>, decorations: Vec<TextDecoration>) -> Result<Gly
         baseline: BASELINE,
         glyphs,
         decorations,
+        shadows: Vec::new(),
+        emphasis: None,
     })
 }
 

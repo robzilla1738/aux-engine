@@ -13,9 +13,287 @@
 //! every reported break as mandatory or as an opportunity; the offset-only
 //! views keep the shape used by shaping.
 
-use icu_properties::props::{EnumeratedProperty, LineBreak};
+use icu_properties::props::{EnumeratedProperty, GeneralCategory, LineBreak};
 use icu_segmenter::options::{LineBreakOptions, LineBreakStrictness, LineBreakWordOption};
 use icu_segmenter::{GraphemeClusterSegmenter, LineSegmenter};
+
+/// CSS `text-autospace` flags (CSS Text 4 §4.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct AutospaceOptions {
+    /// Add `1/8 em` between ideographs and non-ideographic letters (`ideograph-alpha`).
+    pub ideograph_alpha: bool,
+    /// Add `1/8 em` between ideographs and digits (`ideograph-numeric`).
+    pub ideograph_numeric: bool,
+    /// Add spacing between ideographs and adjacent punctuation (`punctuation`).
+    pub punctuation: bool,
+    /// Replace existing space where applicable rather than inserting (`replace`).
+    pub replace: bool,
+}
+
+impl Default for AutospaceOptions {
+    /// Spec: CSS Text 4 §4.2 — initial `normal` enables `ideograph-alpha` and `ideograph-numeric`.
+    fn default() -> Self {
+        Self {
+            ideograph_alpha: true,
+            ideograph_numeric: true,
+            punctuation: false,
+            replace: false,
+        }
+    }
+}
+
+impl AutospaceOptions {
+    /// `text-autospace: no-autospace`.
+    pub const NONE: Self = Self {
+        ideograph_alpha: false,
+        ideograph_numeric: false,
+        punctuation: false,
+        replace: false,
+    };
+
+    /// `true` when any autospace insertion rule is active.
+    #[must_use]
+    pub const fn any(self) -> bool {
+        self.ideograph_alpha || self.ideograph_numeric || self.punctuation
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutospaceClass {
+    Ideograph,
+    Alpha,
+    Numeric,
+    Punctuation,
+    Other,
+}
+
+fn is_cjk_ideograph_or_kana(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{2E80}'..='\u{2FFF}'
+            | '\u{3040}'..='\u{309F}'
+            | '\u{30A0}'..='\u{30FF}'
+            | '\u{3100}'..='\u{312F}'
+            | '\u{3190}'..='\u{31FF}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{20000}'..='\u{323AF}'
+    )
+}
+
+fn autospace_class(ch: char) -> AutospaceClass {
+    if is_cjk_ideograph_or_kana(ch) {
+        return AutospaceClass::Ideograph;
+    }
+    let cat = GeneralCategory::for_char(ch);
+    match cat {
+        GeneralCategory::DecimalNumber => AutospaceClass::Numeric,
+        GeneralCategory::UppercaseLetter
+        | GeneralCategory::LowercaseLetter
+        | GeneralCategory::TitlecaseLetter
+        | GeneralCategory::ModifierLetter
+        | GeneralCategory::OtherLetter => AutospaceClass::Alpha,
+        GeneralCategory::OpenPunctuation
+        | GeneralCategory::ClosePunctuation
+        | GeneralCategory::OtherPunctuation
+        | GeneralCategory::ConnectorPunctuation
+        | GeneralCategory::DashPunctuation
+        | GeneralCategory::InitialPunctuation
+        | GeneralCategory::FinalPunctuation => AutospaceClass::Punctuation,
+        _ => AutospaceClass::Other,
+    }
+}
+
+/// Extra spacing in `em` units inserted between `prev` and `next` under `options`.
+///
+/// Spec: CSS Text 4 §4.2 — inserts `1/8 em` (`0.125`) between ideographs and
+/// non-ideographic letters/numbers when enabled.
+#[must_use]
+pub fn autospace_between_em(prev: char, next: char, options: AutospaceOptions) -> f64 {
+    if !options.any() {
+        return 0.0;
+    }
+    let a = autospace_class(prev);
+    let b = autospace_class(next);
+    if options.ideograph_alpha
+        && matches!(
+            (a, b),
+            (AutospaceClass::Ideograph, AutospaceClass::Alpha)
+                | (AutospaceClass::Alpha, AutospaceClass::Ideograph)
+        )
+    {
+        return 0.125;
+    }
+    if options.ideograph_numeric
+        && matches!(
+            (a, b),
+            (AutospaceClass::Ideograph, AutospaceClass::Numeric)
+                | (AutospaceClass::Numeric, AutospaceClass::Ideograph)
+        )
+    {
+        return 0.125;
+    }
+    if options.punctuation
+        && matches!(
+            (a, b),
+            (AutospaceClass::Ideograph, AutospaceClass::Punctuation)
+                | (AutospaceClass::Punctuation, AutospaceClass::Ideograph)
+        )
+    {
+        return 0.125;
+    }
+    0.0
+}
+
+/// `true` for the Unicode soft hyphen (`U+00AD`).
+#[must_use]
+pub const fn is_soft_hyphen(ch: char) -> bool {
+    ch == '\u{00AD}'
+}
+
+/// CSS `text-emphasis-skip` flags (CSS Text Decoration 4 §3.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct EmphasisSkip {
+    /// Skip spaces (`spaces`).
+    pub spaces: bool,
+    /// Skip punctuation (`punctuation`).
+    pub punctuation: bool,
+    /// Skip symbols (`symbols`).
+    pub symbols: bool,
+    /// Skip narrow/ASCII characters (`narrow`).
+    pub narrow: bool,
+}
+
+impl Default for EmphasisSkip {
+    fn default() -> Self {
+        Self {
+            spaces: true,
+            punctuation: true,
+            symbols: false,
+            narrow: false,
+        }
+    }
+}
+
+/// `true` when `cluster` should receive no emphasis mark per `text-emphasis-skip`.
+///
+/// Spec: CSS Text Decoration 4 §3.4.
+#[must_use]
+pub fn should_skip_emphasis(cluster: &str, skip: EmphasisSkip) -> bool {
+    let mut saw_char = false;
+    for ch in cluster.chars() {
+        saw_char = true;
+        let cat = GeneralCategory::for_char(ch);
+        if matches!(cat, GeneralCategory::Control | GeneralCategory::Format) {
+            continue;
+        }
+        if skip.spaces
+            && matches!(
+                cat,
+                GeneralCategory::SpaceSeparator
+                    | GeneralCategory::LineSeparator
+                    | GeneralCategory::ParagraphSeparator
+            )
+        {
+            continue;
+        }
+        if skip.punctuation
+            && matches!(
+                cat,
+                GeneralCategory::ConnectorPunctuation
+                    | GeneralCategory::DashPunctuation
+                    | GeneralCategory::OpenPunctuation
+                    | GeneralCategory::ClosePunctuation
+                    | GeneralCategory::InitialPunctuation
+                    | GeneralCategory::FinalPunctuation
+                    | GeneralCategory::OtherPunctuation
+            )
+        {
+            continue;
+        }
+        if skip.symbols
+            && matches!(
+                cat,
+                GeneralCategory::MathSymbol
+                    | GeneralCategory::CurrencySymbol
+                    | GeneralCategory::ModifierSymbol
+                    | GeneralCategory::OtherSymbol
+            )
+        {
+            continue;
+        }
+        if skip.narrow && ch.is_ascii() {
+            continue;
+        }
+        return false;
+    }
+    saw_char
+}
+
+/// Clean-room automatic hyphenation candidate byte offsets inside one word.
+///
+/// Spec: CSS Text 3 §5.4 and CSS Text 4 §5.5 (`hyphenate-limit-chars`).
+/// Returns ascending UTF-8 byte offsets where a hyphen may be inserted.
+/// Respects `min_word`, `min_before`, and `min_after` in Unicode scalar counts.
+#[must_use]
+pub fn auto_hyphenate_points(
+    word: &str,
+    min_word: usize,
+    min_before: usize,
+    min_after: usize,
+) -> Vec<usize> {
+    let chars: Vec<(usize, char)> = word.char_indices().collect();
+    let len = chars.len();
+    if len < min_word || min_before + min_after > len || !chars.iter().all(|(_, c)| c.is_ascii_alphabetic()) {
+        return Vec::new();
+    }
+    let lower: Vec<u8> = chars.iter().map(|(_, c)| c.to_ascii_lowercase() as u8).collect();
+    let is_vowel = |b: u8| matches!(b, b'a' | b'e' | b'i' | b'o' | b'u' | b'y');
+    let mut points = Vec::new();
+    let mut push_if_valid = |char_idx: usize| {
+        if char_idx >= min_before
+            && len.saturating_sub(char_idx) >= min_after
+            && char_idx > 0
+            && char_idx < len
+            && !points.contains(&chars[char_idx].0)
+        {
+            points.push(chars[char_idx].0);
+        }
+    };
+    let word_lower: String = lower.iter().map(|b| char::from(*b)).collect();
+    for prefix in ["inter", "trans", "under", "super", "multi", "micro", "macro", "hyper", "pre", "pro", "non", "sub", "mis", "dis", "un", "re", "de"] {
+        if word_lower.starts_with(prefix) && len > prefix.len() + 2 {
+            push_if_valid(prefix.len());
+            break;
+        }
+    }
+    for suffix in ["ation", "ition", "ement", "ment", "ness", "able", "ible", "tion", "sion", "ence", "ance", "less", "ship", "ing", "ity", "ous", "ful", "ize", "ise", "ers", "est", "ly"] {
+        if word_lower.ends_with(suffix) && len > suffix.len() + 2 {
+            push_if_valid(len - suffix.len());
+            break;
+        }
+    }
+    // Split between doubled consonants (e.g. "hap-py") or VC-CV boundaries.
+    for i in 1..len.saturating_sub(1) {
+        let prev = lower[i - 1];
+        let cur = lower[i];
+        let next = lower[i + 1];
+        let double_cons = cur == next && !is_vowel(cur);
+        let vccv = i + 2 < len
+            && is_vowel(prev)
+            && !is_vowel(cur)
+            && !is_vowel(next)
+            && is_vowel(lower[i + 2]);
+        if double_cons || vccv {
+            push_if_valid(i + 1);
+        }
+    }
+    points.sort_unstable();
+    points
+}
 
 /// CSS `line-break` values that change the break rule set (CSS Text 3 §5.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

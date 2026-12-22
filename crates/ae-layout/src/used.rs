@@ -130,6 +130,59 @@ pub(crate) enum BoxSizing {
     BorderBox,
 }
 
+/// CSS `text-wrap-style` values (CSS Text 4 §5.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum TextWrapStyle {
+    #[default]
+    Auto,
+    Balance,
+    Pretty,
+    Stable,
+}
+
+/// CSS `hyphens` values (CSS Text 3 §5.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum Hyphens {
+    None,
+    #[default]
+    Manual,
+    Auto,
+}
+
+/// CSS `hyphenate-limit-chars` values (CSS Text 4 §5.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HyphenateLimitChars {
+    pub word: usize,
+    pub before: usize,
+    pub after: usize,
+}
+
+impl Default for HyphenateLimitChars {
+    fn default() -> Self {
+        Self {
+            word: 5,
+            before: 2,
+            after: 2,
+        }
+    }
+}
+
+/// CSS `initial-letter` specification (CSS Inline 3 §2).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct InitialLetter {
+    pub size: f64,
+    pub sink: usize,
+}
+
+/// CSS `block-ellipsis` values (CSS Overflow 4 §4).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) enum BlockEllipsis {
+    #[default]
+    None,
+    Ellipsis,
+    String(String),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WhiteSpace {
     Normal,
@@ -329,6 +382,16 @@ pub(crate) struct UsedStyle {
     pub shape_margin: LengthPercentage,
     /// Alpha threshold for `shape-outside` images (CSS Shapes Level 1 §6.2).
     pub shape_image_threshold: f64,
+    pub text_wrap_style: TextWrapStyle,
+    pub hyphens: Hyphens,
+    pub hyphenate_character: String,
+    pub hyphenate_limit_chars: HyphenateLimitChars,
+    pub hyphenate_limit_lines: Option<usize>,
+    pub text_autospace: ae_text::AutospaceOptions,
+    pub initial_letter: Option<InitialLetter>,
+    pub line_clamp: Option<usize>,
+    pub block_ellipsis: BlockEllipsis,
+    pub emphasis_skip: (bool, bool, bool, bool),
 }
 
 pub(crate) fn resolve_cached(
@@ -433,6 +496,16 @@ pub(crate) fn resolve_with_fonts(
         shape_outside: shape_outside_of(style)?,
         shape_margin: shape_margin_of(style)?,
         shape_image_threshold: shape_image_threshold_of(style),
+        text_wrap_style: text_wrap_style_of(style),
+        hyphens: hyphens_of(style),
+        hyphenate_character: hyphenate_character_of(style),
+        hyphenate_limit_chars: hyphenate_limit_chars_of(style),
+        hyphenate_limit_lines: hyphenate_limit_lines_of(style),
+        text_autospace: text_autospace_of(style),
+        initial_letter: initial_letter_of(style),
+        line_clamp: line_clamp_of(style),
+        block_ellipsis: block_ellipsis_of(style),
+        emphasis_skip: emphasis_skip_of(style),
         font,
         features: font_features(style)?,
         font_size,
@@ -1775,7 +1848,6 @@ fn reject_unimplemented(style: &ComputedStyle) -> Result<(), LayoutError> {
             &["none", "capitalize", "uppercase", "lowercase"],
         ),
         ("hanging-punctuation", &["none"]),
-        ("initial-letter", &["normal"]),
         (
             "font-variant",
             &[
@@ -1801,9 +1873,7 @@ fn reject_unimplemented(style: &ComputedStyle) -> Result<(), LayoutError> {
                 "titling-caps",
             ],
         ),
-        // Spec: CSS Text 3 §5.4 — `auto` hyphenation points are chosen by the
-        // UA. This engine has no hyphenation dictionary and never inserts
-        // automatic breaks, which is a permitted `auto` result, not an error.
+        // Spec: CSS Text 3 §5.4 — `none`, `manual`, and `auto` hyphenation are handled by layout.
         ("hyphens", &["auto", "manual", "none"]),
         (
             "text-justify",
@@ -2091,6 +2161,270 @@ fn finite_u16(value: f64, min: u16, max: u16) -> Option<u16> {
         return None;
     }
     format!("{rounded:.0}").parse().ok()
+}
+
+fn text_wrap_style_of(style: &ComputedStyle) -> TextWrapStyle {
+    if let Some(value) = style.get("text-wrap-style")
+        && let PropertyValue::Keyword(kw) = value
+    {
+        return match kw.to_ascii_lowercase().as_str() {
+            "balance" => TextWrapStyle::Balance,
+            "pretty" => TextWrapStyle::Pretty,
+            "stable" => TextWrapStyle::Stable,
+            _ => TextWrapStyle::Auto,
+        };
+    }
+    if let Some(value) = style.get("text-wrap") {
+        let kw = match value {
+            PropertyValue::Keyword(k) => Some(k.as_str()),
+            PropertyValue::Tokens(tokens) => tokens.iter().find_map(|cv| match cv {
+                ComponentValue::PreservedToken(Token::Ident(id))
+                    if matches!(
+                        id.to_ascii_lowercase().as_str(),
+                        "balance" | "pretty" | "stable" | "auto"
+                    ) =>
+                {
+                    Some(id.as_str())
+                }
+                _ => None,
+            }),
+            _ => None,
+        };
+        if let Some(k) = kw {
+            return match k.to_ascii_lowercase().as_str() {
+                "balance" => TextWrapStyle::Balance,
+                "pretty" => TextWrapStyle::Pretty,
+                "stable" => TextWrapStyle::Stable,
+                _ => TextWrapStyle::Auto,
+            };
+        }
+    }
+    TextWrapStyle::Auto
+}
+
+fn hyphens_of(style: &ComputedStyle) -> Hyphens {
+    match style.get("hyphens") {
+        Some(PropertyValue::Keyword(kw)) => match kw.to_ascii_lowercase().as_str() {
+            "none" => Hyphens::None,
+            "auto" => Hyphens::Auto,
+            _ => Hyphens::Manual,
+        },
+        _ => Hyphens::Manual,
+    }
+}
+
+fn hyphenate_character_of(style: &ComputedStyle) -> String {
+    match style.get("hyphenate-character") {
+        Some(PropertyValue::Tokens(tokens)) => tokens
+            .iter()
+            .find_map(|cv| match cv {
+                ComponentValue::PreservedToken(Token::String(s)) => Some(s.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| "-".to_owned()),
+        _ => "-".to_owned(),
+    }
+}
+
+fn hyphenate_limit_chars_of(style: &ComputedStyle) -> HyphenateLimitChars {
+    let default = HyphenateLimitChars::default();
+    let Some(PropertyValue::Tokens(tokens)) = style.get("hyphenate-limit-chars") else {
+        return default;
+    };
+    let nums: Vec<Option<usize>> = tokens
+        .iter()
+        .filter_map(|cv| match cv {
+            ComponentValue::PreservedToken(Token::Ident(id))
+                if id.eq_ignore_ascii_case("auto") =>
+            {
+                Some(None)
+            }
+            ComponentValue::PreservedToken(Token::Number {
+                int_value: Some(n), ..
+            }) if *n >= 0 => Some(usize::try_from(*n).ok()),
+            _ => None,
+        })
+        .collect();
+    if nums.is_empty() {
+        return default;
+    }
+    HyphenateLimitChars {
+        word: nums.first().copied().flatten().unwrap_or(default.word),
+        before: nums.get(1).copied().flatten().unwrap_or(default.before),
+        after: nums.get(2).copied().flatten().unwrap_or(default.after),
+    }
+}
+
+fn hyphenate_limit_lines_of(style: &ComputedStyle) -> Option<usize> {
+    match style.get("hyphenate-limit-lines") {
+        Some(PropertyValue::Number(n)) if *n >= 0.0 && n.is_finite() => {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            Some(*n as usize)
+        }
+        Some(PropertyValue::Tokens(tokens)) => tokens.iter().find_map(|cv| match cv {
+            ComponentValue::PreservedToken(Token::Number {
+                int_value: Some(n), ..
+            }) if *n >= 0 => usize::try_from(*n).ok(),
+            _ => None,
+        }),
+        _ => None,
+    }
+}
+
+fn text_autospace_of(style: &ComputedStyle) -> ae_text::AutospaceOptions {
+    let Some(value) = style.get("text-autospace") else {
+        return ae_text::AutospaceOptions::default();
+    };
+    let mut opts = ae_text::AutospaceOptions::NONE;
+    let apply = |kw: &str, opts: &mut ae_text::AutospaceOptions| match kw
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "normal" | "auto" => *opts = ae_text::AutospaceOptions::default(),
+        "no-autospace" => *opts = ae_text::AutospaceOptions::NONE,
+        "ideograph-alpha" => opts.ideograph_alpha = true,
+        "ideograph-numeric" => opts.ideograph_numeric = true,
+        "punctuation" => opts.punctuation = true,
+        "replace" => opts.replace = true,
+        _ => {}
+    };
+    match value {
+        PropertyValue::Keyword(kw) => apply(kw, &mut opts),
+        PropertyValue::Tokens(tokens) => {
+            for cv in tokens {
+                if let ComponentValue::PreservedToken(Token::Ident(id)) = cv {
+                    apply(id, &mut opts);
+                }
+            }
+        }
+        _ => return ae_text::AutospaceOptions::default(),
+    }
+    opts
+}
+
+fn initial_letter_of(style: &ComputedStyle) -> Option<InitialLetter> {
+    let PropertyValue::Tokens(tokens) = style.get("initial-letter")? else {
+        return None;
+    };
+    let mut size: Option<f64> = None;
+    let mut sink: Option<usize> = None;
+    let mut raise = false;
+    for cv in tokens {
+        match cv {
+            ComponentValue::PreservedToken(Token::Number {
+                value, int_value, ..
+            }) if *value >= 1.0 && value.is_finite() => {
+                if size.is_none() {
+                    size = Some(*value);
+                } else if let Some(n) = int_value
+                    && *n >= 1
+                {
+                    sink = usize::try_from(*n).ok();
+                }
+            }
+            ComponentValue::PreservedToken(Token::Ident(id))
+                if id.eq_ignore_ascii_case("raise") =>
+            {
+                raise = true;
+            }
+            ComponentValue::PreservedToken(Token::Ident(id)) if id.eq_ignore_ascii_case("drop") => {
+                raise = false;
+            }
+            _ => {}
+        }
+    }
+    let size = size?;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let resolved_sink = if raise {
+        1
+    } else {
+        sink.unwrap_or((size.floor() as usize).max(1))
+    };
+    Some(InitialLetter {
+        size,
+        sink: resolved_sink,
+    })
+}
+
+fn line_clamp_of(style: &ComputedStyle) -> Option<usize> {
+    for prop in ["line-clamp", "-webkit-line-clamp", "max-lines"] {
+        let Some(value) = style.get(prop) else {
+            continue;
+        };
+        match value {
+            PropertyValue::Keyword(kw) if kw.eq_ignore_ascii_case("none") => return None,
+            PropertyValue::Number(n) if *n >= 1.0 && n.is_finite() => {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                return Some(*n as usize);
+            }
+            PropertyValue::Tokens(tokens) => {
+                if let Some(n) = tokens.iter().find_map(|cv| match cv {
+                    ComponentValue::PreservedToken(Token::Number {
+                        int_value: Some(n), ..
+                    }) if *n >= 1 => usize::try_from(*n).ok(),
+                    _ => None,
+                }) {
+                    return Some(n);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn block_ellipsis_of(style: &ComputedStyle) -> BlockEllipsis {
+    if let Some(value) = style.get("block-ellipsis") {
+        match value {
+            PropertyValue::Keyword(kw) if kw.eq_ignore_ascii_case("ellipsis") => {
+                return BlockEllipsis::Ellipsis;
+            }
+            PropertyValue::Keyword(kw)
+                if kw.eq_ignore_ascii_case("no-ellipsis") || kw.eq_ignore_ascii_case("none") =>
+            {
+                return BlockEllipsis::None;
+            }
+            PropertyValue::Tokens(tokens) => {
+                if let Some(s) = tokens.iter().find_map(|cv| match cv {
+                    ComponentValue::PreservedToken(Token::String(s)) => Some(s.clone()),
+                    _ => None,
+                }) {
+                    return BlockEllipsis::String(s);
+                }
+            }
+            _ => {}
+        }
+    }
+    if line_clamp_of(style).is_some() {
+        return BlockEllipsis::Ellipsis;
+    }
+    BlockEllipsis::None
+}
+
+fn emphasis_skip_of(style: &ComputedStyle) -> (bool, bool, bool, bool) {
+    let Some(value) = style.get("text-emphasis-skip") else {
+        return (true, true, false, false);
+    };
+    let mut skip = (false, false, false, false);
+    let apply = |kw: &str, s: &mut (bool, bool, bool, bool)| match kw.to_ascii_lowercase().as_str() {
+        "spaces" => s.0 = true,
+        "punctuation" => s.1 = true,
+        "symbols" => s.2 = true,
+        "narrow" => s.3 = true,
+        _ => {}
+    };
+    match value {
+        PropertyValue::Keyword(kw) => apply(kw, &mut skip),
+        PropertyValue::Tokens(tokens) => {
+            for cv in tokens {
+                if let ComponentValue::PreservedToken(Token::Ident(id)) = cv {
+                    apply(id, &mut skip);
+                }
+            }
+        }
+        _ => return (true, true, false, false),
+    }
+    skip
 }
 
 #[cfg(test)]

@@ -147,6 +147,9 @@ pub struct Fragment {
     /// Font content-area vertical `(y, height)` for [`FragmentKind::Text`] inline
     /// background painting (CSS 2.2 §10.6.1), independent of `line-height`.
     pub inline_content_box: Option<(f64, f64)>,
+    /// Center X positions (CSS pixels) of emphasis-eligible clusters in this
+    /// text fragment (CSS Text Decoration 4 §3.4 `text-emphasis-skip`).
+    pub emphasis_marks: Vec<f64>,
     /// Nearest positioned DOM ancestor whose paint layer owns this hoisted
     /// float fragment (CSS 2.2 Appendix E step 8).
     paint_group: Option<NodeSlot>,
@@ -219,6 +222,7 @@ impl Fragment {
             scrollport: false,
             clip_from: None,
             inline_content_box: None,
+            emphasis_marks: Vec::new(),
             paint_group: None,
         }
     }
@@ -347,6 +351,9 @@ pub(crate) fn translate(root: &mut Fragment, dx: f64, dy: f64) {
         fragment.rect.y += dy;
         if let Some((y, _)) = &mut fragment.inline_content_box {
             *y += dy;
+        }
+        for cx in &mut fragment.emphasis_marks {
+            *cx += dx;
         }
         for glyph in &mut fragment.glyphs {
             glyph.x += dx;

@@ -3,11 +3,13 @@
 //! Spec: WHATWG DOM §4.2 (pre-insert, insert, remove), §4.8 (attach a shadow root),
 //! SPEC §9 (one `GC` cell per node, slot returned when the cell is swept).
 
+use crate::attrs::{AttrList, AttrStore};
 use crate::error::DomError;
 use crate::name::{
     ascii_lowercase, valid_attribute_local_name, valid_custom_element_name,
     valid_element_local_name, valid_namespace_prefix, valid_shadow_host_name,
 };
+use crate::storage::{AtomInterner, DomIndexes, InternedStr};
 use crate::types::{CustomElementState, ReactionJob, ShadowOptions};
 use ae_base::{NodeSlot, SlotAllocator};
 use ae_gc::{DomNodeCell, GcConfig, GcHeap, Root};
@@ -63,21 +65,6 @@ pub(crate) struct DocumentTypeData {
     pub(crate) system_id: String,
 }
 
-/// One attribute in an element's attribute list.
-///
-/// Spec: WHATWG DOM §4.9. Identity is `(namespace, local_name)`, so the same
-/// local name can appear twice when the namespaces differ. `name` is the
-/// qualified name (`prefix:local`) that `getAttribute`, `hasAttribute`,
-/// `removeAttribute`, and serialization compare against.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Attr {
-    name: String,
-    local_name: String,
-    namespace: Option<String>,
-    prefix: Option<String>,
-    value: String,
-}
-
 /// A validated namespaced attribute value that is not attached to an element.
 ///
 /// Spec: WHATWG DOM §4.9 (`createAttributeNS`, `getAttributeNames`, and the
@@ -98,9 +85,9 @@ pub struct AttributeValue {
     pub value: String,
 }
 
-impl Attr {
-    /// Builds an attribute from already-validated parts.
-    fn new(
+impl AttributeValue {
+    /// Builds a detached validated attribute value from parts.
+    pub(crate) fn from_parts(
         namespace: Option<String>,
         prefix: Option<String>,
         local_name: String,
@@ -116,16 +103,6 @@ impl Attr {
             namespace,
             prefix,
             value,
-        }
-    }
-
-    fn snapshot(&self) -> AttributeValue {
-        AttributeValue {
-            name: self.name.clone(),
-            local_name: self.local_name.clone(),
-            namespace: self.namespace.clone(),
-            prefix: self.prefix.clone(),
-            value: self.value.clone(),
         }
     }
 }
@@ -157,6 +134,10 @@ pub(crate) struct Columns {
     /// Element namespace prefix, if the qualified name carried one.
     pub(crate) prefix: Vec<Option<String>>,
     pub(crate) local_name: Vec<Option<String>>,
+    /// Interned local-name atom matching [`Self::local_name`].
+    pub(crate) local_name_atom: Vec<Option<InternedStr>>,
+    /// Interned ASCII-lowercased local-name atom for `by_tag` indexing.
+    pub(crate) local_name_lower_atom: Vec<Option<InternedStr>>,
     pub(crate) text: Vec<Option<String>>,
     /// Whether a `Text` row is really a `CDATASection` (WHATWG DOM §4.11). The
     /// node kind stays `Text` because every character-data rule applies unchanged;
@@ -164,8 +145,8 @@ pub(crate) struct Columns {
     pub(crate) cdata: Vec<bool>,
     pub(crate) comment: Vec<Option<String>>,
     pub(crate) doctype: Vec<Option<DocumentTypeData>>,
-    pub(crate) attr_start: Vec<u32>,
-    pub(crate) attr_count: Vec<u32>,
+    /// Shared immutable attribute list (`None` when the element has no attributes).
+    pub(crate) attrs: Vec<Option<Arc<AttrList>>>,
     /// Inert `DocumentFragment` holding an HTML `<template>` element's contents.
     pub(crate) template: Vec<Option<NodeSlot>>,
     pub(crate) shadow: Vec<Option<ShadowData>>,
@@ -188,12 +169,13 @@ impl Columns {
             namespace_uri: Vec::new(),
             prefix: Vec::new(),
             local_name: Vec::new(),
+            local_name_atom: Vec::new(),
+            local_name_lower_atom: Vec::new(),
             text: Vec::new(),
             cdata: Vec::new(),
             comment: Vec::new(),
             doctype: Vec::new(),
-            attr_start: Vec::new(),
-            attr_count: Vec::new(),
+            attrs: Vec::new(),
             template: Vec::new(),
             shadow: Vec::new(),
             host: Vec::new(),
@@ -222,12 +204,15 @@ impl Columns {
         self.namespace_uri.extend(std::iter::repeat_n(None, extra));
         self.prefix.extend(std::iter::repeat_n(None, extra));
         self.local_name.extend(std::iter::repeat_n(None, extra));
+        self.local_name_atom
+            .extend(std::iter::repeat_n(None, extra));
+        self.local_name_lower_atom
+            .extend(std::iter::repeat_n(None, extra));
         self.text.extend(std::iter::repeat_n(None, extra));
         self.cdata.extend(std::iter::repeat_n(false, extra));
         self.comment.extend(std::iter::repeat_n(None, extra));
         self.doctype.extend(std::iter::repeat_n(None, extra));
-        self.attr_start.extend(std::iter::repeat_n(0, extra));
-        self.attr_count.extend(std::iter::repeat_n(0, extra));
+        self.attrs.extend(std::iter::repeat_n(None, extra));
         self.template.extend(std::iter::repeat_n(None, extra));
         self.shadow.extend(std::iter::repeat_n(None, extra));
         self.host.extend(std::iter::repeat_n(None, extra));
@@ -272,7 +257,9 @@ pub struct Document {
     /// The document's URL. Embedder state: this crate has no browsing context.
     url: Option<ae_url::Url>,
     pub(crate) columns: Columns,
-    pub(crate) attrs: Vec<Attr>,
+    pub(crate) atoms: AtomInterner,
+    pub(crate) attr_store: AttrStore,
+    pub(crate) indexes: DomIndexes,
     pub(crate) definitions: Vec<crate::types::CustomElementDefinition>,
     pub(crate) definitions_by_name: std::collections::HashMap<String, u32>,
     pub(crate) reactions: std::collections::VecDeque<ReactionJob>,

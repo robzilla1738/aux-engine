@@ -234,11 +234,10 @@ impl<'a> StyleElement<'a> {
             return Some(value.to_owned());
         }
         self.document
-            .attribute_pairs_ns(self.slot)
-            .ok()?
-            .into_iter()
-            .find(|attribute| attribute.local_name == name)
-            .map(|attribute| attribute.value)
+            .attribute_by_local_name(self.slot, name)
+            .ok()
+            .flatten()
+            .map(str::to_owned)
     }
 
     /// Adjacent element sibling in `forward` direction, skipping text, comments, and
@@ -386,8 +385,40 @@ impl Element for StyleElement<'_> {
             .to_owned()
     }
 
+    fn has_namespace(&self, uri: &str) -> bool {
+        self.document
+            .element_namespace_uri(self.slot)
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+            == uri
+    }
+
+    fn has_type(&self, name: &str) -> bool {
+        let tag = self.local_name();
+        if self.html() {
+            tag.eq_ignore_ascii_case(name)
+        } else {
+            tag == name
+        }
+    }
+
     fn id(&self) -> Option<String> {
         self.attr("id")
+    }
+
+    fn has_id(&self, id: &str, fold_case: bool) -> bool {
+        self.document
+            .element_id(self.slot)
+            .ok()
+            .flatten()
+            .is_some_and(|own| {
+                if fold_case {
+                    own.eq_ignore_ascii_case(id)
+                } else {
+                    own == id
+                }
+            })
     }
 
     fn in_quirks_mode(&self) -> bool {
@@ -395,8 +426,14 @@ impl Element for StyleElement<'_> {
     }
 
     fn has_class(&self, class: &str) -> bool {
-        self.class_attr()
-            .is_some_and(|classes| classes.split_ascii_whitespace().any(|token| token == class))
+        self.document
+            .has_class_token(self.slot, class, false)
+            .unwrap_or(false)
+    }
+
+    fn bloom_bits(&self) -> u128 {
+        ae_dom::bloom_mask_with(None, self.local_name(), true)
+            | self.document.element_attr_bloom_bits(self.slot)
     }
 
     fn class_attr(&self) -> Option<String> {

@@ -11,17 +11,177 @@
 //! `getElementsBy*` name filters, which DOM defines as string comparisons rather than
 //! selector matching.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use ae_base::NodeSlot;
-use ae_css::selector::{SelectorList, parse_selector_list_str};
-use ae_dom::{Document, DomError};
+use ae_css::selector::{SelectorList, SimpleSelector, parse_selector_list_str};
+use ae_dom::{Document, DomError, SlotBucket};
 use ae_style::element::Element;
 use ae_style::matcher::{MatchingContext, matches_selector_list};
 
 use super::style_element::{SlotCache, StyleElement};
 
 const NODE_TYPE_ELEMENT: u16 = 1;
+/// Maximum compiled selector ASTs retained in the per-thread cache.
+const MAX_SELECTOR_CACHE_ENTRIES: usize = 512;
+/// Maximum indexed bucket size sorted directly in tree order before falling
+/// back to a tree-order scan (prevents `O(N log N * depth)` when most nodes match).
+const MAX_DIRECT_SORT_BUCKET: usize = 64;
+
+#[derive(Default)]
+struct SelectorCache {
+    entries: HashMap<String, (Rc<SelectorList>, u64)>,
+    stamp: u64,
+    parse_count: u64,
+    hit_count: u64,
+}
+
+impl SelectorCache {
+    fn get_or_parse(&mut self, selector: &str) -> Result<Rc<SelectorList>, SelectorError> {
+        if let Some((compiled, used)) = self.entries.get_mut(selector) {
+            self.stamp = self.stamp.wrapping_add(1);
+            *used = self.stamp;
+            self.hit_count = self.hit_count.saturating_add(1);
+            return Ok(Rc::clone(compiled));
+        }
+        self.parse_count = self.parse_count.saturating_add(1);
+        let parsed = Rc::new(parse_selector_list_str(selector).map_err(|_| SelectorError::Syntax)?);
+        if self.entries.len() >= MAX_SELECTOR_CACHE_ENTRIES
+            && let Some(evict_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&evict_key);
+        }
+        self.stamp = self.stamp.wrapping_add(1);
+        self.entries
+            .insert(selector.to_owned(), (Rc::clone(&parsed), self.stamp));
+        Ok(parsed)
+    }
+}
+
+thread_local! {
+    static SELECTOR_CACHE: RefCell<SelectorCache> = RefCell::new(SelectorCache::default());
+}
+
+#[cfg(test)]
+fn selector_cache_stats() -> (u64, u64) {
+    SELECTOR_CACHE.with(|cache| {
+        let c = cache.borrow();
+        (c.parse_count, c.hit_count)
+    })
+}
+
+#[cfg(test)]
+fn reset_selector_cache_stats() {
+    SELECTOR_CACHE.with(|cache| {
+        let mut c = cache.borrow_mut();
+        c.entries.clear();
+        c.parse_count = 0;
+        c.hit_count = 0;
+    });
+}
+
+enum SimpleFastPath<'a> {
+    Id(&'a str),
+    Class(&'a str),
+    Tag(&'a str),
+}
+
+/// Identifies single `#id`, `.class`, or unqualified `tag` selectors eligible
+/// for live DOM index fast paths in standards mode.
+fn simple_fast_path<'a>(document: &Document, list: &'a SelectorList) -> Option<SimpleFastPath<'a>> {
+    if document.in_quirks_mode() || list.selectors.len() != 1 {
+        return None;
+    }
+    let complex = &list.selectors[0];
+    if !complex.combinators.is_empty() || complex.compounds.len() != 1 {
+        return None;
+    }
+    let compound = &complex.compounds[0];
+    if compound.simples.len() != 1 {
+        return None;
+    }
+    match &compound.simples[0] {
+        SimpleSelector::Id(id) if !id.is_empty() => Some(SimpleFastPath::Id(id.as_str())),
+        SimpleSelector::Class(class) if !class.is_empty() => {
+            Some(SimpleFastPath::Class(class.as_str()))
+        }
+        SimpleSelector::Type {
+            namespace: None,
+            name,
+        } if !name.is_empty() => Some(SimpleFastPath::Tag(name.as_str())),
+        _ => None,
+    }
+}
+
+/// Returns the smallest live DOM index bucket covering the rightmost compound
+/// of a single complex selector in standards mode. Every candidate is still
+/// verified by the full selector matcher in tree order, so this is strictly sound
+/// for arbitrary combinators, attributes, and pseudo-classes.
+fn rightmost_index_bucket<'a>(
+    document: &'a Document,
+    list: &SelectorList,
+) -> Option<&'a SlotBucket> {
+    if document.in_quirks_mode() || list.selectors.len() != 1 {
+        return None;
+    }
+    let rightmost = list.selectors[0].compounds.last()?;
+    let mut best: Option<&SlotBucket> = None;
+    let mut saw_key = false;
+    for simple in &rightmost.simples {
+        let bucket = match simple {
+            SimpleSelector::Id(id) if !id.is_empty() => {
+                saw_key = true;
+                document.id_candidates(id)
+            }
+            SimpleSelector::Class(class) if !class.is_empty() => {
+                saw_key = true;
+                document.class_candidates(class)
+            }
+            SimpleSelector::Type {
+                namespace: None,
+                name,
+            } if !name.is_empty() => {
+                saw_key = true;
+                document.tag_candidates(&name.to_ascii_lowercase())
+            }
+            _ => continue,
+        };
+        let Some(found) = bucket else {
+            // An indexed key with zero connected elements guarantees no match.
+            return Some(&EMPTY_BUCKET);
+        };
+        if best.is_none_or(|cur| found.len() < cur.len()) {
+            best = Some(found);
+        }
+    }
+    if saw_key { best } else { None }
+}
+
+static EMPTY_BUCKET: std::sync::LazyLock<SlotBucket> =
+    std::sync::LazyLock::new(|| SlotBucket::Many(std::collections::HashSet::new()));
+
+fn collect_sorted_bucket(
+    document: &Document,
+    scope: NodeSlot,
+    bucket: &SlotBucket,
+    keep: impl Fn(NodeSlot) -> bool,
+) -> Vec<NodeSlot> {
+    let scope_is_root = scope == document.root();
+    let mut matches = Vec::with_capacity(bucket.len().min(MAX_DIRECT_SORT_BUCKET));
+    bucket.for_each(|node| {
+        if (scope_is_root || document.is_descendant_of(node, scope)) && keep(node) {
+            matches.push(node);
+        }
+    });
+    matches.sort_by(|a, b| document.compare_tree_order(*a, *b));
+    matches
+}
 
 /// Why a selector query failed.
 #[derive(Debug)]
@@ -142,9 +302,10 @@ fn visit_descendant_elements<E: From<DomError>>(
     Ok(())
 }
 
-/// Parses a selector list; any parse failure is `SyntaxError`.
-fn parse(selector: &str) -> Result<SelectorList, SelectorError> {
-    parse_selector_list_str(selector).map_err(|_| SelectorError::Syntax)
+/// Parses a selector list using the bounded per-thread compile cache; any parse
+/// failure is `SyntaxError`.
+fn parse(selector: &str) -> Result<Rc<SelectorList>, SelectorError> {
+    SELECTOR_CACHE.with(|cache| cache.borrow_mut().get_or_parse(selector))
 }
 
 /// `querySelector` (WHATWG DOM §4.2.6): first matching descendant in tree order.
@@ -154,12 +315,79 @@ fn parse(selector: &str) -> Result<SelectorList, SelectorError> {
 /// [`SelectorError::Dom`] when the tree cannot be read.
 pub(crate) fn query_selector(
     document: &Document,
-    scope: NodeSlot,
+    scope_node: NodeSlot,
     selector: &str,
 ) -> Result<Option<NodeSlot>, SelectorError> {
     let list = parse(selector)?;
+    if scope_node == document.root()
+        && let Some(fast) = simple_fast_path(document, &list)
+    {
+        match fast {
+            SimpleFastPath::Id(id) => return Ok(document.get_element_by_id(id)?),
+            SimpleFastPath::Class(class) => {
+                let Some(bucket) = document.class_candidates(class) else {
+                    return Ok(None);
+                };
+                if let Some(single) = bucket.single() {
+                    return Ok(Some(single));
+                }
+                if bucket.len() <= MAX_DIRECT_SORT_BUCKET {
+                    return Ok(
+                        collect_sorted_bucket(document, scope_node, bucket, |_| true)
+                            .into_iter()
+                            .next(),
+                    );
+                }
+            }
+            SimpleFastPath::Tag(tag) => {
+                let lower = tag.to_ascii_lowercase();
+                let Some(bucket) = document.tag_candidates(&lower) else {
+                    return Ok(None);
+                };
+                if bucket.len() <= MAX_DIRECT_SORT_BUCKET {
+                    let slots = SlotCache::new();
+                    let found = collect_sorted_bucket(document, scope_node, bucket, |node| {
+                        StyleElement::new(document, node)
+                            .with_slot_cache(&slots)
+                            .has_type(tag)
+                    })
+                    .into_iter()
+                    .next();
+                    return Ok(found);
+                }
+            }
+        }
+    }
+    if scope_node == document.root()
+        && let Some(bucket) = rightmost_index_bucket(document, &list)
+    {
+        if bucket.is_empty() {
+            return Ok(None);
+        }
+        if bucket.len() <= MAX_DIRECT_SORT_BUCKET {
+            let slots = SlotCache::new();
+            let scope = Scope::new(document, scope_node, &slots)?;
+            let namespaces = HashMap::new();
+            let context = scope.context(&namespaces);
+            let mut candidates = Vec::with_capacity(bucket.len());
+            bucket.for_each(|node| candidates.push(node));
+            if candidates.len() > 1 {
+                candidates.sort_by(|a, b| document.compare_tree_order(*a, *b));
+            }
+            for node in candidates {
+                if matches_selector_list(
+                    &list,
+                    &StyleElement::new(document, node).with_slot_cache(&slots),
+                    &context,
+                ) {
+                    return Ok(Some(node));
+                }
+            }
+            return Ok(None);
+        }
+    }
     let slots = SlotCache::new();
-    let scope = Scope::new(document, scope, &slots)?;
+    let scope = Scope::new(document, scope_node, &slots)?;
     let namespaces = HashMap::new();
     let context = scope.context(&namespaces);
     let mut found = None;
@@ -188,12 +416,89 @@ pub(crate) fn query_selector(
 /// [`SelectorError::Dom`] when the tree cannot be read.
 pub(crate) fn query_selector_all(
     document: &Document,
-    scope: NodeSlot,
+    scope_node: NodeSlot,
     selector: &str,
 ) -> Result<Vec<NodeSlot>, SelectorError> {
     let list = parse(selector)?;
+    if scope_node == document.root()
+        && let Some(fast) = simple_fast_path(document, &list)
+    {
+        match fast {
+            SimpleFastPath::Id(id) => {
+                let Some(bucket) = document.id_candidates(id) else {
+                    return Ok(Vec::new());
+                };
+                if let Some(single) = bucket.single() {
+                    return Ok(vec![single]);
+                }
+                if bucket.len() <= MAX_DIRECT_SORT_BUCKET {
+                    return Ok(collect_sorted_bucket(document, scope_node, bucket, |_| {
+                        true
+                    }));
+                }
+            }
+            SimpleFastPath::Class(class) => {
+                let Some(bucket) = document.class_candidates(class) else {
+                    return Ok(Vec::new());
+                };
+                if let Some(single) = bucket.single() {
+                    return Ok(vec![single]);
+                }
+                if bucket.len() <= MAX_DIRECT_SORT_BUCKET {
+                    return Ok(collect_sorted_bucket(document, scope_node, bucket, |_| {
+                        true
+                    }));
+                }
+            }
+            SimpleFastPath::Tag(tag) => {
+                let lower = tag.to_ascii_lowercase();
+                let Some(bucket) = document.tag_candidates(&lower) else {
+                    return Ok(Vec::new());
+                };
+                if bucket.len() <= MAX_DIRECT_SORT_BUCKET {
+                    let slots = SlotCache::new();
+                    return Ok(collect_sorted_bucket(
+                        document,
+                        scope_node,
+                        bucket,
+                        |node| {
+                            StyleElement::new(document, node)
+                                .with_slot_cache(&slots)
+                                .has_type(tag)
+                        },
+                    ));
+                }
+            }
+        }
+    }
+    if scope_node == document.root()
+        && let Some(bucket) = rightmost_index_bucket(document, &list)
+    {
+        if bucket.is_empty() {
+            return Ok(Vec::new());
+        }
+        if bucket.len() <= MAX_DIRECT_SORT_BUCKET {
+            let slots = SlotCache::new();
+            let scope = Scope::new(document, scope_node, &slots)?;
+            let namespaces = HashMap::new();
+            let context = scope.context(&namespaces);
+            let mut candidates = Vec::with_capacity(bucket.len());
+            bucket.for_each(|node| candidates.push(node));
+            if candidates.len() > 1 {
+                candidates.sort_by(|a, b| document.compare_tree_order(*a, *b));
+            }
+            candidates.retain(|node| {
+                matches_selector_list(
+                    &list,
+                    &StyleElement::new(document, *node).with_slot_cache(&slots),
+                    &context,
+                )
+            });
+            return Ok(candidates);
+        }
+    }
     let slots = SlotCache::new();
-    let scope = Scope::new(document, scope, &slots)?;
+    let scope = Scope::new(document, scope_node, &slots)?;
     let namespaces = HashMap::new();
     let context = scope.context(&namespaces);
     let mut matches = Vec::new();
@@ -309,6 +614,27 @@ pub(crate) fn get_elements_by_tag_name(
     } else {
         name
     };
+    if !all && document.is_in_document_tree(scope) {
+        let local_key = query
+            .split_once(':')
+            .map_or(query, |(_, local)| local)
+            .to_ascii_lowercase();
+        let Some(bucket) = document.tag_candidates(&local_key) else {
+            return Ok(Vec::new());
+        };
+        if bucket.len() <= MAX_DIRECT_SORT_BUCKET {
+            let sorted = collect_sorted_bucket(document, scope, bucket, |node| {
+                match document.element_prefix(node) {
+                    Ok(None) => document.element_local_name(node).ok() == Some(query),
+                    Ok(Some(_)) => {
+                        document.element_qualified_name(node).ok().as_deref() == Some(query)
+                    }
+                    Err(_) => false,
+                }
+            });
+            return Ok(sorted);
+        }
+    }
     let mut matches = Vec::new();
     visit_descendant_elements(document, scope, |node| -> Result<bool, SelectorError> {
         let keep = all
@@ -338,15 +664,35 @@ pub(crate) fn get_elements_by_class_name(
     if tokens.is_empty() {
         return Ok(Vec::new());
     }
+    if document.is_in_document_tree(scope) {
+        let mut smallest: Option<&SlotBucket> = None;
+        for token in &tokens {
+            let Some(bucket) = document.class_candidates(token) else {
+                return Ok(Vec::new());
+            };
+            if smallest.is_none_or(|cur| bucket.len() < cur.len()) {
+                smallest = Some(bucket);
+            }
+        }
+        if let Some(bucket) = smallest
+            && bucket.len() <= MAX_DIRECT_SORT_BUCKET
+        {
+            return Ok(collect_sorted_bucket(document, scope, bucket, |node| {
+                tokens.iter().all(|token| {
+                    document
+                        .has_class_token(node, token, false)
+                        .unwrap_or(false)
+                })
+            }));
+        }
+    }
     let mut matches = Vec::new();
     visit_descendant_elements(document, scope, |node| -> Result<bool, SelectorError> {
-        let Some(class) = document.attribute(node, "class")? else {
-            return Ok(true);
-        };
-        if tokens
-            .iter()
-            .all(|token| class.split_ascii_whitespace().any(|c| c == *token))
-        {
+        if tokens.iter().all(|token| {
+            document
+                .has_class_token(node, token, false)
+                .unwrap_or(false)
+        }) {
             matches.push(node);
         }
         Ok(true)
@@ -396,9 +742,23 @@ pub(crate) fn get_element_by_id_in(
     if id.is_empty() {
         return Ok(None);
     }
+    if scope == document.root() {
+        return Ok(document.get_element_by_id(id)?);
+    }
+    if document.is_in_document_tree(scope) {
+        let Some(bucket) = document.id_candidates(id) else {
+            return Ok(None);
+        };
+        if let Some(single) = bucket.single() {
+            return Ok(document.is_descendant_of(single, scope).then_some(single));
+        }
+        return Ok(collect_sorted_bucket(document, scope, bucket, |_| true)
+            .into_iter()
+            .next());
+    }
     let mut found = None;
     visit_descendant_elements(document, scope, |node| -> Result<bool, SelectorError> {
-        if document.attribute(node, "id")? == Some(id) {
+        if document.element_id(node)? == Some(id) {
             found = Some(node);
             return Ok(false);
         }
@@ -796,6 +1156,189 @@ mod tests {
             closest(&sample.document, sample.div, "div:unknown-pseudo"),
             Err(SelectorError::Syntax)
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn selector_compile_cache_avoids_reparsing_same_text() -> Result<(), SelectorError> {
+        let sample = sample().map_err(SelectorError::Dom)?;
+        let root = sample.document.root();
+        reset_selector_cache_stats();
+        let first = query_selector(
+            &sample.document,
+            root,
+            "div.card > section.card > span.item",
+        )?;
+        assert_eq!(first, Some(sample.span));
+        let (parses_after_first, hits_after_first) = selector_cache_stats();
+        assert_eq!(parses_after_first, 1);
+        assert_eq!(hits_after_first, 0);
+
+        let second = query_selector(
+            &sample.document,
+            root,
+            "div.card > section.card > span.item",
+        )?;
+        assert_eq!(second, Some(sample.span));
+        let (parses_after_second, hits_after_second) = selector_cache_stats();
+        assert_eq!(parses_after_second, 1, "second query must not re-parse");
+        assert_eq!(hits_after_second, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn dom_bloom_mask_matches_style_bloom_mask() {
+        for (prefix, key, lower) in [
+            (None, "DIV", true),
+            (None, "linearGradient", true),
+            (Some(b'#'), "main-app", false),
+            (Some(b'.'), "card-wide", false),
+        ] {
+            assert_eq!(
+                ae_dom::bloom_mask_with(prefix, key, lower),
+                ae_style::bloom::StyleBloom::mask_with(prefix, key, lower)
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "DOM-04 scaling benchmark; run with --release --ignored --nocapture"]
+    fn bench_selector_scaling() -> Result<(), SelectorError> {
+        use std::io::Write as _;
+        use std::time::Instant;
+        fn measure(iters: u32, mut f: impl FnMut() -> bool) -> f64 {
+            for _ in 0..10 {
+                assert!(f());
+            }
+            let mut samples = Vec::with_capacity(5);
+            for _ in 0..5 {
+                let start = Instant::now();
+                let mut hits = 0_u32;
+                for _ in 0..iters {
+                    if f() {
+                        hits += 1;
+                    }
+                }
+                assert_eq!(hits, iters);
+                samples.push(start.elapsed().as_secs_f64() * 1_000_000.0 / f64::from(iters));
+            }
+            samples.sort_by(f64::total_cmp);
+            samples[2]
+        }
+
+        for n in [1_000_usize, 10_000, 100_000] {
+            let mut doc = Document::new()?;
+            let root = doc.root();
+            let body = doc.create_element("body")?;
+            doc.append_child(root, body)?;
+            let host = doc.create_element("div")?;
+            let mut last = host;
+            for i in 0..n {
+                let card = doc.create_element("div")?;
+                doc.set_attribute(card, "id", &format!("n-{i}"))?;
+                doc.set_attribute(
+                    card,
+                    "class",
+                    if i % 50 == 0 { "card rare" } else { "card" },
+                )?;
+                doc.append_child(host, card)?;
+                last = card;
+            }
+            let target = doc.create_element("span")?;
+            doc.set_attribute(target, "id", "target-last")?;
+            doc.set_attribute(target, "class", "item special")?;
+            doc.append_child(last, target)?;
+            doc.append_child(body, host)?;
+
+            let by_id = measure(2_000, || {
+                doc.get_element_by_id("target-last").ok().flatten() == Some(target)
+            });
+            let qs_id = measure(2_000, || {
+                query_selector(&doc, root, "#target-last").ok().flatten() == Some(target)
+            });
+            let qs_special = measure(2_000, || {
+                query_selector(&doc, root, ".special").ok().flatten() == Some(target)
+            });
+            let qs_tag = measure(2_000, || {
+                query_selector(&doc, root, "span").ok().flatten() == Some(target)
+            });
+            let qs_compound = measure(2_000, || {
+                query_selector(&doc, root, "div.card > span.item")
+                    .ok()
+                    .flatten()
+                    == Some(target)
+            });
+            let _ = writeln!(
+                std::io::stdout().lock(),
+                "DOM04_BENCH n={n} getElementById_us={by_id:.3} qs_id_us={qs_id:.3} qs_rare_class_us={qs_special:.3} qs_tag_span_us={qs_tag:.3} qs_compound_last_us={qs_compound:.3}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn indexes_track_duplicates_reparenting_shadow_and_attr_updates() -> Result<(), SelectorError> {
+        use ae_dom::{ShadowOptions, ShadowRootMode, SlotAssignmentMode};
+        let mut doc = Document::new()?;
+        let root = doc.root();
+        let body = doc.create_element("body")?;
+        doc.append_child(root, body)?;
+        let first = doc.create_element("div")?;
+        let second = doc.create_element("div")?;
+        doc.set_attribute(first, "id", "dup")?;
+        doc.set_attribute(second, "id", "dup")?;
+        doc.set_attribute(first, "class", "alpha beta")?;
+        doc.set_attribute(second, "class", "beta")?;
+        // Detached elements must not enter the document index.
+        assert_eq!(doc.get_element_by_id("dup")?, None);
+
+        // Append second first, then insert first before second -> first wins tree order.
+        doc.append_child(body, second)?;
+        assert_eq!(doc.get_element_by_id("dup")?, Some(second));
+        doc.insert_before(body, first, second)?;
+        assert_eq!(doc.get_element_by_id("dup")?, Some(first));
+        assert_eq!(query_selector(&doc, root, "#dup")?, Some(first));
+        assert_eq!(query_selector_all(&doc, root, "#dup")?, vec![first, second]);
+        assert_eq!(
+            query_selector_all(&doc, root, ".beta")?,
+            vec![first, second]
+        );
+        assert_eq!(query_selector_all(&doc, root, ".alpha")?, vec![first]);
+
+        // Shadow tree nodes never leak into document indexes.
+        let shadow = doc.attach_shadow(
+            first,
+            ShadowOptions {
+                mode: ShadowRootMode::Open,
+                delegates_focus: false,
+                slot_assignment: SlotAssignmentMode::Named,
+                clonable: false,
+                serializable: false,
+            },
+        )?;
+        let hidden = doc.create_element("span")?;
+        doc.set_attribute(hidden, "id", "shadow-only")?;
+        doc.append_child(shadow, hidden)?;
+        assert_eq!(doc.get_element_by_id("shadow-only")?, None);
+
+        // Updating and removing id/class updates buckets immediately.
+        doc.set_attribute(first, "id", "renamed")?;
+        assert_eq!(doc.get_element_by_id("dup")?, Some(second));
+        assert_eq!(doc.get_element_by_id("renamed")?, Some(first));
+        doc.remove_attribute(first, "class")?;
+        assert_eq!(
+            query_selector_all(&doc, root, ".alpha")?,
+            Vec::<NodeSlot>::new()
+        );
+        assert_eq!(query_selector_all(&doc, root, ".beta")?, vec![second]);
+
+        // Removing the node clears it from every index.
+        doc.remove_child(body, second)?;
+        assert_eq!(doc.get_element_by_id("dup")?, None);
+        assert_eq!(
+            query_selector_all(&doc, root, ".beta")?,
+            Vec::<NodeSlot>::new()
+        );
         Ok(())
     }
 }

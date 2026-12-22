@@ -19,6 +19,7 @@
 //! drop, find-in-page, and an edit session. `EditContext`, `execCommand`,
 //! `designMode`, and the `AppKit` `NSTextInputClient` binding are absent.
 
+mod attrs;
 mod canvas;
 mod custom;
 mod delta;
@@ -37,6 +38,7 @@ mod observe;
 mod parts;
 mod popover;
 mod slots;
+mod storage;
 mod tables;
 mod types;
 
@@ -65,6 +67,7 @@ pub use html_steps::RenderingUpdate;
 pub use ime::{CodeUnitRange, CompositionSession, EditSession, ImeError};
 pub use parts::{PartAssignments, PartExposure};
 pub use slots::SlotAssignments;
+pub use storage::{Atom, SlotBucket, bloom_mask_with};
 pub use types::{
     ClosedBy, CustomElementDefinition, CustomElementState, DetailsToggle, DialogEvent,
     DialogPointer, DispatchOutcome, DispatchRecord, EventInit, EventPhase, ListenerEffect,

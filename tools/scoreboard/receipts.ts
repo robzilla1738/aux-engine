@@ -25,8 +25,10 @@ import {
   type JsonObject,
   type JsonValue,
 } from "../compat/json-schema.ts";
+import { parseReceiptV2 } from "../evidence/receipt.ts";
 import {
   RECEIPT_SCHEMA,
+  RECEIPT_V2_SCHEMA,
   VERIFY_RECEIPT_SCHEMA,
   isGateCategory,
   isGateStatus,
@@ -182,6 +184,8 @@ function baseObservation(
     subtests: null,
     baselinePath: "",
     isMoonshotReceipt: schema === RECEIPT_SCHEMA,
+    isReceiptV2: schema === RECEIPT_V2_SCHEMA,
+    stale: schema !== RECEIPT_V2_SCHEMA,
   };
 }
 
@@ -1544,6 +1548,45 @@ function parseWptRowsClassifier(doc: JsonObject): boolean {
   return totalsObj["pass"] !== undefined && totalsObj["fail"] !== undefined && totalsObj["measured"] !== undefined;
 }
 
+function parseV2Receipt(path: string, hash: string, doc: JsonObject): ReceiptObservation[] {
+  const receipt = parseReceiptV2(doc, path);
+  const c = receipt.counts;
+  const status: GateStatus =
+    c.fail > 0 || c.error > 0 || c.timeout > 0 || c.crash > 0
+      ? "fail"
+      : receipt.selection.kind !== "full" || c.skip > 0 || c.unrun > 0 || c.manual > 0
+        ? "pending"
+        : "pass";
+  const category: GateCategory = receipt.gate.startsWith("ci/")
+    ? "ci"
+    : receipt.gate.startsWith("perf")
+      ? "performance"
+      : receipt.gate.startsWith("compat-lab/") || receipt.gate.startsWith("native-journeys/")
+        ? "benchmark"
+        : "conformance";
+  const observation = baseObservation(
+    path,
+    hash,
+    "receipt-v2",
+    RECEIPT_V2_SCHEMA,
+    receipt.gate,
+    receipt.gate,
+    category,
+    status,
+    receipt.engineSha,
+    receipt.endedAt,
+  );
+  observation.counts = {
+    passed: c.pass,
+    failed: c.fail + c.timeout + c.crash,
+    errors: c.error,
+    skipped: c.skip + c.unrun + c.manual,
+    total: c.total,
+  };
+  observation.summary = countSummary(observation.counts);
+  return [observation];
+}
+
 export function parseReceiptText(path: string, text: string): ReceiptObservation[] {
   let parsed: JsonValue;
   try {
@@ -1560,6 +1603,7 @@ export function parseReceiptText(path: string, text: string): ReceiptObservation
   const schemaValue = doc["schema"];
   const schema = schemaValue === undefined || schemaValue === null ? "" : tagOf(schemaValue) === "[object String]" ? asString(schemaValue, `${path}.schema`) : "";
   if (schema === "aux-engine-wpt-reftest/1") return parseReftest(path, hash, doc);
+  if (schema === RECEIPT_V2_SCHEMA) return parseV2Receipt(path, hash, doc);
   if (schema === RECEIPT_SCHEMA) return parseMoonshotReceipt(path, hash, doc);
   if (schema === VERIFY_RECEIPT_SCHEMA) return parseVerifyReceipt(path, hash, doc);
   if (doc["tiers"] !== undefined && doc["case_results"] !== undefined) {

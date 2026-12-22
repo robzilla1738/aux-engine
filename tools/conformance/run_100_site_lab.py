@@ -619,6 +619,16 @@ def main(argv: list[str] | None = None) -> int:
     )
     if not out_dir.is_absolute():
         out_dir = Path.cwd() / out_dir
+    sys.path.insert(0, str(REPO_ROOT / "tools" / "evidence"))
+    import receipt as receipt_v2
+
+    git_state: dict[str, object] | None = None
+    git_error: receipt_v2.ReceiptError | None = None
+    try:
+        git_state = receipt_v2.probe_git(repo_root)
+    except receipt_v2.ReceiptError as error:
+        git_error = error
+    started_at = receipt_v2.now_rfc3339_utc()
     receipt, exit_code = run_lab(
         repo_root,
         label=args.label,
@@ -627,8 +637,51 @@ def main(argv: list[str] | None = None) -> int:
         preflight_only=args.preflight_only,
         node_bin=args.node_bin or None,
     )
+    ended_at = receipt_v2.now_rfc3339_utc()
     out_receipt.parent.mkdir(parents=True, exist_ok=True)
     out_receipt.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    if git_error is not None:
+        if exit_code == 2 and "not a git repository" in str(git_error):
+            print(
+                f"100-site-lab: status={receipt['status']} blockers={len(receipt['blockers'])} -> {out_receipt}",
+                file=sys.stderr,
+            )
+            return exit_code
+        print(f"100-site-lab: {git_error}", file=sys.stderr)
+        return 1
+    live = receipt.get("live_lab")
+    if isinstance(live, dict) and isinstance(live.get("evidence"), dict):
+        metrics = live["evidence"].get("metrics") or {}
+        total_sites = int(metrics.get("totalSites", 100))
+        crashes = int(metrics.get("crashes", 0))
+        timeouts = int(metrics.get("timeouts", 0))
+        passed = max(0, total_sites - crashes - timeouts)
+        counts = receipt_v2.make_counts(passed=passed, crash=crashes, timeout=timeouts)
+    else:
+        counts = receipt_v2.make_counts(unrun=100)
+    aux_bin = repo_root / "target" / "release" / "ae-shell-headless"
+    if not aux_bin.is_file():
+        aux_bin = repo_root / "target" / "debug" / "ae-shell-headless"
+    if not aux_bin.is_file():
+        aux_bin = Path(__file__).resolve()
+    try:
+        receipt_v2.write_receipt_for_file(
+            out_receipt,
+            gate="compat-lab/100-sites",
+            repo_root=repo_root,
+            binary_path=aux_bin,
+            argv=[sys.argv[0], *(sys.argv[1:] if argv is None else argv)],
+            started_at=started_at,
+            ended_at=ended_at,
+            corpus=receipt_v2.make_corpus("compat-lab-100"),
+            selection=receipt_v2.make_selection("full", args.label, counts["total"]),
+            counts=counts,
+            process_model="subprocess",
+            git_state=git_state,
+        )
+    except (receipt_v2.ReceiptError, OSError) as error:
+        print(f"100-site-lab: {error}", file=sys.stderr)
+        return 1
     print(
         f"100-site-lab: status={receipt['status']} blockers={len(receipt['blockers'])} -> {out_receipt}",
         file=sys.stderr,

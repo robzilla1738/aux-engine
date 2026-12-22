@@ -1,5 +1,15 @@
 import { spawnSync } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { resolve } from "node:path";
+
+import {
+  makeCorpus,
+  makeCounts,
+  makeSelection,
+  nowRfc3339Utc,
+  probeGit,
+  writeReceiptForFile,
+} from "../evidence/receipt.ts";
 
 type JsonObject = { [key: string]: JsonValue };
 type JsonValue = null | boolean | number | string | JsonValue[] | JsonObject;
@@ -244,6 +254,9 @@ function writeReport(config: CliConfig, rows: ComparisonRow[]): void {
 }
 
 function main(): void {
+  const repoRoot = resolve(import.meta.dirname, "../..");
+  const gitState = probeGit(repoRoot);
+  const startedAt = nowRfc3339Utc();
   const config = parseCli(process.argv.slice(2));
   const inputBytes = readFileSync(config.inputPath);
   if (inputBytes.length === 0) throw new Error("oracle input file is empty");
@@ -255,7 +268,25 @@ function main(): void {
     validateIdentity(outcome, config.caseId, config.kind, `reference adapter '${reference.engine}'`, reference.engine);
     rows.push(config.kind === "pixel-rgba8" ? comparePixels(aux, outcome) : compareCanonical(aux, outcome));
   }
+  const endedAt = nowRfc3339Utc();
   writeReport(config, rows);
+  const auxExe = config.auxCommand.split(/\s+/u)[0] ?? config.auxCommand;
+  const binaryPath = existsSync(auxExe) ? resolve(auxExe) : resolve(import.meta.filename);
+  const agreements = rows.filter((row) => row.agreement).length;
+  const discrepancies = rows.length - agreements;
+  writeReceiptForFile(config.outputPath, {
+    gate: `oracle/${config.kind}`,
+    repoRoot,
+    binaryPath,
+    argv: [process.argv[0] ?? "node", ...process.argv.slice(1)],
+    startedAt,
+    endedAt,
+    corpus: makeCorpus("differential-oracle"),
+    selection: makeSelection("subset", config.caseId, null),
+    counts: makeCounts({ pass: agreements, fail: discrepancies }),
+    processModel: "subprocess",
+    gitState,
+  });
   if (rows.some((row) => !row.agreement)) process.exitCode = 2;
 }
 

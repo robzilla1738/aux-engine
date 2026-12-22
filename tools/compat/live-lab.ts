@@ -6,6 +6,15 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 
+import {
+  makeCorpus,
+  makeCounts,
+  makeSelection,
+  nowRfc3339Utc,
+  probeGit,
+  sha256File,
+  writeReceiptForFile,
+} from "../evidence/receipt.ts";
 import { resolveAuxHeadlessBinary, runAuxRender } from "./aux-runner.ts";
 import { ChromeOracle, resolveChromeForTestingBinary } from "./cdp-oracle.ts";
 import { generateDashboardHtml, loadBaselineComparison } from "./dashboard.ts";
@@ -278,6 +287,8 @@ function buildCompactEvidence(
 
 async function main(): Promise<void> {
   const repoRoot = resolve(import.meta.dirname, "../..");
+  const gitState = probeGit(repoRoot);
+  const startedAt = nowRfc3339Utc();
   const opts = parseCli(repoRoot);
   const corpus = loadCorpus(opts.corpusPath);
   const desktopVp = corpus.viewports.find((v) => v.name === "desktop");
@@ -370,6 +381,37 @@ async function main(): Promise<void> {
     mkdirSync(dirname(opts.saveEvidencePath), { recursive: true });
     writeFileSync(opts.saveEvidencePath, `${JSON.stringify(compact, null, 2)}\n`);
   }
+  const endedAt = nowRfc3339Utc();
+  const receiptTarget = opts.saveEvidencePath || fullRunSummaryPath;
+  const isSubset = opts.priorityOnly || opts.siteFilter !== null;
+  writeReceiptForFile(receiptTarget, {
+    gate: `compat-lab/${corpus.sites.length}-sites`,
+    repoRoot,
+    binaryPath: auxBin,
+    argv: [process.argv[0] ?? "node", ...process.argv.slice(1)],
+    startedAt,
+    endedAt,
+    corpus: makeCorpus("compat-lab-100", corpus.version, sha256File(opts.corpusPath)),
+    selection: makeSelection(
+      isSubset ? "subset" : "full",
+      isSubset ? opts.runLabel : null,
+      corpus.sites.length,
+    ),
+    counts: makeCounts({
+      pass: Math.max(0, metrics.totalSites - metrics.crashes - metrics.timeouts),
+      crash: metrics.crashes,
+      timeout: metrics.timeouts,
+    }),
+    timeoutMs: opts.timeoutMs,
+    processModel: "multi-process-sandboxed",
+    reference: {
+      name: "chrome-for-testing",
+      version: chromeInfo.version,
+      sha256: existsSync(chromeInfo.binaryPath) ? sha256File(chromeInfo.binaryPath) : null,
+      flags: [],
+    },
+    gitState,
+  });
 
   const defaultBaseline = join(evidenceDir, "baseline-100-2026-12-15.json");
   const compareTarget = opts.comparePath || (opts.runLabel !== "baseline-100-2026-12-15" ? defaultBaseline : "");

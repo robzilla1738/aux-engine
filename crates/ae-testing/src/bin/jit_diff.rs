@@ -41,6 +41,10 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use ae_specgen::{JsonValue, to_json_string_pretty};
+use ae_testing::receipt::{
+    EmitReceiptParams, ReceiptCounts, SelectionInfo, SelectionKind, now_rfc3339_utc, probe_git,
+    write_receipt_for_report,
+};
 use ae_testing::test262::{
     JsCompletion, Test262BaselineState, Test262Case, Test262ParityMatrix, Test262Tier,
     Test262TierCell, collect_test262_files, load_test262_case, load_test262_cases,
@@ -65,8 +69,16 @@ fn main() {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn run() -> Result<bool, String> {
-    let options = DiffOptions::parse(&env::args().collect::<Vec<_>>())?;
+    let argv: Vec<String> = env::args().collect();
+    let options = DiffOptions::parse(&argv)?;
+    let git_state = if options.out.is_some() {
+        Some(probe_git(Path::new(".")).map_err(|error| format!("probe git state: {error}"))?)
+    } else {
+        None
+    };
+    let started_at = now_rfc3339_utc();
     let executor = AeJsVmTest262Executor::new(&options.harness).map_err(|err| err.message)?;
     let cases = select_cases(&options)?;
     let started = std::time::Instant::now();
@@ -75,6 +87,7 @@ fn run() -> Result<bool, String> {
     let matrix =
         run_test262_tier_matrix_parallel(&cases, &executor, options.jobs, &Test262Tier::ALL);
     let report = JitDiffReport::build(&matrix);
+    let ended_at = now_rfc3339_utc();
     let corpus = CorpusInfo::from_options(&options, &cases);
     report.validate(corpus.case_count)?;
     let json = report_json(&report, &corpus);
@@ -85,6 +98,66 @@ fn run() -> Result<bool, String> {
                     .map_err(|err| format!("create {}: {err}", parent.display()))?;
             }
             fs::write(path, json).map_err(|err| format!("write {}: {err}", path.display()))?;
+            let (mut pass, mut fail, mut error, mut skip, mut unrun) =
+                (0_u64, 0_u64, 0_u64, 0_u64, 0_u64);
+            for summary in report.tier_summaries.values() {
+                pass = pass.saturating_add(summary.agreed);
+                fail = fail.saturating_add(summary.diverged);
+                error = error
+                    .saturating_add(summary.tier_errors)
+                    .saturating_add(summary.unverified);
+                skip = skip
+                    .saturating_add(summary.diagnostic_drift)
+                    .saturating_add(summary.deoptimized)
+                    .saturating_add(summary.deoptimized_without_reference);
+                unrun = unrun.saturating_add(summary.unavailable);
+            }
+            let counts = ReceiptCounts::from_buckets(pass, fail, error, 0, 0, skip, unrun, 0)
+                .map_err(|err| err.to_string())?;
+            let is_subset = options.limit.is_some()
+                || options.skip > 0
+                || options.filter.is_some()
+                || options.exclude.is_some();
+            let expression = is_subset.then(|| {
+                format!(
+                    "skip={} limit={} filter={} exclude={}",
+                    options.skip,
+                    options
+                        .limit
+                        .map_or_else(|| "none".to_owned(), |n| n.to_string()),
+                    options.filter.as_deref().unwrap_or("none"),
+                    options.exclude.as_deref().unwrap_or("none")
+                )
+            });
+            write_receipt_for_report(
+                path,
+                EmitReceiptParams {
+                    gate: "test262/jit-diff".to_owned(),
+                    argv,
+                    started_at,
+                    ended_at,
+                    corpus: ae_testing::receipt::CorpusInfo::named("test262"),
+                    selection: SelectionInfo {
+                        kind: if is_subset {
+                            SelectionKind::Subset
+                        } else {
+                            SelectionKind::Full
+                        },
+                        expression,
+                        inventory_count: (!is_subset).then_some(counts.total),
+                    },
+                    counts,
+                    tolerance: JsonValue::Null,
+                    timeout_ms: None,
+                    process_model: "in-process".to_owned(),
+                    reference: None,
+                    design: None,
+                    estimate: None,
+                    aa: None,
+                    git_state,
+                },
+            )
+            .map_err(|err| err.to_string())?;
         }
         None => {
             std::io::stdout()

@@ -27,6 +27,10 @@ use ae_testing::perf::{
     PerfRatchetConfig, PerfReport, PerfRunOptions, compare_ratchet, local_workload, parse_report,
     ratchet_json, report_json, run_workload,
 };
+use ae_testing::receipt::{
+    CorpusInfo, DesignInfo, EmitReceiptParams, ReceiptCounts, SelectionInfo, SelectionKind,
+    now_rfc3339_utc, probe_git, write_receipt_for_report,
+};
 
 fn main() {
     if let Err(message) = execute() {
@@ -133,9 +137,54 @@ fn write_json(path: &PathBuf, json: &str) -> Result<(), String> {
 fn execute() -> Result<(), String> {
     let args: Vec<String> = env::args().collect();
     let parsed = parse_args(&args)?;
+    let git_state = probe_git(std::path::Path::new("."))
+        .map_err(|error| format!("probe git state: {error}"))?;
+    let started_at = now_rfc3339_utc();
     let workload = local_workload();
     let report = run_workload(&workload, parsed.options).map_err(|error| error.to_string())?;
+    let ended_at = now_rfc3339_utc();
     write_json(&parsed.out, &report_json(&report))?;
+    let counts = ReceiptCounts::from_buckets(
+        u64::try_from(report.scenarios.len()).unwrap_or(0),
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    )
+    .map_err(|error| error.to_string())?;
+    write_receipt_for_report(
+        &parsed.out,
+        EmitReceiptParams {
+            gate: "perf/local-workload".to_owned(),
+            argv: args,
+            started_at,
+            ended_at,
+            corpus: CorpusInfo::named("local-workload"),
+            selection: SelectionInfo {
+                kind: SelectionKind::Full,
+                expression: None,
+                inventory_count: Some(counts.total),
+            },
+            counts,
+            tolerance: ae_specgen::JsonValue::Null,
+            timeout_ms: None,
+            process_model: "in-process".to_owned(),
+            reference: None,
+            design: Some(DesignInfo {
+                runs: Some(u64::try_from(parsed.options.iterations).unwrap_or(1)),
+                launches: Some(1),
+                order: Some("fixed".to_owned()),
+                seed: None,
+            }),
+            estimate: None,
+            aa: None,
+            git_state: Some(git_state),
+        },
+    )
+    .map_err(|error| error.to_string())?;
     if let Some(path) = &parsed.baseline_out {
         write_json(path, &report_json(&report))?;
     }

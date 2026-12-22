@@ -25,6 +25,15 @@ import {
   parseJsonValue,
   type JsonObject,
 } from "../compat/json-schema.ts";
+import {
+  makeCorpus,
+  makeCounts,
+  makeSelection,
+  nowRfc3339Utc,
+  probeGit,
+  sha256File,
+  writeReceiptForFile,
+} from "../evidence/receipt.ts";
 import { ReplayChrome, resolveChromeBinary } from "./replay-chrome.ts";
 
 interface CliOptions {
@@ -672,6 +681,8 @@ async function main(): Promise<void> {
   const { pages, responses } = loadCorpusPages(options.corpus);
 
   const server = await ReplayServerHandle.start(options.auxBin, options.corpus);
+  const gitState = probeGit(repoRoot);
+  const startedAt = nowRfc3339Utc();
   let auxRun: AuxRunResult;
   let chromeRun: ChromeRunResult;
   try {
@@ -717,6 +728,36 @@ async function main(): Promise<void> {
   };
   mkdirSync(dirname(options.out), { recursive: true });
   writeFileSync(options.out, `${JSON.stringify(report, null, 2)}\n`);
+  const endedAt = nowRfc3339Utc();
+  const chromeLoc = options.chromeBin
+    ? { binaryPath: options.chromeBin, version: "explicit --chrome-bin" }
+    : resolveChromeBinary(repoRoot);
+  writeReceiptForFile(options.out, {
+    gate: "perf/replay-300",
+    repoRoot,
+    binaryPath: options.auxBin,
+    argv: [process.argv[0] ?? "node", ...process.argv.slice(1)],
+    startedAt,
+    endedAt,
+    corpus: makeCorpus("replay-300", null, corpusDigest),
+    selection: makeSelection("full", null, pages.length),
+    counts: makeCounts({
+      pass: auxRun.report.pagesSucceeded,
+      fail: auxRun.report.pagesFailed,
+    }),
+    timeoutMs: options.timeoutMs,
+    processModel: "multi-process-sandboxed",
+    reference: chromeRun.report.measured
+      ? {
+          name: "chrome-for-testing",
+          version: chromeLoc ? chromeLoc.version : null,
+          sha256:
+            chromeLoc && existsSync(chromeLoc.binaryPath) ? sha256File(chromeLoc.binaryPath) : null,
+          flags: [],
+        }
+      : null,
+    gitState,
+  });
   const auxOk = auxRun.report.pagesFailed === 0;
   const chromeOk = chromeRun.report.measured && chromeRun.report.pagesFailed === 0;
   process.stdout.write(

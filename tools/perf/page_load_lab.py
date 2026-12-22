@@ -329,6 +329,18 @@ def main() -> int:
     parser.add_argument("--keep", type=Path)
     parser.add_argument("--json", type=Path)
     args = parser.parse_args()
+    repo_root = Path(__file__).resolve().parents[2]
+    sys.path.insert(0, str(repo_root / "tools" / "evidence"))
+    import receipt as receipt_v2
+
+    git_state = None
+    if args.json:
+        try:
+            git_state = receipt_v2.probe_git(repo_root)
+        except receipt_v2.ReceiptError as error:
+            print(f"page_load_lab: {error}", file=sys.stderr)
+            return 1
+    started_at = receipt_v2.now_rfc3339_utc()
     server = LabServer(args.delay_ms)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     binaries = {"after" if args.baseline else "run": args.binary}
@@ -336,7 +348,10 @@ def main() -> int:
         binaries = {"before": args.baseline, **binaries}
     results: dict[str, dict[str, object]] = {}
     status = 0
-    for page in args.page or PAGES:
+    passed_pages = 0
+    failed_pages = 0
+    selected_pages = args.page or list(PAGES)
+    for page in selected_pages:
         rows: dict[str, list[dict[str, float | str | int]]] = {n: [] for n in binaries}
         with tempfile.TemporaryDirectory() as scratch:
             # Alternate the binaries so machine drift affects both alike.
@@ -355,9 +370,43 @@ def main() -> int:
             # A render that stopped early has nothing comparable to show.
             comparable = before.get("finished", True) is True
             complete = after.get("finished", True) is True
-            status |= 0 if complete and (same or not comparable) else 1
+            page_ok = complete and (same or not comparable)
+            status |= 0 if page_ok else 1
+        else:
+            page_ok = results[page]["run"].get("finished", True) is True
+        if page_ok:
+            passed_pages += 1
+        else:
+            failed_pages += 1
+    ended_at = receipt_v2.now_rfc3339_utc()
     if args.json:
+        args.json.parent.mkdir(parents=True, exist_ok=True)
         args.json.write_text(json.dumps(results, indent=2) + "\n")
+        is_subset = bool(args.page)
+        try:
+            receipt_v2.write_receipt_for_file(
+                args.json,
+                gate="perf/page-load-lab",
+                repo_root=repo_root,
+                binary_path=Path(args.binary),
+                argv=sys.argv,
+                started_at=started_at,
+                ended_at=ended_at,
+                corpus=receipt_v2.make_corpus("page-load-lab"),
+                selection=receipt_v2.make_selection(
+                    "subset" if is_subset else "full",
+                    ",".join(selected_pages) if is_subset else None,
+                    len(PAGES),
+                ),
+                counts=receipt_v2.make_counts(passed=passed_pages, failed=failed_pages),
+                process_model="subprocess",
+                design={"runs": args.runs, "launches": args.runs, "order": "alternating", "seed": None},
+                git_state=git_state,
+            )
+        except (receipt_v2.ReceiptError, OSError) as error:
+            print(f"page_load_lab: {error}", file=sys.stderr)
+            server.shutdown()
+            return 1
     server.shutdown()
     return status
 

@@ -25,6 +25,10 @@ use std::fs;
 use std::io::Write as _;
 use std::path::PathBuf;
 
+use ae_testing::receipt::{
+    CorpusInfo, EmitReceiptParams, ReceiptCounts, SelectionInfo, SelectionKind, now_rfc3339_utc,
+    probe_git, write_receipt_for_report,
+};
 use ae_testing::wpt_dom::{
     RunOptions, baseline_json, compare_ratchet, parse_baseline, ratchet_json, report_json, run,
 };
@@ -165,20 +169,81 @@ fn write_json(path: &PathBuf, json: &str) -> Result<(), String> {
     fs::write(path, json).map_err(|error| format!("write {}: {error}", path.display()))
 }
 
+#[allow(clippy::too_many_lines)]
 fn execute() -> Result<(), String> {
     let args: Vec<String> = env::args().collect();
     let parsed = parse_args(&args)?;
+    let git_state = probe_git(std::path::Path::new("."))
+        .map_err(|error| format!("probe git state: {error}"))?;
+    let started_at = now_rfc3339_utc();
     let report = run(&RunOptions {
         tests: parsed.tests,
         corpus_root: parsed.corpus_root,
-        filter: parsed.filter,
+        filter: parsed.filter.clone(),
         limit: parsed.limit,
         top_level_only: parsed.top_level_only,
         testharness_only: parsed.testharness_only,
         fuel: parsed.fuel,
     })
     .map_err(|error| error.to_string())?;
+    let ended_at = now_rfc3339_utc();
     write_json(&parsed.out, &report_json(&report))?;
+    let totals = &report.totals;
+    let counts = ReceiptCounts::from_buckets(
+        u64::try_from(totals.pass).unwrap_or(0),
+        u64::try_from(totals.fail).unwrap_or(0),
+        u64::try_from(totals.error).unwrap_or(0),
+        0,
+        0,
+        u64::try_from(totals.unsupported).unwrap_or(0),
+        0,
+        0,
+    )
+    .map_err(|error| error.to_string())?;
+    let is_subset = parsed.filter.is_some()
+        || parsed.limit.is_some()
+        || parsed.top_level_only
+        || parsed.testharness_only;
+    let expression = is_subset.then(|| {
+        format!(
+            "filter={} limit={} top_level_only={} testharness_only={}",
+            parsed.filter.as_deref().unwrap_or("none"),
+            parsed
+                .limit
+                .map_or_else(|| "none".to_owned(), |n| n.to_string()),
+            parsed.top_level_only,
+            parsed.testharness_only
+        )
+    });
+    write_receipt_for_report(
+        &parsed.out,
+        EmitReceiptParams {
+            gate: "wpt/dom".to_owned(),
+            argv: args,
+            started_at,
+            ended_at,
+            corpus: CorpusInfo::named("wpt"),
+            selection: SelectionInfo {
+                kind: if is_subset {
+                    SelectionKind::Subset
+                } else {
+                    SelectionKind::Full
+                },
+                expression,
+                inventory_count: (!is_subset).then_some(counts.total),
+            },
+            counts,
+            tolerance: ae_specgen::JsonValue::Null,
+            timeout_ms: None,
+            process_model: "in-process".to_owned(),
+            reference: None,
+            design: None,
+            estimate: None,
+            aa: None,
+            git_state: Some(git_state),
+        },
+    )
+    .map_err(|error| error.to_string())?;
     if let Some(path) = &parsed.baseline_out {
         write_json(path, &baseline_json(&report.directories))?;
     }

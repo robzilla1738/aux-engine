@@ -333,18 +333,18 @@ export async function runChromeSuite(
   const flags = [...CHROME_BENCH_FLAGS, ...extraFlags, `--user-data-dir=${profileDir}`, "about:blank"];
   const started = Date.now();
   const child = spawn(chromeBinary, flags, { stdio: ["pipe", "pipe", "pipe"] });
+  let stderrTail = "";
   let browser: BenchCdp | null = null;
   let page: BenchCdp | null = null;
   let targetId = "";
   try {
-    let stderrLog = "";
     const wsUrl = await new Promise<string>((resolveWs, rejectWs) => {
       const timer = setTimeout(() => {
-        rejectWs(new Error(`Chrome did not expose DevTools: ${stderrLog.slice(0, 300)}`));
+        rejectWs(new Error(`Chrome did not expose DevTools: ${stderrTail.slice(-300)}`));
       }, 20_000);
       child.stderr.on("data", (chunk: Buffer) => {
-        stderrLog += chunk.toString("utf8");
-        const match = /DevTools listening on (ws:\/\/[^\s]+)/.exec(stderrLog);
+        stderrTail = (stderrTail + chunk.toString("utf8")).slice(-2048);
+        const match = /DevTools listening on (ws:\/\/[^\s]+)/.exec(stderrTail);
         if (match) {
           clearTimeout(timer);
           resolveWs(match[1]);
@@ -353,7 +353,7 @@ export async function runChromeSuite(
       child.once("exit", (code, signal) => {
         clearTimeout(timer);
         rejectWs(
-          new Error(`Chrome exited early (code=${String(code)}, signal=${String(signal)}): ${stderrLog.slice(0, 300)}`),
+          new Error(`Chrome exited early (code=${String(code)}, signal=${String(signal)}): ${stderrTail.slice(-300)}`),
         );
       });
     });
@@ -391,12 +391,14 @@ export async function runChromeSuite(
       ...extraFlags,
     ]);
   } catch (error) {
+    const baseMsg = error instanceof Error ? error.message : String(error);
+    const tail = stderrTail.trim();
     return {
       engine: "chrome",
       ok: false,
       score: null,
       unit: pin.name === "speedometer" ? "runs/min" : "score",
-      firstError: error instanceof Error ? error.message : String(error),
+      firstError: tail.length > 0 && !baseMsg.includes("Chrome ") ? `${baseMsg} (stderr: ${tail.slice(-300)})` : baseMsg,
       elapsedMs: Date.now() - started,
       details: null,
       flags: [...CHROME_BENCH_FLAGS, ...extraFlags],

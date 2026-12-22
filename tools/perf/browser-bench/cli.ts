@@ -363,7 +363,7 @@ async function main(): Promise<void> {
       selection: {
         kind: opts.query.length === 0 ? "full" : "subset",
         expression: opts.query.length === 0 ? opts.suite : `${opts.suite}?${opts.query}`,
-        inventoryCount: allPins.length,
+        inventoryCount: selected.length,
       },
       counts: {
         total: suites.length,

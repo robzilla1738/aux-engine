@@ -326,7 +326,7 @@ impl GcHeap {
             cage.shared_mapping(),
             trusted.shared_mark_slab(),
             trusted.shared_directory(),
-        )?;
+        );
 
         Ok(Self {
             cage,
@@ -612,6 +612,12 @@ impl GcHeap {
         }
     }
 
+    /// Returns `true` when the concurrent SATB background marker thread has been spawned.
+    #[must_use]
+    pub const fn is_satb_worker_spawned(&self) -> bool {
+        self.satb.is_worker_spawned()
+    }
+
     /// Returns `true` when a major SATB cycle is active.
     #[must_use]
     pub fn is_marking_active(&self) -> bool {
@@ -739,7 +745,7 @@ impl GcHeap {
             }
         }
         if use_concurrent {
-            self.satb.start_cycle(epoch, initial_gray);
+            self.satb.start_cycle(epoch, initial_gray)?;
         } else {
             self.satb.start_mutator_only_cycle(epoch, initial_gray);
         }

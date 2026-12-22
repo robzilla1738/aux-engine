@@ -436,7 +436,7 @@ impl SatbCoordinator {
         mapping: Arc<CageMapping>,
         mark_slab: Arc<MarkSlab>,
         directory: Arc<ConcurrentCellDirectory>,
-    ) -> Result<Self, crate::error::GcError> {
+    ) -> Self {
         let shared = Arc::new(SatbShared {
             active: AtomicBool::new(false),
             mutator_only: AtomicBool::new(false),
@@ -460,16 +460,29 @@ impl SatbCoordinator {
             directory,
         });
 
-        let thread_shared = Arc::clone(&shared);
+        Self {
+            shared,
+            worker: None,
+        }
+    }
+
+    /// Lazily spawns the persistent concurrent SATB marker thread on first concurrent cycle.
+    fn ensure_worker(&mut self) -> Result<(), crate::error::GcError> {
+        if self.worker.is_some() {
+            return Ok(());
+        }
+        let thread_shared = Arc::clone(&self.shared);
         let worker = thread::Builder::new()
             .name("ae-gc-satb-marker".to_owned())
             .spawn(move || SatbShared::run_worker_loop(&thread_shared))
             .map_err(crate::error::GcError::WorkerSpawn)?;
+        self.worker = Some(worker);
+        Ok(())
+    }
 
-        Ok(Self {
-            shared,
-            worker: Some(worker),
-        })
+    /// Returns `true` if the background concurrent SATB marker thread has been spawned.
+    pub(crate) const fn is_worker_spawned(&self) -> bool {
+        self.worker.is_some()
     }
 
     /// Returns `true` if a concurrent SATB marking cycle is currently active.
@@ -527,8 +540,14 @@ impl SatbCoordinator {
         self.record_pre_write(ptr);
     }
 
-    /// Starts a concurrent SATB mark cycle and wakes the background marker thread.
-    pub(crate) fn start_cycle(&self, epoch: u32, initial_gray: Vec<CompressedPtr>) {
+    /// Starts a concurrent SATB mark cycle and wakes the background marker thread,
+    /// spawning the worker lazily on first concurrent cycle.
+    pub(crate) fn start_cycle(
+        &mut self,
+        epoch: u32,
+        initial_gray: Vec<CompressedPtr>,
+    ) -> Result<(), crate::error::GcError> {
+        self.ensure_worker()?;
         self.shared.mutator_only.store(false, Ordering::Release);
         self.shared.pause_requested.store(false, Ordering::Release);
         if let Ok(mut gray) = self.shared.gray_queue.lock() {
@@ -547,6 +566,7 @@ impl SatbCoordinator {
             ctrl.state = WorkerState::Running { epoch };
             self.shared.wake_worker.notify_one();
         }
+        Ok(())
     }
 
     /// Starts an incremental SATB mark cycle solely on the owning mutator thread

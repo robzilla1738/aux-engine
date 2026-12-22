@@ -301,3 +301,57 @@ fn pause_stats_ring_buffer_remains_bounded_over_many_samples() {
     assert!(stats.p99() >= Duration::from_micros(9_900));
     assert!(stats.p50() >= Duration::from_micros(7_500));
 }
+
+#[test]
+fn incremental_cycles_never_spawn_marker_worker_until_concurrent_cycle() -> TestResult {
+    let mut heaps = Vec::new();
+    for _ in 0..64 {
+        let heap = GcHeap::with_config(GcConfig {
+            reserved_bytes: 16 * ONE_MIB,
+            nursery_semi_space_bytes: ONE_MIB,
+            tenure_age: 2,
+        })?;
+        assert!(!heap.is_satb_worker_spawned());
+        heaps.push(heap);
+    }
+    drop(heaps);
+
+    let mut heap = GcHeap::with_config(GcConfig {
+        reserved_bytes: 32 * ONE_MIB,
+        nursery_semi_space_bytes: ONE_MIB,
+        tenure_age: 2,
+    })?;
+    let root = heap.mutate(|mut scope| {
+        let cell = scope.alloc(42_u64)?;
+        scope.root(cell)
+    })?;
+    assert!(!heap.is_satb_worker_spawned());
+
+    heap.begin_major_collection_incremental()?;
+    let _ = heap.process_main_thread_marking_budget(usize::MAX)?;
+    let _ = heap.finish_major_remark()?;
+    let _ = heap.sweep_major()?;
+    assert!(!heap.is_satb_worker_spawned());
+    let ptr = root
+        .compressed()
+        .ok_or(ae_gc::GcError::InvalidConfiguration("missing root ptr"))?;
+    assert_eq!(*heap.read_cell::<u64>(ptr)?, 42);
+
+    // Concurrent cycle spawns the worker once and reuses it across cycles.
+    heap.begin_major_collection()?;
+    assert!(heap.is_satb_worker_spawned());
+    heap.wait_for_concurrent_marking();
+    let _ = heap.process_main_thread_marking()?;
+    let _ = heap.finish_major_remark()?;
+    let _ = heap.sweep_major()?;
+
+    heap.begin_major_collection()?;
+    assert!(heap.is_satb_worker_spawned());
+    heap.wait_for_concurrent_marking();
+    let _ = heap.process_main_thread_marking()?;
+    let _ = heap.finish_major_remark()?;
+    let _ = heap.sweep_major()?;
+    heap.audit_invariants()
+        .map_err(|v| format!("audit failed: {v:?}"))?;
+    Ok(())
+}

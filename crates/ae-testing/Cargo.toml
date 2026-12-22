@@ -19,6 +19,7 @@ ae-js-syntax.workspace = true
 ae-js-vm.workspace = true
 ae-kernel.workspace = true
 ae-layout.workspace = true
+ae-net.workspace = true
 ae-paint.workspace = true
 ae-raster.workspace = true
 ae-runtime.workspace = true
@@ -27,6 +28,8 @@ ae-specgen.workspace = true
 ae-url.workspace = true
 ae-wasm.workspace = true
 ae-webidl.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
 
 [lints]
 workspace = true

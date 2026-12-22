@@ -1,0 +1,365 @@
+import types;
+
+/// Frozen credit-controlled network loader IPC interface.
+///
+/// Security invariant: client origin, top-level site, frame site, and storage partition
+/// are bound by the kernel when minting this endpoint capability and are never supplied
+/// by the renderer in `RequestDescriptor`.
+interface Loader @id(3) @version(1) {
+    /// Maximum UTF-8 bytes in a request or redirect URL.
+    const MAX_URL_BYTES = 65536;
+    /// Maximum UTF-8 bytes in a single HTTP header name.
+    const MAX_HEADER_NAME_BYTES = 256;
+    /// Maximum UTF-8 bytes in a single HTTP header value.
+    const MAX_HEADER_VALUE_BYTES = 16384;
+    /// Maximum headers in a request, redirect, or response head.
+    const MAX_HEADERS = 512;
+    /// Maximum UTF-8 bytes in a referrer URL.
+    const MAX_REFERRER_BYTES = 8192;
+    /// Maximum UTF-8 bytes in an SRI integrity metadata string.
+    const MAX_INTEGRITY_BYTES = 1024;
+    /// Maximum UTF-8 bytes in a response MIME type.
+    const MAX_MIME_BYTES = 256;
+    /// Maximum UTF-8 bytes in an error detail message.
+    const MAX_ERROR_BYTES = 1024;
+    /// Maximum bytes in a single inline fallback `Data` chunk.
+    /// Full bodies stream over `BodyPipeHandle` or repeated credit-paced chunks with no document cap.
+    const MAX_INLINE_CHUNK_BYTES = 65536;
+
+    /// Move-only credit-controlled shared-memory data pipe for streaming request/response bodies.
+    handle BodyPipeHandle;
+
+    /// HTTP request method.
+    enum HttpMethod {
+        /// `GET`.
+        Get = 0,
+        /// `HEAD`.
+        Head = 1,
+        /// `POST`.
+        Post = 2,
+        /// `PUT`.
+        Put = 3,
+        /// `DELETE`.
+        Delete = 4,
+        /// `OPTIONS`.
+        Options = 5,
+        /// `PATCH`.
+        Patch = 6,
+    }
+
+    /// Fetch request destination.
+    enum RequestDestination {
+        /// Generic fetch or empty destination.
+        Empty = 0,
+        /// Top-level document navigation.
+        Document = 1,
+        /// Nested iframe document.
+        Iframe = 2,
+        /// Classic or module script.
+        Script = 3,
+        /// Stylesheet.
+        Style = 4,
+        /// Image resource.
+        Image = 5,
+        /// Web font resource.
+        Font = 6,
+        /// Script-initiated `fetch` or XHR.
+        Fetch = 7,
+        /// Dedicated worker script.
+        Worker = 8,
+        /// Shared worker script.
+        SharedWorker = 9,
+        /// Service worker script.
+        ServiceWorker = 10,
+        /// Audio media resource.
+        Audio = 11,
+        /// Video media resource.
+        Video = 12,
+        /// Web app manifest.
+        Manifest = 13,
+        /// Object or embed resource.
+        Object = 14,
+        /// Text track.
+        Track = 15,
+        /// XSLT stylesheet.
+        Xslt = 16,
+    }
+
+    /// Fetch CORS mode.
+    enum RequestMode {
+        /// CORS request.
+        Cors = 0,
+        /// No-CORS request.
+        NoCors = 1,
+        /// Same-origin only request.
+        SameOrigin = 2,
+        /// Navigation request.
+        Navigate = 3,
+    }
+
+    /// Fetch credentials mode.
+    enum CredentialsMode {
+        /// Never send or store credentials.
+        Omit = 0,
+        /// Credentials for same-origin requests only.
+        SameOrigin = 1,
+        /// Always include credentials.
+        Include = 2,
+    }
+
+    /// Fetch redirect handling mode.
+    enum RedirectMode {
+        /// Follow redirects automatically.
+        Follow = 0,
+        /// Fail on redirect.
+        Error = 1,
+        /// Surface redirect to client manually.
+        Manual = 2,
+    }
+
+    /// Referrer-Policy enum values.
+    enum ReferrerPolicy {
+        /// Inherit default policy.
+        Default = 0,
+        /// `no-referrer`.
+        NoReferrer = 1,
+        /// `no-referrer-when-downgrade`.
+        NoReferrerWhenDowngrade = 2,
+        /// `same-origin`.
+        SameOrigin = 3,
+        /// `origin`.
+        Origin = 4,
+        /// `strict-origin`.
+        StrictOrigin = 5,
+        /// `origin-when-cross-origin`.
+        OriginWhenCrossOrigin = 6,
+        /// `strict-origin-when-cross-origin`.
+        StrictOriginWhenCrossOrigin = 7,
+        /// `unsafe-url`.
+        UnsafeUrl = 8,
+    }
+
+    /// Fetch HTTP cache mode.
+    enum CacheMode {
+        /// Standard HTTP cache rules.
+        Default = 0,
+        /// Bypass HTTP cache completely.
+        NoStore = 1,
+        /// Force revalidation from network without using cache.
+        Reload = 2,
+        /// Revalidate cached entry before reuse.
+        NoCache = 3,
+        /// Prefer cached entry even if stale.
+        ForceCache = 4,
+        /// Fail if not present in cache.
+        OnlyIfCached = 5,
+    }
+
+    /// Network scheduling priority.
+    enum RequestPriority {
+        /// Lowest background priority.
+        Lowest = 0,
+        /// Low priority.
+        Low = 1,
+        /// Normal priority.
+        Medium = 2,
+        /// High priority.
+        High = 3,
+        /// Critical render-blocking or navigation priority.
+        Highest = 4,
+    }
+
+    /// Fetch response type classification.
+    enum ResponseType {
+        /// Same-origin basic response.
+        Basic = 0,
+        /// Cross-origin CORS-validated response.
+        Cors = 1,
+        /// Default internal response.
+        Default = 2,
+        /// Network error response.
+        Error = 3,
+        /// Opaque no-CORS response.
+        Opaque = 4,
+        /// Opaque manual redirect response.
+        OpaqueRedirect = 5,
+    }
+
+    /// Network loader failure codes.
+    enum LoadErrorCode {
+        /// Request URL failed validation.
+        InvalidUrl = 0,
+        /// Blocked by CSP or policy container.
+        BlockedByPolicy = 1,
+        /// Blocked by CORS check.
+        BlockedByCors = 2,
+        /// Blocked by ORB/CORB response sniffing.
+        BlockedByOrb = 3,
+        /// TLS handshake or certificate verification failed.
+        TlsError = 4,
+        /// DNS resolution failed.
+        DnsError = 5,
+        /// TCP/QUIC connection failed.
+        ConnectError = 6,
+        /// Request timed out.
+        Timeout = 7,
+        /// Cancelled by client.
+        Cancelled = 8,
+        /// Too many redirects.
+        RedirectLimit = 9,
+        /// Subresource integrity check failed.
+        IntegrityMismatch = 10,
+        /// HTTP framing or protocol violation.
+        ProtocolError = 11,
+    }
+
+    /// One HTTP header name/value pair.
+    struct Header {
+        /// Header name.
+        name: string[MAX_HEADER_NAME_BYTES],
+        /// Header value.
+        value: string[MAX_HEADER_VALUE_BYTES],
+    }
+
+    /// Renderer-supplied request metadata. Origin and storage partition are kernel-bound.
+    struct RequestDescriptor {
+        /// Target URL.
+        url: string[MAX_URL_BYTES],
+        /// HTTP method.
+        method: HttpMethod,
+        /// Request headers.
+        headers: vec<Header>[MAX_HEADERS],
+        /// Resource destination.
+        destination: RequestDestination,
+        /// CORS mode.
+        mode: RequestMode,
+        /// Credentials mode.
+        credentials: CredentialsMode,
+        /// Redirect handling mode.
+        redirect: RedirectMode,
+        /// Serialized referrer URL (empty when none).
+        referrer: string[MAX_REFERRER_BYTES],
+        /// Referrer policy override.
+        referrer_policy: ReferrerPolicy,
+        /// Subresource integrity metadata string (empty when none).
+        integrity: string[MAX_INTEGRITY_BYTES],
+        /// Cache behavior.
+        cache: CacheMode,
+        /// Scheduling priority.
+        priority: RequestPriority,
+        /// Fetch `keepalive` flag.
+        keepalive: bool,
+        /// Optional kernel-issued policy container id.
+        policy_container: option<PolicyContainerId>,
+    }
+
+    /// Final response head returned before body streaming begins.
+    struct ResponseHead {
+        /// HTTP status code.
+        status: u16,
+        /// Reason phrase.
+        status_text: string[256],
+        /// Fetch response type.
+        response_type: ResponseType,
+        /// Filtered response headers.
+        headers: vec<Header>[MAX_HEADERS],
+        /// Final URL after redirects.
+        final_url: string[MAX_URL_BYTES],
+        /// Parsed `Content-Type` essence MIME type.
+        mime_type: string[MAX_MIME_BYTES],
+        /// Declared `Content-Length`, when known.
+        content_length: option<u64>,
+        /// Whether served from the HTTP cache.
+        from_cache: bool,
+        /// Whether CORS exposed headers were validated.
+        cors_exposed: bool,
+    }
+
+    /// Messages sent from a renderer or worker client to the NetworkService endpoint.
+    messages ClientToNetwork {
+        /// Starts a new resource load with initial receive credit in bytes.
+        Start = 1 {
+            /// Client-assigned non-zero load id unique on this endpoint.
+            load_id: LoadId,
+            /// Request descriptor (origin and partition are kernel-bound).
+            request: RequestDescriptor,
+            /// Optional move-only streaming request body pipe.
+            request_body: option<owned BodyPipeHandle>,
+            /// Initial flow-control credit in bytes.
+            initial_credit: u64,
+        }
+        /// Cancels an active load.
+        Cancel = 2 {
+            /// Load to cancel.
+            load_id: LoadId,
+        }
+        /// Adjusts scheduling priority of an active load.
+        SetPriority = 3 {
+            /// Target load.
+            load_id: LoadId,
+            /// New priority.
+            priority: RequestPriority,
+        }
+        /// Grants additional response body flow-control credit in bytes.
+        Credit = 4 {
+            /// Target load.
+            load_id: LoadId,
+            /// Additional byte credit.
+            bytes: u64,
+        }
+        /// Pauses or resumes delivery for an active load.
+        Pause = 5 {
+            /// Target load.
+            load_id: LoadId,
+            /// `true` to pause, `false` to resume.
+            paused: bool,
+        }
+    }
+
+    /// Events sent from the NetworkService endpoint to the client.
+    messages NetworkToClient {
+        /// Reports an HTTP redirect hop.
+        Redirect = 1 {
+            /// Target load.
+            load_id: LoadId,
+            /// Redirect HTTP status code.
+            status: u16,
+            /// Raw `Location` target URL.
+            location: string[MAX_URL_BYTES],
+            /// Redirect response headers.
+            headers: vec<Header>[MAX_HEADERS],
+        }
+        /// Delivers response metadata and optional shared-memory response body pipe.
+        Head = 2 {
+            /// Target load.
+            load_id: LoadId,
+            /// Response metadata.
+            head: ResponseHead,
+            /// Optional move-only streaming response body pipe.
+            body_pipe: option<owned BodyPipeHandle>,
+        }
+        /// Delivers one credit-paced inline body chunk when no body pipe is used.
+        Data = 3 {
+            /// Target load.
+            load_id: LoadId,
+            /// Chunk payload bytes.
+            bytes: bytes[MAX_INLINE_CHUNK_BYTES],
+        }
+        /// Signals clean end-of-stream with total body bytes transferred.
+        End = 4 {
+            /// Target load.
+            load_id: LoadId,
+            /// Total body bytes delivered across all chunks or the body pipe.
+            total_bytes: u64,
+        }
+        /// Signals terminal load failure.
+        Failed = 5 {
+            /// Target load.
+            load_id: LoadId,
+            /// Failure code.
+            code: LoadErrorCode,
+            /// Redaction-safe error detail.
+            detail: string[MAX_ERROR_BYTES],
+        }
+    }
+}

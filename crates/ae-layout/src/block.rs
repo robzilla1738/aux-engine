@@ -1836,7 +1836,7 @@ fn layout_grouped(
             place_rendered_legend(legend, env, state)?;
             continue;
         }
-        match classify(child, element, &ctx.inherited)? {
+        match classify(child, &ctx.inherited, &ctx.cache)? {
             ChildKind::Skip => {
                 note_grouped_static(child, index, element, &run, env, exclusions, state)?;
             }
@@ -1904,7 +1904,7 @@ fn layout_grouped(
                 // table-internal box and its consecutive siblings share one anonymous
                 // table. `display: none` and out-of-flow boxes are not in that
                 // sequence. The root, floats, and flex or grid items blockify first.
-                if is_misparented_table(node, &ctx.inherited)? {
+                if is_misparented_table(node, &ctx.inherited, &ctx.cache)? {
                     skip_until = place_anonymous_table_run(element, index, env, exclusions, state)?;
                 } else {
                     // HTML §15.3.12. Only the fieldset content box receives
@@ -1939,8 +1939,9 @@ struct TableRun<'a> {
 fn is_misparented_table(
     element: &ElementNode<'_>,
     inherited: &Inherited,
+    cache: &LayoutCache,
 ) -> Result<bool, LayoutError> {
-    let used = resolve(element.style, inherited)?;
+    let used = cache.resolve_fontless(element.style, inherited)?;
     Ok(is_table_internal(used.display))
 }
 
@@ -2032,13 +2033,13 @@ enum ChildKind<'a> {
 
 fn classify<'a>(
     node: &'a Node<'a>,
-    _parent: &'a ElementNode<'a>,
     inherited: &Inherited,
+    cache: &LayoutCache,
 ) -> Result<ChildKind<'a>, LayoutError> {
     match node {
         Node::Text(text) => Ok(ChildKind::Text(text)),
         Node::Element(element) => {
-            let used = resolve(element.style, inherited)?;
+            let used = cache.resolve_fontless(element.style, inherited)?;
             if used.display == Display::None || used.position.is_out_of_flow() {
                 return Ok(ChildKind::Skip);
             }
@@ -3046,7 +3047,8 @@ fn should_break_before(
     if at_start {
         return Ok(false);
     }
-    if used.break_before == BreakMode::Forced || starts_with_forced_break(element, inherited, used)?
+    if used.break_before == BreakMode::Forced
+        || starts_with_forced_break(element, inherited, used, &ctx.cache)?
     {
         return Ok(true);
     }
@@ -3066,16 +3068,17 @@ fn starts_with_forced_break(
     element: &ElementNode<'_>,
     inherited: &Inherited,
     used: &UsedStyle,
+    cache: &LayoutCache,
 ) -> Result<bool, LayoutError> {
     if used.break_before == BreakMode::Forced {
         return Ok(true);
     }
     let child_inherited = inherited.child(used);
-    let Some(first) = first_in_flow_block(element, &child_inherited)? else {
+    let Some(first) = first_in_flow_block(element, &child_inherited, cache)? else {
         return Ok(false);
     };
-    let first_used = resolve(first.style, &child_inherited)?;
-    starts_with_forced_break(first, &child_inherited, &first_used)
+    let first_used = cache.resolve_fontless(first.style, &child_inherited)?;
+    starts_with_forced_break(first, &child_inherited, &first_used, cache)
 }
 
 /// The first child that starts this box's block content, if any.
@@ -3085,9 +3088,10 @@ fn starts_with_forced_break(
 fn first_in_flow_block<'a>(
     element: &'a ElementNode<'a>,
     inherited: &Inherited,
+    cache: &LayoutCache,
 ) -> Result<Option<&'a ElementNode<'a>>, LayoutError> {
     for child in &element.children {
-        match classify(child, element, inherited)? {
+        match classify(child, inherited, cache)? {
             ChildKind::Skip => {}
             ChildKind::Block(node) => return Ok(Some(node)),
             ChildKind::Float(_) | ChildKind::Inline(_) | ChildKind::Text(_) => return Ok(None),
@@ -3180,7 +3184,10 @@ fn layout_child_in(
     let bfc_origin = env.bfc_origin;
     let child_inherited = ctx.inherited.child(style);
     let child_used = if run.is_none() {
-        Some(resolve(element.style, &child_inherited)?)
+        Some(
+            ctx.cache
+                .resolve_fontless(element.style, &child_inherited)?,
+        )
     } else {
         None
     };
@@ -3763,7 +3770,7 @@ fn place_abs_descendant(
     let Node::Element(element) = node else {
         return Ok(());
     };
-    let used = resolve(element.style, inherited)?;
+    let used = walk.ctx.cache.resolve_fontless(element.style, inherited)?;
     if used.display == Display::None {
         return Ok(());
     }
@@ -4067,7 +4074,7 @@ fn count_owned_out_of_flow(
         let Node::Element(child) = child else {
             continue;
         };
-        let used = resolve(child.style, inherited)?;
+        let used = walk.ctx.cache.resolve_fontless(child.style, inherited)?;
         if used.display == Display::None {
             continue;
         }

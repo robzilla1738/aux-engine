@@ -119,7 +119,7 @@ use ae_raster::{
     CpuRasterizer, FaceId, GlyphAtlas, GlyphKey, GlyphMask, LinearColor, OutlineSource, Path,
     RasterError,
 };
-use ae_render_tree::{RenderTree, ScopedBuildOptions, StyleMap};
+use ae_render_tree::{CascadeCache, RenderTree, ScopedBuildOptions, StyleMap};
 use ae_runtime::ScriptTier;
 use ae_runtime::dom::layout_tree::{LayoutArena, LayoutTreeError};
 use ae_runtime::dom::stylesheets::{
@@ -1564,6 +1564,7 @@ pub fn resolve_live_document_styles(
         &empty_overrides,
         &empty_adopted,
         &empty_containers,
+        &mut cache.caches.cascades,
     )?;
     Ok(cascade.styles)
 }
@@ -1811,6 +1812,13 @@ struct PageRenderCaches {
     /// seeded into the first cascade pass so unchanged container sizes skip
     /// the second full style + layout pass.
     container_boxes: HashMap<NodeSlot, ae_style::ContainerBox>,
+    /// Resolvers of the last cascade, which the next one continues from.
+    cascades: CascadeCache,
+    /// The cascade of the last style read, for a layout that follows it over an
+    /// unchanged document.
+    last_styles: Option<Cascade>,
+    /// Text, used values and item layouts of the last layout.
+    layouts: ae_layout::LayoutReuse,
 }
 
 /// CSSOM and paint share one loader. A classic script releases the loader
@@ -1894,6 +1902,10 @@ impl DocumentView for PageView {
             .opened
             .try_borrow_mut()
             .map_err(|error| DomHostError::Host(error.to_string()))?;
+        let mut caches = self
+            .caches
+            .try_borrow_mut()
+            .map_err(|error| DomHostError::Host(error.to_string()))?;
         resolve_styles(
             document,
             &self.options,
@@ -1901,9 +1913,18 @@ impl DocumentView for PageView {
             sheet_overrides,
             adopted_sheets,
             &HashMap::new(),
+            &mut caches.cascades,
         )
-        .map(|page| page.styles)
+        .map(|cascade| {
+            let styles = cascade.styles.clone();
+            caches.last_styles = Some(cascade);
+            styles
+        })
         .map_err(|error| DomHostError::Host(error.to_string()))
+    }
+
+    fn layout_styles_answer_cssom(&self) -> bool {
+        true
     }
 
     fn layout(&self, document: &Document) -> Result<(StyleMap, Fragment), DomHostError> {
@@ -1976,6 +1997,29 @@ impl DocumentView for PageView {
         sheet_overrides: &HashMap<NodeSlot, String>,
         adopted_sheets: &AdoptedSheetMap,
     ) -> Result<(StyleMap, Fragment, ae_runtime::dom::AnimationLayoutImpact), DomHostError> {
+        self.layout_for_script(document, sheet_overrides, adopted_sheets, false)
+    }
+
+    fn layout_after_styles(
+        &self,
+        document: &Document,
+        sheet_overrides: &HashMap<NodeSlot, String>,
+        adopted_sheets: &AdoptedSheetMap,
+    ) -> Result<(StyleMap, Fragment, ae_runtime::dom::AnimationLayoutImpact), DomHostError> {
+        self.layout_for_script(document, sheet_overrides, adopted_sheets, true)
+    }
+}
+
+impl PageView {
+    /// Lays the page out for a script that measures it. `styles_current` says
+    /// that nothing changed since the last style read, so its cascade serves.
+    fn layout_for_script(
+        &self,
+        document: &Document,
+        sheet_overrides: &HashMap<NodeSlot, String>,
+        adopted_sheets: &AdoptedSheetMap,
+        styles_current: bool,
+    ) -> Result<(StyleMap, Fragment, ae_runtime::dom::AnimationLayoutImpact), DomHostError> {
         let mut opened = self
             .opened
             .try_borrow_mut()
@@ -1990,13 +2034,15 @@ impl DocumentView for PageView {
             .map_err(|error| DomHostError::Host(error.to_string()))?;
         caches.cssom_overrides.clone_from(sheet_overrides);
         caches.adopted_sheets.clone_from(adopted_sheets);
+        let kept = caches.last_styles.take();
         layout_page_with_frames(
             document,
             &self.options,
             opened.as_page(),
             &frames,
-            Some(&mut caches),
+            &mut caches,
             false,
+            kept.filter(|_| styles_current),
         )
         .map(|page| {
             let impact = ae_runtime::dom::classify_animation_layout_impact(
@@ -3471,8 +3517,9 @@ fn layout_with_clamped_scroll(
             .as_mut()
             .map(|loader| &mut **loader as &mut dyn PageLoader),
         frames,
-        Some(caches),
+        caches,
         true,
+        None,
     )?;
     let requested = base.scroll;
     // Spec: CSS Overflow 3 §2.2 — clamp against the document's scrollable
@@ -3502,8 +3549,9 @@ fn layout_with_clamped_scroll(
             .as_mut()
             .map(|loader| &mut **loader as &mut dyn PageLoader),
         frames,
-        Some(caches),
+        caches,
         true,
+        None,
     )?;
     sync_document_animation_visibility(
         document,
@@ -3680,6 +3728,7 @@ fn resolve_styles(
     cssom_overrides: &HashMap<NodeSlot, String>,
     adopted_sheets: &AdoptedSheetMap,
     seeded_container_boxes: &HashMap<NodeSlot, ae_style::ContainerBox>,
+    reuse: &mut CascadeCache,
 ) -> Result<Cascade, RenderError> {
     let _style_span = phase_trace::span(Phase::Style);
     // External stylesheets resolve against the file roots or the document URL
@@ -3715,7 +3764,7 @@ fn resolve_styles(
         ..ScopedBuildOptions::default()
     };
     let mut styles =
-        RenderTree::build_scoped_with_options(document, &sheets, &shadow_sheets, &media, options)
+        RenderTree::build_scoped_reusing(document, &sheets, &shadow_sheets, &media, options, reuse)
             .map_err(RenderError::Styles)?;
     apply_widget_presentation(document, &mut styles).map_err(RenderError::Html)?;
 
@@ -3885,62 +3934,52 @@ fn validate_viewport_width(base: &RenderOptions) -> Result<(), RenderError> {
     Ok(())
 }
 
+/// Cascades and lays out one page. `kept_cascade` replaces the cascade when the
+/// caller knows that it still describes this document.
 fn layout_page_with_frames(
     document: &Document,
     base: &RenderOptions,
     mut loader: Option<&mut dyn PageLoader>,
     frames: &HashMap<NodeSlot, LoadedFrame>,
-    caches: Option<&mut PageRenderCaches>,
+    caches: &mut PageRenderCaches,
     evaluate_container_queries: bool,
+    kept_cascade: Option<Cascade>,
 ) -> Result<PageLayout, RenderError> {
     validate_viewport_width(base)?;
-    let empty_overrides = HashMap::new();
-    let empty_adopted = HashMap::new();
-    let (cssom_overrides, adopted_sheets, seeded_snapshot) = match caches.as_deref() {
-        Some(caches) => (
+    let seeded_snapshot = if evaluate_container_queries {
+        caches.container_boxes.clone()
+    } else {
+        HashMap::new()
+    };
+    let mut cascade = match kept_cascade {
+        Some(cascade) => cascade,
+        None => resolve_styles(
+            document,
+            base,
+            loader
+                .as_mut()
+                .map(|loader| &mut **loader as &mut dyn PageLoader),
             &caches.cssom_overrides,
             &caches.adopted_sheets,
-            if evaluate_container_queries {
-                caches.container_boxes.clone()
-            } else {
-                HashMap::new()
-            },
-        ),
-        None => (&empty_overrides, &empty_adopted, HashMap::new()),
+            &seeded_snapshot,
+            &mut caches.cascades,
+        )?,
     };
-    let mut cascade = resolve_styles(
-        document,
-        base,
-        loader
-            .as_mut()
-            .map(|loader| &mut **loader as &mut dyn PageLoader),
-        cssom_overrides,
-        adopted_sheets,
-        &seeded_snapshot,
-    )?;
     let page_loader = loader.as_deref();
-    let (font_cache, image_cache, container_cache) = match caches {
-        Some(caches) => (
-            Some(&mut caches.font_set),
-            Some(&mut caches.decoded_images),
-            Some(&mut caches.container_boxes),
-        ),
-        None => (None, None, None),
-    };
     let charset = DocumentCharset::collect(document, &cascade.sheets, &cascade.shadow_sheets);
     let (fonts, font_faces_installed, font_faces_skipped) = assemble_fonts(
         base.system_fonts,
         &cascade.sheets,
         &charset,
         page_loader,
-        font_cache,
+        Some(&mut caches.font_set),
     )?;
     let mut image_store = load_page_images(
         document,
         &cascade.styles,
         &cascade.media,
         page_loader,
-        image_cache,
+        Some(&mut caches.decoded_images),
     )
     .map_err(RenderError::Html)?;
     insert_connected_frame_intrinsics(document, frames, &mut image_store.intrinsic);
@@ -3957,7 +3996,9 @@ fn layout_page_with_frames(
     let (scroll_x, scroll_y) = base.scroll.unwrap_or((0, 0));
     constraint.scroll_inline = f64::from(scroll_x);
     constraint.scroll_block = f64::from(scroll_y);
-    let mut laid = arena.layout(&constraint).map_err(RenderError::Layout)?;
+    let mut laid = arena
+        .layout_reusing(&constraint, &caches.layouts)
+        .map_err(RenderError::Layout)?;
     let container_second_pass = if evaluate_container_queries
         && has_container_queries(&cascade.sheets, &cascade.shadow_sheets)
     {
@@ -3970,13 +4011,11 @@ fn layout_page_with_frames(
                 &mut cascade,
                 measured.clone(),
                 &fonts,
-                &image_store.intrinsic,
-                &image_store.shape_images,
+                &image_store,
                 &constraint,
+                caches,
             )?;
-            if let Some(container_cache) = container_cache {
-                *container_cache = measured;
-            }
+            caches.container_boxes = measured;
             true
         }
     } else {
@@ -3999,21 +4038,22 @@ fn re_layout_for_container_queries(
     cascade: &mut Cascade,
     container_boxes: HashMap<NodeSlot, ae_style::ContainerBox>,
     fonts: &Arc<FontSet>,
-    intrinsic: &HashMap<NodeSlot, (u32, u32)>,
-    shape_images: &ae_layout::ShapeImageMap,
+    image_store: &PageImages,
     constraint: &ConstraintSpace,
+    caches: &mut PageRenderCaches,
 ) -> Result<ae_layout::LayoutResult, RenderError> {
     let options = ScopedBuildOptions {
         container_boxes,
         animation_time_ms: document.transition_time_ms(),
         ..ScopedBuildOptions::default()
     };
-    let mut styles = RenderTree::build_scoped_with_options(
+    let mut styles = RenderTree::build_scoped_reusing(
         document,
         &cascade.sheets,
         &cascade.shadow_sheets,
         &cascade.media,
         options,
+        &mut caches.cascades,
     )
     .map_err(RenderError::Styles)?;
     apply_widget_presentation(document, &mut styles).map_err(RenderError::Html)?;
@@ -4022,11 +4062,13 @@ fn re_layout_for_container_queries(
         document,
         &cascade.styles,
         Arc::clone(fonts),
-        intrinsic,
-        shape_images.clone(),
+        &image_store.intrinsic,
+        image_store.shape_images.clone(),
     )
     .map_err(RenderError::Layout)?;
-    second_arena.layout(constraint).map_err(RenderError::Layout)
+    second_arena
+        .layout_reusing(constraint, &caches.layouts)
+        .map_err(RenderError::Layout)
 }
 
 /// Spec: CSS Backgrounds 3 §2.11.2. Only the first direct body in the
@@ -7269,7 +7311,7 @@ document.getElementById('t').style.backgroundColor = 'green';
         )?;
         assert_eq!(page.diagnostics.script_cutoffs, 0);
         assert!(!page.diagnostics.post_load_budget_reached);
-        assert!(page.script_cutoff_messages.is_empty());
+        assert_eq!(page.script_cutoff_messages, Vec::<String>::new());
         Ok(())
     }
 

@@ -167,6 +167,17 @@ pub trait DocumentView {
         false
     }
 
+    /// Whether the style map [`Self::layout_with_cssom`] returns is the one both
+    /// [`Self::styles_with_cssom`] and [`Self::styles_for_cssom`] would compute
+    /// for the same document state and clock. The host bindings then answer
+    /// `getComputedStyle` after `offsetWidth` without a second cascade.
+    ///
+    /// Spec: CSSOM View 1 §5 and CSSOM 1 §9 read one and the same up-to-date
+    /// style; how often the engine computes it is not observable.
+    fn layout_styles_answer_cssom(&self) -> bool {
+        false
+    }
+
     /// Recompute style from the current DOM without forcing layout.
     ///
     /// # Errors
@@ -269,6 +280,22 @@ pub trait DocumentView {
             AnimationLayoutImpact::None
         };
         Ok((styles, fragment, impact))
+    }
+
+    /// [`Self::layout_with_cssom_classified`] for a document whose style the
+    /// last [`Self::styles_with_cssom`] or [`Self::styles_for_cssom`] call
+    /// already computed: nothing it depends on has changed since. A view that
+    /// kept that cascade lays it out instead of repeating it.
+    ///
+    /// # Errors
+    /// Returns the host's cascade or layout failure.
+    fn layout_after_styles(
+        &self,
+        document: &Document,
+        sheet_overrides: &HashMap<NodeSlot, String>,
+        adopted_sheets: &AdoptedSheetMap,
+    ) -> Result<(StyleMap, Fragment, AnimationLayoutImpact), DomHostError> {
+        self.layout_with_cssom_classified(document, sheet_overrides, adopted_sheets)
     }
 
     /// Build the active [`FontSet`] including `@font-face` rules for `document`.

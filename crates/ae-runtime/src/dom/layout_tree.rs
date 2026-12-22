@@ -254,6 +254,22 @@ impl OwnedElement {
         texts
     }
 
+    /// Every shared style the borrowed view of this subtree refers to.
+    fn collect_styles(&self, styles: &mut Vec<Arc<ComputedStyle>>) {
+        styles.push(Arc::clone(&self.style));
+        styles.extend(self.first_line.iter().chain(&self.marker).cloned());
+        for child in &self.children {
+            match child {
+                OwnedNode::Element(element) | OwnedNode::Anonymous(element) => {
+                    element.collect_styles(styles);
+                }
+                OwnedNode::Text(text) => {
+                    styles.extend(text.inline.iter().map(|(_, style)| Arc::clone(style)));
+                }
+            }
+        }
+    }
+
     /// Borrowed view for [`ae_layout::ElementNode`].
     fn view(&self) -> ElementNode<'_> {
         ElementNode {
@@ -394,11 +410,27 @@ impl LayoutArena {
     /// Returns [`LayoutTreeError::Layout`] when a used value is not implemented, or when
     /// shaping reports a text error ([`ae_layout::LayoutError::Text`]).
     pub fn layout(&self, constraint: &ConstraintSpace) -> Result<LayoutResult, LayoutTreeError> {
-        Ok(ae_layout::layout_with_shape_images(
+        self.layout_reusing(constraint, &ae_layout::LayoutReuse::default())
+    }
+
+    /// [`Self::layout`] with what `reuse` kept from the page's last layout.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`Self::layout`].
+    pub fn layout_reusing(
+        &self,
+        constraint: &ConstraintSpace,
+        reuse: &ae_layout::LayoutReuse,
+    ) -> Result<LayoutResult, LayoutTreeError> {
+        let mut styles = Vec::with_capacity(self.slots.len());
+        self.root.collect_styles(&mut styles);
+        Ok(ae_layout::layout_reusing(
             &self.root(),
             &self.fonts,
             constraint,
             &self.shape_images,
+            styles,
+            reuse,
         )?)
     }
 

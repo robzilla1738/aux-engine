@@ -678,7 +678,13 @@ impl<'a> TileWorker<'a> {
                     filter,
                     blend_mode,
                 } => {
-                    composite_top_layer(&mut stack, *opacity, *filter, *blend_mode, &mut self.blender)?;
+                    composite_top_layer(
+                        &mut stack,
+                        *opacity,
+                        *filter,
+                        *blend_mode,
+                        &mut self.blender,
+                    )?;
                 }
                 DisplayCommand::EndClipLayer {
                     path,

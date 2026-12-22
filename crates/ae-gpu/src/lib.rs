@@ -402,6 +402,7 @@ enum SharedSurfaceInner {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     Metal(metal::surface::MetalSharedSurface),
     #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    #[allow(dead_code)] // Placeholder variant until Linux dmabuf / Windows D3D12 land.
     Unsupported,
 }
 
@@ -417,6 +418,8 @@ enum TimelineFenceInner {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     Metal(metal::surface::MetalSharedEvent),
     #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    #[allow(dead_code)]
+    // Placeholder variant until Linux timeline semaphores / Windows D3D12 land.
     Unsupported,
 }
 

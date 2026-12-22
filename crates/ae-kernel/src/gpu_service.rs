@@ -369,14 +369,22 @@ impl GpuService {
 
     /// Starts `ae-gpu-proc` under [`SandboxProfile::Gpu`] if not already running.
     ///
+    /// A child that died since the last call is reported once instead of being
+    /// replaced silently, because every swapchain it held is gone and the caller
+    /// has to rebuild them. The next call starts a new child.
+    ///
     /// # Errors
-    /// Returns [`GpuServiceError`] if spawn or sandboxed handshake fails.
+    /// Returns [`GpuServiceError::ChildCrashed`] if the previous child died, or
+    /// another [`GpuServiceError`] if spawn or the sandboxed handshake fails.
     pub fn ensure_running(&mut self) -> Result<u32, GpuServiceError> {
         if let Some(live) = self.live.as_mut() {
             if let Ok(None) = live.child.child.try_wait() {
                 return Ok(live.child.child.id());
             }
             self.drop_crashed();
+            return Err(GpuServiceError::ChildCrashed(
+                "GPU child exited; its swapchains are gone".to_owned(),
+            ));
         }
         if self.stats.spawns > 0 {
             self.stats.restarts = self.stats.restarts.saturating_add(1);

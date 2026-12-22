@@ -141,6 +141,21 @@ fn sandboxed_gpu_proc_10k_frames_exact_once_and_kill_recovery()
     assert_eq!(frame.cpu_copies, 0);
     service.release_buffer(2, frame.slot, frame.signaled_value)?;
     service.destroy_swapchain(2)?;
+
+    // A death the broker has time to notice must be reported too, not hidden
+    // behind a silent restart that would lose the caller's swapchains.
+    let kill_rc = Command::new("kill")
+        .args(["-9", &pid2.to_string()])
+        .status()?;
+    assert!(kill_rc.success());
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(matches!(
+        service.ensure_running(),
+        Err(GpuServiceError::ChildCrashed(_))
+    ));
+    let pid3 = service.ensure_running()?;
+    assert_ne!(pid3, pid2);
+    assert_eq!(service.stats().restarts, 2);
     service.shutdown();
     Ok(())
 }

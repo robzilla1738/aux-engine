@@ -26,6 +26,7 @@ use ae_sandbox::{SandboxError, SandboxProfile, SandboxedChild, spawn_sandboxed_c
 use ae_url::UrlError;
 
 mod assign;
+pub mod decoder;
 mod frame;
 mod history;
 mod inbound;
@@ -40,6 +41,13 @@ pub use ae_ipc_schema::{
     PointerKind, SelectionOp, SelectionReport,
 };
 pub use assign::{AgentClusterKey, IsolationError, IsolationMode};
+pub use decoder::{
+    DEFAULT_DECODER_OUTPUT_BYTES, DecodedImage, DecodedPdfPage, DecoderError, DecoderErrorCode,
+    DecoderRequest, DecoderResponse, DecoderRole, DecoderService, DecoderStats, FontInfo,
+    MAX_DECODER_INPUT_BYTES, MAX_DECODER_OUTPUT_BYTES, decode_request, decode_response,
+    encode_ready, encode_request, encode_response, encode_set_output, encode_shutdown,
+    inspect_font_bytes,
+};
 pub use frame::{FocusTarget, FrameBox, FrameError, FramePoint, FrameTree, HitTarget};
 pub use history::{
     BfcachePolicy, DocumentSnapshot, HistoryError, HistoryEvent, HistoryOutcome,

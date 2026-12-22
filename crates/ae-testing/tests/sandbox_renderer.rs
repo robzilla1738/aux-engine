@@ -164,3 +164,163 @@ fn first_frame_5120x2880_arrives_from_sandboxed_child() -> Result<(), Box<dyn st
     session.shutdown()?;
     Ok(())
 }
+
+fn locate_binary(name: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let current_exe = std::env::current_exe()?;
+    for dir in current_exe.ancestors().skip(1) {
+        let binary = dir.join(name);
+        if binary.is_file() {
+            return Ok(binary);
+        }
+    }
+    Err(format!("{name} binary not found above the test binary; build it first").into())
+}
+
+fn make_bmp_1x1(r: u8, g: u8, b: u8) -> Vec<u8> {
+    let mut out = vec![0_u8; 58];
+    out[0..2].copy_from_slice(b"BM");
+    out[2..6].copy_from_slice(&58_u32.to_le_bytes());
+    out[10..14].copy_from_slice(&54_u32.to_le_bytes());
+    out[14..18].copy_from_slice(&40_u32.to_le_bytes());
+    out[18..22].copy_from_slice(&1_i32.to_le_bytes());
+    out[22..26].copy_from_slice(&1_i32.to_le_bytes());
+    out[26..28].copy_from_slice(&1_u16.to_le_bytes());
+    out[28..30].copy_from_slice(&24_u16.to_le_bytes());
+    out[34..38].copy_from_slice(&4_u32.to_le_bytes());
+    // 24-bit BGR pixel padded to 4-byte row stride.
+    out[54] = b;
+    out[55] = g;
+    out[56] = r;
+    out
+}
+
+fn make_minimal_pdf(text: &str) -> Vec<u8> {
+    let content = format!("0 0 100 100 re f BT /F1 12 Tf 10 20 Td ({text}) Tj ET");
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>".to_owned(),
+        format!(
+            "<< /Length {} >>\nstream\n{content}\nendstream",
+            content.len()
+        ),
+    ];
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::with_capacity(objs.len());
+    for (idx, body) in objs.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", idx + 1).as_bytes());
+    }
+    let xref_pos = pdf.len();
+    pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for offset in offsets {
+        pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n",
+            objs.len() + 1
+        )
+        .as_bytes(),
+    );
+    pdf
+}
+
+#[test]
+fn decoder_role_decodes_via_shm_and_recovers_from_crash_without_killing_tab()
+-> Result<(), Box<dyn std::error::Error>> {
+    let renderer_bin = locate_renderer_binary()?;
+    let decoder_bin = locate_binary("ae-decoder")?;
+
+    let mut pool = RendererPool::new(renderer_bin);
+    pool.warm_spare()?;
+    let site = SiteKey::new("https", "media.example")?;
+    let mut tab = pool.acquire_for_site(StoragePartitionId::new(1), site)?;
+    tab.ping(0xDEC0_0001)?;
+
+    let mut decoder = ae_kernel::DecoderService::new(decoder_bin);
+    let pid1 = decoder.warm()?;
+
+    let bmp = make_bmp_1x1(0x12, 0x34, 0x56);
+    let image = decoder.decode_image(&bmp)?;
+    assert_eq!((image.width, image.height), (1, 1));
+    assert_eq!(image.pixels, [0x12, 0x34, 0x56, 0xFF]);
+
+    let pdf = make_minimal_pdf("Hello Decoder");
+    let text = decoder.extract_pdf_text(&pdf)?;
+    assert!(
+        text.contains("Hello Decoder"),
+        "unexpected pdf text: {text:?}"
+    );
+    let page = decoder.render_pdf_page(&pdf, 0, 50)?;
+    assert_eq!((page.width, page.height), (50, 50));
+    assert_eq!(page.pixels.len(), 50 * 50 * 4);
+
+    // Exercise kernel-side output SHM growth via NeedBuffer (> 1 MiB initial slot).
+    let large_page = decoder.render_pdf_page(&pdf, 0, 600)?;
+    assert_eq!((large_page.width, large_page.height), (600, 600));
+    assert_eq!(large_page.pixels.len(), 600 * 600 * 4);
+
+    let mut ttf = [0_u8; 12];
+    ttf[0..4].copy_from_slice(&[0x00, 0x01, 0x00, 0x00]);
+    ttf[4..6].copy_from_slice(&9_u16.to_be_bytes());
+    let font = decoder.validate_font(&ttf)?;
+    assert_eq!(font.format, "ttf");
+    assert_eq!(font.table_count, 9);
+
+    // Malformed payloads and unsupported media roles return typed errors without crashing.
+    assert!(matches!(
+        decoder.decode_image(b"not an image"),
+        Err(ae_kernel::DecoderError::Decode {
+            code: ae_kernel::DecoderErrorCode::InvalidInput,
+            ..
+        })
+    ));
+    assert!(matches!(
+        decoder.validate_font(b"bad"),
+        Err(ae_kernel::DecoderError::Decode {
+            code: ae_kernel::DecoderErrorCode::InvalidInput,
+            ..
+        })
+    ));
+    assert!(matches!(
+        decoder.decode_audio(b"ogg"),
+        Err(ae_kernel::DecoderError::Decode {
+            code: ae_kernel::DecoderErrorCode::UnsupportedFormat,
+            ..
+        })
+    ));
+    assert!(matches!(
+        decoder.decode_video(b"mp4"),
+        Err(ae_kernel::DecoderError::Decode {
+            code: ae_kernel::DecoderErrorCode::UnsupportedFormat,
+            ..
+        })
+    ));
+    assert_eq!(decoder.child_pid(), Some(pid1));
+
+    // Kill the decoder child with SIGKILL: exactly one decode fails, the tab stays
+    // healthy, and the next decode automatically spawns a fresh sandboxed child.
+    let kill_status = std::process::Command::new("kill")
+        .args(["-9", &pid1.to_string()])
+        .status()?;
+    assert!(kill_status.success(), "kill -9 on ae-decoder failed");
+    assert!(matches!(
+        decoder.decode_image(&bmp),
+        Err(ae_kernel::DecoderError::Crashed { .. })
+    ));
+    tab.ping(0xDEC0_0002)?;
+
+    let recovered = decoder.decode_image(&bmp)?;
+    assert_eq!(recovered.pixels, [0x12, 0x34, 0x56, 0xFF]);
+    let pid2 = decoder.child_pid().ok_or("missing restarted decoder pid")?;
+    assert_ne!(pid2, pid1);
+    let stats = decoder.stats();
+    assert_eq!(stats.crashes, 1);
+    assert_eq!(stats.restarts, 1);
+
+    decoder.shutdown()?;
+    let tab_status = tab.shutdown()?;
+    assert!(tab_status.success());
+    Ok(())
+}

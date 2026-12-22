@@ -244,9 +244,11 @@ name = "ae-kernel"
 version = "0.1.0"
 dependencies = [
  "ae-base",
+ "ae-codec",
  "ae-ipc",
  "ae-ipc-schema",
  "ae-net",
+ "ae-pdf",
  "ae-sandbox",
  "ae-url",
 ]

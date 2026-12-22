@@ -474,11 +474,11 @@
       ],
       "wave": 2,
       "product_gate": "G2",
-      "status": "ready",
-      "owner": null,
-      "branch": null,
+      "status": "verified",
+      "owner": "truth-fuzz",
+      "branch": "packet/truth-09",
       "base_commit": null,
-      "receipt": null,
+      "receipt": "verified by @verifier-a (#397, fa3acf5a1); clean merge into main (Chrome 160 second oracle + rel=mismatch, 30/30 unit tests, 3 verified receipts)",
       "blocker": null,
       "old_nodes": [
         "N16",
@@ -1518,12 +1518,12 @@
       ],
       "wave": 3,
       "product_gate": "G3",
-      "status": "planned",
-      "owner": null,
-      "branch": null,
+      "status": "done",
+      "owner": "truth-fuzz",
+      "branch": "packet/net-08",
       "base_commit": null,
-      "receipt": null,
-      "blocker": null,
+      "receipt": "verified by @verifier-b (#392, 46ade9b29); 3-way merged onto NET-03+NET-10 in main (ae-net clippy -D warnings ok, lib 283/283, mime_types 5/5)",
+      "blocker": "waiting on NET-01 / TRUTH-30 for replay-corpus warm-reload and WPT http-cache parity",
       "old_nodes": [
         "N12"
       ]

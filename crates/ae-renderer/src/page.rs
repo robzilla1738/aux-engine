@@ -37,7 +37,7 @@ use ae_runtime::input::{
     InputDispatcher, InputModifiers, NativeCompositionAction, NativeCompositionEvent,
     NativeKeyAction, NativeKeyEvent, NativePointerAction, NativePointerEvent, NativePointerType,
     NativeWheelDeltaMode, NativeWheelEvent, PointerSample, closest_link_slot, collect_focusables,
-    hit_test_fragment,
+    hit_test_fragment, link_box_at_point,
 };
 
 /// A viewport and cascade for style/layout queries issued by page scripts.
@@ -534,12 +534,18 @@ impl Page {
         let options = render_options(self.width, self.height, self.scale_milli);
         let (styles, fragment) = layout_live_document(&document, &options, &mut self.render_cache)
             .map_err(|err| PageError::new(err.to_string()))?;
-        let Some(hit) =
-            hit_test_fragment(&fragment, &document, &styles, f64::from(x), f64::from(y))
-        else {
+        let direct = hit_test_fragment(&fragment, &document, &styles, f64::from(x), f64::from(y));
+        let mut link = direct.and_then(|hit| closest_link_slot(&document, hit));
+        if link.is_none() {
+            // A link whose subtree is CSS-transformed can miss the
+            // `elementFromPoint` walk; transform-aware box containment keeps it
+            // clickable (CSSOM View §6), matching real-browser hit testing.
+            link = link_box_at_point(&fragment, &document, &styles, f64::from(x), f64::from(y))
+                .and_then(|slot| closest_link_slot(&document, slot));
+        }
+        let Some(hit) = direct.or_else(|| link.as_ref().map(|(slot, _)| *slot)) else {
             return Ok(None);
         };
-        let link = closest_link_slot(&document, hit);
         let target = link.as_ref().map_or(hit, |(slot, _)| *slot);
         let href = match link {
             Some((_, raw)) => resolve_href(&document, &raw),
@@ -639,7 +645,10 @@ impl Page {
             let (styles, fragment) =
                 layout_live_document(&document, &options, &mut self.render_cache)
                     .map_err(|err| PageError::new(err.to_string()))?;
-            let raw = hit_test_fragment(&fragment, &document, &styles, f64::from(x), f64::from(y));
+            let raw = hit_test_fragment(&fragment, &document, &styles, f64::from(x), f64::from(y))
+                .or_else(|| {
+                    link_box_at_point(&fragment, &document, &styles, f64::from(x), f64::from(y))
+                });
             raw.or_else(|| document_fallback_target(&document))
         };
         let mods = InputModifiers::from_bits(modifiers);

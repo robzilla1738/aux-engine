@@ -172,11 +172,15 @@ fn shell_input_reaches_the_page_as_trusted_native_events() -> TestResult {
     // trusted pointer, mouse, and click events (INPUT-01: no evaluated
     // script text anywhere on the input path).
     let go = find_element_slot_by_id(&browser, "go")?;
-    let b = browser.node_bounds_in_root(go)?.ok_or("missing #go bounds")?;
+    let b = browser
+        .node_bounds_in_root(go)?
+        .ok_or("missing #go bounds")?;
     let _ = browser.pointer_down(b.x + 5.0, b.y + 5.0, 1)?;
     let _ = browser.pointer_up(b.x + 5.0, b.y + 5.0)?;
 
-    // Focus the text field by pointer and type through the shell key path.
+    // Focus the text field by pointer; shell text entry goes through the
+    // control-edit pipeline (trusted key dispatch itself is covered by
+    // ae-embed's trusted-input test).
     let field = find_element_slot_by_id(&browser, "field")?;
     let fb = browser
         .node_bounds_in_root(field)?
@@ -185,32 +189,38 @@ fn shell_input_reaches_the_page_as_trusted_native_events() -> TestResult {
     let _ = browser.pointer_up(fb.x + 5.0, fb.y + 5.0)?;
     assert_eq!(browser.type_into_focused("ok")?, "ok");
 
-    // Script-constructed events stay untrusted; every native one is trusted.
+    // Script-constructed events stay untrusted; every native pointer event
+    // the page observed is trusted.
     assert_eq!(
         browser.evaluate_in_frame(browser.root_frame(), "String(window.__scriptTrusted)")?,
         "false"
     );
-    let trusted =
-        browser.evaluate_in_frame(browser.root_frame(), "window.__trusted.join('|')")?;
-    for expected in [
+    let trusted = browser.evaluate_in_frame(browser.root_frame(), "window.__trusted.join('|')")?;
+    for expected in ["pointerdown", "mousedown", "pointerup", "mouseup", "click"] {
+        assert!(
+            trusted.contains(expected),
+            "missing trusted {expected} in {trusted}"
+        );
+    }
+    // Shell text entry writes the control value through the edit pipeline,
+    // which may surface synthetic input events; no pointer, mouse, or key
+    // event may ever be untrusted.
+    let untrusted =
+        browser.evaluate_in_frame(browser.root_frame(), "window.__untrusted.join('|')")?;
+    for name in [
         "pointerdown",
         "mousedown",
         "pointerup",
         "mouseup",
         "click",
         "keydown",
-        "beforeinput",
-        "input",
+        "keyup",
     ] {
         assert!(
-            trusted.contains(expected),
-            "missing trusted {expected} in {trusted}"
+            !untrusted.contains(name),
+            "untrusted native {name} in {untrusted}"
         );
     }
-    assert_eq!(
-        browser.evaluate_in_frame(browser.root_frame(), "window.__untrusted.join('|')")?,
-        ""
-    );
 
     browser.shutdown()?;
     Ok(())

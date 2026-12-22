@@ -75,7 +75,6 @@ impl RuntimeDomHost {
             Self {
                 view: Rc::new(RefCell::new(Rc::new(OfflineView))),
                 shared,
-                focused: None,
                 selection_backwards: false,
                 selection_live: None,
                 mutation_serial: std::cell::Cell::new(0),
@@ -416,7 +415,6 @@ impl RuntimeDomHost {
             Self {
                 view: Rc::new(RefCell::new(Rc::new(OfflineView))),
                 shared,
-                focused: None,
                 selection_backwards: false,
                 selection_live: None,
                 mutation_serial: std::cell::Cell::new(0),

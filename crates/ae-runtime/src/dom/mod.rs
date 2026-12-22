@@ -36,10 +36,11 @@
 //! so a selector sees the same nodes through `document.querySelector` and through a style
 //! pass.
 //!
-//! Focus lives here: [`RuntimeDomHost`] owns the document's focused element
-//! (WHATWG HTML §6.6.2), which backs `document.activeElement` and the
-//! `focus`/`blur` event sequence the VM runs. A node leaving the tree clears
-//! that focus on the next read, per the focus fixup rule. `ae_dom` keeps a
+//! Focus lives in the primary [`ae_dom::Document`] (WHATWG HTML §6.6.2):
+//! trusted native input and this host both move it there, and
+//! `document.activeElement` and the `focus`/`blur` event sequence the VM runs
+//! read it back. A node leaving the tree clears that focus on the next read,
+//! per the focus fixup rule. `ae_dom` keeps a
 //! separate focus slot for modal dialogs, so a dialog focus set outside the DOM
 //! bridge is not reported by `document.activeElement` in this tier.
 //!
@@ -47,7 +48,7 @@
 //! into intrinsic sizes, and `<img>` resolves its used content-box size from the
 //! resource state, the dimension attributes, and the cascaded sizes.
 
-mod hit_test;
+pub(crate) mod hit_test;
 pub mod layout_tree;
 pub mod replaced;
 mod selectors;
@@ -282,13 +283,6 @@ impl StyleInvalidation {
 pub struct RuntimeDomHost {
     view: Rc<RefCell<Rc<dyn DocumentView>>>,
     shared: SharedDocumentsRef,
-    /// The primary document's focused element, `None` while focus rests on the
-    /// viewport.
-    ///
-    /// Spec: WHATWG HTML §6.6.2, "focused area of the document". This is the
-    /// storage behind `document.activeElement` and the `focus`/`blur` event
-    /// sequence.
-    focused: Option<NodeSlot>,
     /// `true` when the selection's focus precedes its anchor (Selection API
     /// §Definition, "direction"). `ae-dom` stores the range in tree order, so
     /// the direction lives beside it.

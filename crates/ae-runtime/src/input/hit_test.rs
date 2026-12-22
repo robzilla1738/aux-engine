@@ -5,9 +5,8 @@
 
 use ae_base::NodeSlot;
 use ae_dom::Document;
-use ae_layout::{Fragment, FragmentKind};
+use ae_layout::Fragment;
 use ae_render_tree::StyleMap;
-use ae_style::PropertyValue;
 
 /// One sequential focus stop computed from the live document and fragment tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,26 +17,6 @@ pub struct FocusCandidate {
     pub label: String,
     /// Parsed `tabindex` (`0` default; positive values sort before `0`).
     pub tab_index: i32,
-}
-
-fn pointer_events_none(styles: &StyleMap, slot: NodeSlot) -> bool {
-    styles
-        .style(slot)
-        .and_then(|s| s.get("pointer-events"))
-        .is_some_and(|v| matches!(v, PropertyValue::Keyword(kw) if kw.eq_ignore_ascii_case("none")))
-}
-
-fn visibility_hidden(styles: &StyleMap, slot: NodeSlot) -> bool {
-    styles
-        .style(slot)
-        .and_then(|s| s.get("visibility"))
-        .is_some_and(|v| {
-            matches!(
-                v,
-                PropertyValue::Keyword(kw)
-                    if kw.eq_ignore_ascii_case("hidden") || kw.eq_ignore_ascii_case("collapse")
-            )
-        })
 }
 
 fn is_element_slot(document: &Document, slot: NodeSlot) -> bool {
@@ -58,21 +37,12 @@ fn element_owner(document: &Document, slot: NodeSlot) -> Option<NodeSlot> {
     None
 }
 
-fn rect_contains(fragment: &Fragment, x: f64, y: f64) -> bool {
-    let r = fragment.rect;
-    r.width > 0.0
-        && r.height > 0.0
-        && x >= r.x
-        && x < r.x + r.width
-        && y >= r.y
-        && y < r.y + r.height
-}
-
-/// Hit-tests a viewport point `(client_x, client_y)` against `root`, honoring
-/// scroll offset, `pointer-events: none`, `visibility: hidden`/`collapse`, and
-/// reverse paint order.
+/// Hit-tests a viewport point `(client_x, client_y)` against `root`.
 ///
-/// Spec: CSS UI 4 §2.2 (`pointer-events`), CSS 2.2 Appendix E paint order.
+/// Spec: CSSOM View §5. This is the engine's own `elementFromPoint` hit test
+/// (transforms, scroll, `pointer-events`, paint order), without the final
+/// shadow-root retargeting step: trusted input targets the innermost element
+/// and event dispatch performs the retargeting (WHATWG DOM §2.9).
 #[must_use]
 pub fn hit_test_fragment(
     root: &Fragment,
@@ -81,110 +51,56 @@ pub fn hit_test_fragment(
     client_x: f64,
     client_y: f64,
 ) -> Option<NodeSlot> {
-    let (sx, sy) = document.scroll_offset();
-    let x = client_x + f64::from(sx);
-    let y = client_y + f64::from(sy);
-    hit_test_point(root, document, styles, x, y)
-        .or_else(|| hit_test_point(root, document, styles, client_x, client_y))
+    let viewport = (root.rect.width, root.rect.height);
+    let hit = crate::dom::hit_test::unretargeted_element_from_point_in(
+        styles, root, viewport, document, client_x, client_y,
+    )?;
+    element_owner(document, hit)
 }
 
-fn hit_test_point(
+/// The first `<a href>`/`<area href>` element, in tree order, whose
+/// transform-aware border boxes contain the viewport point `(x, y)`.
+///
+/// Spec: CSSOM View §6 box containment. The `elementFromPoint`-style hit test
+/// resolves most pointer targets; this fallback keeps links inside
+/// CSS-transformed subtrees clickable the same way the shell's previous
+/// `getBoundingClientRect` lookup did, without evaluating script.
+#[must_use]
+pub fn link_box_at_point(
     root: &Fragment,
     document: &Document,
     styles: &StyleMap,
     x: f64,
     y: f64,
 ) -> Option<NodeSlot> {
-    let mut stack: Vec<(&Fragment, bool)> = vec![(root, false)];
-    while let Some((frag, inherited_none)) = stack.pop() {
-        let mut none_here = inherited_none;
-        let mut hidden_here = false;
-        let elem = frag.node.and_then(|s| element_owner(document, s));
-        if let Some(slot) = elem {
-            if pointer_events_none(styles, slot) {
-                none_here = true;
-            }
-            if visibility_hidden(styles, slot) {
-                hidden_here = true;
-            }
+    let viewport = (root.rect.width, root.rect.height);
+    let mut found = None;
+    let _ = document.visit_shadow_including_elements(|slot, _| {
+        if found.is_some() {
+            return Ok(());
         }
-        // Children are checked in reverse order so later-painted siblings win.
-        let mut matched_child = false;
-        for child in frag.children.iter().rev() {
-            if rect_contains(child, x, y) || !child.children.is_empty() {
-                matched_child = true;
-                stack.push((child, none_here));
-            }
+        let tag = document.element_local_name(slot)?;
+        if !matches!(tag, "a" | "area") || document.attribute(slot, "href")?.is_none() {
+            return Ok(());
         }
-        let _ = matched_child;
-        if frag.children.is_empty()
-            && !none_here
-            && !hidden_here
-            && rect_contains(frag, x, y)
-            && frag.kind != FragmentKind::Line
-            && let Some(slot) = elem
-        {
-            return Some(slot);
+        let Ok(boxes) =
+            crate::dom::hit_test::boxes_in(styles, root, viewport, document, slot, None)
+        else {
+            return Ok(());
+        };
+        if boxes.iter().any(|rect| {
+            rect.width > 0.0
+                && rect.height > 0.0
+                && x >= rect.x
+                && x < rect.x + rect.width
+                && y >= rect.y
+                && y < rect.y + rect.height
+        }) {
+            found = Some(slot);
         }
-        // Non-leaf element box whose own padding/background covers the point.
-        if !none_here
-            && !hidden_here
-            && rect_contains(frag, x, y)
-            && let Some(slot) = elem
-            && is_leaf_interactive_fallback(document, slot)
-        {
-            // Keep descending children pushed later in LIFO order first.
-            if frag.children.is_empty() {
-                return Some(slot);
-            }
-        }
-    }
-    // Second pass: if no leaf matched, pick the deepest painted element box
-    // covering `(x, y)` (e.g. an empty `<div>` or `<button>` padding box).
-    hit_test_box_fallback(root, document, styles, x, y)
-}
-
-fn is_leaf_interactive_fallback(document: &Document, slot: NodeSlot) -> bool {
-    document
-        .element_local_name(slot)
-        .is_ok_and(|tag| matches!(tag, "a" | "button" | "input" | "select" | "textarea"))
-}
-
-fn hit_test_box_fallback(
-    root: &Fragment,
-    document: &Document,
-    styles: &StyleMap,
-    x: f64,
-    y: f64,
-) -> Option<NodeSlot> {
-    let mut best: Option<(usize, NodeSlot)> = None;
-    let mut stack: Vec<(&Fragment, usize, bool)> = vec![(root, 0, false)];
-    while let Some((frag, depth, inherited_none)) = stack.pop() {
-        let mut none_here = inherited_none;
-        let mut hidden_here = false;
-        let elem = frag.node.and_then(|s| element_owner(document, s));
-        if let Some(slot) = elem {
-            if pointer_events_none(styles, slot) {
-                none_here = true;
-            }
-            if visibility_hidden(styles, slot) {
-                hidden_here = true;
-            }
-            if !none_here
-                && !hidden_here
-                && rect_contains(frag, x, y)
-                && frag.kind != FragmentKind::Line
-                && best.is_none_or(|(d, _)| depth >= d)
-            {
-                best = Some((depth, slot));
-            }
-        }
-        // Push in forward order so last-painted child is popped first and wins ties.
-        for child in &frag.children {
-            stack.push((child, depth + 1, none_here));
-        }
-    }
-    best.map(|(_, slot)| slot)
+        Ok(())
+    });
+    found
 }
 
 /// Walks upward from `slot` to find the nearest `<a href>` or `<area href>`

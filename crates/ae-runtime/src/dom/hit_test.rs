@@ -396,7 +396,7 @@ pub(super) fn unretargeted_elements_from_point_in(
     hits
 }
 
-pub(super) fn unretargeted_element_from_point_in(
+pub(crate) fn unretargeted_element_from_point_in(
     styles: &StyleMap,
     root: &Fragment,
     viewport: (f64, f64),
@@ -446,7 +446,7 @@ pub(super) fn elements_from_point_in(
     Ok(out)
 }
 
-pub(super) fn boxes_in(
+pub(crate) fn boxes_in(
     styles: &StyleMap,
     root: &Fragment,
     viewport: (f64, f64),

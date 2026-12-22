@@ -1130,7 +1130,10 @@ impl DomHost for RuntimeDomHost {
             .map(|found| found.map(|slot| pack_in(index, slot)))
     }
     fn focused_element(&mut self) -> Result<Option<u64>, DomHostError> {
-        let Some(slot) = self.focused else {
+        // The live document owns focus: trusted native input moves it through
+        // the document directly, so the host reads it back rather than keeping
+        // a shadow copy that could go stale.
+        let Some(slot) = self.read(|document| Ok(document.focused_element()))? else {
             return Ok(None);
         };
         // Focus never survives the focused node leaving the tree (WHATWG HTML
@@ -1142,7 +1145,10 @@ impl DomHost for RuntimeDomHost {
         if connected {
             return Ok(Some(pack(slot)));
         }
-        self.focused = None;
+        self.with(|document| {
+            document.set_focused_element(None);
+            Ok(())
+        })?;
         Ok(None)
     }
     fn is_focusable(&mut self, handle: u64) -> Result<bool, DomHostError> {
@@ -1151,10 +1157,9 @@ impl DomHost for RuntimeDomHost {
     }
     fn set_focused_element(&mut self, handle: Option<u64>) -> Result<(), DomHostError> {
         let slot = handle.map(slot_of);
-        if self.focused == slot {
+        if self.read(|document| Ok(document.focused_element()))? == slot {
             return Ok(());
         }
-        self.focused = slot;
         self.with(|document| {
             document.set_focused_element(slot);
             Ok(())

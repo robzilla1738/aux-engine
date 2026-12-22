@@ -15,7 +15,9 @@ pub mod hit_test;
 
 pub use capture::{CaptureTransition, PointerCaptureTable};
 pub use dispatch::{DispatchOutcome, InputDispatcher, wheel_pixel_delta};
-pub use hit_test::{FocusCandidate, closest_link_slot, collect_focusables, hit_test_fragment};
+pub use hit_test::{
+    FocusCandidate, closest_link_slot, collect_focusables, hit_test_fragment, link_box_at_point,
+};
 
 /// Modifier bitmask matching `idl/input.aeidl` (`1` alt, `2` ctrl, `4` meta, `8` shift).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

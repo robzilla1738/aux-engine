@@ -1099,14 +1099,16 @@ impl<'gc> Interp<'gc> {
                 }
             }
 
-            // Trusted pointer activation belongs to the embedder. Script-generated
-            // clicks run WHATWG DOM §2.9 single-activation-target selection.
-            let activation =
-                if !keep_trusted && type_name == "click" && flags & FLAG_MOUSE_EVENT != 0 {
-                    vm.select_and_pre_activate(path, flags & FLAG_BUBBLES != 0)?
-                } else {
-                    None
-                };
+            // Every click — trusted native input and script-generated alike —
+            // runs WHATWG DOM §2.9 single-activation-target selection, so
+            // checkbox/radio checkedness, label forwarding, summary toggling,
+            // form submission, and hyperlink navigation intent happen in the
+            // engine; the embedder only consumes the recorded intents.
+            let activation = if type_name == "click" && flags & FLAG_MOUSE_EVENT != 0 {
+                vm.select_and_pre_activate(path, flags & FLAG_BUBBLES != 0)?
+            } else {
+                None
+            };
 
             let prepare_item = |vm: &mut Interp<'gc>, key: &str| -> Result<bool, Fail<'gc>> {
                 let ec = vm.dom_event_argument(event.get(vm))?;

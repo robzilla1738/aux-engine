@@ -333,10 +333,16 @@ class PacketChecksTests(unittest.TestCase):
     def test_cli_fails_on_seeded_cycle_double_owner_and_missing_receipt(self):
         real_packets = json.loads((REPO_ROOT / "docs" / "roadmap" / "packets.json").read_text(encoding="utf-8"))
         real_owners = json.loads((REPO_ROOT / "docs" / "roadmap" / "wpt-owners.json").read_text(encoding="utf-8"))
+
+        def reset_states(packets: dict) -> None:
+            for packet in packets["packets"]:
+                packet.update({"status": "planned", "owner": None, "branch": None, "receipt": None, "blocker": None})
+
         cases = [
             (
                 "cycle",
                 lambda p, o: (
+                    reset_states(p),
                     p["packets"][0].__setitem__("needs", [p["packets"][1]["id"]]),
                     p["packets"][1].__setitem__("needs", [p["packets"][0]["id"]]),
                 ),
@@ -345,6 +351,7 @@ class PacketChecksTests(unittest.TestCase):
             (
                 "double-owner",
                 lambda p, o: (
+                    reset_states(p),
                     p["packets"][1].update({"status": "active", "owner": "x", "branch": "packet/x", "files": ["a.rs"]}),
                     p["packets"][2].update({"status": "active", "owner": "y", "branch": "packet/y", "files": ["a.rs"]}),
                 ),
@@ -352,7 +359,10 @@ class PacketChecksTests(unittest.TestCase):
             ),
             (
                 "done-no-receipt",
-                lambda p, o: p["packets"][0].update({"status": "done", "receipt": None}),
+                lambda p, o: (
+                    reset_states(p),
+                    p["packets"][0].update({"status": "done", "receipt": None}),
+                ),
                 "requires a receipt",
             ),
             (
@@ -365,6 +375,9 @@ class PacketChecksTests(unittest.TestCase):
             with self.subTest(case=name), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 packets = deepcopy(real_packets)
+                for packet in packets["packets"]:
+                    if packet["id"] in ("PROG-01", "PROG-02"):
+                        packet.update({"status": "verified", "receipt": f"verified:{packet['id'].lower()}"})
                 owners = deepcopy(real_owners)
                 mutate(packets, owners)
                 packets_path = root / "packets.json"
@@ -388,6 +401,22 @@ class PacketChecksTests(unittest.TestCase):
                 )
                 self.assertNotEqual(proc.returncode, 0, msg=f"{name} unexpectedly passed")
                 self.assertIn(expected, proc.stderr)
+
+    def test_prog_01_and_prog_02_verified_passes(self):
+        real_packets = json.loads((REPO_ROOT / "docs" / "roadmap" / "packets.json").read_text(encoding="utf-8"))
+        real_owners = json.loads((REPO_ROOT / "docs" / "roadmap" / "wpt-owners.json").read_text(encoding="utf-8"))
+        denominator = json.loads(
+            (REPO_ROOT / "evidence" / "moonshot05" / "conformance" / "wpt-denominator.json").read_text(encoding="utf-8")
+        )
+        for packet in real_packets["packets"]:
+            if packet["id"] in ("PROG-01", "PROG-02"):
+                packet.update({"status": "verified", "receipt": f"verified:{packet['id'].lower()}"})
+        check_all(
+            real_packets,
+            real_owners,
+            expected_included=set(denominator["included"]["directories"]),
+            expected_excluded=set(denominator["exclusions"]["excluded_directories"]),
+        )
 
 
 if __name__ == "__main__":

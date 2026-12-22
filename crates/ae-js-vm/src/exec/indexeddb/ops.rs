@@ -132,7 +132,7 @@ fn alloc_et<'gc>(
     let cell = vm.alloc_with(|token| {
         let mut obj = JsCell::blank(KIND_DOM_EVENT_TARGET);
         obj.set_proto(token.field(proto));
-        obj.assign_name(&brand);
+        obj.assign_name(brand);
         obj.assign_text(&key);
         obj
     })?;
@@ -220,7 +220,7 @@ fn dispatch_simple<'gc>(
         let mut c = JsCell::blank(KIND_DOM_EVENT);
         c.set_proto(token.field(proto));
         c.set_primitive_id(flags);
-        c.assign_text(&event_type);
+        c.assign_text(event_type);
         c.set_number(ts);
         c
     })?;
@@ -243,7 +243,7 @@ fn alloc_vc_event<'gc>(
         let mut c = JsCell::blank(KIND_DOM_EVENT);
         c.set_proto(token.field(proto));
         c.set_primitive_id(flags);
-        c.assign_text(&event_type);
+        c.assign_text(event_type);
         c.set_number(ts);
         c
     })?;

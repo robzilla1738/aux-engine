@@ -621,7 +621,7 @@ fn deserialize_node<'gc>(
             let cell = vm.alloc_with(|token| {
                 let mut c = JsCell::blank(KIND_BIGINT);
                 c.set_proto(token.field(proto));
-                c.set_primitive_id(u32::try_from(bi_id).unwrap_or(0));
+                c.set_primitive_id(bi_id);
                 c
             })?;
             let v = Val::from_cell(cell);
@@ -831,7 +831,7 @@ fn read_view_bytes<'gc>(vm: &mut Interp<'gc>, cell: Gc<'gc, JsCell>) -> Result<V
     let width = if kind == KIND_DATA_VIEW {
         1
     } else {
-        usize::try_from(element_size(el_kind)).unwrap_or(1)
+        element_size(el_kind)
     };
     let end = if is_auto_length(stored) {
         bytes.len()

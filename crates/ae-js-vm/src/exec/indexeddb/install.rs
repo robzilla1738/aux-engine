@@ -178,7 +178,7 @@ pub(crate) fn install<'gc>(
     let factory_obj = scope.alloc_with(|token| {
         let mut c = JsCell::blank(KIND_ORDINARY);
         c.set_proto(token.field(factory_proto));
-        c.assign_name(&"IDBFactory");
+        c.assign_name("IDBFactory");
         c
     })?;
     def_gc(

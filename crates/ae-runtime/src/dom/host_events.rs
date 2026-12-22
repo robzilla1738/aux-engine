@@ -551,16 +551,17 @@ impl RuntimeDomHost {
         })
     }
     pub(super) fn dh_dom_mutation_epoch(&self) -> u64 {
-        let Ok(shared) = self.shared.try_borrow() else {
+        let Ok(mut shared) = self.shared.try_borrow_mut() else {
             return 0;
         };
+        shared.sync_deltas();
         let scroll = shared
             .documents
             .first()
             .and_then(|doc| doc.try_borrow().ok())
             .map_or((0, 0), |doc| doc.scroll_offset());
         mix_revision(&[
-            shared.doc_epoch,
+            shared.delta_seq,
             shared.paint_epoch,
             self.style.epoch(),
             self.mutation_serial.get(),
@@ -568,7 +569,8 @@ impl RuntimeDomHost {
         ])
     }
     pub(super) fn dh_layout_revision(&self) -> Option<u64> {
-        let shared = self.shared.try_borrow().ok()?;
+        let mut shared = self.shared.try_borrow_mut().ok()?;
+        shared.sync_deltas();
         let doc = shared.documents.first()?.try_borrow().ok()?;
         let view = self.view();
         let (vw, vh) = view.viewport();
@@ -591,7 +593,7 @@ impl RuntimeDomHost {
         };
         let active_flag = u64::from(has_geometry_anims);
         Some(mix_revision(&[
-            shared.doc_epoch,
+            shared.delta_seq,
             self.style.epoch(),
             vw.to_bits(),
             vh.to_bits(),
@@ -760,7 +762,7 @@ impl RuntimeDomHost {
         // `:hover` is document state read by the cascade (Selectors 4 §9.2). A
         // pointer move inside the same element does not change it.
         if moved.0 != moved.1 {
-            self.bump_primary_layout_epoch();
+            self.sync_primary_deltas();
             self.style.mark_dirty();
         }
         Ok(moved)
@@ -817,11 +819,15 @@ impl RuntimeDomHost {
             .shared
             .try_borrow_mut()
             .map_err(|_| DomHostError::Host("document table is busy".to_owned()))?;
-        shared
+        let old_css_text = shared
             .cssom_sheet_overrides
             .insert((index, slot), css_text.to_owned());
         if index == 0 {
-            shared.bump_layout_epoch();
+            shared.record_delta(ae_dom::DomDelta::StyleSheetChanged {
+                owner: slot,
+                old_css_text,
+                new_css_text: Some(css_text.to_owned()),
+            });
         }
         drop(shared);
         // A CSSOM rule edit changes the cascade inputs.
@@ -851,13 +857,24 @@ impl RuntimeDomHost {
             .shared
             .try_borrow_mut()
             .map_err(|_| DomHostError::Host("document table is busy".to_owned()))?;
-        if parsed.is_empty() {
-            shared.adopted_sheets.remove(&(index, scope));
+        let new_count = parsed.len();
+        let old_count = if parsed.is_empty() {
+            shared
+                .adopted_sheets
+                .remove(&(index, scope))
+                .map_or(0, |v| v.len())
         } else {
-            shared.adopted_sheets.insert((index, scope), parsed);
-        }
+            shared
+                .adopted_sheets
+                .insert((index, scope), parsed)
+                .map_or(0, |v| v.len())
+        };
         if index == 0 {
-            shared.bump_layout_epoch();
+            shared.record_delta(ae_dom::DomDelta::AdoptedSheetsChanged {
+                shadow_host: scope,
+                old_count,
+                new_count,
+            });
         }
         drop(shared);
         // `adoptedStyleSheets` participates in the cascade for that tree scope.

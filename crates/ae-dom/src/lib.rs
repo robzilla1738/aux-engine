@@ -21,6 +21,7 @@
 
 mod canvas;
 mod custom;
+mod delta;
 mod details;
 mod dialog;
 mod document;
@@ -43,6 +44,7 @@ pub use canvas::{
     CanvasBitmap, CanvasBlendMode, CanvasColorSpace, CanvasDrawImage, CanvasFill, CanvasLineCap,
     CanvasLineJoin, CanvasPathCommand, CanvasPathPaint, CanvasPutPixels, CanvasStrokeStyle,
 };
+pub use delta::{DeltaNodeKind, DomDelta};
 pub use dialog::dialog_command_valid;
 pub use document::{
     ActiveCssAnimation, ActiveDisplayTransition, ActiveOpacityTransition, ActivePropertyTransition,

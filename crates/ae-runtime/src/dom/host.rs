@@ -52,6 +52,7 @@ impl RuntimeDomHost {
         document.append_child(root, html)?;
         let body = document.create_element("body")?;
         document.append_child(html, body)?;
+        document.set_delta_recording(true);
         let document = Rc::new(RefCell::new(document));
         let shared = Rc::new(RefCell::new(SharedDocuments {
             documents: vec![Rc::clone(&document)],
@@ -61,7 +62,8 @@ impl RuntimeDomHost {
             adopted_sheets: std::collections::HashMap::new(),
             pending_scripts: Vec::new(),
             pending_stylesheet_links: Vec::new(),
-            doc_epoch: 0,
+            delta_seq: 0,
+            pending_deltas: Vec::new(),
             paint_epoch: 0,
             cached_layout: None,
             layout_anim_impact: None,
@@ -310,6 +312,8 @@ impl RuntimeDomHost {
         document: Document,
         content_type: &str,
     ) -> Result<(Self, DocumentRef), DomError> {
+        let mut document = document;
+        document.set_delta_recording(true);
         let document = Rc::new(RefCell::new(document));
         let shared = Rc::new(RefCell::new(SharedDocuments {
             documents: vec![Rc::clone(&document)],
@@ -319,7 +323,8 @@ impl RuntimeDomHost {
             adopted_sheets: std::collections::HashMap::new(),
             pending_scripts: Vec::new(),
             pending_stylesheet_links: Vec::new(),
-            doc_epoch: 0,
+            delta_seq: 0,
+            pending_deltas: Vec::new(),
             paint_epoch: 0,
             cached_layout: None,
             layout_anim_impact: None,
@@ -349,7 +354,7 @@ impl RuntimeDomHost {
     /// layout snapshots (CSSOM View §4 & §5).
     pub fn set_document_view(&self, view: Rc<dyn DocumentView>) {
         *self.view.borrow_mut() = view;
-        self.bump_primary_layout_epoch();
+        self.record_primary_delta(ae_dom::DomDelta::DocumentReplaced);
         self.style.mark_dirty();
     }
 
@@ -504,13 +509,14 @@ impl RuntimeDomHost {
 
     pub(super) fn clear_sheet_override(&self, index: usize, slot: NodeSlot) {
         if let Ok(mut shared) = self.shared.try_borrow_mut()
-            && shared
-                .cssom_sheet_overrides
-                .remove(&(index, slot))
-                .is_some()
+            && let Some(old_css_text) = shared.cssom_sheet_overrides.remove(&(index, slot))
             && index == 0
         {
-            shared.bump_layout_epoch();
+            shared.record_delta(ae_dom::DomDelta::StyleSheetChanged {
+                owner: slot,
+                old_css_text: Some(old_css_text),
+                new_css_text: None,
+            });
         }
     }
 
@@ -676,7 +682,7 @@ impl RuntimeDomHost {
         let style_epoch = self.style.epoch();
         shared
             .layout_anim_impact
-            .filter(|&(de, se, _)| de == shared.doc_epoch && se == style_epoch)
+            .filter(|&(de, se, _)| de == shared.delta_seq && se == style_epoch)
             .map(|(_, _, impact)| impact)
     }
 
@@ -699,7 +705,7 @@ impl RuntimeDomHost {
             || document.has_active_css_animations())
         .then(|| document.transition_time_ms().to_bits());
         Some((
-            shared.doc_epoch,
+            shared.delta_seq,
             self.style.epoch(),
             transition_clock,
             vw.to_bits(),
@@ -730,7 +736,7 @@ impl RuntimeDomHost {
         let transition_clock =
             layout_depends_on_clock.then(|| document.transition_time_ms().to_bits());
         Some((
-            shared.doc_epoch,
+            shared.delta_seq,
             self.style.epoch(),
             transition_clock,
             vw.to_bits(),
@@ -762,8 +768,8 @@ impl RuntimeDomHost {
         self.style.clear_dirty();
         let style_epoch = self.style.epoch();
         if let Ok(mut shared) = self.shared.try_borrow_mut() {
-            let doc_epoch = shared.doc_epoch;
-            shared.layout_anim_impact = Some((doc_epoch, style_epoch, impact));
+            let delta_seq = shared.delta_seq;
+            shared.layout_anim_impact = Some((delta_seq, style_epoch, impact));
         }
         if let Some(key) = self.layout_cache_key(document)
             && let Ok(mut shared) = self.shared.try_borrow_mut()
@@ -850,18 +856,32 @@ impl RuntimeDomHost {
         self.mutation_serial
             .set(self.mutation_serial.get().wrapping_add(1));
         let out = call(&mut document).map_err(dom_host_error);
-        if out.is_ok()
-            && index == 0
+        let drained = if out.is_ok() && index == 0 {
+            document.take_deltas()
+        } else {
+            Vec::new()
+        };
+        drop(document);
+        if !drained.is_empty()
             && let Ok(mut shared) = self.shared.try_borrow_mut()
         {
-            shared.bump_layout_epoch();
+            for delta in drained {
+                shared.record_delta(delta);
+            }
         }
         out
     }
 
-    pub(super) fn bump_primary_layout_epoch(&self) {
+    pub(super) fn sync_primary_deltas(&self) {
         if let Ok(mut shared) = self.shared.try_borrow_mut() {
-            shared.bump_layout_epoch();
+            shared.sync_deltas();
+        }
+    }
+
+    pub(super) fn record_primary_delta(&self, delta: ae_dom::DomDelta) {
+        if let Ok(mut shared) = self.shared.try_borrow_mut() {
+            shared.sync_deltas();
+            shared.record_delta(delta);
         }
     }
 

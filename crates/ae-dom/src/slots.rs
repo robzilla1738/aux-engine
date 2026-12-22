@@ -40,15 +40,42 @@ impl Document {
                 dedup.push(node);
             }
         }
-        for list in self.manual_slot_assignments.values_mut() {
-            list.retain(|n| !dedup.contains(n));
+        let old_nodes = self
+            .manual_slot_assignments
+            .get(&slot)
+            .cloned()
+            .unwrap_or_default();
+        let mut affected = Vec::new();
+        for (&other_slot, list) in &mut self.manual_slot_assignments {
+            if other_slot == slot {
+                continue;
+            }
+            if list.iter().any(|n| dedup.contains(n)) {
+                let prev = list.clone();
+                list.retain(|n| !dedup.contains(n));
+                affected.push((other_slot, prev, list.clone()));
+            }
         }
         self.manual_slot_assignments
             .retain(|_, list| !list.is_empty());
         if dedup.is_empty() {
             self.manual_slot_assignments.remove(&slot);
         } else {
-            self.manual_slot_assignments.insert(slot, dedup);
+            self.manual_slot_assignments.insert(slot, dedup.clone());
+        }
+        for (other_slot, prev, next) in affected {
+            self.record_delta(crate::DomDelta::SlotAssigned {
+                slot: other_slot,
+                old_nodes: prev,
+                new_nodes: next,
+            });
+        }
+        if old_nodes != dedup {
+            self.record_delta(crate::DomDelta::SlotAssigned {
+                slot,
+                old_nodes,
+                new_nodes: dedup,
+            });
         }
         Ok(())
     }

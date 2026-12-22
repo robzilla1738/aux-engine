@@ -785,6 +785,31 @@ impl WindowProxy {
         self.realm.dom_mutation_epoch()
     }
 
+    /// Drains all typed primary-document [`ae_dom::DomDelta`] entries recorded
+    /// since the previous drain for incremental style, layout, and accessibility consumers.
+    #[must_use]
+    pub fn take_dom_deltas(&self) -> Vec<ae_dom::DomDelta> {
+        let Some(shared) = &self.shared_dom else {
+            return Vec::new();
+        };
+        shared
+            .try_borrow_mut()
+            .map(|mut s| s.take_deltas())
+            .unwrap_or_default()
+    }
+
+    /// Number of typed primary-document [`ae_dom::DomDelta`] entries awaiting draining.
+    #[must_use]
+    pub fn pending_dom_deltas(&self) -> usize {
+        let Some(shared) = &self.shared_dom else {
+            return 0;
+        };
+        shared.try_borrow_mut().map_or(0, |mut s| {
+            s.sync_deltas();
+            s.pending_deltas_len()
+        })
+    }
+
     /// Earliest host timestamp (in milliseconds) at which this window next
     /// needs a wakeup for pending rendering work (queued `requestAnimationFrame`,
     /// active CSS transitions, dirty styles, or exact CSS `@keyframes` lifecycle

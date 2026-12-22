@@ -230,7 +230,7 @@ impl DomHost for RuntimeDomHost {
             document.append_child(parent_slot, child_slot).map(|_| ())
         })?;
         if affects_connected {
-            self.bump_primary_layout_epoch();
+            self.sync_primary_deltas();
             if style_changed {
                 self.style.mark_dirty();
             }
@@ -302,7 +302,7 @@ impl DomHost for RuntimeDomHost {
             None => document.append_child(parent_slot, node_slot),
         })?;
         if affects_connected {
-            self.bump_primary_layout_epoch();
+            self.sync_primary_deltas();
             if style_changed {
                 self.style.mark_dirty();
             }
@@ -352,7 +352,7 @@ impl DomHost for RuntimeDomHost {
             document.replace_child(parent_slot, node_slot, child_slot)
         })?;
         if affects_connected {
-            self.bump_primary_layout_epoch();
+            self.sync_primary_deltas();
             if style_changed {
                 self.style.mark_dirty();
             }
@@ -649,7 +649,7 @@ impl DomHost for RuntimeDomHost {
             Ok((!same && connected, index == 0 && !same && connected))
         })?;
         if layout_changed {
-            self.bump_primary_layout_epoch();
+            self.sync_primary_deltas();
             self.style.mark_dirty();
         }
         self.note_mutated_stylesheet_link_attr(index, slot, name, value_changed)?;
@@ -671,7 +671,7 @@ impl DomHost for RuntimeDomHost {
             Ok((!same && is_conn, index == 0 && is_conn))
         })?;
         if connected {
-            self.bump_primary_layout_epoch();
+            self.sync_primary_deltas();
             self.style.mark_dirty();
         }
         if namespace.is_none() {
@@ -833,7 +833,7 @@ impl DomHost for RuntimeDomHost {
             Ok((existed && is_conn, index == 0 && is_conn))
         })?;
         if connected {
-            self.bump_primary_layout_epoch();
+            self.sync_primary_deltas();
             self.style.mark_dirty();
         }
         if namespace.is_none() {
@@ -856,7 +856,7 @@ impl DomHost for RuntimeDomHost {
             Ok((existed && is_conn, index == 0 && existed && is_conn))
         })?;
         if changed {
-            self.bump_primary_layout_epoch();
+            self.sync_primary_deltas();
             self.style.mark_dirty();
         }
         self.note_mutated_stylesheet_link_attr(index, slot, name, existed_connected)?;
@@ -1002,7 +1002,7 @@ impl DomHost for RuntimeDomHost {
             .unwrap_or((index == 0, index == 0));
         self.with_at_no_layout(index, |document| document.set_text_content(slot, text))?;
         if connected {
-            self.bump_primary_layout_epoch();
+            self.sync_primary_deltas();
             if style_changed {
                 self.style.mark_dirty();
             }
@@ -1047,7 +1047,7 @@ impl DomHost for RuntimeDomHost {
         self.with_at_no_layout(index, |document| {
             document.replace_all(parent_slot, node_slot)
         })?;
-        self.bump_primary_layout_epoch();
+        self.sync_primary_deltas();
         self.style.mark_dirty();
         self.clear_sheet_override(index, parent_slot);
         self.note_inserted_scripts(index, &scripts)?;
@@ -1081,7 +1081,7 @@ impl DomHost for RuntimeDomHost {
             document.remove_child(parent_slot, child_slot).map(|_| ())
         })?;
         if connected {
-            self.bump_primary_layout_epoch();
+            self.sync_primary_deltas();
             if style_changed {
                 self.style.mark_dirty();
             }
@@ -2458,23 +2458,24 @@ impl DomHost for RuntimeDomHost {
     ) -> Result<Option<Option<String>>, DomHostError> {
         let (index, slot) = unpack(document);
         if index == 0 {
+            self.sync_primary_deltas();
             let epoch = {
                 let shared = self
                     .shared
                     .try_borrow()
                     .map_err(|_| DomHostError::Host("document table is busy".to_owned()))?;
                 if let Some((cached_epoch, ref raw)) = shared.cached_base_href
-                    && cached_epoch == shared.doc_epoch
+                    && cached_epoch == shared.delta_seq
                 {
                     return Ok(Some(raw.clone()));
                 }
-                shared.doc_epoch
+                shared.delta_seq
             };
             let found = self.read_host_at(0, |doc| {
                 first_html_base_href(doc, slot).map_err(dom_host_error)
             })?;
             if let Ok(mut shared) = self.shared.try_borrow_mut()
-                && shared.doc_epoch == epoch
+                && shared.delta_seq == epoch
             {
                 shared.cached_base_href = Some((epoch, found.clone()));
             }

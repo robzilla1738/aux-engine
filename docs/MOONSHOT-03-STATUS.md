@@ -1,5 +1,7 @@
 # Moonshot 03 — running status
 
+> **Superseded for order and status.** This file is history; see [roadmap/README.md](roadmap/README.md) for current program state.
+
 > **Finished record.** This covers work through December 20, 2026. "Current" below
 > means at the time of writing. For current results, read [STATUS.md](STATUS.md).
 
@@ -272,7 +274,7 @@ this machine — so VoiceOver is API-level only, stated as such.
 
 | M1 exit line | State |
 | --- | --- |
-| Page runs in the assigned child on both hosts | **yes** — the reference host reports `source=child` on every pane and the Rune panes are fed by `frame_request`; the child rasterizes at device scale and carries ~70 % of tree CPU |
+| Page runs in the assigned child on both hosts | **no (correction)** — historical entry overstated Rune status; the Rune app contains no renderer process, and the reference host still retains a host copy of each page. See [roadmap/README.md](roadmap/README.md) and [STATUS.md](STATUS.md). |
 | Two sites with independently verifiable child PIDs | **yes** on the reference host (`pixels_tab=0/1 … renderer_pid=` distinct); Rune panes are separate views in one host |
 | One blocked or failed page leaves the other page and chrome responsive | **partially** — the page keeps presenting while chrome is blocked, but the chrome echo is 72.6 ms and UI p95 is 86 ms, so the ≤50 ms line fails |
 | Navigation, keyboard, focus, recovery, visible motion | **yes**, 8/8 steps with a verdict each |

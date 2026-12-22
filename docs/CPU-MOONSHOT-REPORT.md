@@ -1,5 +1,7 @@
 # Aux Engine — CPU Moonshot Qualification & Handoff Report (Node D)
 
+> **Superseded for order and status.** This file is history; see [roadmap/README.md](roadmap/README.md) for current program state.
+
 > Reproducible handoff report for the **Aux Engine macOS Preview CPU Moonshot** (`Nodes B -> P + T -> S + R + C -> Q -> D`).
 >
 > Policy: Every number below is taken directly from immutable evidence files in `evidence/perf/preview-cpu/` and `evidence/compat-lab/` or from `cargo xtask verify` logs on `main`. Open or unmeasured gates are stated explicitly.

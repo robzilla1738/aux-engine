@@ -21,6 +21,8 @@ def roadmap(*, extra=(), omit=(), accepted=("N00",)):
     for node in nodes:
         state = "accepted" if node in accepted else "verified"
         lines.extend([f"### {node} — task", f"- **State**: `{state}` (checkpoint)"])
+        if state == "verified":
+            lines.append("- **Live caller**: `crates/ae-embed/src/lib.rs`")
         for kind, edges in [("Implementation", hard), ("Acceptance", evidence)]:
             names = ", ".join(f"`{a}`" for a, b in edges if b == node)
             if kind == "Implementation" or names:
@@ -87,6 +89,33 @@ class RoadmapTests(unittest.TestCase):
     def test_graduation_requires_every_prior_acceptance(self):
         with self.assertRaisesRegex(ValueError, "N21 accepted before"):
             check(roadmap(accepted=["N00", "N21"]))
+
+    def test_verified_requires_non_test_live_caller(self):
+        self.mutation("- **Live caller**: `crates/ae-embed/src/lib.rs`\n", "", "requires a Live caller field")
+        self.mutation(
+            "- **Live caller**: `crates/ae-embed/src/lib.rs`",
+            "- **Live caller**: none — library, not integrated",
+            "no Live caller path",
+        )
+        for test_path in (
+            "crates/ae-layout/tests/geometry.rs",
+            "crates/ae-testing/src/perf.rs",
+            "crates/ae-js-vm/src/exec/media_extra_tests.rs",
+        ):
+            with self.subTest(test_path=test_path):
+                self.mutation(
+                    "- **Live caller**: `crates/ae-embed/src/lib.rs`",
+                    f"- **Live caller**: `{test_path}`",
+                    "only test caller",
+                )
+
+    def test_active_node_may_be_library_not_integrated(self):
+        source = roadmap().replace(
+            "### N01 — task\n- **State**: `verified` (checkpoint)\n- **Live caller**: `crates/ae-embed/src/lib.rs`",
+            "### N01 — task\n- **State**: `active` (library, not integrated)\n- **Live caller**: none — library, not integrated",
+            1,
+        )
+        check(source)
 
 
 if __name__ == "__main__":

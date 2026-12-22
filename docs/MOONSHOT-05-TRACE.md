@@ -1,5 +1,7 @@
 # Moonshot 05 Lane S — phase tracing and 300-page replay corpus
 
+> **Superseded for order and status.** This file is history; see [roadmap/README.md](roadmap/README.md) for current program state.
+
 Baseline `main` SHA: `78981346836b756743e69e26166f53d8d229457d`.
 Branch: `m05/trace`.
 

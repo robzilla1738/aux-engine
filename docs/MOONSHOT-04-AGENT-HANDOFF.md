@@ -1,5 +1,7 @@
 # Agent instructions • Start here
 
+> **Superseded for order and status.** This file is history; see [roadmap/README.md](roadmap/README.md) for current program state.
+
 Execute **Moonshot 04: Aux Engine to Chrome replacement** on Apple Silicon macOS
 as priority 1, with Linux x86-64 and arm64 as required CI gates. Make Aux a
 browser a person uses instead of Chrome, then beat Chrome on conformance, speed,

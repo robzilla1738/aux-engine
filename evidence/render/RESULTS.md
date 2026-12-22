@@ -1,8 +1,9 @@
 # Lane E2 — render slice, measured
 
-Section 2 records the historical CSS Color result of 174/267. See the
-[current measurements](../../docs/STATUS.md#measured-rendering) and the
-[per-case report](../reftests/css-color.json) for the later 267/267 run.
+> **Historical report.** All sections of this file record the historical
+> `dba91a590` measurement (including section 2's CSS Color result of 174/267).
+> See [STATUS.md](../../docs/STATUS.md#measured-rendering) and
+> [css-color.json](../reftests/css-color.json) for later runs.
 
 
 

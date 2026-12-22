@@ -1,5 +1,7 @@
 # Moonshot 05 — Speed and Truth: final status and dashboard
 
+> **Superseded for order and status.** This file is history; see [roadmap/README.md](roadmap/README.md) for current program state.
+
 Baseline `main` SHA: `78981346836b756743e69e26166f53d8d229457d`
 (2026-12-21). Measurement source SHA for the final performance results below:
 `e25d6b224b0363ab71c10b2d42e364a7dba1ab90`. Final code SHA after the

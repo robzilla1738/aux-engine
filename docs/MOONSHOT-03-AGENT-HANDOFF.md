@@ -1,5 +1,7 @@
 # Agent instructions • Start here
 
+> **Superseded for order and status.** This file is history; see [roadmap/README.md](roadmap/README.md) for current program state.
+
 Execute the Moonshot 03 roadmap below for Aux Engine on Apple Silicon Mac. Implement the work. Use Rune for the browser application and controls, with Aux Engine owning every web page. Preserve the existing Preview as an independent reference host. No distribution, DMGs, releases, Linux work or visual shortcuts.
 
 Start by reading the repo instructions, SPEC.md and current evidence. Reconcile the latest integrated main and active work. Record the exact baseline first. Preserve local changes and existing profiles. Reuse working code and prove which components are on the real execution path.

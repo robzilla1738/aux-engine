@@ -2,9 +2,10 @@
 
 Start with the [setup and render check](README.md#run-locally). The
 [status page](docs/STATUS.md) describes implemented features and known gaps.
-Use the [work queue](docs/ROADMAP-EXECUTION-GRAPH.md#current-work-queue)
+Use the [program state registry](docs/roadmap/README.md) (`docs/roadmap/packets.json`)
 to find an area to work on and the [specification](SPEC.md) to check the
-architectural constraints.
+architectural constraints. The older [N00–N21 execution graph](docs/ROADMAP-EXECUTION-GRAPH.md)
+remains the requirement index.
 
 ## Reproduce the problem
 

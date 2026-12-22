@@ -9,9 +9,9 @@ Aux Engine (`ae-*`) is an experimental, standalone, clean-room web engine writte
 [STATUS.md](docs/STATUS.md) is the current scoreboard. It is generated from receipts under [`evidence/`](evidence/), names the commit each result was measured at when the receipt records one, and counts every test that did not run as a failure or an open gap. The latest receipts, with a full verification at `e8069b1a9` on December 22, 2026, show:
 
 - **Memory safety**: 44 of the 54 `ae-*` crates and `xtask` enforce `#![forbid(unsafe_code)]`. The other 10 crates hold 215 counted `unsafe` lines, exactly their ledger budgets, with 0 violations ([ledger](security/unsafe-ledger.toml), [floor](docs/security/UNSAFE-FLOOR.md)).
-- **Verification**: `cargo xtask verify` passed 5,079 tests with 0 failures and 13 ignored on Linux x86-64. CI runs it on macOS arm64, Linux x86-64 and Linux arm64, and runs Miri strict provenance on the portable crates.
-- **JavaScript**: the interpreter passes 52,336 of 52,336 runnable Test262 cases. The tier 2 compiler passes 42,481 of 52,218. Tiers 1 and 3 have no full run.
-- **Rendering**: all pairs pass in the CSS display, nesting, shadow and shapes reftest suites, and 320 of 321 in CSS color with 1 skipped. The full WPT corpus is not run yet, with 5 of 134,275 items recorded as passing.
+- **Verification**: `cargo xtask verify` passed 5,079 tests with 0 failures and 13 ignored on Linux x86-64 in the dated `e8069b1a9` receipt (see [STATUS.md](docs/STATUS.md) for current counts). CI runs it on macOS arm64, Linux x86-64 and Linux arm64, and runs Miri strict provenance on the portable crates.
+- **JavaScript**: the interpreter passes 52,336 of 52,336 runnable Test262 cases in a merged collection of runs (not a single full-corpus run). The tier 2 compiler passes 42,481 of 52,218. Tiers 1 and 3 have no full run.
+- **Rendering**: all pairs pass in the CSS display, nesting, shadow and shapes reftest suites, and 320 of 321 in CSS color with 1 skipped. The full WPT corpus is not run yet, with 5 of 134,275 items recorded as passing; skipped or unrun items never count as passes.
 - **Real sites**: in the 100-site lab, 72 desktop renders are meaningful, 63 are recognizable, 10 time out and none crash.
 - **Speed**: cold live renders of three real pages took 4.7 to 10.2 times as long as Chrome. On the 300-page local replay, first paint is 1.149 times Chrome's, while load time, CPU and memory are lower.
 
@@ -103,9 +103,9 @@ full conformance runs.
 
 | Area | Start here |
 | --- | --- |
-| Current status | [Generated scoreboard](docs/STATUS.md), [Moonshot 05 report and work queue](docs/MOONSHOT-05-STATUS.md), [scoreboard tool](tools/scoreboard/README.md) |
+| Current status | [Generated scoreboard](docs/STATUS.md), [program state and packet order](docs/roadmap/README.md), [scoreboard tool](tools/scoreboard/README.md) |
 | December 2026 preview (dated) | [Preview release notes](docs/RELEASE-NOTES-PREVIEW.md), [Preview status](docs/RESEARCH-PREVIEW-STATUS.md), [Compatibility matrix](docs/COMPATIBILITY-MATRIX.md) |
-| Architecture and milestones | [Specification](SPEC.md), [execution graph](docs/ROADMAP-EXECUTION-GRAPH.md), [working rules](AGENTS.md), [Evidence bundle](docs/EVIDENCE-BUNDLE.md) |
+| Architecture and milestones | [Specification](SPEC.md), [execution graph requirement index](docs/ROADMAP-EXECUTION-GRAPH.md), [working rules](AGENTS.md), [Evidence bundle](docs/EVIDENCE-BUNDLE.md) |
 | Engine crates | [Workspace members](Cargo.toml), [crate sources](crates/), [render contract](docs/lane-contracts/render.md) |
 | Shells, packaging & compat lab | [Headless CLI](crates/ae-shell-headless/src/main.rs), [reference shell](crates/ae-shell/src/main.rs), [macOS packaging](packaging/macos/README.md), [Compat Lab](tools/compat/README.md), [Rust SDK](crates/ae-embed/), [bindings](bindings/) |
 | Speed | [Phase trace](docs/MOONSHOT-05-TRACE.md), [page load lab](tools/perf/page_load_lab.py), [performance lab](docs/perf-lab.md), [tuning runbook](docs/perf-tuning.md) |

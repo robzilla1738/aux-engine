@@ -55,13 +55,13 @@ Every target is measured against the best shipping engine on identical hardware 
 
 | Area | Requirement | Measured by |
 | --- | --- | --- |
-| WPT overall | Pass rate strictly above the best shipping engine on the same revision, with **98.5%** as the floor across all standard directories (audited `wpt-exclusions.toml` strictly limited to non-standard vendor ad-tech or deprecated specs such as Topics, Protected Audience, and WebSQL) | `wpt.fyi`-format runs on every merge to `main` |
+| WPT overall | Pass rate strictly above the best shipping engine on the same revision, with **98.5%** as the floor across all standard directories (audited `wpt-exclusions.toml` strictly limited to non-standard vendor ad-tech or deprecated specs such as Topics, Protected Audience, and WebSQL). Denominator: one WPT revision, one manifest, one machine class; union of subtests reported by the compared engines; always report absolute Aux count, Chrome count, skipped, unrun, and manual. Note (open owner decision O12): 98.5% is above Chrome 160's 95.2% in §2; strictly above the best engine in every directory is the first line to cross. | `wpt.fyi`-format runs on every merge to `main` |
 | WPT per directory | At or above the best shipping engine in every included top-level directory, including `css-break`, `css-text`, `css-grid`, `css-anchor-position`, `editing`, `IndexedDB`, `webrtc`, `webgpu`, and `wasm` | Per-directory CI dashboard; any regression blocks merge |
 | Interop & Baseline | **100%** of current and prior Interop focus areas; **100%** of Baseline Widely Available and Newly Available features | Interop + `web-features` CI scoring |
 | Test262 | **>= 99.8%** of non-staging tests across the interpreter and every JIT tier forced on; **100%** of Stage 4 features and **100%** of ECMA-262 Annex B web-compat tests | Merge-gated Test262 matrix across all 4 JS tiers |
 | Spec parser suites | **100%** of `html5lib-tests`, WHATWG URL, WHATWG Encoding, MIME sniffing, Quirks Mode, and WebAssembly spec tests | Required CI job on every PR |
-| Speedometer 3.x | Strictly above the fastest shipping engine on the same machine | Pinned hardware perf lab, per merge |
-| JetStream 3 | Strictly above the fastest shipping engine on the same machine | Pinned hardware perf lab, per merge |
+| Speedometer 3.x | Strictly above the fastest shipping engine on the same machine (moving target; e.g. Chrome reported 61 on M5 in June 2026 — always measure pinned Chrome on the same machine and day) | Pinned hardware perf lab, per merge |
+| JetStream 3 | Strictly above the fastest shipping engine on the same machine (moving target; e.g. Chrome reported 469 on M5 in June 2026 — always measure pinned Chrome on the same machine and day) | Pinned hardware perf lab, per merge |
 | MotionMark 1.3 | Strictly above the fastest shipping engine on the same machine | Pinned hardware perf lab, per merge |
 | WebGPU & Wasm bench | At or above the fastest shipping engine on WebGPU compute/render and Wasm GC/SIMD suites | Pinned perf lab, nightly |
 | Frame pacing | Zero dropped frames for compositor-driven scroll, pinch-zoom, and animations at full native display refresh rate (including 120–240 Hz VRR/ProMotion) | Frame-timing traces on scroll and interaction corpus |
@@ -99,7 +99,7 @@ Chrome leads overall today, especially in fragmentation (`/css/css-break/`: Chro
 3. **Dual-Region Unified Heap**: DOM, JS, and Wasm GC share one garbage-collected heap (zero JS↔DOM wrapper indirection, zero cross-heap leaks, direct DOMJIT field inlining), while DOM tree topology, attributes, style, and layout live in pinned dense Struct-of-Arrays (SoA) side-tables indexed by `NodeSlot(u32)` for cache-line-dense parallel traversal with zero GC stop-the-world coupling.
 4. **No 4 GB heap ceiling**: 64-bit NaN-boxed register/stack `JsValue` (unboxed `f64` + inline `i32`) paired with shift-by-3 compressed 32-bit in-heap object pointers inside a **32 GB virtual heap cage** — matching V8's heap density while raising the per-isolate ceiling 8x and eliminating float boxing.
 5. **Unified JS + Wasm optimizing compiler backend**: JS Tier 3 and Wasm Tier 2 share one low-level e-graph + SMT-verified ISLE + SSA register-allocation backend (`ae-codegen`), unlocking **zero-cost JS↔Wasm and Wasm↔DOM cross-inlining** and cutting compiler maintenance and verification surface in half.
-6. **Clean-room hybrid tiered GPU rendering + exact CPU reference**: From-scratch instanced fast-path GPU batches (WebRender-class) for standard UI/CSS primitives + from-scratch sparse-strip/compute analytic path rasterizer for arbitrary paths/SVG/Canvas2D + direct bare-metal GPU HAL (`Metal 3/4` on macOS, `Vulkan 1.3` on Linux) and own WGSL/GLSL shader compiler (`ae-shader`), paired with an exact deterministic CPU rasterizer for tests, fallback, and deterministic replay.
+6. **Clean-room hybrid tiered GPU rendering + exact CPU reference**: From-scratch instanced fast-path GPU batches (WebRender-class) for standard UI/CSS primitives + from-scratch sparse-strip/compute analytic path rasterizer for arbitrary paths/SVG/Canvas2D + direct bare-metal GPU HAL (`Metal 3/4` on macOS, `Vulkan 1.3` baseline / `1.4` fast path on Linux) and own WGSL/GLSL shader compiler (`ae-shader`), paired with an exact deterministic CPU rasterizer for tests, fallback, and deterministic replay.
 7. **Parallel by default across every core**: Work-stealing parallel style, layout, text shaping, paint recording, rasterization, image/media decoding, GC marking/sweeping, and off-thread JS/Wasm parsing and compilation.
 8. **Main thread stays lean**: Scrolling, pinch-zoom, video playback, and transform/opacity/filter/scroll-driven animations run off the main thread and never wait on script.
 9. **Strict site isolation with lightweight partitions**: Every site/origin is process-isolated with unforgeable capabilities, pre-warmed spare renderer pools (< 5 ms launch), shared CoW read-only snapshots, and lightweight kernel-managed storage/cookie partitions decoupled from windows.
@@ -225,12 +225,12 @@ flowchart TD
 
 ## 6. Networking, Security Policies, and Speculative Loading
 
-- **Protocols**: HTTP/1.1, clean-room HTTP/2 (`ae-h2`, including RFC 8441 Extended CONNECT WebSockets), and clean-room HTTP/3 (`ae-h3`) over QUIC (`quinn`) with full RFC 9218 Extensible Priorities, 0-RTT for idempotent requests, connection migration, ECN, GSO/GRO batching, connection coalescing, Happy Eyeballs v3, `103 Early Hints`, `Expect: 100-continue`, `Alt-Svc`, HTTPS/SVCB DNS records.
-- **TLS & Trust**: `rustls` on `aws-lc-rs` with `X25519MLKEM768` hybrid post-quantum key exchange preferred by default, Encrypted Client Hello (ECH), OS & enterprise root CAs via `rustls-platform-verifier`, mTLS client certificates via embedder/OS Keychain delegate, Certificate Transparency enforcement, and CRLite revocation.
+- **Protocols**: HTTP/1.1, clean-room HTTP/2 (`ae-h2`, including RFC 8441 Extended CONNECT WebSockets), and clean-room HTTP/3 (`ae-h3`) over QUIC (`quinn`) with full RFC 9218 Extensible Priorities, 0-RTT for idempotent requests, connection migration, ECN, GSO/GRO batching, connection coalescing, Happy Eyeballs v3, `103 Early Hints`, `Expect: 100-continue`, `Alt-Svc`, HTTPS/SVCB DNS records. Multipath QUIC (RFC 10069) is watch-only and not funded.
+- **TLS & Trust**: `rustls` on `aws-lc-rs` with `X25519MLKEM768` hybrid post-quantum key exchange preferred by default, Encrypted Client Hello (ECH, RFC 9849), OS & enterprise root CAs via `rustls-platform-verifier`, mTLS client certificates via embedder/OS Keychain delegate, Certificate Transparency enforcement, and CRLite revocation.
 - **DNS**: DoH, DoT, and DoQ via `hickory-dns`, with clean fallback to OS resolver, mDNS (`.local`), and enterprise split-horizon DNS.
 - **Proxies & Auth**: System proxy auto-detection, sandboxed PAC script execution in an ephemeral utility process, HTTP CONNECT, SOCKS5, HTTP authentication delegates (Basic, Digest, Negotiate/Kerberos), and captive-portal detection.
 - **Full Fetch & Web Security Specs**: CORS, ORB/CORB (enforced in `ae-net`), CSP Level 3, Trusted Types, Sanitizer API (`setHTML`), Subresource Integrity (SRI), Integrity-Policy, COOP, COEP, CORP, `Document-Isolation-Policy`, Mixed Content upgrading, HSTS preload, Fetch Metadata (`Sec-Fetch-*`), Client Hints (`Sec-CH-UA-*`), Private Network Access, `Clear-Site-Data`, streaming Fetch uploads, and byte-range requests/caching.
-- **HTTP Cache & Compression**: RFC 9111 cache keyed by `(StoragePartitionId, TopLevelSite, FrameSite)`, `stale-while-revalidate`, byte-range video caching, **Compression Dictionary Transport** (shared-dictionary Brotli/Zstd), plus streaming Brotli, Zstandard, Gzip, and Deflate directly into parsers.
+- **HTTP Cache & Compression**: RFC 9111 cache keyed by `(StoragePartitionId, TopLevelSite, FrameSite)`, `stale-while-revalidate`, byte-range video caching, **Compression Dictionary Transport** (RFC 9842, shared-dictionary Brotli/Zstd), plus streaming Brotli, Zstandard, Gzip, and Deflate directly into parsers.
 - **Cookies & Partitioning**: RFC 6265bis, `SameSite` defaults, CHIPS partitioned cookies, full **Storage Access API** (`document.requestStorageAccess` / `requestStorageAccessFor`) so enterprise SSO/OAuth and embedded widgets work seamlessly, bounce-tracking mitigation, and embedder-configurable per-partition/per-site third-party cookie policy (partitioned by default, overridable without friction).
 - **Storage & Network Partitioning**: Every socket pool, DNS cache, HTTP cache, cookie jar, service worker, BroadcastChannel, and storage API is keyed by `(StoragePartitionId, TopLevelSite, Origin)`.
 - **User-Agent, Client Hints, & Optional URL Reputation**: Sends a Chromium-compatible `User-Agent` by default for zero real-world site breakage while identifying as `"AuxEngine"` in `Sec-CH-UA` Client Hints (with global and per-site override APIs). Provides an optional embedder `UrlReputationDelegate` and built-in OHTTP hash-prefix client for privacy-preserving Safe Browsing lookups, off by default in core and never hard-blocking user overrides.
@@ -254,7 +254,7 @@ flowchart TD
   - CSS Syntax Level 3 streaming tokenizer, generated typed property/value parsers, and compiled Selectors Level 4 matcher (`:has`, `:is`, `:where`, `:nth-child(of S)`, `@scope`, CSS Nesting).
   - Parsed stylesheets are immutable, content-addressed, and shared across documents and same-site processes, alongside a precompiled CoW user-agent stylesheet.
 - **URL & Encoding (`ae-url`, `ae-encoding`)**: Formally verified WHATWG URL parser + IDNA via ICU4X; `encoding_rs` with WHATWG sniffing, BOM, and `<meta charset>` prescan.
-- **XML, XHTML, & Pure-Rust XSLT (`ae-xml`, `ae-xslt`)**: Streaming namespace-aware XML 1.0 + XHTML parser and a **pure-safe-Rust XSLT 1.0 / XPath 1.0 engine** (`#![forbid(unsafe_code)]`, zero `libxslt` exposure, full spec compliance with zero nerf).
+- **XML, XHTML, & Pure-Rust XSLT (`ae-xml`, `ae-xslt`)**: Streaming namespace-aware XML 1.0 + XHTML parser and a **pure-safe-Rust XSLT 1.0 / XPath 1.0 engine** (`#![forbid(unsafe_code)]`, zero `libxslt` exposure, full spec compliance with zero nerf). *(Pending owner decision: proposal to freeze XSLT 1.0 as-is with no new work; this requirement remains unchanged until approved.)*
 - **JSON, JS Modules, & Import Maps**: SIMD JSON parser, off-thread JS/CSS/JSON module parsing, import maps, and content-hashed bytecode cache.
 
 ---
@@ -320,6 +320,8 @@ flowchart TD
 
 ## 10. Style Engine (`ae-style`)
 
+> **Implementation note:** Parallel restyle is **not yet implemented** on `main` (style sharing cache, rule tree, and Bloom filter are present; see [docs/STATUS.md](docs/STATUS.md)).
+
 - **Parallel Restyle**: Work-stealing parallel traversal over dense SoA `NodeSlot` arrays (Stylo architecture), with a style-sharing cache, matched-properties cache, rule tree, ancestor Bloom filters, and computed-value sharing.
 - **Compiled Selectors**: Selectors Level 4 compiled into compact matching bytecode bucketed by rightmost id, class, tag, attribute, and pseudo-class, with SIMD fast-paths for common chains.
 - **Dependency-Precise Invalidation**:
@@ -338,6 +340,8 @@ flowchart TD
 ---
 
 ## 11. Layout Engine (`ae-layout`)
+
+> **Implementation note:** Parallel layout is **not yet implemented** on `main` (see [docs/STATUS.md](docs/STATUS.md)).
 
 Built strictly on the **4-pillar LayoutNG immutable fragment architecture** so modern layout, incremental caching, parallelism, and fragmentation work cleanly together from day one:
 
@@ -373,12 +377,14 @@ Built strictly on the **4-pillar LayoutNG immutable fragment architecture** so m
 
 ## 13. Paint, Hybrid GPU Raster, and Compositing (`ae-paint`, `ae-raster`, `ae-compositor`, `ae-gpu`)
 
+> **Implementation note:** Live GPU raster is **not yet implemented** on `main` (see [docs/STATUS.md](docs/STATUS.md)).
+
 - **PaintNG Display Lists & Property Trees**: Paint emits cached per-box display items plus **Paint Property Trees** (Transform, Clip, Effect, Scroll). Unchanged boxes reuse cached display items; compositor transforms, clips, opacity, and scroll offsets update with zero repaint.
 - **Hybrid Tiered GPU Renderer (`ae-raster`)**:
   - **Tier A — Instanced Fast-Path Batches (WebRender-class)**: Solid quads, rounded borders, analytic SDF box-shadows, linear/radial/conic gradients, textured image/video quads, and cached glyph runs batched into minimal draw calls — eliminating compute setup overhead on typical UI frames and dominating MotionMark Leaves/Multiply/Design.
-  - **Tier B — Clean-Room Sparse-Strips & Compute Analytic Path Renderer**: From-scratch fine-tile sparse-strip and compute rasterizer for arbitrary Bezier paths, SVG, Canvas 2D, and complex fills/strokes/masks — dominating MotionMark Paths/Arcs/Suits over one unified IR with Tier A.
+  - **Tier B — Clean-Room Sparse-Strips & Compute Analytic Path Renderer**: From-scratch fine-tile sparse-strip and compute rasterizer for arbitrary Bezier paths, SVG, Canvas 2D, and complex fills/strokes/masks — dominating MotionMark Paths/Arcs/Suits over one unified IR with Tier A. Benchmark direct strip drawing before building the fine-tile compute stage.
   - **Tier C — Render-Graph Effects & 3D**: Multi-pass `backdrop-filter`, full CSS/SVG filter graphs, `mix-blend-mode`, and 3D `preserve-3d` BSP plane splitting.
-  - **Direct Bare-Metal GPU HAL (`ae-gpu`) & Shader Compiler (`ae-shader`)**: Owned native `Metal 3/4` (macOS Apple Silicon) and `Vulkan 1.3` (Linux) backends with zero external GPU wrapper abstraction tax (plus clean backend trait for future D3D12), paired with an owned WGSL/GLSL → MSL/SPIR-V compiler (`naga` used strictly as a differential verification oracle).
+  - **Direct Bare-Metal GPU HAL (`ae-gpu`) & Shader Compiler (`ae-shader`)**: Owned native `Metal 3/4` (macOS Apple Silicon) and `Vulkan 1.3` baseline / `1.4` fast path (Linux; descriptor heaps later) backends with zero external GPU wrapper abstraction tax (plus clean backend trait for future D3D12), paired with an owned WGSL/GLSL → MSL/SPIR-V compiler (`naga` used strictly as a differential verification oracle).
   - **Exact Deterministic CPU Rasterizer**: Guaranteed bit-identical pixels across CPUs (fixed-point/non-FMA IEEE-754) for deterministic agent mode, record/replay, canonical reftests, and headless no-GPU execution. Every GPU backend is continuously validated against the CPU golden reference (strictly **<= 1 LSB per channel** tolerance on anti-aliased edges, zero missing/extra geometry).
 - **Tiling & Off-Main-Thread Compositor (`ae-compositor`)**:
   - Viewport-distance and scroll-velocity tile prioritization, predictive pre-rasterization ahead of scroll, zero checkerboarding.
@@ -401,7 +407,7 @@ Built strictly on the **4-pillar LayoutNG immutable fragment architecture** so m
 
 | Tier | Design | Precedent |
 | --- | --- | --- |
-| **Tier 0: Bytecode Interpreter** | Register-based bytecode; threaded dispatch generated from portable macro-assembler DSL (`ae-jit-masm`) into hand-tuned arm64 and x86-64 assembly; polymorphic inline caches and type feedback active from invocation #1; tuned for No-JIT mode | V8 Ignition, JSC LLInt/offlineasm, SpiderMonkey Baseline Interpreter |
+| **Tier 0: Bytecode Interpreter** | Register-based bytecode; threaded dispatch generated from the shared operation definition (`ae-opspec`, planned; not a separate `ae-jit-masm` interpreter) into tuned arm64 and x86-64 dispatch; polymorphic inline caches and type feedback active from invocation #1; tuned for No-JIT mode *(current `main` uses a Rust match loop without ICs)* | V8 Ignition, JSC LLInt/offlineasm, SpiderMonkey Baseline Interpreter |
 | **Tier 1: Baseline Template JIT** | Direct single-pass bytecode-to-machine-code template compiler, zero IR, compiles in microseconds, shares exact interpreter frame layout for instant OSR | V8 Sparkplug, SpiderMonkey Baseline, JSC Baseline |
 | **Tier 2: Fast Optimizing SSA JIT** | SSA CFG built from IC feedback snapshots, speculative inlining, unboxing, representation selection, fast linear-scan regalloc, concurrent off-thread compilation | V8 Maglev, SpiderMonkey Warp, JSC DFG |
 | **Tier 3: Peak Optimizing Compiler (`ae-codegen`)** | High-level JS SSA IR (escape analysis, allocation sinking, scalar replacement, LICM, store-to-load forwarding, SMT-verified bounds-check elimination, **WebIDL DOMJIT inlining**, **JS↔Wasm cross-boundary inlining**) lowered into the **shared e-graph + SMT-verified ISLE + SSA/graph-coloring regalloc backend** tuned for arm64 wide decode & x86-64 AVX2/AVX-512 | V8 Turboshaft, JSC FTL/B3, Cranelift aegraphs unified |
@@ -416,7 +422,7 @@ Built strictly on the **4-pillar LayoutNG immutable fragment architecture** so m
 - **Bidirectional OSR & Deopt**: Seamless tier-up (including loop OSR) and deoptimization across all 4 tiers with Lean-modeled exact frame reconstruction.
 - **Instant Startup**: Lazy preparse + off-thread streaming parser for scripts/modules + content-hashed bytecode/baseline cache + CoW `mmap` startup heap snapshot for initial Realm and builtins (< 2 ms Realm startup).
 - **Complete Language & Web-Compat Coverage**:
-  - Full ECMA-262 (all Stage 4 features + Explicit Resource Management, Iterator Helpers, Float16Array, ShadowRealm, Decorators) AND **100% of Annex B web compatibility** (`__proto__`, HTML-like JS comments, sloppy block-function hoisting, `RegExp.$1–$9`, `escape`/`unescape`, `substr`, and `document.all` `IsHTMLDDA` internal slot).
+  - Full ECMA-262 (all Stage 4 features + Explicit Resource Management, Iterator Helpers, Float16Array, ShadowRealm, Decorators) AND **100% of Annex B web compatibility** (`__proto__`, HTML-like JS comments, sloppy block-function hoisting, `RegExp.$1–$9`, `escape`/`unescape`, `substr`, and `document.all` `IsHTMLDDA` internal slot). *(Pending owner decision: Decorators and ShadowRealm are Stage 2.7 in TC39 tables, not Stage 4; proposal is to keep the code hidden from pages by default and exclude them from parity counts until approved.)*
   - Full ECMA-402 (`Intl` via `ICU4X`) and `Temporal` (via `temporal_rs`).
   - **Dual-Engine Regex (`ae-regex`)**: JIT-compiled backtracking engine (irregexp-class) paired with a formally proven equivalent **linear-time NFA/DFA automaton** automatically selected for eligible patterns to eliminate catastrophic backtracking (ReDoS).
 
@@ -451,7 +457,7 @@ Built strictly on the **4-pillar LayoutNG immutable fragment architecture** so m
 - **Graphics & On-Device ML (`ae-gpu`, `ae-webnn`)**:
   - **Canvas 2D & `OffscreenCanvas`**: Accelerated on `ae-raster` (GPU + deterministic CPU path), full HDR/P3 support.
   - **WebGL 1 & 2**: Translated directly onto `ae-gpu`'s Metal/Vulkan HAL with GLSL shaders validated and lowered via `ae-shader` inside the sandboxed GPU process.
-  - **WebGPU**: Full W3C WebGPU spec implemented directly in `ae-gpu` + `ae-shader` over bare-metal Metal 3/4 and Vulkan 1.3, including `shader-f16`, subgroups, and zero-copy external video texture import (`IOSurface` / `DMABUF`).
+  - **WebGPU**: Full W3C WebGPU spec implemented directly in `ae-gpu` + `ae-shader` over bare-metal Metal 3/4 and Vulkan 1.3 baseline / 1.4 fast path, including `shader-f16`, subgroups, and zero-copy external video texture import (`IOSurface` / `DMABUF`).
   - **WebNN (`ae-webnn`)**: Full W3C Web Neural Network API backed by CoreML / BNNS / Metal Performance Shaders on Apple Silicon, DirectML on Windows, and Vulkan/ONNX on Linux.
 - **Built-in Safe PDF Viewer & Vector Print Engine (`ae-pdf`)**:
   - Pure-Rust sandboxed PDF parser and renderer (Vest-verified container parsing, `ae-raster` rendering) with text selection, form filling, annotations, accessibility tree, and direct semantic extraction for agents.
@@ -663,7 +669,7 @@ Agent capabilities are first-class engine primitives rather than bolted-on JavaS
 | URL | Own | `rust-url`, `Ada` as oracles | Hot path + Verus formal verification target |
 | XML & XSLT 1.0 | Own | `roxmltree`, `libxslt` as oracles | 100% safe Rust, eliminates `libxslt` CVE class without nerfing XSLT |
 | Hybrid GPU vector renderer | Own (clean-room) | Vello sparse-strips & WebRender as oracles | From-scratch unified IR: instanced UI batches + sparse-strip/compute paths + deterministic CPU |
-| GPU HAL & shader compiler | Own (clean-room) | `wgpu` & `naga` as differential oracles | Bare-metal Metal 3/4 & Vulkan 1.3 + own WGSL/GLSL → MSL/SPIR-V lowering (`ae-shader`), zero wrapper tax |
+| GPU HAL & shader compiler | Own (clean-room) | `wgpu` & `naga` as differential oracles | Bare-metal Metal 3/4 & Vulkan 1.3 baseline / 1.4 fast path + own WGSL/GLSL → MSL/SPIR-V lowering (`ae-shader`), zero wrapper tax |
 | Color management | Reuse | `moxcms` | Pure-Rust SIMD ICC + wide-gamut/HDR color pipelines |
 | Compositor | Own | WebRender, Blink cc, Firefox APZ | Off-main-thread scroll/animation, delegated OS layers, alpha surfaces |
 | Unified GC & Heap Sandbox | Own | Immix/LXR, `gc-arena`, Nova, V8 Sandbox | Dual-region 32 GB cage, compile-time rooting, unified JS/DOM/Wasm GC |
@@ -678,7 +684,7 @@ Agent capabilities are first-class engine primitives rather than bolted-on JavaS
 | Fetch, cache, cookies, CORS, ORB | Own | Fetch, RFC 9111, RFC 6265bis | Core browser security & storage partitioning semantics |
 | DNS | Reuse | `hickory-dns` | DoH, DoT, DoQ, HTTPS/SVCB records |
 | Storage engine | Own (pure Rust MVCC) | SQLite & `redb` as oracles | Zero C surface, native Structured Clone layout, CoW overlays for forking |
-| Image decoders | Reuse/own (100% pure Rust) | `image-png`, `zune-jpeg`, `image-webp`, `rav1d`, `jxl-oxide` | Vest-verified containers + PNG/JPEG/HDR Gain Maps/WebP/AVIF/JXL/GIF/ICO/BMP |
+| Image decoders | Reuse/own (100% pure Rust) | `image-png`, `zune-jpeg`, `image-webp`, `rav1d`, JPEG XL (evaluate `jxl-rs` before `jxl-oxide`) | Vest-verified containers + PNG/JPEG/HDR Gain Maps/WebP/AVIF/JXL/GIF/ICO/BMP |
 | Video/audio codecs | OS hardware first + sandboxed Rust fallback | VideoToolbox, Media Foundation, VA-API, MediaCodec, `rav1d`, `symphonia` | Hardware decode/overlay power win; pure-Rust demux/AV1/audio; Fil-C isolation if any C fallback |
 | WebRTC | Own | `libwebrtc` as differential oracle | Memory-safe Interop core |
 | WebNN | Own | CoreML/BNNS/MPS, DirectML, Vulkan | Native hardware-accelerated in-browser AI |
@@ -729,7 +735,7 @@ Reused crates are vendored, pinned, audited via `cargo-vet`/`cargo-deny`, fuzzed
 | `ae-shader` | Clean-room WGSL/GLSL validator and compiler emitting MSL & SPIR-V | `ae-base` |
 | `ae-raster` | Clean-room hybrid GPU (instanced batches + sparse-strip/compute) + deterministic CPU raster, glyph atlas | `ae-gpu`, `moxcms` |
 | `ae-compositor` | Layer tree, tiling, off-main-thread scroll/animations, OS delegated layers, VRR scheduler | `ae-raster`, `ae-ipc` |
-| `ae-gpu` | GPU process, bare-metal Metal 3/4 & Vulkan 1.3 HAL, WebGPU & WebGL validation, hardware overlays | `ae-shader`, `ae-ipc` |
+| `ae-gpu` | GPU process, bare-metal Metal 3/4 & Vulkan 1.3 baseline / 1.4 fast path HAL, WebGPU & WebGL validation, hardware overlays | `ae-shader`, `ae-ipc` |
 | `ae-webgpu` | WebGPU limits, validation, error scopes, and compute WGSL checks | `ae-gpu`, `ae-shader` |
 | `ae-webnn` | W3C WebNN API backed by CoreML/BNNS/MPS, DirectML, Vulkan | `ae-gpu`, `ae-ipc` |
 | `ae-codec` | Per-site decoder process: Vest-verified PNG/JPEG/HDR/WebP/AVIF/JXL/WOFF2/media demux/fallback | `ae-ipc`, `rav1d`, `image-png`, `zune-jpeg` |
@@ -853,6 +859,7 @@ All product decisions are finalized:
 | **License** | MIT |
 | **DRM / EME** | ClearKey built in by default; full sandboxed CDM process architecture implemented so commercial CDMs (Widevine/FairPlay) plug in cleanly once licensed |
 | **User-Agent & Client Hints** | Chromium-compatible `User-Agent` by default for zero site breakage, with `"AuxEngine"` brand in `Sec-CH-UA` Client Hints (plus global and per-site override API) |
+| **Release cadence** | Two-week release train with a 24-hour security fix path |
 | **Telemetry** | **Off by default** across standalone shells (strictly opt-in, privacy-safe only) |
 | **Safe Browsing** | Clean optional `UrlReputationDelegate` + built-in OHTTP hash-prefix client; **off by default** in core and `ae-shell`, zero hardcoded third-party vendor, never hard-blocks user overrides |
 
@@ -871,13 +878,14 @@ Non-Negotiable Rules:
    - Never leave todo!(), unimplemented!(), or silent no-op fallbacks on reachable web-exposed paths.
    - Never unwrap()/expect() on untrusted network, IPC, parser, script, or media input.
    - Never hardcode test filenames, WPT URLs, benchmark names, or site-specific hacks to pass gates.
+   - Every web feature requires a live non-test caller; a library-only checkpoint cannot be read as done.
 4. Spec traceability: Every standards algorithm carries a structured doc comment citing its exact spec section (e.g., `/// Spec: WHATWG HTML §13.2.5.1`). Generate tables from canonical specs via ae-specgen wherever possible.
 5. Ratchet-only CI: Every merge runs WPT, Test262 (all active tiers), html5lib/URL/Wasm suites, fuzz smoke set, formal proof checks, and the perf lab. Any regression in conformance, proofs, unsafe count, memory, or north-star benchmarks blocks the merge.
 6. Independent verification: The agent that implements a subsystem never signs off on its own milestone gate. Separate adversarial verifier/fuzzer agents audit unsafe blocks, run differential oracles against Chromium/Gecko/V8/JSC, and attempt to break invariants.
 7. Strict capability boundaries: All IPC goes through ae-ipc-schema (Vest-verified decoders, zero raw byte protocols). Renderers and decoders receive scoped capabilities, never ambient authority.
 8. Dual-Region Unified Heap: DOM, JS, and Wasm GC share ae-gc (no refcounted web-exposed objects, no JS↔DOM wrappers); structural/style/layout data live in pinned dense SoA tables indexed by NodeSlot(u32).
 9. Shared optimizing backend: JS Tier 3 and Wasm Tier 2 lower through ae-codegen so JS↔Wasm and Wasm↔DOM cross-inlining work natively.
-10. Clean-room hybrid GPU + deterministic CPU raster: From-scratch instanced fast-path + sparse-strips/compute on bare-metal Metal 3/4 & Vulkan 1.3 (`ae-gpu` + `ae-shader`) validated <= 1 LSB against the bit-identical CPU reference rasterizer.
+10. Clean-room hybrid GPU + deterministic CPU raster: From-scratch instanced fast-path + sparse-strips/compute on bare-metal Metal 3/4 & Vulkan 1.3 baseline / 1.4 fast path (`ae-gpu` + `ae-shader`) validated <= 1 LSB against the bit-identical CPU reference rasterizer.
 11. Zero artificial nerfs: Guard against untrusted web content, never restrict the user or embedder. Never add artificial caps, stripped APIs, or forced refusals without explicit owner approval.
 12. Keep ae-embed standalone and embedder-agnostic; never couple core crates to any external browser shell. Break ae-embed only with a versioned migration note.
 ```

@@ -1,6 +1,6 @@
 # Aux Engine — Public Research Preview Compatibility Matrix
 
-> **Dated record.** This page describes the December 15, 2026 preview and is no longer updated. For current results, read [STATUS.md](STATUS.md) and [MOONSHOT-05-STATUS.md](MOONSHOT-05-STATUS.md). Since this page was written, import maps have landed, the unsafe ledger has moved from 185 to 215 audited lines, and the sandboxed renderer has taken over page state, input and drawing for the preview window. Later 100-site runs measured 80 meaningful and 68 recognizable desktop pages (Moonshot 02), then 72 and 63 (Moonshot 05).
+> **Dated record.** This page describes the December 15, 2026 preview and is no longer updated. For current test counts and results, read [STATUS.md](STATUS.md); for current program order and packet state, read [roadmap/README.md](roadmap/README.md). Since this page was written, import maps have landed, the unsafe ledger has moved from 185 to 215 audited lines, and the sandboxed renderer has taken over page state, input and drawing for the preview window (note: frame counts in this dated matrix include frames in other processes attached by the driver, not only the page itself). Later 100-site runs measured 80 meaningful and 68 recognizable desktop pages (Moonshot 02), then 72 and 63 (Moonshot 05).
 
 > **Status**: Final Wave 5 Public Research Preview (`main` @ `b87ca40f3` / engine verified on `6bcfca25e`, `2026-12-15`).
 >

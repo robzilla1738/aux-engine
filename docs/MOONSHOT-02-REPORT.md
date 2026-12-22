@@ -1,5 +1,7 @@
 # Aux Engine — Moonshot 02 Report (macOS Daily Browser Push)
 
+> **Superseded for order and status.** This file is history; see [roadmap/README.md](roadmap/README.md) for current program state.
+
 > Target platform: **Apple Silicon macOS (`arm64`)**.
 >
 > Verified final engine commit: **`63f3e5bc8283b8e5c60413a01ddf710440bf290f`** (`63f3e5bc8`, `origin/main`).

@@ -42,16 +42,18 @@ machine settle for 60 seconds before power capture.
 version, and the short commit hash to `<out>.host`. Record the CPU model
 separately for hardware comparisons.
 
-## Pinned benchmark revisions
+## Benchmark suites (not yet pinned)
 
-The [pinned suites](../corpus-pins.toml) require a full browser surface
-and reference browsers on the same hardware.
+Speedometer 3.x, JetStream 3, and MotionMark 1.3 are **not yet pinned** in
+[`corpus-pins.toml`](../corpus-pins.toml) (no repository URL, commit, or
+digest exists there yet; tracked by packet `TRUTH-11` in
+[roadmap/packets.json](roadmap/packets.json)).
 
-| Suite | Claim | Pin |
+| Suite | Claim | Current pin status |
 | --- | --- | --- |
-| Speedometer 3.x | Strictly above fastest shipping engine, same machine | `corpus-pins.toml` `[bench.speedometer]` |
-| JetStream 3 | Strictly above fastest shipping engine, same machine | `[bench.jetstream]` |
-| MotionMark 1.3 | Strictly above fastest shipping engine, same machine | `[bench.motionmark]` |
+| Speedometer 3.x | Strictly above fastest shipping engine, same machine | Unpinned (`TRUTH-11`) |
+| JetStream 3 | Strictly above fastest shipping engine, same machine | Unpinned (`TRUTH-11`) |
+| MotionMark 1.3 | Strictly above fastest shipping engine, same machine | Unpinned (`TRUTH-11`) |
 | Local deterministic workload | Engine-owned DOM/JS proxy, runs everywhere | `ae_testing::perf::local_workload` (`speedometer-local`) |
 
 The [local harness](../crates/ae-testing/src/bin/perf_harness.rs) measures

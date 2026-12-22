@@ -8,10 +8,12 @@ import sys
 
 
 ROADMAP = Path(__file__).resolve().parents[2] / "docs" / "ROADMAP-EXECUTION-GRAPH.md"
+REPO_ROOT = Path(__file__).resolve().parents[2]
 NODES = {f"N{i:02d}" for i in range(22)}
 STATES = {"planned", "ready", "active", "verified", "accepted"}
 HARD = "Implementation"
 EVIDENCE = "Acceptance"
+BACKTICK_RE = re.compile(r"`([^`]+)`")
 
 
 def section(text, number):
@@ -58,7 +60,34 @@ def diagram(text):
     return edges
 
 
-def registry(text):
+def is_test_only_path(path_text):
+    normalized = path_text.strip().removeprefix("./")
+    name = Path(normalized).name
+    return (
+        normalized.startswith(("tests/", "fuzz/", "crates/ae-testing/"))
+        or any(seg in normalized for seg in ("/tests/", "/benches/", "/examples/"))
+        or name.endswith(("_tests.rs", "_test.rs", ".test.ts", ".test.py"))
+        or name in ("tests.rs", "test.rs")
+        or name.startswith("test_")
+    )
+
+
+def check_live_caller(node, caller_field, repo_root):
+    if caller_field is None:
+        raise ValueError(f"{node} marked verified requires a Live caller field")
+    paths = BACKTICK_RE.findall(caller_field)
+    if not paths:
+        raise ValueError(f"{node} marked verified has no Live caller path: {caller_field}")
+    non_test = [path for path in paths if not is_test_only_path(path)]
+    if not non_test:
+        raise ValueError(f"{node} marked verified has only test caller(s): {paths}")
+    if repo_root is not None:
+        missing = [path for path in non_test if not (repo_root / path).is_file()]
+        if missing:
+            raise ValueError(f"{node} Live caller file(s) not found: {missing}")
+
+
+def registry(text, *, repo_root=None):
     states, edges = {}, set()
     for block in re.split(r"^### ", text, flags=re.MULTILINE)[1:]:
         heading = re.match(r"^(N\d+)\b", block)
@@ -76,6 +105,8 @@ def registry(text):
         if not state or state[1] not in STATES:
             raise ValueError(f"missing or invalid state for {node}")
         states[node] = state[1]
+        if state[1] == "verified":
+            check_live_caller(node, fields.get("Live caller"), repo_root)
         for kind in (HARD, EVIDENCE):
             key = f"{kind} prerequisites"
             if kind == EVIDENCE and key not in fields:
@@ -91,9 +122,9 @@ def registry(text):
     return states, edges
 
 
-def check(text):
+def check(text, *, repo_root=None):
     drawn = diagram(section(text, 2))
-    states, listed = registry(section(text, 4))
+    states, listed = registry(section(text, 4), repo_root=repo_root)
     if drawn != listed:
         changes = []
         for kind, parent, child in sorted(drawn ^ listed):
@@ -129,13 +160,17 @@ def check(text):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("roadmap", nargs="?", type=Path, default=ROADMAP)
+    parser.add_argument("--repo-root", type=Path, default=None)
     args = parser.parse_args()
+    repo_root = args.repo_root
+    if repo_root is None and args.roadmap.resolve() == ROADMAP.resolve():
+        repo_root = REPO_ROOT
     try:
-        check(args.roadmap.read_text(encoding="utf-8"))
+        check(args.roadmap.read_text(encoding="utf-8"), repo_root=repo_root)
     except (OSError, ValueError) as exc:
         print(f"Roadmap check failed: {exc}", file=sys.stderr)
         return 1
-    print("Roadmap: N00–N21, prerequisites, hard paths and acceptance states agree.")
+    print("Roadmap: N00–N21, prerequisites, hard paths, live callers and acceptance states agree.")
     return 0
 
 

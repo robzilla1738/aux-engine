@@ -1,5 +1,7 @@
 # Moonshot 04 — running status and dashboard
 
+> **Superseded for order and status.** This file is history; see [roadmap/README.md](roadmap/README.md) for current program state.
+
 > **Finished record.** This covers work through December 21, 2026. "Current" below
 > means at the time of writing. For current results, read [STATUS.md](STATUS.md).
 

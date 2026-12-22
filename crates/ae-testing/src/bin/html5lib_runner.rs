@@ -137,6 +137,9 @@ fn run() -> Result<(), String> {
     let mut reconciled_cases: Vec<String> = Vec::new();
 
     'files: for file in &files {
+        if file.extension().is_none_or(|ext| ext != "test") {
+            continue;
+        }
         let cases =
             load_tokenizer_test(file).map_err(|err| format!("load {}: {err}", file.display()))?;
         let report =
@@ -494,4 +497,47 @@ fn collect_test_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> 
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_args_rejects_missing_tests_or_unknown_flags() {
+        assert!(parse_args(&["html5lib_runner".to_owned()]).is_err());
+        assert!(
+            parse_args(&[
+                "html5lib_runner".to_owned(),
+                "--tests".to_owned(),
+                "a".to_owned(),
+                "--out".to_owned(),
+                "b".to_owned(),
+                "--bogus".to_owned(),
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn render_json_report_keeps_all_counts_explicit() {
+        let json = render_json_report(
+            ReportCounts {
+                total_runs: 10,
+                matched: 7,
+                token_mismatches: 2,
+                error_mismatches: 0,
+                harness_errors: 1,
+                diagnostics_ignored: 0,
+                reconciled: 0,
+            },
+            &["a.test: 7/10 matched".to_owned()],
+            &["a.test:0: mismatch".to_owned()],
+            &[],
+        );
+        assert!(json.contains("\"totalRuns\": 10"));
+        assert!(json.contains("\"matched\": 7"));
+        assert!(json.contains("\"tokenMismatches\": 2"));
+        assert!(json.contains("\"harnessErrors\": 1"));
+    }
 }

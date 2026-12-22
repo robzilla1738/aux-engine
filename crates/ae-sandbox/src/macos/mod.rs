@@ -45,9 +45,48 @@ pub fn render_role_profile(
             "{profile:?} role does not permit a scoped filesystem directory"
         )));
     }
+    if let Some(dir) = scope.allowed_rw_dir.as_deref()
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        let home_path = std::path::Path::new(&home);
+        let canon_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        let canon_home =
+            std::fs::canonicalize(home_path).unwrap_or_else(|_| home_path.to_path_buf());
+        if home_path.starts_with(dir) || canon_home.starts_with(&canon_dir) {
+            return Err(SandboxError::PolicyFailed(
+                "scoped directory must not be `$HOME` or an ancestor of `$HOME`".into(),
+            ));
+        }
+    }
     let rendered = profile_policy::render_scoped_profile(base, scope.allowed_rw_dir.as_deref())
         .map_err(SandboxError::PolicyFailed)?;
     profile_policy::validate_seatbelt_profile(&format!("{profile:?}"), &rendered)
         .map_err(SandboxError::PolicyFailed)?;
     Ok(rendered)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_home_and_home_ancestor_as_scoped_dir() {
+        let Some(home) = std::env::var_os("HOME") else {
+            return;
+        };
+        let home_path = std::path::PathBuf::from(home);
+        let scope = SandboxScope {
+            allowed_rw_dir: Some(home_path.clone()),
+        };
+        assert!(render_role_profile(SandboxProfile::Storage, &scope).is_err());
+
+        if let Some(parent) = home_path.parent()
+            && parent != std::path::Path::new("/")
+        {
+            let ancestor_scope = SandboxScope {
+                allowed_rw_dir: Some(parent.to_path_buf()),
+            };
+            assert!(render_role_profile(SandboxProfile::Network, &ancestor_scope).is_err());
+        }
+    }
 }

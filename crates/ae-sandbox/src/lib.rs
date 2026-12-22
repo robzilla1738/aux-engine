@@ -339,7 +339,12 @@ pub fn run_sandbox_self_test_for(profile: SandboxProfile, scope: &SandboxScope) 
         failed_checks.push("file-read");
     }
 
-    let write_probe = Path::new("/private/tmp").join(format!("ae-sb-write-{}", std::process::id()));
+    let write_root = if cfg!(target_os = "macos") {
+        "/private/tmp"
+    } else {
+        "/tmp"
+    };
+    let write_probe = Path::new(write_root).join(format!("ae-sb-write-{}", std::process::id()));
     let write_denied = match std::fs::OpenOptions::new()
         .create_new(true)
         .write(true)
@@ -568,6 +573,10 @@ mod os_sandbox {
             )
         };
         ptr.addr() == usize::MAX
+            && matches!(
+                io::Error::last_os_error().kind(),
+                io::ErrorKind::PermissionDenied | io::ErrorKind::InvalidInput
+            )
     }
 }
 
@@ -575,7 +584,7 @@ mod os_sandbox {
 mod os_sandbox {
     use std::io;
 
-    use super::{SandboxError, SandboxProfile, prctl};
+    use super::{SandboxError, SandboxProfile, SandboxScope, prctl};
 
     const PR_SET_NO_NEW_PRIVS: i32 = 38;
 

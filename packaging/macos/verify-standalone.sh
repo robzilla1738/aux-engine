@@ -76,6 +76,12 @@ for bin in "${STANDALONE_EXE}" "${STANDALONE_RENDERER}"; do
   done
 done
 
+SHELL_ENTS="$(codesign -d --entitlements - --xml "${STANDALONE_EXE}" 2>/dev/null || true)"
+if grep -q "com.apple.security.cs.allow-jit" <<< "${SHELL_ENTS}"; then
+  echo "forbidden entitlement com.apple.security.cs.allow-jit present on ${STANDALONE_EXE}" >&2
+  exit 1
+fi
+
 RENDERER_ENTS="$(codesign -d --entitlements - --xml "${STANDALONE_RENDERER}" 2>/dev/null || true)"
 if ! grep -q "com.apple.security.cs.allow-jit" <<< "${RENDERER_ENTS}"; then
   echo "expected com.apple.security.cs.allow-jit on ${STANDALONE_RENDERER}" >&2

@@ -3,8 +3,8 @@
 use std::fmt;
 
 use crate::ast::{
-    Bound, ConstDecl, EnumDecl, Field, File, HandleDecl, IdDecl, Item, MessageDecl, MessageGroup,
-    Primitive, StructDecl, TypeExpr, VariantDecl,
+    Bound, ConstDecl, EnumDecl, Field, File, HandleDecl, IdDecl, Item, LenWidth, MessageDecl,
+    MessageGroup, Primitive, StructDecl, TypeExpr, VariantDecl,
 };
 
 /// Syntax error with 1-based line and column location.
@@ -333,6 +333,13 @@ impl Parser {
         let name = self.expect_ident()?;
         let id = self.expect_u16_attr("id")?;
         let version = self.expect_u16_attr("version")?;
+        let legacy_header = if self.peek().kind == TokenKind::At {
+            self.bump();
+            self.expect_keyword("legacy_header")?;
+            true
+        } else {
+            false
+        };
         self.expect(&TokenKind::LBrace, "'{'")?;
 
         let mut items = Vec::new();
@@ -353,6 +360,7 @@ impl Parser {
             name,
             id,
             version,
+            legacy_header,
             items,
         })
     }
@@ -446,11 +454,19 @@ impl Parser {
             let mname = self.expect_ident()?;
             self.expect(&TokenKind::Eq, "'='")?;
             let tag = self.expect_u8_tag()?;
+            let handshake = if self.peek().kind == TokenKind::At {
+                self.bump();
+                self.expect_keyword("handshake")?;
+                true
+            } else {
+                false
+            };
             let fields = self.parse_fields()?;
             messages.push(MessageDecl {
                 doc: mdoc,
                 name: mname,
                 tag,
+                handshake,
                 fields,
             });
         }
@@ -518,14 +534,23 @@ impl Parser {
             "i64" => Ok(TypeExpr::Prim(Primitive::I64)),
             "f32" => Ok(TypeExpr::Prim(Primitive::F32)),
             "f64" => Ok(TypeExpr::Prim(Primitive::F64)),
-            "string" => Ok(TypeExpr::String(self.parse_bound()?)),
-            "bytes" => Ok(TypeExpr::Bytes(self.parse_bound()?)),
+            "string" => Ok(TypeExpr::String(self.parse_bound()?, LenWidth::U32)),
+            "string16" => Ok(TypeExpr::String(self.parse_bound()?, LenWidth::U16)),
+            "bytes" => Ok(TypeExpr::Bytes(self.parse_bound()?, LenWidth::U32)),
+            "bytes16" => Ok(TypeExpr::Bytes(self.parse_bound()?, LenWidth::U16)),
             "vec" => {
                 self.expect(&TokenKind::LAngle, "'<'")?;
                 let inner = self.parse_type()?;
                 self.expect(&TokenKind::RAngle, "'>'")?;
                 let bound = self.parse_bound()?;
-                Ok(TypeExpr::Vec(Box::new(inner), bound))
+                Ok(TypeExpr::Vec(Box::new(inner), bound, LenWidth::U32))
+            }
+            "vec16" => {
+                self.expect(&TokenKind::LAngle, "'<'")?;
+                let inner = self.parse_type()?;
+                self.expect(&TokenKind::RAngle, "'>'")?;
+                let bound = self.parse_bound()?;
+                Ok(TypeExpr::Vec(Box::new(inner), bound, LenWidth::U16))
             }
             "option" => {
                 self.expect(&TokenKind::LAngle, "'<'")?;

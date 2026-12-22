@@ -96,9 +96,9 @@ impl Schema {
     #[must_use]
     pub fn type_has_owned_handle(&self, iface: &ResolvedInterface, ty: &TypeExpr) -> bool {
         match ty {
-            TypeExpr::Prim(_) | TypeExpr::String(_) | TypeExpr::Bytes(_) => false,
+            TypeExpr::Prim(_) | TypeExpr::String(..) | TypeExpr::Bytes(..) => false,
             TypeExpr::Owned(_) => true,
-            TypeExpr::Vec(inner, _) | TypeExpr::Option(inner) => {
+            TypeExpr::Vec(inner, ..) | TypeExpr::Option(inner) => {
                 self.type_has_owned_handle(iface, inner)
             }
             TypeExpr::Named(name) => {
@@ -122,8 +122,8 @@ impl Schema {
             TypeExpr::Prim(p) => {
                 matches!(p, crate::ast::Primitive::F32 | crate::ast::Primitive::F64)
             }
-            TypeExpr::String(_) | TypeExpr::Bytes(_) | TypeExpr::Owned(_) => false,
-            TypeExpr::Vec(inner, _) | TypeExpr::Option(inner) => self.type_has_float(iface, inner),
+            TypeExpr::String(..) | TypeExpr::Bytes(..) | TypeExpr::Owned(_) => false,
+            TypeExpr::Vec(inner, ..) | TypeExpr::Option(inner) => self.type_has_float(iface, inner),
             TypeExpr::Named(name) => {
                 let Some((owner, resolved, _)) = self.resolve_type(iface, name) else {
                     return false;
@@ -546,11 +546,11 @@ fn validate_type_expr(
 ) -> Result<(), ValidationError> {
     match ty {
         TypeExpr::Prim(_) => Ok(()),
-        TypeExpr::String(bound) | TypeExpr::Bytes(bound) => {
+        TypeExpr::String(bound, _) | TypeExpr::Bytes(bound, _) => {
             schema.resolve_bound(iface, bound)?;
             Ok(())
         }
-        TypeExpr::Vec(inner, bound) => {
+        TypeExpr::Vec(inner, bound, _) => {
             schema.resolve_bound(iface, bound)?;
             validate_type_expr(schema, iface, inner, refs)
         }
@@ -644,8 +644,8 @@ fn collect_named_deps(
     out: &mut Vec<(String, String)>,
 ) {
     match ty {
-        TypeExpr::Prim(_) | TypeExpr::String(_) | TypeExpr::Bytes(_) | TypeExpr::Owned(_) => {}
-        TypeExpr::Option(inner) | TypeExpr::Vec(inner, _) => {
+        TypeExpr::Prim(_) | TypeExpr::String(..) | TypeExpr::Bytes(..) | TypeExpr::Owned(_) => {}
+        TypeExpr::Option(inner) | TypeExpr::Vec(inner, ..) => {
             collect_named_deps(schema, iface, inner, out);
         }
         TypeExpr::Named(name) => {

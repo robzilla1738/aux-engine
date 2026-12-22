@@ -34,24 +34,33 @@ revision = "bd8d0ce97aec7c9e85cef104c387327a2c4e675b"
 purpose = "WebAssembly core/spec test suites (N16 acceptance)"
 
 # Browser-parity benchmark suites for the pinned perf lab (SPEC §1, §23).
-# These run only on pinned lab hardware against reference browsers; the
-# engine-owned deterministic proxy in ae-testing covers every merge.
-# Provisioning is manual on the lab host (licenses permit local benchmarking);
-# the lab report records the exact revision used. Never float to a moving branch.
+# Every suite is pinned to an exact upstream commit SHA and deterministic
+# sorted-tree SHA-256 digest (over `<path>\0<file-sha256>\n` for all tracked
+# files). Provision and verify with `node tools/ci/provision-corpora.ts --benches-only`.
+# Run via `node tools/perf/browser-bench/cli.ts`. Never float to a moving branch.
 
 [bench.speedometer]
-suite = "Speedometer 3.x"
-revision = "main-2026-11"
+suite = "Speedometer 3.1"
+url = "https://github.com/WebKit/Speedometer"
+revision = "1386415be8fef2f6b6bbdbe1828872471c5d802a"
+digest = "2c09803be0d706bc884d7a0148a4f8bd363207c0b5c1b60f58f860725bd38060"
+entry = "index.html"
 purpose = "Real-app hot-path parity claim: strictly above fastest shipping engine, same machine"
 
 [bench.jetstream]
-suite = "JetStream 3"
-revision = "main-2026-11"
+suite = "JetStream 3.0"
+url = "https://github.com/WebKit/JetStream"
+revision = "06785cf861ac44855f168cbbe829278c2802e6de"
+digest = "c51886985b3c58f025c1798908375bbc738aadb883009980e0d04e1b3e1e3cfa"
+entry = "index.html"
 purpose = "JS/Wasm throughput parity claim: strictly above fastest shipping engine, same machine"
 
 [bench.motionmark]
-suite = "MotionMark 1.3"
-revision = "main-2026-11"
+suite = "MotionMark 1.3.1"
+url = "https://github.com/WebKit/MotionMark"
+revision = "be2a5fea89b6ef411b053ebeb95a6302b3dc0ecb"
+digest = "3ab5f5b8157508c5911d8e0d55055eceaa0d54eb11f50153caa1319788fe2163"
+entry = "MotionMark/index.html"
 purpose = "Graphics parity claim: strictly above fastest shipping engine, same machine"
 
 # Reference oracle binaries. macOS arm64 is the primary platform per SPEC §1;

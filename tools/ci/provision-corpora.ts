@@ -51,9 +51,20 @@ interface OraclePin {
   purpose: string;
 }
 
+interface BenchPin {
+  name: string;
+  suite: string;
+  url: string;
+  revision: string;
+  digest: string;
+  entry: string;
+  purpose: string;
+}
+
 interface Pins {
   corpora: CorpusPin[];
   oracles: OraclePin[];
+  benches: BenchPin[];
 }
 
 interface AppliedPatches {
@@ -76,9 +87,20 @@ interface OracleEvidence {
   detail: string;
 }
 
+interface BenchEvidence {
+  name: string;
+  suite: string;
+  revision: string;
+  digest: string;
+  path: string;
+  status: "verified" | "cloned" | "failed";
+  detail: string;
+}
+
 function parsePins(source: string): Pins {
   const corpora: CorpusPin[] = [];
   const oracles: OraclePin[] = [];
+  const benches: BenchPin[] = [];
   let section = "";
   let block = new Map<string, string>();
   let inBlock = false;
@@ -112,6 +134,24 @@ function parsePins(source: string): Pins {
         if (key.startsWith("sha256-")) digests[key.slice(7)] = value;
       }
       oracles.push({ name, engine, kind, provision, version, darwinPath, urls, digests, purpose });
+    } else if (section === "bench") {
+      const name = block.get("name") ?? "";
+      const suite = block.get("suite") ?? name;
+      const url = block.get("url") ?? "";
+      const revision = block.get("revision") ?? "";
+      const digest = block.get("digest") ?? "";
+      const entry = block.get("entry") ?? "";
+      const purpose = block.get("purpose") ?? "";
+      if (
+        name.length === 0 ||
+        url.length === 0 ||
+        entry.length === 0 ||
+        !/^[0-9a-f]{40}$/.test(revision) ||
+        !/^[0-9a-f]{64}$/.test(digest)
+      ) {
+        throw new Error(`bench pin '${name}' missing url, entry, 40-hex revision, or 64-hex digest`);
+      }
+      benches.push({ name, suite, url, revision, digest, entry, purpose });
     }
     block.clear();
     inBlock = false;
@@ -120,13 +160,12 @@ function parsePins(source: string): Pins {
   for (const rawLine of source.split("\n")) {
     const line = rawLine.trim();
     if (line.length === 0 || line.startsWith("#")) continue;
-    // Every table ends the previous pin, including manually provisioned benchmarks.
     const tableMatch = /^\[([a-z0-9-]+)\.([a-z0-9-]+)\]$/.exec(line);
     if (tableMatch) {
       flush();
       section = tableMatch[1];
       block = new Map([["name", tableMatch[2]]]);
-      inBlock = section === "corpus" || section === "oracle";
+      inBlock = section === "corpus" || section === "oracle" || section === "bench";
       continue;
     }
     if (!inBlock) continue;
@@ -137,8 +176,10 @@ function parsePins(source: string): Pins {
     block.set(key, value);
   }
   flush();
-  if (corpora.length === 0) throw new Error("corpus-pins.toml declares no corpora");
-  return { corpora, oracles };
+  if (corpora.length === 0 && benches.length === 0) {
+    throw new Error("corpus-pins.toml declares no corpora or benches");
+  }
+  return { corpora, oracles, benches };
 }
 
 interface CommandResult {
@@ -384,6 +425,122 @@ function sha256File(path: string): string {
   return createHash("sha256").update(readFileSync(path)).digest("hex");
 }
 
+function sha256GitTree(target: string): string {
+  const listing = spawnSync("git", ["-C", target, "ls-files", "-z"], {
+    encoding: "buffer",
+    maxBuffer: 64 * 1024 * 1024,
+    timeout: 60_000,
+  });
+  if ((listing.status ?? 1) !== 0) {
+    throw new Error(`git ls-files failed in ${target}`);
+  }
+  const files = listing.stdout
+    .toString("utf8")
+    .split("\0")
+    .filter((entry) => entry.length > 0)
+    .toSorted();
+  const hasher = createHash("sha256");
+  for (const rel of files) {
+    const fileDigest = sha256File(join(target, rel));
+    hasher.update(`${rel}\0${fileDigest}\n`);
+  }
+  return hasher.digest("hex");
+}
+
+function provisionBench(pin: BenchPin, root: string, verifyOnly: boolean): BenchEvidence {
+  const target = join(root, "benches", pin.name);
+  const verifyTree = (status: "verified" | "cloned"): BenchEvidence => {
+    const head = run("git", ["-C", target, "rev-parse", "HEAD"]);
+    const revision = head.stdout.trim();
+    if (head.status !== 0 || revision !== pin.revision) {
+      return {
+        name: pin.name,
+        suite: pin.suite,
+        revision,
+        digest: "",
+        path: target,
+        status: "failed",
+        detail: `HEAD ${revision} does not match pin ${pin.revision}`,
+      };
+    }
+    const changes = run("git", ["--no-optional-locks", "-C", target, "status", "--porcelain=v1", "--untracked-files=normal"]);
+    if (changes.status !== 0 || changes.stdout.trim().length > 0) {
+      return {
+        name: pin.name,
+        suite: pin.suite,
+        revision,
+        digest: "",
+        path: target,
+        status: "failed",
+        detail: "bench checkout is dirty",
+      };
+    }
+    const actualDigest = sha256GitTree(target);
+    if (actualDigest !== pin.digest) {
+      return {
+        name: pin.name,
+        suite: pin.suite,
+        revision,
+        digest: actualDigest,
+        path: target,
+        status: "failed",
+        detail: `tree digest mismatch: expected ${pin.digest}, got ${actualDigest}`,
+      };
+    }
+    if (!existsSync(join(target, pin.entry))) {
+      return {
+        name: pin.name,
+        suite: pin.suite,
+        revision,
+        digest: actualDigest,
+        path: target,
+        status: "failed",
+        detail: `entry missing: ${pin.entry}`,
+      };
+    }
+    return {
+      name: pin.name,
+      suite: pin.suite,
+      revision,
+      digest: actualDigest,
+      path: target,
+      status,
+      detail: `pinned revision and tree digest verified (${pin.entry})`,
+    };
+  };
+
+  if (existsSync(join(target, ".git"))) {
+    const current = run("git", ["-C", target, "rev-parse", "HEAD"]).stdout.trim();
+    if (current === pin.revision || verifyOnly) {
+      return verifyTree("verified");
+    }
+    const fetch = run("git", ["-C", target, "fetch", "--depth", "1", "origin", pin.revision]);
+    if (fetch.status !== 0) {
+      return { name: pin.name, suite: pin.suite, revision: current, digest: "", path: target, status: "failed", detail: `fetch failed: ${fetch.stderr.slice(0, 200)}` };
+    }
+    const checkout = run("git", ["-C", target, "checkout", "--detach", "FETCH_HEAD"]);
+    if (checkout.status !== 0) {
+      return { name: pin.name, suite: pin.suite, revision: current, digest: "", path: target, status: "failed", detail: `checkout failed: ${checkout.stderr.slice(0, 200)}` };
+    }
+    return verifyTree("cloned");
+  }
+  if (verifyOnly) {
+    return { name: pin.name, suite: pin.suite, revision: "", digest: "", path: target, status: "failed", detail: "bench checkout absent in verify-only mode" };
+  }
+  mkdirSync(target, { recursive: true });
+  run("git", ["-C", target, "init", "-q"]);
+  run("git", ["-C", target, "remote", "add", "origin", pin.url]);
+  const fetch = run("git", ["-C", target, "fetch", "--depth", "1", "origin", pin.revision]);
+  if (fetch.status !== 0) {
+    return { name: pin.name, suite: pin.suite, revision: "", digest: "", path: target, status: "failed", detail: `fetch failed: ${fetch.stderr.slice(0, 200)}` };
+  }
+  const checkout = run("git", ["-C", target, "checkout", "--detach", "FETCH_HEAD"]);
+  if (checkout.status !== 0) {
+    return { name: pin.name, suite: pin.suite, revision: "", digest: "", path: target, status: "failed", detail: `checkout failed: ${checkout.stderr.slice(0, 200)}` };
+  }
+  return verifyTree("cloned");
+}
+
 function provisionOracle(pin: OraclePin, root: string, verifyOnly: boolean): OracleEvidence {
   if (pin.provision === "system") {
     if (pin.darwinPath.length > 0 && process.platform === "darwin" && existsSync(pin.darwinPath)) {
@@ -464,9 +621,12 @@ function main(): void {
   const verifyOnly = args.includes("--verify-only");
   const workspaceTests = args.includes("--workspace-tests");
   const test262Only = args.includes("--test262-only");
-  if (workspaceTests && test262Only) throw new Error("select one corpus group at a time");
+  const benchesOnly = args.includes("--benches-only");
+  if ([workspaceTests, test262Only, benchesOnly].filter(Boolean).length > 1) {
+    throw new Error("select one corpus group at a time");
+  }
   if (rootIndex < 0 || outIndex < 0) {
-    throw new Error("required: --corpora-root <dir> --out <report.json> [--workspace-tests | --test262-only] [--verify-only]");
+    throw new Error("required: --corpora-root <dir> --out <report.json> [--workspace-tests | --test262-only | --benches-only] [--verify-only]");
   }
   const corporaRoot = resolve(args[rootIndex + 1]);
   const outPath = resolve(args[outIndex + 1]);
@@ -482,6 +642,10 @@ function main(): void {
       if (matches.length !== 1) throw new Error(`expected exactly one corpus pin for '${name}'`);
       return matches[0];
     });
+    pins.oracles = [];
+    pins.benches = [];
+  } else if (benchesOnly) {
+    pins.corpora = [];
     pins.oracles = [];
   }
 
@@ -500,19 +664,25 @@ function main(): void {
   for (const row of oracleEvidence) {
     if (row.status === "failed") console.error(`${row.name}: ${row.detail}`);
   }
+  const benchEvidence = pins.benches.map((pin) => provisionBench(pin, corporaRoot, verifyOnly));
+  for (const row of benchEvidence) {
+    if (row.status === "failed") console.error(`bench:${row.name}: ${row.detail}`);
+  }
   const failed = corpusEvidence.filter((row) => row.status === "failed").length
-    + oracleEvidence.filter((row) => row.status === "failed").length;
+    + oracleEvidence.filter((row) => row.status === "failed").length
+    + benchEvidence.filter((row) => row.status === "failed").length;
 
   const report = {
     schema: "aux-engine/corpus-provision@1",
     manifestSha256: sha256File(manifestPath),
     corpora: corpusEvidence,
     oracles: oracleEvidence,
+    benches: benchEvidence,
     failures: failed,
   };
   mkdirSync(dirname(outPath), { recursive: true });
   writeFileSync(outPath, `${JSON.stringify(report, null, 2)}\n`);
-  console.log(`provision-corpora: ${corpusEvidence.length} corpora, ${oracleEvidence.length} oracles, ${failed} failures`);
+  console.log(`provision-corpora: ${corpusEvidence.length} corpora, ${oracleEvidence.length} oracles, ${benchEvidence.length} benches, ${failed} failures`);
   if (failed > 0) process.exitCode = 1;
 }
 

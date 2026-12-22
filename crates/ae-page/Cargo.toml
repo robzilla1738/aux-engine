@@ -24,5 +24,8 @@ ae-text = { workspace = true }
 ae-url = { workspace = true }
 ae-xml = { workspace = true }
 
+[dev-dependencies]
+rustls = { workspace = true }
+
 [lints]
 workspace = true

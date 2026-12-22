@@ -1410,3 +1410,55 @@ fn h2_max_concurrent_streams_queues_in_priority_order() -> Result<(), Box<dyn st
         .map_err(|e| e.to_string())?;
     Ok(())
 }
+
+#[test]
+fn request_target_preserves_query_string_across_redirects() -> Result<(), Box<dyn std::error::Error>>
+{
+    let listener = StdTcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_srv = Arc::clone(&seen);
+    let server = thread::spawn(move || -> std::io::Result<()> {
+        for _ in 0..2 {
+            let (mut s, _) = listener.accept()?;
+            let mut buf = [0u8; 4096];
+            let n = s.read(&mut buf)?;
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let target = req
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("/")
+                .to_owned();
+            if let Ok(mut list) = seen_srv.lock() {
+                list.push(target.clone());
+            }
+            let resp = if target == "/hop-1?a=1" {
+                "HTTP/1.1 302 Found\r\nLocation: /hop-2?secret=1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            } else if target == "/hop-2?secret=1" {
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+            } else {
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            };
+            let _ = s.write_all(resp.as_bytes());
+        }
+        Ok(())
+    });
+
+    let service = NetworkService::with_platform_tls(test_ua())?;
+    let partition = make_partition(37, "http", "127.0.0.1", Some(addr.port()))?;
+    let (_, rx) = service.start(RequestDescriptor::get(
+        &format!("http://{addr}/hop-1?a=1"),
+        partition,
+    ))?;
+    let (head, body) = collect_body(&rx, Duration::from_secs(3))?;
+    assert_eq!(head.status, 200);
+    assert_eq!(body, b"ok");
+    drop(service);
+    server.join().map_err(|_| "server panicked")??;
+    assert_eq!(
+        *seen.lock().map_err(|_| "lock poisoned")?,
+        vec!["/hop-1?a=1", "/hop-2?secret=1"]
+    );
+    Ok(())
+}

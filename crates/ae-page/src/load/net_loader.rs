@@ -215,73 +215,38 @@ impl NetworkProfile {
         &self,
         partition: &NetworkPartitionKey,
         jobs: Vec<BatchJob>,
-        max_in_flight: usize,
-        resource_timeout: Duration,
-        page_deadline: Instant,
-        cancelled: Option<&AtomicBool>,
+        config: BatchConfig<'_>,
         mut on_complete: F,
     ) -> Vec<BatchResult>
     where
         F: FnMut(&BatchJob, &Result<ReadyBody, ResourceFailure>) -> Vec<BatchJob>,
     {
-        let limit = max_in_flight.clamp(1, NetworkPolicy::MAX_PREFETCH_WORKERS);
+        let limit = config
+            .max_in_flight
+            .clamp(1, NetworkPolicy::MAX_PREFETCH_WORKERS);
         let mut waiting = VecDeque::from(jobs);
         let mut in_flight: Vec<InFlightLoad> = Vec::new();
         let mut completed = Vec::new();
 
         loop {
-            if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            if config
+                .cancelled
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+            {
                 for active in in_flight.drain(..) {
                     let _ = self.service.cancel(active.id);
                 }
                 break;
             }
-            while in_flight.len() < limit
-                && let Some(job) = waiting.pop_front()
-            {
-                let remaining = page_deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    let failure = ResourceFailure::new(
-                        job.key.clone(),
-                        Some(job.key.clone()),
-                        ResourceFailureReason::Deadline,
-                    );
-                    let outcome = Err(failure.clone());
-                    let _ = on_complete(&job, &outcome);
-                    completed.push(BatchResult {
-                        is_module: job.module_depth.is_some(),
-                        key: job.key,
-                        slot: Slot::Failed(failure),
-                    });
-                    continue;
-                }
-                let budget = resource_timeout.min(remaining);
-                let mut desc = RequestDescriptor::get(&job.key, partition.clone());
-                desc.client_origin = Some(partition.origin.clone());
-                desc.timeouts = bounded_timeouts(budget);
-                match self.service.start(desc) {
-                    Ok((id, rx)) => {
-                        in_flight.push(InFlightLoad {
-                            job,
-                            id,
-                            rx,
-                            head: None,
-                            body: Vec::new(),
-                            deadline: Instant::now() + budget,
-                        });
-                    }
-                    Err(error) => {
-                        let failure = transport_failure(&job.key, error);
-                        let outcome = Err(failure.clone());
-                        let _ = on_complete(&job, &outcome);
-                        completed.push(BatchResult {
-                            is_module: job.module_depth.is_some(),
-                            key: job.key,
-                            slot: Slot::Failed(failure),
-                        });
-                    }
-                }
-            }
+            self.admit_batch_jobs(
+                partition,
+                limit,
+                &config,
+                &mut waiting,
+                &mut in_flight,
+                &mut completed,
+                &mut on_complete,
+            );
             if in_flight.is_empty() {
                 break;
             }
@@ -290,21 +255,16 @@ impl NetworkProfile {
             let now = Instant::now();
             let mut idx = 0;
             while idx < in_flight.len() {
-                let outcome = drain_in_flight(&mut in_flight[idx], now, &self.service);
-                if let Some(outcome) = outcome {
+                if let Some(outcome) = drain_in_flight(&mut in_flight[idx], now, &self.service) {
                     progressed = true;
                     let finished = in_flight.swap_remove(idx);
-                    let follow_ups = on_complete(&finished.job, &outcome);
-                    waiting.extend(follow_ups);
-                    let slot = match outcome {
-                        Ok(body) => Slot::from(body),
-                        Err(failure) => Slot::Failed(failure),
-                    };
-                    completed.push(BatchResult {
-                        is_module: finished.job.module_depth.is_some(),
-                        key: finished.job.key,
-                        slot,
-                    });
+                    record_batch_completion(
+                        finished.job,
+                        outcome,
+                        &mut waiting,
+                        &mut completed,
+                        &mut on_complete,
+                    );
                 } else {
                     idx += 1;
                 }
@@ -312,7 +272,9 @@ impl NetworkProfile {
 
             if !progressed
                 && !in_flight.is_empty()
-                && !cancelled.is_some_and(|flag| flag.load(Ordering::Acquire))
+                && !config
+                    .cancelled
+                    .is_some_and(|flag| flag.load(Ordering::Acquire))
             {
                 let wait_slice = in_flight
                     .iter()
@@ -320,28 +282,102 @@ impl NetworkProfile {
                     .min()
                     .unwrap_or(Duration::from_millis(1))
                     .min(Duration::from_millis(1));
-                if !wait_slice.is_zero() {
-                    if let Ok(event) = in_flight[0].rx.recv_timeout(wait_slice)
-                        && let Some(outcome) = apply_load_event(&mut in_flight[0], event)
-                    {
-                        let finished = in_flight.swap_remove(0);
-                        let follow_ups = on_complete(&finished.job, &outcome);
-                        waiting.extend(follow_ups);
-                        let slot = match outcome {
-                            Ok(body) => Slot::from(body),
-                            Err(failure) => Slot::Failed(failure),
-                        };
-                        completed.push(BatchResult {
-                            is_module: finished.job.module_depth.is_some(),
-                            key: finished.job.key,
-                            slot,
-                        });
-                    }
+                if !wait_slice.is_zero()
+                    && let Ok(event) = in_flight[0].rx.recv_timeout(wait_slice)
+                    && let Some(outcome) = apply_load_event(&mut in_flight[0], event)
+                {
+                    let finished = in_flight.swap_remove(0);
+                    record_batch_completion(
+                        finished.job,
+                        outcome,
+                        &mut waiting,
+                        &mut completed,
+                        &mut on_complete,
+                    );
                 }
             }
         }
         completed
     }
+
+    #[expect(clippy::too_many_arguments, reason = "internal batch pump helper")]
+    fn admit_batch_jobs<F>(
+        &self,
+        partition: &NetworkPartitionKey,
+        limit: usize,
+        config: &BatchConfig<'_>,
+        waiting: &mut VecDeque<BatchJob>,
+        in_flight: &mut Vec<InFlightLoad>,
+        completed: &mut Vec<BatchResult>,
+        on_complete: &mut F,
+    ) where
+        F: FnMut(&BatchJob, &Result<ReadyBody, ResourceFailure>) -> Vec<BatchJob>,
+    {
+        while in_flight.len() < limit
+            && let Some(job) = waiting.pop_front()
+        {
+            let remaining = config
+                .page_deadline
+                .saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                let failure = ResourceFailure::new(
+                    job.key.clone(),
+                    Some(job.key.clone()),
+                    ResourceFailureReason::Deadline,
+                );
+                record_batch_completion(job, Err(failure), waiting, completed, on_complete);
+                continue;
+            }
+            let budget = config.resource_timeout.min(remaining);
+            let mut desc = RequestDescriptor::get(&job.key, partition.clone());
+            desc.client_origin = Some(partition.origin.clone());
+            desc.timeouts = bounded_timeouts(budget);
+            match self.service.start(desc) {
+                Ok((id, rx)) => in_flight.push(InFlightLoad {
+                    job,
+                    id,
+                    rx,
+                    head: None,
+                    body: Vec::new(),
+                    deadline: Instant::now() + budget,
+                }),
+                Err(error) => {
+                    let failure = transport_failure(&job.key, error);
+                    record_batch_completion(job, Err(failure), waiting, completed, on_complete);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct BatchConfig<'a> {
+    pub(crate) max_in_flight: usize,
+    pub(crate) resource_timeout: Duration,
+    pub(crate) page_deadline: Instant,
+    pub(crate) cancelled: Option<&'a AtomicBool>,
+}
+
+fn record_batch_completion<F>(
+    job: BatchJob,
+    outcome: Result<ReadyBody, ResourceFailure>,
+    waiting: &mut VecDeque<BatchJob>,
+    completed: &mut Vec<BatchResult>,
+    on_complete: &mut F,
+) where
+    F: FnMut(&BatchJob, &Result<ReadyBody, ResourceFailure>) -> Vec<BatchJob>,
+{
+    let follow_ups = on_complete(&job, &outcome);
+    waiting.extend(follow_ups);
+    let slot = match outcome {
+        Ok(body) => Slot::from(body),
+        Err(failure) => Slot::Failed(failure),
+    };
+    completed.push(BatchResult {
+        is_module: job.module_depth.is_some(),
+        key: job.key,
+        slot,
+    });
 }
 
 pub(crate) struct BatchJob {
@@ -1314,10 +1350,12 @@ impl NetLoader {
             self.profile.execute_batch(
                 &self.partition,
                 jobs,
-                self.policy.workers(),
-                self.policy.resource_timeout,
-                self.deadline.get(),
-                None,
+                BatchConfig {
+                    max_in_flight: self.policy.workers(),
+                    resource_timeout: self.policy.resource_timeout,
+                    page_deadline: self.deadline.get(),
+                    cancelled: None,
+                },
                 |job, outcome| {
                     let Ok(body) = outcome else {
                         return Vec::new();
@@ -2027,10 +2065,12 @@ pub fn fetch_scripts_batch(
         .execute_batch(
             &partition,
             jobs,
-            max_in_flight,
-            budget,
-            page_deadline,
-            None,
+            BatchConfig {
+                max_in_flight,
+                resource_timeout: budget,
+                page_deadline,
+                cancelled: None,
+            },
             |_, _| Vec::new(),
         )
         .into_iter()

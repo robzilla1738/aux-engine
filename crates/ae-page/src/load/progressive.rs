@@ -520,10 +520,12 @@ impl ProgressiveNavigation {
             let _ = profile.execute_batch(
                 &partition,
                 jobs,
-                policy.workers().min(6),
-                policy.resource_timeout,
-                deadline,
-                Some(&cancelled),
+                super::net_loader::BatchConfig {
+                    max_in_flight: policy.workers().min(6),
+                    resource_timeout: policy.resource_timeout,
+                    page_deadline: deadline,
+                    cancelled: Some(&cancelled),
+                },
                 |job, outcome| {
                     let kind = items_by_url
                         .get(&job.key)
@@ -799,10 +801,12 @@ fn run_background_subresource_pool(
         let _ = ctx.profile.execute_batch(
             partition,
             jobs,
-            max_in_flight,
-            ctx.policy.resource_timeout,
-            page_deadline,
-            Some(&ctx.cancelled),
+            super::net_loader::BatchConfig {
+                max_in_flight,
+                resource_timeout: ctx.policy.resource_timeout,
+                page_deadline,
+                cancelled: Some(&ctx.cancelled),
+            },
             |job, outcome| {
                 let kind = kinds
                     .get(&job.key)
@@ -1157,10 +1161,12 @@ fn fetch_critical_resources(
     let _ = profile.execute_batch(
         partition,
         initial_jobs,
-        policy.workers().clamp(1, 6),
-        policy.resource_timeout,
-        page_deadline,
-        Some(cancelled),
+        super::net_loader::BatchConfig {
+            max_in_flight: policy.workers().clamp(1, 6),
+            resource_timeout: policy.resource_timeout,
+            page_deadline,
+            cancelled: Some(cancelled),
+        },
         |job, outcome| {
             let Some((kind, depth)) = meta.get(&job.key).copied() else {
                 return Vec::new();

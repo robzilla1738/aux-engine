@@ -300,6 +300,7 @@ dependencies = [
  "ae-text",
  "ae-url",
  "ae-xml",
+ "rustls",
 ]
 
 [[package]]

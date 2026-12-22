@@ -5,7 +5,7 @@
 use std::io;
 use std::path::PathBuf;
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ae_base::{SiteKey, StoragePartitionId};
 use ae_ipc_schema::generated::storage::{
@@ -178,17 +178,11 @@ fn verify_isolation_and_validation(
     Ok(())
 }
 
-fn verify_recovery_after_kill(
+/// Reads back every value committed before the kill.
+fn expect_committed_values(
     client: &mut StorageProcessClient,
     scope_a: &StorageScopeHeader,
-    initial_pid: u32,
 ) -> Result<(), String> {
-    let status = Command::new("kill")
-        .args(["-9", &initial_pid.to_string()])
-        .status()
-        .map_err(|e| e.to_string())?;
-    assert!(status.success(), "kill -9 failed");
-
     for (id, k, expected) in [
         (8, "session", "relaxed-val"),
         (9, "token", "strict-val"),
@@ -215,6 +209,30 @@ fn verify_recovery_after_kill(
                 blob_pipe: None,
             }
         );
+    }
+    Ok(())
+}
+
+fn verify_recovery_after_kill(
+    client: &mut StorageProcessClient,
+    scope_a: &StorageScopeHeader,
+    initial_pid: u32,
+) -> Result<(), String> {
+    let status = Command::new("kill")
+        .args(["-9", &initial_pid.to_string()])
+        .status()
+        .map_err(|e| e.to_string())?;
+    assert!(status.success(), "kill -9 failed");
+
+    // `kill` returns before the worker is gone (on Linux it dies through its PID
+    // namespace supervisor), so read until the restart is seen: each read must be right.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while client.restart_count() == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "storage process was not restarted after SIGKILL"
+        );
+        expect_committed_values(client, scope_a)?;
     }
     assert_eq!(client.restart_count(), 1);
     assert_ne!(client.child_pid(), initial_pid);

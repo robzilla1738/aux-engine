@@ -7,6 +7,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ae_storage_kv::{DurableStore, KvError};
 
+/// Commits that warm the allocator and the page cache of a fresh log segment.
+const WARM_COMMITS: usize = 64;
+
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 struct TempDir {
@@ -56,28 +59,44 @@ fn fill_inline_db(
     Ok(())
 }
 
-fn median_commit_time(store: &mut DurableStore, iterations: usize) -> Result<Duration, KvError> {
-    // Warm up allocator and OS page cache for the fresh WAL segment.
-    for i in 0..32 {
-        let mut tx = store.transaction();
-        tx.insert(
-            format!("probe/warm/{i:04}").as_bytes(),
-            b"warmup-value-0123456789",
-        )?;
-        store.commit(tx)?;
+fn timed_commit(store: &mut DurableStore, index: usize) -> Result<Duration, KvError> {
+    let key = format!("probe/{index:06}");
+    let value = format!("val-{index:06}-0123456789abcdef0123456789abcdef");
+    let start = Instant::now();
+    let mut tx = store.transaction();
+    tx.insert(key.as_bytes(), value.as_bytes())?;
+    store.commit(tx)?;
+    Ok(start.elapsed())
+}
+
+/// Median commit time of two stores measured in alternation, so that clock
+/// frequency, scheduling, and page cache changes reach both of them alike.
+fn paired_median_commit_times(
+    first: &mut DurableStore,
+    second: &mut DurableStore,
+    iterations: usize,
+) -> Result<(Duration, Duration), KvError> {
+    let mut first_samples = Vec::with_capacity(iterations);
+    let mut second_samples = Vec::with_capacity(iterations);
+    for index in 0..WARM_COMMITS + iterations {
+        let (a, b) = if index % 2 == 0 {
+            let a = timed_commit(first, index)?;
+            (a, timed_commit(second, index)?)
+        } else {
+            let b = timed_commit(second, index)?;
+            (timed_commit(first, index)?, b)
+        };
+        if index >= WARM_COMMITS {
+            first_samples.push(a);
+            second_samples.push(b);
+        }
     }
-    let mut samples = Vec::with_capacity(iterations);
-    for i in 0..iterations {
-        let key = format!("probe/{i:06}");
-        let value = format!("val-{i:06}-0123456789abcdef0123456789abcdef");
-        let start = Instant::now();
-        let mut tx = store.transaction();
-        tx.insert(key.as_bytes(), value.as_bytes())?;
-        store.commit(tx)?;
-        samples.push(start.elapsed());
-    }
-    samples.sort();
-    Ok(samples[samples.len() / 2])
+    first_samples.sort();
+    second_samples.sort();
+    Ok((
+        first_samples[iterations / 2],
+        second_samples[iterations / 2],
+    ))
 }
 
 fn current_rss_bytes() -> Option<u64> {
@@ -99,14 +118,12 @@ fn commit_cost_does_not_scale_with_db_size_medium() -> Result<(), KvError> {
     let small_dir = TempDir::new("1m");
     let mut small = DurableStore::create(&small_dir.path)?;
     fill_inline_db(&mut small, 1024 * 1024, value_size, 256)?;
-    let small_median = median_commit_time(&mut small, 501)?;
-    drop(small);
 
     let medium_dir = TempDir::new("32m");
     let mut medium = DurableStore::create(&medium_dir.path)?;
     fill_inline_db(&mut medium, 32 * 1024 * 1024, value_size, 512)?;
-    let medium_median = median_commit_time(&mut medium, 501)?;
-    drop(medium);
+
+    let (small_median, medium_median) = paired_median_commit_times(&mut small, &mut medium, 2_001)?;
 
     let small_ns = small_median.as_nanos().max(1);
     let medium_ns = medium_median.as_nanos();
@@ -161,17 +178,7 @@ fn commit_cost_1mib_vs_1gib_within_10_percent() -> Result<(), KvError> {
         );
     }
 
-    // Interleave 5 rounds of 501 commits on 1 MiB and 1 GiB to remove thermal/drift bias.
-    let mut small_rounds = Vec::with_capacity(5);
-    let mut large_rounds = Vec::with_capacity(5);
-    for _ in 0..5 {
-        small_rounds.push(median_commit_time(&mut small, 501)?);
-        large_rounds.push(median_commit_time(&mut large, 501)?);
-    }
-    small_rounds.sort();
-    large_rounds.sort();
-    let small_median = small_rounds[2];
-    let large_median = large_rounds[2];
+    let (small_median, large_median) = paired_median_commit_times(&mut small, &mut large, 2_505)?;
 
     let small_ns = small_median.as_nanos().max(1);
     let large_ns = large_median.as_nanos();

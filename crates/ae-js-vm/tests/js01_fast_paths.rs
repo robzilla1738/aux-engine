@@ -102,6 +102,29 @@ fn array_fast_paths_bail_out_for_proto_indices_getters_and_non_writable_slots()
          [threwRo, threwLen, hits, sets.join(','), got, acc.length, roHits, threwAccRo].join('|');",
     )?;
     assert_eq!(special_value, "true|true|1|2|42|2|1|true");
+
+    let non_ext = eval(
+        "function threwTypeError(fn) {
+           try { fn(); return false; } catch (e) { return e instanceof TypeError; }
+         }
+         var u = [1, 2];
+         Object.preventExtensions(u);
+         var sp = [1, 2];
+         Object.preventExtensions(sp);
+         var shHole = [1, , 3];
+         Object.preventExtensions(shHole);
+         var shDense = [1, 2];
+         Object.preventExtensions(shDense);
+         var shifted = shDense.shift();
+         [
+           threwTypeError(function () { u.unshift(0); }),
+           threwTypeError(function () { sp.splice(0, 0, 0); }),
+           threwTypeError(function () { shHole.shift(); }),
+           shifted,
+           shDense.join(',')
+         ].join('|');",
+    )?;
+    assert_eq!(non_ext, "true|true|true|1|2");
     Ok(())
 }
 

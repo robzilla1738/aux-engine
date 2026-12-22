@@ -21,7 +21,9 @@ fn dense_plain_array<'gc>(
     };
     let (is_eligible, len) = {
         let object = vm.scope.get(cell).map_err(fail_gc)?;
-        if object.kind != KIND_ARRAY || (need_writable_len && !object.length_writable) {
+        if object.kind != KIND_ARRAY
+            || (need_writable_len && (!object.length_writable || !object.extensible))
+        {
             return Ok(None);
         }
         let len_f = object.length;

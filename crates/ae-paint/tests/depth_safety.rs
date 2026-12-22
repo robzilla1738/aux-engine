@@ -28,19 +28,19 @@ fn run_on_8mib(work: impl FnOnce() -> TestResult + Send + 'static) -> TestResult
 fn block_style() -> ComputedStyle {
     let mut properties = ae_style::PropertyMap::default();
     properties.insert(
-        "display".to_owned(),
+        "display",
         compute_value("display", &parse_component_values_str("block")),
     );
     properties.insert(
-        "background-color".to_owned(),
+        "background-color",
         compute_value("background-color", &parse_component_values_str("red")),
     );
     properties.insert(
-        "width".to_owned(),
+        "width",
         compute_value("width", &parse_component_values_str("10px")),
     );
     properties.insert(
-        "height".to_owned(),
+        "height",
         compute_value("height", &parse_component_values_str("10px")),
     );
     ComputedStyle {

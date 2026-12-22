@@ -851,8 +851,8 @@ mod tests {
         let mut buf = [0u8; 64];
         assert!(early.read(&mut buf).is_ok());
         assert_eq!(
-            early.read(&mut buf).unwrap_err().kind(),
-            std::io::ErrorKind::UnexpectedEof
+            early.read(&mut buf).err().map(|e| e.kind()),
+            Some(std::io::ErrorKind::UnexpectedEof)
         );
 
         let mut complete = WptTlsStream::new(EofAfter(b"HTTP/1.1 200 OK\r\n\r\nbody", false));

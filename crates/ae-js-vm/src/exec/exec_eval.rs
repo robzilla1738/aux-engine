@@ -34,9 +34,20 @@ mod shadow_realm;
 /// Longest ASCII text [`Interp::with_string_units`] widens instead of caching.
 const SHORT_TEXT_UNITS: usize = 64;
 
-/// How many script frames may be live at once. Pages in the wild recurse up to
-/// what the other engines allow, roughly ten to thirty thousand plain calls.
-const MAX_FRAMES: usize = 32_768;
+/// How many script frames may be live at once.
+///
+/// Strict calls in tail position keep their frame here, while ECMA-262 §15.10.3
+/// lets a script chain them without end. Test262 settles for a chain of 100,000,
+/// so the limit has to leave room for that. A small frame takes about 1.2 KiB,
+/// which puts endless recursion at some 150 MiB before it is stopped.
+const MAX_FRAMES: usize = 1 << 17;
+
+/// How many register and argument slots all live frames may hold together,
+/// each [`crate::frame::TAGGED_SLOT_BYTES`] wide: 64 MiB. That is 32 slots a
+/// call at [`MAX_FRAMES`]. Larger functions get fewer calls, because what they
+/// hold elsewhere grows with their locals and arguments and is far bigger than
+/// the slots themselves.
+const MAX_LIVE_SLOTS: usize = 1 << 22;
 
 impl<'gc> Interp<'gc> {
     pub(crate) fn fail_to_vm(&mut self, fail: Fail<'gc>) -> VmError {
@@ -223,12 +234,24 @@ impl<'gc> Interp<'gc> {
         Ok(())
     }
 
-    /// Refuses another interpreter frame past [`MAX_FRAMES`]. Script calling
-    /// script uses heap, not native stack, so [`Self::check_stack`] alone
-    /// would let `function f() { f() }` run until memory was gone.
+    /// Register and argument slots all live frames hold together.
+    #[inline]
+    pub(crate) fn live_slots(&self) -> usize {
+        self.frames.last().map_or(0, |frame| {
+            frame
+                .slots_below
+                .saturating_add(frame.regs.slot_count())
+                .saturating_add(frame.args.len())
+        })
+    }
+
+    /// Refuses another interpreter frame past [`MAX_FRAMES`] or
+    /// [`MAX_LIVE_SLOTS`]. Script calling script uses heap, not native stack,
+    /// so [`Self::check_stack`] alone would let `function f() { f() }` run
+    /// until memory was gone.
     #[inline]
     pub(crate) fn check_frames(&mut self) -> Result<(), Fail<'gc>> {
-        if self.frames.len() >= MAX_FRAMES {
+        if self.frames.len() >= MAX_FRAMES || self.live_slots() >= MAX_LIVE_SLOTS {
             return Err(self.stack_exhausted());
         }
         Ok(())

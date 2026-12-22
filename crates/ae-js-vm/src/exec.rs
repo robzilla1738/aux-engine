@@ -2336,6 +2336,9 @@ struct Frame<'gc> {
     /// `native_callees.len()` when this frame was pushed. A longer list means
     /// a builtin is the running context; an equal list means this frame is.
     native_depth: usize,
+    /// `Interp::live_slots` when this frame was pushed, which lets the total
+    /// be bounded without walking the stack.
+    slots_below: usize,
 }
 
 struct Meta {

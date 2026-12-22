@@ -13496,6 +13496,7 @@ impl<'gc> Interp<'gc> {
         callee: Val<'gc>,
     ) -> Result<(), Fail<'gc>> {
         self.check_frames()?;
+        let slots_below = self.live_slots();
         let meta = self.meta(func)?;
         let env_base = self.envs.len();
         let super_property = callee
@@ -13560,6 +13561,7 @@ impl<'gc> Interp<'gc> {
             arg_base,
             mark_base,
             native_depth: self.native_callees.len(),
+            slots_below,
         });
         Ok(())
     }

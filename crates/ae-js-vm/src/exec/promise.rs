@@ -2994,6 +2994,7 @@ impl<'gc> Interp<'gc> {
             return Err(host("async continuation register count mismatch"));
         }
         let regs = crate::frame::Registers::from_slots(regs);
+        let slots_below = self.live_slots();
         let depth = self.frames.len();
         let env_base = self.envs.len();
         let arg_base = self.arg_stack.len();
@@ -3057,6 +3058,7 @@ impl<'gc> Interp<'gc> {
             arg_base,
             mark_base,
             native_depth: self.native_callees.len(),
+            slots_below,
         });
         self.exception = if exception_present {
             Some(exception)

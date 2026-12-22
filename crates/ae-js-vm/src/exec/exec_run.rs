@@ -895,6 +895,7 @@ impl<'gc> Interp<'gc> {
             arg_base: 0,
             mark_base: 0,
             native_depth: self.native_callees.len(),
+            slots_below: 0,
         });
         self.returned = None;
         self.throw_floor = 0;

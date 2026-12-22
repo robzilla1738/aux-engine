@@ -293,6 +293,43 @@ fn script_recursion_stays_deep_enough_for_real_code() -> TestResult {
 }
 
 #[test]
+fn strict_calls_in_tail_position_can_chain_a_hundred_thousand_deep() -> TestResult {
+    // ECMA-262 §15.10 positions, at the depth Test262 asks for.
+    for body in [
+        "if (n === 0) { return 'done'; } return f(n - 1);",
+        "return n === 0 ? 'done' : f(n - 1);",
+        "return (n === 0 && 'done') || f(n - 1);",
+        "return n === 0 ? 'done' : (0, f(n - 1));",
+        "while (true) { return n === 0 ? 'done' : f(n - 1); }",
+        "switch (n) { case 0: return 'done'; default: return f(n - 1); }",
+        "try { } finally { return n === 0 ? 'done' : f(n - 1); }",
+        "function id(value) { return value; } return n === 0 ? id('done') : f(n - 1, id);",
+    ] {
+        let source = format!(
+            "(function () {{ 'use strict'; function f(n) {{ {body} }} return f(100000); }})()"
+        );
+        assert_eq!(eval(&source)?, "done", "{body}");
+    }
+    Ok(())
+}
+
+#[test]
+fn endless_recursion_of_a_large_function_is_stopped_by_what_it_holds() -> TestResult {
+    // Far fewer calls than small functions get, or their locals alone would
+    // take gigabytes.
+    let locals: Vec<String> = (0..4000).map(|index| format!("v{index} = 1")).collect();
+    let source = format!(
+        "var depth = 0, caught;
+         function wide() {{ depth++; let {}; wide(); }}
+         try {{ wide(); }} catch (error) {{ caught = error; }}
+         caught instanceof RangeError && depth > 100 && depth < 2000",
+        locals.join(", ")
+    );
+    assert_eq!(eval(&source)?, "true");
+    Ok(())
+}
+
+#[test]
 fn a_builtin_that_moves_its_callee_keeps_the_callback_error() -> TestResult {
     // The callback allocates enough for collections to move the builtin while
     // it runs. Its exception must still reach the page as it was thrown.

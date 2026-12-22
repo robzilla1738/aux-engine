@@ -1746,7 +1746,11 @@ impl GcHeap {
     ) -> Result<CompressedPtr, GcError> {
         let size = size_of::<T>();
         let align = align_of::<T>();
-        let dom_slot = value.dom_node_slot();
+        let dom_slot = if T::MAY_HAVE_DOM_SLOT {
+            value.dom_node_slot()
+        } else {
+            None
+        };
         let active_epoch = self.satb.is_active().then(|| self.satb.current_epoch());
 
         let (ptr, region) = if let Some(block_offset) = sparse_block_offset {
@@ -2060,6 +2064,10 @@ impl GcHeap {
     /// barrier transaction replaces it, the previous slot is queued unless another live cell
     /// still records that exact index and generation.
     fn sync_dom_slot_ownership(&mut self, ptr: CompressedPtr) {
+        // Every barrier transaction ends here. A cell of a type without a slot never records one.
+        if self.trusted.type_has_no_dom_slot(ptr) {
+            return;
+        }
         let Some(record) = self.trusted.get_cell(ptr) else {
             return;
         };

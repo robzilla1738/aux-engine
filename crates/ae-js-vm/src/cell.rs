@@ -1031,6 +1031,27 @@ impl JsCell {
             .map_or(&[], |e| e.code_units.as_slice())
     }
 
+    /// Whether the cell is a primitive String rather than a String wrapper
+    /// object (ECMA-262 §6.1.4, §10.4.3).
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_primitive_string(&self) -> bool {
+        self.kind == KIND_STRING && !self.derived && !self.extensible
+    }
+
+    /// The text of a string cell, unless the text may only approximate the
+    /// string's code units.
+    ///
+    /// A string with unpaired surrogates keeps its units beside a copy of the
+    /// text in which each one became U+FFFD. That replacement takes three
+    /// bytes, so as many bytes as units means that the text is ASCII and exact.
+    #[inline]
+    #[must_use]
+    pub(crate) fn exact_text(&self) -> Option<&str> {
+        let units = self.code_units_slice().len();
+        (units == 0 || units == self.text.len()).then_some(self.text.as_str())
+    }
+
     /// Borrow indexed elements table if allocated.
     #[inline]
     #[must_use]
@@ -1194,9 +1215,21 @@ impl JsCell {
     /// `O(1)` own string-property slot lookup when indexed, linear scan on small objects.
     #[inline]
     #[must_use]
-    pub(crate) fn prop_pos_str(&self, key: &str) -> Option<usize> {
+    pub(crate) fn prop_pos_name(&self, key: &Name) -> Option<usize> {
         if let Some(index) = &self.prop_index {
             return index.str_keys.get(key).copied();
+        }
+        self.props
+            .iter()
+            .position(|prop| matches!(&prop.key, Key::Str(found) if found == key))
+    }
+
+    /// [`Self::prop_pos_name`] for a key that is not held as a [`Name`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn prop_pos_str(&self, key: &str) -> Option<usize> {
+        if let Some(index) = &self.prop_index {
+            return index.str_keys.get(key.as_bytes()).copied();
         }
         self.props
             .iter()
@@ -1283,7 +1316,7 @@ impl JsCell {
     pub(crate) fn binding_pos(&self, name: &str) -> Option<usize> {
         let env = self.env_bindings.as_deref()?;
         if let Some(index) = &env.index {
-            return index.names.get(name).copied();
+            return index.names.get(name.as_bytes()).copied();
         }
         env.list.iter().position(|b| b.name == name)
     }

@@ -17,7 +17,11 @@ use std::sync::Arc;
 /// makes [`Name`] exactly as large as a `String`.
 const INLINE_BYTES: usize = 22;
 
-#[derive(Clone)]
+/// Two equal texts always have equal representations: the text's length alone
+/// picks the variant, and unused inline bytes are zero. The derived comparison
+/// is therefore text equality, and for short names it compares whole fixed-size
+/// values without a call.
+#[derive(Clone, PartialEq, Eq)]
 enum Repr {
     /// The first `len` bytes of `bytes` are valid UTF-8; the rest are zero.
     Inline {
@@ -28,7 +32,7 @@ enum Repr {
 }
 
 /// Text of a property key or binding name.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Name(Repr);
 
 impl Name {
@@ -102,19 +106,12 @@ impl AsRef<str> for Name {
     }
 }
 
-impl Borrow<str> for Name {
-    fn borrow(&self) -> &str {
-        self.as_str()
+/// Maps keyed by name are searched by UTF-8 bytes, so a lookup never decodes.
+impl Borrow<[u8]> for Name {
+    fn borrow(&self) -> &[u8] {
+        self.as_bytes()
     }
 }
-
-impl PartialEq for Name {
-    fn eq(&self, other: &Self) -> bool {
-        self.as_bytes() == other.as_bytes()
-    }
-}
-
-impl Eq for Name {}
 
 impl PartialEq<str> for Name {
     fn eq(&self, other: &str) -> bool {
@@ -134,10 +131,10 @@ impl PartialEq<String> for Name {
     }
 }
 
-/// Agrees with `str`, as [`Borrow`] requires for map lookups by text.
+/// Agrees with `[u8]`, as [`Borrow`] requires for map lookups by text.
 impl Hash for Name {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.as_str().hash(state);
+        self.as_bytes().hash(state);
     }
 }
 
@@ -225,12 +222,12 @@ mod tests {
     }
 
     #[test]
-    fn maps_keyed_by_name_find_plain_text() {
+    fn maps_keyed_by_name_find_plain_bytes() {
         let long = "a property name longer than the inline limit";
         let map: HashMap<Name, u32> = [(Name::from("x"), 1), (Name::from(long), 2)].into();
-        assert_eq!(map.get("x"), Some(&1));
-        assert_eq!(map.get(long), Some(&2));
-        assert_eq!(map.get("y"), None);
+        assert_eq!(map.get("x".as_bytes()), Some(&1));
+        assert_eq!(map.get(long.as_bytes()), Some(&2));
+        assert_eq!(map.get("y".as_bytes()), None);
     }
 
     #[test]

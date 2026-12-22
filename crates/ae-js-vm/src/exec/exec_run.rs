@@ -100,7 +100,7 @@ pub(crate) fn prop_matches(key: &Key, want: &PKey) -> bool {
 #[inline]
 pub(crate) fn prop_pos_pkey(object: &JsCell, want: &PKey) -> Option<usize> {
     match want {
-        PKey::Str(name) => object.prop_pos_str(name),
+        PKey::Str(name) => object.prop_pos_name(name),
         PKey::Sym(sym) => object.prop_pos_sym(*sym),
         PKey::Index(index) => {
             if object.prop_index.is_some() {
@@ -951,8 +951,17 @@ impl<'gc> Interp<'gc> {
             .fuel
             .checked_sub(1)
             .ok_or_else(|| host("instruction fuel exhausted"))?;
-        if self.fuel.trailing_zeros() >= 12
-            && let Some(deadline) = self.eval_deadline
+        if self.fuel.trailing_zeros() >= 12 {
+            return self.check_deadline();
+        }
+        Ok(())
+    }
+
+    /// Reads the clock, so [`Self::charge_step`] asks only once in 4,096 steps.
+    #[cold]
+    #[inline(never)]
+    fn check_deadline(&self) -> Result<(), Fail<'gc>> {
+        if let Some(deadline) = self.eval_deadline
             && std::time::Instant::now() >= deadline
         {
             return Err(host("evaluation wall-clock deadline exceeded"));

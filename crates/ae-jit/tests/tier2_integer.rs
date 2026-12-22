@@ -803,7 +803,7 @@ fn negative_zero_argument_replays_the_region_start() -> Test {
     let run = run_function(source, 1)?;
     assert_eq!(run.path, Tier1Path::Interpreted, "{run:?}");
     assert_eq!(run.bailouts.len(), 1, "{run:?}");
-    assert_eq!(run.bailouts[0].pc, 10, "{run:?}");
+    assert_eq!(run.bailouts[0].pc, 7, "{run:?}");
     assert_eq!(
         run.bailouts[0].reason,
         BailoutReason::NameNotInt32 {

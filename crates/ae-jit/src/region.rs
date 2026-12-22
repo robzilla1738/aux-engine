@@ -3881,7 +3881,7 @@ impl<'a> BranchPlanner<'a> {
             let op = self
                 .ops
                 .get(pc)
-                .cloned()
+                .copied()
                 .ok_or(UnsupportedReason::NoRegion)?;
             match op {
                 Op::Return { src } => {

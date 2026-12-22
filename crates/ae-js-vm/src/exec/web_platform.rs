@@ -1636,7 +1636,7 @@ fn dm_read_init<'gc>(vm: &mut Interp<'gc>, init: Val<'gc>) -> Result<([f64; 16],
     if vm.is_undefined(init) {
         return Ok((IDENTITY, true));
     }
-    if vm.primitive_string(init)?.is_some() {
+    if vm.is_primitive_string(init)? {
         let s = vm.to_string(init)?;
         return parse_transform_string(&s).map_err(|msg| vm.dom_exception("SyntaxError", msg));
     }

@@ -166,15 +166,15 @@ fn callee_region_completes() -> Test {
     let program = ae_jit::tier1_function(source, 1)?.map_err(|reason| reason.to_string())?;
     let plan = program.plan();
     assert_eq!(plan.function, 1);
-    assert_eq!(plan.start_pc, 7);
-    assert_eq!(plan.return_pc, 10);
+    assert_eq!(plan.start_pc, 4);
+    assert_eq!(plan.return_pc, 7);
     assert_eq!(plan.args, 1);
     assert_eq!(plan.guards.len(), 1);
-    assert_eq!(plan.guards[0].pc, 7);
+    assert_eq!(plan.guards[0].pc, 4);
     assert_eq!(
         plan.guards[0].guard,
         Guard::Int32 {
-            source: ValueSource::Name(2),
+            source: ValueSource::Name(1),
             arg: 0,
         }
     );
@@ -210,7 +210,7 @@ fn natural_deopt_on_a_callee_frame() -> Test {
         run.bailouts,
         vec![Bailout {
             function: 1,
-            pc: 7,
+            pc: 4,
             reason: BailoutReason::NameNotInt32 {
                 name: "x".to_owned()
             },

@@ -482,7 +482,7 @@ impl ConcurrentCellDirectory {
 #[derive(Debug)]
 pub struct TrustedSpace {
     descriptors: Vec<TypeDescriptor>,
-    type_id_to_desc: HashMap<TypeId, TypeDescriptorId>,
+    type_id_to_desc: HashMap<TypeId, TypeDescriptorId, CellBuildHasher>,
     cells: CellMap<CellRecord>,
     /// Start address and type of every cell in `cells`, plus the tombstone Final Remark sets on a
     /// dead cell whose record waits for sweep. Validated accesses read only this map.
@@ -526,7 +526,7 @@ impl TrustedSpace {
     pub(crate) fn with_nursery_bounds(nursery_start: usize, nursery_semi_bytes: usize) -> Self {
         Self {
             descriptors: Vec::new(),
-            type_id_to_desc: HashMap::new(),
+            type_id_to_desc: HashMap::default(),
             cells: CellMap::default(),
             starts: CellStarts::default(),
             live_list: Vec::new(),
@@ -1180,6 +1180,23 @@ impl TrustedSpace {
         &self,
         ptr: CompressedPtr,
     ) -> Result<VerifiedCell<T>, GcError> {
+        if let CellStart::Live(id) = self.starts.get(ptr)
+            && let Some(desc) = self.descriptors.get(id.0 as usize)
+            && desc.type_id == TypeId::of::<T>()
+        {
+            return Ok(VerifiedCell::new_verified(ptr));
+        }
+        self.verify_live_in_full(ptr)
+    }
+
+    /// [`Self::verify_live`] for everything but a match on the first look: a type whose descriptor
+    /// index does not fit the start map, or an error to describe.
+    #[cold]
+    #[inline(never)]
+    fn verify_live_in_full<T: 'static>(
+        &self,
+        ptr: CompressedPtr,
+    ) -> Result<VerifiedCell<T>, GcError> {
         let descriptor_id = match self.starts.get(ptr) {
             CellStart::Live(id) => id,
             CellStart::LiveWide => {
@@ -1212,6 +1229,13 @@ impl TrustedSpace {
             CellStart::Dead => Err(GcError::InvalidPointer(ptr)),
             CellStart::Live(_) | CellStart::LiveWide => Ok(()),
         }
+    }
+
+    /// Whether `ptr` is a live cell whose type can never own a DOM node slot. `false` also covers
+    /// every cell the start map alone cannot answer for.
+    pub(crate) fn type_has_no_dom_slot(&self, ptr: CompressedPtr) -> bool {
+        matches!(self.starts.get(ptr), CellStart::Live(id)
+            if self.descriptors.get(id.0 as usize).is_some_and(|desc| !desc.may_have_dom_slot))
     }
 
     /// Whether the start map and the cell records name the same cells with the same types.

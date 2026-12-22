@@ -89,7 +89,7 @@ impl<'gc> Interp<'gc> {
         if self.is_callable(val)? {
             return Ok("function".to_owned());
         }
-        if self.primitive_string(val)?.is_some() {
+        if self.is_primitive_string(val)? {
             return Ok("string".to_owned());
         }
         if self.is_null(val) || self.is_object(val)? {
@@ -388,10 +388,7 @@ impl<'gc> Interp<'gc> {
         // One verified read supplies both the kind and the flags; a second
         // lookup for the same cell would double the cost of every access.
         let object = self.scope.get(cell).map_err(fail_gc)?;
-        Ok(!matches!(
-            (object.kind, object.derived, object.extensible),
-            (KIND_STRING, false, false)
-        ))
+        Ok(!object.is_primitive_string())
     }
 
     pub(crate) fn is_callable(&self, val: Val<'gc>) -> Result<bool, Fail<'gc>> {
@@ -448,6 +445,15 @@ impl<'gc> Interp<'gc> {
             (cell_ref.kind, cell_ref.derived)
         };
         Ok(kind == KIND_STRING && !derived)
+    }
+
+    /// Whether `val` is a primitive String, without copying its text.
+    pub(crate) fn is_primitive_string(&self, val: Val<'gc>) -> Result<bool, Fail<'gc>> {
+        let Some(cell) = val.cell else {
+            return Ok(false);
+        };
+        let object = self.scope.get(cell).map_err(fail_gc)?;
+        Ok(object.is_primitive_string())
     }
 
     pub(crate) fn primitive_string(&self, val: Val<'gc>) -> Result<Option<String>, Fail<'gc>> {
@@ -736,7 +742,7 @@ impl<'gc> Interp<'gc> {
         if self.is_object(val)? {
             return Ok(val);
         }
-        if self.primitive_string(val)?.is_some() {
+        if self.is_primitive_string(val)? {
             let units = self.string_units(val)?;
             return self.new_string_box_units(&units);
         }
@@ -781,6 +787,13 @@ impl<'gc> Interp<'gc> {
     /// than being passed through `ToString`.
     #[allow(clippy::wrong_self_convention)]
     pub(crate) fn to_property_key(&mut self, val: Val<'gc>) -> Result<PKey, Fail<'gc>> {
+        // A primitive string is its own `ToString`, so its text is read in place.
+        if let Some(cell) = val.cell {
+            let object = self.scope.get(cell).map_err(fail_gc)?;
+            if object.is_primitive_string() {
+                return Ok(super::exec_run::parse_key(&object.text));
+            }
+        }
         let prim = if self.is_object(val)? {
             self.to_primitive(val, Hint::String)?
         } else {
@@ -796,13 +809,6 @@ impl<'gc> Interp<'gc> {
         // through here once per element write.
         if let Some(index) = numeric_index(prim) {
             return Ok(PKey::Index(index));
-        }
-        // A primitive string is its own `ToString`, so its text is read in place.
-        if let Some(cell) = prim.cell {
-            let object = self.scope.get(cell).map_err(fail_gc)?;
-            if object.kind == KIND_STRING && !object.derived && !object.extensible {
-                return Ok(super::exec_run::parse_key(&object.text));
-            }
         }
         let text = self.to_string(prim)?;
         Ok(super::exec_run::parse_key(&text))
@@ -955,6 +961,14 @@ impl<'gc> Interp<'gc> {
     }
 
     fn loose_eq(&mut self, left: Val<'gc>, right: Val<'gc>) -> Result<bool, Fail<'gc>> {
+        // `x == null` converts nothing: null and undefined equal only each other
+        // and, per ECMA-262 §B.5.4, an [[IsHTMLDDA]] object.
+        match (self.is_nullish(left), self.is_nullish(right)) {
+            (true, true) => return Ok(true),
+            (true, false) => return self.is_html_dda(right),
+            (false, true) => return self.is_html_dda(left),
+            (false, false) => {}
+        }
         // Every `ToPrimitive` below runs page script, and each branch reads the
         // other operand afterwards. Both operands are native roots that the
         // body rereads through their pins, so a `valueOf` that scavenges the
@@ -963,16 +977,6 @@ impl<'gc> Interp<'gc> {
             let left = vm.root_native(left);
             let right = vm.root_native(right);
             if vm.strict_eq(left.get(vm), right.get(vm))? {
-                return Ok(true);
-            }
-            if vm.is_nullish(left.get(vm)) && vm.is_nullish(right.get(vm)) {
-                return Ok(true);
-            }
-            // Spec: ECMA-262 §B.5.4 — an [[IsHTMLDDA]] object compares equal to
-            // null and undefined under loose equality.
-            if (vm.is_html_dda(left.get(vm))? && vm.is_nullish(right.get(vm)))
-                || (vm.is_html_dda(right.get(vm))? && vm.is_nullish(left.get(vm)))
-            {
                 return Ok(true);
             }
             // Spec: ECMA-262 §7.2.14 `BigInt` steps (vs String via
@@ -1004,7 +1008,7 @@ impl<'gc> Interp<'gc> {
                 }
             }
             if let Some(number) = vm.as_number(left.get(vm)) {
-                if vm.primitive_string(right.get(vm))?.is_some() {
+                if vm.is_primitive_string(right.get(vm))? {
                     let other = vm.to_number(right.get(vm))?;
                     return Ok(value::number_strict_eq(number, other));
                 }
@@ -1018,7 +1022,7 @@ impl<'gc> Interp<'gc> {
                 }
             }
             if let Some(number) = vm.as_number(right.get(vm)) {
-                if vm.primitive_string(left.get(vm))?.is_some() {
+                if vm.is_primitive_string(left.get(vm))? {
                     let other = vm.to_number(left.get(vm))?;
                     return Ok(value::number_strict_eq(other, number));
                 }
@@ -1040,14 +1044,14 @@ impl<'gc> Interp<'gc> {
                 return vm.loose_eq(left.get(vm), Val::number(other));
             }
             let left_object = vm.is_object(left.get(vm))?;
-            let right_string = vm.primitive_string(right.get(vm))?.is_some();
+            let right_string = vm.is_primitive_string(right.get(vm))?;
             let right_symbol = vm.symbol_id(right.get(vm)).is_some();
             if left_object && (right_string || right_symbol) {
                 let prim = vm.to_primitive(left.get(vm), Hint::Default)?;
                 return vm.loose_eq(prim, right.get(vm));
             }
             let right_object = vm.is_object(right.get(vm))?;
-            let left_string = vm.primitive_string(left.get(vm))?.is_some();
+            let left_string = vm.is_primitive_string(left.get(vm))?;
             let left_symbol = vm.symbol_id(left.get(vm)).is_some();
             if right_object && (left_string || left_symbol) {
                 let prim = vm.to_primitive(right.get(vm), Hint::Default)?;
@@ -1876,6 +1880,34 @@ impl<'gc> Interp<'gc> {
         Ok(f(&units))
     }
 
+    /// The UTF-16 length of the string cell `val` (ECMA-262 §6.1.4).
+    pub(crate) fn string_unit_count(&mut self, val: Val<'gc>) -> Result<usize, Fail<'gc>> {
+        self.with_string_units(val, <[u16]>::len)
+    }
+
+    /// One code unit of the string cell `val`, if `index` is inside it.
+    pub(crate) fn string_unit(
+        &mut self,
+        val: Val<'gc>,
+        index: u32,
+    ) -> Result<Option<u16>, Fail<'gc>> {
+        self.with_string_units(val, |units| units.get(value::u32_as_usize(index)).copied())
+    }
+
+    /// Whether `key` names the `length` or a code unit of the string cell `val`
+    /// (ECMA-262 §10.4.3.5).
+    pub(crate) fn is_string_unit_key(
+        &mut self,
+        val: Val<'gc>,
+        key: &PKey,
+    ) -> Result<bool, Fail<'gc>> {
+        match key {
+            PKey::Index(index) => Ok(self.string_unit(val, *index)?.is_some()),
+            PKey::Str(name) => Ok(name == "length"),
+            PKey::Sym(_) => Ok(false),
+        }
+    }
+
     pub(crate) fn string_units(&mut self, val: Val<'gc>) -> Result<Vec<u16>, Fail<'gc>> {
         self.with_string_units(val, <[u16]>::to_vec)
     }
@@ -1901,6 +1933,12 @@ impl<'gc> Interp<'gc> {
     /// scalar `String`; unpaired surrogates keep the units beside a lossy
     /// display copy (ECMA-262 §6.1.4).
     pub(crate) fn new_string_units(&mut self, units: &[u16]) -> Result<Val<'gc>, Fail<'gc>> {
+        // Indexed reads and `charAt` make one-unit strings all the time.
+        if let [unit] = units
+            && let Some(character) = char::from_u32(u32::from(*unit))
+        {
+            return self.new_string_owned(character.into());
+        }
         self.new_string_units_owned(units.to_vec())
     }
 
@@ -2317,7 +2355,7 @@ impl<'gc> Interp<'gc> {
             .functions
             .get(value::u32_as_usize(func))
             .and_then(|item| item.ops.get(pc))
-            .cloned();
+            .copied();
         if op.is_some() {
             self.frames.last_mut().ok_or_else(|| host("no frame"))?.pc = pc.saturating_add(1);
         }

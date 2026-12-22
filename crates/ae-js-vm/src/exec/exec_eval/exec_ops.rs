@@ -10,6 +10,7 @@ use std::collections::{BTreeSet, HashSet};
 mod array_from;
 mod array_map;
 mod module_runtime;
+mod plain_access;
 
 use ae_gc::{EphemeronMapId, Gc};
 use ae_js_bytecode::{
@@ -225,6 +226,11 @@ impl<'gc> Interp<'gc> {
         key: &PKey,
         receiver: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
+        if let Some(cell) = obj.cell
+            && let Some(value) = self.plain_get(obj, cell, key, receiver)?
+        {
+            return Ok(value);
+        }
         if self.is_nullish(obj) {
             let label = match key {
                 PKey::Str(name) => name.clone(),
@@ -235,12 +241,18 @@ impl<'gc> Interp<'gc> {
                 "Cannot read properties of null or undefined (reading '{label}')"
             )));
         }
-        if let Some(text) = self.primitive_string(obj)? {
+        if self.is_primitive_string(obj)? {
             if is_length(key) {
-                return Ok(Val::number(string_length(&text)));
+                return Ok(Val::number(self.string_unit_count(obj)? as f64));
             }
-            if let Some(unit) = index_char(&text, key) {
+            if let PKey::Index(index) = key
+                && let Some(unit) = self.string_unit(obj, *index)?
+            {
                 return self.new_string_units(&[unit]);
+            }
+            let proto = self.string_proto;
+            if let Some(value) = self.plain_get_from_proto(proto, key, receiver)? {
+                return Ok(value);
             }
             return self.walk_get(Some(self.string_proto), key, receiver);
         }
@@ -547,17 +559,7 @@ impl<'gc> Interp<'gc> {
     fn key_index(key: &PKey) -> Option<u32> {
         match key {
             PKey::Index(index) => Some(*index),
-            PKey::Str(text) => {
-                if text.is_empty() || text.len() > 10 {
-                    return None;
-                }
-                let parsed: u32 = text.parse().ok()?;
-                if *text == parsed.to_string() {
-                    Some(parsed)
-                } else {
-                    None
-                }
-            }
+            PKey::Str(text) => canonical_u32(text.as_bytes()),
             PKey::Sym(_) => None,
         }
     }
@@ -642,8 +644,8 @@ impl<'gc> Interp<'gc> {
                 _ => self.type_error("Cannot delete properties of null or undefined"),
             });
         }
-        if let Some(text) = self.primitive_string(obj)? {
-            if is_length(&key) || index_char(&text, &key).is_some() {
+        if self.is_primitive_string(obj)? {
+            if self.is_string_unit_key(obj, &key)? {
                 return self.reject_delete(strict);
             }
             return Ok(true);
@@ -695,11 +697,8 @@ impl<'gc> Interp<'gc> {
         if kind == KIND_REGEXP && is_named(&key, "lastIndex") {
             return self.reject_delete(strict);
         }
-        if kind == KIND_STRING {
-            let text = self.scope.get(cell).map_err(fail_gc)?.text.clone();
-            if is_length(&key) || index_char(&text, &key).is_some() {
-                return self.reject_delete(strict);
-            }
+        if kind == KIND_STRING && self.is_string_unit_key(Val::from_cell(cell), &key)? {
+            return self.reject_delete(strict);
         }
         // Web IDL §3.9.4: a supported index or a visible named property with no
         // deleter reports failure; an unsupported index succeeds immediately.
@@ -841,6 +840,11 @@ impl<'gc> Interp<'gc> {
         // write routes through the same trap-aware internal method as every
         // other definition — proxy handlers observe it exactly once, and
         // typed-array, storage, and array exotic behavior all apply.
+        if let Some(cell) = obj.cell
+            && self.plain_create(cell, key, value)?
+        {
+            return Ok(true);
+        }
         self.define_own_property(
             obj,
             key,
@@ -2185,11 +2189,8 @@ impl<'gc> Interp<'gc> {
         // String indices, string length, and RegExp source/flags are immutable
         // virtual properties. Validation has already rejected every observable
         // mutation, so a successful validating descriptor is a no-op.
-        if kind == KIND_STRING {
-            let text = self.scope.get(cell).map_err(fail_gc)?.text.clone();
-            if is_length(key) || index_char(&text, key).is_some() {
-                return Ok(());
-            }
+        if kind == KIND_STRING && self.is_string_unit_key(Val::from_cell(cell), key)? {
+            return Ok(());
         }
         if kind == KIND_REGEXP && is_named(key, "lastIndex") && !accessor {
             // Attribute mutations ride along: freeze and defineProperty can
@@ -3276,7 +3277,7 @@ impl<'gc> Interp<'gc> {
             for index in 0..len {
                 vm.charge_step()?;
                 let element = vm.get_index64(result.get(vm), index)?;
-                if vm.primitive_string(element)?.is_none() && vm.symbol_id(element).is_none() {
+                if !vm.is_primitive_string(element)? && vm.symbol_id(element).is_none() {
                     return Err(
                         vm.type_error("Proxy ownKeys trap must return only strings and symbols")
                     );
@@ -3942,6 +3943,9 @@ impl<'gc> Interp<'gc> {
     }
 
     pub(crate) fn get_name(&mut self, name: &str) -> Result<Val<'gc>, Fail<'gc>> {
+        if let Some(value) = self.plain_name(name)? {
+            return Ok(value);
+        }
         let found = self.lookup(name)?;
         self.read_found(name, found)
     }
@@ -4511,12 +4515,17 @@ impl<'gc> Interp<'gc> {
         // One resolution (ECMA-262 §13.3.6.1). A second lookup would fire
         // `has` and `@@unscopables` again before GetBindingValue.
         self.with_native_roots(|vm| {
-            let found = vm.lookup(name)?;
-            let this_root = match &found {
-                Some(Found::Object(obj)) => Some(vm.root_native(*obj)),
-                _ => None,
+            let (callee, this_root) = match vm.plain_name(name)? {
+                Some(callee) => (callee, None),
+                None => {
+                    let found = vm.lookup(name)?;
+                    let this_root = match &found {
+                        Some(Found::Object(obj)) => Some(vm.root_native(*obj)),
+                        _ => None,
+                    };
+                    (vm.read_found(name, found)?, this_root)
+                }
             };
-            let callee = vm.read_found(name, found)?;
             let callee_root = vm.root_native(callee);
             let args = vm.take_args()?;
             let this = this_root.map_or_else(Val::undef, |r| r.get(vm));
@@ -5906,7 +5915,7 @@ impl<'gc> Interp<'gc> {
     /// or an unpaired surrogate — those become a `\xNN`/`\uNNNN` escape so the
     /// result is a valid pattern under every flag combination.
     pub(crate) fn regexp_escape(&mut self, input: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
-        if self.primitive_string(input)?.is_none() {
+        if !self.is_primitive_string(input)? {
             return Err(self.type_error("RegExp.escape requires a string"));
         }
         let units = self.string_units(input)?;
@@ -10561,7 +10570,7 @@ impl<'gc> Interp<'gc> {
                 // String and number entries — primitive or boxed — contribute
                 // their string conversion; everything else is skipped
                 // (ECMA-262 §25.5.2 step 4.c).
-                let convertible = self.primitive_string(item)?.is_some()
+                let convertible = self.is_primitive_string(item)?
                     || self.as_number(item).is_some()
                     || (self.is_object(item)?
                         && matches!(
@@ -11173,6 +11182,9 @@ impl<'gc> Interp<'gc> {
         value: Val<'gc>,
         receiver: Val<'gc>,
     ) -> Result<bool, Fail<'gc>> {
+        if receiver.cell == Some(start) && self.plain_set(start, key, value)? {
+            return Ok(true);
+        }
         // ECMA-262 §10.4.4.4 — arguments exotic `[[Set]]`: while the index is
         // linked and the receiver is the arguments object itself the write
         // reaches the formal binding first; the ordinary write below keeps
@@ -11313,8 +11325,8 @@ impl<'gc> Interp<'gc> {
         if self.is_nullish(obj) {
             return Err(self.type_error("Cannot convert undefined or null to object"));
         }
-        if let Some(text) = self.primitive_string(obj)? {
-            if is_length(key) || index_char(&text, key).is_some() {
+        if self.is_primitive_string(obj)? {
+            if self.is_string_unit_key(obj, key)? {
                 return Ok(true);
             }
             return self.walk_has(Some(self.string_proto), key);
@@ -11423,11 +11435,8 @@ impl<'gc> Interp<'gc> {
         if kind == KIND_REGEXP && is_named(key, "lastIndex") {
             return Ok(true);
         }
-        if kind == KIND_STRING {
-            let text = self.scope.get(cell).map_err(fail_gc)?.text.clone();
-            if is_length(key) || index_char(&text, key).is_some() {
-                return Ok(true);
-            }
+        if kind == KIND_STRING && self.is_string_unit_key(Val::from_cell(cell), key)? {
+            return Ok(true);
         }
         if self.prop_at(cell, key)?.is_some() {
             return Ok(true);
@@ -11873,7 +11882,7 @@ impl<'gc> Interp<'gc> {
         if !self.is_object(this)? {
             return Err(self.type_error("Error stack setter requires an object receiver"));
         }
-        if self.primitive_string(value)?.is_none() {
+        if !self.is_primitive_string(value)? {
             return Err(self.type_error("Error stack value must be a string"));
         }
         // The setter applies [[Set]] semantics against the receiver's *own*
@@ -14194,7 +14203,7 @@ impl<'gc> Interp<'gc> {
             }
             return Ok(Some(self.to_string(value.get(self))?));
         }
-        if self.primitive_string(value.get(self))?.is_some() {
+        if self.is_primitive_string(value.get(self))? {
             let units = self.string_units(value.get(self))?;
             return Ok(Some(json_escape_units(&units)));
         }
@@ -14301,7 +14310,66 @@ impl<'gc> Interp<'gc> {
         Ok(join_json('{', '}', gap, depth, &parts, true))
     }
 
+    /// The text of a primitive string whose code units it stands for exactly.
+    fn exact_text(&self, val: Val<'gc>) -> Result<Option<&str>, Fail<'gc>> {
+        let Some(cell) = val.cell else {
+            return Ok(None);
+        };
+        let object = self.scope.get(cell).map_err(fail_gc)?;
+        Ok(object
+            .is_primitive_string()
+            .then(|| object.exact_text())
+            .flatten())
+    }
+
+    /// Concatenation of two operands that need no `ToPrimitive`, when at least
+    /// one is a String and both texts are exact. Well-formed texts join into
+    /// the same string as their code units do (ECMA-262 §13.15.3 step 1.c).
+    fn concat_text(
+        &mut self,
+        left: Val<'gc>,
+        right: Val<'gc>,
+    ) -> Result<Option<Val<'gc>>, Fail<'gc>> {
+        let joined = match (self.exact_text(left)?, self.exact_text(right)?) {
+            (Some(left), Some(right)) => {
+                let mut joined = String::with_capacity(left.len().saturating_add(right.len()));
+                joined.push_str(left);
+                joined.push_str(right);
+                joined
+            }
+            // Only an object can run script on conversion, and an object is a
+            // cell.
+            (Some(_), None) if right.cell.is_none() => {
+                let suffix = self.to_string(right)?;
+                let object = self
+                    .scope
+                    .get(left.cell.ok_or_else(|| host("missing string"))?);
+                let text = object.map_err(fail_gc)?.text.as_str();
+                let mut joined = String::with_capacity(text.len().saturating_add(suffix.len()));
+                joined.push_str(text);
+                joined.push_str(&suffix);
+                joined
+            }
+            (None, Some(_)) if left.cell.is_none() => {
+                let mut joined = self.to_string(left)?;
+                let object = self
+                    .scope
+                    .get(right.cell.ok_or_else(|| host("missing string"))?);
+                joined.push_str(&object.map_err(fail_gc)?.text);
+                joined
+            }
+            _ => return Ok(None),
+        };
+        self.new_string_owned(joined).map(Some)
+    }
+
     fn add(&mut self, left: Val<'gc>, right: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        if let (Some(left), Some(right)) = (self.as_number(left), self.as_number(right)) {
+            return Ok(Val::number(left + right));
+        }
+        if let Some(joined) = self.concat_text(left, right)? {
+            return Ok(joined);
+        }
         // Spec: ECMA-262 §13.15.3. A String on either side concatenates
         // (a `BigInt` stringifies); otherwise both sides are `ToNumeric` and
         // a `BigInt`/Number mix is a `TypeError`.
@@ -14318,9 +14386,7 @@ impl<'gc> Interp<'gc> {
             let left = vm.root_native(left);
             let right = vm.to_primitive(right.get(vm), Hint::Default)?;
             let right = vm.root_native(right);
-            if vm.primitive_string(left.get(vm))?.is_some()
-                || vm.primitive_string(right.get(vm))?.is_some()
-            {
+            if vm.is_primitive_string(left.get(vm))? || vm.is_primitive_string(right.get(vm))? {
                 // String concatenation is defined over UTF-16 code units; going
                 // through the lossy display text would replace lone surrogates.
                 let mut units = vm.string_units(left.get(vm))?;
@@ -14344,6 +14410,16 @@ impl<'gc> Interp<'gc> {
     }
 
     fn compare(&mut self, left: Val<'gc>, right: Val<'gc>) -> Result<Option<bool>, Fail<'gc>> {
+        if let (Some(left), Some(right)) = (self.as_number(left), self.as_number(right)) {
+            return Ok(left.partial_cmp(&right).map(core::cmp::Ordering::is_lt));
+        }
+        // The bytes of ASCII text sort as its code units do.
+        if let (Some(left), Some(right)) = (self.exact_text(left)?, self.exact_text(right)?)
+            && left.is_ascii()
+            && right.is_ascii()
+        {
+            return Ok(Some(left < right));
+        }
         // Spec: ECMA-262 §7.2.13 (`Abstract Relational Comparison`). `None`
         // is the spec's *undefined* (NaN, or an unparseable String against a
         // `BigInt`).
@@ -14359,8 +14435,8 @@ impl<'gc> Interp<'gc> {
             // Abstract Relational Comparison compares Strings by UTF-16 code
             // units, not by Unicode scalar values, so an astral character sorts
             // below every BMP code point at or above U+D800 (ECMA-262 §7.2.13).
-            let left_is_string = vm.primitive_string(left.get(vm))?.is_some();
-            let right_is_string = vm.primitive_string(right.get(vm))?.is_some();
+            let left_is_string = vm.is_primitive_string(left.get(vm))?;
+            let right_is_string = vm.is_primitive_string(right.get(vm))?;
             if left_is_string && right_is_string {
                 let l = vm.string_units(left.get(vm))?;
                 let r = vm.string_units(right.get(vm))?;
@@ -14505,13 +14581,20 @@ fn number_exponentiate(base: f64, exponent: f64) -> f64 {
     base.powf(exponent)
 }
 
-fn string_length(text: &str) -> f64 {
-    utf16_units(text).len() as f64
-}
-
-fn index_char(text: &str, key: &PKey) -> Option<u16> {
-    let PKey::Index(index) = key else { return None };
-    utf16_units(text).get(value::u32_as_usize(*index)).copied()
+/// The number whose decimal spelling (ECMA-262 §7.1.21) is exactly `text`.
+///
+/// Runs for every string-keyed access on an exotic object, so it rejects an
+/// ordinary name at its first byte and never allocates.
+fn canonical_u32(text: &[u8]) -> Option<u32> {
+    match text {
+        [b'0'] => return Some(0),
+        [b'1'..=b'9', ..] if text.len() <= 10 => {}
+        _ => return None,
+    }
+    text.iter().try_fold(0_u32, |value, byte| {
+        let digit = byte.is_ascii_digit().then(|| u32::from(byte - b'0'))?;
+        value.checked_mul(10)?.checked_add(digit)
+    })
 }
 
 fn is_length(key: &PKey) -> bool {

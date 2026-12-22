@@ -6963,6 +6963,300 @@ probe(function() {
         Ok(())
     }
 
+    /// Each case runs at sizes and shapes on both sides of the plain access
+    /// paths, so a disagreement with the general algorithms shows as a wrong
+    /// answer here.
+    fn assert_cases(cases: &[(&str, &str)]) -> Result<(), VmError> {
+        for (source, expected) in cases {
+            let mut realm = realm()?;
+            assert_eq!(eval(&mut realm, source)?, *expected, "{source}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn property_reads_honour_accessors_holes_and_exotic_objects() -> Result<(), VmError> {
+        // ECMA-262 §10.1.8 (`OrdinaryGet`).
+        assert_cases(&[
+            (
+                "var p = { get who() { return this.tag; } }, o = Object.create(p);
+                 o.tag = 'own'; p.tag = 'proto'; o.who + ':' + p.who",
+                "own:proto",
+            ),
+            (
+                "var o = Object.defineProperty({}, 'x', { set: function () {} }); String(o.x)",
+                "undefined",
+            ),
+            (
+                "function f() {} var before = f.name; delete f.name;
+                 before + ':' + f.name + ':' + (function () {}).name + ':' + (() => 1).length",
+                "f:::0",
+            ),
+            (
+                "class A { static get name() { return 'own'; } } A.name",
+                "own",
+            ),
+            (
+                "'use strict'; function f() {}
+                 try { String(f.caller) } catch (e) { e.constructor.name }",
+                "TypeError",
+            ),
+            (
+                "var a = [1, , 3]; Array.prototype[1] = 'inherited';
+                 var out = a[1] + ':' + a[9] + ':' + a.length; delete Array.prototype[1]; out",
+                "inherited:undefined:3",
+            ),
+            (
+                "var a = [1, 2]; Object.defineProperty(a, 0, { get: function () { return this.length; } });
+                 a[0] + ':' + a['1'] + ':' + a['01']",
+                "2:2:undefined",
+            ),
+            (
+                "var o = Object.create(new Proxy({}, { get: function (t, k) { return 'trap ' + String(k); } }));
+                 o.own = 1; o.own + ':' + o.missing + ':' + o[3]",
+                "1:trap missing:trap 3",
+            ),
+            (
+                "var o = Object.create(new Uint8Array([5, 6])); String(o[1]) + ':' + String(o[2])",
+                "6:undefined",
+            ),
+            (
+                "var o = Object.create(new String('ab')); o[0] + o[1] + o.length + String(o[2])",
+                "ab2undefined",
+            ),
+            (
+                "(function (a) { arguments[0] = 'linked'; return a + ':' + arguments[0]; })('first')",
+                "linked:linked",
+            ),
+            (
+                "Object.defineProperty(Number.prototype, 'me', { get: function () { 'use strict'; return typeof this; } });
+                 (5).me",
+                "number",
+            ),
+            (
+                "Object.defineProperty(String.prototype, 'me', { get: function () { 'use strict'; return typeof this; } });
+                 'x'.me + ':' + ('x').missing + ':' + ('x').constructor.name",
+                "string:undefined:String",
+            ),
+            (
+                "var o = {}; o['4294967295'] = 'not an index'; o['4294967294'] = 'index'; o['007'] = 'text';
+                 o[4294967295] + ':' + o[4294967294] + ':' + o[7] + ':' + Object.keys(o).join()",
+                "not an index:index:undefined:4294967294,4294967295,007",
+            ),
+            (
+                "var o = {}, chain = o; for (var i = 0; i < 200; i++) chain = Object.create(chain);
+                 o.deep = 'found'; chain.deep + ':' + chain.missing",
+                "found:undefined",
+            ),
+        ])
+    }
+
+    #[test]
+    fn property_writes_honour_the_whole_prototype_chain() -> Result<(), VmError> {
+        // ECMA-262 §10.1.9 (`OrdinarySet`), §10.4.2.1 (array `[[DefineOwnProperty]]`).
+        assert_cases(&[
+            (
+                "var log = '', p = { set x(v) { log += v + ':' + (this === o); } }, o = Object.create(p);
+                 o.x = 1; log + ':' + o.hasOwnProperty('x')",
+                "1:true:false",
+            ),
+            (
+                "'use strict'; var p = Object.defineProperty({}, 'x', { value: 1 }), o = Object.create(p);
+                 try { o.x = 2; 'written' } catch (e) { e.constructor.name + o.x }",
+                "TypeError1",
+            ),
+            (
+                "'use strict'; var o = Object.freeze({ x: 1 }), out = '';
+                 ['x', 'y'].forEach(function (k) { try { o[k] = 2; } catch (e) { out += e.constructor.name; } });
+                 out + Object.keys(o).join() + o.x",
+                "TypeErrorTypeErrorx1",
+            ),
+            (
+                "var o = Object.preventExtensions({ x: 1 }); o.x = 2; o.y = 3; o.x + ':' + o.y",
+                "2:undefined",
+            ),
+            (
+                "var o = Object.defineProperty({}, 'x', { value: 1, writable: true }); o.x = 2;
+                 JSON.stringify(Object.getOwnPropertyDescriptor(o, 'x'))",
+                "{\"value\":2,\"writable\":true,\"enumerable\":false,\"configurable\":false}",
+            ),
+            (
+                "var o = Object.create({ x: 1 }); o.x = 2;
+                 JSON.stringify(Object.getOwnPropertyDescriptor(o, 'x'))",
+                "{\"value\":2,\"writable\":true,\"enumerable\":true,\"configurable\":true}",
+            ),
+            (
+                "var log = '', o = Object.create(new Proxy({}, { set: function (t, k, v) { log += k + v; return true; } }));
+                 o.x = 1; o[2] = 3; log + ':' + Object.keys(o).length",
+                "x123:0",
+            ),
+            (
+                "function f() {} f.name = 'changed'; f.other = 1; f.name + ':' + f.other",
+                "f:1",
+            ),
+            (
+                "'use strict'; var a = Object.defineProperty([1], 'length', { writable: false }), out = '';
+                 a[0] = 2; try { a[1] = 3; } catch (e) { out = e.constructor.name; }
+                 out + ':' + a.length + ':' + a[0]",
+                "TypeError:1:2",
+            ),
+            (
+                "var a = []; a[3] = 'x'; a['5'] = 'y'; a[4294967295] = 'z';
+                 a.length + ':' + Object.keys(a).join()",
+                "6:3,5,4294967295",
+            ),
+            (
+                "var a = [1, 2, 3]; a.length = 1; a[1] = 'new'; a.join() + ':' + a.length",
+                "1,new:2",
+            ),
+            (
+                "var hit = ''; Object.defineProperty(Array.prototype, 2, { set: function (v) { hit += v; }, configurable: true });
+                 var a = []; a[2] = 'seen'; var made = [1, 2, 3]; delete Array.prototype[2];
+                 hit + ':' + a.length + ':' + made[2]",
+                "seen:0:3",
+            ),
+            (
+                "var hit = 0; Object.defineProperty(Object.prototype, 'q', { set: function () { hit++; }, configurable: true });
+                 var literal = { q: 1 }; var parsed = JSON.parse('{\"q\":2}'); var o = {}; o.q = 3;
+                 delete Object.prototype.q; hit + ':' + literal.q + ':' + parsed.q + ':' + o.q",
+                "1:1:2:undefined",
+            ),
+            (
+                "(function (a) { arguments[0] = 'linked'; arguments.extra = 1; return a + arguments.extra; })('x')",
+                "linked1",
+            ),
+        ])
+    }
+
+    #[test]
+    fn identifier_reads_honour_every_kind_of_scope() -> Result<(), VmError> {
+        // ECMA-262 §9.1.2.1 (`GetIdentifierReference`) and §9.1.1 (environment records).
+        assert_cases(&[
+            (
+                "var x = 'global'; with ({ x: 'with' }) { (function () { return x; })() }",
+                "with",
+            ),
+            (
+                "var x = 'global', o = { x: 'hidden' }; o[Symbol.unscopables] = { x: true };
+                 with (o) { x }",
+                "global",
+            ),
+            (
+                "try { (function () { late; let late = 1; })() } catch (e) { e.constructor.name }",
+                "ReferenceError",
+            ),
+            (
+                "try { nowhere } catch (e) { e.constructor.name + typeof nowhere }",
+                "ReferenceErrorundefined",
+            ),
+            (
+                "var n = 0; Object.defineProperty(globalThis, 'counted', { get: function () { return ++n; } });
+                 counted + ':' + counted",
+                "1:2",
+            ),
+            (
+                "Object.prototype.inherited = 'yes'; var out = inherited; delete Object.prototype.inherited; out",
+                "yes",
+            ),
+            (
+                "var fns = []; for (let i = 0; i < 3; i++) fns.push(function () { return i; });
+                 fns.map(function (f) { return f(); }).join()",
+                "0,1,2",
+            ),
+            (
+                "(function (a, b = a) { var a = 2; return a + ':' + b; })(1)",
+                "2:1",
+            ),
+            (
+                "with ({ f: function () { return this.tag; }, tag: 'receiver' }) { f() }",
+                "receiver",
+            ),
+            (
+                "var f = 5; try { f() } catch (e) { e.constructor.name }",
+                "TypeError",
+            ),
+        ])
+    }
+
+    #[test]
+    fn strings_index_join_and_order_by_code_unit() -> Result<(), VmError> {
+        // ECMA-262 §10.4.3.5 (`StringGetOwnProperty`), §13.15.3 (`+`), and
+        // §7.2.12 (`IsLessThan`), over ASCII, astral, and unpaired units.
+        assert_cases(&[
+            (
+                "var s = 'a'.repeat(70) + 'z'; s[70] + s[0] + s[71] + s.length + s['70'] + s['070']",
+                "zaundefined71zundefined",
+            ),
+            (
+                "var s = 'é\\u{1F600}'; [s[0], s[1].charCodeAt(0), s[2].charCodeAt(0), s[3], s.length].join()",
+                "é,55357,56832,,3",
+            ),
+            (
+                "var s = '\\uD83Dq'; s[0].charCodeAt(0) + ':' + s[1] + ':' + (0 in Object(s)) + ':' + (2 in Object(s))",
+                "55357:q:true:false",
+            ),
+            (
+                "var hi = '\\uD83D', lo = '\\uDE00', s = hi + lo; s === '\\u{1F600}' && s.length === 2",
+                "true",
+            ),
+            (
+                "var s = '\\uD83D' + 1 + null; s.length + ':' + s.charCodeAt(0)",
+                "6:55357",
+            ),
+            (
+                "1 + '2' + 3 + true + undefined + null + -0 + 0.5 + 1e21",
+                "123trueundefinednull00.51e+21",
+            ),
+            ("1 + 2 + '3'", "33"),
+            (
+                "try { 'a' + Symbol('b') } catch (e) { e.constructor.name }",
+                "TypeError",
+            ),
+            ("'n' + 10n + 5n", "n105"),
+            (
+                "'a' + { valueOf: function () { return 1; } } + { toString: function () { return 'b'; } } + [1, 2]",
+                "a1b1,2",
+            ),
+            (
+                "['a' < 'b', 'b' < 'a', 'a' < 'a', 'a' < 'ab', 'ab' < 'a', '' < 'a', 'Z' < 'a', '10' < '9'].join()",
+                "true,false,false,true,false,true,true,true",
+            ),
+            (
+                "['\\u{1F600}' < '\\uFF5E', '\\uFF5E' < '\\u{1F600}', 'é' < 'z', '\\uD83D' < '\\u{1F600}'].join()",
+                "true,false,false,true",
+            ),
+            (
+                "['a' <= 'a', 'a' >= 'b', 'b' > 'a', '2' < 10, 'x' < 1, 'x' >= 1].join()",
+                "true,false,true,true,false,false",
+            ),
+        ])
+    }
+
+    #[test]
+    fn loose_equality_with_null_converts_nothing() -> Result<(), VmError> {
+        // ECMA-262 §7.2.13 (`IsLooselyEqual`) steps 2 and 3, and Annex B §B.3.6.2.
+        assert_cases(&[
+            (
+                "var asked = 0, o = { valueOf: function () { asked++; return null; } };
+                 [o == null, null == o, undefined == o, asked].join()",
+                "false,false,false,0",
+            ),
+            (
+                "[null == undefined, undefined == null, null == null, null == 0, 0 == null, '' == null, null == false].join()",
+                "true,true,true,false,false,false,false",
+            ),
+        ])?;
+        let mut realm = realm()?;
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var d = $262.IsHTMLDDA; [d == null, undefined == d, d === null, d == 0, d != null].join()"
+            )?,
+            "true,true,false,false,false"
+        );
+        Ok(())
+    }
+
     #[test]
     fn arguments_object_is_observable_from_every_form_that_can_reach_it() -> Result<(), VmError> {
         let mut realm = realm()?;

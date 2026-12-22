@@ -229,7 +229,7 @@ pub const CALL_NEW: u8 = 2;
 pub const CALL_EVAL: u8 = 3;
 
 /// One instruction. Register operands are `u32`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Op {
     /// No operation.
     Nop,

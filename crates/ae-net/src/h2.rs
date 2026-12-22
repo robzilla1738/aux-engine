@@ -2215,4 +2215,59 @@ mod tests {
         client.send_data(sid, b"", true)?;
         Ok(())
     }
+
+    #[test]
+    fn receive_window_grows_dynamically_with_consumption() -> Result<(), H2Error> {
+        let mut client = H2Connection::new(H2Role::Client);
+        drop(client.take_output());
+        let sid = client.start_stream(
+            request_headers("GET", "https", "example.com", "/stream", None),
+            true,
+        )?;
+        drop(client.take_output());
+
+        let mut enc = HpackEncoder::new(4096);
+        let mut wire = H2Frame::new(FRAME_SETTINGS, 0, 0, Vec::new())?.serialize();
+        let resp = vec![HpackField::new(b":status".to_vec(), b"200".to_vec())];
+        wire.extend(H2Frame::new(FRAME_HEADERS, 0x4, sid, enc.encode(&resp))?.serialize());
+        drop(client.receive(&wire)?);
+        drop(client.take_output());
+
+        let initial_conn_window = client.connection_local_window;
+        let initial_stream_window = client
+            .streams
+            .get(&sid)
+            .map(|s| s.local_window)
+            .unwrap_or(0);
+        // Feed and consume multiple full 16 KiB frames; dynamic window auto-tuning
+        // must grow the receive windows above the initial 65,535-byte default
+        // while never restoring credit before `release_incoming_data`.
+        for _ in 0..8 {
+            let data = H2Frame::new(FRAME_DATA, 0, sid, vec![b'z'; 16_384])?;
+            let before = client.connection_local_window;
+            drop(client.receive(&data.serialize())?);
+            assert_eq!(
+                client.connection_local_window,
+                before - 16_384,
+                "credit must not return before release_incoming_data"
+            );
+            client.release_incoming_data(sid, 16_384)?;
+            drop(client.take_output());
+        }
+        let grown_stream_window = client
+            .streams
+            .get(&sid)
+            .map(|s| s.local_window)
+            .unwrap_or(0);
+        assert!(
+            client.connection_local_window > initial_conn_window,
+            "expected connection receive window to grow above {initial_conn_window}, got {}",
+            client.connection_local_window
+        );
+        assert!(
+            grown_stream_window > initial_stream_window,
+            "expected stream receive window to grow above {initial_stream_window}, got {grown_stream_window}"
+        );
+        Ok(())
+    }
 }

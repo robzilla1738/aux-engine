@@ -4151,6 +4151,358 @@ mod fetch_client_tests {
         assert_eq!(server.request_count(), 2);
         Ok(())
     }
+
+    #[derive(Debug)]
+    struct LocalPinnedVerifier {
+        expected: Vec<u8>,
+        schemes: Vec<rustls::SignatureScheme>,
+    }
+
+    impl rustls::client::danger::ServerCertVerifier for LocalPinnedVerifier {
+        fn verify_server_cert(
+            &self,
+            end_entity: &rustls::pki_types::CertificateDer<'_>,
+            _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+            _server_name: &rustls::pki_types::ServerName<'_>,
+            _ocsp: &[u8],
+            _now: rustls::pki_types::UnixTime,
+        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+            if end_entity.as_ref() == self.expected.as_slice() {
+                Ok(rustls::client::danger::ServerCertVerified::assertion())
+            } else {
+                Err(rustls::Error::InvalidCertificate(
+                    rustls::CertificateError::UnknownIssuer,
+                ))
+            }
+        }
+        fn verify_tls12_signature(
+            &self,
+            _m: &[u8],
+            _c: &rustls::pki_types::CertificateDer<'_>,
+            _d: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+        fn verify_tls13_signature(
+            &self,
+            _m: &[u8],
+            _c: &rustls::pki_types::CertificateDer<'_>,
+            _d: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            self.schemes.clone()
+        }
+    }
+
+    fn h2_test_configs() -> TestResult<(
+        std::sync::Arc<rustls::ServerConfig>,
+        std::sync::Arc<rustls::ClientConfig>,
+    )> {
+        use std::sync::Arc;
+        let cert_bytes = crate::test_tls_fixture::pem_block_bytes(crate::test_tls_fixture::TEST_CERT_PEM);
+        let key_bytes = crate::test_tls_fixture::pem_block_bytes(crate::test_tls_fixture::TEST_KEY_PEM);
+        let cert = rustls::pki_types::CertificateDer::from(cert_bytes.clone());
+        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(key_bytes),
+        );
+        let mut server_cfg = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)?;
+        server_cfg.alpn_protocols = vec![crate::tls::ALPN_H2.to_vec()];
+        let schemes = rustls::crypto::aws_lc_rs::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes();
+        let mut client_cfg = rustls::ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(LocalPinnedVerifier {
+                expected: cert_bytes,
+                schemes,
+            }))
+            .with_no_client_auth();
+        client_cfg.alpn_protocols = vec![crate::tls::ALPN_H2.to_vec()];
+        Ok((Arc::new(server_cfg), Arc::new(client_cfg)))
+    }
+
+    fn run_h2_upload_with_65535_window(body_len: usize) -> TestResult<()> {
+        use std::io::{Read, Write};
+        use crate::client::{NegotiatedProtocol, Timeouts};
+        use crate::hpack::HpackField;
+        let (server_cfg, client_cfg) = h2_test_configs()?;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let server = std::thread::spawn(move || -> TestResult<usize> {
+            let (stream, _) = listener.accept()?;
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+            let conn = rustls::ServerConnection::new(server_cfg)?;
+            let mut tls = rustls::StreamOwned::new(conn, stream);
+            while tls.conn.is_handshaking() {
+                tls.conn.complete_io(&mut tls.sock)?;
+            }
+            // Enforce the RFC 9113 default 65,535-byte window strictly on both
+            // connection and stream levels so the client must wait for WINDOW_UPDATE.
+            let mut decoder = crate::h2::H2FrameDecoder::new(crate::h2::MAX_FRAME_SIZE_DEFAULT as usize);
+            let mut hpack_dec = crate::hpack::HpackDecoder::default();
+            let mut hpack_enc = crate::hpack::HpackEncoder::new(4096);
+            // Send empty SETTINGS (leaves INITIAL_WINDOW_SIZE at 65,535).
+            let settings = crate::h2::H2Frame::new(crate::h2::FRAME_SETTINGS, 0, 0, Vec::new())?;
+            tls.write_all(&settings.serialize())?;
+            tls.flush()?;
+
+            let mut preface_left = crate::h2::CLIENT_PREFACE.len();
+            let mut buf = vec![0u8; 65_536];
+            let mut conn_win: i64 = 65_535;
+            let mut stream_win: i64 = 65_535;
+            let mut received = 0usize;
+            let mut req_stream = 0u32;
+            let mut done = false;
+            while !done {
+                let n = tls.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                let mut slice = &buf[..n];
+                if preface_left > 0 {
+                    let take = preface_left.min(slice.len());
+                    preface_left -= take;
+                    slice = &slice[take..];
+                }
+                let frames = decoder.push(slice)?;
+                let mut out = Vec::new();
+                for frame in frames {
+                    match frame.frame_type {
+                        crate::h2::FRAME_SETTINGS if frame.flags & 1 == 0 => {
+                            let ack = crate::h2::H2Frame::new(
+                                crate::h2::FRAME_SETTINGS,
+                                1,
+                                0,
+                                Vec::new(),
+                            )?;
+                            out.extend(ack.serialize());
+                        }
+                        crate::h2::FRAME_HEADERS => {
+                            req_stream = frame.stream_id;
+                            let _ = hpack_dec.decode(&frame.payload)?;
+                            if frame.flags & 1 != 0 {
+                                done = true;
+                            }
+                        }
+                        crate::h2::FRAME_DATA => {
+                            let wire_len = i64::try_from(frame.payload.len())?;
+                            conn_win -= wire_len;
+                            stream_win -= wire_len;
+                            if conn_win < 0 || stream_win < 0 {
+                                return Err(std::io::Error::other(format!(
+                                    "client exceeded 65535 window: conn={conn_win} stream={stream_win}"
+                                ))
+                                .into());
+                            }
+                            for &byte in &frame.payload {
+                                let expected = ((received.wrapping_mul(31)) & 0xFF) as u8;
+                                if byte != expected {
+                                    return Err(std::io::Error::other(format!(
+                                        "payload mismatch at byte {received}: got {byte}, expected {expected}"
+                                    ))
+                                    .into());
+                                }
+                                received += 1;
+                            }
+                            if frame.flags & 1 != 0 {
+                                done = true;
+                            } else if wire_len > 0 {
+                                let inc = u32::try_from(wire_len)?;
+                                conn_win += wire_len;
+                                stream_win += wire_len;
+                                let wu0 = crate::h2::H2Frame::new(
+                                    crate::h2::FRAME_WINDOW_UPDATE,
+                                    0,
+                                    0,
+                                    inc.to_be_bytes().to_vec(),
+                                )?;
+                                let wus = crate::h2::H2Frame::new(
+                                    crate::h2::FRAME_WINDOW_UPDATE,
+                                    0,
+                                    frame.stream_id,
+                                    inc.to_be_bytes().to_vec(),
+                                )?;
+                                out.extend(wu0.serialize());
+                                out.extend(wus.serialize());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if !out.is_empty() {
+                    tls.write_all(&out)?;
+                    tls.flush()?;
+                }
+            }
+            let resp_body = received.to_string().into_bytes();
+            let resp_hdrs = vec![
+                HpackField::new(b":status".to_vec(), b"200".to_vec()),
+                HpackField::new(
+                    b"content-length".to_vec(),
+                    resp_body.len().to_string().into_bytes(),
+                ),
+            ];
+            let hdr_frame = crate::h2::H2Frame::new(
+                crate::h2::FRAME_HEADERS,
+                0x4,
+                req_stream,
+                hpack_enc.encode(&resp_hdrs),
+            )?;
+            let data_frame =
+                crate::h2::H2Frame::new(crate::h2::FRAME_DATA, 0x1, req_stream, resp_body)?;
+            tls.write_all(&hdr_frame.serialize())?;
+            tls.write_all(&data_frame.serialize())?;
+            tls.flush()?;
+            tls.conn.send_close_notify();
+            let _ = tls.flush();
+            Ok(received)
+        });
+
+        let mut http = HttpClient::with_tls_config(
+            UserAgent::chromium_compatible(Platform::Linux, 131),
+            client_cfg,
+        );
+        http.timeouts = Timeouts {
+            connect: Duration::from_secs(10),
+            read: Duration::from_secs(30),
+            write: Duration::from_secs(30),
+            total: Some(Duration::from_secs(60)),
+        };
+        let url = format!("https://{addr}/upload");
+        let payload: Vec<u8> = (0..body_len)
+            .map(|i| ((i.wrapping_mul(31)) & 0xFF) as u8)
+            .collect();
+        let mut request = FetchRequest::get(&url, partition()?);
+        request.method = "POST".to_owned();
+        request.body = payload;
+        let response = http.fetch(&request)?;
+        let got = server
+            .join()
+            .map_err(|_| std::io::Error::other("server panicked"))??;
+        assert_eq!(got, body_len);
+        assert_eq!(response.protocol, NegotiatedProtocol::Http2);
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, body_len.to_string().as_bytes());
+        Ok(())
+    }
+
+    #[test]
+    fn h2_upload_1_mib_waits_for_window_updates() -> TestResult<()> {
+        run_h2_upload_with_65535_window(1024 * 1024)
+    }
+
+    #[test]
+    fn h2_upload_100_mib_waits_for_window_updates() -> TestResult<()> {
+        run_h2_upload_with_65535_window(100 * 1024 * 1024)
+    }
+
+    #[test]
+    fn h2_download_100_mib_succeeds() -> TestResult<()> {
+        use std::io::{Read, Write};
+        use crate::client::{NegotiatedProtocol, Timeouts};
+        use crate::h2::{H2Connection, H2Event, H2Role};
+        use crate::hpack::HpackField;
+        const TOTAL: usize = 100 * 1024 * 1024;
+        let (server_cfg, client_cfg) = h2_test_configs()?;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let server = std::thread::spawn(move || -> TestResult<()> {
+            let (stream, _) = listener.accept()?;
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+            let conn = rustls::ServerConnection::new(server_cfg)?;
+            let mut tls = rustls::StreamOwned::new(conn, stream);
+            while tls.conn.is_handshaking() {
+                tls.conn.complete_io(&mut tls.sock)?;
+            }
+            let mut h2 = H2Connection::new(H2Role::Server);
+            tls.write_all(&h2.take_output())?;
+            tls.flush()?;
+
+            let mut buf = vec![0u8; 65_536];
+            let mut stream_id = None;
+            let mut sent = 0usize;
+            let chunk = vec![0x5Au8; 16_384];
+            loop {
+                if let Some(sid) = stream_id {
+                    while sent < TOTAL {
+                        let remaining = TOTAL - sent;
+                        let piece = remaining.min(chunk.len());
+                        let is_end = piece == remaining;
+                        if h2.send_data(sid, &chunk[..piece], is_end).is_err() {
+                            break;
+                        }
+                        sent += piece;
+                    }
+                    let out = h2.take_output();
+                    if !out.is_empty() {
+                        tls.write_all(&out)?;
+                        tls.flush()?;
+                    }
+                    if sent == TOTAL {
+                        break;
+                    }
+                }
+                let n = tls.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                for event in h2.receive(&buf[..n])? {
+                    if let H2Event::Headers { stream_id: sid, .. } = event {
+                        stream_id = Some(sid);
+                        h2.send_headers(
+                            sid,
+                            vec![
+                                HpackField::new(b":status".to_vec(), b"200".to_vec()),
+                                HpackField::new(
+                                    b"content-length".to_vec(),
+                                    TOTAL.to_string().into_bytes(),
+                                ),
+                            ],
+                            false,
+                            false,
+                        )?;
+                    }
+                }
+                let out = h2.take_output();
+                if !out.is_empty() {
+                    tls.write_all(&out)?;
+                    tls.flush()?;
+                }
+            }
+            tls.conn.send_close_notify();
+            let _ = tls.flush();
+            Ok(())
+        });
+
+        let mut http = HttpClient::with_tls_config(
+            UserAgent::chromium_compatible(Platform::Linux, 131),
+            client_cfg,
+        );
+        http.timeouts = Timeouts {
+            connect: Duration::from_secs(10),
+            read: Duration::from_secs(30),
+            write: Duration::from_secs(30),
+            total: Some(Duration::from_secs(60)),
+        };
+        let response = http.fetch(&FetchRequest::get(
+            &format!("https://{addr}/big"),
+            partition()?,
+        ))?;
+        server
+            .join()
+            .map_err(|_| std::io::Error::other("server panicked"))??;
+        assert_eq!(response.protocol, NegotiatedProtocol::Http2);
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body.len(), TOTAL);
+        assert!(response.body.iter().all(|&b| b == 0x5A));
+        Ok(())
+    }
 }
 
 /// Interleaves address families starting with the first resolved family

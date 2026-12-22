@@ -1041,4 +1041,99 @@ mod tests {
         assert!(out.contains("window.fetch=function"), "{out}");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn uses_content_type_and_destination_not_url_suffix() -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_server = Arc::clone(&stop);
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                if stop_server.load(Ordering::Acquire) {
+                    break;
+                }
+                let mut stream = stream;
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let mut buf = [0u8; 4096];
+                let Ok(n) = stream.read(&mut buf) else {
+                    continue;
+                };
+                if n == 0 {
+                    continue;
+                }
+                let head = String::from_utf8_lossy(&buf[..n]);
+                let path = head
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let (ct, body) = match path {
+                    "/theme" => ("text/css; charset=utf-8", "body{color:rgb(1,2,3)}"),
+                    "/style.js" => ("text/css", "p{color:rgb(4,5,6)}"),
+                    "/not-css.css" => ("text/html", "<div>nope</div>"),
+                    "/script-endpoint" => ("text/javascript", "window.loaded=true;"),
+                    "/plain.js" => ("text/plain", "window.plainJs=true;"),
+                    "/plain-endpoint" => ("text/plain", "window.bad=true;"),
+                    _ => ("text/plain", "missing"),
+                };
+                let status = if ct == "text/plain" && body == "missing" {
+                    "404 Not Found"
+                } else {
+                    "200 OK"
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let html = "<!doctype html><html><head>\
+            <link rel=\"stylesheet\" href=\"/theme\">\
+            <link rel=\"stylesheet\" href=\"/style.js\">\
+            <link rel=\"stylesheet\" href=\"/not-css.css\">\
+            <script src=\"/script-endpoint\"></script>\
+            <script src=\"/plain.js\"></script>\
+            <script src=\"/plain-endpoint\"></script>\
+            </head><body>ok</body></html>";
+        let url = format!("http://{addr}/page.html");
+        let out = broker_document(&url, html, None, None, None);
+        stop.store(true, Ordering::Release);
+        drop(std::net::TcpStream::connect(addr));
+        let _ = server.join();
+
+        assert!(
+            out.contains("<style>body{color:rgb(1,2,3)}</style>"),
+            "extensionless text/css stylesheet must inline: {out}"
+        );
+        assert!(
+            out.contains("<style>p{color:rgb(4,5,6)}</style>"),
+            ".js-suffixed text/css stylesheet must inline: {out}"
+        );
+        assert!(
+            !out.contains("<style><div>nope</div></style>"),
+            ".css-suffixed text/html response must not inline as stylesheet: {out}"
+        );
+        assert!(
+            out.contains("<script>window.loaded=true;</script>"),
+            "extensionless text/javascript script must inline: {out}"
+        );
+        assert!(
+            !out.contains("window.plainJs=true;"),
+            ".js-suffixed text/plain response must not inline as script: {out}"
+        );
+        assert!(
+            !out.contains("window.bad=true;"),
+            "extensionless text/plain response must not inline as script: {out}"
+        );
+        Ok(())
+    }
 }

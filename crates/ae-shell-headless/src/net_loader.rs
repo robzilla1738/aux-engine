@@ -835,6 +835,7 @@ impl NetLoader {
         let deadline = self.deadline.get();
         let mut fetched = Vec::new();
         let trace_session = ae_base::phase_trace::current_session();
+        let _wait_span = ae_base::phase_trace::span(ae_base::phase_trace::Phase::FetchWait);
         std::thread::scope(|scope| {
             let handles: Vec<_> = clients
                 .drain(..)

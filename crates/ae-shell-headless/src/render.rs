@@ -331,6 +331,11 @@ pub struct RenderedPage {
     pub resource_errors: Vec<ResourceFailure>,
     /// Display text of script exceptions or host errors during page load.
     pub script_error_messages: Vec<String>,
+    /// One line per script that the post-load evaluation deadline stopped.
+    ///
+    /// The page still renders, in the state that script had reached, so a
+    /// caller comparing two renders needs to know that one was cut short.
+    pub script_cutoff_messages: Vec<String>,
     /// Console messages emitted during page execution (`console.error`, etc.).
     pub console_messages: Vec<String>,
     /// Optional headless interaction probe telemetry (`--probe-interactions`).
@@ -432,6 +437,13 @@ pub struct RenderDiagnostics {
     pub scripts_executed: usize,
     /// Classic inline scripts whose evaluation reported an exception or host error.
     pub script_errors: usize,
+    /// Post-load scripts stopped by the wall-clock evaluation deadline, in this
+    /// document and its frames. They are not counted in [`Self::script_errors`]:
+    /// the page did nothing wrong, the host stopped it.
+    pub script_cutoffs: usize,
+    /// The post-load budget ran out before the animation-frame pump finished.
+    /// The render stopped between frames and later callbacks did not run.
+    pub post_load_budget_reached: bool,
     /// The document element still carries WPT's `reftest-wait` class after
     /// scripts and the deterministic event loop reached idle. Upstream reftest
     /// harnesses treat that state as a timeout rather than screenshotting.
@@ -1808,6 +1820,43 @@ struct PageView {
     opened: RefCell<OpenedLoader>,
     frames: RefCell<HashMap<NodeSlot, LoadedFrame>>,
     caches: RefCell<PageRenderCaches>,
+    post_load: RefCell<PostLoadReport>,
+}
+
+/// What the post-load drain could not finish for one document and its frames.
+#[derive(Debug, Default)]
+struct PostLoadReport {
+    /// One line per script the evaluation deadline stopped.
+    cutoffs: Vec<String>,
+    /// Whether the budget expired before every animation frame was pumped.
+    budget_reached: bool,
+}
+
+impl PostLoadReport {
+    /// Files one post-load failure: a deadline stop is a cutoff, anything else
+    /// is a script error.
+    fn record(&mut self, stage: &str, error: &ae_runtime::RuntimeError, errors: &mut Vec<String>) {
+        let message = error.to_string();
+        if message.contains("evaluation wall-clock deadline exceeded") {
+            phase_trace::mark("script_cutoff");
+            self.cutoffs.push(format!(
+                "{stage} stopped at the evaluation deadline; the page keeps the state it had reached"
+            ));
+        } else {
+            errors.push(message);
+        }
+    }
+
+    /// Adds the report of a nested frame loaded from `source`.
+    fn absorb_frame(&mut self, source: &str, frame: &Self) {
+        self.budget_reached |= frame.budget_reached;
+        self.cutoffs.extend(
+            frame
+                .cutoffs
+                .iter()
+                .map(|line| format!("frame {source}: {line}")),
+        );
+    }
 }
 
 impl PageView {
@@ -1817,6 +1866,7 @@ impl PageView {
             opened: RefCell::new(opened),
             frames: RefCell::new(HashMap::new()),
             caches: RefCell::new(PageRenderCaches::default()),
+            post_load: RefCell::new(PostLoadReport::default()),
         }
     }
 }
@@ -2314,11 +2364,17 @@ fn drive_document_loop(
         &mut scripts.errors,
         &mut loaded_preload_links,
     );
-    let _ = pump_animation_frames(
+    let drained = pump_animation_frames(
         &mut event_loop,
         base.animation_pump_budget,
+        MIN_EVALUATION_LIMIT,
         &mut scripts.errors,
     );
+    // Frames loaded earlier have already added theirs.
+    let mut post_load = view.post_load.borrow_mut();
+    post_load.budget_reached |= drained.budget_reached;
+    post_load.cutoffs.extend(drained.cutoffs);
+    drop(post_load);
     let settled_frames = sync_nested_frames(event_loop.window(), base, view, depth)?;
     fire_frame_loads(&mut event_loop, settled_frames, &mut scripts.errors);
     run_dynamic_scripts(&mut event_loop, &view.opened, &mut scripts)?;
@@ -2332,6 +2388,10 @@ fn drive_document_loop(
     Ok((event_loop, scripts))
 }
 
+/// Least time one post-load script may run in a budgeted render before the host
+/// stops it, however small the budget is.
+const MIN_EVALUATION_LIMIT: std::time::Duration = std::time::Duration::from_secs(6);
+
 /// Pumps up to [`RENDER_ANIMATION_STEPS`] animation frames, or until
 /// `budget` expires.
 ///
@@ -2340,38 +2400,33 @@ fn drive_document_loop(
 /// a frame, and the document stays in the state the page's own callbacks left.
 /// Any script/realm failure (such as instruction-fuel exhaustion on a runaway
 /// callback) is recorded in `errors` rather than discarding the rendered page.
+/// A script stopped by the evaluation deadline is returned as a cutoff.
 fn pump_animation_frames(
     event_loop: &mut ae_runtime::EventLoop,
     budget: Option<std::time::Duration>,
+    min_evaluation_limit: std::time::Duration,
     errors: &mut Vec<String>,
-) -> usize {
+) -> PostLoadReport {
+    let mut report = PostLoadReport::default();
     let _idle_span = phase_trace::span(Phase::IdleWait);
     let started = std::time::Instant::now();
     // Bound cooperative macrotask/rAF chains inside a single `pump(1)` to the
-    // embedder's wall-clock budget, plus a hard eval deadline (at least 6s) so
-    // a single long post-load callback cannot stall far past the pump budget.
+    // embedder's wall-clock budget, plus a hard eval deadline so a single long
+    // post-load callback cannot stall far past the pump budget.
     let hard_eval_deadline =
-        budget.map(|b| started + b.saturating_mul(3).max(std::time::Duration::from_secs(6)));
+        budget.map(|b| started + b.saturating_mul(3).max(min_evaluation_limit));
     event_loop
         .window()
         .set_task_deadline(budget.map(|b| started + b));
     event_loop.window().set_eval_deadline(hard_eval_deadline);
-    let mut pumped = 0;
     for _ in 0..RENDER_ANIMATION_STEPS {
         if budget.is_some_and(|budget| started.elapsed() >= budget) {
+            report.budget_reached = true;
             break;
         }
-        match event_loop.pump(1) {
-            Ok(_) => pumped += 1,
-            Err(error) => {
-                let message = error.to_string();
-                if !(budget.is_some()
-                    && message.contains("evaluation wall-clock deadline exceeded"))
-                {
-                    errors.push(message);
-                }
-                break;
-            }
+        if let Err(error) = event_loop.pump(1) {
+            report.record("animation-frame script", &error, errors);
+            break;
         }
     }
     // For budgeted live renders, also settle short post-load fallback timers
@@ -2397,14 +2452,12 @@ fn pump_animation_frames(
                             if outcome.fired == 0 {
                                 break;
                             }
-                            pumped += 1;
-                            let _ = event_loop.pump(1);
+                            if let Err(error) = event_loop.pump(1) {
+                                report.record("animation-frame script", &error, errors);
+                            }
                         }
                         Err(error) => {
-                            let message = error.to_string();
-                            if !message.contains("evaluation wall-clock deadline exceeded") {
-                                errors.push(message);
-                            }
+                            report.record("timer script", &error, errors);
                             break;
                         }
                     }
@@ -2426,7 +2479,7 @@ fn pump_animation_frames(
     {
         document.set_transition_time_ms(1_500.0);
     }
-    pumped
+    report
 }
 
 /// Prepares classic scripts that `load` handlers, timers, or frame callbacks
@@ -2683,6 +2736,9 @@ fn sync_nested_frames(
         let (_, loaded) = window
             .attach_nested_document(slot, &source, Rc::clone(&child_doc))
             .map_err(RenderError::Script)?;
+        view.post_load
+            .borrow_mut()
+            .absorb_frame(frame_label(&source), &child_view.post_load.borrow());
         let nested_frames = child_view.frames.borrow().clone();
         view.frames.borrow_mut().insert(
             slot,
@@ -2698,6 +2754,15 @@ fn sync_nested_frames(
         }
     }
     Ok(newly_loaded)
+}
+
+/// Short name of a nested frame for reports; an inline document has no URL.
+fn frame_label(source: &str) -> &str {
+    if source.starts_with("srcdoc\0") {
+        "srcdoc"
+    } else {
+        source
+    }
 }
 
 /// Whether the document element still carries WPT's `reftest-wait` class.
@@ -2795,6 +2860,11 @@ fn render_prepared_document(
     page.diagnostics.scripts_executed = scripts.executed;
     page.diagnostics.script_errors = scripts.errors.len();
     page.script_error_messages.clone_from(&scripts.errors);
+    let post_load = view.post_load.borrow();
+    page.diagnostics.script_cutoffs = post_load.cutoffs.len();
+    page.diagnostics.post_load_budget_reached = post_load.budget_reached;
+    page.script_cutoff_messages.clone_from(&post_load.cutoffs);
+    drop(post_load);
     page.console_messages = console_messages;
     if let Some(ref mut live_loop) = event_loop {
         page.interaction_probe = Some(run_interaction_probe(live_loop));
@@ -4349,6 +4419,8 @@ fn rasterize_document_image_with_glyph_cache(
         font_faces_skipped,
         scripts_executed: 0,
         script_errors: 0,
+        script_cutoffs: 0,
+        post_load_budget_reached: false,
         reftest_wait: false,
         paint: *builder.diagnostics(),
         resource_failures: 0,
@@ -4401,6 +4473,7 @@ fn render_document_with_caches(
         diagnostics,
         resource_errors,
         script_error_messages: Vec::new(),
+        script_cutoff_messages: Vec::new(),
         console_messages: Vec::new(),
         interaction_probe: None,
         phase_trace: PhaseTrace::default(),
@@ -7156,6 +7229,62 @@ document.getElementById('t').style.backgroundColor = 'green';
             page.script_error_messages
         );
         Ok(())
+    }
+
+    /// A script stopped by the evaluation deadline leaves a page that looks
+    /// finished, so the drain must say that it was cut short, and must not
+    /// blame the page with a script error.
+    #[test]
+    fn evaluation_deadline_is_reported_as_a_cutoff() -> TestResult {
+        use std::time::Duration;
+
+        let mut event_loop = ae_runtime::EventLoop::for_document()?;
+        event_loop.window().install_dom()?;
+        event_loop
+            .window()
+            .eval("requestAnimationFrame(function () { while (true) {} });")?;
+        let mut errors = Vec::new();
+        let report = super::pump_animation_frames(
+            &mut event_loop,
+            Some(Duration::from_millis(1)),
+            Duration::ZERO,
+            &mut errors,
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(report.cutoffs.len(), 1, "{report:?}");
+        assert!(
+            report.cutoffs[0].contains("animation-frame script stopped"),
+            "{report:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_page_that_finishes_reports_no_cutoff() -> TestResult {
+        let mut opts = options(120.0);
+        opts.animation_pump_budget = Some(std::time::Duration::from_secs(30));
+        let page = render_html(
+            "<!doctype html><p id=p>a</p><script>requestAnimationFrame(function(){p.textContent='b';});</script>",
+            &opts,
+        )?;
+        assert_eq!(page.diagnostics.script_cutoffs, 0);
+        assert!(!page.diagnostics.post_load_budget_reached);
+        assert!(page.script_cutoff_messages.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn frame_cutoffs_reach_the_page_report() {
+        let mut page = super::PostLoadReport::default();
+        page.absorb_frame(
+            super::frame_label("srcdoc\0<p>x</p>"),
+            &super::PostLoadReport {
+                cutoffs: vec!["timer script stopped".to_owned()],
+                budget_reached: true,
+            },
+        );
+        assert_eq!(page.cutoffs, ["frame srcdoc: timer script stopped"]);
+        assert!(page.budget_reached);
     }
 
     #[test]

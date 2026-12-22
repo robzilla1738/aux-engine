@@ -81,3 +81,16 @@ sha256-darwin-arm64 = "0836724e5522df39d9ca98ba139fedc827f2de897d90d4dddee13b3ef
 url-linux-x64 = "https://storage.googleapis.com/chrome-for-testing-public/160.0.8195.7/linux64/chrome-linux64.zip"
 sha256-linux-x64 = "887d74e27f32e3e269bb0ee42c28d0ff65c202ac30380ed58120b5e6198fe5ff"
 purpose = "Chromium reference oracle (pixel/layout/network kinds) via official Chrome-for-Testing builds"
+
+[oracle.chromedriver]
+engine = "chromium"
+kind = "webdriver"
+provision = "download"
+version = "160.0.8195.7"
+url-darwin-arm64 = "https://storage.googleapis.com/chrome-for-testing-public/160.0.8195.7/mac-arm64/chromedriver-mac-arm64.zip"
+sha256-darwin-arm64 = "5552f858a6b3984762bc7677c2be6bcd5b9af61856b6930bc30cc147e94dbbc1"
+url-linux-x64 = "https://storage.googleapis.com/chrome-for-testing-public/160.0.8195.7/linux64/chromedriver-linux64.zip"
+sha256-linux-x64 = "7b30ac3c51d43bd614c4b382d5425c5e950792aa4a1c31bba7c95c752afc885e"
+url-linux-arm64 = "https://storage.googleapis.com/chrome-for-testing-public/160.0.8195.7/linux-arm64/chromedriver-linux-arm64.zip"
+sha256-linux-arm64 = "dbb8fa27912a9a39cc0cfd80dcafaffac181daa5173bd5ddc23826b445593926"
+purpose = "WebDriver binary matching the pinned Chrome-for-Testing build for upstream wpt run chrome"

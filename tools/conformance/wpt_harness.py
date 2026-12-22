@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import gzip
 import hashlib
 import json
 import os
@@ -119,11 +120,35 @@ def _chrome_pin(repo_root: Path) -> str | None:
     return match.group(1) if match else None
 
 
+def _corpora_root(repo_root: Path) -> Path:
+    local = repo_root / ".corpora"
+    if local.exists():
+        return local
+    env_dir = os.environ.get("AUX_CORPORA_DIR", "")
+    if env_dir:
+        return Path(env_dir)
+    return local
+
+
 def _chrome_binary(repo_root: Path, version: str) -> Path:
-    base = repo_root / ".corpora" / "oracles" / "chrome-for-testing" / version
+    base = _corpora_root(repo_root) / "oracles" / "chrome-for-testing" / version
     if sys.platform == "darwin":
         return base / "chrome-mac-arm64" / "Google Chrome for Testing.app" / "Contents" / "MacOS" / "Google Chrome for Testing"
     return base / "chrome-linux64" / "chrome"
+
+
+def _chromedriver_binary(repo_root: Path, version: str) -> Path | None:
+    base = _corpora_root(repo_root) / "oracles" / "chromedriver" / version
+    candidates = [
+        base / "chromedriver-mac-arm64" / "chromedriver",
+        base / "chromedriver-linux64" / "chromedriver",
+        base / "chromedriver-linux-arm64" / "chromedriver",
+    ]
+    for candidate in candidates:
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    found = shutil.which("chromedriver")
+    return Path(found) if found else None
 
 
 def _run_probe(command: list[str], timeout: float = 20.0) -> dict[str, Any]:
@@ -229,8 +254,12 @@ def probe_browsers(repo_root: Path) -> dict[str, Any]:
     else:
         chrome["binary_present"] = False
         chrome["matches_pin"] = False
-    chrome_driver = shutil.which("chromedriver")
-    chrome["driver_present"] = bool(chrome_driver)
+    chrome_driver = _chromedriver_binary(repo_root, version) if version else (
+        Path(found) if (found := shutil.which("chromedriver")) else None
+    )
+    chrome["driver_present"] = chrome_driver is not None
+    if chrome_driver is not None:
+        chrome["driver_path"] = display_path(chrome_driver, repo_root)
     chrome["missing"] = []
     if not chrome["installed"]:
         chrome["missing"].append("chrome-binary")
@@ -652,19 +681,23 @@ def _parse_dom_like_report(report_path: Path, expected: list[tuple[str, str]]) -
             results[source] = {"status": "error", "reason": "runner-missing-file-row", "detail": {}}
             continue
         row = candidates[0]
+        subtest_list = row.get("subtests", [])
         if isinstance(row.get("counts"), dict):
             counts = row["counts"]
         else:
             counts = Counter()
-            for subtest in row.get("subtests", []):
+            for subtest in subtest_list:
                 if isinstance(subtest, dict):
                     counts[str(subtest.get("status", ""))] += 1
             counts = dict(counts)
+        subtest_statuses = _normalize_subtest_map(subtest_list) if isinstance(subtest_list, list) else {}
         status, reason, detail = _subtest_verdict(
             counts,
             skipped_externals=row.get("skipped_external") if isinstance(row.get("skipped_external"), list) else [],
             notes=row.get("notes") if isinstance(row.get("notes"), list) else [],
         )
+        if subtest_statuses:
+            detail["subtest_statuses"] = dict(sorted(subtest_statuses.items()))
         results[source] = {"status": status, "reason": reason, "detail": detail}
     return results
 
@@ -890,6 +923,182 @@ def _selection_matches(source: str, url: str, selectors: dict[str, list[str]]) -
         if url == selector or url.startswith(selector):
             return True
     return False
+
+
+def _load_json_maybe_gzip(path: Path) -> Any:
+    opener = gzip.open if path.suffix == ".gz" else open
+    try:
+        with opener(path, "rt", encoding="utf-8") as stream:
+            return json.load(stream)
+    except (OSError, json.JSONDecodeError) as error:
+        raise HarnessError(f"cannot read JSON {path}: {error}") from error
+
+
+def _normalize_subtest_map(entries: list[Any]) -> dict[str, str]:
+    subtests: dict[str, str] = {}
+    seen: Counter[str] = Counter()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        raw_name = str(entry.get("name", ""))
+        seen[raw_name] += 1
+        key = raw_name if seen[raw_name] == 1 else f"{raw_name}#{seen[raw_name]}"
+        subtests[key] = str(entry.get("status", "")).upper()
+    return subtests
+
+
+def _index_reference_report(document: Any) -> dict[str, dict[str, Any]]:
+    if not isinstance(document, dict) or not isinstance(document.get("results"), list):
+        raise HarnessError("reference wptreport must be a JSON object with a 'results' list")
+    indexed: dict[str, dict[str, Any]] = {}
+    for row in document["results"]:
+        if not isinstance(row, dict) or "test" not in row:
+            raise HarnessError("reference wptreport entry missing 'test'")
+        subsuite = str(row.get("subsuite", "") or "")
+        if subsuite:
+            continue
+        test_url = str(row["test"])
+        subtests_raw = row.get("subtests")
+        subtests = _normalize_subtest_map(subtests_raw) if isinstance(subtests_raw, list) else {}
+        indexed[test_url] = {
+            "status": str(row.get("status", "")).upper(),
+            "subtests": subtests,
+        }
+    return indexed
+
+
+def _index_actual_results(document: Any) -> dict[str, dict[str, Any]]:
+    rows: list[Any]
+    if isinstance(document, dict) and isinstance(document.get("run"), dict) and isinstance(document["run"].get("results"), list):
+        rows = document["run"]["results"]
+    elif isinstance(document, dict) and isinstance(document.get("results"), list):
+        rows = document["results"]
+    elif isinstance(document, list):
+        rows = document
+    else:
+        raise HarnessError("actual results must be wptreport, wpt-item-results/1, or wpt-full-suite/1")
+
+    indexed: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        if "test" in row:
+            if row.get("subsuite"):
+                continue
+            url = str(row["test"])
+            subtests_raw = row.get("subtests")
+            subtests = _normalize_subtest_map(subtests_raw) if isinstance(subtests_raw, list) else {}
+            indexed[url] = {
+                "status": str(row.get("status", "")).upper(),
+                "subtests": subtests,
+            }
+            continue
+        if "url" not in row:
+            continue
+        url = str(row["url"])
+        detail = row.get("detail") if isinstance(row.get("detail"), dict) else {}
+        raw_map = detail.get("subtest_statuses")
+        subtests = {str(k): str(v).upper() for k, v in raw_map.items()} if isinstance(raw_map, dict) else {}
+        indexed[url] = {
+            "status": str(row.get("status", "")).upper(),
+            "subtests": subtests,
+        }
+    return indexed
+
+
+def compare_against_reference(
+    reference_path: Path,
+    actual_document: Any,
+    *,
+    repo_root: Path,
+    selectors: dict[str, list[str]] | None = None,
+) -> dict[str, Any]:
+    """Compare per-test and per-subtest results against a reference wptreport.
+
+    Any test or subtest that passes in the reference and does not pass (or is
+    missing) in the actual results is recorded as a regression.
+    """
+    reference = _index_reference_report(_load_json_maybe_gzip(reference_path))
+    actual = _index_actual_results(actual_document)
+    active_selectors = selectors or {"source_prefixes": [], "url_prefixes": []}
+    selection_active = bool(active_selectors.get("source_prefixes") or active_selectors.get("url_prefixes"))
+
+    tests_compared = 0
+    tests_matched = 0
+    subtests_compared = 0
+    subtests_matched = 0
+    regressions: list[dict[str, Any]] = []
+
+    for test_url in sorted(reference):
+        source = test_url.lstrip("/")
+        if selection_active and not _selection_matches(source, test_url, active_selectors):
+            continue
+        ref_row = reference[test_url]
+        ref_status = ref_row["status"]
+        ref_subtests = ref_row["subtests"]
+        actual_row = actual.get(test_url)
+        tests_compared += 1
+
+        if ref_subtests:
+            test_regressed = False
+            actual_subtests = actual_row["subtests"] if actual_row is not None else {}
+            for subtest_name in sorted(ref_subtests):
+                ref_sub_status = ref_subtests[subtest_name]
+                if ref_sub_status != "PASS":
+                    continue
+                subtests_compared += 1
+                actual_sub_status = actual_subtests.get(subtest_name, "MISSING")
+                if actual_sub_status == "PASS":
+                    subtests_matched += 1
+                else:
+                    test_regressed = True
+                    regressions.append(
+                        {
+                            "test": test_url,
+                            "subtest": subtest_name,
+                            "reference": ref_sub_status,
+                            "actual": actual_sub_status,
+                        }
+                    )
+            if not test_regressed and (actual_row is not None and actual_row["status"] in ("PASS", "OK")):
+                tests_matched += 1
+            elif actual_row is None and not test_regressed and ref_status in ("PASS", "OK"):
+                regressions.append(
+                    {
+                        "test": test_url,
+                        "subtest": None,
+                        "reference": ref_status,
+                        "actual": "MISSING",
+                    }
+                )
+        else:
+            if ref_status not in ("PASS", "OK"):
+                continue
+            actual_status = actual_row["status"] if actual_row is not None else "MISSING"
+            if actual_status in ("PASS", "OK"):
+                tests_matched += 1
+            else:
+                regressions.append(
+                    {
+                        "test": test_url,
+                        "subtest": None,
+                        "reference": ref_status,
+                        "actual": actual_status,
+                    }
+                )
+
+    regressions.sort(key=lambda row: (row["test"], row["subtest"] or ""))
+    return {
+        "schema": "aux-engine/conformance/wpt-reference-comparison/1",
+        "reference_path": display_path(reference_path, repo_root),
+        "reference_sha256": sha256_file(reference_path),
+        "tests_compared": tests_compared,
+        "tests_matched": tests_matched,
+        "subtests_compared": subtests_compared,
+        "subtests_matched": subtests_matched,
+        "regressions": len(regressions),
+        "regression_details": regressions,
+    }
 
 
 def run_harness(
@@ -1124,6 +1333,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--select-url", action="append", default=[])
     parser.add_argument("--include-results", action="store_true")
     parser.add_argument("--results-out", default="")
+    parser.add_argument("--reference", default="")
+    parser.add_argument("--compare-results", default="")
     parser.add_argument("--probe-only", action="store_true")
     args = parser.parse_args(argv)
     repo_root = Path(args.repo_root).resolve()
@@ -1145,7 +1356,15 @@ def main(argv: list[str] | None = None) -> int:
     work_dir = Path(args.work_dir)
     if not work_dir.is_absolute():
         work_dir = Path.cwd() / work_dir
+    reference_path = Path(args.reference) if args.reference else None
+    if reference_path is not None and not reference_path.is_absolute():
+        reference_path = (Path.cwd() / reference_path).resolve()
+    compare_results_path = Path(args.compare_results) if args.compare_results else None
+    if compare_results_path is not None and not compare_results_path.is_absolute():
+        compare_results_path = (Path.cwd() / compare_results_path).resolve()
     try:
+        if compare_results_path is not None and reference_path is None:
+            raise HarnessError("--compare-results requires --reference")
         if args.probe_only:
             deps, _ = probe_dependencies(repo_root, corpus_root, runner_dir, headless)
             out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1155,6 +1374,34 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 0
+        if compare_results_path is not None and reference_path is not None:
+            selectors = {
+                "source_prefixes": sorted(args.select_source),
+                "url_prefixes": sorted(args.select_url),
+            }
+            actual_doc = _load_json_maybe_gzip(compare_results_path)
+            comparison = compare_against_reference(
+                reference_path,
+                actual_doc,
+                repo_root=repo_root,
+                selectors=selectors,
+            )
+            receipt = {
+                "schema": SCHEMA,
+                "generator": "tools/conformance/wpt_harness.py",
+                "mode": "compare-results",
+                "actual_path": display_path(compare_results_path, repo_root),
+                "reference_comparison": comparison,
+            }
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            print(
+                f"wpt-harness compare: subtests {comparison['subtests_matched']}/{comparison['subtests_compared']}, "
+                f"tests {comparison['tests_matched']}/{comparison['tests_compared']}, "
+                f"regressions={comparison['regressions']} -> {out_path}",
+                file=sys.stderr,
+            )
+            return 1 if comparison["regressions"] > 0 else 0
         receipt = run_harness(
             repo_root=repo_root,
             corpus_root=corpus_root,
@@ -1167,10 +1414,19 @@ def main(argv: list[str] | None = None) -> int:
             jobs=max(1, args.jobs),
             select_source_prefixes=args.select_source,
             select_url_prefixes=args.select_url,
-            include_results=args.include_results,
+            include_results=args.include_results or reference_path is not None,
             results_out=Path(args.results_out) if args.results_out else None,
             inventory_jobs=args.inventory_jobs or None,
         )
+        if reference_path is not None:
+            comparison = compare_against_reference(
+                reference_path,
+                receipt,
+                repo_root=repo_root,
+                selectors=receipt["selection"]["selectors"],
+            )
+            receipt["reference_comparison"] = comparison
+            out_path.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     except (wpt_inventory.InventoryError, HarnessError, OSError, ValueError) as error:
         print(f"wpt-harness: {error}", file=sys.stderr)
         return 2
@@ -1184,6 +1440,16 @@ def main(argv: list[str] | None = None) -> int:
         f"selection={receipt['selection']['mode']} -> {out_path}",
         file=sys.stderr,
     )
+    if reference_path is not None:
+        comparison = receipt["reference_comparison"]
+        print(
+            f"wpt-harness compare: subtests {comparison['subtests_matched']}/{comparison['subtests_compared']}, "
+            f"tests {comparison['tests_matched']}/{comparison['tests_compared']}, "
+            f"regressions={comparison['regressions']}",
+            file=sys.stderr,
+        )
+        if comparison["regressions"] > 0:
+            return 1
     return 0
 
 

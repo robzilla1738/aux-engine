@@ -129,6 +129,9 @@ impl DocumentMeta {
 /// primary document; `DOMParser` and `createHTMLDocument` append more.
 type LayoutCacheKey = (u64, u64, Option<u64>, u64, u64);
 
+/// A layout with the styles it was built from.
+type StyledLayout = (Arc<ae_render_tree::StyleMap>, ae_layout::Fragment);
+
 #[derive(Debug)]
 pub(crate) struct SharedDocuments {
     documents: Vec<Rc<RefCell<Document>>>,
@@ -158,10 +161,7 @@ pub(crate) struct SharedDocuments {
     /// Monotonic revision bumped on paint-only mutations (e.g. `<canvas>` 2D
     /// draws) that require repaint without invalidating DOM layout caches.
     paint_epoch: u64,
-    cached_layout: Option<(
-        LayoutCacheKey,
-        Arc<(ae_render_tree::StyleMap, ae_layout::Fragment)>,
-    )>,
+    cached_layout: Option<(LayoutCacheKey, Arc<StyledLayout>)>,
     /// Classified layout/geometry impact of active `@keyframes` animations for
     /// `(doc_epoch, style_epoch)`.
     layout_anim_impact: Option<(u64, u64, AnimationLayoutImpact)>,
@@ -1123,7 +1123,7 @@ impl RuntimeDomHost {
         document: &Document,
         overrides: &std::collections::HashMap<NodeSlot, String>,
         adopted: &hit_test::AdoptedSheetMap,
-    ) -> Result<Arc<(ae_render_tree::StyleMap, ae_layout::Fragment)>, DomHostError> {
+    ) -> Result<Arc<StyledLayout>, DomHostError> {
         let key = self.layout_cache_key(document);
         if let Some(key) = key
             && let Ok(shared) = self.shared.try_borrow()
@@ -1132,10 +1132,13 @@ impl RuntimeDomHost {
         {
             return Ok(Arc::clone(cached));
         }
-        let (styles, fragment, impact) = self
-            .view()
-            .layout_with_cssom_classified(document, overrides, adopted)?;
-        let built = Arc::new((styles, fragment));
+        let view = self.view();
+        let (styles, fragment, impact) = if self.styles_are_current(document) {
+            view.layout_after_styles(document, overrides, adopted)?
+        } else {
+            view.layout_with_cssom_classified(document, overrides, adopted)?
+        };
+        let built = Arc::new((Arc::new(styles), fragment));
         self.style.clear_dirty();
         let style_epoch = self.style.epoch();
         if let Ok(mut shared) = self.shared.try_borrow_mut() {
@@ -1148,6 +1151,21 @@ impl RuntimeDomHost {
             shared.cached_layout = Some((key, Arc::clone(&built)));
         }
         Ok(built)
+    }
+
+    /// Whether the last style read of this document still holds: one of the
+    /// cached style maps was built from the present DOM, CSSOM state, viewport
+    /// and clock.
+    fn styles_are_current(&self, document: &Document) -> bool {
+        let Some(key) = self.style_cache_key(document) else {
+            return false;
+        };
+        self.shared.try_borrow().is_ok_and(|shared| {
+            [&shared.cached_styles, &shared.cached_cssom_styles]
+                .into_iter()
+                .flatten()
+                .any(|(cached_key, _)| *cached_key == key)
+        })
     }
 
     fn cached_styles(
@@ -1170,6 +1188,13 @@ impl RuntimeDomHost {
                 && *cached_key == key
             {
                 return Ok(Arc::clone(cached));
+            }
+            // The keys agree only when both hold the same clock, or none.
+            if self.view().layout_styles_answer_cssom()
+                && let Some((cached_key, cached)) = &shared.cached_layout
+                && *cached_key == key
+            {
+                return Ok(Arc::clone(&cached.0));
             }
         }
         let view = self.view();
@@ -6309,6 +6334,106 @@ mod forms_tests {
              b.getBoundingClientRect().width;",
         )?;
         assert_eq!(layouts.get(), 2);
+        Ok(())
+    }
+
+    /// A view that keeps its last cascade for the layout that follows it.
+    struct SharingView {
+        inner: CountingLayoutView,
+        cascades: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+
+    impl super::DocumentView for SharingView {
+        fn viewport(&self) -> (f64, f64) {
+            self.inner.viewport()
+        }
+        fn layout_styles_answer_cssom(&self) -> bool {
+            true
+        }
+        fn styles(
+            &self,
+            document: &super::Document,
+        ) -> Result<ae_render_tree::StyleMap, super::DomHostError> {
+            self.cascades.set(self.cascades.get() + 1);
+            self.inner.styles(document)
+        }
+        fn layout(
+            &self,
+            document: &super::Document,
+        ) -> Result<(ae_render_tree::StyleMap, ae_layout::Fragment), super::DomHostError> {
+            self.cascades.set(self.cascades.get() + 1);
+            self.inner.layout(document)
+        }
+        fn layout_after_styles(
+            &self,
+            document: &super::Document,
+            _sheet_overrides: &std::collections::HashMap<super::NodeSlot, String>,
+            _adopted_sheets: &super::AdoptedSheetMap,
+        ) -> Result<
+            (
+                ae_render_tree::StyleMap,
+                ae_layout::Fragment,
+                super::AnimationLayoutImpact,
+            ),
+            super::DomHostError,
+        > {
+            let (styles, fragment) = self.inner.layout(document)?;
+            Ok((styles, fragment, super::AnimationLayoutImpact::None))
+        }
+    }
+
+    /// Spec: CSSOM View 1 §7 and CSSOM 1 §9. Geometry and resolved values read
+    /// one up-to-date style, so one document state needs one cascade.
+    #[test]
+    fn one_document_state_needs_one_cascade() -> TestResult {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let (layouts, cascades) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
+        let mut window = crate::WindowProxy::new()?;
+        window.install_dom_with_view(Rc::new(SharingView {
+            inner: CountingLayoutView {
+                layouts: Rc::clone(&layouts),
+            },
+            cascades: Rc::clone(&cascades),
+        }))?;
+        window.set_document_html(
+            "<!doctype html><body><div id='box' style='width:50px;height:20px'>hi</div></body>",
+        )?;
+        let measured = check(
+            &mut window,
+            "var b = document.getElementById('box');
+             b.offsetWidth + ' ' + getComputedStyle(b).height;",
+        )?;
+        assert_eq!(measured, "50 20px");
+        assert_eq!(
+            (layouts.get(), cascades.get()),
+            (1, 1),
+            "layout, then style"
+        );
+
+        let measured = check(
+            &mut window,
+            "b.setAttribute('style', 'width:70px;height:30px');
+             getComputedStyle(b).color + ' ' + b.offsetWidth + ' ' + b.offsetHeight;",
+        )?;
+        assert_eq!(measured, "rgb(0, 0, 0) 70 30");
+        assert_eq!(
+            (layouts.get(), cascades.get()),
+            (2, 2),
+            "style, then layout"
+        );
+
+        let measured = check(
+            &mut window,
+            "getComputedStyle(b).color; b.setAttribute('style', 'width:90px');
+             b.offsetWidth;",
+        )?;
+        assert_eq!(
+            measured, "90",
+            "a change after the style read is not missed"
+        );
+        assert_eq!((layouts.get(), cascades.get()), (3, 3));
         Ok(())
     }
 

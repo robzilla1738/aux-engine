@@ -9,16 +9,15 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::hash::{BuildHasherDefault, Hash, Hasher};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
 
 use ae_style::computed::ComputedStyle;
-use ae_text::{
-    BaseDirection, FontQuery, FontSet, ShapedText, UnicodeBidi, shape_text_with_settings,
-};
+use ae_text::{FontQuery, FontSet, ShapedText};
 
 use crate::block::{BoxEnv, ItemLayout, LaidBox};
 use crate::error::LayoutError;
+use crate::reuse::{BoxId, LayoutReuse};
 use crate::tree::{ElementNode, Node};
 use crate::used::{Inherited, UsedStyle, resolve_with_fonts};
 
@@ -108,15 +107,17 @@ impl From<&Inherited> for InheritedKey {
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct IntrinsicKey {
-    node_id: u32,
+    node_id: BoxId,
     kind: u8,
     inherited: InheritedKey,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct LayoutKey {
-    node_id: u32,
+    node_id: BoxId,
     role: u8,
+    /// Axis mapping of `shape-outside` images, which a vertical ancestor sets.
+    shape_axes: crate::shape_image::ShapeAxes,
     available_inline_bits: u64,
     available_block_bits: Option<u64>,
     pct_inline_bits: u64,
@@ -126,105 +127,19 @@ pub(crate) struct LayoutKey {
     inherited: InheritedKey,
 }
 
-struct ShapeEntry {
-    text: String,
-    families: Vec<String>,
-    weight: u16,
-    italic: bool,
-    stretch_bits: u64,
-    size_bits: u64,
-    direction: u8,
-    unicode_bidi: u8,
-    lang: Option<String>,
-    variations: Vec<(String, u32)>,
-    features: Vec<([u8; 4], u32)>,
-    shaped: Arc<ShapedText>,
-}
-
-const fn direction_tag(direction: BaseDirection) -> u8 {
-    match direction {
-        BaseDirection::Ltr => 0,
-        BaseDirection::Rtl => 1,
-    }
-}
-
-const fn bidi_tag(bidi: UnicodeBidi) -> u8 {
-    match bidi {
-        UnicodeBidi::Normal => 0,
-        UnicodeBidi::Embed => 1,
-        UnicodeBidi::Isolate => 2,
-        UnicodeBidi::Override => 3,
-        UnicodeBidi::IsolateOverride => 4,
-        UnicodeBidi::Plaintext => 5,
-    }
-}
-
-fn shape_hash(text: &str, query: &FontQuery, features: &BTreeMap<[u8; 4], u32>) -> u64 {
-    let mut hasher = FxHasher::default();
-    text.hash(&mut hasher);
-    query.families.len().hash(&mut hasher);
-    for family in &query.families {
-        family.hash(&mut hasher);
-    }
-    query.weight.hash(&mut hasher);
-    query.italic.hash(&mut hasher);
-    query.stretch.to_bits().hash(&mut hasher);
-    query.size_px.to_bits().hash(&mut hasher);
-    direction_tag(query.direction).hash(&mut hasher);
-    bidi_tag(query.unicode_bidi).hash(&mut hasher);
-    query.lang.hash(&mut hasher);
-    query.variations.len().hash(&mut hasher);
-    for (axis, val) in &query.variations {
-        axis.hash(&mut hasher);
-        val.to_bits().hash(&mut hasher);
-    }
-    features.len().hash(&mut hasher);
-    for (tag, val) in features {
-        tag.hash(&mut hasher);
-        val.hash(&mut hasher);
-    }
-    hasher.finish()
-}
-
-fn entry_matches(
-    entry: &ShapeEntry,
-    text: &str,
-    query: &FontQuery,
-    features: &BTreeMap<[u8; 4], u32>,
-) -> bool {
-    entry.text == text
-        && entry.weight == query.weight
-        && entry.italic == query.italic
-        && entry.stretch_bits == query.stretch.to_bits()
-        && entry.size_bits == query.size_px.to_bits()
-        && entry.direction == direction_tag(query.direction)
-        && entry.unicode_bidi == bidi_tag(query.unicode_bidi)
-        && entry.lang == query.lang
-        && entry.families == query.families
-        && entry.variations.len() == query.variations.len()
-        && entry
-            .variations
-            .iter()
-            .zip(&query.variations)
-            .all(|((ea, ev), (qa, qv))| ea == qa && *ev == qv.to_bits())
-        && entry.features.len() == features.len()
-        && entry
-            .features
-            .iter()
-            .zip(features)
-            .all(|((et, ev), (qt, qv))| et == qt && ev == qv)
-}
+type UsedMemo = FxHashMap<(usize, InheritedKey), Arc<UsedStyle>>;
 
 /// Pass-local memoization tables shared across one [`crate::layout_with_break`] call.
 #[derive(Default)]
 pub(crate) struct LayoutCache {
-    persistent_nodes: FxHashMap<usize, u32>,
+    persistent_nodes: FxHashMap<usize, BoxId>,
     persistent_styles: FxHashSet<usize>,
     fonts: Option<FontSet>,
-    used_memo: RefCell<FxHashMap<(usize, InheritedKey), Arc<UsedStyle>>>,
-    intrinsic_memo: RefCell<FxHashMap<IntrinsicKey, (f64, f64)>>,
-    layout_memo: RefCell<FxHashMap<LayoutKey, LaidBox>>,
-    shape_memo: RefCell<FxHashMap<u64, Vec<ShapeEntry>>>,
+    /// Used values of styles that `reuse` cannot keep, resolved with the page's
+    /// font metrics and without.
+    used_memo: RefCell<UsedMemo>,
+    fontless_memo: RefCell<UsedMemo>,
+    reuse: LayoutReuse,
     shape_images: Arc<crate::shape_image::ShapeImageMap>,
 }
 
@@ -237,32 +152,28 @@ impl LayoutCache {
             root,
             fonts,
             Arc::new(crate::shape_image::ShapeImageMap::new()),
+            LayoutReuse::default(),
         )
     }
 
-    /// Indexes the tree and retains the page's decoded shape-image resources.
+    /// Indexes the tree and retains the page's decoded shape-image resources and
+    /// what `reuse` holds from the page's last layout.
     pub(crate) fn for_tree_with_resources(
         root: &ElementNode<'_>,
         fonts: Option<&FontSet>,
         shape_images: Arc<crate::shape_image::ShapeImageMap>,
+        reuse: LayoutReuse,
     ) -> Self {
         let mut persistent_nodes = FxHashMap::default();
         let mut persistent_styles = FxHashSet::default();
-        let mut next_id = 0_u32;
-        index_tree(
-            root,
-            &mut persistent_nodes,
-            &mut persistent_styles,
-            &mut next_id,
-        );
+        index_tree(root, &mut persistent_nodes, &mut persistent_styles, &reuse);
         Self {
             persistent_nodes,
             persistent_styles,
             fonts: fonts.cloned(),
-            used_memo: RefCell::new(FxHashMap::default()),
-            intrinsic_memo: RefCell::new(FxHashMap::default()),
-            layout_memo: RefCell::new(FxHashMap::default()),
-            shape_memo: RefCell::new(FxHashMap::default()),
+            used_memo: RefCell::default(),
+            fontless_memo: RefCell::default(),
+            reuse,
             shape_images,
         }
     }
@@ -274,29 +185,57 @@ impl LayoutCache {
         self.shape_images.get(&node?)
     }
 
+    /// Resolves `style` with the page's font metrics (`ch`), once per style and
+    /// inherited input.
     pub(crate) fn resolve_used(
         &self,
         style: &ComputedStyle,
         inherited: &Inherited,
     ) -> Result<Arc<UsedStyle>, LayoutError> {
+        self.resolve_in(&self.used_memo, style, inherited, self.fonts.as_ref())
+    }
+
+    /// [`crate::used::resolve`], once per style and inherited input.
+    pub(crate) fn resolve_fontless(
+        &self,
+        style: &ComputedStyle,
+        inherited: &Inherited,
+    ) -> Result<Arc<UsedStyle>, LayoutError> {
+        self.resolve_in(&self.fontless_memo, style, inherited, None)
+    }
+
+    fn resolve_in(
+        &self,
+        memo: &RefCell<UsedMemo>,
+        style: &ComputedStyle,
+        inherited: &Inherited,
+        fonts: Option<&FontSet>,
+    ) -> Result<Arc<UsedStyle>, LayoutError> {
         let style_addr = std::ptr::from_ref(style).addr();
         if !self.persistent_styles.contains(&style_addr) {
-            return Ok(Arc::new(resolve_with_fonts(
-                style,
-                inherited,
-                self.fonts.as_ref(),
-            )?));
+            return Ok(Arc::new(resolve_with_fonts(style, inherited, fonts)?));
         }
-        let key = (style_addr, InheritedKey::from(inherited));
-        if let Some(hit) = self.used_memo.borrow().get(&key) {
+        let inherited_key = InheritedKey::from(inherited);
+        if self.reuse.pins(style_addr) {
+            let with_fonts = fonts.is_some();
+            if let Some(kept) = self.reuse.used(style_addr, inherited_key, with_fonts) {
+                return Ok(kept);
+            }
+            let used = Arc::new(resolve_with_fonts(style, inherited, fonts)?);
+            self.reuse
+                .keep_used(style_addr, inherited_key, with_fonts, Arc::clone(&used));
+            return Ok(used);
+        }
+        let key = (style_addr, inherited_key);
+        if let Some(hit) = memo.borrow().get(&key) {
             return Ok(Arc::clone(hit));
         }
-        let used = Arc::new(resolve_with_fonts(style, inherited, self.fonts.as_ref())?);
-        self.used_memo.borrow_mut().insert(key, Arc::clone(&used));
+        let used = Arc::new(resolve_with_fonts(style, inherited, fonts)?);
+        memo.borrow_mut().insert(key, Arc::clone(&used));
         Ok(used)
     }
 
-    pub(crate) fn node_id(&self, element: &ElementNode<'_>) -> Option<u32> {
+    pub(crate) fn node_id(&self, element: &ElementNode<'_>) -> Option<BoxId> {
         let addr = std::ptr::from_ref(element).addr();
         self.persistent_nodes.get(&addr).copied()
     }
@@ -306,23 +245,19 @@ impl LayoutCache {
         element: &ElementNode<'_>,
         kind: u8,
         inherited: &Inherited,
-    ) -> Option<(u32, (f64, f64))> {
+    ) -> Option<(BoxId, (f64, f64))> {
         let node_id = self.node_id(element)?;
         let key = IntrinsicKey {
             node_id,
             kind,
             inherited: InheritedKey::from(inherited),
         };
-        self.intrinsic_memo
-            .borrow()
-            .get(&key)
-            .copied()
-            .map(|size| (node_id, size))
+        self.reuse.intrinsic(&key).map(|size| (node_id, size))
     }
 
     pub(crate) fn insert_intrinsic(
         &self,
-        node_id: u32,
+        node_id: BoxId,
         kind: u8,
         inherited: &Inherited,
         size: (f64, f64),
@@ -332,7 +267,7 @@ impl LayoutCache {
             kind,
             inherited: InheritedKey::from(inherited),
         };
-        self.intrinsic_memo.borrow_mut().insert(key, size);
+        self.reuse.keep_intrinsic(key, size);
     }
 
     pub(crate) fn layout_key(
@@ -350,6 +285,7 @@ impl LayoutCache {
         Some(LayoutKey {
             node_id,
             role: request.role as u8,
+            shape_axes: env.ctx.shape_axes,
             available_inline_bits: env.metrics.solved.content.to_bits(),
             available_block_bits: env.metrics.content_height.map(f64::to_bits),
             pct_inline_bits: request.percentage_inline_basis.to_bits(),
@@ -361,11 +297,11 @@ impl LayoutCache {
     }
 
     pub(crate) fn get_layout(&self, key: &LayoutKey) -> Option<LaidBox> {
-        self.layout_memo.borrow().get(key).cloned()
+        self.reuse.laid(key, LaidBox::clone)
     }
 
     pub(crate) fn insert_layout(&self, key: LayoutKey, laid: LaidBox) {
-        self.layout_memo.borrow_mut().insert(key, laid);
+        self.reuse.keep_laid(key, laid);
     }
 
     pub(crate) fn shape_text(
@@ -375,58 +311,28 @@ impl LayoutCache {
         fonts: &FontSet,
         features: &BTreeMap<[u8; 4], u32>,
     ) -> Result<Arc<ShapedText>, LayoutError> {
-        let hash = shape_hash(text, query, features);
-        if let Some(hit) = self.shape_memo.borrow().get(&hash).and_then(|bucket| {
-            bucket
-                .iter()
-                .find(|entry| entry_matches(entry, text, query, features))
-                .map(|entry| Arc::clone(&entry.shaped))
-        }) {
-            return Ok(hit);
-        }
-        let shaped = Arc::new(shape_text_with_settings(text, query, fonts, features)?);
-        let entry = ShapeEntry {
-            text: text.to_owned(),
-            families: query.families.clone(),
-            weight: query.weight,
-            italic: query.italic,
-            stretch_bits: query.stretch.to_bits(),
-            size_bits: query.size_px.to_bits(),
-            direction: direction_tag(query.direction),
-            unicode_bidi: bidi_tag(query.unicode_bidi),
-            lang: query.lang.clone(),
-            variations: query
-                .variations
-                .iter()
-                .map(|(axis, val)| (axis.clone(), val.to_bits()))
-                .collect(),
-            features: features.iter().map(|(tag, val)| (*tag, *val)).collect(),
-            shaped: Arc::clone(&shaped),
-        };
-        self.shape_memo
-            .borrow_mut()
-            .entry(hash)
-            .or_default()
-            .push(entry);
-        Ok(shaped)
+        self.reuse.shape(text, query, fonts, features)
     }
 }
 
 fn index_tree(
     element: &ElementNode<'_>,
-    map: &mut FxHashMap<usize, u32>,
+    map: &mut FxHashMap<usize, BoxId>,
     styles: &mut FxHashSet<usize>,
-    next_id: &mut u32,
-) {
-    let addr = std::ptr::from_ref(element).addr();
-    map.insert(addr, *next_id);
+    reuse: &LayoutReuse,
+) -> BoxId {
     styles.insert(std::ptr::from_ref(element.style).addr());
-    *next_id = next_id.saturating_add(1);
-    for child in &element.children {
-        if let Node::Element(nested) = child {
-            index_tree(nested, map, styles, next_id);
-        }
-    }
+    let children: Vec<BoxId> = element
+        .children
+        .iter()
+        .filter_map(|child| match child {
+            Node::Element(nested) => Some(index_tree(nested, map, styles, reuse)),
+            Node::Text(_) => None,
+        })
+        .collect();
+    let id = reuse.intern_box(element, &children);
+    map.insert(std::ptr::from_ref(element).addr(), id);
+    id
 }
 
 #[cfg(test)]

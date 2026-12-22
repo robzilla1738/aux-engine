@@ -20,7 +20,6 @@
 //! boxes and does not take space. `none` and `hidden` paint nothing. Other
 //! rule styles, and `column-fill: balance-all`, stay unsupported.
 
-use std::collections::HashMap;
 use std::ops::Range;
 
 use ae_css::LengthPercentage;
@@ -345,7 +344,7 @@ fn synthetic<'b>(
 }
 
 fn hidden_style() -> ComputedStyle {
-    let mut properties = HashMap::new();
+    let mut properties = ae_style::PropertyMap::default();
     properties.insert(
         "display".to_owned(),
         PropertyValue::Keyword("none".to_owned()),

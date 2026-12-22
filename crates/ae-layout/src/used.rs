@@ -633,16 +633,15 @@ pub(crate) fn anonymous_table_style(parent: &ComputedStyle) -> ComputedStyle {
 }
 
 fn anonymous_box(parent: &ComputedStyle, display: &str) -> ComputedStyle {
-    let mut properties = std::collections::HashMap::new();
+    let mut properties = ae_style::PropertyMap::default();
     for (name, value) in &parent.properties {
         if is_inherited_property(name) {
             properties.insert(name.clone(), value.clone());
         }
     }
-    let keyword =
-        |map: &mut std::collections::HashMap<String, PropertyValue>, name: &str, value: &str| {
-            map.insert(name.to_owned(), PropertyValue::Keyword(value.to_owned()));
-        };
+    let keyword = |map: &mut ae_style::PropertyMap, name: &str, value: &str| {
+        map.insert(name.to_owned(), PropertyValue::Keyword(value.to_owned()));
+    };
     keyword(&mut properties, "display", display);
     keyword(&mut properties, "float", "none");
     keyword(&mut properties, "clear", "none");

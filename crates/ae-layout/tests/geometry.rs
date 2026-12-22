@@ -2,7 +2,6 @@
 //!
 //! These are engine tests, not WPT or Chromium reftest runs.
 
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use ae_base::NodeSlot;
@@ -18,7 +17,7 @@ use ae_style::{StyleResolver, TestTree};
 use ae_text::{FontSet, builtin_face};
 
 fn styles(pairs: &[(&str, &str)]) -> ComputedStyle {
-    let mut properties = HashMap::new();
+    let mut properties = ae_style::PropertyMap::default();
     for (name, value) in pairs {
         properties.insert(
             (*name).to_owned(),

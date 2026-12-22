@@ -16,6 +16,7 @@ use crate::constraint::ConstraintSpace;
 use crate::error::LayoutError;
 use crate::exclusion::ExclusionSpace;
 use crate::fragment::FragmentTree;
+use crate::reuse::LayoutReuse;
 use crate::token::BreakToken;
 use crate::used::{Inherited, Role};
 
@@ -113,6 +114,34 @@ pub fn layout_with_shape_images(
         constraint,
         None,
         std::sync::Arc::new(shape_images.clone()),
+        LayoutReuse::default(),
+    )
+}
+
+/// [`layout_with_shape_images`] with what `reuse` kept from the page's previous
+/// layout. The fragments are the same as those of a layout that starts from
+/// nothing. `styles` are the shared styles the boxes of `root` borrow; a box whose
+/// style is missing there is laid out afresh.
+///
+/// # Errors
+/// Returns [`LayoutError::Unsupported`] when a layout-affecting value is not
+/// implemented, and [`LayoutError::Text`] when shaping or font selection fails.
+pub fn layout_reusing(
+    root: &ElementNode<'_>,
+    fonts: &std::sync::Arc<FontSet>,
+    constraint: &ConstraintSpace,
+    shape_images: &crate::shape_image::ShapeImageMap,
+    styles: Vec<std::sync::Arc<ComputedStyle>>,
+    reuse: &LayoutReuse,
+) -> Result<LayoutResult, LayoutError> {
+    reuse.begin(fonts, styles, !shape_images.is_empty());
+    layout_with_break_and_resources(
+        root,
+        fonts,
+        constraint,
+        None,
+        std::sync::Arc::new(shape_images.clone()),
+        reuse.clone(),
     )
 }
 
@@ -133,6 +162,7 @@ pub fn layout_with_break(
         constraint,
         break_token,
         std::sync::Arc::new(crate::shape_image::ShapeImageMap::new()),
+        LayoutReuse::default(),
     )
 }
 
@@ -142,11 +172,13 @@ fn layout_with_break_and_resources(
     constraint: &ConstraintSpace,
     break_token: Option<&BreakToken>,
     shape_images: std::sync::Arc<crate::shape_image::ShapeImageMap>,
+    reuse: LayoutReuse,
 ) -> Result<LayoutResult, LayoutError> {
     let cache = Rc::new(LayoutCache::for_tree_with_resources(
         root,
         Some(fonts),
         shape_images,
+        reuse,
     ));
     let ctx = BlockContext::with_cache(
         fonts,

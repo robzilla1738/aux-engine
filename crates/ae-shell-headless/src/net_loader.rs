@@ -10,7 +10,8 @@
 //! `@font-face` sources) are fetched through a bounded worker pool before the
 //! ordered read loop asks for them. Scripts, `@import` chains, and every
 //! content-type decision stay ordered: the pool only fills the same
-//! resolved-URL cache a synchronous read uses. Every fetch is bounded by a
+//! resolved-URL cache a synchronous read uses. ES module graphs are fetched the
+//! same way, following static imports as sources arrive. Every fetch is bounded by a
 //! per-resource budget and a shared per-page budget; an expired budget records
 //! [`ResourceFailureReason::Deadline`] and the page still renders.
 //!
@@ -19,8 +20,8 @@
 //! Stylesheet-relative bases are not a second root.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ae_base::StoragePartitionId;
@@ -35,6 +36,9 @@ use ae_paint::UrlResolver;
 use ae_runtime::dom::stylesheets::{LinkRequest, StylesheetLoader};
 use ae_url::Url;
 
+use crate::fetch_pool::{
+    Fetched, Job, MAX_MODULE_DEPTH, MAX_WAVE_MODULES, Wave, module_imports, run_wave,
+};
 use crate::page_loader::{PageLoader, ResourceFailure, ResourceFailureReason};
 
 /// A document fetched for [`crate::render::render_url`] or a headed navigation.
@@ -248,14 +252,25 @@ impl std::fmt::Display for NetworkError {
 
 impl std::error::Error for NetworkError {}
 
+/// One cached fetch result.
 #[derive(Debug, Clone)]
-enum Slot {
+pub(crate) enum Slot {
     Ready {
         content_type: Option<String>,
         body: Vec<u8>,
         final_url: String,
     },
     Failed(ResourceFailure),
+}
+
+impl From<ReadyBody> for Slot {
+    fn from(body: ReadyBody) -> Self {
+        Self::Ready {
+            content_type: body.content_type,
+            body: body.body,
+            final_url: body.final_url,
+        }
+    }
 }
 
 /// Thread-safe reusable subresource cache shared across repaints and
@@ -430,6 +445,13 @@ impl SharedSubresourceCache {
         guard.get(key).cloned()
     }
 
+    pub(crate) fn holds(&self, key: &str) -> bool {
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(key)
+    }
+
     fn insert(&self, key: String, slot: Slot) {
         const MAX_SHARED_CACHE_ENTRIES: usize = 4096;
         let mut guard = self
@@ -528,6 +550,8 @@ pub(crate) struct NetLoader {
     /// Worker clients kept between prefetch phases so their connection pools
     /// survive; only prefetch threads ever borrow one.
     workers: RefCell<Vec<HttpClient>>,
+    /// Modules whose imports a prefetch has followed or is about to.
+    followed_modules: RefCell<HashSet<String>>,
     cache: RefCell<HashMap<String, Slot>>,
     parsed_sheets: RefCell<HashMap<ParsedSheetCacheKey, ParsedSheetCacheEntry>>,
     shared_cache: Option<SharedSubresourceCache>,
@@ -687,6 +711,7 @@ impl NetLoader {
             deadline: std::cell::Cell::new(deadline),
             client: RefCell::new(client),
             workers: RefCell::new(workers),
+            followed_modules: RefCell::new(HashSet::new()),
             cache: RefCell::new(HashMap::new()),
             parsed_sheets: RefCell::new(HashMap::new()),
             shared_cache,
@@ -796,20 +821,21 @@ impl NetLoader {
         }
     }
 
-    /// Fetches independent references with a bounded worker pool.
+    /// Fetches independent references, and the graphs of `modules`, with a bounded
+    /// worker pool.
     ///
     /// References that do not resolve are left for the ordered read, which
     /// records their typed resolution failure at the use site. Results and
     /// failures are merged into the same cache a synchronous read uses, so the
     /// later `read_*` calls stay ordered and decide content-type acceptance
     /// exactly as before.
-    fn prefetch_parallel(&self, hrefs: &[String]) {
-        if hrefs.is_empty() {
+    fn prefetch_parallel(&self, hrefs: &[String], modules: &[String]) {
+        if hrefs.is_empty() && modules.is_empty() {
             return;
         }
         if self.non_blocking {
             if let Some(shared) = &self.shared_cache {
-                for key in self.uncached_keys(hrefs) {
+                for key in self.uncached_keys(hrefs.iter().chain(modules)) {
                     shared.record_pending_miss(key);
                 }
             }
@@ -823,60 +849,104 @@ impl NetLoader {
                 .checked_add(self.policy.page_deadline.min(MAX_FETCH_BUDGET))
                 .unwrap_or_else(|| Instant::now() + MAX_FETCH_BUDGET),
         );
-        let keys = self.uncached_keys(hrefs);
-        if keys.is_empty() {
+        let mut jobs = self.module_jobs(modules);
+        let module_keys: HashSet<String> = jobs.iter().map(|job| job.key.clone()).collect();
+        jobs.extend(
+            self.uncached_keys(hrefs)
+                .into_iter()
+                .filter(|key| !module_keys.contains(key))
+                .map(|key| Job {
+                    key,
+                    module_depth: None,
+                }),
+        );
+        self.run_jobs(jobs);
+    }
+
+    /// Follows the graphs of `roots` through the modules already cached and
+    /// returns the ones that have to be fetched. Each module is followed once.
+    fn module_jobs(&self, roots: &[String]) -> Vec<Job> {
+        let Ok(mut followed) = self.followed_modules.try_borrow_mut() else {
+            return Vec::new();
+        };
+        let mut jobs = Vec::new();
+        let mut frontier: VecDeque<(String, usize)> = roots
+            .iter()
+            .filter_map(|href| resolve_reference(&self.base, href).ok())
+            .filter(|key| !key.starts_with("data:"))
+            .map(|key| (key, 0))
+            .collect();
+        let mut visited = 0;
+        while let Some((key, depth)) = frontier.pop_front() {
+            if visited == MAX_WAVE_MODULES {
+                break;
+            }
+            if !followed.insert(key.clone()) {
+                continue;
+            }
+            visited += 1;
+            match self.cached(&key) {
+                Some(Ok(body)) if depth < MAX_MODULE_DEPTH => {
+                    let imports = module_imports(&key, &body);
+                    frontier.extend(imports.into_iter().map(|import| (import, depth + 1)));
+                }
+                Some(_) => {}
+                None => jobs.push(Job {
+                    key,
+                    module_depth: Some(depth),
+                }),
+            }
+        }
+        jobs
+    }
+
+    /// Runs one prefetch wave and merges what it fetched into the cache.
+    fn run_jobs(&self, jobs: Vec<Job>) {
+        if jobs.is_empty() {
             return;
         }
-        let count = self.policy.workers().min(keys.len());
-        let mut clients = self.take_worker_clients(count);
-        let queue = Mutex::new(VecDeque::from(keys));
-        let partition = self.partition.clone();
-        let policy = self.policy;
-        let deadline = self.deadline.get();
-        let mut fetched = Vec::new();
-        let trace_session = ae_base::phase_trace::current_session();
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = clients
-                .drain(..)
-                .map(|client| {
-                    let partition = partition.clone();
-                    let queue = &queue;
-                    let session = trace_session.clone();
-                    scope.spawn(move || {
-                        if let Some(session) = session {
-                            ae_base::phase_trace::install_session(session);
-                        }
-                        let result = fetch_worker(queue, client, &partition, policy, deadline);
-                        ae_base::phase_trace::clear_session();
-                        result
-                    })
-                })
-                .collect();
-            for handle in handles {
-                let Ok((client, slots)) = handle.join() else {
-                    // A worker panic leaves its remaining keys uncached; the
-                    // ordered read still attempts each reference synchronously
-                    // and records a typed result rather than dropping it. The
-                    // other workers' completed fetches are kept.
-                    continue;
-                };
-                if let Some(client) = client
-                    && let Ok(mut pool) = self.workers.try_borrow_mut()
-                {
-                    pool.push(client);
-                }
-                fetched.extend(slots);
+        let Ok(mut clients) = self.workers.try_borrow_mut() else {
+            return;
+        };
+        let held = if jobs.iter().any(|job| job.module_depth.is_some())
+            && let Ok(cache) = self.cache.try_borrow()
+        {
+            cache.keys().cloned().collect()
+        } else {
+            HashSet::new()
+        };
+        let wave = Wave {
+            partition: &self.partition,
+            policy: self.policy,
+            deadline: self.deadline.get(),
+            held,
+            shared: self.shared_cache.as_ref(),
+        };
+        let fetched = {
+            let _wait_span = ae_base::phase_trace::span(ae_base::phase_trace::Phase::FetchWait);
+            run_wave(jobs, &mut clients, wave)
+        };
+        let (Ok(mut cache), Ok(mut followed)) = (
+            self.cache.try_borrow_mut(),
+            self.followed_modules.try_borrow_mut(),
+        ) else {
+            return;
+        };
+        for Fetched {
+            key,
+            slot,
+            is_module,
+        } in fetched
+        {
+            if let Some(shared) = &self.shared_cache
+                && Self::cacheable_in_shared(&slot)
+            {
+                shared.insert(key.clone(), slot.clone());
             }
-        });
-        if let Ok(mut cache) = self.cache.try_borrow_mut() {
-            for (key, slot) in fetched {
-                if let Some(shared) = &self.shared_cache
-                    && Self::cacheable_in_shared(&slot)
-                {
-                    shared.insert(key.clone(), slot.clone());
-                }
-                cache.entry(key).or_insert(slot);
+            if is_module {
+                followed.insert(key.clone());
             }
+            cache.entry(key).or_insert(slot);
         }
     }
 
@@ -891,11 +961,11 @@ impl NetLoader {
     }
 
     /// Resolves `hrefs`, de-duplicates, and keeps only keys not already cached.
-    fn uncached_keys(&self, hrefs: &[String]) -> Vec<String> {
+    fn uncached_keys<'a>(&self, hrefs: impl IntoIterator<Item = &'a String>) -> Vec<String> {
         let Ok(cache) = self.cache.try_borrow() else {
             return Vec::new();
         };
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         let mut keys = Vec::new();
         for href in hrefs {
             let Ok(key) = resolve_reference(&self.base, href) else {
@@ -906,8 +976,7 @@ impl NetLoader {
                 || self
                     .shared_cache
                     .as_ref()
-                    .and_then(|shared| shared.get(&key))
-                    .is_some()
+                    .is_some_and(|shared| shared.holds(&key))
                 || !seen.insert(key.clone())
             {
                 continue;
@@ -915,13 +984,6 @@ impl NetLoader {
             keys.push(key);
         }
         keys
-    }
-
-    fn take_worker_clients(&self, count: usize) -> Vec<Option<HttpClient>> {
-        let Ok(mut pool) = self.workers.try_borrow_mut() else {
-            return (0..count).map(|_| None).collect();
-        };
-        (0..count).map(|_| pool.pop()).collect()
     }
 
     fn cached(&self, key: &str) -> Option<Result<ReadyBody, ResourceFailure>> {
@@ -960,11 +1022,7 @@ impl NetLoader {
     }
 
     fn store_ready(&self, key: &str, body: &ReadyBody) {
-        let slot = Slot::Ready {
-            content_type: body.content_type.clone(),
-            body: body.body.clone(),
-            final_url: body.final_url.clone(),
-        };
+        let slot = Slot::from(body.clone());
         if let Some(shared) = &self.shared_cache {
             shared.insert(key.to_owned(), slot.clone());
         }
@@ -997,76 +1055,7 @@ impl NetLoader {
     }
 }
 
-/// Fetches keys from a shared work queue with its own connection pool and
-/// cookie jar.
-///
-/// Workers pull the next key as soon as their current fetch completes, so a
-/// slow resource never stalls later keys assigned behind it. Returns the client
-/// for connection-pool reuse by the next prefetch phase plus one slot per
-/// attempted key. Remaining keys are left uncached when the page budget
-/// expires; the ordered read records their [`ResourceFailureReason::Deadline`]
-/// at the use site. The page cache is the authority for later reads;
-/// per-worker transport state never decides which bytes a use site sees.
-fn fetch_worker(
-    queue: &Mutex<VecDeque<String>>,
-    client: Option<HttpClient>,
-    partition: &NetworkPartitionKey,
-    policy: NetworkPolicy,
-    deadline: Instant,
-) -> (Option<HttpClient>, Vec<(String, Slot)>) {
-    let mut slots = Vec::new();
-    let mut client = match client {
-        Some(client) => client,
-        None => match new_client(policy.resource_timeout) {
-            Ok(client) => client,
-            Err(error) => {
-                // The pool could not open a transport; keep a typed failure per
-                // remaining key instead of leaving them to a silent re-fetch.
-                let remaining: Vec<String> = queue
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .drain(..)
-                    .collect();
-                for key in remaining {
-                    slots.push((
-                        key.clone(),
-                        Slot::Failed(ResourceFailure::new(
-                            key.clone(),
-                            Some(key),
-                            ResourceFailureReason::Transport(error.to_string()),
-                        )),
-                    ));
-                }
-                return (None, slots);
-            }
-        },
-    };
-    loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            break;
-        }
-        let next = queue
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .pop_front();
-        let Some(key) = next else {
-            break;
-        };
-        let budget = policy.resource_timeout.min(remaining);
-        let slot = match fetch_body(&mut client, partition, &key, &key, budget) {
-            Ok(body) => Slot::Ready {
-                content_type: body.content_type,
-                body: body.body,
-                final_url: body.final_url,
-            },
-            Err(failure) => Slot::Failed(failure),
-        };
-        slots.push((key, slot));
-    }
-    (Some(client), slots)
-}
-
+#[derive(Clone)]
 pub(crate) struct ReadyBody {
     pub(crate) content_type: Option<String>,
     pub(crate) body: Vec<u8>,
@@ -1213,8 +1202,16 @@ impl PageLoader for NetLoader {
         })
     }
 
-    fn prefetch(&self, hrefs: &[String]) {
-        self.prefetch_parallel(hrefs);
+    fn prefetch_with_modules(&self, hrefs: &[String], modules: &[String]) {
+        self.prefetch_parallel(hrefs, modules);
+    }
+
+    fn prefetch_module(&self, url: &str) {
+        // The network window stays the one that the page's last prefetch opened:
+        // a page that keeps importing must not extend it for ever.
+        if !self.non_blocking {
+            self.run_jobs(self.module_jobs(&[url.to_owned()]));
+        }
     }
 
     fn resolve_key(&self, href: &str) -> Option<String> {
@@ -1692,7 +1689,7 @@ fn bounded_timeouts(budget: Duration) -> Timeouts {
 }
 
 /// Builds a client whose stage and total budgets cannot exceed `budget`.
-fn new_client(budget: Duration) -> Result<HttpClient, NetworkError> {
+pub(crate) fn new_client(budget: Duration) -> Result<HttpClient, NetworkError> {
     let mut client = HttpClient::new(user_agent())
         .map_err(|error| NetworkError::Transport(error.to_string()))?;
     client.timeouts = bounded_timeouts(budget);
@@ -1828,6 +1825,13 @@ fn decode_document(body: &[u8], content_type: &str) -> String {
     let transport = MimeType::parse(content_type).and_then(|mime| mime.charset_encoding());
     let decision = determine_character_encoding(body, transport, None);
     decode_with_bom_sniffing(body, decision.encoding).text
+}
+
+/// Decoded source of a module response, or `None` when its type says that it is
+/// not a script.
+pub(crate) fn module_source(body: &ReadyBody) -> Option<String> {
+    type_decision(body, script_mime).ok()?;
+    Some(decode_subresource(&body.body, body.content_type.as_deref()))
 }
 
 pub(crate) fn decode_subresource(body: &[u8], content_type: Option<&str>) -> String {

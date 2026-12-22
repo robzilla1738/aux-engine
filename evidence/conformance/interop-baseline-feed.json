@@ -1,0 +1,4266 @@
+{
+  "corpus_stats": {
+    "unknown_interop_feature_ids": [],
+    "unknown_wpt_feature_ids": [
+      "plane-detection",
+      "viewport",
+      "web-based-payment-handler"
+    ],
+    "web_features_active": 1245,
+    "web_features_redirects": 12,
+    "wpt_included_non_ref_tests": 132853,
+    "wpt_web_features_yml_files": 1020
+  },
+  "d2": {
+    "baseline": {
+      "all_baseline": {
+        "aux": {
+          "passed": 0,
+          "rate": 0.0,
+          "total": 45589
+        },
+        "aux_features_passing_100": 0,
+        "chrome": {
+          "passed": 41690,
+          "rate": 0.828382,
+          "total": 50327
+        },
+        "chrome_features_passing_100": 202,
+        "features_mapped": 597,
+        "features_total": 808,
+        "features_unmapped": 211,
+        "tests_total": 45589,
+        "unmapped_features": [
+          "abbr",
+          "abortsignal-timeout",
+          "address",
+          "alpha",
+          "angle-instanced-arrays",
+          "animations-css-animation-accessors",
+          "array",
+          "array-at",
+          "array-by-copy",
+          "array-copywithin",
+          "array-fill",
+          "array-find",
+          "array-findlast",
+          "array-flat",
+          "array-from",
+          "array-fromasync",
+          "array-group",
+          "array-includes",
+          "array-isarray",
+          "array-iteration-methods",
+          "array-iterators",
+          "array-of",
+          "array-splice",
+          "article",
+          "aside",
+          "async-await",
+          "async-generators",
+          "async-iterators",
+          "atomics-pause",
+          "atomics-wait-async",
+          "bigint",
+          "bigint64array",
+          "blockquote",
+          "bmp",
+          "body",
+          "brotli",
+          "canvas-2d-willreadfrequently",
+          "case-insensitive-attributes",
+          "cite",
+          "class-syntax",
+          "clipboard-supports",
+          "code",
+          "colrv0",
+          "container-name-queries",
+          "data",
+          "date",
+          "destructuring",
+          "devicepixelratio",
+          "dfn",
+          "dir",
+          "dom",
+          "em",
+          "enterkeyhint",
+          "error-cause",
+          "explicit-resource-management",
+          "exponentiation",
+          "ext-blend-minmax",
+          "ext-color-buffer-float",
+          "ext-color-buffer-half-float",
+          "ext-shader-texture-lod",
+          "ext-srgb",
+          "ext-texture-compression-rgtc",
+          "ext-texture-filter-anisotropic",
+          "ext-texture-norm16",
+          "float16array",
+          "font-family-math",
+          "functions",
+          "generators",
+          "getorinsert",
+          "gif",
+          "globalthis",
+          "hashbang-comments",
+          "head",
+          "header-footer",
+          "hgroup",
+          "html",
+          "http11",
+          "i",
+          "import-maps-multiple",
+          "input-event",
+          "inputmode",
+          "interaction",
+          "intl",
+          "intl-display-names",
+          "intl-duration-format",
+          "intl-list-format",
+          "intl-locale",
+          "intl-locale-info",
+          "intl-plural-rules",
+          "intl-relative-time-format",
+          "intl-segmenter",
+          "iterator-concat",
+          "iterator-includes",
+          "iterator-join",
+          "iterator-methods",
+          "iterator-zip-zipkeyed",
+          "iterators",
+          "javascript",
+          "jpeg",
+          "json",
+          "json-modules",
+          "json-raw",
+          "kbd",
+          "let-const",
+          "light-dark-image",
+          "link-rel-dns-prefetch",
+          "logical-assignments",
+          "main",
+          "map",
+          "mark",
+          "math-sum-precise",
+          "menu",
+          "meta-refresh",
+          "nav",
+          "navigation-precommit-handlers",
+          "navigator",
+          "nullish-coalescing",
+          "number",
+          "numeric-separators",
+          "object-hasown",
+          "object-object",
+          "oes-element-index-uint",
+          "oes-fbo-render-mipmap",
+          "oes-standard-derivatives",
+          "oes-texture-float",
+          "oes-texture-float-linear",
+          "oes-texture-half-float",
+          "oes-texture-half-float-linear",
+          "oes-vertex-array-object",
+          "optional-catch-binding",
+          "page-transition-events",
+          "promise",
+          "promise-allsettled",
+          "promise-any",
+          "promise-finally",
+          "promise-try",
+          "promise-withresolvers",
+          "proxy-reflect",
+          "q",
+          "regexp",
+          "regexp-escape",
+          "reporting-csp-violations",
+          "resizable-buffers",
+          "resolution",
+          "resolution-compat",
+          "revert-rule",
+          "s",
+          "samp",
+          "section",
+          "set",
+          "set-methods",
+          "shared-memory",
+          "small",
+          "sourcemap-header",
+          "span",
+          "spread",
+          "stable-array-sort",
+          "string-at",
+          "string-codepoint",
+          "string-includes",
+          "string-matchall",
+          "string-normalize",
+          "string-pad",
+          "string-raw",
+          "string-repeat",
+          "string-replaceall",
+          "string-startsends-with",
+          "string-trim-startend",
+          "string-wellformed",
+          "strings",
+          "sub-sup",
+          "subresource-integrity",
+          "symbol",
+          "template-literals",
+          "temporal",
+          "text-decoration-skip-ink",
+          "text-decoration-skip-ink-all",
+          "text-decoration-spelling-grammar",
+          "text-modules",
+          "textpath",
+          "transferable-arraybuffer",
+          "typed-array-iteration-methods",
+          "typed-array-iterators",
+          "typed-arrays",
+          "u",
+          "uint8array-base64-hex",
+          "unicode-point-escapes",
+          "var",
+          "wasm-bigint",
+          "wasm-branch-hinting",
+          "wasm-extended-constant-expressions",
+          "wasm-jspi",
+          "wasm-non-trapping-float-to-int",
+          "wasm-sign-extension-operators",
+          "weak-references",
+          "weakmap",
+          "weakset",
+          "webgl-color-buffer-float",
+          "webgl-color-management",
+          "webgl-compressed-texture-astc",
+          "webgl-compressed-texture-etc",
+          "webgl-compressed-texture-etc1",
+          "webgl-debug-renderer-info",
+          "webgl-debug-shaders",
+          "webgl-depth-texture",
+          "webgl-lose-context",
+          "webgl-oes-draw-buffers-indexed",
+          "webgl2",
+          "webgl2-color-management",
+          "webp",
+          "x-frame-options"
+        ]
+      },
+      "high": {
+        "aux": {
+          "passed": 0,
+          "rate": 0.0,
+          "total": 40685
+        },
+        "aux_features_passing_100": 0,
+        "chrome": {
+          "passed": 36978,
+          "rate": 0.82327,
+          "total": 44916
+        },
+        "chrome_features_passing_100": 159,
+        "features_mapped": 491,
+        "features_total": 660,
+        "features_unmapped": 169,
+        "tests_total": 40685,
+        "unmapped_features": [
+          "abbr",
+          "abortsignal-timeout",
+          "address",
+          "angle-instanced-arrays",
+          "array",
+          "array-at",
+          "array-by-copy",
+          "array-copywithin",
+          "array-fill",
+          "array-find",
+          "array-findlast",
+          "array-flat",
+          "array-from",
+          "array-fromasync",
+          "array-group",
+          "array-includes",
+          "array-isarray",
+          "array-iteration-methods",
+          "array-iterators",
+          "array-of",
+          "array-splice",
+          "article",
+          "aside",
+          "async-await",
+          "async-generators",
+          "async-iterators",
+          "bigint",
+          "bigint64array",
+          "blockquote",
+          "bmp",
+          "body",
+          "brotli",
+          "case-insensitive-attributes",
+          "cite",
+          "class-syntax",
+          "code",
+          "colrv0",
+          "data",
+          "date",
+          "destructuring",
+          "dfn",
+          "dir",
+          "dom",
+          "em",
+          "enterkeyhint",
+          "error-cause",
+          "exponentiation",
+          "ext-blend-minmax",
+          "ext-color-buffer-float",
+          "ext-color-buffer-half-float",
+          "ext-shader-texture-lod",
+          "ext-srgb",
+          "ext-texture-filter-anisotropic",
+          "functions",
+          "generators",
+          "gif",
+          "globalthis",
+          "hashbang-comments",
+          "head",
+          "header-footer",
+          "hgroup",
+          "html",
+          "http11",
+          "i",
+          "input-event",
+          "inputmode",
+          "interaction",
+          "intl",
+          "intl-display-names",
+          "intl-list-format",
+          "intl-locale",
+          "intl-plural-rules",
+          "intl-relative-time-format",
+          "intl-segmenter",
+          "iterators",
+          "javascript",
+          "jpeg",
+          "json",
+          "kbd",
+          "let-const",
+          "logical-assignments",
+          "main",
+          "map",
+          "mark",
+          "menu",
+          "meta-refresh",
+          "nav",
+          "navigator",
+          "nullish-coalescing",
+          "number",
+          "numeric-separators",
+          "object-hasown",
+          "object-object",
+          "oes-element-index-uint",
+          "oes-fbo-render-mipmap",
+          "oes-standard-derivatives",
+          "oes-texture-float",
+          "oes-texture-float-linear",
+          "oes-texture-half-float",
+          "oes-texture-half-float-linear",
+          "oes-vertex-array-object",
+          "optional-catch-binding",
+          "page-transition-events",
+          "promise",
+          "promise-allsettled",
+          "promise-any",
+          "promise-finally",
+          "promise-withresolvers",
+          "proxy-reflect",
+          "q",
+          "regexp",
+          "resolution",
+          "resolution-compat",
+          "s",
+          "samp",
+          "section",
+          "set",
+          "set-methods",
+          "shared-memory",
+          "small",
+          "sourcemap-header",
+          "span",
+          "spread",
+          "stable-array-sort",
+          "string-at",
+          "string-codepoint",
+          "string-includes",
+          "string-matchall",
+          "string-normalize",
+          "string-pad",
+          "string-raw",
+          "string-repeat",
+          "string-replaceall",
+          "string-startsends-with",
+          "string-trim-startend",
+          "string-wellformed",
+          "strings",
+          "sub-sup",
+          "subresource-integrity",
+          "symbol",
+          "template-literals",
+          "text-decoration-skip-ink",
+          "textpath",
+          "transferable-arraybuffer",
+          "typed-array-iteration-methods",
+          "typed-array-iterators",
+          "typed-arrays",
+          "u",
+          "unicode-point-escapes",
+          "var",
+          "wasm-bigint",
+          "wasm-extended-constant-expressions",
+          "wasm-non-trapping-float-to-int",
+          "wasm-sign-extension-operators",
+          "weak-references",
+          "weakmap",
+          "weakset",
+          "webgl-color-buffer-float",
+          "webgl-compressed-texture-astc",
+          "webgl-compressed-texture-etc",
+          "webgl-compressed-texture-etc1",
+          "webgl-debug-renderer-info",
+          "webgl-debug-shaders",
+          "webgl-depth-texture",
+          "webgl-lose-context",
+          "webgl-oes-draw-buffers-indexed",
+          "webgl2",
+          "webp",
+          "x-frame-options"
+        ]
+      },
+      "limited": {
+        "aux": {
+          "passed": 0,
+          "rate": 0.0,
+          "total": 10459
+        },
+        "aux_features_passing_100": 0,
+        "chrome": {
+          "passed": 7174,
+          "rate": 0.597535,
+          "total": 12006
+        },
+        "chrome_features_passing_100": 65,
+        "features_mapped": 268,
+        "features_total": 424,
+        "features_unmapped": 156,
+        "tests_total": 10459,
+        "unmapped_features": [
+          "accessor-methods",
+          "ad-selection",
+          "anchor-positioning-animations",
+          "anchor-positioning-position-visibility-plurals",
+          "anchor-positioning-transforms",
+          "app-launch-handler",
+          "app-migration",
+          "app-share-targets",
+          "arguments-callee",
+          "attribution-reporting",
+          "audio-session",
+          "audiolistener",
+          "audiolistener-setposition-setorientation",
+          "beforeinstallprompt",
+          "bigint-math",
+          "border-shape",
+          "canvas-2d-desynchronized",
+          "canvas-context-lost",
+          "capture-handle",
+          "case-sensitive-attributes",
+          "color-adjust",
+          "colrv1",
+          "column-wrap",
+          "connection-allowlists",
+          "cookie-store-get-metadata",
+          "corner",
+          "css-object-model-csspseudoelement",
+          "css-object-model-discouraged",
+          "custom-ellipses",
+          "date-get-year-set-year",
+          "date-to-gmt-string",
+          "device-bound-session-credentials",
+          "digital-credentials",
+          "digital-goods",
+          "display-state",
+          "document-isolation-policy",
+          "dynamic-range-limit",
+          "element",
+          "escape-unescape",
+          "ext-disjoint-timer-query",
+          "ext-float-blend",
+          "ext-frag-depth",
+          "ext-texture-compression-bptc",
+          "external",
+          "fast-seek",
+          "feature-policy",
+          "fetch-formdata",
+          "field-content",
+          "flexbox-flex-wrap-balance",
+          "flow-start-flow-end",
+          "focus-without-user-activation",
+          "focusgroup",
+          "frame-sizing",
+          "functions-caller-arguments",
+          "gamepad-touch",
+          "gamepad-vr",
+          "gamut-mapping",
+          "geolocation-element",
+          "geolocation-element-initialpermissionstatus",
+          "glyph-orientation-vertical",
+          "heading-offset",
+          "html-processing-instructions",
+          "html-wrapper-methods",
+          "ident-function",
+          "ime-mode",
+          "import-assertions",
+          "import-defer",
+          "input-date-time-month",
+          "input-date-time-week",
+          "install",
+          "is-error",
+          "khr-parallel-shader-compile",
+          "link-parameters",
+          "link-to",
+          "loading-lazy-media",
+          "managed-media-source",
+          "manifest-localization",
+          "mathml-a",
+          "mathml-full",
+          "mediacontroller",
+          "meta-application-title",
+          "meta-text-scale",
+          "meta-theme-color",
+          "mutation-events",
+          "navigation-source",
+          "navigation-timing-confidence",
+          "offline-audio-context-incremental-rendering",
+          "opaquerange",
+          "ovr-multiview2",
+          "payment-handler",
+          "performancetiming",
+          "portal",
+          "private-network-access",
+          "protected-audience",
+          "proto",
+          "random-item",
+          "regexp-compile",
+          "regexp-static-properties",
+          "related-website-sets",
+          "reporting-coep-violations",
+          "reporting-crashes-storage",
+          "reporting-deprecation",
+          "reporting-integrity-violations",
+          "reporting-interventions",
+          "reporting-permissions-policy-violations",
+          "resizable",
+          "retriable-module-loading",
+          "scroll-axis-lock",
+          "scroll-promises",
+          "scroll-snap-type-pair",
+          "scroll-triggered-animations",
+          "serializable-errors",
+          "service-workers-static-routes",
+          "shapes-polygon-round",
+          "shared-storage",
+          "shared-storage-locks",
+          "shared-workers-extended-lifetime",
+          "signature-based-resource-integrity",
+          "smooth",
+          "speech-recognition-grammar",
+          "string-substr",
+          "string-trim-leftright",
+          "style-query-range-syntax",
+          "supports-named-feature",
+          "switch-control",
+          "symbols-function",
+          "system-color-accentcolor",
+          "target-within",
+          "text-decoration-skip-spaces",
+          "text-fit",
+          "topics",
+          "unload",
+          "url-cross-origin",
+          "url-integrity",
+          "url-referrer-policy",
+          "usermedia",
+          "video-dynamic-range",
+          "virtual-pressure-sources",
+          "wasm-wide-arithmetic",
+          "web-animations-iterationcomposite",
+          "webgl-compressed-texture-pvrtc",
+          "webgl-compressed-texture-s3tc",
+          "webgl-compressed-texture-s3tc-srgb",
+          "webgl-desynchronized",
+          "webgl-draw-buffers",
+          "webgl-multi-draw",
+          "webgl-sab",
+          "webgl2-desynchronized",
+          "webgpu",
+          "webgpu-subgroups",
+          "webrtc-diagnostic-logging",
+          "webvr",
+          "wheel-events-momentum",
+          "window-drag",
+          "window-management-resizing",
+          "with"
+        ]
+      },
+      "low": {
+        "aux": {
+          "passed": 0,
+          "rate": 0.0,
+          "total": 4931
+        },
+        "aux_features_passing_100": 0,
+        "chrome": {
+          "passed": 4735,
+          "rate": 0.870725,
+          "total": 5438
+        },
+        "chrome_features_passing_100": 43,
+        "features_mapped": 106,
+        "features_total": 148,
+        "features_unmapped": 42,
+        "tests_total": 4931,
+        "unmapped_features": [
+          "alpha",
+          "animations-css-animation-accessors",
+          "atomics-pause",
+          "atomics-wait-async",
+          "canvas-2d-willreadfrequently",
+          "clipboard-supports",
+          "container-name-queries",
+          "devicepixelratio",
+          "explicit-resource-management",
+          "ext-texture-compression-rgtc",
+          "ext-texture-norm16",
+          "float16array",
+          "font-family-math",
+          "getorinsert",
+          "import-maps-multiple",
+          "intl-duration-format",
+          "intl-locale-info",
+          "iterator-concat",
+          "iterator-includes",
+          "iterator-join",
+          "iterator-methods",
+          "iterator-zip-zipkeyed",
+          "json-modules",
+          "json-raw",
+          "light-dark-image",
+          "link-rel-dns-prefetch",
+          "math-sum-precise",
+          "navigation-precommit-handlers",
+          "promise-try",
+          "regexp-escape",
+          "reporting-csp-violations",
+          "resizable-buffers",
+          "revert-rule",
+          "temporal",
+          "text-decoration-skip-ink-all",
+          "text-decoration-spelling-grammar",
+          "text-modules",
+          "uint8array-base64-hex",
+          "wasm-branch-hinting",
+          "wasm-jspi",
+          "webgl-color-management",
+          "webgl2-color-management"
+        ]
+      },
+      "uncomputed": {
+        "aux": {
+          "passed": 0,
+          "rate": 0.0,
+          "total": 429
+        },
+        "aux_features_passing_100": 0,
+        "chrome": {
+          "passed": 318,
+          "rate": 0.50237,
+          "total": 633
+        },
+        "chrome_features_passing_100": 4,
+        "features_mapped": 9,
+        "features_total": 13,
+        "features_unmapped": 4,
+        "tests_total": 429,
+        "unmapped_features": [
+          "_overlap_allowlist",
+          "http3",
+          "reporting-crashes",
+          "text-decoration-inset"
+        ]
+      }
+    },
+    "interop": {
+      "all_years": {
+        "aux": {
+          "passed": 0,
+          "rate": 0.0,
+          "total": 15137
+        },
+        "aux_features_passing_100": 0,
+        "chrome": {
+          "passed": 14716,
+          "rate": 0.897974,
+          "total": 16388
+        },
+        "chrome_features_passing_100": 38,
+        "features_mapped": 115,
+        "features_total": 120,
+        "features_unmapped": 5,
+        "tests_total": 15137,
+        "unmapped_features": [
+          "fetch-formdata",
+          "json-modules",
+          "mutation-events",
+          "navigation-precommit-handlers",
+          "wasm-jspi"
+        ]
+      },
+      "areas_total": 102,
+      "areas_unmapped_count": 10,
+      "years": {
+        "2021": {
+          "areas": [
+            {
+              "area": "interop-2021-aspect-ratio",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 281
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 277,
+                "rate": 0.985765,
+                "total": 281
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "aspect-ratio"
+              ],
+              "features_mapped": 1,
+              "features_total": 1,
+              "features_unmapped": 0,
+              "raw_features": [
+                "aspect-ratio"
+              ],
+              "tests_total": 281,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2021-flexbox",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 1487
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 1430,
+                "rate": 0.961668,
+                "total": 1487
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "flexbox"
+              ],
+              "features_mapped": 1,
+              "features_total": 1,
+              "features_unmapped": 0,
+              "raw_features": [
+                "flexbox"
+              ],
+              "tests_total": 1487,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2021-grid",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 1407
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 1379,
+                "rate": 0.9801,
+                "total": 1407
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "grid"
+              ],
+              "features_mapped": 1,
+              "features_total": 1,
+              "features_unmapped": 0,
+              "raw_features": [
+                "grid"
+              ],
+              "tests_total": 1407,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2021-position-sticky",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 116
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 113,
+                "rate": 0.974138,
+                "total": 116
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "sticky-positioning"
+              ],
+              "features_mapped": 1,
+              "features_total": 1,
+              "features_unmapped": 0,
+              "raw_features": [
+                "sticky-positioning"
+              ],
+              "tests_total": 116,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2021-transforms",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 878
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 861,
+                "rate": 0.980638,
+                "total": 878
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "transforms2d",
+                "transforms3d"
+              ],
+              "features_mapped": 2,
+              "features_total": 2,
+              "features_unmapped": 0,
+              "raw_features": [
+                "transforms2d",
+                "transforms3d"
+              ],
+              "tests_total": 878,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            }
+          ],
+          "areas_total": 5,
+          "areas_unmapped": [],
+          "aux": {
+            "passed": 0,
+            "rate": 0.0,
+            "total": 4169
+          },
+          "aux_features_passing_100": 0,
+          "chrome": {
+            "passed": 4060,
+            "rate": 0.973855,
+            "total": 4169
+          },
+          "chrome_features_passing_100": 0,
+          "features_mapped": 6,
+          "features_total": 6,
+          "features_unmapped": 0,
+          "tests_total": 4169,
+          "unmapped_features": []
+        },
+        "2022": {
+          "areas": [
+            {
+              "area": "interop-2021-aspect-ratio",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 281
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 277,
+                "rate": 0.985765,
+                "total": 281
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "aspect-ratio"
+              ],
+              "features_mapped": 1,
+              "features_total": 1,
+              "features_unmapped": 0,
+              "raw_features": [
+                "aspect-ratio"
+              ],
+              "tests_total": 281,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2021-flexbox",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 1487
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 1430,
+                "rate": 0.961668,
+                "total": 1487
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "flexbox"
+              ],
+              "features_mapped": 1,
+              "features_total": 1,
+              "features_unmapped": 0,
+              "raw_features": [
+                "flexbox"
+              ],
+              "tests_total": 1487,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2021-grid",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 1407
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 1379,
+                "rate": 0.9801,
+                "total": 1407
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "grid"
+              ],
+              "features_mapped": 1,
+              "features_total": 1,
+              "features_unmapped": 0,
+              "raw_features": [
+                "grid"
+              ],
+              "tests_total": 1407,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2021-position-sticky",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 116
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 113,
+                "rate": 0.974138,
+                "total": 116
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "sticky-positioning"
+              ],
+              "features_mapped": 1,
+              "features_total": 1,
+              "features_unmapped": 0,
+              "raw_features": [
+                "sticky-positioning"
+              ],
+              "tests_total": 116,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2021-transforms",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 878
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 861,
+                "rate": 0.980638,
+                "total": 878
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "transforms2d",
+                "transforms3d"
+              ],
+              "features_mapped": 2,
+              "features_total": 2,
+              "features_unmapped": 0,
+              "raw_features": [
+                "transforms2d",
+                "transforms3d"
+              ],
+              "tests_total": 878,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2022-cascade",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 25
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 25,
+                "rate": 1.0,
+                "total": 25
+              },
+              "chrome_features_passing_100": 1,
+              "features": [
+                "cascade-layers"
+              ],
+              "features_mapped": 1,
+              "features_total": 1,
+              "features_unmapped": 0,
+              "raw_features": [
+                "cascade-layers"
+              ],
+              "tests_total": 25,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2022-color",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 212
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 190,
+                "rate": 0.896226,
+                "total": 212
+              },
+              "chrome_features_passing_100": 2,
+              "features": [
+                "color-function",
+                "color-mix",
+                "hsl",
+                "hwb",
+                "lab",
+                "oklab",
+                "rgb"
+              ],
+              "features_mapped": 7,
+              "features_total": 7,
+              "features_unmapped": 0,
+              "raw_features": [
+                "color-mix",
+                "hsl",
+                "hwb",
+                "lab",
+                "oklab",
+                "rgb",
+                "color-function"
+              ],
+              "tests_total": 212,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2022-contain",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 267
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 266,
+                "rate": 0.996255,
+                "total": 267
+              },
+              "chrome_features_passing_100": 3,
+              "features": [
+                "contain",
+                "contain-layout",
+                "contain-paint",
+                "contain-size"
+              ],
+              "features_mapped": 4,
+              "features_total": 4,
+              "features_unmapped": 0,
+              "raw_features": [
+                "contain",
+                "contain-layout",
+                "contain-paint",
+                "contain-size"
+              ],
+              "tests_total": 267,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2022-dialog",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 118
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 109,
+                "rate": 0.923729,
+                "total": 118
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "dialog"
+              ],
+              "features_mapped": 1,
+              "features_total": 1,
+              "features_unmapped": 0,
+              "raw_features": [
+                "dialog"
+              ],
+              "tests_total": 118,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2022-forms",
+              "aux": {
+                "passed": 0,
+                "rate": null,
+                "total": 0
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 0,
+                "rate": null,
+                "total": 0
+              },
+              "chrome_features_passing_100": 0,
+              "features": [],
+              "features_mapped": 0,
+              "features_total": 0,
+              "features_unmapped": 0,
+              "raw_features": [],
+              "tests_total": 0,
+              "unknown_features": [],
+              "unmapped_area": true,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2022-scrolling",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 221
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 196,
+                "rate": 0.886878,
+                "total": 221
+              },
+              "chrome_features_passing_100": 1,
+              "features": [
+                "overscroll-behavior",
+                "scroll-behavior",
+                "scroll-snap"
+              ],
+              "features_mapped": 3,
+              "features_total": 3,
+              "features_unmapped": 0,
+              "raw_features": [
+                "overscroll-behavior",
+                "scroll-snap",
+                "scroll-behavior"
+              ],
+              "tests_total": 221,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2022-subgrid",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 143
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 138,
+                "rate": 0.965035,
+                "total": 143
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "subgrid"
+              ],
+              "features_mapped": 1,
+              "features_total": 1,
+              "features_unmapped": 0,
+              "raw_features": [
+                "subgrid"
+              ],
+              "tests_total": 143,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2022-text",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 109
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 105,
+                "rate": 0.963303,
+                "total": 109
+              },
+              "chrome_features_passing_100": 5,
+              "features": [
+                "font-variant",
+                "font-variant-alternates",
+                "font-variant-caps",
+                "font-variant-east-asian",
+                "font-variant-ligatures",
+                "font-variant-numeric",
+                "font-variant-position",
+                "ic"
+              ],
+              "features_mapped": 8,
+              "features_total": 8,
+              "features_unmapped": 0,
+              "raw_features": [
+                "font-variant",
+                "font-variant-alternates",
+                "font-variant-caps",
+                "font-variant-east-asian",
+                "font-variant-ligatures",
+                "font-variant-numeric",
+                "font-variant-position",
+                "ic"
+              ],
+              "tests_total": 109,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2022-viewport",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 45
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 42,
+                "rate": 0.933333,
+                "total": 45
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "viewport-units"
+              ],
+              "features_mapped": 1,
+              "features_total": 1,
+              "features_unmapped": 0,
+              "raw_features": [
+                "viewport-units"
+              ],
+              "tests_total": 45,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2022-webcompat",
+              "aux": {
+                "passed": 0,
+                "rate": null,
+                "total": 0
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 0,
+                "rate": null,
+                "total": 0
+              },
+              "chrome_features_passing_100": 0,
+              "features": [],
+              "features_mapped": 0,
+              "features_total": 0,
+              "features_unmapped": 0,
+              "raw_features": [],
+              "tests_total": 0,
+              "unknown_features": [],
+              "unmapped_area": true,
+              "unmapped_features": []
+            }
+          ],
+          "areas_total": 15,
+          "areas_unmapped": [
+            "interop-2022-forms",
+            "interop-2022-webcompat"
+          ],
+          "aux": {
+            "passed": 0,
+            "rate": 0.0,
+            "total": 5309
+          },
+          "aux_features_passing_100": 0,
+          "chrome": {
+            "passed": 5131,
+            "rate": 0.966472,
+            "total": 5309
+          },
+          "chrome_features_passing_100": 12,
+          "features_mapped": 32,
+          "features_total": 32,
+          "features_unmapped": 0,
+          "tests_total": 5309,
+          "unmapped_features": []
+        },
+        "2023": {
+          "areas": [
+            {
+              "area": "interop-2021-transforms",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 878
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 861,
+                "rate": 0.980638,
+                "total": 878
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "transforms2d",
+                "transforms3d"
+              ],
+              "features_mapped": 2,
+              "features_total": 2,
+              "features_unmapped": 0,
+              "raw_features": [
+                "transforms2d",
+                "transforms3d"
+              ],
+              "tests_total": 878,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2022-scrolling",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 221
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 196,
+                "rate": 0.886878,
+                "total": 221
+              },
+              "chrome_features_passing_100": 1,
+              "features": [
+                "overscroll-behavior",
+                "scroll-behavior",
+                "scroll-snap"
+              ],
+              "features_mapped": 3,
+              "features_total": 3,
+              "features_unmapped": 0,
+              "raw_features": [
+                "overscroll-behavior",
+                "scroll-snap",
+                "scroll-behavior"
+              ],
+              "tests_total": 221,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2022-subgrid",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 143
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 138,
+                "rate": 0.965035,
+                "total": 143
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "subgrid"
+              ],
+              "features_mapped": 1,
+              "features_total": 1,
+              "features_unmapped": 0,
+              "raw_features": [
+                "subgrid"
+              ],
+              "tests_total": 143,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2023-color",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 215
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 193,
+                "rate": 0.897674,
+                "total": 215
+              },
+              "chrome_features_passing_100": 3,
+              "features": [
+                "color-function",
+                "color-mix",
+                "gradient-interpolation",
+                "hsl",
+                "hwb",
+                "lab",
+                "oklab",
+                "rgb"
+              ],
+              "features_mapped": 8,
+              "features_total": 8,
+              "features_unmapped": 0,
+              "raw_features": [
+                "color-mix",
+                "hsl",
+                "hwb",
+                "lab",
+                "oklab",
+                "rgb",
+                "color-function",
+                "gradient-interpolation"
+              ],
+              "tests_total": 215,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2023-contain",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 595
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 577,
+                "rate": 0.969748,
+                "total": 595
+              },
+              "chrome_features_passing_100": 4,
+              "features": [
+                "contain",
+                "contain-intrinsic-size",
+                "contain-layout",
+                "contain-paint",
+                "contain-size",
+                "content-visibility"
+              ],
+              "features_mapped": 6,
+              "features_total": 6,
+              "features_unmapped": 0,
+              "raw_features": [
+                "contain",
+                "contain-layout",
+                "contain-paint",
+                "contain-size",
+                "content-visibility",
+                "contain-intrinsic-size"
+              ],
+              "tests_total": 595,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2023-container",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 156
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 152,
+                "rate": 0.974359,
+                "total": 156
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "container-queries"
+              ],
+              "features_mapped": 1,
+              "features_total": 1,
+              "features_unmapped": 0,
+              "raw_features": [
+                "container-queries"
+              ],
+              "tests_total": 156,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2023-cssborderimage",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 104
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 100,
+                "rate": 0.961538,
+                "total": 104
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "border-image"
+              ],
+              "features_mapped": 1,
+              "features_total": 1,
+              "features_unmapped": 0,
+              "raw_features": [
+                "border-image"
+              ],
+              "tests_total": 104,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2023-cssmasking",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 180
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 168,
+                "rate": 0.928177,
+                "total": 181
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "clip-path"
+              ],
+              "features_mapped": 1,
+              "features_total": 1,
+              "features_unmapped": 0,
+              "raw_features": [
+                "clip-path"
+              ],
+              "tests_total": 180,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2023-events",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 212
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 225,
+                "rate": 0.773196,
+                "total": 291
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "mouse-events",
+                "pointer-events-api"
+              ],
+              "features_mapped": 2,
+              "features_total": 2,
+              "features_unmapped": 0,
+              "raw_features": [
+                "mouse-events",
+                "pointer-events-api"
+              ],
+              "tests_total": 212,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2023-flexbox",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 1487
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 1430,
+                "rate": 0.961668,
+                "total": 1487
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "flexbox"
+              ],
+              "features_mapped": 1,
+              "features_total": 1,
+              "features_unmapped": 0,
+              "raw_features": [
+                "flexbox"
+              ],
+              "tests_total": 1487,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2023-fonts",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 187
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 180,
+                "rate": 0.962567,
+                "total": 187
+              },
+              "chrome_features_passing_100": 1,
+              "features": [
+                "font-palette",
+                "supports"
+              ],
+              "features_mapped": 2,
+              "features_total": 2,
+              "features_unmapped": 0,
+              "raw_features": [
+                "supports",
+                "font-palette"
+              ],
+              "tests_total": 187,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2023-forms",
+              "aux": {
+                "passed": 0,
+                "rate": null,
+                "total": 0
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 0,
+                "rate": null,
+                "total": 0
+              },
+              "chrome_features_passing_100": 0,
+              "features": [],
+              "features_mapped": 0,
+              "features_total": 0,
+              "features_unmapped": 0,
+              "raw_features": [],
+              "tests_total": 0,
+              "unknown_features": [],
+              "unmapped_area": true,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2023-grid",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 1407
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 1379,
+                "rate": 0.9801,
+                "total": 1407
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "grid"
+              ],
+              "features_mapped": 1,
+              "features_total": 1,
+              "features_unmapped": 0,
+              "raw_features": [
+                "grid"
+              ],
+              "tests_total": 1407,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2023-has",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 94
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 88,
+                "rate": 0.93617,
+                "total": 94
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "has"
+              ],
+              "features_mapped": 1,
+              "features_total": 1,
+              "features_unmapped": 0,
+              "raw_features": [
+                "has"
+              ],
+              "tests_total": 94,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2023-inert",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 29
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 28,
+                "rate": 0.965517,
+                "total": 29
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "inert"
+              ],
+              "features_mapped": 1,
+              "features_total": 1,
+              "features_unmapped": 0,
+              "raw_features": [
+                "inert"
+              ],
+              "tests_total": 29,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2023-mathfunctions",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 12
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 11,
+                "rate": 0.916667,
+                "total": 12
+              },
+              "chrome_features_passing_100": 1,
+              "features": [
+                "exp-functions",
+                "trig-functions"
+              ],
+              "features_mapped": 2,
+              "features_total": 2,
+              "features_unmapped": 0,
+              "raw_features": [
+                "trig-functions",
+                "exp-functions"
+              ],
+              "tests_total": 12,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2023-mediaqueries",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 53
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 48,
+                "rate": 0.90566,
+                "total": 53
+              },
+              "chrome_features_passing_100": 1,
+              "features": [
+                "media-queries",
+                "media-query-range-syntax"
+              ],
+              "features_mapped": 2,
+              "features_total": 2,
+              "features_unmapped": 0,
+              "raw_features": [
+                "media-queries",
+                "media-query-range-syntax"
+              ],
+              "tests_total": 53,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2023-modules",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 62
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 73,
+                "rate": 0.973333,
+                "total": 75
+              },
+              "chrome_features_passing_100": 1,
+              "features": [
+                "import-maps",
+                "js-modules-workers"
+              ],
+              "features_mapped": 2,
+              "features_total": 2,
+              "features_unmapped": 0,
+              "raw_features": [
+                "import-maps",
+                "js-modules-workers"
+              ],
+              "tests_total": 62,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2023-motion",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 158
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 149,
+                "rate": 0.943038,
+                "total": 158
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "motion-path"
+              ],
+              "features_mapped": 1,
+              "features_total": 1,
+              "features_unmapped": 0,
+              "raw_features": [
+                "motion-path"
+              ],
+              "tests_total": 158,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2023-offscreencanvas",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 2338
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 1873,
+                "rate": 0.800427,
+                "total": 2340
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "offscreen-canvas"
+              ],
+              "features_mapped": 1,
+              "features_total": 1,
+              "features_unmapped": 0,
+              "raw_features": [
+                "offscreen-canvas"
+              ],
+              "tests_total": 2338,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2023-property",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 125
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 80,
+                "rate": 0.64,
+                "total": 125
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "registered-custom-properties"
+              ],
+              "features_mapped": 1,
+              "features_total": 1,
+              "features_unmapped": 0,
+              "raw_features": [
+                "registered-custom-properties"
+              ],
+              "tests_total": 125,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2023-pseudos",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 98
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 98,
+                "rate": 1.0,
+                "total": 98
+              },
+              "chrome_features_passing_100": 3,
+              "features": [
+                "dir-pseudo",
+                "nth-child-of",
+                "user-pseudos"
+              ],
+              "features_mapped": 3,
+              "features_total": 3,
+              "features_unmapped": 0,
+              "raw_features": [
+                "dir-pseudo",
+                "nth-child-of",
+                "user-pseudos"
+              ],
+              "tests_total": 98,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2023-url",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 34
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 50,
+                "rate": 0.649351,
+                "total": 77
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "url"
+              ],
+              "features_mapped": 1,
+              "features_total": 1,
+              "features_unmapped": 0,
+              "raw_features": [
+                "url"
+              ],
+              "tests_total": 34,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2023-webcodecs",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 102
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 322,
+                "rate": 0.872629,
+                "total": 369
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "webcodecs"
+              ],
+              "features_mapped": 1,
+              "features_total": 1,
+              "features_unmapped": 0,
+              "raw_features": [
+                "webcodecs"
+              ],
+              "tests_total": 102,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2023-webcompat",
+              "aux": {
+                "passed": 0,
+                "rate": null,
+                "total": 0
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 0,
+                "rate": null,
+                "total": 0
+              },
+              "chrome_features_passing_100": 0,
+              "features": [],
+              "features_mapped": 0,
+              "features_total": 0,
+              "features_unmapped": 0,
+              "raw_features": [],
+              "tests_total": 0,
+              "unknown_features": [],
+              "unmapped_area": true,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2023-webcomponents",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 44
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 37,
+                "rate": 0.840909,
+                "total": 44
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "constructed-stylesheets",
+                "form-associated-custom-elements"
+              ],
+              "features_mapped": 2,
+              "features_total": 2,
+              "features_unmapped": 0,
+              "raw_features": [
+                "constructed-stylesheets",
+                "form-associated-custom-elements"
+              ],
+              "tests_total": 44,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            }
+          ],
+          "areas_total": 26,
+          "areas_unmapped": [
+            "interop-2023-forms",
+            "interop-2023-webcompat"
+          ],
+          "aux": {
+            "passed": 0,
+            "rate": 0.0,
+            "total": 8934
+          },
+          "aux_features_passing_100": 0,
+          "chrome": {
+            "passed": 8456,
+            "rate": 0.90545,
+            "total": 9339
+          },
+          "chrome_features_passing_100": 15,
+          "features_mapped": 47,
+          "features_total": 47,
+          "features_unmapped": 0,
+          "tests_total": 8934,
+          "unmapped_features": []
+        },
+        "2024": {
+          "areas": [
+            {
+              "area": "interop-2023-events",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 212
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 225,
+                "rate": 0.773196,
+                "total": 291
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "mouse-events",
+                "pointer-events-api"
+              ],
+              "features_mapped": 2,
+              "features_total": 2,
+              "features_unmapped": 0,
+              "raw_features": [
+                "mouse-events",
+                "pointer-events-api"
+              ],
+              "tests_total": 212,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2023-property",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 125
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 80,
+                "rate": 0.64,
+                "total": 125
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "registered-custom-properties"
+              ],
+              "features_mapped": 1,
+              "features_total": 1,
+              "features_unmapped": 0,
+              "raw_features": [
+                "registered-custom-properties"
+              ],
+              "tests_total": 125,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2023-url",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 34
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 50,
+                "rate": 0.649351,
+                "total": 77
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "url"
+              ],
+              "features_mapped": 1,
+              "features_total": 1,
+              "features_unmapped": 0,
+              "raw_features": [
+                "url"
+              ],
+              "tests_total": 34,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2024-accessibility",
+              "aux": {
+                "passed": 0,
+                "rate": null,
+                "total": 0
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 0,
+                "rate": null,
+                "total": 0
+              },
+              "chrome_features_passing_100": 0,
+              "features": [],
+              "features_mapped": 0,
+              "features_total": 0,
+              "features_unmapped": 0,
+              "raw_features": [],
+              "tests_total": 0,
+              "unknown_features": [],
+              "unmapped_area": true,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2024-dir",
+              "aux": {
+                "passed": 0,
+                "rate": null,
+                "total": 0
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 0,
+                "rate": null,
+                "total": 0
+              },
+              "chrome_features_passing_100": 0,
+              "features": [],
+              "features_mapped": 0,
+              "features_total": 0,
+              "features_unmapped": 0,
+              "raw_features": [],
+              "tests_total": 0,
+              "unknown_features": [],
+              "unmapped_area": true,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2024-dsd",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 58
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 22,
+                "rate": 0.37931,
+                "total": 58
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "declarative-shadow-dom"
+              ],
+              "features_mapped": 1,
+              "features_total": 1,
+              "features_unmapped": 0,
+              "raw_features": [
+                "declarative-shadow-dom"
+              ],
+              "tests_total": 58,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2024-font-size-adjust",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 31
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 29,
+                "rate": 0.935484,
+                "total": 31
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "font-size-adjust"
+              ],
+              "features_mapped": 1,
+              "features_total": 1,
+              "features_unmapped": 0,
+              "raw_features": [
+                "font-size-adjust"
+              ],
+              "tests_total": 31,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2024-indexeddb",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 228
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 807,
+                "rate": 0.993842,
+                "total": 812
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "indexeddb"
+              ],
+              "features_mapped": 1,
+              "features_total": 1,
+              "features_unmapped": 0,
+              "raw_features": [
+                "indexeddb"
+              ],
+              "tests_total": 228,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2024-layout",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 3037
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 2947,
+                "rate": 0.970365,
+                "total": 3037
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "flexbox",
+                "grid",
+                "subgrid"
+              ],
+              "features_mapped": 3,
+              "features_total": 3,
+              "features_unmapped": 0,
+              "raw_features": [
+                "flexbox",
+                "grid",
+                "subgrid"
+              ],
+              "tests_total": 3037,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2024-nesting",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 50
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 49,
+                "rate": 0.98,
+                "total": 50
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "nesting"
+              ],
+              "features_mapped": 1,
+              "features_total": 1,
+              "features_unmapped": 0,
+              "raw_features": [
+                "nesting"
+              ],
+              "tests_total": 50,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2024-popover",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 116
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 116,
+                "rate": 0.958678,
+                "total": 121
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "popover"
+              ],
+              "features_mapped": 1,
+              "features_total": 1,
+              "features_unmapped": 0,
+              "raw_features": [
+                "popover"
+              ],
+              "tests_total": 116,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2024-relative-color",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 24
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 20,
+                "rate": 0.833333,
+                "total": 24
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "relative-color"
+              ],
+              "features_mapped": 1,
+              "features_total": 1,
+              "features_unmapped": 0,
+              "raw_features": [
+                "relative-color"
+              ],
+              "tests_total": 24,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2024-scrollbar",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 62
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 59,
+                "rate": 0.951613,
+                "total": 62
+              },
+              "chrome_features_passing_100": 1,
+              "features": [
+                "scrollbar-gutter",
+                "scrollbar-width"
+              ],
+              "features_mapped": 2,
+              "features_total": 2,
+              "features_unmapped": 0,
+              "raw_features": [
+                "scrollbar-gutter",
+                "scrollbar-width"
+              ],
+              "tests_total": 62,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2024-starting-style-transition-behavior",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 13
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 13,
+                "rate": 1.0,
+                "total": 13
+              },
+              "chrome_features_passing_100": 2,
+              "features": [
+                "starting-style",
+                "transition-behavior"
+              ],
+              "features_mapped": 2,
+              "features_total": 2,
+              "features_unmapped": 0,
+              "raw_features": [
+                "starting-style",
+                "transition-behavior"
+              ],
+              "tests_total": 13,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2024-text-wrap",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 48
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 35,
+                "rate": 0.729167,
+                "total": 48
+              },
+              "chrome_features_passing_100": 1,
+              "features": [
+                "text-wrap",
+                "text-wrap-balance"
+              ],
+              "features_mapped": 2,
+              "features_total": 2,
+              "features_unmapped": 0,
+              "raw_features": [
+                "text-wrap",
+                "text-wrap-balance"
+              ],
+              "tests_total": 48,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2024-video-rvfc",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 8
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 6,
+                "rate": 0.75,
+                "total": 8
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "request-video-frame-callback"
+              ],
+              "features_mapped": 1,
+              "features_total": 1,
+              "features_unmapped": 0,
+              "raw_features": [
+                "request-video-frame-callback"
+              ],
+              "tests_total": 8,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2024-websockets",
+              "aux": {
+                "passed": 0,
+                "rate": null,
+                "total": 0
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 0,
+                "rate": null,
+                "total": 0
+              },
+              "chrome_features_passing_100": 0,
+              "features": [],
+              "features_mapped": 0,
+              "features_total": 0,
+              "features_unmapped": 0,
+              "raw_features": [],
+              "tests_total": 0,
+              "unknown_features": [],
+              "unmapped_area": true,
+              "unmapped_features": []
+            }
+          ],
+          "areas_total": 17,
+          "areas_unmapped": [
+            "interop-2024-accessibility",
+            "interop-2024-dir",
+            "interop-2024-websockets"
+          ],
+          "aux": {
+            "passed": 0,
+            "rate": 0.0,
+            "total": 4046
+          },
+          "aux_features_passing_100": 0,
+          "chrome": {
+            "passed": 4458,
+            "rate": 0.937145,
+            "total": 4757
+          },
+          "chrome_features_passing_100": 4,
+          "features_mapped": 20,
+          "features_total": 20,
+          "features_unmapped": 0,
+          "tests_total": 4046,
+          "unmapped_features": []
+        },
+        "2025": {
+          "areas": [
+            {
+              "area": "interop-2023-events",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 212
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 225,
+                "rate": 0.773196,
+                "total": 291
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "mouse-events",
+                "pointer-events-api"
+              ],
+              "features_mapped": 2,
+              "features_total": 2,
+              "features_unmapped": 0,
+              "raw_features": [
+                "pointer-events-api",
+                "mouse-events"
+              ],
+              "tests_total": 212,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2024-layout",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 3037
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 2947,
+                "rate": 0.970365,
+                "total": 3037
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "flexbox",
+                "grid",
+                "subgrid"
+              ],
+              "features_mapped": 3,
+              "features_total": 3,
+              "features_unmapped": 0,
+              "raw_features": [
+                "flexbox",
+                "grid",
+                "subgrid"
+              ],
+              "tests_total": 3037,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2025-anchor-positioning",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 546
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 525,
+                "rate": 0.961538,
+                "total": 546
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "anchor-positioning"
+              ],
+              "features_mapped": 1,
+              "features_total": 1,
+              "features_unmapped": 0,
+              "raw_features": [
+                "anchor-positioning"
+              ],
+              "tests_total": 546,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2025-backdrop-filter",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 107
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 101,
+                "rate": 0.943925,
+                "total": 107
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "backdrop-filter"
+              ],
+              "features_mapped": 1,
+              "features_total": 1,
+              "features_unmapped": 0,
+              "raw_features": [
+                "backdrop-filter"
+              ],
+              "tests_total": 107,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2025-core-web-vitals",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 75
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 64,
+                "rate": 0.853333,
+                "total": 75
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "largest-contentful-paint"
+              ],
+              "features_mapped": 1,
+              "features_total": 1,
+              "features_unmapped": 0,
+              "raw_features": [
+                "largest-contentful-paint"
+              ],
+              "tests_total": 75,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2025-details",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 38
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 36,
+                "rate": 0.947368,
+                "total": 38
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "details"
+              ],
+              "features_mapped": 1,
+              "features_total": 1,
+              "features_unmapped": 0,
+              "raw_features": [
+                "details"
+              ],
+              "tests_total": 38,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2025-modules",
+              "aux": {
+                "passed": 0,
+                "rate": null,
+                "total": 0
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 0,
+                "rate": null,
+                "total": 0
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "json-modules"
+              ],
+              "features_mapped": 0,
+              "features_total": 1,
+              "features_unmapped": 1,
+              "raw_features": [
+                "json-modules"
+              ],
+              "tests_total": 0,
+              "unknown_features": [],
+              "unmapped_area": true,
+              "unmapped_features": [
+                "json-modules"
+              ]
+            },
+            {
+              "area": "interop-2025-navigation",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 497
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 506,
+                "rate": 0.942272,
+                "total": 537
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "navigation"
+              ],
+              "features_mapped": 1,
+              "features_total": 1,
+              "features_unmapped": 0,
+              "raw_features": [
+                "navigation"
+              ],
+              "tests_total": 497,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2025-remove-mutation-events",
+              "aux": {
+                "passed": 0,
+                "rate": null,
+                "total": 0
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 0,
+                "rate": null,
+                "total": 0
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "mutation-events"
+              ],
+              "features_mapped": 0,
+              "features_total": 1,
+              "features_unmapped": 1,
+              "raw_features": [
+                "mutation-events"
+              ],
+              "tests_total": 0,
+              "unknown_features": [],
+              "unmapped_area": true,
+              "unmapped_features": [
+                "mutation-events"
+              ]
+            },
+            {
+              "area": "interop-2025-scope",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 56
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 48,
+                "rate": 0.857143,
+                "total": 56
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "scope"
+              ],
+              "features_mapped": 1,
+              "features_total": 1,
+              "features_unmapped": 0,
+              "raw_features": [
+                "scope"
+              ],
+              "tests_total": 56,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2025-scrollend",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 21
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 37,
+                "rate": 0.948718,
+                "total": 39
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "scrollend"
+              ],
+              "features_mapped": 1,
+              "features_total": 1,
+              "features_unmapped": 0,
+              "raw_features": [
+                "scrollend"
+              ],
+              "tests_total": 21,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2025-storageaccess",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 27
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 24,
+                "rate": 0.888889,
+                "total": 27
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "storage-access"
+              ],
+              "features_mapped": 1,
+              "features_total": 1,
+              "features_unmapped": 0,
+              "raw_features": [
+                "storage-access"
+              ],
+              "tests_total": 27,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2025-textdecoration",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 289
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 179,
+                "rate": 0.619377,
+                "total": 289
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "text-decoration"
+              ],
+              "features_mapped": 1,
+              "features_total": 1,
+              "features_unmapped": 0,
+              "raw_features": [
+                "text-decoration"
+              ],
+              "tests_total": 289,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2025-urlpattern",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 9
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 18,
+                "rate": 0.6,
+                "total": 30
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "urlpattern"
+              ],
+              "features_mapped": 1,
+              "features_total": 1,
+              "features_unmapped": 0,
+              "raw_features": [
+                "urlpattern"
+              ],
+              "tests_total": 9,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2025-view-transitions",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 397
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 387,
+                "rate": 0.962687,
+                "total": 402
+              },
+              "chrome_features_passing_100": 1,
+              "features": [
+                "view-transition-class",
+                "view-transitions"
+              ],
+              "features_mapped": 2,
+              "features_total": 2,
+              "features_unmapped": 0,
+              "raw_features": [
+                "view-transitions",
+                "view-transition-class"
+              ],
+              "tests_total": 397,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2025-webassembly",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 5
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 6,
+                "rate": 0.4,
+                "total": 15
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "wasm-string-builtins"
+              ],
+              "features_mapped": 1,
+              "features_total": 1,
+              "features_unmapped": 0,
+              "raw_features": [
+                "wasm-string-builtins"
+              ],
+              "tests_total": 5,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2025-webcompat",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 352
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 265,
+                "rate": 0.750708,
+                "total": 353
+              },
+              "chrome_features_passing_100": 1,
+              "features": [
+                "appearance",
+                "list-style",
+                "zoom"
+              ],
+              "features_mapped": 3,
+              "features_total": 3,
+              "features_unmapped": 0,
+              "raw_features": [
+                "appearance",
+                "zoom",
+                "list-style"
+              ],
+              "tests_total": 352,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2025-webrtc",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 41
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 27,
+                "rate": 0.642857,
+                "total": 42
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "webrtc-encoded-transform"
+              ],
+              "features_mapped": 1,
+              "features_total": 1,
+              "features_unmapped": 0,
+              "raw_features": [
+                "webrtc-encoded-transform"
+              ],
+              "tests_total": 41,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2025-writingmodes",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 1341
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 1170,
+                "rate": 0.872483,
+                "total": 1341
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "writing-mode"
+              ],
+              "features_mapped": 1,
+              "features_total": 1,
+              "features_unmapped": 0,
+              "raw_features": [
+                "writing-mode"
+              ],
+              "tests_total": 1341,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            }
+          ],
+          "areas_total": 19,
+          "areas_unmapped": [
+            "interop-2025-modules",
+            "interop-2025-remove-mutation-events"
+          ],
+          "aux": {
+            "passed": 0,
+            "rate": 0.0,
+            "total": 7050
+          },
+          "aux_features_passing_100": 0,
+          "chrome": {
+            "passed": 6565,
+            "rate": 0.908651,
+            "total": 7225
+          },
+          "chrome_features_passing_100": 2,
+          "features_mapped": 23,
+          "features_total": 25,
+          "features_unmapped": 2,
+          "tests_total": 7050,
+          "unmapped_features": [
+            "json-modules",
+            "mutation-events"
+          ]
+        },
+        "2026": {
+          "areas": [
+            {
+              "area": "interop-2025-anchor-positioning",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 546
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 525,
+                "rate": 0.961538,
+                "total": 546
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "anchor-positioning"
+              ],
+              "features_mapped": 1,
+              "features_total": 1,
+              "features_unmapped": 0,
+              "raw_features": [
+                "anchor-positioning"
+              ],
+              "tests_total": 546,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2026-attr",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 52
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 43,
+                "rate": 0.826923,
+                "total": 52
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "attr"
+              ],
+              "features_mapped": 1,
+              "features_total": 1,
+              "features_unmapped": 0,
+              "raw_features": [
+                "attr"
+              ],
+              "tests_total": 52,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2026-container-style-queries",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 35
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 33,
+                "rate": 0.942857,
+                "total": 35
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "container-style-queries"
+              ],
+              "features_mapped": 1,
+              "features_total": 1,
+              "features_unmapped": 0,
+              "raw_features": [
+                "container-style-queries"
+              ],
+              "tests_total": 35,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2026-contrast-color",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 7
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 7,
+                "rate": 1.0,
+                "total": 7
+              },
+              "chrome_features_passing_100": 1,
+              "features": [
+                "contrast-color"
+              ],
+              "features_mapped": 1,
+              "features_total": 1,
+              "features_unmapped": 0,
+              "raw_features": [
+                "contrast-color"
+              ],
+              "tests_total": 7,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2026-custom-highlights",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 142
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 123,
+                "rate": 0.866197,
+                "total": 142
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "highlight"
+              ],
+              "features_mapped": 1,
+              "features_total": 1,
+              "features_unmapped": 0,
+              "raw_features": [
+                "highlight"
+              ],
+              "tests_total": 142,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2026-dialogs-and-popovers",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 18
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 18,
+                "rate": 1.0,
+                "total": 18
+              },
+              "chrome_features_passing_100": 3,
+              "features": [
+                "dialog-closedby",
+                "open-pseudo",
+                "popover-hint"
+              ],
+              "features_mapped": 3,
+              "features_total": 3,
+              "features_unmapped": 0,
+              "raw_features": [
+                "dialog-closedby",
+                "open-pseudo",
+                "popover-hint"
+              ],
+              "tests_total": 18,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2026-fetch",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 3
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 12,
+                "rate": 1.0,
+                "total": 12
+              },
+              "chrome_features_passing_100": 1,
+              "features": [
+                "fetch-formdata",
+                "fetch-request-streams"
+              ],
+              "features_mapped": 1,
+              "features_total": 2,
+              "features_unmapped": 1,
+              "raw_features": [
+                "fetch-request-streams",
+                "fetch-formdata"
+              ],
+              "tests_total": 3,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": [
+                "fetch-formdata"
+              ]
+            },
+            {
+              "area": "interop-2026-indexeddb",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 2
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 8,
+                "rate": 1.0,
+                "total": 8
+              },
+              "chrome_features_passing_100": 1,
+              "features": [
+                "getallrecords"
+              ],
+              "features_mapped": 1,
+              "features_total": 1,
+              "features_unmapped": 0,
+              "raw_features": [
+                "getallrecords"
+              ],
+              "tests_total": 2,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2026-jspi-for-wasm",
+              "aux": {
+                "passed": 0,
+                "rate": null,
+                "total": 0
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 0,
+                "rate": null,
+                "total": 0
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "wasm-jspi"
+              ],
+              "features_mapped": 0,
+              "features_total": 1,
+              "features_unmapped": 1,
+              "raw_features": [
+                "wasm-jspi"
+              ],
+              "tests_total": 0,
+              "unknown_features": [],
+              "unmapped_area": true,
+              "unmapped_features": [
+                "wasm-jspi"
+              ]
+            },
+            {
+              "area": "interop-2026-media-pseudo-classes",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 8
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 7,
+                "rate": 0.875,
+                "total": 8
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "media-pseudos"
+              ],
+              "features_mapped": 1,
+              "features_total": 1,
+              "features_unmapped": 0,
+              "raw_features": [
+                "media-pseudos"
+              ],
+              "tests_total": 8,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2026-navigation",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 497
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 506,
+                "rate": 0.942272,
+                "total": 537
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "navigation",
+                "navigation-precommit-handlers"
+              ],
+              "features_mapped": 1,
+              "features_total": 2,
+              "features_unmapped": 1,
+              "raw_features": [
+                "navigation",
+                "navigation-precommit-handlers"
+              ],
+              "tests_total": 497,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": [
+                "navigation-precommit-handlers"
+              ]
+            },
+            {
+              "area": "interop-2026-scoped-custom-element-registries",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 53
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 38,
+                "rate": 0.716981,
+                "total": 53
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "scoped-custom-element-registries"
+              ],
+              "features_mapped": 1,
+              "features_total": 1,
+              "features_unmapped": 0,
+              "raw_features": [
+                "scoped-custom-element-registries"
+              ],
+              "tests_total": 53,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2026-scroll-driven-animations",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 293
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 263,
+                "rate": 0.897611,
+                "total": 293
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "scroll-driven-animations"
+              ],
+              "features_mapped": 1,
+              "features_total": 1,
+              "features_unmapped": 0,
+              "raw_features": [
+                "scroll-driven-animations"
+              ],
+              "tests_total": 293,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2026-scroll-snap",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 195
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 171,
+                "rate": 0.876923,
+                "total": 195
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "scroll-snap"
+              ],
+              "features_mapped": 1,
+              "features_total": 1,
+              "features_unmapped": 0,
+              "raw_features": [
+                "scroll-snap"
+              ],
+              "tests_total": 195,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2026-shape",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 28
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 23,
+                "rate": 0.821429,
+                "total": 28
+              },
+              "chrome_features_passing_100": 2,
+              "features": [
+                "path-shape",
+                "rect-xywh",
+                "shape-function",
+                "shapes"
+              ],
+              "features_mapped": 4,
+              "features_total": 4,
+              "features_unmapped": 0,
+              "raw_features": [
+                "shape-function",
+                "shapes",
+                "path-shape",
+                "rect-xywx"
+              ],
+              "tests_total": 28,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2026-view-transitions",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 534
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 520,
+                "rate": 0.957643,
+                "total": 543
+              },
+              "chrome_features_passing_100": 2,
+              "features": [
+                "active-view-transition",
+                "blocking-render",
+                "cross-document-view-transitions",
+                "link-rel-expect",
+                "view-transitions"
+              ],
+              "features_mapped": 5,
+              "features_total": 5,
+              "features_unmapped": 0,
+              "raw_features": [
+                "view-transitions",
+                "blocking-render",
+                "link-rel-expect",
+                "active-view-transition",
+                "cross-document-view-transitions"
+              ],
+              "tests_total": 534,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2026-webcompat",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 11
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 9,
+                "rate": 0.75,
+                "total": 12
+              },
+              "chrome_features_passing_100": 1,
+              "features": [
+                "top-level-await",
+                "user-select"
+              ],
+              "features_mapped": 2,
+              "features_total": 2,
+              "features_unmapped": 0,
+              "raw_features": [
+                "top-level-await",
+                "user-select"
+              ],
+              "tests_total": 11,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2026-webrtc",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 274
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 221,
+                "rate": 0.717532,
+                "total": 308
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "webrtc",
+                "webrtc-encoded-transform"
+              ],
+              "features_mapped": 2,
+              "features_total": 2,
+              "features_unmapped": 0,
+              "raw_features": [
+                "webrtc",
+                "webrtc-encoded-transform"
+              ],
+              "tests_total": 274,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2026-webtransport",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 47
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 128,
+                "rate": 0.825806,
+                "total": 155
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "webtransport"
+              ],
+              "features_mapped": 1,
+              "features_total": 1,
+              "features_unmapped": 0,
+              "raw_features": [
+                "webtransport"
+              ],
+              "tests_total": 47,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            },
+            {
+              "area": "interop-2026-zoom",
+              "aux": {
+                "passed": 0,
+                "rate": 0.0,
+                "total": 155
+              },
+              "aux_features_passing_100": 0,
+              "chrome": {
+                "passed": 149,
+                "rate": 0.96129,
+                "total": 155
+              },
+              "chrome_features_passing_100": 0,
+              "features": [
+                "zoom"
+              ],
+              "features_mapped": 1,
+              "features_total": 1,
+              "features_unmapped": 0,
+              "raw_features": [
+                "zoom"
+              ],
+              "tests_total": 155,
+              "unknown_features": [],
+              "unmapped_area": false,
+              "unmapped_features": []
+            }
+          ],
+          "areas_total": 20,
+          "areas_unmapped": [
+            "interop-2026-jspi-for-wasm"
+          ],
+          "aux": {
+            "passed": 0,
+            "rate": 0.0,
+            "total": 2900
+          },
+          "aux_features_passing_100": 0,
+          "chrome": {
+            "passed": 2804,
+            "rate": 0.902478,
+            "total": 3107
+          },
+          "chrome_features_passing_100": 11,
+          "features_mapped": 30,
+          "features_total": 33,
+          "features_unmapped": 3,
+          "tests_total": 2900,
+          "unmapped_features": [
+            "fetch-formdata",
+            "navigation-precommit-handlers",
+            "wasm-jspi"
+          ]
+        }
+      }
+    },
+    "status": "fail",
+    "unmapped_wpt_features": [
+      "_overlap_allowlist",
+      "abbr",
+      "abortsignal-timeout",
+      "accessor-methods",
+      "ad-selection",
+      "address",
+      "alpha",
+      "anchor-positioning-animations",
+      "anchor-positioning-position-visibility-plurals",
+      "anchor-positioning-transforms",
+      "angle-instanced-arrays",
+      "animations-css-animation-accessors",
+      "app-launch-handler",
+      "app-migration",
+      "app-share-targets",
+      "arguments-callee",
+      "array",
+      "array-at",
+      "array-by-copy",
+      "array-copywithin",
+      "array-fill",
+      "array-find",
+      "array-findlast",
+      "array-flat",
+      "array-from",
+      "array-fromasync",
+      "array-group",
+      "array-includes",
+      "array-isarray",
+      "array-iteration-methods",
+      "array-iterators",
+      "array-of",
+      "array-splice",
+      "article",
+      "aside",
+      "async-await",
+      "async-generators",
+      "async-iterators",
+      "atomics-pause",
+      "atomics-wait-async",
+      "attribution-reporting",
+      "audio-session",
+      "audiolistener",
+      "audiolistener-setposition-setorientation",
+      "beforeinstallprompt",
+      "bigint",
+      "bigint-math",
+      "bigint64array",
+      "blockquote",
+      "bmp",
+      "body",
+      "border-shape",
+      "brotli",
+      "canvas-2d-desynchronized",
+      "canvas-2d-willreadfrequently",
+      "canvas-context-lost",
+      "capture-handle",
+      "case-insensitive-attributes",
+      "case-sensitive-attributes",
+      "cite",
+      "class-syntax",
+      "clipboard-supports",
+      "code",
+      "color-adjust",
+      "colrv0",
+      "colrv1",
+      "column-wrap",
+      "connection-allowlists",
+      "container-name-queries",
+      "cookie-store-get-metadata",
+      "corner",
+      "css-object-model-csspseudoelement",
+      "css-object-model-discouraged",
+      "custom-ellipses",
+      "data",
+      "date",
+      "date-get-year-set-year",
+      "date-to-gmt-string",
+      "destructuring",
+      "device-bound-session-credentials",
+      "devicepixelratio",
+      "dfn",
+      "digital-credentials",
+      "digital-goods",
+      "dir",
+      "display-state",
+      "document-isolation-policy",
+      "dom",
+      "dynamic-range-limit",
+      "element",
+      "em",
+      "enterkeyhint",
+      "error-cause",
+      "escape-unescape",
+      "explicit-resource-management",
+      "exponentiation",
+      "ext-blend-minmax",
+      "ext-color-buffer-float",
+      "ext-color-buffer-half-float",
+      "ext-disjoint-timer-query",
+      "ext-float-blend",
+      "ext-frag-depth",
+      "ext-shader-texture-lod",
+      "ext-srgb",
+      "ext-texture-compression-bptc",
+      "ext-texture-compression-rgtc",
+      "ext-texture-filter-anisotropic",
+      "ext-texture-norm16",
+      "external",
+      "fast-seek",
+      "feature-policy",
+      "fetch-formdata",
+      "field-content",
+      "flexbox-flex-wrap-balance",
+      "float16array",
+      "flow-start-flow-end",
+      "focus-without-user-activation",
+      "focusgroup",
+      "font-family-math",
+      "frame-sizing",
+      "functions",
+      "functions-caller-arguments",
+      "gamepad-touch",
+      "gamepad-vr",
+      "gamut-mapping",
+      "generators",
+      "geolocation-element",
+      "geolocation-element-initialpermissionstatus",
+      "getorinsert",
+      "gif",
+      "globalthis",
+      "glyph-orientation-vertical",
+      "hashbang-comments",
+      "head",
+      "header-footer",
+      "heading-offset",
+      "hgroup",
+      "html",
+      "html-processing-instructions",
+      "html-wrapper-methods",
+      "http11",
+      "http3",
+      "i",
+      "ident-function",
+      "ime-mode",
+      "import-assertions",
+      "import-defer",
+      "import-maps-multiple",
+      "input-date-time-month",
+      "input-date-time-week",
+      "input-event",
+      "inputmode",
+      "install",
+      "interaction",
+      "intl",
+      "intl-display-names",
+      "intl-duration-format",
+      "intl-list-format",
+      "intl-locale",
+      "intl-locale-info",
+      "intl-plural-rules",
+      "intl-relative-time-format",
+      "intl-segmenter",
+      "is-error",
+      "iterator-concat",
+      "iterator-includes",
+      "iterator-join",
+      "iterator-methods",
+      "iterator-zip-zipkeyed",
+      "iterators",
+      "javascript",
+      "jpeg",
+      "json",
+      "json-modules",
+      "json-raw",
+      "kbd",
+      "khr-parallel-shader-compile",
+      "let-const",
+      "light-dark-image",
+      "link-parameters",
+      "link-rel-dns-prefetch",
+      "link-to",
+      "loading-lazy-media",
+      "logical-assignments",
+      "main",
+      "managed-media-source",
+      "manifest-localization",
+      "map",
+      "mark",
+      "math-sum-precise",
+      "mathml-a",
+      "mathml-full",
+      "mediacontroller",
+      "menu",
+      "meta-application-title",
+      "meta-refresh",
+      "meta-text-scale",
+      "meta-theme-color",
+      "mutation-events",
+      "nav",
+      "navigation-precommit-handlers",
+      "navigation-source",
+      "navigation-timing-confidence",
+      "navigator",
+      "nullish-coalescing",
+      "number",
+      "numeric-separators",
+      "object-hasown",
+      "object-object",
+      "oes-element-index-uint",
+      "oes-fbo-render-mipmap",
+      "oes-standard-derivatives",
+      "oes-texture-float",
+      "oes-texture-float-linear",
+      "oes-texture-half-float",
+      "oes-texture-half-float-linear",
+      "oes-vertex-array-object",
+      "offline-audio-context-incremental-rendering",
+      "opaquerange",
+      "optional-catch-binding",
+      "ovr-multiview2",
+      "page-transition-events",
+      "payment-handler",
+      "performancetiming",
+      "portal",
+      "private-network-access",
+      "promise",
+      "promise-allsettled",
+      "promise-any",
+      "promise-finally",
+      "promise-try",
+      "promise-withresolvers",
+      "protected-audience",
+      "proto",
+      "proxy-reflect",
+      "q",
+      "random-item",
+      "regexp",
+      "regexp-compile",
+      "regexp-escape",
+      "regexp-static-properties",
+      "related-website-sets",
+      "reporting-coep-violations",
+      "reporting-crashes",
+      "reporting-crashes-storage",
+      "reporting-csp-violations",
+      "reporting-deprecation",
+      "reporting-integrity-violations",
+      "reporting-interventions",
+      "reporting-permissions-policy-violations",
+      "resizable",
+      "resizable-buffers",
+      "resolution",
+      "resolution-compat",
+      "retriable-module-loading",
+      "revert-rule",
+      "s",
+      "samp",
+      "scroll-axis-lock",
+      "scroll-promises",
+      "scroll-snap-type-pair",
+      "scroll-triggered-animations",
+      "section",
+      "serializable-errors",
+      "service-workers-static-routes",
+      "set",
+      "set-methods",
+      "shapes-polygon-round",
+      "shared-memory",
+      "shared-storage",
+      "shared-storage-locks",
+      "shared-workers-extended-lifetime",
+      "signature-based-resource-integrity",
+      "small",
+      "smooth",
+      "sourcemap-header",
+      "span",
+      "speech-recognition-grammar",
+      "spread",
+      "stable-array-sort",
+      "string-at",
+      "string-codepoint",
+      "string-includes",
+      "string-matchall",
+      "string-normalize",
+      "string-pad",
+      "string-raw",
+      "string-repeat",
+      "string-replaceall",
+      "string-startsends-with",
+      "string-substr",
+      "string-trim-leftright",
+      "string-trim-startend",
+      "string-wellformed",
+      "strings",
+      "style-query-range-syntax",
+      "sub-sup",
+      "subresource-integrity",
+      "supports-named-feature",
+      "switch-control",
+      "symbol",
+      "symbols-function",
+      "system-color-accentcolor",
+      "target-within",
+      "template-literals",
+      "temporal",
+      "text-decoration-inset",
+      "text-decoration-skip-ink",
+      "text-decoration-skip-ink-all",
+      "text-decoration-skip-spaces",
+      "text-decoration-spelling-grammar",
+      "text-fit",
+      "text-modules",
+      "textpath",
+      "topics",
+      "transferable-arraybuffer",
+      "typed-array-iteration-methods",
+      "typed-array-iterators",
+      "typed-arrays",
+      "u",
+      "uint8array-base64-hex",
+      "unicode-point-escapes",
+      "unload",
+      "url-cross-origin",
+      "url-integrity",
+      "url-referrer-policy",
+      "usermedia",
+      "var",
+      "video-dynamic-range",
+      "virtual-pressure-sources",
+      "wasm-bigint",
+      "wasm-branch-hinting",
+      "wasm-extended-constant-expressions",
+      "wasm-jspi",
+      "wasm-non-trapping-float-to-int",
+      "wasm-sign-extension-operators",
+      "wasm-wide-arithmetic",
+      "weak-references",
+      "weakmap",
+      "weakset",
+      "web-animations-iterationcomposite",
+      "webgl-color-buffer-float",
+      "webgl-color-management",
+      "webgl-compressed-texture-astc",
+      "webgl-compressed-texture-etc",
+      "webgl-compressed-texture-etc1",
+      "webgl-compressed-texture-pvrtc",
+      "webgl-compressed-texture-s3tc",
+      "webgl-compressed-texture-s3tc-srgb",
+      "webgl-debug-renderer-info",
+      "webgl-debug-shaders",
+      "webgl-depth-texture",
+      "webgl-desynchronized",
+      "webgl-draw-buffers",
+      "webgl-lose-context",
+      "webgl-multi-draw",
+      "webgl-oes-draw-buffers-indexed",
+      "webgl-sab",
+      "webgl2",
+      "webgl2-color-management",
+      "webgl2-desynchronized",
+      "webgpu",
+      "webgpu-subgroups",
+      "webp",
+      "webrtc-diagnostic-logging",
+      "webvr",
+      "wheel-events-momentum",
+      "window-drag",
+      "window-management-resizing",
+      "with",
+      "x-frame-options"
+    ]
+  },
+  "pins": {
+    "interop": {
+      "revision": "f6a49dffb6e7880caf693c3b3dfae61f8d49a82e",
+      "url": "https://github.com/web-platform-tests/interop"
+    },
+    "web-features": {
+      "revision": "975f1b58c18121726925b6fd9a7f8fa8cd0cd1dd",
+      "url": "https://github.com/web-platform-dx/web-features"
+    },
+    "wpt": {
+      "revision": "791182be1d23ddd7e5d05b14d07fd53fe6c76c7f",
+      "url": "https://github.com/web-platform-tests/wpt"
+    }
+  },
+  "receipts": {
+    "aux": {
+      "path": "evidence/conformance/wpt-full-suite-2026-12-22.json.gz",
+      "sha256": "6e96575fbeaed96d27bbc98002db04569bc7ca0ddd4f03fffa4a71b50ff691ad",
+      "wpt_revision": "791182be1d23ddd7e5d05b14d07fd53fe6c76c7f"
+    },
+    "chrome": {
+      "path": "evidence/conformance/chrome/run1.wptreport.json.gz",
+      "sha256": "10593ac616ee2fb74e35f7ad7793c532d8fd3bb3532ed15c317067a6eb4fe8ed",
+      "wpt_revision": "791182be1d23ddd7e5d05b14d07fd53fe6c76c7f"
+    }
+  },
+  "schema": "aux-engine/conformance/interop-baseline-feed/1"
+}

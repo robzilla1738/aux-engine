@@ -10,7 +10,7 @@ Detailed historical narratives remain in [MOONSHOT-05-STATUS.md](MOONSHOT-05-STA
 
 ## Scoreboard
 
-Generated from **179** evidence receipts. Gate states: **0 pass**, **63 fail**, **2 unrun**, **30 stale**, **9 inconclusive**, **18 unmeasured**. Receipt-backed regressions: **0**. Ranked failures: **2226**. Parse errors: **0**.
+Generated from **184** evidence receipts. Gate states: **0 pass**, **65 fail**, **2 unrun**, **31 stale**, **9 inconclusive**, **18 unmeasured**. Receipt-backed regressions: **0**. Ranked failures: **2226**. Parse errors: **0**.
 
 Verdicts are computed from receipts, never copied from runner labels. Pass requires aux-engine/receipt/2, a clean SHA matching the tip or an ancestor with unchanged gate inputs, selection.kind=full, skip=unrun=manual=0, and reconciled sums/diagnostics. Legacy, unstamped, or outdated passing receipts are marked stale; unrun, inconclusive, fail, and unmeasured remain separate states.
 
@@ -33,7 +33,7 @@ The machine-readable dashboard JSON records `engineTipSha`, each gate's `tipMatc
 | Security | `security/north-star` | `unmeasured` | not measured (no receipt) | — | not stamped |
 | Spec parser suites | `spec/parser-suites` | `unmeasured` | not measured (no receipt) | — | not stamped |
 | Speedometer 3.x | `perf/speedometer` | `unmeasured` | not measured (no receipt) | — | not stamped |
-| Test262 | `test262/full/all-tiers` | `fail` | 2/4 tiers executed: tier0-interpreter=fail, tier1-baseline-jit=unrun, tier2-fast-optimizing-jit=fail, tier3-peak-optimizing-compiler=unrun | `evidence/moonshot05/receipts/conformance-test262-full-tier1-baseline-jit.json`<br>`evidence/moonshot05/receipts/conformance-test262-full-tier3-peak-optimizing-compiler.json`<br>`evidence/test262-full-2026-12-19-tier2.json`<br>`evidence/test262-full-2026-12-19.json` | not stamped |
+| Test262 | `test262/full/all-tiers` | `fail` | 119140/209344 passed, 90140 failed, 64 errors | [evidence/conformance/test262-all-tiers-2026-12-22.receipt.json](../evidence/conformance/test262-all-tiers-2026-12-22.receipt.json) | `ab94a3b3c0867a582355c28c18458b668a7e9511` |
 | WebGPU & Wasm bench | `perf/webgpu-wasm` | `unmeasured` | not measured (no receipt) | — | not stamped |
 | WPT overall | `wpt/full-corpus` | `inconclusive` | 5/134275 passed, 134270 failed (legacy receipt recorded unrun items in failed) | [evidence/moonshot05/receipts/conformance-wpt-full-corpus.json](../evidence/moonshot05/receipts/conformance-wpt-full-corpus.json) | `e25d6b224b0363ab71c10b2d42e364a7dba1ab90` |
 | WPT per directory | `wpt/per-directory` | `unmeasured` | not measured (no receipt) | — | not stamped |
@@ -42,7 +42,9 @@ The machine-readable dashboard JSON records `engineTipSha`, each gate's `tipMatc
 
 | Gate | Status | Result | Receipt | Receipt engine SHA |
 | --- | --- | --- | --- | --- |
+| conformance/chrome-wpt-reference | `fail` | 63415/134275 passed, 10134 failed, 926 errors, 148 skipped, 56605 unrun, 3047 manual | [evidence/conformance/chrome/summary.receipt.json](../evidence/conformance/chrome/summary.receipt.json) | `289b3bc374bee4317188d122e4feb965ccff459e` |
 | Test262 all-four-tier orchestrator smoke (38-case while subset) | `inconclusive` | Orchestrator ran the 38-case while subset across all four tiers in 21.1s: tier0 38/38, tier1 0/38, tier2 22/38, tier3 1/38. This is a harness smoke, not a full-corpus pass. | [evidence/moonshot05/receipts/conformance-test262-all-tiers-smoke.json](../evidence/moonshot05/receipts/conformance-test262-all-tiers-smoke.json) | `e25d6b224b0363ab71c10b2d42e364a7dba1ab90` |
+| conformance/wpt-full-suite | `fail` | 19234/134275 passed, 32161 failed, 3568 errors, 76265 unrun, 3047 manual | [evidence/conformance/wpt-full-suite-2026-12-22.receipt.json](../evidence/conformance/wpt-full-suite-2026-12-22.receipt.json) | `7018f83b12bfc6687f89bc48e3c1047c53cbfeed` |
 | 10,000-site corpus | `unmeasured` | not measured (no receipt) | — | not stamped |
 | Shell rendering defects: full-page overflow capture and custom-element hydration | `fail` | Wikipedia full-page capture fixed and stable (1280x8572 in 3/3 runs); GitHub live hydration remains inconsistent (2/3 cold runs hydrated, 1/3 pre-hydration) despite zero script errors and deterministic local fixture passing. | [evidence/moonshot05/receipts/defects-shell-rendering.json](../evidence/moonshot05/receipts/defects-shell-rendering.json) | `e25d6b224b0363ab71c10b2d42e364a7dba1ab90` |
 | 300-app journeys | `unmeasured` | not measured (no receipt) | — | not stamped |
@@ -50,6 +52,7 @@ The machine-readable dashboard JSON records `engineTipSha`, each gate's `tipMatc
 | Forced page script JIT tiers: guarded-region and loop OSR wiring (fixture measurement) | `stale` | All four forced ScriptTier modes are wired through runtime/embed/headless CLI with byte-identical fixture PNGs and honest native-leaf counters; Tier0 has zero native time. Full-function page JIT remains absent. | [evidence/moonshot05/receipts/perf-page-script-jit-tiers.json](../evidence/moonshot05/receipts/perf-page-script-jit-tiers.json) | `e25d6b224b0363ab71c10b2d42e364a7dba1ab90` |
 | ae-regex heavy microbenchmarks (before/after, checksum-identical) | `stale` | Compiled backtracker, linear Pike VM and indexed class matcher: 19-22x speedups on heavy regex workloads with identical result checksums; unchanged tiny workload remains unchanged. | [evidence/moonshot05/receipts/perf-regex-microbench.json](../evidence/moonshot05/receipts/perf-regex-microbench.json) | `e25d6b224b0363ab71c10b2d42e364a7dba1ab90` |
 | 300-page deterministic replay corpus (Aux vs Chrome for Testing 160, same VM) | `fail` | Three complete sweeps on Boat VM (300/300 Aux, 300/300 Chrome, 300/300 paint/LCP each). Canonical middle paired-ratio sweep: Aux FP/LCP 32.172 ms vs Chrome 28 ms (1.149x slower, fail); load 14.086 vs 16.05 ms (0.878x, pass); CPU 0.455x; RSS 0.03x. Paired FP ratios across sweeps: 1.708, 1.149, 0.764 (median 1.149); load 1.277, 0.878, 0.484 (median 0.878). | [evidence/moonshot05/receipts/perf-replay-300.json](../evidence/moonshot05/receipts/perf-replay-300.json) | `e25d6b224b0363ab71c10b2d42e364a7dba1ab90` |
+| raster-bench | `stale` | 30/30 passed | [evidence/render/raster-bench-4k.receipt.json](../evidence/render/raster-bench-4k.receipt.json) | `ab9847ae914370ed55f658932943a8ee6c51bfa9` |
 | Unsafe ledger ratchet | `stale` | 0 unsafe-ledger violations | [evidence/moonshot05/receipts/verify-linux-x86_64.json](../evidence/moonshot05/receipts/verify-linux-x86_64.json) | `e8069b1a960c75556fcd8539cd90de97397a6531` |
 
 ## Changes since these receipts
@@ -148,7 +151,7 @@ pnpm lint
 
 | Gate | Status | Result | Receipt | Receipt engine SHA |
 | --- | --- | --- | --- | --- |
-| Full Test262 across all four JS tiers | `fail` | 2/4 tiers executed: tier0-interpreter=fail, tier1-baseline-jit=unrun, tier2-fast-optimizing-jit=fail, tier3-peak-optimizing-compiler=unrun | `evidence/moonshot05/receipts/conformance-test262-full-tier1-baseline-jit.json`<br>`evidence/moonshot05/receipts/conformance-test262-full-tier3-peak-optimizing-compiler.json`<br>`evidence/test262-full-2026-12-19-tier2.json`<br>`evidence/test262-full-2026-12-19.json` | not stamped |
+| Full Test262 across all four JS tiers | `fail` | 119140/209344 passed, 90140 failed, 64 errors | [evidence/conformance/test262-all-tiers-2026-12-22.receipt.json](../evidence/conformance/test262-all-tiers-2026-12-22.receipt.json) | `ab94a3b3c0867a582355c28c18458b668a7e9511` |
 | Full Test262 tier0-interpreter | `fail` | reconciliation rejected: summary.interpreted (52059) != case_results interpreted (52336); 277 completion diagnostic(s) recorded while summary.failed is 0; 277 completion diagnostic(s) contradict non-failed case_results state | [evidence/test262-full-2026-12-19.json](../evidence/test262-full-2026-12-19.json) | not stamped |
 | Full Test262 tier1-baseline-jit | `unrun` | 0/52336 passed, 52336 failed (legacy receipt recorded unrun items in failed) | [evidence/moonshot05/receipts/conformance-test262-full-tier1-baseline-jit.json](../evidence/moonshot05/receipts/conformance-test262-full-tier1-baseline-jit.json) | `e25d6b224b0363ab71c10b2d42e364a7dba1ab90` |
 | Full Test262 tier2-fast-optimizing-jit | `fail` | reconciliation rejected: summary.passed (42481) != passing case_results count (44438); summary partition passed+failed+deoptimized+unavailable+harness_errors (50261) != total (52218); 52 completion diagnostic(s) contradict non-failed case_results state | [evidence/test262-full-2026-12-19-tier2.json](../evidence/test262-full-2026-12-19-tier2.json) | not stamped |

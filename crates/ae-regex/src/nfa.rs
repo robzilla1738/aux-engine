@@ -25,7 +25,7 @@ use std::rc::Rc;
 use crate::ast::{Anchor, Kind, Node, capture_range, nullable};
 use crate::class::ClassMatcher;
 use crate::text::{self, anchor_matches, prev_atom, read_atom};
-use crate::{Flags, Match, RegexError, flags_with_mods, initial_mods};
+use crate::{Flags, Match, RegexError, check_stack, flags_with_mods, initial_mods};
 
 /// Copies of a quantifier body the NFA is willing to unroll. Wider bodies
 /// decline to the backtracker, which counts repetitions without cloning states.
@@ -415,6 +415,7 @@ impl Nfa {
         backward: bool,
         budget: &mut Budget,
     ) -> Result<Option<Saves>, RegexError> {
+        check_stack()?;
         let mut seeds = vec![Thread {
             pc: sub,
             start,
@@ -648,7 +649,10 @@ impl Compiler {
         }
     }
 
+    /// `None` declines the pattern. That includes one that nests too deeply for
+    /// the native stack, which the backtracker's compiler then reports.
     fn node(&mut self, node: &Node) -> Option<Frag> {
+        check_stack().ok()?;
         match &node.kind {
             Kind::Empty => Some(self.empty()),
             Kind::Char(cp) => Some(self.chars(*cp)),

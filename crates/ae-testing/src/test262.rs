@@ -12,6 +12,10 @@ use std::path::{Path, PathBuf};
 
 use ae_specgen::{JsonValue, to_json_string_pretty};
 
+/// Stack of one corpus worker. The two-mebibyte default aborted parallel
+/// language runs.
+const WORKER_STACK_BYTES: usize = 16 * 1024 * 1024;
+
 /// Structured YAML value supported by the Test262 metadata parser.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum YamlValue {
@@ -894,9 +898,9 @@ where
         let mut workers = Vec::new();
         for _ in 0..jobs {
             let next = &next;
-            // 16 MiB: the 2 MiB default stack aborted parallel language runs.
-            let builder = std::thread::Builder::new().stack_size(16 * 1024 * 1024);
+            let builder = std::thread::Builder::new().stack_size(WORKER_STACK_BYTES);
             match builder.spawn_scoped(scope, move || {
+                ae_base::stack::declare_thread(WORKER_STACK_BYTES);
                 let mut out = Vec::new();
                 loop {
                     let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

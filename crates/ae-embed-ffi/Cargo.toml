@@ -11,6 +11,7 @@ name = "aux_engine"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+ae-base = { workspace = true }
 ae-embed = { workspace = true }
 
 [lints.rust]

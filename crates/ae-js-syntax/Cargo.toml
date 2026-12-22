@@ -7,6 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+ae-base = { workspace = true }
 unicode-ident = { workspace = true }
 
 [lints]

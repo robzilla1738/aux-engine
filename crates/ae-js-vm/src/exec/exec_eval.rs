@@ -5,6 +5,7 @@
 //! §10.2 (function objects), §13.5–§13.15 (expressions), §14.7 (iteration),
 //! §22.2 (RegExp), §25.5 (JSON).
 
+use ae_base::stack;
 use ae_gc::Gc;
 use ae_js_bytecode::{
     WHEN_DEF, WHEN_FALSY, WHEN_NOT_NULLISH, WHEN_NULLISH, WHEN_TRUTHY, WHEN_UNDEF,
@@ -32,6 +33,10 @@ mod shadow_realm;
 
 /// Longest ASCII text [`Interp::with_string_units`] widens instead of caching.
 const SHORT_TEXT_UNITS: usize = 64;
+
+/// How many script frames may be live at once. Pages in the wild recurse up to
+/// what the other engines allow, roughly ten to thirty thousand plain calls.
+const MAX_FRAMES: usize = 32_768;
 
 impl<'gc> Interp<'gc> {
     pub(crate) fn fail_to_vm(&mut self, fail: Fail<'gc>) -> VmError {
@@ -164,6 +169,69 @@ impl<'gc> Interp<'gc> {
 
     pub(crate) fn range_error(&mut self, message: &str) -> Fail<'gc> {
         self.error_fail(self.range_error_proto, "RangeError", message)
+    }
+
+    /// The error for source text that the parser or a compiler turned down: a
+    /// `SyntaxError`, unless what ran out was the stack rather than the
+    /// grammar (ECMA-262 §17 lets a program exceed implementation limits).
+    pub(crate) fn source_error(&mut self, stack_exhausted: bool, message: &str) -> Fail<'gc> {
+        if stack_exhausted {
+            self.stack_exhausted()
+        } else {
+            self.syntax_error(message)
+        }
+    }
+
+    /// The failure of a compiled pattern's matcher.
+    pub(crate) fn match_error(&mut self, err: &ae_regex::RegexError) -> Fail<'gc> {
+        if err.is_stack_exhausted() {
+            self.stack_exhausted()
+        } else {
+            host(err.to_string())
+        }
+    }
+
+    /// The `RangeError` a script sees when it recurses too deeply.
+    ///
+    /// It is branded with the active realm's own prototype and reads nothing
+    /// from script-visible objects: [`Self::error_fail`] resolves the running
+    /// builtin's realm through ordinary property reads, which could run a
+    /// getter and recurse again with no stack left to do it on.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn stack_exhausted(&mut self) -> Fail<'gc> {
+        match self.make_error(
+            self.range_error_proto,
+            "RangeError",
+            stack::EXHAUSTED_MESSAGE,
+        ) {
+            Ok(value) => Fail::Throw(value),
+            Err(fail) => fail,
+        }
+    }
+
+    /// Refuses to recurse further once this thread's stack is nearly used up.
+    ///
+    /// Every path on which script can make the engine call itself passes
+    /// through a caller of this method, so unbounded recursion ends in a
+    /// catchable `RangeError` instead of a stack overflow.
+    #[inline]
+    pub(crate) fn check_stack(&mut self) -> Result<(), Fail<'gc>> {
+        if stack::exhausted() {
+            return Err(self.stack_exhausted());
+        }
+        Ok(())
+    }
+
+    /// Refuses another interpreter frame past [`MAX_FRAMES`]. Script calling
+    /// script uses heap, not native stack, so [`Self::check_stack`] alone
+    /// would let `function f() { f() }` run until memory was gone.
+    #[inline]
+    pub(crate) fn check_frames(&mut self) -> Result<(), Fail<'gc>> {
+        if self.frames.len() >= MAX_FRAMES {
+            return Err(self.stack_exhausted());
+        }
+        Ok(())
     }
 
     pub(crate) fn uri_error(&mut self, message: &str) -> Fail<'gc> {
@@ -415,16 +483,17 @@ impl<'gc> Interp<'gc> {
         // ECMA-262 §7.3.4 IsArray: a proxy answers with the array-ness of its
         // target — transitively — and a revoked proxy is a TypeError, never
         // a silent false.
-        let Some(cell) = val.cell else {
-            return Ok(false);
-        };
-        let kind = self.kind(cell)?;
-        if kind == KIND_ARRAY {
-            return Ok(true);
-        }
-        if kind == KIND_PROXY {
-            let (target, _) = self.proxy_parts(cell)?;
-            return self.is_array(target);
+        let mut val = val;
+        while let Some(cell) = val.cell {
+            let kind = self.kind(cell)?;
+            if kind == KIND_ARRAY {
+                return Ok(true);
+            }
+            if kind != KIND_PROXY {
+                return Ok(false);
+            }
+            self.charge_step()?;
+            (val, _) = self.proxy_parts(cell)?;
         }
         Ok(false)
     }
@@ -2024,7 +2093,7 @@ impl<'gc> Interp<'gc> {
         // Compiles eagerly so the syntax error surfaces from the constructor,
         // and leaves the automaton in the cache for the exec that follows.
         if let Err(err) = self.regex_cache.get(pattern, flags) {
-            return Err(self.syntax_error(&err.to_string()));
+            return Err(self.source_error(err.is_stack_exhausted(), &err.to_string()));
         }
         let proto = self.regexp_proto;
         let pattern = pattern.to_owned();
@@ -2052,7 +2121,7 @@ impl<'gc> Interp<'gc> {
         flags: &str,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         if let Err(err) = self.regex_cache.get(pattern, flags) {
-            return Err(self.syntax_error(&err.to_string()));
+            return Err(self.source_error(err.is_stack_exhausted(), &err.to_string()));
         }
         let proto = self.regexp_proto;
         let pattern = pattern.to_owned();

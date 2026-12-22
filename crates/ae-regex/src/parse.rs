@@ -11,7 +11,7 @@ use icu_properties::props::{IdContinue, IdStart};
 
 use crate::ast::{Anchor, Class, Kind, NamedCapture, Node, Parsed};
 use crate::classset::ClassSet;
-use crate::{Flags, RegexError};
+use crate::{Flags, RegexError, check_stack};
 
 struct Parser {
     units: Vec<u32>,
@@ -111,6 +111,7 @@ impl Parser {
     }
 
     fn disjunction(&mut self) -> Result<Node, RegexError> {
+        check_stack()?;
         self.alt_names.push(HashSet::new());
         let mut alts = vec![self.alternative()?];
         let mut branch_names = vec![
@@ -930,6 +931,7 @@ impl Parser {
     /// Parses a `NestedClass`: `[...]`, `[^...]`, with the same grammar as an
     /// outer `v`-mode class. Spec: ECMA-262 §22.2.1 (`NestedClass`).
     fn nested_class_v(&mut self) -> Result<(ClassSet, bool), RegexError> {
+        check_stack()?;
         self.expect('[')?;
         let negated = if self.peek() == Some(u32::from('^')) {
             self.eat();

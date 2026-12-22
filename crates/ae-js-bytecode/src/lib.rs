@@ -68,7 +68,7 @@ pub use op::{
 
 #[cfg(test)]
 mod tests {
-    use super::{Constant, Op, Program, compile_script};
+    use super::{CompileError, Constant, Op, Program, compile_script};
     use ae_js_syntax::parse_script;
 
     #[test]
@@ -82,6 +82,68 @@ mod tests {
         if program.functions.is_empty() {
             return Err("script produced no function".to_owned());
         }
+        Ok(())
+    }
+
+    /// Parses `source` on a roomy thread, then compiles it on one with the
+    /// stack a test thread has, so only the compiler can run out.
+    fn compile_on_a_small_stack(source: String) -> Result<Result<(), CompileError>, String> {
+        const PARSE_STACK: usize = 256 * 1024 * 1024;
+        let parse = move || {
+            ae_base::stack::declare_thread(PARSE_STACK);
+            let script = parse_script(&source).map_err(|err| err.to_string())?;
+            let compiled = std::thread::scope(|scope| {
+                scope
+                    .spawn(|| compile_script(&script).map(drop))
+                    .join()
+                    .map_err(|_| "the compiler panicked".to_owned())
+            })?;
+            drop(script);
+            Ok(compiled)
+        };
+        std::thread::Builder::new()
+            .stack_size(PARSE_STACK)
+            .spawn(parse)
+            .map_err(|err| err.to_string())?
+            .join()
+            .map_err(|_| "the parser panicked".to_owned())?
+    }
+
+    #[test]
+    fn a_tree_too_tall_for_the_stack_is_a_compile_error() -> Result<(), String> {
+        let (depth, links) = (1_000, 6_000);
+        for source in [
+            format!("{}1{}", "(a=>".repeat(depth), ")".repeat(depth)),
+            format!("{}1{}", "[".repeat(depth), "]".repeat(depth)),
+            format!("{}1", "!".repeat(depth)),
+            format!("{};", "if(1)".repeat(depth)),
+            format!("{}1", "1+".repeat(links)),
+            format!("a{}", ".b".repeat(links)),
+        ] {
+            let compiled = compile_on_a_small_stack(source.clone())?;
+            if !matches!(&compiled, Err(error) if error.is_stack_exhausted()) {
+                return Err(format!("{}: {compiled:?}", &source[..20]));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_long_sum_compiles_operand_by_operand_from_the_left() -> Result<(), String> {
+        let compiled = compile_on_a_small_stack(format!("{}1", "1+".repeat(1_500)))?;
+        compiled.map_err(|err| err.to_string())?;
+        // `a - b - c` is `(a - b) - c`: both operators read what is on their left.
+        let script = parse_script("a - b * d - c").map_err(|err| err.to_string())?;
+        let program = compile_script(&script).map_err(|err| err.to_string())?;
+        let operators: Vec<u8> = program.functions[0]
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::Bin { op, .. } => Some(*op),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(operators, [super::BIN_MUL, super::BIN_SUB, super::BIN_SUB]);
         Ok(())
     }
 

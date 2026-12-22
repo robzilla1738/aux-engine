@@ -1186,7 +1186,7 @@ impl<'gc> Interp<'gc> {
                 .module_parent
                 .ok_or_else(|| host("module environment parent is missing"))?;
             let compiled = ae_js_bytecode::compile_module(&module.script)
-                .map_err(|err| self.syntax_error(&err.to_string()))?;
+                .map_err(|err| self.source_error(err.is_stack_exhausted(), &err.to_string()))?;
             let main =
                 crate::exec::link(std::rc::Rc::make_mut(&mut self.program), compiled.program)
                     .map_err(|err| host(err.to_string()))?;
@@ -1380,10 +1380,10 @@ impl<'gc> Interp<'gc> {
                 return Err(self.syntax_error("invalid JSON module"));
             }
             let parsed_script = if kind == ModuleType::Source {
-                let script = std::sync::Arc::new(
-                    ae_js_syntax::parse_module(&source)
-                        .map_err(|err| self.syntax_error(&err.to_string()))?,
-                );
+                let script =
+                    std::sync::Arc::new(ae_js_syntax::parse_module(&source).map_err(|err| {
+                        self.source_error(err.is_stack_exhausted(), &err.to_string())
+                    })?);
                 let requests = crate::module_rec::typed_requests_with_map(
                     &script,
                     &id,
@@ -1513,7 +1513,7 @@ impl<'gc> Interp<'gc> {
                     .module_parent
                     .ok_or_else(|| host("module environment parent is missing"))?;
                 let compiled = ae_js_bytecode::compile_module(&module.script)
-                    .map_err(|err| self.syntax_error(&err.to_string()))?;
+                    .map_err(|err| self.source_error(err.is_stack_exhausted(), &err.to_string()))?;
                 let main =
                     crate::exec::link(std::rc::Rc::make_mut(&mut self.program), compiled.program)
                         .map_err(|err| host(err.to_string()))?;

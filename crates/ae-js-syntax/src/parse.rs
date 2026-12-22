@@ -4,10 +4,15 @@
 //! Nesting is bounded only by a host stack guard so a hostile script returns
 //! [`SyntaxError`] instead of overflowing the thread.
 
+use ae_base::stack;
+
 use crate::ast::*;
 use crate::lex::{Kw, Lexer, Tok, Token, allows_regexp};
 
-const MAX_DEPTH: u32 = 100_000;
+/// Stack that one level of tree height may cost the passes that walk a parsed
+/// tree without a way to report an error: the early-error scans here, the
+/// binding and capture scans in the bytecode compiler, and dropping the tree.
+pub const WALK_BYTES_PER_LEVEL: usize = if cfg!(debug_assertions) { 768 } else { 256 };
 
 /// Syntax error in untrusted source. Carries a 1-based line and column.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,6 +45,14 @@ impl SyntaxError {
             line,
             column,
         }
+    }
+
+    /// Whether the source was refused because it nests deeper than the native
+    /// stack allows, which script observes as a `RangeError`, rather than for
+    /// breaking the grammar.
+    #[must_use]
+    pub fn is_stack_exhausted(&self) -> bool {
+        self.message == stack::EXHAUSTED_MESSAGE
     }
 }
 
@@ -122,6 +135,7 @@ fn parse_script_source(
         body,
         strict,
         module: false,
+        height: parser.height(),
     })
 }
 
@@ -147,10 +161,12 @@ pub fn parse_module(source: &str) -> Result<Script, SyntaxError> {
         body,
         strict: true,
         module: true,
+        height: parser.height(),
     })
 }
 
-/// Parses dynamic-constructor formal parameters and body as one function.
+/// Parses dynamic-constructor formal parameters and body as a script whose one
+/// statement is the resulting function expression, named `anonymous`.
 ///
 /// Spec: ECMA-262 §20.2.1.1.1 (`CreateDynamicFunction`). Parameters and body are
 /// parsed as independent source texts rather than by concatenating user-controlled
@@ -166,7 +182,7 @@ pub fn parse_dynamic_function(
     body_source: &str,
     is_async: bool,
     is_generator: bool,
-) -> Result<Func, SyntaxError> {
+) -> Result<Script, SyntaxError> {
     // The synthetic closer must sit on its own line — a trailing line comment
     // (`//` or an annex-B `-->`) inside the parameter text otherwise swallows
     // it and the parse errors at end of input.
@@ -227,8 +243,8 @@ pub fn parse_dynamic_function(
         reject_duplicate_or_strict_params(&params, rest.as_deref())?;
     }
     reject_formals_body_duplicates(&params, rest.as_deref(), &body)?;
-    Ok(Func {
-        name: None,
+    let func = Func {
+        name: Some("anonymous".to_owned()),
         params,
         rest,
         body,
@@ -242,6 +258,16 @@ pub fn parse_dynamic_function(
         // The parameter and body texts were parsed separately; there is no
         // single production in the original source to slice.
         source: None,
+    };
+    Ok(Script {
+        body: vec![Stmt::Expr(Expr::Function(func))],
+        strict: false,
+        module: false,
+        // The statement and the expression around the parsed parts.
+        height: parameter_parser
+            .height()
+            .max(body_parser.height())
+            .saturating_add(2),
     })
 }
 
@@ -305,6 +331,16 @@ struct Parser<'a> {
     /// operator has taken its left operand, a following `=>` is a syntax
     /// error (`#f in () => {}`, `1 + () => 1`), not an arrow.
     allow_arrow: bool,
+    /// Deepest recursion level reached so far.
+    deepest: u32,
+    /// Height of the tallest operator or member chain parsed since the last
+    /// `take_chain`. A loop builds `a + b + c` and `a.b.c`, so these trees grow
+    /// taller than the recursion that parses them.
+    chain: u32,
+    /// Set once the native stack ran out. Every later level then fails at once,
+    /// so a caller that tries a second reading of the same source after an
+    /// error cannot repeat the work at each level of the nesting.
+    exhausted: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -344,6 +380,9 @@ impl<'a> Parser<'a> {
             brace_stack: Vec::new(),
             last_regex_flag: true,
             allow_arrow: false,
+            deepest: 0,
+            chain: 0,
+            exhausted: false,
         })
     }
 
@@ -351,11 +390,38 @@ impl<'a> Parser<'a> {
         SyntaxError::at(self.lex.source(), self.cur.offset, message)
     }
 
-    fn depth(&self, depth: u32) -> Result<(), SyntaxError> {
-        if depth > MAX_DEPTH {
-            return Err(self.err("expression nesting exceeded the host parser stack"));
+    /// Refuses to go one recursion level deeper once the native stack is used up.
+    fn depth(&mut self, depth: u32) -> Result<(), SyntaxError> {
+        self.deepest = self.deepest.max(depth);
+        if self.exhausted || stack::exhausted() {
+            return Err(self.stack_exhausted());
         }
         Ok(())
+    }
+
+    fn stack_exhausted(&mut self) -> SyntaxError {
+        self.exhausted = true;
+        self.err(stack::EXHAUSTED_MESSAGE)
+    }
+
+    /// Starts measuring a new chain and returns the height recorded so far.
+    fn take_chain(&mut self) -> u32 {
+        std::mem::take(&mut self.chain)
+    }
+
+    /// Adds one link on top of the tallest chain recorded so far. The tree may
+    /// not outgrow what the passes that walk it can recurse through.
+    fn grow_chain(&mut self) -> Result<(), SyntaxError> {
+        self.chain = self.chain.saturating_add(1);
+        if self.chain as usize > stack::remaining() / WALK_BYTES_PER_LEVEL {
+            return Err(self.stack_exhausted());
+        }
+        Ok(())
+    }
+
+    /// Upper bound on the height of the tree parsed so far.
+    fn height(&self) -> u32 {
+        self.deepest.saturating_add(self.chain)
     }
 
     fn mark(&self) -> Mark {
@@ -2084,6 +2150,7 @@ impl<'a> Parser<'a> {
         // `PrivateIdentifier in ShiftExpression` is its own production.
         // A private name is not a primary, so it cannot be the right operand
         // (`#f in #f in this` is a syntax error; `#f in this in this` is not).
+        let outer = self.take_chain();
         let mut left = if allow_in && matches!(self.cur.kind, Tok::PrivateIdent(_)) {
             let Tok::PrivateIdent(name) = self.cur.kind.clone() else {
                 return Err(self.err("private name is only valid on the left of 'in'"));
@@ -2116,12 +2183,14 @@ impl<'a> Parser<'a> {
             self.allow_arrow = false;
             self.advance()?;
             let right = self.parse_shift(depth + 1, allow_in)?;
+            self.grow_chain()?;
             left = Expr::Binary {
                 op,
                 left: Box::new(left),
                 right: Box::new(right),
             };
         }
+        self.chain = self.chain.max(outer);
         Ok(left)
     }
 
@@ -2183,18 +2252,21 @@ impl<'a> Parser<'a> {
         map: impl Fn(&Tok) -> Option<BinOp>,
     ) -> Result<Expr, SyntaxError> {
         self.depth(depth)?;
+        let outer = self.take_chain();
         let mut left = lower(self, depth + 1, allow_in)?;
         while let Some(op) = map(&self.cur.kind) {
             self.allow_arrow = false;
             self.advance()?;
             let right = lower(self, depth + 1, allow_in)?;
             check_logical_mix(op, &left, &right).map_err(|message| self.err(message))?;
+            self.grow_chain()?;
             left = Expr::Binary {
                 op,
                 left: Box::new(left),
                 right: Box::new(right),
             };
         }
+        self.chain = self.chain.max(outer);
         Ok(left)
     }
 
@@ -2368,6 +2440,7 @@ impl<'a> Parser<'a> {
                 self.advance()?;
                 if self.cur.kind == Tok::LParen {
                     let arguments = self.parse_args(depth + 1)?;
+                    self.grow_chain()?;
                     expr = Expr::Call {
                         callee: Box::new(expr),
                         arguments,
@@ -2379,6 +2452,7 @@ impl<'a> Parser<'a> {
                     self.advance()?;
                     let property = self.parse_expression(depth + 1, true)?;
                     self.expect(Tok::RBrack, "']'")?;
+                    self.grow_chain()?;
                     expr = Expr::Member {
                         object: Box::new(expr),
                         property: Box::new(property),
@@ -2391,6 +2465,7 @@ impl<'a> Parser<'a> {
                 // SuperProperty is `super.IdentifierName` or `super[expr]`.
                 // `super.#x` is not in the grammar (ECMA-262 §13.3.7).
                 self.reject_super_private(&expr, &property)?;
+                self.grow_chain()?;
                 expr = Expr::Member {
                     object: Box::new(expr),
                     property: Box::new(property),
@@ -2401,6 +2476,7 @@ impl<'a> Parser<'a> {
                 self.advance()?;
                 let property = self.property_name()?;
                 self.reject_super_private(&expr, &property)?;
+                self.grow_chain()?;
                 expr = Expr::Member {
                     object: Box::new(expr),
                     property: Box::new(property),
@@ -2411,6 +2487,7 @@ impl<'a> Parser<'a> {
                 self.advance()?;
                 let property = self.parse_expression(depth + 1, true)?;
                 self.expect(Tok::RBrack, "']'")?;
+                self.grow_chain()?;
                 expr = Expr::Member {
                     object: Box::new(expr),
                     property: Box::new(property),
@@ -2422,6 +2499,7 @@ impl<'a> Parser<'a> {
                     break;
                 }
                 let arguments = self.parse_args(depth + 1)?;
+                self.grow_chain()?;
                 expr = Expr::Call {
                     callee: Box::new(expr),
                     arguments,
@@ -2435,6 +2513,7 @@ impl<'a> Parser<'a> {
                 };
                 self.advance()?;
                 self.check_simple_target(&expr)?;
+                self.grow_chain()?;
                 expr = Expr::Update {
                     op,
                     prefix: false,
@@ -2448,6 +2527,7 @@ impl<'a> Parser<'a> {
                 // member or call expression is a tagged-template call. No line
                 // terminator restriction applies.
                 let parts = self.parse_template_parts(depth + 1, cooked, raw, tail)?;
+                self.grow_chain()?;
                 expr = Expr::TaggedTemplate {
                     tag: Box::new(expr),
                     parts,
@@ -4309,7 +4389,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_lhs(&mut self, depth: u32) -> Result<Expr, SyntaxError> {
-        self.parse_unary(depth)
+        let outer = self.take_chain();
+        let expr = self.parse_unary(depth)?;
+        self.chain = self.chain.max(outer);
+        Ok(expr)
     }
 }
 

@@ -64,6 +64,8 @@ mod unicode17;
 
 use std::fmt;
 
+use ae_base::stack;
+
 pub use ast::{NamedCapture, Node};
 use backtrack::BacktrackProgram;
 use nfa::Nfa;
@@ -102,6 +104,26 @@ pub struct RegexError {
     pub message: String,
     /// Byte offset into the pattern, when the failure is syntactic.
     pub offset: Option<usize>,
+}
+
+impl RegexError {
+    /// Whether the pattern nests deeper than the native stack allows, which
+    /// script observes as a `RangeError`, rather than breaking the grammar.
+    #[must_use]
+    pub fn is_stack_exhausted(&self) -> bool {
+        self.message == stack::EXHAUSTED_MESSAGE
+    }
+}
+
+/// Refuses to go one nesting level deeper once the native stack is used up.
+pub(crate) fn check_stack() -> Result<(), RegexError> {
+    if stack::exhausted() {
+        return Err(RegexError {
+            message: stack::EXHAUSTED_MESSAGE.to_owned(),
+            offset: None,
+        });
+    }
+    Ok(())
 }
 
 impl fmt::Display for RegexError {
@@ -1164,5 +1186,47 @@ mod astral_search_probe {
                 .and_then(|group| group.as_ref())
                 .map(|units| String::from_utf16_lossy(units))
         }))
+    }
+}
+
+#[cfg(test)]
+mod nesting_limits {
+    use super::{RegExp, RegexError};
+
+    fn nested(open: &str, middle: &str, close: &str, depth: usize) -> String {
+        format!("{}{middle}{}", open.repeat(depth), close.repeat(depth))
+    }
+
+    #[test]
+    fn a_pattern_nested_past_the_stack_is_refused_as_such() {
+        for (open, middle, close, flags) in [
+            ("(", "a", ")", ""),
+            ("(?:", "a", ")", ""),
+            ("(?:", "a", ")*", ""),
+            ("(?=", "a", ")", ""),
+            ("(?<!", "a", ")", ""),
+            ("(?:a|", "b", ")", ""),
+            ("[", "a", "]", "v"),
+        ] {
+            let pattern = nested(open, middle, close, 100_000);
+            assert!(
+                matches!(RegExp::compile(&pattern, flags), Err(error) if error.is_stack_exhausted()),
+                "{open}"
+            );
+        }
+        assert!(matches!(RegExp::compile("(", ""), Err(error) if !error.is_stack_exhausted()));
+    }
+
+    #[test]
+    fn a_pattern_nested_as_real_patterns_nest_still_matches() -> Result<(), RegexError> {
+        for pattern in [
+            nested("(", "a", ")", 24),
+            nested("(?:x|", "a", ")", 24),
+            nested("(?:", "a", ")?", 24),
+            format!("(b)?{}", nested("(?:\\1", "a", ")", 24)),
+        ] {
+            assert!(RegExp::compile(&pattern, "")?.test("a")?, "{pattern}");
+        }
+        Ok(())
     }
 }

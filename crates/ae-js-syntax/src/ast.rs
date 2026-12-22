@@ -800,4 +800,7 @@ pub struct Script {
     /// Parsed with the Module goal. Always strict. `using` is legal at the
     /// top level and `await` is reserved as a binding name.
     pub module: bool,
+    /// Upper bound on how many levels the tree is deep. A pass that walks the
+    /// tree by recursion needs stack in proportion.
+    pub height: u32,
 }

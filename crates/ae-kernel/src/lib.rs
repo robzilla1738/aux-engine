@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use ae_base::{CapabilityToken, ProcessId, SiteKey, StoragePartitionId};
+use ae_base::{CapabilityToken, ProcessId, SiteKey, StoragePartitionId, stack};
 use ae_ipc::{IpcError, KernelChannel, RendererChannel, channel_pair};
 use ae_ipc_schema::{
     DamageRect, ErrorCode, FrameSeq, KernelToRenderer, MAX_FRAME_BYTES, NavId,
@@ -1066,7 +1066,13 @@ impl RendererPool {
             }
             PoolBackend::SocketWorker => {
                 let (kernel_channel, renderer_channel) = channel_pair()?;
-                let join = std::thread::spawn(move || run_socket_renderer_worker(renderer_channel));
+                let join = std::thread::Builder::new()
+                    .stack_size(stack::PAGE_THREAD_BYTES)
+                    .spawn(move || {
+                        stack::declare_thread(stack::PAGE_THREAD_BYTES);
+                        run_socket_renderer_worker(renderer_channel)
+                    })
+                    .map_err(IpcError::from)?;
                 (RendererEndpoint::SocketWorker(Some(join)), kernel_channel)
             }
         };

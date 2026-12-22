@@ -1766,6 +1766,7 @@ impl<'gc> Interp<'gc> {
         raw: &RawRule,
         mode: NestingMode,
     ) -> Result<Option<ParsedCssomRule>, Fail<'gc>> {
+        self.check_stack()?;
         match raw {
             RawRule::Qualified(q) => self.parse_qualified_rule_to_cssom(q, mode),
             RawRule::At(at) => self.parse_at_rule_to_cssom(at, mode),

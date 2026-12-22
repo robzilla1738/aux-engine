@@ -957,6 +957,11 @@ fn resolve_export(
     {
         return Ok(ExportResolution::Missing);
     }
+    if ae_base::stack::exhausted() {
+        return Err(ResolveError {
+            message: ae_base::stack::EXHAUSTED_MESSAGE.to_owned(),
+        });
+    }
     stack.push((module, name.to_owned()));
     let result = resolve_export_inner(modules, module, name, stack)?;
     stack.pop();

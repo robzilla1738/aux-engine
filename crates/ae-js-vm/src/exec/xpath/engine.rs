@@ -22,6 +22,8 @@
 
 use std::collections::HashMap;
 
+use ae_base::stack;
+
 /// The HTML namespace, WHATWG Infra §6.
 pub(crate) const HTML_NAMESPACE: &str = "http://www.w3.org/1999/xhtml";
 /// The XML namespace, XML Names §3.
@@ -354,9 +356,30 @@ pub(crate) struct XPathError {
 pub(crate) enum XPathErrorKind {
     Syntax,
     Type,
+    /// The expression nests more deeply than the native stack allows.
+    StackExhausted,
+}
+
+/// Stack to keep for each level of an expression tree when it is dropped or
+/// scanned for prefixes, neither of which can fail part way.
+const WALK_BYTES_PER_LEVEL: usize = 256;
+
+/// Refuses to go one nesting level deeper once the native stack is used up.
+fn check_stack() -> Result<(), XPathError> {
+    if stack::exhausted() {
+        return Err(XPathError::stack_exhausted());
+    }
+    Ok(())
 }
 
 impl XPathError {
+    fn stack_exhausted() -> Self {
+        Self {
+            kind: XPathErrorKind::StackExhausted,
+            message: stack::EXHAUSTED_MESSAGE.to_owned(),
+        }
+    }
+
     fn syntax(message: impl Into<String>) -> Self {
         Self {
             kind: XPathErrorKind::Syntax,
@@ -491,6 +514,11 @@ pub(crate) enum BinaryOp {
 /// Parses one `XPath` 1.0 expression (`XPath` 1.0 §3).
 pub(crate) fn parse(source: &str) -> Result<Expr, XPathError> {
     let tokens = lex(source)?;
+    // `1+1+1…` builds one tree level per operator without recursing here, so
+    // the token count is what bounds the height of the finished tree.
+    if tokens.len() > stack::remaining() / WALK_BYTES_PER_LEVEL {
+        return Err(XPathError::stack_exhausted());
+    }
     let mut parser = Parser { tokens, index: 0 };
     let expr = parser.parse_or()?;
     if !matches!(parser.peek(), Token::Eof) {
@@ -835,6 +863,7 @@ impl Parser {
     }
 
     fn parse_or(&mut self) -> Result<Expr, XPathError> {
+        check_stack()?;
         let mut left = self.parse_and()?;
         while matches!(self.peek(), Token::Name(name) if name == "or") {
             self.index += 1;
@@ -943,6 +972,7 @@ impl Parser {
 
     fn parse_unary(&mut self) -> Result<Expr, XPathError> {
         if self.consume_if(&Token::Minus) {
+            check_stack()?;
             let inner = self.parse_unary()?;
             return Ok(Expr::Negate(Box::new(inner)));
         }
@@ -1387,6 +1417,7 @@ struct Evaluator<'a> {
 
 impl Evaluator<'_> {
     fn eval(&self, expr: &Expr, context: &Context) -> Result<Value, XPathError> {
+        check_stack()?;
         match expr {
             Expr::Literal(text) => Ok(Value::String(text.clone())),
             Expr::Number(number) => Ok(Value::Number(*number)),
@@ -2112,6 +2143,25 @@ mod tests {
         assert!(parse("\u{000C}.").is_err());
         assert!(parse("\u{3000}.").is_err());
         assert!(parse("\u{2029}.").is_err());
+    }
+
+    #[test]
+    fn xpath_nested_past_the_stack_is_refused_as_such() {
+        let deep = 100_000;
+        for source in [
+            format!("{}1{}", "(".repeat(deep), ")".repeat(deep)),
+            format!("{}1", "-".repeat(deep)),
+            format!("{}1", "1+".repeat(deep)),
+            format!("{}a{}", "a[".repeat(deep), "]".repeat(deep)),
+            format!("{}1{}", "not(".repeat(deep), ")".repeat(deep)),
+        ] {
+            assert!(
+                matches!(parse(&source), Err(error) if error.kind == XPathErrorKind::StackExhausted),
+                "{}",
+                &source[..8]
+            );
+        }
+        assert!(parse(&format!("{}1{}", "(".repeat(24), ")".repeat(24))).is_ok());
     }
 
     #[test]

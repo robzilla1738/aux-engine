@@ -136,6 +136,7 @@ impl<'gc> Interp<'gc> {
         value: Val<'gc>,
         state: &mut CloneState<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
+        self.check_stack()?;
         let Some(cell) = value.cell else {
             // HTML §2.7.4 steps 5–6: primitives pass through unchanged, and a
             // Symbol primitive is a DataCloneError.

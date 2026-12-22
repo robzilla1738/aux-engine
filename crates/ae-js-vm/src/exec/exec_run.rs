@@ -917,7 +917,16 @@ impl<'gc> Interp<'gc> {
             None
         };
         self.script_telemetry.depth = self.script_telemetry.depth.saturating_add(1);
-        let result = self.drive(depth);
+        let result = match self.check_stack() {
+            // The frames above `depth` are already in place, so the failure is
+            // theirs to handle or unwind, as if their next opcode had thrown.
+            Err(Fail::Throw(value)) => {
+                self.exception = Some(value);
+                self.raise().and_then(|()| self.drive(depth))
+            }
+            Err(fail) => Err(fail),
+            Ok(()) => self.drive(depth),
+        };
         self.script_telemetry.depth = self.script_telemetry.depth.saturating_sub(1);
         if let Some(started) = started {
             let total_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);

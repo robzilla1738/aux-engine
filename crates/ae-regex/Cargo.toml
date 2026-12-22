@@ -7,6 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+ae-base = { workspace = true }
 icu_properties = { workspace = true }
 icu_collections = { workspace = true }
 icu_casemap = { workspace = true }

@@ -27,6 +27,7 @@ const USAGE: &str = "usage: ae-shell-headless <expression> | \
                      ae-shell-headless serve";
 
 fn main() -> ExitCode {
+    ae_base::stack::declare_main_thread();
     match run(std::env::args_os().skip(1)) {
         Ok(value) => {
             if write_stdout(&value).is_err() {

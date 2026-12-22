@@ -15,6 +15,8 @@
 
 use std::slice;
 
+use ae_base::stack;
+
 /// Status: the value was written and `out_len` is its byte length.
 pub const AUX_ENGINE_OK: i32 = 0;
 /// Status: a required pointer was null.
@@ -91,10 +93,7 @@ fn eval_expression(
         Ok(source) => source,
         Err(status) => return status,
     };
-    let Ok(mut embed) = ae_embed::Embed::empty() else {
-        return store_and(out_len, 0, AUX_ENGINE_EVAL_ERROR);
-    };
-    let Ok(value) = embed.eval_js(&source) else {
+    let Some(value) = eval_on_own_thread(&source) else {
         return store_and(out_len, 0, AUX_ENGINE_EVAL_ERROR);
     };
     if value.len() > capacity {
@@ -108,6 +107,25 @@ fn eval_expression(
         return stored;
     }
     write_bytes(out, value.as_bytes())
+}
+
+/// Evaluates `source` in a fresh realm, on a thread whose stack size is known.
+///
+/// The caller may be on any thread, with a stack as small as half a mebibyte,
+/// and nothing in the ABI says which. The engine stops runaway recursion by
+/// measuring against the stack it was told about, so it brings its own.
+fn eval_on_own_thread(source: &str) -> Option<String> {
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(stack::PAGE_THREAD_BYTES)
+            .spawn_scoped(scope, || {
+                stack::declare_thread(stack::PAGE_THREAD_BYTES);
+                ae_embed::Embed::empty().ok()?.eval_js(source).ok()
+            })
+            .ok()?
+            .join()
+            .ok()?
+    })
 }
 
 const ROUNDTRIP_HTML: &str =

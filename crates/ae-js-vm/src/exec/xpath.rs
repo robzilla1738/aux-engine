@@ -368,6 +368,7 @@ impl<'gc> Interp<'gc> {
         match error.kind {
             XPathErrorKind::Syntax => self.dom_exception("SyntaxError", &error.message),
             XPathErrorKind::Type => self.type_error(&error.message),
+            XPathErrorKind::StackExhausted => self.stack_exhausted(),
         }
     }
 

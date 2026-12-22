@@ -10,7 +10,9 @@ pub(crate) use self::images::{
     PageImages, decode_image_bytes, is_supported_image_mime, load_page_images,
 };
 #[cfg(test)]
-pub(crate) use self::images::{style_image_references, svg_natural_intrinsic_px};
+pub(crate) use self::images::style_image_references;
+#[cfg(test)]
+pub(crate) use self::images::svg_natural_intrinsic_px;
 
 use std::collections::HashMap;
 use std::sync::Arc;

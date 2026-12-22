@@ -717,6 +717,7 @@ fn collect_canvas_bitmaps(document: &Document) -> HashMap<NodeSlot, Arc<ae_raste
 
 /// Computes the CSS Images 3 §4.3.1 / SVG 2 §8.12 natural intrinsic size (in
 /// CSS px) for a standalone `.svg` image asset.
+#[cfg(test)]
 pub(crate) fn svg_natural_intrinsic_px(bytes: &[u8]) -> Option<(u32, u32)> {
     svg_natural_intrinsic_px_for_fragment(bytes, None)
 }

@@ -959,6 +959,7 @@ fn dedicated_grammar(name: &str, trimmed: &[ComponentValue]) -> Option<bool> {
                 )
                 || is_single_ident_in(trimmed, &["normal"])
         }
+        "isolation" => is_single_ident_in(trimmed, &["auto", "isolate"]),
         "display" => validate_display(trimmed),
         "reading-order" => is_integer(trimmed) || is_resolvable_integer_calc(trimmed),
         "display-visibility" => is_single_ident_in(trimmed, &["normal", "none"]),
@@ -1159,6 +1160,11 @@ pub fn validate_declaration_value(name: &str, values: &[ComponentValue]) -> bool
     if trimmed.is_empty() {
         return false;
     }
+    let lname = name.to_ascii_lowercase();
+    let spec = crate::generated_properties::lookup_property_spec(&lname);
+    if spec.is_none() && property_grammar(&lname).is_none() {
+        return false;
+    }
     if is_cascade_wide_keyword(trimmed) {
         return true;
     }
@@ -1166,11 +1172,6 @@ pub fn validate_declaration_value(name: &str, values: &[ComponentValue]) -> bool
     // Well-formed var() stays deferred until computed-value time.
     if contains_var_reference(trimmed) {
         return crate::computed::var_functions_are_well_formed(trimmed);
-    }
-    let lname = name.to_ascii_lowercase();
-    let spec = crate::generated_properties::lookup_property_spec(&lname);
-    if spec.is_none() && property_grammar(&lname).is_none() {
-        return false;
     }
     if let Some(valid) = crate::section48::validate_section48(&lname, trimmed) {
         return valid;
@@ -2220,6 +2221,19 @@ mod features {
             "none"
         ));
         assert!(!crate::supports_declaration_text("src", "url(a.woff2)"));
+        // CSS Cascade 4 §4.1: unknown properties reject even CSS-wide keywords and var().
+        assert!(!validate_declaration_value(
+            "definitely-not-a-property",
+            &parse("initial")
+        ));
+        assert!(!validate_declaration_value(
+            "definitely-not-a-property",
+            &parse("var(--x)")
+        ));
+        assert!(!validate_declaration_value(
+            "isolation",
+            &parse("auto isolate")
+        ));
     }
 
     #[test]

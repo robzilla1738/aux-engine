@@ -7,6 +7,7 @@ use super::*;
 pub(super) struct MemoryState {
     bytes: Vec<u8>,
     pages: u64,
+    generation: u64,
     pub(super) waiters: crate::threads::WaiterQueue,
 }
 
@@ -44,6 +45,7 @@ impl LinearMemory {
                 state: std::sync::Mutex::new(MemoryState {
                     bytes,
                     pages,
+                    generation: 0,
                     waiters: crate::threads::WaiterQueue::new(),
                 }),
                 waiters_cv: std::sync::Condvar::new(),
@@ -80,6 +82,20 @@ impl LinearMemory {
         self.lock().pages
     }
 
+    pub(super) fn generation(&self) -> u64 {
+        self.lock().generation
+    }
+
+    pub(super) fn with_bytes<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
+        let state = self.lock();
+        f(&state.bytes)
+    }
+
+    pub(super) fn with_bytes_mut<R>(&self, f: impl FnOnce(&mut [u8]) -> R) -> R {
+        let mut state = self.lock();
+        f(&mut state.bytes)
+    }
+
     fn maximum(&self) -> Option<u64> {
         self.core.maximum
     }
@@ -88,7 +104,7 @@ impl LinearMemory {
         self.core.memory64
     }
 
-    fn is_shared(&self) -> bool {
+    pub(super) fn is_shared(&self) -> bool {
         self.core.shared
     }
 
@@ -163,6 +179,7 @@ impl LinearMemory {
         let new_len = state.bytes.len() + added;
         state.bytes.resize(new_len, 0);
         state.pages = new;
+        state.generation = state.generation.saturating_add(1);
         Some(old)
     }
 

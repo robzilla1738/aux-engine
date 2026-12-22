@@ -6,6 +6,154 @@
 
 use crate::value;
 
+/// Single backing store for both standalone `ArrayBuffer`/`SharedArrayBuffer`
+/// byte blocks and zero-copy `WebAssembly.Memory` linear memories.
+///
+/// Spec: ECMA-262 §6.2.9 (Data Blocks) and WebAssembly JS API §2.5 (Memory).
+#[derive(Clone, Debug)]
+pub(crate) enum DataBlock {
+    /// Standalone JS-owned byte storage.
+    Owned(Vec<u8>),
+    /// Shared thread-safe backing core owned jointly with `ae-wasm` (zero copy per call).
+    Wasm {
+        memory: ae_wasm::MemoryCoreHandle,
+        /// `Some(epoch)` for non-shared `ArrayBuffer` views: any `memory.grow`
+        /// bumps `memory.generation()`, detaching this view immediately.
+        /// `None` for `shared: true` `SharedArrayBuffer` views (never detaches).
+        fixed_gen: Option<u64>,
+        /// Exposed byte length snapshot captured when this JS buffer wrapper was
+        /// created, so pre-grow `SharedArrayBuffer` wrappers retain their size
+        /// (WebAssembly JS API §2.5.2).
+        fixed_len: usize,
+    },
+}
+
+impl DataBlock {
+    #[must_use]
+    pub(crate) fn owned(bytes: Vec<u8>) -> Self {
+        Self::Owned(bytes)
+    }
+
+    #[must_use]
+    pub(crate) fn wasm_unshared(memory: &ae_wasm::SharedMemory) -> Self {
+        let handle = memory.core_handle();
+        let fixed_gen = Some(handle.generation());
+        let fixed_len = usize::try_from(handle.byte_len()).unwrap_or(0);
+        Self::Wasm {
+            memory: handle,
+            fixed_gen,
+            fixed_len,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn wasm_shared(memory: &ae_wasm::SharedMemory) -> Self {
+        let handle = memory.core_handle();
+        let fixed_len = usize::try_from(handle.byte_len()).unwrap_or(0);
+        Self::Wasm {
+            memory: handle,
+            fixed_gen: None,
+            fixed_len,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn is_detached(&self) -> bool {
+        match self {
+            Self::Owned(_) => false,
+            Self::Wasm {
+                memory, fixed_gen, ..
+            } => fixed_gen.is_some_and(|epoch| memory.generation() != epoch),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn len(&self) -> usize {
+        if self.is_detached() {
+            return 0;
+        }
+        match self {
+            Self::Owned(bytes) => bytes.len(),
+            Self::Wasm {
+                memory, fixed_len, ..
+            } => usize::try_from(memory.byte_len())
+                .unwrap_or(0)
+                .min(*fixed_len),
+        }
+    }
+
+    pub(crate) fn with_bytes<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
+        if self.is_detached() {
+            return f(&[]);
+        }
+        match self {
+            Self::Owned(bytes) => f(bytes),
+            Self::Wasm {
+                memory, fixed_len, ..
+            } => memory.with_bytes(|bytes| {
+                let end = bytes.len().min(*fixed_len);
+                f(&bytes[..end])
+            }),
+        }
+    }
+
+    pub(crate) fn with_bytes_mut<R>(&mut self, f: impl FnOnce(&mut [u8]) -> R) -> R {
+        if self.is_detached() {
+            return f(&mut []);
+        }
+        match self {
+            Self::Owned(bytes) => f(bytes),
+            Self::Wasm {
+                memory, fixed_len, ..
+            } => memory.with_bytes_mut(|bytes| {
+                let end = bytes.len().min(*fixed_len);
+                f(&mut bytes[..end])
+            }),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn to_vec(&self) -> Vec<u8> {
+        self.with_bytes(<[u8]>::to_vec)
+    }
+
+    /// Grows or shrinks an owned backing store; returns `false` if allocation
+    /// fails or if the backing store is owned by Wasm linear memory (which
+    /// grows only in page units through `Memory.prototype.grow`).
+    pub(crate) fn try_resize(&mut self, new_len: usize) -> bool {
+        match self {
+            Self::Owned(bytes) => {
+                if new_len > bytes.len() && bytes.try_reserve_exact(new_len - bytes.len()).is_err()
+                {
+                    return false;
+                }
+                bytes.resize(new_len, 0);
+                true
+            }
+            Self::Wasm {
+                memory,
+                fixed_gen,
+                fixed_len,
+            } => {
+                if fixed_gen.is_some() {
+                    return false;
+                }
+                let cur = usize::try_from(memory.byte_len()).unwrap_or(0);
+                if new_len < cur || !new_len.is_multiple_of(65_536) {
+                    return false;
+                }
+                let delta = u32::try_from((new_len - cur) / 65_536).unwrap_or(u32::MAX);
+                if delta == 0 || memory.grow(delta).is_some() {
+                    *fixed_len = new_len;
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+}
+
 /// `Int8Array`.
 pub(crate) const EL_INT8: u32 = 0;
 /// `Uint8Array`.

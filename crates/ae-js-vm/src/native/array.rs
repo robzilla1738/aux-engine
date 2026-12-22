@@ -1745,6 +1745,9 @@ pub(super) fn array_index_of<'gc>(
                 if idx.trailing_zeros() >= 12 {
                     vm.safepoint_poll()?;
                 }
+                let Some(cell) = this.get(vm).cell() else {
+                    return Ok(Val::number(-1.0));
+                };
                 let value = {
                     let object = vm.scope.get(cell).map_err(fail_gc)?;
                     match object.elements_map().and_then(|e| e.dense_get(idx)) {

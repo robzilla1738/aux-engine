@@ -157,3 +157,29 @@ fn regexp_exec_and_array_shift_scale_linearly() -> Result<(), VmError> {
     assert_eq!(result, "49995000:24000");
     Ok(())
 }
+
+#[test]
+fn regexp_exec_roots_subject_across_last_index_setter_and_gc() -> Result<(), VmError> {
+    let result = eval(
+        "var ok = 0;
+         var re = /\\S+/g;
+         var junk = [];
+         for (var j = 0; j < 8000; j++) {
+           var s = String.fromCharCode(65 + (j % 26));
+           if (s.replace(re, 'x') === 'x') ok++;
+           if ((j & 31) === 0) junk.push({ j: j, s: 'pad-' + j });
+         }
+         var custom = /abc/g;
+         custom.lastIndex = {
+           valueOf: function () {
+             for (var i = 0; i < 64; i++) junk.push({ i: i, s: 'val-' + i });
+             return 0;
+           }
+         };
+         var subject = 'zz-' + 'abc'.repeat(30) + '-ww';
+         var m = custom.exec(subject);
+         ok + ':' + (m !== null && m.input === subject) + ':' + RegExp.$1 + ':' + (RegExp.input === subject);",
+    )?;
+    assert_eq!(result, "8000:true::true");
+    Ok(())
+}

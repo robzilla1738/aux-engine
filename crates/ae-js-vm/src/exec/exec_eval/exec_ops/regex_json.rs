@@ -406,64 +406,76 @@ impl<'gc> Interp<'gc> {
         re: Val<'gc>,
         text_val: Val<'gc>,
     ) -> Result<Option<ReMatch>, Fail<'gc>> {
-        let compiled = self.compiled_regexp(re)?;
-        let flag = compiled.flags();
-        let last_index_val = self.get_str(re, "lastIndex")?;
-        let mut last_index = self.to_length(last_index_val)?;
-        let advancing = flag.global || flag.sticky;
-        if !advancing {
-            last_index = 0.0;
-        }
-        let Some(text_cell) = self.ensure_regexp_string_units(text_val)? else {
-            let units = self.string_units(text_val)?;
-            return self.regexp_test(re, &units);
-        };
-        let found = {
-            let object = self.scope.get(text_cell).map_err(fail_gc)?;
-            let mut widened = [0_u16; SHORT_TEXT_UNITS];
-            let units: &[u16] = if !object.code_units_slice().is_empty() || object.text.is_empty() {
-                object.code_units_slice()
-            } else {
-                let slice = &mut widened[..object.text.len()];
-                for (unit, byte) in slice.iter_mut().zip(object.text.bytes()) {
-                    *unit = u16::from(byte);
-                }
-                slice
+        self.with_native_roots(|vm| {
+            let re_root = vm.root_native(re);
+            let text_root = vm.root_native(text_val);
+            let compiled = vm.compiled_regexp(re_root.get(vm))?;
+            let flag = compiled.flags();
+            let last_index_val = vm.get_str(re_root.get(vm), "lastIndex")?;
+            let mut last_index = vm.to_length(last_index_val)?;
+            let advancing = flag.global || flag.sticky;
+            if !advancing {
+                last_index = 0.0;
+            }
+            let Some(text_cell) = vm.ensure_regexp_string_units(text_root.get(vm))? else {
+                let units = vm.string_units(text_root.get(vm))?;
+                return vm.regexp_test(re_root.get(vm), &units);
             };
-            if last_index > units.len() as f64 {
-                None
-            } else {
-                let from = last_index as usize;
-                Some(
-                    compiled
-                        .exec_units(units, from, false)
-                        .map_err(|err| self.match_error(&err))?,
-                )
-            }
-        };
-        let Some(found) = found else {
-            if advancing {
-                self.set_str(re, "lastIndex", Val::number(0.0), true)?;
-            }
-            return Ok(None);
-        };
-        match found {
-            Some(item) => {
-                let matched = to_rematch(&item, &compiled);
-                if advancing {
-                    let end = u32::try_from(item.end).unwrap_or(u32::MAX);
-                    self.set_str(re, "lastIndex", Val::number(f64::from(end)), true)?;
+            let found = {
+                let object = vm.scope.get(text_cell).map_err(fail_gc)?;
+                let mut widened = [0_u16; SHORT_TEXT_UNITS];
+                let units: &[u16] =
+                    if !object.code_units_slice().is_empty() || object.text.is_empty() {
+                        object.code_units_slice()
+                    } else {
+                        let slice = &mut widened[..object.text.len()];
+                        for (unit, byte) in slice.iter_mut().zip(object.text.bytes()) {
+                            *unit = u16::from(byte);
+                        }
+                        slice
+                    };
+                if last_index > units.len() as f64 {
+                    None
+                } else {
+                    let from = last_index as usize;
+                    Some(
+                        compiled
+                            .exec_units(units, from, false)
+                            .map_err(|err| vm.match_error(&err))?,
+                    )
                 }
-                self.note_match_lazy(text_cell, item.start, item.end, &item.group_spans)?;
-                Ok(Some(matched))
-            }
-            None => {
+            };
+            let Some(found) = found else {
                 if advancing {
-                    self.set_str(re, "lastIndex", Val::number(0.0), true)?;
+                    vm.set_str(re_root.get(vm), "lastIndex", Val::number(0.0), true)?;
                 }
-                Ok(None)
+                return Ok(None);
+            };
+            match found {
+                Some(item) => {
+                    let matched = to_rematch(&item, &compiled);
+                    if advancing {
+                        let end = u32::try_from(item.end).unwrap_or(u32::MAX);
+                        vm.set_str(
+                            re_root.get(vm),
+                            "lastIndex",
+                            Val::number(f64::from(end)),
+                            true,
+                        )?;
+                    }
+                    if let Some(cell) = text_root.get(vm).cell() {
+                        vm.note_match_lazy(cell, item.start, item.end, &item.group_spans)?;
+                    }
+                    Ok(Some(matched))
+                }
+                None => {
+                    if advancing {
+                        vm.set_str(re_root.get(vm), "lastIndex", Val::number(0.0), true)?;
+                    }
+                    Ok(None)
+                }
             }
-        }
+        })
     }
 
     pub(crate) fn regexp_test(
@@ -711,25 +723,30 @@ impl<'gc> Interp<'gc> {
         rx: Val<'gc>,
         text_val: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let exec = self.get_str(rx, "exec")?;
-        if self.is_callable(exec)? {
-            let result = self.call_value(exec, rx, &[text_val], CallMode::Call)?;
-            if !self.is_object(result)? && !self.is_null(result) {
-                return Err(self.type_error("RegExp exec must return an object or null"));
+        self.with_native_roots(|vm| {
+            let rx_root = vm.root_native(rx);
+            let text_root = vm.root_native(text_val);
+            let exec = vm.get_str(rx_root.get(vm), "exec")?;
+            if vm.is_callable(exec)? {
+                let result =
+                    vm.call_value(exec, rx_root.get(vm), &[text_root.get(vm)], CallMode::Call)?;
+                if !vm.is_object(result)? && !vm.is_null(result) {
+                    return Err(vm.type_error("RegExp exec must return an object or null"));
+                }
+                return Ok(result);
             }
-            return Ok(result);
-        }
-        let Some(cell) = rx.cell else {
-            return Err(self.type_error("RegExpExec requires a RegExp receiver"));
-        };
-        if self.kind(cell)? != KIND_REGEXP {
-            return Err(self.type_error("RegExpExec requires a RegExp receiver"));
-        }
-        let has_indices = self.regexp_parts(rx)?.1.contains('d');
-        match self.regexp_test_val(rx, text_val)? {
-            None => Ok(Val::null()),
-            Some(found) => self.regexp_result_flagged_val(text_val, &found, has_indices),
-        }
+            let Some(cell) = rx_root.get(vm).cell else {
+                return Err(vm.type_error("RegExpExec requires a RegExp receiver"));
+            };
+            if vm.kind(cell)? != KIND_REGEXP {
+                return Err(vm.type_error("RegExpExec requires a RegExp receiver"));
+            }
+            let has_indices = vm.regexp_parts(rx_root.get(vm))?.1.contains('d');
+            match vm.regexp_test_val(rx_root.get(vm), text_root.get(vm))? {
+                None => Ok(Val::null()),
+                Some(found) => vm.regexp_result_flagged_val(text_root.get(vm), &found, has_indices),
+            }
+        })
     }
 
     pub(crate) fn regexp_exec_abstract(

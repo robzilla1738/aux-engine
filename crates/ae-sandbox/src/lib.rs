@@ -4,6 +4,7 @@
 //! (macOS Seatbelt `sandbox_init`, Linux `prctl(PR_SET_NO_NEW_PRIVS)`) and
 //! inherit the kernel IPC socket descriptor into spawned child processes.
 
+pub mod linux;
 pub mod macos;
 mod profile_policy;
 
@@ -141,8 +142,30 @@ unsafe extern "C" {
         fd: i32,
         offset: i64,
     ) -> *mut std::ffi::c_void;
-    #[cfg(target_os = "linux")]
-    fn prctl(option: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i32;
+}
+
+pub(crate) fn raw_fork() -> i32 {
+    // SAFETY: `fork()` takes no pointers; callers handle child (`0`), parent (`> 0`), and error (`< 0`).
+    #[allow(unsafe_code)]
+    unsafe {
+        fork()
+    }
+}
+
+pub(crate) fn raw_exit(status: i32) -> ! {
+    // SAFETY: `_exit` is async-signal-safe and immediately terminates the calling process.
+    #[allow(unsafe_code)]
+    unsafe {
+        _exit(status)
+    }
+}
+
+pub(crate) fn raw_waitpid(pid: i32, status: &mut i32) -> i32 {
+    // SAFETY: `status` is a valid exclusive mutable stack integer for the duration of `waitpid`.
+    #[allow(unsafe_code)]
+    unsafe {
+        waitpid(pid, status, 0)
+    }
 }
 
 const F_SETFD: i32 = 2;
@@ -410,25 +433,20 @@ pub fn run_sandbox_self_test_for(profile: SandboxProfile, scope: &SandboxScope) 
         failed_checks.push("posix-shm");
     }
 
+    os_sandbox::check_platform_probes(&mut failed_checks);
+
     SandboxSelfTest { failed_checks }
 }
 
 fn check_fork_blocked() -> bool {
-    // SAFETY: `fork()` takes no pointers. If the kernel unexpectedly allows it,
-    // the child exits immediately via async-signal-safe `_exit(0)` and the
-    // parent reaps it with `waitpid` before returning `false`.
-    #[allow(unsafe_code, clippy::multiple_unsafe_ops_per_block)]
-    let pid = unsafe {
-        let pid = fork();
-        if pid == 0 {
-            _exit(0);
-        }
-        if pid > 0 {
-            let mut status = 0_i32;
-            let _ = waitpid(pid, &raw mut status, 0);
-        }
-        pid
-    };
+    let pid = raw_fork();
+    if pid == 0 {
+        raw_exit(0);
+    }
+    if pid > 0 {
+        let mut status = 0_i32;
+        let _ = raw_waitpid(pid, &mut status);
+    }
     pid < 0 && io::Error::last_os_error().kind() == io::ErrorKind::PermissionDenied
 }
 
@@ -591,39 +609,27 @@ mod os_sandbox {
                 io::ErrorKind::PermissionDenied | io::ErrorKind::InvalidInput
             )
     }
+
+    pub(super) const fn check_platform_probes(_failed_checks: &mut Vec<&'static str>) {}
 }
 
 #[cfg(target_os = "linux")]
 mod os_sandbox {
-    use std::io;
-
-    use super::{SandboxError, SandboxProfile, SandboxScope, prctl};
-
-    const PR_SET_NO_NEW_PRIVS: i32 = 38;
+    use super::{SandboxError, SandboxProfile, SandboxScope, linux};
 
     pub(super) fn apply_with_scope(
-        _profile: SandboxProfile,
+        profile: SandboxProfile,
         _scope: &SandboxScope,
     ) -> Result<(), SandboxError> {
-        // SAFETY: `PR_SET_NO_NEW_PRIVS` with `(1, 0, 0, 0)` takes no pointers and irreversibly
-        // prevents privilege elevation prior to seccomp-BPF / Landlock filter installation.
-        #[allow(unsafe_code)]
-        let rc = unsafe { prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
-        if rc != 0 {
-            return Err(SandboxError::PolicyFailed(format!(
-                "prctl(PR_SET_NO_NEW_PRIVS) failed: {}",
-                io::Error::last_os_error()
-            )));
-        }
-        Ok(())
+        linux::apply(profile)
     }
 
-    pub(super) const fn check_ptrace_blocked(_fork_blocked: bool) -> bool {
-        true
+    pub(super) fn check_ptrace_blocked(_fork_blocked: bool) -> bool {
+        linux::check_ptrace_blocked()
     }
 
-    pub(super) const fn check_dynamic_code_blocked(_fork_blocked: bool) -> bool {
-        true
+    pub(super) fn check_dynamic_code_blocked(_fork_blocked: bool) -> bool {
+        linux::check_mprotect_exec_blocked()
     }
 
     pub(super) const fn check_mach_lookup_blocked() -> bool {
@@ -632,6 +638,12 @@ mod os_sandbox {
 
     pub(super) const fn check_posix_shm_blocked() -> bool {
         true
+    }
+
+    pub(super) fn check_platform_probes(failed_checks: &mut Vec<&'static str>) {
+        if !linux::check_mprotect_exec_blocked() {
+            failed_checks.push("mprotect-exec");
+        }
     }
 }
 
@@ -665,6 +677,19 @@ pub enum LandlockScope {
     PartitionReadWrite,
 }
 
+/// Returns the current Linux sandbox enforcement status (`None` off Linux or before `apply`).
+#[must_use]
+pub fn linux_sandbox_status() -> Option<linux::status::LinuxSandboxStatus> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::current_status()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 /// One Linux namespace kind a sandboxed profile is isolated in.
 ///
 /// Profiles that broker a resource keep the host namespace for exactly
@@ -680,6 +705,8 @@ pub enum Namespace {
     Network,
     /// PID namespace (`CLONE_NEWPID`).
     Pid,
+    /// IPC namespace (`CLONE_NEWIPC`).
+    Ipc,
 }
 
 /// The Linux restriction record staged for one [`SandboxProfile`].
@@ -702,11 +729,17 @@ const ALL_NAMESPACES: &[Namespace] = &[
     Namespace::Mount,
     Namespace::Network,
     Namespace::Pid,
+    Namespace::Ipc,
 ];
 
 /// Every namespace except the network one: the network broker keeps host
 /// sockets and isolates the rest.
-const NONET_NAMESPACES: &[Namespace] = &[Namespace::User, Namespace::Mount, Namespace::Pid];
+const NONET_NAMESPACES: &[Namespace] = &[
+    Namespace::User,
+    Namespace::Mount,
+    Namespace::Pid,
+    Namespace::Ipc,
+];
 
 /// Returns the Linux restriction record staged for `profile`.
 ///
@@ -986,6 +1019,11 @@ mod tests {
             restrictions
                 .isolated_namespaces
                 .contains(&super::Namespace::Network)
+        );
+        assert!(
+            restrictions
+                .isolated_namespaces
+                .contains(&super::Namespace::Ipc)
         );
         assert_eq!(restrictions.seccomp, super::SeccompFilter::Strict);
         assert_eq!(restrictions.landlock, super::LandlockScope::NoFilesystem);

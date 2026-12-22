@@ -13,6 +13,7 @@ pub mod ipc_fuzz;
 pub mod memory;
 pub mod oracle;
 pub mod perf;
+pub mod receipt;
 pub mod repeatability;
 pub mod replay;
 pub mod startup;

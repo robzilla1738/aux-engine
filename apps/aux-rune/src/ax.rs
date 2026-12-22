@@ -13,6 +13,7 @@ use std::ffi::c_void;
 type AxElement = *mut c_void;
 type CfType = *mut c_void;
 
+// SAFETY: macOS ApplicationServices and CoreFoundation C ABI declarations; callers validate arguments and release returned references.
 unsafe extern "C" {
     fn AXUIElementCreateApplication(pid: i32) -> AxElement;
     fn AXUIElementCopyAttributeValue(

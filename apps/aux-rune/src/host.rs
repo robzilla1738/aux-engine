@@ -57,6 +57,7 @@ impl Attachment {
     ///
     /// # Errors
     /// Returns a [`HostError`] when the slot is not backed by a live container yet.
+    // SAFETY: Caller runs on the AppKit main thread with a live main-thread window.
     pub unsafe fn attach(slot: &NativeView) -> Result<Self, HostError> {
         if !slot.is_backed() {
             return Err(HostError::Unbacked);
@@ -675,6 +676,7 @@ pub fn backing_scale(window: Id) -> f64 {
 
 /// Builds a left-mouse-down event at window coordinates `location`.
 fn mouse_event(location: CGPoint, window_number: isize) -> Option<Id> {
+    // SAFETY: Matches `+[NSEvent mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:]` arm64 ABI.
     type Factory = unsafe extern "C" fn(
         Id,
         objc::Sel,
@@ -782,6 +784,7 @@ fn key_code(character: char) -> u16 {
 ///
 /// # Safety
 /// `window` must be live and `event` a live `NSEvent`.
+// SAFETY: Caller guarantees `window` is live and `event` is a live `NSEvent`.
 unsafe fn deliver(window: Id, event: Id) {
     // SAFETY: caller guarantees both objects; `firstResponder` is `+0`.
     unsafe {
@@ -797,6 +800,7 @@ unsafe fn deliver(window: Id, event: Id) {
 
 /// Builds a key-down event carrying `characters`.
 fn key_event_raw(characters: Id, location: CGPoint, window_number: isize, code: u16) -> Option<Id> {
+    // SAFETY: Matches `+[NSEvent keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:]` arm64 ABI.
     type Factory = unsafe extern "C" fn(
         Id,
         objc::Sel,
@@ -996,6 +1000,7 @@ struct proc_taskinfo {
     pti_priority: i32,
 }
 
+// SAFETY: macOS libproc `proc_pidinfo` C ABI declaration; callers supply an initialized buffer and its exact byte size.
 unsafe extern "C" {
     fn proc_pidinfo(
         pid: i32,

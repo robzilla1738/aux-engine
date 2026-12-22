@@ -97,6 +97,12 @@ fn run_ledger(root: &Path) -> Result<(), String> {
             row.name, row.tier, row.actual_unsafe, row.max_unsafe
         );
     }
+    for row in &report.scopes {
+        println!(
+            "  {:<28} tier={}  unsafe={}/{}",
+            row.path, row.tier, row.actual_unsafe, row.max_unsafe
+        );
+    }
     if !report.violations.is_empty() {
         for v in &report.violations {
             eprintln!("  VIOLATION: {v}");

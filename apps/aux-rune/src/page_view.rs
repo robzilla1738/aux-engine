@@ -143,6 +143,7 @@ pub fn draws() -> u32 {
 ///
 /// # Safety
 /// `view` must be a live page view on the main thread.
+// SAFETY: Caller guarantees `view` is a live page view on the main thread.
 pub unsafe fn set_content(view: Id, content: Content) {
     SCREENS.with(|map| {
         let key = token_of(view);
@@ -194,6 +195,7 @@ pub fn damage_of(view: Id) -> Option<DamageRect> {
 ///
 /// # Safety
 /// `view` must be a live page view on the main thread.
+// SAFETY: Caller guarantees `view` is a live page view on the main thread.
 pub unsafe fn blit(view: Id, bytes: &[u8], extent: PixelExtent, damage: Option<DamageRect>) {
     let Some(image) = objc::Image::new(bytes, extent.width as usize, extent.height as usize) else {
         return;
@@ -280,6 +282,7 @@ fn a11y<R>(body: impl FnOnce(&mut A11y) -> R) -> R {
 ///
 /// # Safety
 /// `view` must be a live page view on the main thread.
+// SAFETY: Caller guarantees `view` is a live page view on the main thread.
 pub unsafe fn set_a11y(view: Id, handles: &[ae_embed::host::AccessibleHandle]) {
     let Some(class) = objc::class(NODE_CLASS) else {
         return;
@@ -451,6 +454,7 @@ pub fn a11y_node(_view: Id, index: u64) -> Option<(u16, String, String, String, 
 ///
 /// # Safety
 /// `view` must be a live page view on the main thread.
+// SAFETY: Caller guarantees `view` is a live page view on the main thread.
 pub unsafe fn arm_readback(view: Id) {
     SCREENS.with(|map| {
         if let Some(screen) = map.borrow_mut().get_mut(&token_of(view)) {
@@ -1125,6 +1129,7 @@ fn class() -> Option<Id> {
 /// # Safety
 /// Must be called on the AppKit main thread.
 #[must_use]
+// SAFETY: Caller invokes on the AppKit main thread and takes ownership of the returned `+1` view reference.
 pub unsafe fn alloc(frame: CGRect) -> Option<Id> {
     let class = class()?;
     // SAFETY: `class` is the registered `AuxPageView` subclass and `alloc_init` returns `+1`.
@@ -1164,6 +1169,7 @@ pub unsafe fn alloc(frame: CGRect) -> Option<Id> {
 ///
 /// # Safety
 /// `view` must be a live page view on the main thread.
+// SAFETY: Caller guarantees `view` is a live page view on the main thread.
 pub unsafe fn invalidate(view: Id) {
     // SAFETY: caller guarantees liveness; `setNeedsDisplay:` takes a `BOOL`.
     unsafe { objc::send1::<(), i8>(view, objc::set_needs_display(), YES) };

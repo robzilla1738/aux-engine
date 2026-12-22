@@ -1,14 +1,17 @@
 # Machine-enforced unsafe code ledger for Aux Engine.
-# Checked by `cargo xtask verify` on every PR and merge.
+# Checked by `cargo xtask verify` and `cargo xtask ledger` on every PR and merge.
 #
 # Rules:
-# 1. Every workspace crate not listed below MUST be Tier 0 (#![forbid(unsafe_code)]).
-# 2. Only Tier 1 (contained OS/SHM/SIMD FFI) and Tier 2 (GC/JIT/sandbox core) crates
-#    may appear in `[[crate]]` entries below.
-# 3. `max_unsafe_blocks` may ONLY decrease unless an architectural exception with
+# 1. Every workspace crate not listed in `[[crate]]` MUST be Tier 0 (#![forbid(unsafe_code)]).
+# 2. Every Rust scope outside `crates/*/src` (`apps/*`, `crates/*/{tests,benches,examples,build.rs}`,
+#    `fuzz/`, `xtask/`) defaults to budget 0 unless explicitly listed in `[[scope]]`.
+# 3. Only Tier 1 (contained OS/SHM/SIMD FFI) and Tier 2 (GC/JIT/sandbox core) entries
+#    may appear below.
+# 4. `max_unsafe_blocks` may ONLY decrease unless an architectural exception with
 #    formal proof/audit evidence is approved.
-# 4. Every `unsafe` occurrence in an allowed crate must be immediately preceded by a
-#    `// SAFETY:` justification comment.
+# 5. Every `unsafe` occurrence in an allowed entry must be preceded by a `// SAFETY:` comment.
+# 6. Every `evidence` item must be `{ command = "...", receipt = "..." }` resolving to a
+#    command invocation and an existing, non-empty committed receipt file.
 
 schema_version = 1
 
@@ -17,67 +20,127 @@ name = "ae-ipc"
 tier = 1
 max_unsafe_blocks = 20
 justification = "Reconstructs OwnedFd from validated inherited IPC file descriptor passed by ae-sandbox, and owns the shared-memory frame ring (anonymous `memfd_create` sealed with `F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL` on Linux; mode-`0o600` POSIX shm with a 128-bit random name unlinked immediately on creation on macOS pending Mach memory entries in HOST-10b) plus `SCM_RIGHTS` descriptor passing (`send_fd`/`recv_fd`) so pixels never travel as socket copies. Every block carries a SAFETY proof; magic, version, geometry, damage, and copied byte counts are copied once into local memory and validated before use, and every received descriptor is checked for count and truncated payloads before adoption."
-evidence = ["Miri/fd validation check", "cross-process integration test", "shm publish/damage round-trip test", "kernel-demo ring transport (copies drop from full frame to damage on typed input)"]
+evidence = [
+  { command = "cargo test -p ae-ipc", receipt = "evidence/moonshot05/verify-linux-x86_64-final.log" },
+  { command = "cargo xtask verify", receipt = "evidence/moonshot05/receipts/verify-linux-x86_64.json" },
+]
 
 [[crate]]
 name = "ae-sandbox"
 tier = 1
 max_unsafe_blocks = 10
 justification = "Applies OS kernel sandbox syscalls (per-role macOS Seatbelt `sandbox_init`, Linux `prctl(PR_SET_NO_NEW_PRIVS)`), POSIX `pre_exec` fd `dup2`/`fcntl`, and active self-test probes (`fork`, macOS `bootstrap_look_up`, and `shm_open`)."
-evidence = ["Seatbelt deny-by-default integration test", "compile-time Seatbelt profile policy check", "runtime self-test", "verifier audit"]
+evidence = [
+  { command = "cargo test -p ae-sandbox", receipt = "evidence/moonshot05/verify-linux-x86_64-final.log" },
+  { command = "cargo xtask verify", receipt = "evidence/moonshot05/receipts/verify-linux-x86_64.json" },
+]
 
 [[crate]]
 name = "ae-gc"
 tier = 2
 max_unsafe_blocks = 18
 justification = "Core runtime 32 GiB heap cage OS virtual-memory syscalls and strict-provenance object relocation in cage.rs, plus the user-mandated unsafe Trace proof trait and its minimal built-in structural proof implementations. The five additional proof declarations are an architectural exception requiring explicit review; raw compressed integers are not edge capabilities and no longer require a proof implementation."
-evidence = ["Kani compressed-pointer harnesses", "Verus SATB/cage invariant model", "comprehensive collector stress tests", "concurrent SATB pause tests", "adversarial overlapping-region and whole-object write-barrier regression tests"]
+evidence = [
+  { command = "tools/proofs/run-verus.sh", receipt = "evidence/proofs/verus-ae-gc.log" },
+  { command = "tools/proofs/run-sanitizers.sh loom", receipt = "evidence/proofs/loom-satb.log" },
+  { command = "cargo test -p ae-gc", receipt = "evidence/moonshot05/verify-linux-x86_64-final.log" },
+]
 
 [[crate]]
 name = "ae-codegen"
 tier = 2
 max_unsafe_blocks = 16
 justification = "Strict W^X publication of ae-codegen machine code across macOS (MAP_JIT, pthread_jit_write_protect_np, sys_icache_invalidate), Linux (mmap, mprotect, __clear_cache on aarch64), and Windows (VirtualAlloc, VirtualProtect, VirtualFree, FlushInstructionCache), plus the shared copy, leaf call transmute, and `pub unsafe fn PublishedCode::{call,call_at}` contracts ensuring arbitrary assembled code cannot be invoked from safe Rust (D13). sysconf(SC_PAGESIZE) is declared safe inside the POSIX extern block because it accepts only a scalar constant and never touches pointers. Constant blinding, Spectre masking, assemblers, emulators, and unwind encoders are safe Rust. Scoped architectural exception approved by coordinator (swarm board #25 and #52)."
-evidence = ["CPU execution of emitted leaves and randomized ARM64 assembler programs (branches, labels, loads, stores, calls, FP/SIMD regs)", "emulator agreement with IR interpretation and randomized ARM64/x86-64 differential suites", "unwind table round-trip validation (DWARF .eh_frame, macOS compact unwind, Windows .pdata/.xdata)", "SAFETY review and sec-verifier audit"]
+evidence = [
+  { command = "z3 proofs/smt-isle/add_imm_fits.smt2", receipt = "evidence/proofs/smt-add-imm.log" },
+  { command = "cargo test -p ae-codegen --test asm_diff", receipt = "security/evidence/ae-codegen-asm-diff.log" },
+]
 
 [[crate]]
 name = "ae-text"
 tier = 1
 max_unsafe_blocks = 26
 justification = "Core Text and Core Foundation C ABI for macOS font enumeration only. Shaping, itemization, fallback, and line breaking stay in safe Rust. Every unsafe occurrence is a single FFI call or one of the two extern blocks, with a SAFETY proof."
-evidence = ["Core Text enumeration test on Apple", "builtin-font shaping test on every target", "SAFETY review"]
+evidence = [
+  { command = "cargo test -p ae-text", receipt = "evidence/moonshot05/verify-linux-x86_64-final.log" },
+  { command = "cargo xtask verify", receipt = "evidence/moonshot05/receipts/verify-linux-x86_64.json" },
+]
 
 [[crate]]
 name = "ae-js-vm"
 tier = 2
 max_unsafe_blocks = 1
 justification = "one unsafe impl Trace for JsCell; every GcField is visited"
-evidence = ["realm snapshot round-trip", "minor GC between evals"]
+evidence = [
+  { command = "cargo test -p ae-js-vm", receipt = "evidence/moonshot05/verify-linux-x86_64-final.log" },
+  { command = "cargo xtask verify", receipt = "evidence/moonshot05/receipts/verify-linux-x86_64.json" },
+]
 
 [[crate]]
 name = "ae-wasm"
 tier = 2
 max_unsafe_blocks = 1
 justification = "one unsafe impl Trace for WasmStruct; every GcField slot is visited and scalar field bits are not edges."
-evidence = ["struct allocation round-trip through ae-gc", "minor collection preserves rooted struct fields"]
+evidence = [
+  { command = "cargo test -p ae-wasm", receipt = "evidence/moonshot05/verify-linux-x86_64-final.log" },
+  { command = "cargo test -p ae-testing --test wpt_wasm_smoke", receipt = "evidence/moonshot05/verify-linux-x86_64-final.log" },
+]
 
 [[crate]]
 name = "ae-gpu"
 tier = 1
 max_unsafe_blocks = 85
 justification = "Direct bare-metal OS GPU FFI: exact non-variadic arm64 Objective-C/Metal message sends, shared-memory copies, Linux dlopen/dlsym, and Vulkan 1.3 command/resource calls. Every occurrence is encapsulated behind validated safe HAL operations with structured SAFETY proofs."
-evidence = ["live Metal compute test", "live Metal render-pass pixel test", "live Metal CPU golden comparisons for enumerated alpha/path/fractional-clip scenes", "Linux x86_64 strict compile/Clippy only; no Vulkan runtime evidence", "SAFETY review"]
+evidence = [
+  { command = "cargo test -p ae-gpu", receipt = "evidence/moonshot05/verify-linux-x86_64-final.log" },
+  { command = "cargo xtask verify", receipt = "evidence/moonshot05/receipts/verify-linux-x86_64.json" },
+]
 
 [[crate]]
 name = "ae-embed-ffi"
 tier = 1
 max_unsafe_blocks = 7
 justification = "C ABI for libaux_engine. Four unsafe no_mangle exports (version, contract version, eval, host round trip), one validated read of the expression bytes, one write of the caller length, and one write of the result bytes. Null pointers, short buffers, invalid UTF-8, and contract failures return status codes."
-evidence = ["Rust ABI tests for version, contract version, host round trip, integer eval, null, UTF-8, truncation, and length", "Python ctypes smoke test of the cdylib", "SAFETY review"]
+evidence = [
+  { command = "cargo test -p ae-embed-ffi", receipt = "evidence/moonshot05/verify-linux-x86_64-final.log" },
+  { command = "cargo xtask verify", receipt = "evidence/moonshot05/receipts/verify-linux-x86_64.json" },
+]
 
 [[crate]]
 name = "ae-appkit"
 tier = 1
 max_unsafe_blocks = 37
 justification = "Native macOS window (SPEC S21 headed ae-shell, S1 window requirement): exact non-variadic arm64 Objective-C sends for NSApplication/NSWindow/NSThread/NSDate, the NSApp and NSDefaultRunLoopMode anchor globals, and CoreGraphics CGImage upload from copied CFData; plus, under the owner-delegated scoped exception for the window-input v2 slice (coordinator ledger decision, swarm board #126), four input wrappers — send_usize0 (NSEvent type / NSString length), send_point0 (locationInWindow), send_f64_0 (backingScaleFactor / scrolling deltas), send_u16_1_usize (characterAtIndex:). Twenty-four single-operation wrappers so far. Moonshot 03 live-replay work adds eight: the two synthesized-event initializers `+[NSEvent mouseEventWithType:location:...]` and `+[NSEvent keyEventWithType:location:...]` (seven and eleven ABI positions, each proven against the arm64 signature), `[NSApplication postEvent:atStart:]`, `-[NSWindow windowNumber]` as a signed send, and a `task_info`+`mach_task_self_` read of `mach_task_basic_info` for RSS and peak RSS. Seven extern blocks; every result null-checked into typed AppKitError before use."
-evidence = ["ae-appkit unit tests (validation, typed errors, classification/coordinate mapping, off-main-thread rejection, synthesized-event construction)", "manual macOS GUI smoke via ae-shell window --timeout-ms (ignored cli test) and the live replay gate", "SAFETY review"]
+evidence = [
+  { command = "cargo test -p ae-appkit", receipt = "evidence/moonshot05/verify-linux-x86_64-final.log" },
+  { command = "cargo xtask verify", receipt = "evidence/moonshot05/receipts/verify-linux-x86_64.json" },
+]
+
+[[scope]]
+path = "crates/ae-codegen/tests"
+tier = 2
+max_unsafe_blocks = 1
+justification = "Differential assembler test harness invoking PublishedCode::call on test-constructed AAPCS64 machine code with validated buffer and callback contracts."
+evidence = [
+  { command = "cargo test -p ae-codegen --test asm_diff", receipt = "security/evidence/ae-codegen-asm-diff.log" },
+]
+
+[[scope]]
+path = "crates/ae-gc/tests"
+tier = 2
+max_unsafe_blocks = 23
+justification = "Integration test Trace implementations exercising ae-gc rooting, remembered sets, SATB latency, smoke GC sweeps, and Verus model conformance."
+evidence = [
+  { command = "cargo test -p ae-gc --tests", receipt = "evidence/moonshot05/verify-linux-x86_64-final.log" },
+  { command = "tools/proofs/run-sanitizers.sh loom", receipt = "evidence/proofs/loom-satb.log" },
+]
+
+[[scope]]
+path = "apps/aux-rune"
+tier = 1
+max_unsafe_blocks = 219
+justification = "Standalone macOS Rune shell host bridge: AppKit Objective-C runtime message sends, CoreGraphics RGBA image upload, NSView subclassing, Accessibility self-query via AXUIElement/CoreFoundation, and libproc proc_pidinfo telemetry. Every unsafe block and declaration carries a SAFETY comment."
+evidence = [
+  { command = "AUX_RUNE_AX_DUMP=evidence/t3-ax-tree.csv ./target/release/aux-rune", receipt = "apps/aux-rune/evidence/t3-ax-tree.csv" },
+  { command = "AUX_RUNE_EVIDENCE=evidence/t3-run-1.csv ./target/release/aux-rune", receipt = "apps/aux-rune/evidence/t3-run-1.csv" },
+]

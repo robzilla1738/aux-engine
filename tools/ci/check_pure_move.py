@@ -206,6 +206,7 @@ def allowed_vis_change(old_vis: tuple[Token, ...], new_vis: tuple[Token, ...]) -
         ((), ("pub", "(", "super", ")")),
         ((), ("pub", "(", "crate", ")")),
         (("pub", "(", "super", ")"), ("pub", "(", "crate", ")")),
+        (("pub", "(", "super", ")"), ("pub", "(", "in", "crate", "::", "exec", ")")),
         (("pub", "(", "in", "super", "::", "super", ")"), ("pub", "(", "in", "crate", "::", "exec", ")")),
     }
     return (old_s, new_s) in allowed

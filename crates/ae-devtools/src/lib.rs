@@ -46,6 +46,7 @@ mod protocol;
 mod tests;
 #[cfg(test)]
 mod tests_dom;
+pub mod webdriver;
 use self::dom::{missing_node_id, node_id};
 use self::network::{network_request_event, network_response_event};
 use self::page_runtime::{

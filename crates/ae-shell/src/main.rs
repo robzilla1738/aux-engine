@@ -49,7 +49,8 @@ mod window_ui;
 const USAGE: &str = "usage: ae-shell [open <html-file> [--headless] | demo-tabs <html-file>... | \
                      eval <expression> | snapshot <html-file> | \
                      window [<html-file|url>...] [--timeout-ms N] [--width N] [--height N] [--theme light|dark] [--script <path>] [--allow-unsandboxed-web] | \
-                     replay [--surface auto|macos|wayland|headless] [--renderer <bin>] [--window] [--json]]";
+                     replay [--surface auto|macos|wayland|headless] [--renderer <bin>] [--window] [--json] | \
+                     webdriver [--host <ip>] [--port <n>]]";
 
 fn main() -> ExitCode {
     ae_base::stack::declare_main_thread();
@@ -113,6 +114,7 @@ fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<String, Str
         "snapshot" => command_snapshot(iter),
         "window" => command_window(iter),
         "replay" => command_replay(iter),
+        "webdriver" => ae_shell_headless::webdriver_backend::run_webdriver_cli(iter, "aux"),
         other => Err(format!("unknown command {other}\n{USAGE}")),
     }
 }

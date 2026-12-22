@@ -31,17 +31,24 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import threading
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
 import wpt_inventory
-from crashtest_runner import run_crashtest
+from crashtest_runner import CRASHTEST_TIMEOUT_MS, _signal_name, run_crashtest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+_EVIDENCE_DIR = REPO_ROOT / "tools" / "evidence"
+if str(_EVIDENCE_DIR) not in sys.path:
+    sys.path.insert(0, str(_EVIDENCE_DIR))
+import receipt as receipt_v2  # noqa: E402
+
 SCHEMA = "aux-engine/conformance/wpt-full-suite/1"
 RUNNER_FILES = {
     "dom": "wpt_dom_runner",
@@ -702,6 +709,163 @@ def _parse_dom_like_report(report_path: Path, expected: list[tuple[str, str]]) -
     return results
 
 
+def _run_process(
+    command: list[str],
+    *,
+    cwd: Path,
+    timeout_ms: int,
+) -> subprocess.CompletedProcess[str]:
+    timeout_s = max(timeout_ms, 1) / 1000.0
+    kwargs: dict[str, Any] = {
+        "cwd": str(cwd),
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+    }
+    if os.name == "posix":
+        kwargs["start_new_session"] = True
+    with subprocess.Popen(command, **kwargs) as proc:
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            if os.name == "posix":
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            else:
+                proc.kill()
+            proc.communicate()
+            raise
+        return subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
+
+
+def _timeout_outcome(runner: str, timeout_ms: int) -> dict[str, Any]:
+    return {
+        "status": "fail",
+        "reason": f"timeout-{timeout_ms}ms",
+        "detail": {"runner": runner, "timed_out": True, "timeout_ms": timeout_ms},
+    }
+
+
+def _exit_failure_outcome(runner: str, returncode: int) -> dict[str, Any]:
+    if returncode < 0:
+        sig_name = _signal_name(returncode)
+        return {
+            "status": "fail",
+            "reason": f"crash-signal:{sig_name}",
+            "detail": {"runner": runner, "exit_code": returncode, "signal": sig_name},
+        }
+    return {
+        "status": "error",
+        "reason": f"runner-exit:{returncode}",
+        "detail": {"runner": runner, "exit_code": returncode},
+    }
+
+
+def _is_ref_filename(name: str) -> bool:
+    stem = os.path.splitext(name)[0]
+    return stem.endswith("-ref") or stem.endswith("-notref")
+
+
+def _stage_reftest_dir(source_path: Path, parent_dir: Path, stage_dir: Path) -> Path:
+    """Return `parent_dir` when `basename` matches no colliding sibling test.
+
+    `wpt_reftest_runner --filter` performs substring matching, so when another
+    test in the same tree contains `basename`, stage a symlink view omitting
+    colliding non-reference files so one bad neighbor cannot crash this item.
+    """
+    basename = source_path.name
+    has_collision = False
+    for dirpath, _dirnames, filenames in os.walk(parent_dir):
+        cur = Path(dirpath)
+        for name in filenames:
+            candidate = cur / name
+            if candidate == source_path or _is_ref_filename(name):
+                continue
+            if basename in name:
+                has_collision = True
+                break
+        if has_collision:
+            break
+    if not has_collision:
+        return parent_dir
+
+    if stage_dir.exists():
+        shutil.rmtree(stage_dir)
+    stage_dir.mkdir(parents=True)
+    source_text = source_path.read_text(encoding="utf-8", errors="replace")
+    for dirpath, _dirnames, filenames in os.walk(parent_dir):
+        rel = Path(dirpath).relative_to(parent_dir)
+        dest_dir = stage_dir / rel
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        for name in filenames:
+            src_file = Path(dirpath) / name
+            keep = (
+                src_file == source_path
+                or _is_ref_filename(name)
+                or basename not in name
+                or name in source_text
+            )
+            if not keep:
+                continue
+            dst_file = dest_dir / name
+            if not dst_file.exists():
+                try:
+                    os.symlink(src_file, dst_file)
+                except OSError:
+                    shutil.copy2(src_file, dst_file)
+    return stage_dir
+
+
+def _load_checkpoint(
+    checkpoint_path: Path,
+    *,
+    items_digest: str,
+    timeout_ms: int,
+    runner_hashes: dict[str, str],
+) -> dict[str, dict[str, dict[str, Any]]]:
+    completed: dict[str, dict[str, dict[str, Any]]] = {}
+    if not checkpoint_path.is_file():
+        return completed
+    torn = 0
+    try:
+        raw_lines = checkpoint_path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return completed
+    for line in raw_lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            record = json.loads(stripped)
+        except json.JSONDecodeError:
+            torn += 1
+            continue
+        if not isinstance(record, dict):
+            torn += 1
+            continue
+        key = record.get("key")
+        runner = record.get("runner")
+        results = record.get("results")
+        if (
+            not isinstance(key, str)
+            or not isinstance(runner, str)
+            or not isinstance(results, dict)
+        ):
+            continue
+        if record.get("items_digest") != items_digest:
+            continue
+        if record.get("timeout_ms") != timeout_ms:
+            continue
+        if record.get("runner_sha256") != runner_hashes.get(runner):
+            continue
+        completed[key] = results
+    if torn:
+        print(f"wpt-harness: ignored {torn} torn checkpoint line(s)", file=sys.stderr)
+    return completed
+
+
 def _invoke_dom_like(
     binary: Path,
     runner: str,
@@ -709,6 +873,8 @@ def _invoke_dom_like(
     corpus_root: Path,
     report_path: Path,
     repo_root: Path,
+    *,
+    timeout_ms: int = CRASHTEST_TIMEOUT_MS,
 ) -> subprocess.CompletedProcess[str]:
     if runner == "wasm":
         command = [
@@ -730,7 +896,7 @@ def _invoke_dom_like(
             "--out",
             str(report_path),
         ]
-    return subprocess.run(command, cwd=str(repo_root), capture_output=True, text=True, check=False)
+    return _run_process(command, cwd=repo_root, timeout_ms=timeout_ms)
 
 
 def _safe_slug(text: str) -> str:
@@ -746,19 +912,25 @@ def execute_planned(
     work_dir: Path,
     jobs: int,
     selection_mode: bool,
+    timeout_ms: int = CRASHTEST_TIMEOUT_MS,
+    shard_index: int = 0,
+    shard_count: int = 1,
+    resume: bool = False,
+    items_digest: str = "",
+    runner_hashes: dict[str, str] | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Execute all planned `run` rows, returning item id -> result dict."""
-    by_id = {row["id"]: row for row in plan_rows}
+    """Execute planned `run` rows with per-file isolation, timeouts, sharding, and resume."""
+    del selection_mode
     run_rows = [row for row in plan_rows if row["action"] == "run"]
     results: dict[str, dict[str, Any]] = {}
-
-    # Group supported source files by runner. One source file can have at most
-    # one runnable item in this harness; reject an unexpected double map.
     sources_by_runner: dict[str, dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
     for row in run_rows:
         sources_by_runner[row["runner"]][row["source"]].append(row["id"])
 
     work_dir.mkdir(parents=True, exist_ok=True)
+    effective_hashes = runner_hashes or {
+        key: sha256_file(path) for key, path in runners.items() if path.is_file()
+    }
 
     def run_dom_like(runner: str, source: str) -> dict[str, dict[str, Any]]:
         source_path = corpus_root / source
@@ -766,10 +938,9 @@ def execute_planned(
         binary = runners[runner]
         stage_dir: Path | None = None
         invocation_source = source_path
+        item_ids = sources_by_runner[runner][source]
         try:
             if runner == "wasm":
-                # The WASM runner only accepts a directory root; stage just
-                # this source file so one manifest item maps to one file row.
                 stage_dir = work_dir / f"wasm-stage-{hashlib.sha256(source.encode()).hexdigest()[:16]}"
                 if stage_dir.exists():
                     shutil.rmtree(stage_dir)
@@ -780,35 +951,46 @@ def execute_planned(
                 except OSError:
                     shutil.copy2(source_path, staged)
                 invocation_source = stage_dir
-            completed = _invoke_dom_like(binary, runner, invocation_source, corpus_root, report_path, repo_root)
+            completed = _invoke_dom_like(
+                binary,
+                runner,
+                invocation_source,
+                corpus_root,
+                report_path,
+                repo_root,
+                timeout_ms=timeout_ms,
+            )
+        except subprocess.TimeoutExpired:
+            outcome = _timeout_outcome(runner, timeout_ms)
+            return {item_id: dict(outcome) for item_id in item_ids}
         except OSError as error:
             return {
                 item_id: {"status": "error", "reason": f"runner-spawn-failed:{type(error).__name__}", "detail": {}}
-                for item_id in sources_by_runner[runner][source]
+                for item_id in item_ids
             }
         finally:
             if stage_dir is not None and stage_dir.exists():
                 shutil.rmtree(stage_dir, ignore_errors=True)
         if completed.returncode != 0:
-            return {
-                item_id: {
-                    "status": "error",
-                    "reason": f"runner-exit:{completed.returncode}",
-                    "detail": {"runner": runner},
-                }
-                for item_id in sources_by_runner[runner][source]
-            }
+            outcome = _exit_failure_outcome(runner, completed.returncode)
+            return {item_id: dict(outcome) for item_id in item_ids}
         mapped = _parse_dom_like_report(report_path, [(source, os.path.basename(source))])
         item_outcome = mapped[source]
-        return {item_id: dict(item_outcome) for item_id in sources_by_runner[runner][source]}
+        return {item_id: dict(item_outcome) for item_id in item_ids}
 
     def run_crashtest_item(source: str) -> dict[str, dict[str, Any]]:
-        outcome = run_crashtest(runners["crashtest"], corpus_root / source)
-        return {item_id: outcome for item_id in sources_by_runner["crashtest"][source]}
+        outcome = run_crashtest(runners["crashtest"], corpus_root / source, timeout_ms=timeout_ms)
+        return {item_id: dict(outcome) for item_id in sources_by_runner["crashtest"][source]}
 
-    def run_reftest_group(top_dir: str, sources: list[str], *, group_by_top: bool) -> dict[str, dict[str, Any]]:
-        target_dir = corpus_root / top_dir if group_by_top else corpus_root / sources[0].rsplit("/", 1)[0] if "/" in sources[0] else corpus_root
-        report_path = work_dir / f"reftest-{hashlib.sha256((top_dir + '|' + ','.join(sorted(sources))).encode()).hexdigest()[:16]}.json"
+    def run_reftest_single(source: str) -> dict[str, dict[str, Any]]:
+        source_path = corpus_root / source
+        parent_dir = source_path.parent
+        basename = source_path.name
+        digest = hashlib.sha256(source.encode()).hexdigest()[:16]
+        report_path = work_dir / f"reftest-{digest}.json"
+        stage_dir = work_dir / f"reftest-stage-{digest}"
+        item_ids = sources_by_runner["reftest"][source]
+        target_dir = _stage_reftest_dir(source_path, parent_dir, stage_dir)
         command = [
             str(runners["reftest"]),
             "--tests",
@@ -817,101 +999,153 @@ def execute_planned(
             str(corpus_root),
             "--artifact-paths",
             "none",
+            "--filter",
+            basename,
             "--out",
             str(report_path),
         ]
-        if not group_by_top:
-            basename = sources[0].rsplit("/", 1)[-1]
-            command.extend(["--filter", basename])
         try:
-            completed = subprocess.run(command, cwd=str(repo_root), capture_output=True, text=True, check=False)
+            completed = _run_process(command, cwd=repo_root, timeout_ms=timeout_ms)
+        except subprocess.TimeoutExpired:
+            outcome = _timeout_outcome("reftest", timeout_ms)
+            return {item_id: dict(outcome) for item_id in item_ids}
         except OSError as error:
-            error_row = {"status": "error", "reason": f"runner-spawn-failed:{type(error).__name__}", "detail": {"runner": "reftest"}}
-            return {
-                item_id: dict(error_row)
-                for source in sources
-                for item_id in sources_by_runner["reftest"][source]
+            error_row = {
+                "status": "error",
+                "reason": f"runner-spawn-failed:{type(error).__name__}",
+                "detail": {"runner": "reftest"},
             }
+            return {item_id: dict(error_row) for item_id in item_ids}
+        finally:
+            if target_dir == stage_dir and stage_dir.exists():
+                shutil.rmtree(stage_dir, ignore_errors=True)
         if completed.returncode != 0:
-            error_row = {"status": "error", "reason": f"runner-exit:{completed.returncode}", "detail": {"runner": "reftest"}}
-            return {
-                item_id: dict(error_row)
-                for source in sources
-                for item_id in sources_by_runner["reftest"][source]
-            }
+            outcome = _exit_failure_outcome("reftest", completed.returncode)
+            return {item_id: dict(outcome) for item_id in item_ids}
         try:
             document = json.loads(report_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as error:
             error_row = {"status": "error", "reason": f"runner-report-unreadable:{type(error).__name__}", "detail": {}}
-            return {
-                item_id: dict(error_row)
-                for source in sources
-                for item_id in sources_by_runner["reftest"][source]
-            }
+            return {item_id: dict(error_row) for item_id in item_ids}
         rows = document.get("tests", [])
         by_name = {str(row.get("name")): row for row in rows if isinstance(row, dict)}
-        outcome: dict[str, dict[str, Any]] = {}
-        for source in sources:
-            if group_by_top:
-                label = source[len(top_dir) + 1 :] if source.startswith(top_dir + "/") else source
-            else:
-                label = source.rsplit("/", 1)[-1]
-            row = by_name.get(label)
-            if row is None:
-                mapped = {"status": "error", "reason": "runner-missing-test-row", "detail": {"label": label}}
-            else:
-                runner_status = str(row.get("status", ""))
-                if runner_status == "pass":
-                    mapped = {"status": "pass", "reason": None, "detail": {"runner_status": "pass", "differing_pixels": row.get("differing_pixels"), "max_channel_delta": row.get("max_channel_delta")}}
-                elif runner_status == "fail":
-                    mapped = {"status": "fail", "reason": "pixel-mismatch", "detail": {"runner_status": "fail", "differing_pixels": row.get("differing_pixels"), "max_channel_delta": row.get("max_channel_delta")}}
-                elif runner_status == "skip":
-                    mapped = {"status": "fail", "reason": f"runner-skip:{str(row.get('reason', 'unsupported'))[:100]}", "detail": {"runner_status": "skip"}}
-                else:
-                    mapped = {"status": "error", "reason": f"runner-status:{runner_status}", "detail": {"runner_status": runner_status}}
-            for item_id in sources_by_runner["reftest"][source]:
-                outcome[item_id] = dict(mapped)
-        return outcome
-
-    # Build work units.
-    work_units: list[tuple[str, Any]] = []
-    for runner in ("dom", "idlharness", "wasm"):
-        for source in sorted(sources_by_runner.get(runner, {})):
-            work_units.append(("dom-like", (runner, source)))
-    reftest_sources = sorted(sources_by_runner.get("reftest", {}))
-    if reftest_sources:
-        if selection_mode:
-            for source in reftest_sources:
-                work_units.append(("reftest-select", source))
+        row = by_name.get(basename)
+        if row is None:
+            mapped = {"status": "error", "reason": "runner-missing-test-row", "detail": {"label": basename}}
         else:
-            by_top: dict[str, list[str]] = defaultdict(list)
-            for source in reftest_sources:
-                by_top[source.split("/", 1)[0]].append(source)
-            for top_dir in sorted(by_top):
-                work_units.append(("reftest-top", (top_dir, sorted(by_top[top_dir]))))
-    for source in sorted(sources_by_runner.get("crashtest", {})):
-        work_units.append(("crashtest", source))
+            runner_status = str(row.get("status", ""))
+            if runner_status == "pass":
+                mapped = {
+                    "status": "pass",
+                    "reason": None,
+                    "detail": {
+                        "runner_status": "pass",
+                        "differing_pixels": row.get("differing_pixels"),
+                        "max_channel_delta": row.get("max_channel_delta"),
+                    },
+                }
+            elif runner_status == "fail":
+                mapped = {
+                    "status": "fail",
+                    "reason": "pixel-mismatch",
+                    "detail": {
+                        "runner_status": "fail",
+                        "differing_pixels": row.get("differing_pixels"),
+                        "max_channel_delta": row.get("max_channel_delta"),
+                    },
+                }
+            elif runner_status == "skip":
+                mapped = {
+                    "status": "fail",
+                    "reason": f"runner-skip:{str(row.get('reason', 'unsupported'))[:100]}",
+                    "detail": {"runner_status": "skip"},
+                }
+            else:
+                mapped = {
+                    "status": "error",
+                    "reason": f"runner-status:{runner_status}",
+                    "detail": {"runner_status": runner_status},
+                }
+        return {item_id: dict(mapped) for item_id in item_ids}
 
-    def run_unit(unit: tuple[str, Any]) -> dict[str, dict[str, Any]]:
-        kind, payload = unit
-        if kind == "dom-like":
-            runner, source = payload
-            return run_dom_like(runner, source)
-        if kind == "reftest-select":
-            source = str(payload)
-            return run_reftest_group(source.rsplit("/", 1)[0] if "/" in source else ".", [source], group_by_top=False)
-        if kind == "reftest-top":
-            top_dir, sources = payload
-            return run_reftest_group(top_dir, list(sources), group_by_top=True)
-        return run_crashtest_item(str(payload))
+    work_units: list[tuple[str, str]] = []
+    for runner in ("dom", "idlharness", "wasm", "reftest", "crashtest"):
+        for source in sorted(sources_by_runner.get(runner, {})):
+            work_units.append((runner, source))
 
-    if jobs <= 1:
-        for unit in work_units:
-            results.update(run_unit(unit))
-    else:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
-            for partial in pool.map(run_unit, work_units):
-                results.update(partial)
+    assigned_units: list[tuple[str, str]] = []
+    for idx, (runner, source) in enumerate(work_units):
+        owner = idx % shard_count
+        if shard_count > 1 and owner != shard_index:
+            skipped = {
+                "status": "unmeasured",
+                "reason": "other-shard",
+                "detail": {"shard_owner": owner, "shard_count": shard_count},
+            }
+            for item_id in sources_by_runner[runner][source]:
+                results[item_id] = dict(skipped)
+            continue
+        assigned_units.append((runner, source))
+
+    checkpoint_path = work_dir / "checkpoint.jsonl"
+    cached_units = (
+        _load_checkpoint(
+            checkpoint_path,
+            items_digest=items_digest,
+            timeout_ms=timeout_ms,
+            runner_hashes=effective_hashes,
+        )
+        if resume
+        else {}
+    )
+    pending_units: list[tuple[str, str]] = []
+    for runner, source in assigned_units:
+        unit_key = f"{runner}:{source}"
+        if unit_key in cached_units:
+            for item_id in sources_by_runner[runner][source]:
+                if item_id in cached_units[unit_key]:
+                    results[item_id] = dict(cached_units[unit_key][item_id])
+            if all(item_id in results for item_id in sources_by_runner[runner][source]):
+                continue
+        pending_units.append((runner, source))
+
+    lock = threading.Lock()
+    checkpoint_stream = checkpoint_path.open("a", encoding="utf-8") if resume else None
+
+    def run_unit(unit: tuple[str, str]) -> dict[str, dict[str, Any]]:
+        runner, source = unit
+        if runner in ("dom", "idlharness", "wasm"):
+            partial = run_dom_like(runner, source)
+        elif runner == "reftest":
+            partial = run_reftest_single(source)
+        else:
+            partial = run_crashtest_item(source)
+        if checkpoint_stream is not None:
+            record = {
+                "key": f"{runner}:{source}",
+                "runner": runner,
+                "items_digest": items_digest,
+                "runner_sha256": effective_hashes.get(runner),
+                "timeout_ms": timeout_ms,
+                "results": partial,
+            }
+            line = json.dumps(record, sort_keys=True) + "\n"
+            with lock:
+                checkpoint_stream.write(line)
+                checkpoint_stream.flush()
+        return partial
+
+    try:
+        if jobs <= 1:
+            for unit in pending_units:
+                results.update(run_unit(unit))
+        else:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+                for partial in pool.map(run_unit, pending_units):
+                    results.update(partial)
+    finally:
+        if checkpoint_stream is not None:
+            checkpoint_stream.close()
     return results
 
 
@@ -1106,6 +1340,224 @@ def compare_against_reference(
     }
 
 
+def _aggregate_run(
+    rows: list[dict[str, Any]],
+    *,
+    by_directory_inventory: dict[str, dict[str, int]],
+    excluded_dirs: set[str],
+    excluded_items: int,
+    binaries: dict[str, Any],
+    include_item_fn: Any,
+) -> dict[str, Any]:
+    all_counts: Counter[str] = Counter()
+    included_counts: Counter[str] = Counter()
+    by_directory: dict[str, dict[str, Any]] = {}
+    by_type: dict[str, Counter[str]] = defaultdict(Counter)
+    unmeasured_reasons: Counter[str] = Counter()
+    unmeasured_by_dependency: Counter[str] = Counter()
+    item_rows_for_digest: list[str] = []
+    item_results: list[dict[str, Any]] = []
+    directory_totals: dict[str, dict[str, Any]] = {}
+    for directory in sorted(by_directory_inventory):
+        directory_totals[directory] = {
+            "excluded": directory in excluded_dirs,
+            "total": sum(by_directory_inventory.get(directory, {}).values()),
+            "types": dict(sorted(by_directory_inventory.get(directory, {}).items())),
+            "statuses": Counter(),
+            "unmeasured_reasons": Counter(),
+        }
+    executed_runner_counts: Counter[str] = Counter()
+    for row in rows:
+        status = str(row["status"])
+        reason = row.get("reason")
+        all_counts[status] += 1
+        if status != "excluded":
+            included_counts[status] += 1
+        by_type[row["type"]][status] += 1
+        directory = row["directory"]
+        directory_totals.setdefault(
+            directory,
+            {
+                "excluded": False,
+                "total": 0,
+                "types": {},
+                "statuses": Counter(),
+                "unmeasured_reasons": Counter(),
+            },
+        )
+        directory_totals[directory]["statuses"][status] += 1
+        if status == "unmeasured" and reason:
+            unmeasured_reasons[str(reason)] += 1
+            directory_totals[directory]["unmeasured_reasons"][str(reason)] += 1
+            if str(reason).startswith("missing-dependency:"):
+                dependency_id = str(reason).split("missing-dependency:", 1)[1]
+                unmeasured_by_dependency[dependency_id] += 1
+        if status != "unmeasured" and row.get("runner"):
+            executed_runner_counts[str(row["runner"])] += 1
+        item_rows_for_digest.append(f"{row['id']}\t{status}\t{reason or ''}")
+        if include_item_fn(row):
+            item_results.append(
+                {
+                    "id": row["id"],
+                    "type": row["type"],
+                    "url": row["url"],
+                    "source": row["source"],
+                    "directory": directory,
+                    "status": status,
+                    "reason": reason,
+                    "runner": row.get("runner"),
+                    "detail": row.get("detail", {}),
+                }
+            )
+    for directory, record in directory_totals.items():
+        record["statuses"] = dict(sorted(record["statuses"].items()))
+        record["unmeasured_reasons"] = dict(sorted(record["unmeasured_reasons"].items()))
+        by_directory[directory] = record
+
+    results_digest = hashlib.sha256("\n".join(sorted(item_rows_for_digest)).encode("utf-8")).hexdigest()
+    included_total = (
+        included_counts["pass"]
+        + included_counts["fail"]
+        + included_counts["error"]
+        + included_counts["unmeasured"]
+    )
+    whole_total = sum(all_counts.values())
+    run_block: dict[str, Any] = {
+        "runner_binaries": binaries,
+        "execution_mode": "in-process-aux-runners+headless-crashtest-adapter",
+        "status_counts": {
+            "whole_corpus": dict(sorted(all_counts.items())),
+            "included": dict(sorted(included_counts.items())),
+        },
+        "denominator": {
+            "whole_corpus_items": whole_total,
+            "excluded_items": excluded_items,
+            "included_items": included_total,
+        },
+        "pass_rate": {
+            "passed": included_counts["pass"],
+            "denominator": included_total,
+            "permille": (included_counts["pass"] * 1000 // included_total) if included_total else 0,
+        },
+        "by_type": {key: dict(sorted(counts.items())) for key, counts in sorted(by_type.items())},
+        "by_directory": by_directory,
+        "unmeasured_reasons": dict(sorted(unmeasured_reasons.items())),
+        "unmeasured_by_dependency": dict(sorted(unmeasured_by_dependency.items())),
+        "executed_runner_counts": dict(sorted(executed_runner_counts.items())),
+        "results_digest": results_digest,
+        "results_included": bool(item_results),
+    }
+    if item_results:
+        run_block["results"] = sorted(item_results, key=lambda row: row["id"])
+    return run_block
+
+
+def merge_shard_receipts(shard_paths: list[Path], *, out_path: Path) -> dict[str, Any]:
+    """Merge complete disjoint shard receipts into one full-corpus receipt."""
+    if not shard_paths:
+        raise HarnessError("--merge-shards requires at least one shard file")
+    docs = [_load_json_maybe_gzip(path) for path in shard_paths]
+    first = docs[0]
+    if not isinstance(first, dict) or first.get("schema") != SCHEMA:
+        raise HarnessError(f"shard {shard_paths[0]} is not {SCHEMA}")
+    first_selection = first.get("selection")
+    if not isinstance(first_selection, dict) or first_selection.get("mode") != "shard":
+        raise HarnessError(f"shard {shard_paths[0]} has selection.mode != 'shard'")
+    shard_count = int(first_selection.get("shard_count", 0))
+    if shard_count < 1:
+        raise HarnessError("invalid shard_count in shard receipt")
+    first_corpus = first.get("corpus")
+    if not isinstance(first_corpus, dict):
+        raise HarnessError("shard receipt missing corpus block")
+    items_digest = first_corpus.get("items_digest")
+    revision = first_corpus.get("revision")
+    exclusions_sha = first_corpus.get("exclusion_manifest_sha256")
+    binaries = first.get("dependencies", {}).get("binaries", {})
+    seen_indices: set[int] = set()
+    merged_by_id: dict[str, dict[str, Any]] = {}
+
+    for path, doc in zip(shard_paths, docs, strict=True):
+        if not isinstance(doc, dict) or doc.get("schema") != SCHEMA:
+            raise HarnessError(f"shard {path} is not {SCHEMA}")
+        sel = doc.get("selection")
+        if not isinstance(sel, dict) or sel.get("mode") != "shard":
+            raise HarnessError(f"shard {path} has selection.mode != 'shard'")
+        if int(sel.get("shard_count", 0)) != shard_count:
+            raise HarnessError(f"shard {path} shard_count mismatch")
+        idx = int(sel.get("shard_index", -1))
+        if idx < 0 or idx >= shard_count or idx in seen_indices:
+            raise HarnessError(f"invalid or duplicate shard_index {idx} in {path}")
+        seen_indices.add(idx)
+        corpus = doc.get("corpus", {})
+        if (
+            corpus.get("items_digest") != items_digest
+            or corpus.get("revision") != revision
+            or corpus.get("exclusion_manifest_sha256") != exclusions_sha
+        ):
+            raise HarnessError(f"shard {path} corpus metadata mismatch")
+        if doc.get("dependencies", {}).get("binaries", {}) != binaries:
+            raise HarnessError(f"shard {path} runner binaries mismatch")
+        rows = doc.get("run", {}).get("results")
+        if not isinstance(rows, list):
+            raise HarnessError(f"shard {path} missing run.results (run with --include-results)")
+        for row in rows:
+            item_id = str(row["id"])
+            reason = row.get("reason")
+            is_other = row.get("status") == "unmeasured" and reason == "other-shard"
+            prev = merged_by_id.get(item_id)
+            if prev is None:
+                merged_by_id[item_id] = dict(row)
+                continue
+            prev_other = prev.get("status") == "unmeasured" and prev.get("reason") == "other-shard"
+            if is_other:
+                continue
+            if prev_other:
+                merged_by_id[item_id] = dict(row)
+                continue
+            if prev != row:
+                raise HarnessError(f"conflicting results for item {item_id} across shards")
+
+    expected = set(range(shard_count))
+    if seen_indices != expected:
+        missing = sorted(expected - seen_indices)
+        raise HarnessError(f"missing shard(s): {missing}")
+    merged_rows = sorted(merged_by_id.values(), key=lambda row: row["id"])
+    for row in merged_rows:
+        if row.get("status") == "unmeasured" and row.get("reason") in ("other-shard", "not-selected"):
+            raise HarnessError(f"merged shard receipt still has {row['reason']} item {row['id']}")
+
+    denominator_summary = first_corpus.get("denominator", {})
+    excluded_dirs = set(denominator_summary.get("exclusions", {}).get("excluded_directories", []))
+    by_directory_inv = {
+        directory: dict(record.get("types", {}))
+        for directory, record in first.get("run", {}).get("by_directory", {}).items()
+    }
+    run_block = _aggregate_run(
+        merged_rows,
+        by_directory_inventory=by_directory_inv,
+        excluded_dirs=excluded_dirs,
+        excluded_items=int(first.get("run", {}).get("denominator", {}).get("excluded_items", 0)),
+        binaries=binaries,
+        include_item_fn=lambda _row: True,
+    )
+    receipt: dict[str, Any] = {
+        "schema": SCHEMA,
+        "generator": "tools/conformance/wpt_harness.py",
+        "corpus": first_corpus,
+        "selection": {
+            "mode": "full",
+            "is_full_corpus": True,
+            "selectors": {"source_prefixes": [], "url_prefixes": []},
+            "selected_items": len(merged_rows),
+        },
+        "dependencies": first["dependencies"],
+        "run": run_block,
+    }
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return receipt
+
+
 def run_harness(
     *,
     repo_root: Path,
@@ -1122,7 +1574,15 @@ def run_harness(
     include_results: bool = False,
     results_out: Path | None = None,
     inventory_jobs: int | None = None,
+    timeout_ms: int = CRASHTEST_TIMEOUT_MS,
+    shard_index: int = 0,
+    shard_count: int = 1,
+    resume: bool = False,
 ) -> dict[str, Any]:
+    if timeout_ms < 1:
+        raise HarnessError("--timeout-ms must be >= 1")
+    if shard_count < 1 or not (0 <= shard_index < shard_count):
+        raise HarnessError("--shard-count must be >= 1 and 0 <= --shard-index < --shard-count")
     inventory = wpt_inventory.classify_corpus(corpus_root, classifier=classifier, jobs=inventory_jobs)
     inventory["corpus_revision"] = wpt_inventory._corpus_revision(corpus_root)
     exclusions_data = wpt_inventory.load_exclusions(corpus_root, exclusions_path, inventory)
@@ -1144,6 +1604,8 @@ def run_harness(
         "url_prefixes": sorted(select_url_prefixes or []),
     }
     selection_active = bool(selectors["source_prefixes"] or selectors["url_prefixes"])
+    if shard_count > 1 and selection_active:
+        raise HarnessError("cannot combine --shard-count > 1 with --select-source/--select-url")
 
     # Mark unselected items explicitly; they stay in the whole denominator.
     selected_ids: set[str] = set()
@@ -1151,18 +1613,18 @@ def run_harness(
         if selection_active:
             if _selection_matches(row["source"], row["url"], selectors):
                 selected_ids.add(row["id"])
-                if row["action"] == "run":
-                    pass
-            else:
-                # Preserve the planned reason for unsupported/excluded items?
-                # Unselected items are unmeasured because this run is partial.
-                if row["action"] != "excluded":
-                    row["action"] = "unselected"
-                    row["runner"] = None
-                    row["reason"] = "not-selected"
+            elif row["action"] != "excluded":
+                row["action"] = "unselected"
+                row["runner"] = None
+                row["reason"] = "not-selected"
         else:
             selected_ids.add(row["id"])
 
+    runner_hashes = {
+        key: str(record["sha256"])
+        for key, record in dependencies["binaries"].items()
+        if record.get("available") and record.get("sha256")
+    }
     execution_results = execute_planned(
         [row for row in plan_rows if row["action"] == "run"],
         corpus_root=corpus_root,
@@ -1171,98 +1633,72 @@ def run_harness(
         work_dir=work_dir,
         jobs=jobs,
         selection_mode=selection_active,
+        timeout_ms=timeout_ms,
+        shard_index=shard_index,
+        shard_count=shard_count,
+        resume=resume,
+        items_digest=str(inventory["items_digest"]),
+        runner_hashes=runner_hashes,
     )
 
-    statuses: dict[str, dict[str, Any]] = {}
+    combined_rows: list[dict[str, Any]] = []
     for item, row in zip(items, plan_rows, strict=True):
         if row["action"] == "excluded":
-            statuses[row["id"]] = {"status": "excluded", "reason": row["reason"], "detail": {}}
+            outcome = {"status": "excluded", "reason": row["reason"], "detail": {}}
         elif row["action"] == "unselected":
-            statuses[row["id"]] = {"status": "unmeasured", "reason": "not-selected", "detail": {}}
+            outcome = {"status": "unmeasured", "reason": "not-selected", "detail": {}}
         elif row["action"] == "unrun":
-            statuses[row["id"]] = {"status": "unmeasured", "reason": row["reason"], "detail": {}}
+            outcome = {"status": "unmeasured", "reason": row["reason"], "detail": {}}
         else:
-            result = execution_results.get(row["id"])
-            if result is None:
-                result = {"status": "error", "reason": "runner-result-missing", "detail": {}}
-            statuses[row["id"]] = result
-
-    # Aggregate statuses over whole corpus and included denominator.
-    all_counts: Counter[str] = Counter()
-    included_counts: Counter[str] = Counter()
-    by_directory: dict[str, dict[str, Any]] = {}
-    by_type: dict[str, Counter[str]] = defaultdict(Counter)
-    unmeasured_reasons: Counter[str] = Counter()
-    unmeasured_by_dependency: Counter[str] = Counter()
-    item_rows_for_digest: list[str] = []
-    item_results: list[dict[str, Any]] = []
-    directory_totals: dict[str, dict[str, Any]] = {}
-    for directory in sorted(set(inventory["by_directory"]) | set(directory_totals)):
-        directory_totals[directory] = {
-            "excluded": directory in excluded_dirs,
-            "total": sum(inventory["by_directory"].get(directory, {}).values()),
-            "types": dict(sorted(inventory["by_directory"].get(directory, {}).items())),
-            "statuses": Counter(),
-            "unmeasured_reasons": Counter(),
-        }
-    executed_runner_counts: Counter[str] = Counter()
-    for item, row in zip(items, plan_rows, strict=True):
-        outcome = statuses[row["id"]]
-        status = str(outcome["status"])
-        reason = outcome.get("reason")
-        all_counts[status] += 1
-        if status != "excluded":
-            included_counts[status] += 1
-        by_type[item["type"]][status] += 1
-        directory = row["directory"]
-        directory_totals.setdefault(
-            directory,
+            outcome = execution_results.get(row["id"]) or {
+                "status": "error",
+                "reason": "runner-result-missing",
+                "detail": {},
+            }
+        combined_rows.append(
             {
-                "excluded": False,
-                "total": 0,
-                "types": {},
-                "statuses": Counter(),
-                "unmeasured_reasons": Counter(),
-            },
+                "id": row["id"],
+                "type": item["type"],
+                "url": item["url"],
+                "source": row["source"],
+                "directory": row["directory"],
+                "action": row["action"],
+                "runner": row.get("runner"),
+                "status": outcome["status"],
+                "reason": outcome.get("reason"),
+                "detail": outcome.get("detail", {}),
+            }
         )
-        directory_totals[directory]["statuses"][status] += 1
-        if status == "unmeasured" and reason:
-            unmeasured_reasons[str(reason)] += 1
-            directory_totals[directory]["unmeasured_reasons"][str(reason)] += 1
-            if str(reason).startswith("missing-dependency:"):
-                dependency_id = str(reason).split("missing-dependency:", 1)[1]
-                unmeasured_by_dependency[dependency_id] += 1
-        if status != "unmeasured":
-            if row.get("runner"):
-                executed_runner_counts[str(row["runner"])] += 1
-        item_rows_for_digest.append(f"{row['id']}\t{status}\t{reason or ''}")
-        include_item = (
-            include_results
-            or results_out is not None
-            or (selection_active and row["action"] != "unselected")
-        )
-        if include_item:
-            item_results.append(
-                {
-                    "id": row["id"],
-                    "type": item["type"],
-                    "url": item["url"],
-                    "source": row["source"],
-                    "directory": directory,
-                    "status": status,
-                    "reason": reason,
-                    "runner": row.get("runner"),
-                    "detail": outcome.get("detail", {}),
-                }
-            )
-    for directory, record in directory_totals.items():
-        record["statuses"] = dict(sorted(record["statuses"].items()))
-        record["unmeasured_reasons"] = dict(sorted(record["unmeasured_reasons"].items()))
-        by_directory[directory] = record
 
-    results_digest = hashlib.sha256("\n".join(sorted(item_rows_for_digest)).encode("utf-8")).hexdigest()
-    included_total = included_counts["pass"] + included_counts["fail"] + included_counts["error"] + included_counts["unmeasured"]
-    whole_total = sum(all_counts.values())
+    keep_results = include_results or results_out is not None or shard_count > 1
+    run_block = _aggregate_run(
+        combined_rows,
+        by_directory_inventory=inventory["by_directory"],
+        excluded_dirs=excluded_dirs,
+        excluded_items=exclusions_data["excluded_items"],
+        binaries=dependencies["binaries"],
+        include_item_fn=lambda row: keep_results or (selection_active and row["action"] != "unselected"),
+    )
+    if shard_count > 1:
+        selection_block: dict[str, Any] = {
+            "mode": "shard",
+            "is_full_corpus": False,
+            "selectors": selectors,
+            "selected_items": sum(
+                1
+                for row in combined_rows
+                if not (row["status"] == "unmeasured" and row["reason"] == "other-shard")
+            ),
+            "shard_index": shard_index,
+            "shard_count": shard_count,
+        }
+    else:
+        selection_block = {
+            "mode": "filtered" if selection_active else "full",
+            "is_full_corpus": not selection_active,
+            "selectors": selectors,
+            "selected_items": len(selected_ids),
+        }
 
     receipt: dict[str, Any] = {
         "schema": SCHEMA,
@@ -1275,54 +1711,121 @@ def run_harness(
             "exclusion_manifest_sha256": exclusions_data["exclusion_manifest"]["sha256"],
             "denominator": denominator_summary,
         },
-        "selection": {
-            "mode": "filtered" if selection_active else "full",
-            "is_full_corpus": not selection_active,
-            "selectors": selectors,
-            "selected_items": len(selected_ids),
-        },
+        "selection": selection_block,
         "dependencies": dependencies,
-        "run": {
-            "runner_binaries": dependencies["binaries"],
-            "execution_mode": "in-process-aux-runners+headless-crashtest-adapter",
-            "status_counts": {
-                "whole_corpus": dict(sorted(all_counts.items())),
-                "included": dict(sorted(included_counts.items())),
-            },
-            "denominator": {
-                "whole_corpus_items": whole_total,
-                "excluded_items": exclusions_data["excluded_items"],
-                "included_items": included_total,
-            },
-            "pass_rate": {
-                "passed": included_counts["pass"],
-                "denominator": included_total,
-                "permille": (included_counts["pass"] * 1000 // included_total) if included_total else 0,
-            },
-            "by_type": {key: dict(sorted(counts.items())) for key, counts in sorted(by_type.items())},
-            "by_directory": by_directory,
-            "unmeasured_reasons": dict(sorted(unmeasured_reasons.items())),
-            "unmeasured_by_dependency": dict(sorted(unmeasured_by_dependency.items())),
-            "executed_runner_counts": dict(sorted(executed_runner_counts.items())),
-            "results_digest": results_digest,
-            "results_included": bool(item_results),
-            "results": sorted(item_results, key=lambda row: row["id"]) if item_results else None,
-        },
+        "run": run_block,
     }
-    if receipt["run"].get("results") is None:
-        receipt["run"].pop("results", None)
 
     if results_out is not None:
         results_out.parent.mkdir(parents=True, exist_ok=True)
-        rows = sorted(item_results, key=lambda row: row["id"])
-        results_out.write_text(json.dumps({"schema": "aux-engine/conformance/wpt-item-results/1", "results": rows}, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        rows_out = run_block.get("results", [])
+        results_out.write_text(
+            json.dumps({"schema": "aux-engine/conformance/wpt-item-results/1", "results": rows_out}, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return receipt
 
 
+def _receipt_counts(receipt: dict[str, Any]) -> dict[str, int]:
+    run_block = receipt["run"]
+    rows = run_block.get("results")
+    if isinstance(rows, list):
+        passed = failed = error = timeout = crash = unrun = manual = 0
+        for row in rows:
+            status = row.get("status")
+            reason = str(row.get("reason") or "")
+            if status == "excluded":
+                continue
+            if status == "pass":
+                passed += 1
+            elif status == "fail":
+                if reason.startswith("timeout-"):
+                    timeout += 1
+                elif reason.startswith("crash-signal:"):
+                    crash += 1
+                else:
+                    failed += 1
+            elif status == "error":
+                error += 1
+            elif status == "unmeasured":
+                if reason == "manual-test":
+                    manual += 1
+                else:
+                    unrun += 1
+        return receipt_v2.make_counts(
+            passed=passed,
+            failed=failed,
+            error=error,
+            timeout=timeout,
+            crash=crash,
+            unrun=unrun,
+            manual=manual,
+        )
+    included = run_block["status_counts"]["included"]
+    manual = int(run_block["unmeasured_reasons"].get("manual-test", 0))
+    unrun = max(0, int(included.get("unmeasured", 0)) - manual)
+    return receipt_v2.make_counts(
+        passed=int(included.get("pass", 0)),
+        failed=int(included.get("fail", 0)),
+        error=int(included.get("error", 0)),
+        unrun=unrun,
+        manual=manual,
+    )
+
+
+def _emit_receipt_sidecar(
+    out_path: Path,
+    receipt: dict[str, Any],
+    *,
+    repo_root: Path,
+    binary_path: Path,
+    argv: list[str],
+    started_at: str,
+    ended_at: str,
+    timeout_ms: int | None,
+    git_state: dict[str, object],
+) -> Path:
+    selection = receipt["selection"]
+    mode = str(selection.get("mode", "full"))
+    selectors = selection.get("selectors", {})
+    expr_parts: list[str] = []
+    if mode == "shard":
+        expr_parts.append(f"shard:{selection.get('shard_index')}/{selection.get('shard_count')}")
+    for prefix in selectors.get("source_prefixes", []):
+        expr_parts.append(f"source:{prefix}")
+    for prefix in selectors.get("url_prefixes", []):
+        expr_parts.append(f"url:{prefix}")
+    return receipt_v2.write_receipt_for_file(
+        out_path,
+        gate="conformance/wpt-full-suite",
+        repo_root=repo_root,
+        binary_path=binary_path,
+        argv=argv,
+        started_at=started_at,
+        ended_at=ended_at,
+        corpus=receipt_v2.make_corpus(
+            "wpt",
+            revision=receipt["corpus"].get("revision"),
+            digest=receipt["corpus"].get("items_digest"),
+        ),
+        selection=receipt_v2.make_selection(
+            "full" if selection.get("is_full_corpus") else "subset",
+            ",".join(expr_parts) or None,
+            int(receipt["run"]["denominator"]["included_items"]),
+        ),
+        counts=_receipt_counts(receipt),
+        process_model="subprocess-per-file",
+        timeout_ms=timeout_ms,
+        git_state=git_state,
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
+    raw_argv = [sys.argv[0], *(sys.argv[1:] if argv is None else argv)]
+    started_at = receipt_v2.now_rfc3339_utc()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo-root", default=str(REPO_ROOT))
     parser.add_argument("--corpus-root", default=".corpora/wpt")
@@ -1334,6 +1837,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--classifier", choices=("auto", "wpt-manifest", "builtin"), default="auto")
     parser.add_argument("--jobs", type=int, default=1)
     parser.add_argument("--inventory-jobs", type=int, default=0)
+    parser.add_argument("--timeout-ms", type=int, default=CRASHTEST_TIMEOUT_MS)
+    parser.add_argument("--shard-index", type=int, default=0)
+    parser.add_argument("--shard-count", type=int, default=1)
+    parser.add_argument("--merge-shards", nargs="+", default=None)
+    parser.add_argument("--resume", action="store_true")
     parser.add_argument("--select-source", action="append", default=[])
     parser.add_argument("--select-url", action="append", default=[])
     parser.add_argument("--include-results", action="store_true")
@@ -1370,6 +1878,35 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if compare_results_path is not None and reference_path is None:
             raise HarnessError("--compare-results requires --reference")
+        if args.merge_shards is not None:
+            git_state = receipt_v2.probe_git(repo_root)
+            shard_paths = [
+                Path(raw) if Path(raw).is_absolute() else (Path.cwd() / raw).resolve()
+                for raw in args.merge_shards
+            ]
+            receipt = merge_shard_receipts(shard_paths, out_path=out_path)
+            _emit_receipt_sidecar(
+                out_path,
+                receipt,
+                repo_root=repo_root,
+                binary_path=Path(__file__).resolve(),
+                argv=raw_argv,
+                started_at=started_at,
+                ended_at=receipt_v2.now_rfc3339_utc(),
+                timeout_ms=None,
+                git_state=git_state,
+            )
+            included = receipt["run"]["status_counts"]["included"]
+            print(
+                "wpt-harness merge: "
+                f"denominator {receipt['run']['denominator']['included_items']} included items "
+                f"(whole corpus {receipt['run']['denominator']['whole_corpus_items']}), "
+                f"pass={included.get('pass', 0)} fail={included.get('fail', 0)} "
+                f"error={included.get('error', 0)} unmeasured={included.get('unmeasured', 0)} "
+                f"-> {out_path}",
+                file=sys.stderr,
+            )
+            return 0
         if args.probe_only:
             deps, _ = probe_dependencies(repo_root, corpus_root, runner_dir, headless)
             out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1407,6 +1944,7 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 1 if comparison["regressions"] > 0 else 0
+        git_state = receipt_v2.probe_git(repo_root)
         receipt = run_harness(
             repo_root=repo_root,
             corpus_root=corpus_root,
@@ -1422,6 +1960,10 @@ def main(argv: list[str] | None = None) -> int:
             include_results=args.include_results or reference_path is not None,
             results_out=Path(args.results_out) if args.results_out else None,
             inventory_jobs=args.inventory_jobs or None,
+            timeout_ms=args.timeout_ms,
+            shard_index=args.shard_index,
+            shard_count=args.shard_count,
+            resume=args.resume,
         )
         if reference_path is not None:
             comparison = compare_against_reference(
@@ -1432,7 +1974,32 @@ def main(argv: list[str] | None = None) -> int:
             )
             receipt["reference_comparison"] = comparison
             out_path.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    except (wpt_inventory.InventoryError, HarnessError, OSError, ValueError) as error:
+        receipt_bin = next(
+            (
+                candidate
+                for candidate in (
+                    runner_dir / "wpt_dom_runner",
+                    runner_dir / "wpt_reftest_runner",
+                    headless if headless is not None else runner_dir / "ae-shell-headless",
+                    runner_dir / "wpt_idlharness_runner",
+                    runner_dir / "wpt_wasm_runner",
+                )
+                if candidate.is_file() and os.access(candidate, os.X_OK)
+            ),
+            Path(__file__).resolve(),
+        )
+        _emit_receipt_sidecar(
+            out_path,
+            receipt,
+            repo_root=repo_root,
+            binary_path=receipt_bin,
+            argv=raw_argv,
+            started_at=started_at,
+            ended_at=receipt_v2.now_rfc3339_utc(),
+            timeout_ms=args.timeout_ms,
+            git_state=git_state,
+        )
+    except (wpt_inventory.InventoryError, HarnessError, receipt_v2.ReceiptError, OSError, ValueError) as error:
         print(f"wpt-harness: {error}", file=sys.stderr)
         return 2
     included = receipt["run"]["status_counts"]["included"]

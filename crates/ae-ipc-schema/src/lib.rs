@@ -69,6 +69,12 @@ pub const MAX_STRING_BYTES: usize = 4096;
 /// Maximum document markup carried by one `LoadDocument` message (256 KiB).
 pub const MAX_HTML_BYTES: usize = 256 * 1024;
 
+/// Maximum document markup carried over read-only shared memory (`LoadDocumentShm`, 32 MiB).
+pub const MAX_HTML_SHM_BYTES: usize = 32 * 1024 * 1024;
+
+/// Maximum brokered font bundle carried over read-only shared memory (`AttachFonts`, 64 MiB).
+pub const MAX_FONT_SHM_BYTES: usize = 64 * 1024 * 1024;
+
 /// Maximum source or result text carried by an eval or text message (64 KiB).
 pub const MAX_EXPR_BYTES: usize = 64 * 1024;
 
@@ -883,6 +889,32 @@ pub enum KernelToRenderer {
         /// Operation to perform.
         op: DomOp,
     },
+    /// Delivers a host-brokered `AEFB` font bundle over a read-only SHM fd (`R03`).
+    AttachFonts {
+        /// Exact byte length stored in the accompanying read-only SHM slot.
+        bytes: u32,
+    },
+    /// Loads a document whose UTF-8 HTML sits in an accompanying read-only SHM fd (`R03`).
+    LoadDocumentShm {
+        /// Target view.
+        view: ViewId,
+        /// Navigation generation.
+        nav: NavId,
+        /// Task identifier for cancellation.
+        task: TaskId,
+        /// Request identifier echoed by replies.
+        request: u64,
+        /// Document URL.
+        url: String,
+        /// Exact UTF-8 byte length stored in the accompanying read-only SHM slot.
+        html_bytes: u32,
+        /// Initial horizontal scroll offset.
+        scroll_x: i32,
+        /// Initial vertical scroll offset.
+        scroll_y: i32,
+        /// First frame sequence number.
+        first_frame: u64,
+    },
 }
 
 /// Messages sent from a sandboxed renderer to the browser kernel.
@@ -1554,6 +1586,18 @@ mod tests {
                 request: 7,
                 op: DomOp::TakeNavigation,
             },
+            KernelToRenderer::AttachFonts { bytes: 4096 },
+            KernelToRenderer::LoadDocumentShm {
+                view: view()?,
+                nav: NavId::new(3),
+                task: task()?,
+                request: 8,
+                url: "https://example.org/large".to_owned(),
+                html_bytes: 512 * 1024,
+                scroll_x: 0,
+                scroll_y: 120,
+                first_frame: 2,
+            },
         ];
 
         for msg in samples {
@@ -1979,6 +2023,26 @@ mod tests {
                 request: 1,
                 url: "https://a.test/".to_owned(),
                 html: too_big,
+                scroll_x: 0,
+                scroll_y: 0,
+                first_frame: 1,
+            }),
+            Err(WireError::BlobTooLong)
+        );
+        assert_eq!(
+            encode_kernel_message(&KernelToRenderer::AttachFonts {
+                bytes: u32::try_from(MAX_FONT_SHM_BYTES + 1).unwrap_or(u32::MAX),
+            }),
+            Err(WireError::BlobTooLong)
+        );
+        assert_eq!(
+            encode_kernel_message(&KernelToRenderer::LoadDocumentShm {
+                view: ViewId::new(1).unwrap_or(ViewId(1)),
+                nav: NavId::new(1),
+                task: TaskId::new(1).unwrap_or(TaskId(1)),
+                request: 1,
+                url: "https://a.test/".to_owned(),
+                html_bytes: u32::try_from(MAX_HTML_SHM_BYTES + 1).unwrap_or(u32::MAX),
                 scroll_x: 0,
                 scroll_y: 0,
                 first_frame: 1,

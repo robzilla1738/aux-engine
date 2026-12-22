@@ -663,12 +663,7 @@ impl LiveRenderCache {
     /// glyph mask atlas.
     #[must_use]
     pub fn approx_bytes(&self) -> usize {
-        let image_bytes: usize = self
-            .caches
-            .decoded_images
-            .values()
-            .map(|img| img.pixels.len())
-            .sum();
+        let image_bytes = self.caches.decoded_images.byte_len();
         let glyph_bytes = self
             .glyph_text
             .as_ref()
@@ -978,7 +973,7 @@ pub fn render_url(url: &str, options: &RenderOptions) -> Result<RenderedPage, Re
 }
 #[derive(Default)]
 pub(crate) struct PageRenderCaches {
-    pub(crate) decoded_images: HashMap<String, Arc<ae_raster::scene::Image>>,
+    pub(crate) decoded_images: crate::load::images::ImageLruCache,
     pub(crate) font_set: Option<CachedFontSet>,
     pub(crate) cssom_overrides: HashMap<NodeSlot, String>,
     pub(crate) adopted_sheets: AdoptedSheetMap,
@@ -1627,7 +1622,7 @@ mod tests {
     fn picture_source_selects_supported_mime_media_and_srcset_candidate() -> Result<(), String> {
         let html = r#"<!doctype html><html><body>
           <picture>
-            <source media="(min-width: 800px)" type="image/avif" srcset="desktop.avif">
+            <source media="(min-width: 800px)" type="image/x-unsupported" srcset="desktop.unknown">
             <source media="(min-width: 800px)" type="image/webp" srcset="https://cdn.example/w_600,f_auto/d-sm.webp 600w, https://cdn.example/w_1600,f_auto/d-lg.webp 1600w" sizes="100vw">
             <source media="(min-width: 800px)" type="image/png" srcset="desktop.png">
             <img src="mobile-fallback.png" alt="hero">
@@ -1652,7 +1647,23 @@ mod tests {
         assert_eq!(
             desktop_refs,
             vec!["https://cdn.example/w_1600,f_auto/d-lg.webp".to_owned()],
-            "skips unsupported image/avif, matches (min-width: 800px), preserves comma in URL, selects 1600w for 1440px viewport"
+            "skips unsupported image/x-unsupported, matches (min-width: 800px), preserves comma in URL, selects 1600w for 1440px viewport"
+        );
+        let modern_html = r#"<!doctype html><html><body>
+          <picture>
+            <source type="image/jxl" srcset="hero.jxl">
+            <source type="image/avif" srcset="hero.avif">
+            <img src="fallback.png" alt="hero">
+          </picture>
+        </body></html>"#;
+        let mut modern_doc = ae_dom::Document::new().map_err(|e| e.to_string())?;
+        modern_doc
+            .set_document_html(modern_html)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(
+            crate::load::img_references(&modern_doc, &desktop).map_err(|e| e.to_string())?,
+            vec!["hero.jxl".to_owned()],
+            "accepts decoded image/jxl source"
         );
         let mobile_refs = crate::load::img_references(&doc, &mobile).map_err(|e| e.to_string())?;
         assert_eq!(

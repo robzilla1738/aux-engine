@@ -52,18 +52,11 @@ use crate::security::HstsStore;
 use crate::tls::{self, ALPN_H2, ALPN_HTTP11};
 use crate::ua::UserAgent;
 
-/// `Accept` value for document-like retrievals, matching a Chromium top-level
-/// navigation.
-///
-/// A bare `*/*` loses content negotiation: on 2026-12-14 `https://crates.io/`
-/// answered it with `404` and a zero-byte body, while this browser-shaped range
-/// list returned the `5714`-byte HTML document. Advertising the navigation
-/// range list keeps HTML preferred while still accepting images and arbitrary
-/// types.
+/// Default `Accept` header for document-like retrievals, sourced directly from
+/// `ae-codec` so Aux advertises only image formats it can actually decode.
 ///
 /// Spec: RFC 9110 §12.5.1 (`Accept`).
-const DOCUMENT_ACCEPT: &str =
-    "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8";
+use ae_codec::DOCUMENT_ACCEPT;
 
 /// `Accept-Language` value sent with document-like requests. It is the
 /// Chromium default and the only language preference this client currently

@@ -1,0 +1,1 @@
+default-src 'self'; script-src 'nonce-abc' https://cdn.example; img-src data:

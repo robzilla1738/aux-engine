@@ -1,0 +1,5 @@
+event: msg
+id: 1
+retry: 1000
+data: hello
+

@@ -12,24 +12,131 @@ publish = false
 cargo-fuzz = true
 
 [dependencies]
+ae-agent = { path = "../crates/ae-agent" }
+ae-codec = { path = "../crates/ae-codec" }
 ae-css = { path = "../crates/ae-css" }
+ae-encoding = { path = "../crates/ae-encoding" }
+ae-extensions = { path = "../crates/ae-extensions" }
+ae-gc = { path = "../crates/ae-gc" }
 ae-html = { path = "../crates/ae-html" }
 ae-ipc-schema = { path = "../crates/ae-ipc-schema" }
 ae-jit = { path = "../crates/ae-jit" }
-ae-js-vm = { path = "../crates/ae-js-vm" }
+ae-js-bytecode = { path = "../crates/ae-js-bytecode" }
 ae-js-syntax = { path = "../crates/ae-js-syntax" }
+ae-js-vm = { path = "../crates/ae-js-vm" }
+ae-layout = { path = "../crates/ae-layout" }
+ae-net = { path = "../crates/ae-net" }
+ae-pdf = { path = "../crates/ae-pdf" }
+ae-regex = { path = "../crates/ae-regex" }
+ae-runtime = { path = "../crates/ae-runtime" }
+ae-shader = { path = "../crates/ae-shader" }
+ae-specgen = { path = "../crates/ae-specgen" }
+ae-storage = { path = "../crates/ae-storage" }
+ae-storage-kv = { path = "../crates/ae-storage-kv" }
+ae-style = { path = "../crates/ae-style" }
 ae-testing = { path = "../crates/ae-testing" }
+ae-text = { path = "../crates/ae-text" }
 ae-url = { path = "../crates/ae-url" }
 ae-wasm = { path = "../crates/ae-wasm" }
+ae-xml = { path = "../crates/ae-xml" }
+ae-xslt = { path = "../crates/ae-xslt" }
 libfuzzer-sys = "=0.4.10"
+
+[[bin]]
+name = "agent_replay_decode"
+path = "fuzz_targets/agent_replay_decode.rs"
+
+[[bin]]
+name = "compression_decode"
+path = "fuzz_targets/compression_decode.rs"
+
+[[bin]]
+name = "cookies_parse"
+path = "fuzz_targets/cookies_parse.rs"
+
+[[bin]]
+name = "csp_security_parse"
+path = "fuzz_targets/csp_security_parse.rs"
 
 [[bin]]
 name = "css_parse"
 path = "fuzz_targets/css_parse.rs"
 
 [[bin]]
+name = "data_url_decode"
+path = "fuzz_targets/data_url_decode.rs"
+
+[[bin]]
+name = "encoding_decode"
+path = "fuzz_targets/encoding_decode.rs"
+
+[[bin]]
+name = "extensions_parse"
+path = "fuzz_targets/extensions_parse.rs"
+
+[[bin]]
+name = "font_opentype_parse"
+path = "fuzz_targets/font_opentype_parse.rs"
+
+[[bin]]
+name = "font_woff_decode"
+path = "fuzz_targets/font_woff_decode.rs"
+
+[[bin]]
+name = "gc_snapshot_decode"
+path = "fuzz_targets/gc_snapshot_decode.rs"
+
+[[bin]]
+name = "h2_decode"
+path = "fuzz_targets/h2_decode.rs"
+
+[[bin]]
+name = "h3_decode"
+path = "fuzz_targets/h3_decode.rs"
+
+[[bin]]
+name = "hpack_decode"
+path = "fuzz_targets/hpack_decode.rs"
+
+[[bin]]
 name = "html_parse"
 path = "fuzz_targets/html_parse.rs"
+
+[[bin]]
+name = "http1_parse"
+path = "fuzz_targets/http1_parse.rs"
+
+[[bin]]
+name = "http_cache_parse"
+path = "fuzz_targets/http_cache_parse.rs"
+
+[[bin]]
+name = "image_bmp_decode"
+path = "fuzz_targets/image_bmp_decode.rs"
+
+[[bin]]
+name = "image_decode"
+path = "fuzz_targets/image_decode.rs"
+
+[[bin]]
+name = "image_gif_decode"
+path = "fuzz_targets/image_gif_decode.rs"
+
+[[bin]]
+name = "image_ico_decode"
+path = "fuzz_targets/image_ico_decode.rs"
+
+[[bin]]
+name = "image_jpeg_decode"
+path = "fuzz_targets/image_jpeg_decode.rs"
+
+[[bin]]
+name = "image_png_decode"
+path = "fuzz_targets/image_png_decode.rs"
+
+[[bin]]
+name = "image_webp_decode"
+path = "fuzz_targets/image_webp_decode.rs"
 
 [[bin]]
 name = "ipc_frame"
@@ -52,8 +159,52 @@ name = "jit_diff"
 path = "targets/jit_diff/main.rs"
 
 [[bin]]
+name = "js_bytecode_decode"
+path = "fuzz_targets/js_bytecode_decode.rs"
+
+[[bin]]
 name = "js_parse"
 path = "fuzz_targets/js_parse.rs"
+
+[[bin]]
+name = "mime_parse"
+path = "fuzz_targets/mime_parse.rs"
+
+[[bin]]
+name = "net_protocols_parse"
+path = "fuzz_targets/net_protocols_parse.rs"
+
+[[bin]]
+name = "pdf_parse"
+path = "fuzz_targets/pdf_parse.rs"
+
+[[bin]]
+name = "qpack_dyn_decode"
+path = "fuzz_targets/qpack_dyn_decode.rs"
+
+[[bin]]
+name = "regex_parse"
+path = "fuzz_targets/regex_parse.rs"
+
+[[bin]]
+name = "shader_parse"
+path = "fuzz_targets/shader_parse.rs"
+
+[[bin]]
+name = "storage_durable_decode"
+path = "fuzz_targets/storage_durable_decode.rs"
+
+[[bin]]
+name = "structured_clone_decode"
+path = "fuzz_targets/structured_clone_decode.rs"
+
+[[bin]]
+name = "style_parse"
+path = "fuzz_targets/style_parse.rs"
+
+[[bin]]
+name = "svg_parse"
+path = "fuzz_targets/svg_parse.rs"
 
 [[bin]]
 name = "url_parse"
@@ -62,3 +213,15 @@ path = "fuzz_targets/url_parse.rs"
 [[bin]]
 name = "wasm_decode"
 path = "fuzz_targets/wasm_decode.rs"
+
+[[bin]]
+name = "webidl_parse"
+path = "fuzz_targets/webidl_parse.rs"
+
+[[bin]]
+name = "xml_parse"
+path = "fuzz_targets/xml_parse.rs"
+
+[[bin]]
+name = "xslt_parse"
+path = "fuzz_targets/xslt_parse.rs"

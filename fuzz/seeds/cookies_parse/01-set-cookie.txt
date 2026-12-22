@@ -1,0 +1,1 @@
+sid=abc123; Domain=example.com; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=60

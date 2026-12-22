@@ -1,0 +1,1 @@
+PROXY proxy.example:8080; DIRECT

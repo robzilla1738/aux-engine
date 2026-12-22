@@ -1,0 +1,296 @@
+name: Aux Rune
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "apps/aux-rune/**"
+      - "crates/ae-embed/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "bindings/**"
+      - ".github/workflows/aux-rune.yml"
+  pull_request:
+    paths:
+      - "apps/aux-rune/**"
+      - "crates/ae-embed/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "bindings/**"
+      - ".github/workflows/aux-rune.yml"
+  schedule:
+    # Weekly Rune pin-roll proposal check (Mondays 05:30 UTC).
+    - cron: "30 5 * * 1"
+  workflow_dispatch:
+    inputs:
+      target_rev:
+        description: "Optional 40-hex anomalyco/rune dev commit to test (defaults to origin/dev HEAD)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  boundary-and-deny:
+    name: Boundary & supply-chain (cargo-deny)
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: apps/aux-rune
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/aux-rune
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+
+      - name: Check Rune/engine dependency boundary
+        run: ./scripts/boundary.sh
+
+      - name: Check licenses, bans, sources, and advisories
+        run: cargo deny check licenses bans sources advisories
+
+  macos:
+    name: macOS arm64
+    if: github.event_name != 'schedule'
+    runs-on: macos-15
+    defaults:
+      run:
+        working-directory: apps/aux-rune
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1
+          components: clippy, rustfmt
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/aux-rune
+
+      - name: Check formatting (app workspace only, not path deps)
+        run: cargo fmt --check
+
+      - name: Clippy (-D warnings)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test
+
+      - name: Build release binary
+        # Live WindowServer evidence runs require an interactive macOS display session.
+        run: cargo build --release
+
+  linux:
+    name: Linux x86-64 (portable Rune tests)
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: apps/aux-rune
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1
+          components: clippy, rustfmt
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/aux-rune
+
+      # src/ and tests/browser_controls.rs bind AppKit/CoreFoundation directly until RUNE-03 adds
+      # the Linux Wayland host. NativeView::under_supported() is documented false on Linux.
+      - name: Clippy portable Rune test targets (-D warnings)
+        run: cargo clippy --test field_model --test chrome_state -- -D warnings
+
+      - name: Run portable Rune test targets
+        run: |
+          cargo test --test field_model
+          cargo test --test chrome_state -- --skip under_placement_exists_on_macos_and_still_cuts_out_overlays
+
+  windows:
+    name: Windows x86-64 (portable Rune tests)
+    if: github.event_name != 'schedule'
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: apps/aux-rune
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1
+          components: clippy, rustfmt
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/aux-rune
+
+      # src/ and tests/browser_controls.rs bind AppKit/CoreFoundation directly until PLAT-01 adds
+      # the Windows host.
+      - name: Clippy portable Rune test targets (-D warnings)
+        run: cargo clippy --test field_model --test chrome_state -- -D warnings
+
+      - name: Run portable Rune test targets
+        run: cargo test --test field_model --test chrome_state
+
+  pin-roll:
+    name: Propose Rune pin roll (read-only artifact; Decision O7)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: macos-15
+    # Per Decision O7, never post issues, comments, or PRs to anomalyco/rune.
+    # This job only tests the candidate commit and uploads a patch + API diff artifact.
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1
+          components: clippy, rustfmt
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/aux-rune
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+
+      - name: Roll pin, diff Rune API/changelog, and verify
+        id: roll
+        env:
+          INPUT_TARGET_REV: ${{ inputs.target_rev }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/rune-pin-roll"
+          mkdir -p "$out"
+
+          revs=$(grep 'anomalyco/rune' apps/aux-rune/Cargo.toml | grep -oE 'rev = "[0-9a-f]{40}"' | sort -u)
+          if [ "$(printf '%s\n' "$revs" | sed '/^$/d' | wc -l | tr -d ' ')" != "1" ]; then
+            echo "Expected exactly one pinned Rune revision in apps/aux-rune/Cargo.toml" >&2
+            exit 1
+          fi
+          old_rev=$(printf '%s\n' "$revs" | sed 's/^rev = "\(.*\)"$/\1/')
+
+          if [ -n "$INPUT_TARGET_REV" ]; then
+            new_rev="$INPUT_TARGET_REV"
+          else
+            new_rev=$(git ls-remote https://github.com/anomalyco/rune.git refs/heads/dev | awk '{print $1}')
+          fi
+          if ! printf '%s\n' "$new_rev" | grep -qE '^[0-9a-f]{40}$'; then
+            echo "Invalid target Rune commit: $new_rev" >&2
+            exit 1
+          fi
+
+          echo "old_rev=$old_rev" >> "$GITHUB_OUTPUT"
+          echo "new_rev=$new_rev" >> "$GITHUB_OUTPUT"
+          echo "Evaluating Rune pin roll: $old_rev -> $new_rev"
+
+          if [ "$old_rev" = "$new_rev" ]; then
+            echo "Already at target Rune commit $old_rev" | tee "$GITHUB_STEP_SUMMARY" "$out/summary.txt"
+            exit 0
+          fi
+
+          repo="$RUNNER_TEMP/rune-repo"
+          git clone --filter=blob:none --no-checkout https://github.com/anomalyco/rune.git "$repo"
+          git -C "$repo" fetch --no-tags origin "$old_rev" "$new_rev"
+          git -C "$repo" log --oneline "${old_rev}..${new_rev}" > "$out/commits.txt"
+          git -C "$repo" diff "${old_rev}..${new_rev}" -- \
+            CHANGELOG.md changelog/unreleased/ rust-toolchain.toml Cargo.toml crates/rune/Cargo.toml \
+            > "$out/changelog-diff.txt"
+          git -C "$repo" diff "${old_rev}..${new_rev}" -- \
+            crates/rune/src/lib.rs \
+            crates/rune/src/native_view \
+            crates/rune/src/native_view.rs \
+            crates/rune-shell/src/native_view/mod.rs \
+            crates/rune-el/src/runtime_pods/native_view.rs \
+            > "$out/api-diff.txt"
+
+          python3 - "$old_rev" "$new_rev" <<'PY'
+          import pathlib, sys
+          old_rev, new_rev = sys.argv[1], sys.argv[2]
+          path = pathlib.Path("apps/aux-rune/Cargo.toml")
+          path.write_text(path.read_text().replace(f'rev = "{old_rev}"', f'rev = "{new_rev}"'))
+          PY
+
+          status=0
+          {
+            echo "Rune pin roll: $old_rev -> $new_rev"
+            echo "Commits: $(wc -l < "$out/commits.txt" | tr -d ' ')"
+            echo
+            (
+              cd apps/aux-rune
+              cargo metadata --format-version 1 > /dev/null
+              ./scripts/boundary.sh
+              cargo deny check licenses bans sources advisories
+              cargo fmt --check
+              cargo clippy --all-targets -- -D warnings
+              cargo test
+              cargo build --release
+            )
+          } > "$out/verify.log" 2>&1 || status=$?
+
+          git diff -- apps/aux-rune/Cargo.toml apps/aux-rune/Cargo.lock > "$out/pin-roll.patch"
+
+          {
+            echo "### Rune Pin Roll ($old_rev → $new_rev)"
+            echo "- Commits: $(wc -l < "$out/commits.txt" | tr -d ' ')"
+            echo "- Verification exit: $status"
+            echo "- Artifacts: \`pin-roll.patch\`, \`commits.txt\`, \`changelog-diff.txt\`, \`api-diff.txt\`, \`verify.log\`"
+          } > "$GITHUB_STEP_SUMMARY"
+
+          if [ "$status" -ne 0 ]; then
+            echo "::error::Rune pin roll failed for commit $new_rev (from $old_rev); see verify.log artifact"
+            tail -n 80 "$out/verify.log" >&2
+            exit "$status"
+          fi
+
+      - name: Upload pin-roll patch and API diff
+        if: always() && steps.roll.outputs.old_rev != steps.roll.outputs.new_rev
+        uses: actions/upload-artifact@v4
+        with:
+          name: rune-pin-roll-${{ steps.roll.outputs.new_rev }}
+          path: ${{ runner.temp }}/rune-pin-roll/
+          retention-days: 30

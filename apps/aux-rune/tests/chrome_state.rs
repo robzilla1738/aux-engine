@@ -7,8 +7,8 @@
 
 #![deny(unsafe_code)]
 
+use rune::native_view::focus::{FocusDir, PlatformFocusEvent};
 use rune::{Cx, El, Env, Key, KeyEvent, Mods, NativeView, Runtime, col, el};
-use rune_el::runtime_pods::native_view::{FocusDir, PlatformFocusEvent};
 
 struct State {
     slot: NativeView,

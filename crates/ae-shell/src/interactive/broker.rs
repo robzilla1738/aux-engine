@@ -39,7 +39,7 @@ pub(crate) fn broker_document(
 ) -> String {
     let mut modules: HashMap<String, String> = HashMap::new();
     let mut runtime: HashMap<String, (String, String)> = HashMap::new();
-    let mut fetcher = Fetcher::new(cache.cloned());
+    let mut fetcher = Fetcher::new(url, base_dir, cache.cloned());
     let mut out = String::with_capacity(html.len());
     // One parallel round for everything the markup names, so several delayed
     // resources cost the slowest rather than their sum.
@@ -64,11 +64,12 @@ pub(crate) fn broker_document(
             stylesheet,
             href.and_then(|href| resolve(url, href, base_dir)),
         ) {
-            (true, Some(source)) => match fetcher.text(&source) {
+            (true, Some(source)) => match fetcher.text(&source, Destination::Data) {
                 Some(text) => {
-                    let wanted: Vec<String> = css_urls(&text)
+                    let wanted: Vec<(String, Destination)> = css_urls(&text)
                         .into_iter()
                         .filter_map(|raw| resolve(&source, raw, base_dir))
+                        .map(|url| (url, Destination::Data))
                         .collect();
                     fetcher.prefetch_available(&wanted);
                     out.push_str(&link_rest[..start]);
@@ -175,7 +176,7 @@ pub(crate) fn broker_document(
 /// Prefetches CSS `url()` assets for every stylesheet link in one bounded
 /// round, so several stylesheets share a single wait instead of paying the
 /// per-stylesheet budget serially.
-fn prefetch_css_assets(html: &str, url: &str, base_dir: Option<&Path>, fetcher: &mut Fetcher) {
+fn prefetch_css_assets(html: &str, url: &str, base_dir: Option<&Path>, fetcher: &mut Fetcher<'_>) {
     let mut wanted = Vec::new();
     let mut rest = html;
     while let Some((start, _open_end, href, close_end)) = find_tag(rest, "link") {
@@ -186,11 +187,11 @@ fn prefetch_css_assets(html: &str, url: &str, base_dir: Option<&Path>, fetcher: 
         });
         if stylesheet
             && let Some(source) = href.and_then(|href| resolve(url, href, base_dir))
-            && let Some(text) = fetcher.text(&source)
+            && let Some(text) = fetcher.text(&source, Destination::Data)
         {
             for raw in css_urls(&text) {
                 if let Some(resolved) = resolve(&source, raw, base_dir) {
-                    wanted.push(resolved);
+                    wanted.push((resolved, Destination::Data));
                 }
             }
         }
@@ -206,7 +207,7 @@ fn inline_scripts(
     html: &str,
     url: &str,
     base_dir: Option<&Path>,
-    fetcher: &mut Fetcher,
+    fetcher: &mut Fetcher<'_>,
     modules: &mut HashMap<String, String>,
     runtime: &mut HashMap<String, (String, String)>,
     scripts: Option<&crate::interactive::ScriptCache>,
@@ -243,7 +244,9 @@ fn inline_scripts(
         }
         if let Some(raw) = src
             && let Some(source) = resolve(url, raw, base_dir)
-            && let Some(text) = cached.clone().or_else(|| fetcher.text(&source))
+            && let Some(text) = cached
+                .clone()
+                .or_else(|| fetcher.text(&source, Destination::Script))
         {
             out.push_str(&rest[..start]);
             if module {
@@ -261,7 +264,7 @@ fn inline_scripts(
                 for raw in runtime_refs(&text) {
                     if let Some(target) = resolve(&source, raw, base_dir)
                         && !runtime.contains_key(&target)
-                        && let Some(body) = fetcher.text(&target)
+                        && let Some(body) = fetcher.text(&target, Destination::Data)
                     {
                         runtime.insert(target, (String::new(), body));
                     }
@@ -276,7 +279,7 @@ fn inline_scripts(
         if asynchronous
             && let Some(raw) = src
             && let Some(source) = resolve(url, raw, base_dir)
-            && let Some(text) = fetcher.text(&source)
+            && let Some(text) = fetcher.text(&source, Destination::Script)
         {
             runtime.insert(source, (JS_MIME.to_owned(), text));
         }
@@ -295,7 +298,7 @@ fn inline_scripts(
         for raw in runtime_refs(body) {
             if let Some(target) = resolve(url, raw, base_dir)
                 && !runtime.contains_key(&target)
-                && let Some(text) = fetcher.text(&target)
+                && let Some(text) = fetcher.text(&target, Destination::Data)
             {
                 runtime.insert(target, (JS_MIME.to_owned(), text));
             }
@@ -312,7 +315,7 @@ fn inline_images(
     html: &mut String,
     url: &str,
     base_dir: Option<&Path>,
-    fetcher: &mut Fetcher,
+    fetcher: &mut Fetcher<'_>,
     runtime: &mut HashMap<String, (String, String)>,
 ) {
     let mut candidates = Vec::new();
@@ -332,16 +335,16 @@ fn inline_images(
     }
     // Images stay out of the commit path: reuse already-cached bodies or
     // local files, and leave late HTTP images to the background loader.
-    let sources: Vec<String> = candidates
+    let sources: Vec<(String, Destination)> = candidates
         .iter()
-        .map(|(_, _, _, source)| source.clone())
+        .map(|(_, _, _, source)| (source.clone(), Destination::Data))
         .collect();
     if !sources.is_empty() {
         fetcher.prefetch_available(&sources);
     }
     for (start, end, tag, source) in candidates.into_iter().rev() {
         let Some(data) = fetcher
-            .cached(&source)
+            .cached(&source, Destination::Data)
             .map(|bytes| data_url(mime_of(&source), &bytes))
         else {
             continue;
@@ -357,7 +360,7 @@ fn collect_module(
     source_url: &str,
     text: &str,
     base_dir: Option<&Path>,
-    fetcher: &mut Fetcher,
+    fetcher: &mut Fetcher<'_>,
     modules: &mut HashMap<String, String>,
     runtime: &mut HashMap<String, (String, String)>,
     depth: usize,
@@ -365,11 +368,10 @@ fn collect_module(
     if depth > 4 || modules.len() >= MAX_MODULES {
         return;
     }
-    let wanted: Vec<String> = specifiers(text)
+    let wanted: Vec<(String, Destination)> = specifiers(text)
         .into_iter()
-        .map(|spec| resolve(source_url, &spec, base_dir))
-        .collect::<Option<Vec<_>>>()
-        .unwrap_or_default();
+        .filter_map(|spec| Some((resolve(source_url, &spec, base_dir)?, Destination::Script)))
+        .collect();
     fetcher.prefetch(&wanted);
     for spec in specifiers(text) {
         if modules.contains_key(&spec) {
@@ -378,7 +380,7 @@ fn collect_module(
         let Some(resolved) = resolve(source_url, &spec, base_dir) else {
             continue;
         };
-        let Some(body) = fetcher.text(&resolved) else {
+        let Some(body) = fetcher.text(&resolved, Destination::Script) else {
             continue;
         };
         let data = data_url(JS_MIME, body.as_bytes());
@@ -401,7 +403,7 @@ fn rewrite_specifiers(
     text: &str,
     source_url: &str,
     base_dir: Option<&Path>,
-    fetcher: &mut Fetcher,
+    fetcher: &mut Fetcher<'_>,
     modules: &mut HashMap<String, String>,
     runtime: &mut HashMap<String, (String, String)>,
     depth: usize,
@@ -412,7 +414,7 @@ fn rewrite_specifiers(
         let Some(resolved) = resolve(source_url, spec, base_dir) else {
             continue;
         };
-        let Some(body) = fetcher.text(&resolved) else {
+        let Some(body) = fetcher.text(&resolved, Destination::Script) else {
             continue;
         };
         let data = if let Some(known) = modules.get(spec) {
@@ -444,7 +446,7 @@ fn rewrite_specifiers(
 fn rewrite_css(
     text: &str,
     source_url: &str,
-    fetcher: &mut Fetcher,
+    fetcher: &mut Fetcher<'_>,
     runtime: &mut HashMap<String, (String, String)>,
     base_dir: Option<&Path>,
 ) -> String {
@@ -536,8 +538,9 @@ fn specifiers(text: &str) -> Vec<String> {
     out
 }
 
-/// URLs the markup itself names, for one parallel prefetch round.
-fn discover(html: &str, url: &str, base_dir: Option<&Path>) -> Vec<String> {
+/// URLs the markup itself names, paired with their request destination, for
+/// one parallel prefetch round.
+fn discover(html: &str, url: &str, base_dir: Option<&Path>) -> Vec<(String, Destination)> {
     let mut out = Vec::new();
     let lowered = html.to_ascii_lowercase();
     let mut cursor = 0;
@@ -563,14 +566,15 @@ fn discover(html: &str, url: &str, base_dir: Option<&Path>) -> Vec<String> {
                     rel.split_ascii_whitespace()
                         .any(|token| token.eq_ignore_ascii_case("stylesheet"))
                 })
-                .then_some("href"),
-            "script" if !asynchronous => Some("src"),
+                .then_some(("href", Destination::Data)),
+            "script" if !asynchronous => Some(("src", Destination::Script)),
             _ => None,
         };
-        if let Some(raw) = wanted_attr.and_then(|name| attr(tag, name))
+        if let Some((attr_name, destination)) = wanted_attr
+            && let Some(raw) = attr(tag, attr_name)
             && let Some(resolved) = resolve(url, raw, base_dir)
         {
-            out.push(resolved);
+            out.push((resolved, destination));
         }
         cursor = end;
     }
@@ -581,7 +585,7 @@ fn discover(html: &str, url: &str, base_dir: Option<&Path>) -> Vec<String> {
         if (spec.contains('/') || ends_with(spec, ".json") || ends_with(spec, ".js"))
             && let Some(resolved) = resolve(url, spec, base_dir)
         {
-            out.push(resolved);
+            out.push((resolved, Destination::Data));
         }
     }
     out.sort();
@@ -743,19 +747,29 @@ fn replace_attr(tag: &str, name: &str, value: &str) -> String {
     format!("{}{value}{}", &tag[..start], &tag[end..])
 }
 
+/// Request destination category controlling response handling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Destination {
+    Script,
+    Data,
+}
+
 /// Absolute URL for `raw`, or `None` when the reference is not host-readable.
 fn resolve(document_url: &str, raw: &str, base_dir: Option<&Path>) -> Option<String> {
     let raw = raw.trim();
     if raw.is_empty() || raw.starts_with("data:") || raw.starts_with('#') || raw.starts_with("//") {
         return None;
     }
-    if let Some(rest) = raw.strip_prefix("file://") {
-        return Some(format!("file://{rest}"));
+    let doc = ae_url::Url::parse(document_url).ok()?;
+    let doc_is_file = doc.protocol() == "file:";
+    if let Ok(abs) = ae_url::Url::parse(raw) {
+        return match abs.protocol().as_str() {
+            "http:" | "https:" => Some(abs.href()),
+            "file:" if doc_is_file => Some(abs.href()),
+            _ => None,
+        };
     }
-    if raw.contains("://") {
-        return Some(raw.to_owned());
-    }
-    if document_url.starts_with("file://") {
+    if doc_is_file {
         let dir = base_dir?;
         let mut path = dir.to_path_buf();
         for part in raw.split('/') {
@@ -778,13 +792,15 @@ fn resolve(document_url: &str, raw: &str, base_dir: Option<&Path>) -> Option<Str
         }
         return Some(format!("file://{}", path.display()));
     }
-    let base = ae_url::Url::parse(document_url).ok()?;
-    Some(base.join(raw).ok()?.href())
+    let joined = doc.join(raw).ok()?;
+    matches!(joined.protocol().as_str(), "http:" | "https:").then(|| joined.href())
 }
 
 /// Parallel prefetch cache over the document's subresources.
-struct Fetcher {
-    bytes: HashMap<String, Option<Vec<u8>>>,
+struct Fetcher<'a> {
+    document_url: &'a str,
+    base_dir: Option<&'a Path>,
+    bytes: HashMap<(String, Destination), Option<Vec<u8>>>,
     cache: Option<ae_shell_headless::net_loader::SharedSubresourceCache>,
 }
 
@@ -793,32 +809,43 @@ fn cache_key(source: &str) -> String {
     ae_url::Url::parse(source).map_or_else(|_| source.to_owned(), |url| url.serialize(true))
 }
 
-impl Fetcher {
-    fn new(cache: Option<ae_shell_headless::net_loader::SharedSubresourceCache>) -> Self {
+impl<'a> Fetcher<'a> {
+    fn new(
+        document_url: &'a str,
+        base_dir: Option<&'a Path>,
+        cache: Option<ae_shell_headless::net_loader::SharedSubresourceCache>,
+    ) -> Self {
         Self {
+            document_url,
+            base_dir,
             bytes: HashMap::new(),
             cache,
         }
     }
 
     /// Resolves `urls` from local memory or the shared progressive cache and
-    /// returns the URLs still missing. Each URL is considered once per call.
-    fn resolve_known(&mut self, urls: &[String]) -> Vec<String> {
+    /// returns the entries still missing. Each `(url, destination)` pair is
+    /// considered once per call.
+    fn resolve_known(&mut self, urls: &[(String, Destination)]) -> Vec<(String, Destination)> {
         let mut missing = Vec::new();
         let mut seen = HashSet::new();
-        for url in urls {
-            if self.bytes.contains_key(url) || !seen.insert(url.clone()) {
+        for (url, destination) in urls {
+            let key = (url.clone(), *destination);
+            if self.bytes.contains_key(&key) || !seen.insert(key.clone()) {
                 continue;
             }
-            if let Some(bytes) = self
-                .cache
-                .as_ref()
-                .and_then(|cache| cache.cached_body(&cache_key(url)))
+            if *destination == Destination::Data
+                && ae_url::Url::parse(url)
+                    .is_ok_and(|parsed| matches!(parsed.protocol().as_str(), "http:" | "https:"))
+                && let Some(bytes) = self
+                    .cache
+                    .as_ref()
+                    .and_then(|cache| cache.cached_body(&cache_key(url)))
             {
-                self.bytes.insert(url.clone(), Some(bytes));
+                self.bytes.insert(key, Some(bytes));
                 continue;
             }
-            missing.push(url.clone());
+            missing.push(key);
         }
         missing
     }
@@ -828,24 +855,31 @@ impl Fetcher {
     /// Each worker's own transport timeout is the only network budget, so
     /// several delayed stylesheets/scripts cost the slowest one rather than
     /// their sum.
-    fn prefetch(&mut self, urls: &[String]) {
+    fn prefetch(&mut self, urls: &[(String, Destination)]) {
         let missing = self.resolve_known(urls);
         if missing.is_empty() {
             return;
         }
+        let document_url = self.document_url;
+        let base_dir = self.base_dir;
         let results = std::thread::scope(|scope| {
-            let handles: Vec<(String, _)> = missing
+            let handles: Vec<((String, Destination), _)> = missing
                 .into_iter()
-                .map(|url| {
+                .map(|(url, destination)| {
                     let target = url.clone();
-                    (url, scope.spawn(move || fetch_bytes_now(&target)))
+                    (
+                        (url, destination),
+                        scope.spawn(move || {
+                            fetch_bytes_now(&target, document_url, base_dir, destination)
+                        }),
+                    )
                 })
                 .collect();
             handles
                 .into_iter()
-                .map(|(url, handle)| {
+                .map(|(key, handle)| {
                     let bytes = handle.join().unwrap_or(None);
-                    (url, bytes)
+                    (key, bytes)
                 })
                 .collect::<Vec<_>>()
         });
@@ -857,35 +891,43 @@ impl Fetcher {
     /// spawn an HTTP round with a fixed quick-fetch deadline. Late HTTP assets
     /// remain with the progressive background loader instead of stalling
     /// first paint on an arbitrary timer.
-    fn prefetch_available(&mut self, urls: &[String]) {
-        for url in self.resolve_known(urls) {
-            if url.starts_with("file://") {
-                self.bytes.insert(url.clone(), fetch_bytes_now(&url));
+    fn prefetch_available(&mut self, urls: &[(String, Destination)]) {
+        for (url, destination) in self.resolve_known(urls) {
+            if ae_url::Url::parse(&url).is_ok_and(|parsed| parsed.protocol() == "file:") {
+                let bytes = fetch_bytes_now(&url, self.document_url, self.base_dir, destination);
+                self.bytes.insert((url, destination), bytes);
             }
         }
     }
 
     /// Bytes of `source`, fetching it alone if it was not prefetched.
-    fn get(&mut self, source: &str) -> Option<Vec<u8>> {
-        if !self.bytes.contains_key(source) {
-            let one = [source.to_owned()];
+    fn get(&mut self, source: &str, destination: Destination) -> Option<Vec<u8>> {
+        let key = (source.to_owned(), destination);
+        if !self.bytes.contains_key(&key) {
+            let one = [key.clone()];
             self.prefetch(&one);
         }
-        self.bytes.get(source).cloned().flatten()
+        self.bytes.get(&key).cloned().flatten()
     }
 
-    fn cached(&self, source: &str) -> Option<Vec<u8>> {
-        self.bytes.get(source).cloned().flatten()
+    fn cached(&self, source: &str, destination: Destination) -> Option<Vec<u8>> {
+        self.bytes
+            .get(&(source.to_owned(), destination))
+            .cloned()
+            .flatten()
     }
 
-    fn text(&mut self, source: &str) -> Option<String> {
-        String::from_utf8(self.get(source)?).ok()
+    fn text(&mut self, source: &str, destination: Destination) -> Option<String> {
+        String::from_utf8(self.get(source, destination)?).ok()
     }
 
     /// `data:` URL from the prefetch round only, never a fresh fetch, so a
     /// stylesheet's `url()` cannot add a serial round to the load.
     fn cached_data_url(&self, source: &str) -> Option<String> {
-        Some(data_url(mime_of(source), &self.cached(source)?))
+        Some(data_url(
+            mime_of(source),
+            &self.cached(source, Destination::Data)?,
+        ))
     }
 }
 
@@ -912,31 +954,51 @@ fn mime_of(source: &str) -> &'static str {
     }
 }
 
-fn fetch_bytes_now(source: &str) -> Option<Vec<u8>> {
-    if let Some(path) = source.strip_prefix("file://") {
-        let bytes = std::fs::read(path.split(['?', '#']).next().unwrap_or(path)).ok()?;
-        return (bytes.len() <= MAX_RESOURCE_BYTES).then_some(bytes);
+fn read_bounded_file(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let limit = u64::try_from(MAX_RESOURCE_BYTES).ok()?.saturating_add(1);
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(limit).read_to_end(&mut bytes).ok()?;
+    (bytes.len() <= MAX_RESOURCE_BYTES).then_some(bytes)
+}
+
+fn fetch_bytes_now(
+    source: &str,
+    document_url: &str,
+    base_dir: Option<&Path>,
+    destination: Destination,
+) -> Option<Vec<u8>> {
+    let target = ae_url::Url::parse(source).ok()?;
+    match target.protocol().as_str() {
+        "file:" => {
+            let path = super::confined_local_path(&target, document_url, base_dir)?;
+            read_bounded_file(&path)
+        }
+        "http:" | "https:" => match destination {
+            Destination::Script => {
+                let script = ae_shell_headless::net_loader::fetch_script(source).ok()?;
+                let bytes = script.into_bytes();
+                (bytes.len() <= MAX_RESOURCE_BYTES).then_some(bytes)
+            }
+            Destination::Data => {
+                let request = ae_runtime::HostFetchRequest {
+                    url: source.to_owned(),
+                    method: "GET".to_owned(),
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                    mode: "cors".to_owned(),
+                    credentials: "same-origin".to_owned(),
+                    redirect: "follow".to_owned(),
+                };
+                let response =
+                    ae_shell_headless::net_loader::fetch_for_script_url(document_url, &request)
+                        .ok()?;
+                (response.body.len() <= MAX_RESOURCE_BYTES).then_some(response.body)
+            }
+        },
+        _ => None,
     }
-    let path = source.split(['?', '#']).next().unwrap_or(source);
-    if ends_with(path, ".js") || ends_with(path, ".mjs") {
-        let script = match ae_shell_headless::net_loader::fetch_script(source) {
-            Ok(body) => body,
-            Err(_error) => return None,
-        };
-        let bytes = script.into_bytes();
-        return (bytes.len() <= MAX_RESOURCE_BYTES).then_some(bytes);
-    }
-    let request = ae_runtime::HostFetchRequest {
-        url: source.to_owned(),
-        method: "GET".to_owned(),
-        headers: Vec::new(),
-        body: Vec::new(),
-        mode: "cors".to_owned(),
-        credentials: "same-origin".to_owned(),
-        redirect: "follow".to_owned(),
-    };
-    let response = ae_shell_headless::net_loader::fetch_for_script_url(source, &request).ok()?;
-    (response.body.len() <= MAX_RESOURCE_BYTES).then_some(response.body)
 }
 
 /// `data:<mime>;base64,...`
@@ -1040,5 +1102,65 @@ mod tests {
         assert!(out.contains("data:text/javascript;base64,"), "{out}");
         assert!(out.contains("window.fetch=function"), "{out}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refuses_local_reads_outside_document_context() -> Result<(), std::io::Error> {
+        let base = std::env::temp_dir().join(format!("ae-broker-scope-{}", std::process::id()));
+        let outside =
+            std::env::temp_dir().join(format!("ae-broker-outside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(&base)?;
+        std::fs::create_dir_all(&outside)?;
+        let outside_js = outside.join("item.js");
+        let outside_css = outside.join("item.css");
+        std::fs::write(&outside_js, "window.marker='OUTSIDE_JS';")?;
+        std::fs::write(&outside_css, "/* OUTSIDE_CSS */")?;
+        std::fs::write(base.join("local.js"), "window.ok='LOCAL_JS';")?;
+
+        let html = format!(
+            "<!doctype html><html><head>\
+             <link rel=\"stylesheet\" href=\"file://{}\">\
+             <script src=\"file://{}\"></script>\
+             <script src=\"FILE://{}\"></script>\
+             <script type=\"module\" src=\"file://{}\"></script>\
+             <script type=\"module\">import {{a}} from 'file://{}';</script>\
+             </head><body></body></html>",
+            outside_css.display(),
+            outside_js.display(),
+            outside_js.display(),
+            outside_js.display(),
+            outside_js.display(),
+        );
+        let http_out = broker_document(
+            "http://127.0.0.1:9/index.html",
+            &html,
+            Some(&base),
+            None,
+            None,
+        );
+        assert!(!http_out.contains("OUTSIDE_JS"), "{http_out}");
+        assert!(!http_out.contains("OUTSIDE_CSS"), "{http_out}");
+
+        let file_doc = format!("file://{}/index.html", base.display());
+        let local_html = format!(
+            "<!doctype html><html><head>\
+             <script src=\"local.js\"></script>\
+             <script src=\"../ae-broker-outside-{}/item.js\"></script>\
+             <script src=\"file://{}\"></script>\
+             </head><body></body></html>",
+            std::process::id(),
+            outside_js.display(),
+        );
+        let file_out = broker_document(&file_doc, &local_html, Some(&base), None, None);
+        assert!(file_out.contains("LOCAL_JS"), "{file_out}");
+        assert!(!file_out.contains("OUTSIDE_JS"), "{file_out}");
+        let no_dir_out = broker_document(&file_doc, &local_html, None, None, None);
+        assert!(!no_dir_out.contains("LOCAL_JS"), "{no_dir_out}");
+
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&outside);
+        Ok(())
     }
 }

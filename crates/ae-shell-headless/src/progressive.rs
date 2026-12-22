@@ -1300,22 +1300,8 @@ fn fetch_critical_resources(
     (fetched_sheets, preloaded)
 }
 
-fn registrable_site(host: &str) -> Option<(&str, &str)> {
-    if host.parse::<std::net::IpAddr>().is_ok() {
-        return None;
-    }
-    let mut parts = host.rsplit('.');
-    let tld = parts.next()?;
-    let sld = parts.next()?;
-    if tld.is_empty() || sld.is_empty() {
-        return None;
-    }
-    Some((sld, tld))
-}
-
 /// Returns `true` when `resolved` shares the same HTTP(S) scheme, effective
-/// port, and site (exact host or shared first-party domain suffix such as
-/// `linear.app` / `static.linear.app`) as `base`.
+/// port, and site (via [`ae_url::Origin::is_same_site`]) as `base`.
 ///
 /// Distinct localhost ports remain cross-site so local slow-tracker tests stay
 /// non-blocking. Spec: WHATWG HTML §7.5 (schemefully same-site).
@@ -1323,25 +1309,8 @@ fn is_same_site(base: &Url, resolved: &str) -> bool {
     let Ok(other) = Url::parse(resolved) else {
         return false;
     };
-    let default_port = |u: &Url| -> Option<u16> {
-        if let Some(p) = u.port() {
-            return Some(p);
-        }
-        match u.protocol().as_str() {
-            "http:" => Some(80),
-            "https:" => Some(443),
-            _ => None,
-        }
-    };
-    if base.protocol() != other.protocol() || default_port(base) != default_port(&other) {
-        return false;
-    }
-    let a = base.hostname().to_ascii_lowercase();
-    let b = other.hostname().to_ascii_lowercase();
-    if a == b {
-        return true;
-    }
-    registrable_site(&a).is_some() && registrable_site(&a) == registrable_site(&b)
+    base.port_or_known_default() == other.port_or_known_default()
+        && base.origin().is_same_site(&other.origin())
 }
 
 /// Lightweight static ES module `import`/`export ... from "..."` specifier scan
@@ -1578,6 +1547,22 @@ mod tests {
                 "https://cdn.other/lib.js".to_owned(),
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn same_site_uses_public_suffix_list() -> Result<(), Box<dyn std::error::Error>> {
+        let a_uk = Url::parse("https://a.co.uk/")?;
+        let a_gh = Url::parse("https://a.github.io/")?;
+        let app_uk = Url::parse("https://app.example.co.uk/")?;
+        let p1 = Url::parse("http://127.0.0.1:8001/")?;
+        assert!(!super::is_same_site(&a_uk, "https://b.co.uk/app.js"));
+        assert!(!super::is_same_site(&a_gh, "https://b.github.io/app.js"));
+        assert!(super::is_same_site(
+            &app_uk,
+            "https://cdn.example.co.uk/app.js"
+        ));
+        assert!(!super::is_same_site(&p1, "http://127.0.0.1:8002/app.js"));
         Ok(())
     }
 }

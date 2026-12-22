@@ -5692,34 +5692,12 @@ fn collect_document_script_urls(document: &Document, document_url: &str) -> Docu
     }
 }
 
-fn host_tail2(host: &str) -> Option<(&str, &str)> {
-    let mut parts = host.rsplit('.');
-    let tld = parts.next()?;
-    let sld = parts.next()?;
-    Some((sld, tld))
-}
-
-/// Returns `true` when `resolved` shares the same scheme, port, and first-party
-/// site (exact host or shared registrable parent domain, e.g. `linear.app` and
-/// `static.linear.app`) as `base`. Distinct localhost ports remain cross-site.
+/// Returns `true` when `resolved` shares the same scheme, effective port, and
+/// first-party site (via [`ae_url::Origin::is_same_site`]) as `base`. Distinct
+/// localhost ports remain cross-site.
 fn is_same_site_url(base: &Url, resolved: &Url) -> bool {
-    if resolved.protocol() != base.protocol() || resolved.port() != base.port() {
-        return false;
-    }
-    let a = base.hostname().to_ascii_lowercase();
-    let b = resolved.hostname().to_ascii_lowercase();
-    if a == b {
-        return true;
-    }
-    let is_ip_or_local = |h: &str| {
-        h == "localhost"
-            || h.parse::<std::net::IpAddr>().is_ok()
-            || (h.starts_with('[') && h.ends_with(']'))
-    };
-    if is_ip_or_local(&a) || is_ip_or_local(&b) {
-        return false;
-    }
-    matches!((host_tail2(&a), host_tail2(&b)), (Some(ta), Some(tb)) if ta == tb)
+    base.port_or_known_default() == resolved.port_or_known_default()
+        && base.origin().is_same_site(&resolved.origin())
 }
 
 /// Prefetches uncached external HTTP(S) scripts in parallel with bounded
@@ -5960,6 +5938,33 @@ fn run_view_scripts_with_mode(
 /// `file` is read from disk ONLY when the owning document's own URL scheme is
 /// `file:` (never from `http:`/`https:` documents, preventing cross-scheme
 /// local file reads). A refused load returns `None`.
+/// Resolves a `file:` target URL to a canonical regular file strictly inside
+/// `base_dir` when the owning document is also a `file:` document.
+pub(super) fn confined_local_path(
+    target: &Url,
+    document_url: &str,
+    base_dir: Option<&std::path::Path>,
+) -> Option<PathBuf> {
+    let doc = Url::parse(document_url).ok()?;
+    if doc.protocol() != "file:" || target.protocol() != "file:" {
+        return None;
+    }
+    let host = target.hostname();
+    if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
+        return None;
+    }
+    let dir = std::fs::canonicalize(base_dir?).ok()?;
+    let decoded = ae_url::percent_decode_str(target.pathname().trim_start_matches('/'));
+    if decoded.contains('\0') {
+        return None;
+    }
+    let candidate = std::fs::canonicalize(format!("/{decoded}")).ok()?;
+    if !candidate.starts_with(&dir) || !candidate.is_file() {
+        return None;
+    }
+    Some(candidate)
+}
+
 fn load_script_source_with_budget(
     src: &str,
     document_url: &str,
@@ -5968,12 +5973,8 @@ fn load_script_source_with_budget(
     skip_urls: Option<&HashSet<String>>,
     deadline: Option<Instant>,
 ) -> Option<String> {
-    let Ok(base) = Url::parse(document_url) else {
-        return base_dir.and_then(|dir| std::fs::read_to_string(dir.join(src)).ok());
-    };
-    let Ok(resolved) = base.join(src) else {
-        return None;
-    };
+    let base = Url::parse(document_url).ok()?;
+    let resolved = base.join(src).ok()?;
     match resolved.protocol().as_str() {
         "http:" | "https:" => {
             let href = resolved.href();
@@ -5994,8 +5995,8 @@ fn load_script_source_with_budget(
             body
         }
         "file:" if base.protocol() == "file:" => {
-            let decoded = ae_url::percent_decode_str(resolved.pathname().trim_start_matches('/'));
-            std::fs::read_to_string(format!("/{decoded}")).ok()
+            let path = confined_local_path(&resolved, document_url, base_dir)?;
+            std::fs::read_to_string(path).ok()
         }
         _ => None,
     }
@@ -6354,5 +6355,23 @@ mod tests {
         assert_eq!(printable_key_text("\u{0}\u{1f}"), "");
         assert_eq!(printable_key_text("x\ty\nz\r"), "xyz");
         assert_eq!(printable_key_text("\u{85}"), "");
+    }
+
+    #[test]
+    fn same_site_url_uses_public_suffix_list() -> Result<(), ae_url::UrlError> {
+        use ae_url::Url;
+        let a_uk = Url::parse("https://a.co.uk/")?;
+        let b_uk = Url::parse("https://b.co.uk/")?;
+        let a_gh = Url::parse("https://a.github.io/")?;
+        let b_gh = Url::parse("https://b.github.io/")?;
+        let app = Url::parse("https://linear.app/")?;
+        let cdn = Url::parse("https://static.linear.app/")?;
+        let p1 = Url::parse("http://127.0.0.1:8001/")?;
+        let p2 = Url::parse("http://127.0.0.1:8002/")?;
+        assert!(!super::is_same_site_url(&a_uk, &b_uk));
+        assert!(!super::is_same_site_url(&a_gh, &b_gh));
+        assert!(super::is_same_site_url(&app, &cdn));
+        assert!(!super::is_same_site_url(&p1, &p2));
+        Ok(())
     }
 }

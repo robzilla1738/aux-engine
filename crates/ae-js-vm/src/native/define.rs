@@ -17,6 +17,41 @@ pub(super) fn mutate<'gc>(
     Ok(())
 }
 
+/// Builds the Test262 `$262` host object for explicit test-runner installation
+/// (never attached to normal web globals during [`bootstrap`]).
+pub(crate) fn build_test262_host<'gc>(
+    scope: &mut GcScope<'gc>,
+    object_proto: Gc<'gc, JsCell>,
+    function_proto: Gc<'gc, JsCell>,
+    module_source_ctor: Option<Gc<'gc, JsCell>>,
+) -> Result<Gc<'gc, JsCell>, GcError> {
+    let host_262 = ordinary(scope)?;
+    set_proto(scope, host_262, object_proto)?;
+    for (name, length, id) in [
+        ("detachArrayBuffer", 1, N_262_DETACH),
+        ("createRealm", 0, N_262_CREATE_REALM),
+        ("evalScript", 1, N_262_EVAL_SCRIPT),
+    ] {
+        let method = make_fn(scope, name, length, id, function_proto, false)?;
+        def_gc(scope, host_262, name, method, true, false, true)?;
+    }
+    let htmldda = blank(scope, crate::cell::KIND_HTMLDDA)?;
+    set_proto(scope, htmldda, object_proto)?;
+    def_gc(scope, host_262, "IsHTMLDDA", htmldda, true, false, true)?;
+    if let Some(ctor_cell) = module_source_ctor {
+        def_gc(
+            scope,
+            host_262,
+            "AbstractModuleSource",
+            ctor_cell,
+            true,
+            false,
+            true,
+        )?;
+    }
+    Ok(host_262)
+}
+
 pub(crate) fn make_fn<'gc>(
     scope: &mut GcScope<'gc>,
     name: &str,

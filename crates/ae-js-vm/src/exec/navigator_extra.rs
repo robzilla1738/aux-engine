@@ -20,9 +20,13 @@ const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleW
 const APP_VERSION: &str = "5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) AuxEngine/0.1 Chrome/131.0.0.0 Safari/537.36";
 
 const KEY_NAV_OBJECT: &str = "navigator.object";
+const KEY_NAV_LANGUAGES: &str = "navigator.languages";
+const KEY_NAV_USER_ACTIVATION: &str = "navigator.userActivation";
+const KEY_NAV_PLUGINS: &str = "navigator.plugins";
+const KEY_NAV_MIME_TYPES: &str = "navigator.mimeTypes";
+const KEY_NAV_PROTOCOL_HANDLERS: &str = "navigator.protocolHandlers";
 const KEY_EXTERNAL_OBJECT: &str = "external.object";
 
-const BRAND_NAV: &str = "\0nav.brand";
 const BRAND_USER_ACTIVATION: &str = "\0userActivation.brand";
 const BRAND_PLUGIN_ARRAY: &str = "\0pluginArray.brand";
 const BRAND_PLUGIN: &str = "\0plugin.brand";
@@ -103,47 +107,51 @@ pub(crate) fn call<'gc>(
         N_NAV_USER_AGENT => vm.nav_literal(this, USER_AGENT),
         N_NAV_VENDOR | N_NAV_VENDOR_SUB | N_NAV_OSCPU => vm.nav_literal(this, ""),
         N_NAV_TAINT_ENABLED => {
-            vm.require_brand(this, BRAND_NAV)?;
+            vm.require_navigator(this)?;
             Ok(Val::bool(false))
         }
         N_NAV_LANGUAGE => vm.nav_literal(this, "en-US"),
         N_NAV_LANGUAGES => {
-            vm.require_brand(this, BRAND_NAV)?;
-            vm.get_str(this, "\0nav.languages")
+            vm.require_navigator(this)?;
+            let cache = vm.dom_cache_value()?;
+            vm.get_str(cache, KEY_NAV_LANGUAGES)
         }
         N_NAV_ONLINE | N_NAV_COOKIE_ENABLED => {
-            vm.require_brand(this, BRAND_NAV)?;
+            vm.require_navigator(this)?;
             Ok(Val::bool(true))
         }
         N_NAV_REGISTER_PROTOCOL => vm.nav_register_protocol(this, args),
         N_NAV_UNREGISTER_PROTOCOL => vm.nav_unregister_protocol(this, args),
         N_NAV_PLUGINS => {
-            vm.require_brand(this, BRAND_NAV)?;
-            vm.get_str(this, "\0nav.plugins")
+            vm.require_navigator(this)?;
+            let cache = vm.dom_cache_value()?;
+            vm.get_str(cache, KEY_NAV_PLUGINS)
         }
         N_NAV_MIME_TYPES => {
-            vm.require_brand(this, BRAND_NAV)?;
-            vm.get_str(this, "\0nav.mimeTypes")
+            vm.require_navigator(this)?;
+            let cache = vm.dom_cache_value()?;
+            vm.get_str(cache, KEY_NAV_MIME_TYPES)
         }
         N_NAV_JAVA_ENABLED => {
-            vm.require_brand(this, BRAND_NAV)?;
+            vm.require_navigator(this)?;
             Ok(Val::bool(false))
         }
         N_NAV_PDF_VIEWER_ENABLED | N_NAV_WEBDRIVER => {
-            vm.require_brand(this, BRAND_NAV)?;
+            vm.require_navigator(this)?;
             Ok(Val::bool(false))
         }
         N_NAV_HARDWARE_CONCURRENCY => {
-            vm.require_brand(this, BRAND_NAV)?;
+            vm.require_navigator(this)?;
             Ok(Val::number(4.0))
         }
         N_NAV_MAX_TOUCH_POINTS => {
-            vm.require_brand(this, BRAND_NAV)?;
+            vm.require_navigator(this)?;
             Ok(Val::number(0.0))
         }
         N_NAV_USER_ACTIVATION => {
-            vm.require_brand(this, BRAND_NAV)?;
-            vm.get_str(this, "\0nav.userActivation")
+            vm.require_navigator(this)?;
+            let cache = vm.dom_cache_value()?;
+            vm.get_str(cache, KEY_NAV_USER_ACTIVATION)
         }
         N_NAV_GLOBAL_GET => vm.window_cached_object(this, KEY_NAV_OBJECT),
         N_UA_HAS_BEEN_ACTIVE | N_UA_IS_ACTIVE => {
@@ -435,7 +443,7 @@ pub(crate) fn install<'gc>(
     string_proto: Gc<'gc, JsCell>,
     function_proto: Gc<'gc, JsCell>,
 ) -> Result<(), GcError> {
-    mark_brand(scope, nav_obj, BRAND_NAV)?;
+    let _ = nav_obj;
     let languages = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_ARRAY);
         cell.proto = token.field(array_proto);
@@ -448,8 +456,8 @@ pub(crate) fn install<'gc>(
     def_gc(scope, languages, "1", lang_en, false, true, false)?;
     def_gc(
         scope,
-        nav_obj,
-        "\0nav.languages",
+        cache,
+        KEY_NAV_LANGUAGES,
         languages,
         false,
         false,
@@ -479,8 +487,8 @@ pub(crate) fn install<'gc>(
     mark_brand(scope, user_activation, BRAND_USER_ACTIVATION)?;
     def_gc(
         scope,
-        nav_obj,
-        "\0nav.userActivation",
+        cache,
+        KEY_NAV_USER_ACTIVATION,
         user_activation,
         false,
         false,
@@ -495,19 +503,11 @@ pub(crate) fn install<'gc>(
         string_proto,
         function_proto,
     )?;
+    def_gc(scope, cache, KEY_NAV_PLUGINS, plugins, false, false, false)?;
     def_gc(
         scope,
-        nav_obj,
-        "\0nav.plugins",
-        plugins,
-        false,
-        false,
-        false,
-    )?;
-    def_gc(
-        scope,
-        nav_obj,
-        "\0nav.mimeTypes",
+        cache,
+        KEY_NAV_MIME_TYPES,
         mime_types,
         false,
         false,
@@ -521,8 +521,8 @@ pub(crate) fn install<'gc>(
     })?;
     def_gc(
         scope,
-        nav_obj,
-        "\0nav.protocolHandlers",
+        cache,
+        KEY_NAV_PROTOCOL_HANDLERS,
         handlers,
         false,
         false,
@@ -675,8 +675,17 @@ impl<'gc> Interp<'gc> {
         Ok(())
     }
 
+    fn require_navigator(&mut self, this: Val<'gc>) -> Result<(), Fail<'gc>> {
+        let cache = self.dom_cache_value()?;
+        let nav = self.get_str(cache, KEY_NAV_OBJECT)?;
+        if !self.same_value(this, nav)? {
+            return Err(self.type_error("Illegal invocation"));
+        }
+        Ok(())
+    }
+
     fn nav_literal(&mut self, this: Val<'gc>, text: &str) -> Result<Val<'gc>, Fail<'gc>> {
-        self.require_brand(this, BRAND_NAV)?;
+        self.require_navigator(this)?;
         self.new_string(text)
     }
 
@@ -721,7 +730,7 @@ impl<'gc> Interp<'gc> {
         this: Val<'gc>,
         args: &[Val<'gc>],
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        self.require_brand(this, BRAND_NAV)?;
+        self.require_navigator(this)?;
         let scheme = self.to_string(args.first().copied().unwrap_or_else(Val::undef))?;
         let url = self.to_string(args.get(1).copied().unwrap_or_else(Val::undef))?;
         let mut chars = scheme.chars();
@@ -735,7 +744,8 @@ impl<'gc> Interp<'gc> {
                 "scheme must be a valid URL scheme and url must contain '%s'",
             ));
         }
-        let handlers = self.get_str(this, "\0nav.protocolHandlers")?;
+        let cache = self.dom_cache_value()?;
+        let handlers = self.get_str(cache, KEY_NAV_PROTOCOL_HANDLERS)?;
         let key = format!("{scheme}\u{1f}{url}");
         self.set_str(handlers, &key, Val::bool(true), true)?;
         Ok(Val::undef())
@@ -746,10 +756,11 @@ impl<'gc> Interp<'gc> {
         this: Val<'gc>,
         args: &[Val<'gc>],
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        self.require_brand(this, BRAND_NAV)?;
+        self.require_navigator(this)?;
         let scheme = self.to_string(args.first().copied().unwrap_or_else(Val::undef))?;
         let url = self.to_string(args.get(1).copied().unwrap_or_else(Val::undef))?;
-        let handlers = self.get_str(this, "\0nav.protocolHandlers")?;
+        let cache = self.dom_cache_value()?;
+        let handlers = self.get_str(cache, KEY_NAV_PROTOCOL_HANDLERS)?;
         let key = format!("{scheme}\u{1f}{url}");
         let existing = self.get_str(handlers, &key)?;
         if self.is_undefined(existing) {

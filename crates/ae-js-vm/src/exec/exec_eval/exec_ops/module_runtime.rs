@@ -1111,11 +1111,14 @@ impl<'gc> Interp<'gc> {
 
     fn abstract_module_source_proto(&mut self) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
         let global = self.active_realm_global()?;
-        let host_262 = self.get_str(Val::from_cell(global), "$262")?;
-        let ctor = self.get_str(host_262, "AbstractModuleSource")?;
-        let proto = self.get_str(ctor, "prototype")?;
+        let slots = self
+            .scope
+            .read_field(global, |cell| &cell.target)
+            .map_err(fail_gc)?
+            .ok_or_else(|| host("realm global lacks its intrinsic table"))?;
+        let proto = self.get_str(Val::from_cell(slots), "ams_proto")?;
         proto
-            .cell
+            .cell()
             .ok_or_else(|| host("%AbstractModuleSource%.prototype is missing"))
     }
 

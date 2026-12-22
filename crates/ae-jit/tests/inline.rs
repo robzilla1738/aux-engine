@@ -588,6 +588,7 @@ fn strict_equality_distinguishes_number_and_boolean_arms() -> Test {
 #[test]
 fn foreign_arguments_retain_their_own_realms_iterator() -> Test {
     let mut realm = Realm::with_config(cage(512))?;
+    realm.install_test262_host()?;
     let run = realm.eval(
         "let other = $262.createRealm().global; \
          let values = other.Array.prototype.values; \

@@ -2081,84 +2081,17 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     let (date_proto, date_ctor) = install_date(scope, object_proto, string_proto, function_proto)?;
     let symbol_keys = blank(scope, KIND_ARRAY)?;
 
-    // The test262 host object — ECMA-262 does not define it; the test262
-    // harness contract requires detachArrayBuffer at minimum (INTERPRETING.md).
-    let host_262 = ordinary(scope)?;
-    set_proto(scope, host_262, object_proto)?;
-    let detach = make_fn(
-        scope,
-        "detachArrayBuffer",
-        1,
-        N_262_DETACH,
-        function_proto,
-        false,
-    )?;
-    def_gc(
-        scope,
-        host_262,
-        "detachArrayBuffer",
-        detach,
-        true,
-        false,
-        true,
-    )?;
-    // test262 host contract: `createRealm` bootstraps a fresh independent
-    // intrinsic set inside the shared heap. Installed during bootstrap so
-    // child realms can themselves create nested realms.
-    let create_realm = make_fn(
-        scope,
-        "createRealm",
-        0,
-        N_262_CREATE_REALM,
-        function_proto,
-        false,
-    )?;
-    def_gc(
-        scope,
-        host_262,
-        "createRealm",
-        create_realm,
-        true,
-        false,
-        true,
-    )?;
-    // test262 host contract: `evalScript` evaluates source as a classic
-    // script in the current realm — the indirect-eval semantics already
-    // implement exactly that instantiation path.
-    let eval_script = make_fn(
-        scope,
-        "evalScript",
-        1,
-        N_262_EVAL_SCRIPT,
-        function_proto,
-        false,
-    )?;
-    def_gc(
-        scope,
-        host_262,
-        "evalScript",
-        eval_script,
-        true,
-        false,
-        true,
-    )?;
-
     // %ShadowRealm% (ShadowRealm proposal): one constructor/prototype pair per
     // realm intrinsic set. The prototype methods are plain natives; the
     // boundary itself is enforced by the VM (wrapped functions below).
     let shadow_realm_ctor =
         install_shadow_realm(scope, object_proto, function_proto, string_proto)?;
 
-    // test262 host contract: the [[IsHTMLDDA]] object emulates `document.all`
-    // for the annex-B emulation tests — an ordinary object in every respect
-    // except the three typeof/equality/truthiness behaviors its kind carries.
-    let htmldda = blank(scope, crate::cell::KIND_HTMLDDA)?;
-    set_proto(scope, htmldda, object_proto)?;
-    def_gc(scope, host_262, "IsHTMLDDA", htmldda, true, false, true)?;
-
     // %AbstractModuleSource% (ECMA-262 source phase). The constructor throws.
     // The @@toStringTag getter returns undefined unless `this` has
     // [[ModuleSourceClassName]] (`KIND_MODULE_SOURCE`).
+    // Stored on the realm intrinsic table (`ams_proto`/`ams_ctor`), never on
+    // the web global `$262` (installed explicitly by test262 hosts).
     let module_source_proto = ordinary(scope)?;
     set_proto(scope, module_source_proto, object_proto)?;
     let module_source_ctor = ctor(
@@ -2183,15 +2116,6 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         Key::Sym(SYM_TO_STRING_TAG),
         Some(module_source_tag),
         None,
-    )?;
-    def_gc(
-        scope,
-        host_262,
-        "AbstractModuleSource",
-        module_source_ctor,
-        true,
-        false,
-        true,
     )?;
 
     // %Proxy% (ECMA-262 §28.2.1) — a constructor with no prototype object:
@@ -2259,7 +2183,6 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         error_ctor,
     )?;
     let globals: &[(&str, Gc<'_, JsCell>)] = &[
-        ("$262", host_262),
         ("Object", object_ctor),
         ("Function", function_ctor),
         ("Array", array_ctor),
@@ -2824,6 +2747,24 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
             false,
         )?;
     }
+    def_gc(
+        scope,
+        slots,
+        "ams_proto",
+        module_source_proto,
+        false,
+        false,
+        false,
+    )?;
+    def_gc(
+        scope,
+        slots,
+        "ams_ctor",
+        module_source_ctor,
+        false,
+        false,
+        false,
+    )?;
     mutate(scope, global, |cell, token| {
         cell.target = token.field(slots);
         cell.realm = token.field(global);

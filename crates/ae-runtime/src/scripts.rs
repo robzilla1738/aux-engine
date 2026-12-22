@@ -297,13 +297,6 @@ pub const SCRIPT_ELEMENT_REFLECTION: &str = "\
 /// realm (or a page) that already defined one of these members keeps it.
 pub(crate) const SCRIPT_BRIDGE: &str = "\
 (function () {\
-  if (!window.__aeClassicScriptStack) {\
-    try {\
-      Object.defineProperty(window, '__aeClassicScriptStack', {\
-        configurable: true, enumerable: false, writable: true, value: []\
-      });\
-    } catch (error) { window.__aeClassicScriptStack = []; }\
-  }\
   if (typeof HTMLScriptElement === 'function' && HTMLScriptElement.prototype) {\
     var proto = HTMLScriptElement.prototype;\
     var reflect = function (name) {\
@@ -458,18 +451,6 @@ pub(crate) const SCRIPT_BRIDGE: &str = "\
       reflectBoolOn(HTMLVideoElement.prototype, 'playsInline', 'playsinline');\
       reflectOn(HTMLVideoElement, 'poster', 'poster');\
     }\
-  }\
-  if (typeof Document === 'function' && Document.prototype && !Object.getOwnPropertyDescriptor(Document.prototype, 'currentScript')) {\
-    var cs = { get currentScript() {\
-      var stack = window.__aeClassicScriptStack;\
-      if (!stack || stack.length === 0) { return null; }\
-      return stack[stack.length - 1];\
-    } };\
-    Object.defineProperty(Document.prototype, 'currentScript', {\
-      configurable: true,\
-      enumerable: true,\
-      get: Object.getOwnPropertyDescriptor(cs, 'currentScript').get\
-    });\
   }\
 })()";
 
@@ -1070,27 +1051,17 @@ impl WindowProxy {
                 .ok_or(RuntimeError::Dom(DomError::InvalidState))?;
             script_element_ordinal(&document, slot)?
         };
-        let source = match ordinal {
-            Some(index) => format!(
-                "window.__aeClassicScriptStack.push(\
-                 document.getElementsByTagName('script')[{index}] || null)"
-            ),
-            // The document-level collection does not cross a shadow boundary,
-            // so a shadow tree script evaluates with `currentScript === null`.
-            None => "window.__aeClassicScriptStack.push(null)".to_owned(),
-        };
+        // The document-level collection does not cross a shadow boundary,
+        // so a shadow tree script evaluates with `currentScript === null`.
+        let handle = ordinal.map(|_| crate::dom::node_handle(slot));
         self.realm
-            .eval(&source)
-            .map(|_| ())
+            .push_classic_script(handle)
             .map_err(RuntimeError::Realm)
     }
 
     /// Clears the element installed by [`Self::push_current_script`].
     fn pop_current_script(&mut self) -> Result<(), RuntimeError> {
-        self.realm
-            .eval("window.__aeClassicScriptStack.pop()")
-            .map(|_| ())
-            .map_err(RuntimeError::Realm)
+        self.realm.pop_classic_script().map_err(RuntimeError::Realm)
     }
 
     /// Fires the `error` event at a script element whose fetch failed.

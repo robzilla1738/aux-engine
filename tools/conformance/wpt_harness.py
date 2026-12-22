@@ -44,6 +44,11 @@ import wpt_inventory
 from crashtest_runner import CRASHTEST_TIMEOUT_MS, _signal_name, run_crashtest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+_EVIDENCE_DIR = REPO_ROOT / "tools" / "evidence"
+if str(_EVIDENCE_DIR) not in sys.path:
+    sys.path.insert(0, str(_EVIDENCE_DIR))
+import receipt as receipt_v2  # noqa: E402
+
 SCHEMA = "aux-engine/conformance/wpt-full-suite/1"
 RUNNER_FILES = {
     "dom": "wpt_dom_runner",
@@ -1724,7 +1729,103 @@ def run_harness(
     return receipt
 
 
+def _receipt_counts(receipt: dict[str, Any]) -> dict[str, int]:
+    run_block = receipt["run"]
+    rows = run_block.get("results")
+    if isinstance(rows, list):
+        passed = failed = error = timeout = crash = unrun = manual = 0
+        for row in rows:
+            status = row.get("status")
+            reason = str(row.get("reason") or "")
+            if status == "excluded":
+                continue
+            if status == "pass":
+                passed += 1
+            elif status == "fail":
+                if reason.startswith("timeout-"):
+                    timeout += 1
+                elif reason.startswith("crash-signal:"):
+                    crash += 1
+                else:
+                    failed += 1
+            elif status == "error":
+                error += 1
+            elif status == "unmeasured":
+                if reason == "manual-test":
+                    manual += 1
+                else:
+                    unrun += 1
+        return receipt_v2.make_counts(
+            passed=passed,
+            failed=failed,
+            error=error,
+            timeout=timeout,
+            crash=crash,
+            unrun=unrun,
+            manual=manual,
+        )
+    included = run_block["status_counts"]["included"]
+    manual = int(run_block["unmeasured_reasons"].get("manual-test", 0))
+    unrun = max(0, int(included.get("unmeasured", 0)) - manual)
+    return receipt_v2.make_counts(
+        passed=int(included.get("pass", 0)),
+        failed=int(included.get("fail", 0)),
+        error=int(included.get("error", 0)),
+        unrun=unrun,
+        manual=manual,
+    )
+
+
+def _emit_receipt_sidecar(
+    out_path: Path,
+    receipt: dict[str, Any],
+    *,
+    repo_root: Path,
+    binary_path: Path,
+    argv: list[str],
+    started_at: str,
+    ended_at: str,
+    timeout_ms: int | None,
+    git_state: dict[str, object],
+) -> Path:
+    selection = receipt["selection"]
+    mode = str(selection.get("mode", "full"))
+    selectors = selection.get("selectors", {})
+    expr_parts: list[str] = []
+    if mode == "shard":
+        expr_parts.append(f"shard:{selection.get('shard_index')}/{selection.get('shard_count')}")
+    for prefix in selectors.get("source_prefixes", []):
+        expr_parts.append(f"source:{prefix}")
+    for prefix in selectors.get("url_prefixes", []):
+        expr_parts.append(f"url:{prefix}")
+    return receipt_v2.write_receipt_for_file(
+        out_path,
+        gate="conformance/wpt-full-suite",
+        repo_root=repo_root,
+        binary_path=binary_path,
+        argv=argv,
+        started_at=started_at,
+        ended_at=ended_at,
+        corpus=receipt_v2.make_corpus(
+            "wpt",
+            revision=receipt["corpus"].get("revision"),
+            digest=receipt["corpus"].get("items_digest"),
+        ),
+        selection=receipt_v2.make_selection(
+            "full" if selection.get("is_full_corpus") else "subset",
+            ",".join(expr_parts) or None,
+            int(receipt["run"]["denominator"]["included_items"]),
+        ),
+        counts=_receipt_counts(receipt),
+        process_model="subprocess-per-file",
+        timeout_ms=timeout_ms,
+        git_state=git_state,
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
+    raw_argv = [sys.argv[0], *(sys.argv[1:] if argv is None else argv)]
+    started_at = receipt_v2.now_rfc3339_utc()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo-root", default=str(REPO_ROOT))
     parser.add_argument("--corpus-root", default=".corpora/wpt")
@@ -1778,11 +1879,23 @@ def main(argv: list[str] | None = None) -> int:
         if compare_results_path is not None and reference_path is None:
             raise HarnessError("--compare-results requires --reference")
         if args.merge_shards is not None:
+            git_state = receipt_v2.probe_git(repo_root)
             shard_paths = [
                 Path(raw) if Path(raw).is_absolute() else (Path.cwd() / raw).resolve()
                 for raw in args.merge_shards
             ]
             receipt = merge_shard_receipts(shard_paths, out_path=out_path)
+            _emit_receipt_sidecar(
+                out_path,
+                receipt,
+                repo_root=repo_root,
+                binary_path=Path(__file__).resolve(),
+                argv=raw_argv,
+                started_at=started_at,
+                ended_at=receipt_v2.now_rfc3339_utc(),
+                timeout_ms=None,
+                git_state=git_state,
+            )
             included = receipt["run"]["status_counts"]["included"]
             print(
                 "wpt-harness merge: "
@@ -1831,6 +1944,7 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 1 if comparison["regressions"] > 0 else 0
+        git_state = receipt_v2.probe_git(repo_root)
         receipt = run_harness(
             repo_root=repo_root,
             corpus_root=corpus_root,
@@ -1860,7 +1974,32 @@ def main(argv: list[str] | None = None) -> int:
             )
             receipt["reference_comparison"] = comparison
             out_path.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    except (wpt_inventory.InventoryError, HarnessError, OSError, ValueError) as error:
+        receipt_bin = next(
+            (
+                candidate
+                for candidate in (
+                    runner_dir / "wpt_dom_runner",
+                    runner_dir / "wpt_reftest_runner",
+                    headless if headless is not None else runner_dir / "ae-shell-headless",
+                    runner_dir / "wpt_idlharness_runner",
+                    runner_dir / "wpt_wasm_runner",
+                )
+                if candidate.is_file() and os.access(candidate, os.X_OK)
+            ),
+            Path(__file__).resolve(),
+        )
+        _emit_receipt_sidecar(
+            out_path,
+            receipt,
+            repo_root=repo_root,
+            binary_path=receipt_bin,
+            argv=raw_argv,
+            started_at=started_at,
+            ended_at=receipt_v2.now_rfc3339_utc(),
+            timeout_ms=args.timeout_ms,
+            git_state=git_state,
+        )
+    except (wpt_inventory.InventoryError, HarnessError, receipt_v2.ReceiptError, OSError, ValueError) as error:
         print(f"wpt-harness: {error}", file=sys.stderr)
         return 2
     included = receipt["run"]["status_counts"]["included"]

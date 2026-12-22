@@ -202,9 +202,23 @@ class Fixture:
         self._tmp.cleanup()
 
 
+CLEAN_GIT_STATE = {
+    "engineSha": "1" * 40,
+    "treeHash": "2" * 40,
+    "dirty": False,
+}
+
+
 class InventoryTest(unittest.TestCase):
     def setUp(self) -> None:
+        from unittest import mock
+
         self.fixture = Fixture()
+        patcher = mock.patch.object(
+            wpt_harness.receipt_v2, "probe_git", return_value=dict(CLEAN_GIT_STATE)
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.addCleanup(self.fixture.cleanup)
 
     def discover(self):
@@ -266,7 +280,14 @@ class InventoryTest(unittest.TestCase):
 
 class HarnessTest(unittest.TestCase):
     def setUp(self) -> None:
+        from unittest import mock
+
         self.fixture = Fixture()
+        patcher = mock.patch.object(
+            wpt_harness.receipt_v2, "probe_git", return_value=dict(CLEAN_GIT_STATE)
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.addCleanup(self.fixture.cleanup)
 
     def run_harness(self, **overrides):
@@ -413,7 +434,14 @@ class BuiltinClassifierCrossCheck(unittest.TestCase):
 
 class CrashtestRunnerTest(unittest.TestCase):
     def setUp(self) -> None:
+        from unittest import mock
+
         self.fixture = Fixture()
+        patcher = mock.patch.object(
+            wpt_harness.receipt_v2, "probe_git", return_value=dict(CLEAN_GIT_STATE)
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.addCleanup(self.fixture.cleanup)
 
     def test_pass_fail_missing_binary_and_timeout(self) -> None:
@@ -445,7 +473,14 @@ class CrashtestRunnerTest(unittest.TestCase):
 
 class ReferenceComparisonTest(unittest.TestCase):
     def setUp(self) -> None:
+        from unittest import mock
+
         self.fixture = Fixture()
+        patcher = mock.patch.object(
+            wpt_harness.receipt_v2, "probe_git", return_value=dict(CLEAN_GIT_STATE)
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.addCleanup(self.fixture.cleanup)
 
     def _write_wptreport(self, path: Path, results: list[dict]) -> Path:
@@ -722,7 +757,14 @@ class ReferenceComparisonTest(unittest.TestCase):
 
 class HardeningTest(unittest.TestCase):
     def setUp(self) -> None:
+        from unittest import mock
+
         self.fixture = Fixture()
+        patcher = mock.patch.object(
+            wpt_harness.receipt_v2, "probe_git", return_value=dict(CLEAN_GIT_STATE)
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.addCleanup(self.fixture.cleanup)
 
     def _run(self, **overrides):
@@ -841,11 +883,11 @@ class HardeningTest(unittest.TestCase):
     def test_sharding_and_merge_match_full_run_with_zero_not_selected(self) -> None:
         import json
 
-        full_path = self.fixture.repo / "full.json"
+        full_path = self.fixture.root / "full.json"
         full = self._run(out=full_path)
         shard_paths = []
         for idx in range(3):
-            sp = self.fixture.repo / f"shard-{idx}.json"
+            sp = self.fixture.root / f"shard-{idx}.json"
             shard = self._run(
                 out=sp,
                 work_dir=self.fixture.work / f"s{idx}",
@@ -855,7 +897,7 @@ class HardeningTest(unittest.TestCase):
             self.assertEqual(shard["selection"]["mode"], "shard")
             self.assertFalse(shard["selection"]["is_full_corpus"])
             shard_paths.append(sp)
-        merged_path = self.fixture.repo / "merged.json"
+        merged_path = self.fixture.root / "merged.json"
         code = wpt_harness.main(
             [
                 "--repo-root",
@@ -875,6 +917,13 @@ class HardeningTest(unittest.TestCase):
         self.assertEqual(merged["run"]["results_digest"], full["run"]["results_digest"])
         self.assertEqual(merged["run"]["status_counts"], full["run"]["status_counts"])
         self.assertEqual(merged["run"]["results"], full["run"]["results"])
+        sidecar = merged_path.with_name("merged.receipt.json")
+        self.assertTrue(sidecar.is_file())
+        sidecar_doc = json.loads(sidecar.read_text(encoding="utf-8"))
+        self.assertEqual(sidecar_doc["schema"], "aux-engine/receipt/2")
+        self.assertEqual(sidecar_doc["counts"]["total"], 13)
+        self.assertEqual(sidecar_doc["counts"]["pass"], 5)
+        self.assertEqual(sidecar_doc["counts"]["manual"], 1)
 
         bad_code = wpt_harness.main(
             [
@@ -884,7 +933,7 @@ class HardeningTest(unittest.TestCase):
                 str(shard_paths[0]),
                 str(shard_paths[1]),
                 "--out",
-                str(self.fixture.repo / "bad-merge.json"),
+                str(self.fixture.root / "bad-merge.json"),
             ]
         )
         self.assertEqual(bad_code, 2)

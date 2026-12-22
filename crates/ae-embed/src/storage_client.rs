@@ -67,9 +67,12 @@ fn find_storage_proc_exe() -> Result<PathBuf, EmbedError> {
         if direct.is_file() {
             return Ok(direct);
         }
-        let debug_candidate = ancestor.join("target/debug").join(STORAGE_PROC_BIN_NAME);
-        if debug_candidate.is_file() {
-            return Ok(debug_candidate);
+        #[cfg(debug_assertions)]
+        {
+            let debug_candidate = ancestor.join("target/debug").join(STORAGE_PROC_BIN_NAME);
+            if debug_candidate.is_file() {
+                return Ok(debug_candidate);
+            }
         }
     }
     Err(EmbedError::Response(

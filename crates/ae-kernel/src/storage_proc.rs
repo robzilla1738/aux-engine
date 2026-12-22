@@ -325,6 +325,9 @@ fn spawn_ready(
         ],
     )
     .map_err(KernelError::Sandbox)?;
+    let _ = spawned
+        .channel
+        .set_deadline(Some(std::time::Duration::from_secs(30)));
     let ready = match spawned.channel.recv_raw() {
         Ok(frame) => frame,
         Err(err) => {
@@ -558,7 +561,7 @@ impl StorageServer {
     }
 
     fn on_open_bucket(&mut self, req_id: StorageReqId, key: StorageBucketKey) -> StorageToClient {
-        let quota = self.service.total_quota();
+        let quota = self.bottle_quota;
         if let Err(err) = self.service.ensure_bucket(&key, quota) {
             return fail(req_id, &err);
         }

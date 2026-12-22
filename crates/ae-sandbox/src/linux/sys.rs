@@ -34,7 +34,17 @@ const SYS_LANDLOCK_ADD_RULE: i64 = 445;
 const SYS_LANDLOCK_RESTRICT_SELF: i64 = 446;
 const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1;
 const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
-const LANDLOCK_FS_EXECUTE: u64 = 1;
+
+/// Minimal Landlock filesystem access bits for a profile data directory
+/// (`include/uapi/linux/landlock.h`). Excludes execute, device nodes, FIFOs,
+/// sockets, symlinks, and `IOCTL_DEV`.
+const LANDLOCK_FS_WRITE_FILE: u64 = 1 << 1;
+const LANDLOCK_FS_READ_FILE: u64 = 1 << 2;
+const LANDLOCK_FS_READ_DIR: u64 = 1 << 3;
+const LANDLOCK_FS_REMOVE_DIR: u64 = 1 << 4;
+const LANDLOCK_FS_REMOVE_FILE: u64 = 1 << 5;
+const LANDLOCK_FS_MAKE_DIR: u64 = 1 << 7;
+const LANDLOCK_FS_MAKE_REG: u64 = 1 << 8;
 
 /// `seccomp(2)` syscall number and mode flag.
 #[cfg(target_arch = "x86_64")]
@@ -151,6 +161,23 @@ fn landlock_fs_mask(abi: u32) -> u64 {
     mask
 }
 
+fn landlock_rw_dir_access(abi: u32) -> u64 {
+    let mut access = LANDLOCK_FS_READ_FILE
+        | LANDLOCK_FS_WRITE_FILE
+        | LANDLOCK_FS_READ_DIR
+        | LANDLOCK_FS_REMOVE_FILE
+        | LANDLOCK_FS_REMOVE_DIR
+        | LANDLOCK_FS_MAKE_DIR
+        | LANDLOCK_FS_MAKE_REG;
+    if abi >= 2 {
+        access |= LANDLOCK_FS_REFER;
+    }
+    if abi >= 3 {
+        access |= LANDLOCK_FS_TRUNCATE;
+    }
+    access
+}
+
 fn landlock_abi_version() -> u32 {
     // SAFETY: `landlock_create_ruleset(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION)`
     // reads no memory and returns the supported ABI version or `-1` with errno.
@@ -213,7 +240,7 @@ fn apply_landlock(
         ));
     };
     let rule_res = if let Some(dir) = scope.allowed_rw_dir.as_deref() {
-        add_landlock_rw_dir_rule(fd, dir, mask & !LANDLOCK_FS_EXECUTE)
+        add_landlock_rw_dir_rule(fd, dir, landlock_rw_dir_access(abi))
     } else {
         Ok(())
     };
@@ -265,6 +292,19 @@ fn add_landlock_rw_dir_rule(
             "failed to open scoped directory for Landlock: {err}"
         ))
     })?;
+    let is_dir = dir_file
+        .metadata()
+        .map_err(|err| {
+            SandboxError::PolicyFailed(format!(
+                "failed to inspect scoped directory for Landlock: {err}"
+            ))
+        })?
+        .is_dir();
+    if !is_dir {
+        return Err(SandboxError::PolicyFailed(
+            "scoped Landlock path must be a directory".to_owned(),
+        ));
+    }
     let attr = LandlockPathBeneathAttr {
         allowed_access,
         parent_fd: dir_file.as_raw_fd(),

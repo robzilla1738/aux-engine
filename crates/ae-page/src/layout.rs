@@ -136,46 +136,49 @@ fn sync_document_animation_visibility(
 }
 
 fn collect_animation_doc_bounds(
-    fragment: &Fragment,
+    root: &Fragment,
     styles: &ae_render_tree::StyleMap,
-    parent_fixed_or_sticky: bool,
+    root_parent_fixed_or_sticky: bool,
     out: &mut HashMap<NodeSlot, Option<ae_dom::AnimationBounds>>,
 ) {
-    let is_fixed_or_sticky = parent_fixed_or_sticky
-        || fragment
-            .node
-            .and_then(|n| styles.style(n))
-            .is_some_and(|s| {
-                matches!(
-                    s.get("position").and_then(|v| match v {
-                        ae_style::PropertyValue::Keyword(k) => Some(k.as_str()),
-                        _ => None,
-                    }),
-                    Some("fixed" | "sticky")
-                )
-            });
-    if let Some(node) = fragment.node {
-        if is_fixed_or_sticky {
-            out.insert(node, None);
-        } else {
-            let x0 = fragment.rect.x;
-            let y0 = fragment.rect.y;
-            let x1 = x0 + fragment.rect.width;
-            let y1 = y0 + fragment.rect.height;
-            out.entry(node)
-                .and_modify(|slot_bounds| {
-                    if let Some((bx0, by0, bx1, by1)) = slot_bounds {
-                        *bx0 = bx0.min(x0);
-                        *by0 = by0.min(y0);
-                        *bx1 = bx1.max(x1);
-                        *by1 = by1.max(y1);
-                    }
-                })
-                .or_insert(Some((x0, y0, x1, y1)));
+    let mut stack = vec![(root, root_parent_fixed_or_sticky)];
+    while let Some((fragment, parent_fixed_or_sticky)) = stack.pop() {
+        let is_fixed_or_sticky = parent_fixed_or_sticky
+            || fragment
+                .node
+                .and_then(|n| styles.style(n))
+                .is_some_and(|s| {
+                    matches!(
+                        s.get("position").and_then(|v| match v {
+                            ae_style::PropertyValue::Keyword(k) => Some(k.as_str()),
+                            _ => None,
+                        }),
+                        Some("fixed" | "sticky")
+                    )
+                });
+        if let Some(node) = fragment.node {
+            if is_fixed_or_sticky {
+                out.insert(node, None);
+            } else {
+                let x0 = fragment.rect.x;
+                let y0 = fragment.rect.y;
+                let x1 = x0 + fragment.rect.width;
+                let y1 = y0 + fragment.rect.height;
+                out.entry(node)
+                    .and_modify(|slot_bounds| {
+                        if let Some((bx0, by0, bx1, by1)) = slot_bounds {
+                            *bx0 = bx0.min(x0);
+                            *by0 = by0.min(y0);
+                            *bx1 = bx1.max(x1);
+                            *by1 = by1.max(y1);
+                        }
+                    })
+                    .or_insert(Some((x0, y0, x1, y1)));
+            }
         }
-    }
-    for child in &fragment.children {
-        collect_animation_doc_bounds(child, styles, is_fixed_or_sticky, out);
+        for child in fragment.children.iter().rev() {
+            stack.push((child, is_fixed_or_sticky));
+        }
     }
 }
 
@@ -186,39 +189,45 @@ fn collect_animation_doc_bounds(
 /// each fixed subtree shifts back by the same offset. Descendants of a fixed
 /// box move with it and are not visited.
 pub(crate) fn restore_fixed_fragments(
-    fragment: &mut Fragment,
+    root: &mut Fragment,
     styles: &ae_render_tree::StyleMap,
     dx: f64,
     dy: f64,
 ) {
-    let fixed = fragment
-        .node
-        .and_then(|node| styles.style(node))
-        .is_some_and(|style| {
-            matches!(
-                style.get("position"),
-                Some(PropertyValue::Keyword(keyword)) if keyword == "fixed"
-            )
-        });
-    if fixed {
-        shift_fragment(fragment, dx, dy);
-        return;
-    }
-    for child in &mut fragment.children {
-        restore_fixed_fragments(child, styles, dx, dy);
+    let mut stack = vec![root];
+    while let Some(fragment) = stack.pop() {
+        let fixed = fragment
+            .node
+            .and_then(|node| styles.style(node))
+            .is_some_and(|style| {
+                matches!(
+                    style.get("position"),
+                    Some(PropertyValue::Keyword(keyword)) if keyword == "fixed"
+                )
+            });
+        if fixed {
+            shift_fragment(fragment, dx, dy);
+            continue;
+        }
+        for child in fragment.children.iter_mut().rev() {
+            stack.push(child);
+        }
     }
 }
 
 /// Shifts one fragment subtree by `(dx, dy)` in CSS pixels.
-fn shift_fragment(fragment: &mut Fragment, dx: f64, dy: f64) {
-    fragment.rect.x += dx;
-    fragment.rect.y += dy;
-    for glyph in &mut fragment.glyphs {
-        glyph.x += dx;
-        glyph.y += dy;
-    }
-    for child in &mut fragment.children {
-        shift_fragment(child, dx, dy);
+fn shift_fragment(root: &mut Fragment, dx: f64, dy: f64) {
+    let mut stack = vec![root];
+    while let Some(fragment) = stack.pop() {
+        fragment.rect.x += dx;
+        fragment.rect.y += dy;
+        for glyph in &mut fragment.glyphs {
+            glyph.x += dx;
+            glyph.y += dy;
+        }
+        for child in fragment.children.iter_mut().rev() {
+            stack.push(child);
+        }
     }
 }
 
@@ -519,7 +528,7 @@ pub(crate) fn layout_page_with_frames(
     .map_err(RenderError::Html)?;
     insert_connected_frame_intrinsics(document, frames, &mut image_store.intrinsic);
     let _layout_span = phase_trace::span(Phase::Layout);
-    let arena = LayoutArena::build_with_resources(
+    let arena = LayoutArena::build_with_resources_tolerant(
         document,
         &cascade.styles,
         Arc::clone(&fonts),
@@ -532,7 +541,7 @@ pub(crate) fn layout_page_with_frames(
     constraint.scroll_inline = f64::from(scroll_x);
     constraint.scroll_block = f64::from(scroll_y);
     let mut laid = arena
-        .layout_reusing(&constraint, &caches.layouts)
+        .layout_tolerant_reusing(&constraint, &caches.layouts)
         .map_err(RenderError::Layout)?;
     let container_second_pass = if evaluate_container_queries
         && has_container_queries(&cascade.sheets, &cascade.shadow_sheets)
@@ -593,7 +602,7 @@ fn re_layout_for_container_queries(
     .map_err(RenderError::Styles)?;
     apply_widget_presentation(document, &mut styles).map_err(RenderError::Html)?;
     cascade.styles = styles;
-    let second_arena = LayoutArena::build_with_resources(
+    let second_arena = LayoutArena::build_with_resources_tolerant(
         document,
         &cascade.styles,
         Arc::clone(fonts),
@@ -602,7 +611,7 @@ fn re_layout_for_container_queries(
     )
     .map_err(RenderError::Layout)?;
     second_arena
-        .layout_reusing(constraint, &caches.layouts)
+        .layout_tolerant_reusing(constraint, &caches.layouts)
         .map_err(RenderError::Layout)
 }
 

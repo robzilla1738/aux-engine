@@ -200,55 +200,58 @@ impl<'gc> Interp<'gc> {
     /// `GatherAsynchronousTransitiveDependencies`. An evaluated body whose
     /// cycle root is still open is walked, so a deferred importer waits for
     /// the whole cycle and not only the participant it names.
-    fn gather_async(&self, module: usize, seen: &mut Vec<usize>, out: &mut Vec<usize>) {
-        if seen.contains(&module) {
-            return;
-        }
-        seen.push(module);
-        let Some(progress) = self.module_progress.get(module) else {
-            return;
-        };
-        if progress.status == ST_EVALUATING || self.scc_evaluated(module) {
-            return;
-        }
-        if progress.has_tla {
-            if !out.contains(&module) {
-                out.push(module);
+    fn gather_async(&self, root: usize, seen: &mut Vec<usize>, out: &mut Vec<usize>) {
+        let mut stack = vec![root];
+        while let Some(module) = stack.pop() {
+            if seen.contains(&module) {
+                continue;
             }
-            return;
-        }
-        let edges = self
-            .module_graph
-            .get(module)
-            .map(|record| record.edges.clone())
-            .unwrap_or_default();
-        for (dep, _) in edges {
-            self.gather_async(dep, seen, out);
+            seen.push(module);
+            let Some(progress) = self.module_progress.get(module) else {
+                continue;
+            };
+            if progress.status == ST_EVALUATING || self.scc_evaluated(module) {
+                continue;
+            }
+            if progress.has_tla {
+                if !out.contains(&module) {
+                    out.push(module);
+                }
+                continue;
+            }
+            if let Some(record) = self.module_graph.get(module) {
+                for (dep, _) in record.edges.iter().rev() {
+                    stack.push(*dep);
+                }
+            }
         }
     }
 
     /// `ReadyForSyncExecution`. A module whose strongly connected component
     /// is still evaluating cannot be entered synchronously.
-    fn ready_for_sync(&self, module: usize, seen: &mut Vec<usize>) -> bool {
-        if seen.contains(&module) {
-            return true;
+    fn ready_for_sync(&self, root: usize, seen: &mut Vec<usize>) -> bool {
+        let mut stack = vec![root];
+        while let Some(module) = stack.pop() {
+            if seen.contains(&module) {
+                continue;
+            }
+            seen.push(module);
+            if self.scc_evaluated(module) {
+                continue;
+            }
+            let Some(progress) = self.module_progress.get(module) else {
+                return false;
+            };
+            if progress.status != ST_LINKED || progress.has_tla {
+                return false;
+            }
+            if let Some(record) = self.module_graph.get(module) {
+                for (dep, _) in record.edges.iter().rev() {
+                    stack.push(*dep);
+                }
+            }
         }
-        seen.push(module);
-        if self.scc_evaluated(module) {
-            return true;
-        }
-        let Some(progress) = self.module_progress.get(module) else {
-            return false;
-        };
-        if progress.status != ST_LINKED || progress.has_tla {
-            return false;
-        }
-        let edges = self
-            .module_graph
-            .get(module)
-            .map(|record| record.edges.clone())
-            .unwrap_or_default();
-        edges.iter().all(|(dep, _)| self.ready_for_sync(*dep, seen))
+        true
     }
 
     fn ensure_module_sync(&mut self, index: usize) -> Result<(), Fail<'gc>> {
@@ -316,104 +319,150 @@ impl<'gc> Interp<'gc> {
 
     fn inner_module_evaluation(
         &mut self,
-        index: usize,
+        entry: usize,
         dfs: &mut u32,
-        stack: &mut Vec<usize>,
+        scc_stack: &mut Vec<usize>,
     ) -> Result<(), Fail<'gc>> {
-        let status = self.module_progress[index].status;
-        if status == ST_EVALUATING_ASYNC || status == ST_EVALUATED {
-            if let Some(error) = self.module_progress[index].error {
+        struct Frame {
+            index: usize,
+            module_index: u32,
+            deps: Vec<usize>,
+            next_dep: usize,
+            last_dep: Option<usize>,
+        }
+
+        let mut frames: Vec<Frame> = Vec::new();
+        let entry_status = self.module_progress[entry].status;
+        if entry_status == ST_EVALUATING_ASYNC || entry_status == ST_EVALUATED {
+            if let Some(error) = self.module_progress[entry].error {
                 return Err(Fail::Throw(error));
             }
             return Ok(());
         }
-        if status == ST_EVALUATING {
+        if entry_status == ST_EVALUATING {
             return Ok(());
         }
-        self.module_progress[index].status = ST_EVALUATING;
-        let evaluated = self.inner_module_evaluation_body(index, dfs, stack);
-        if let Err(Fail::Throw(error)) = &evaluated
-            && self.module_progress[index].status != ST_EVALUATED
-        {
-            self.module_progress[index].error = Some(*error);
-            self.module_progress[index].status = ST_EVALUATED;
-            self.module_progress[index].done = true;
-            self.finish_import_waiters(index)?;
-        }
-        evaluated
-    }
+        let push_frame =
+            |this: &mut Self, index: usize, dfs: &mut u32, scc_stack: &mut Vec<usize>| -> Frame {
+                this.module_progress[index].status = ST_EVALUATING;
+                let module_index = *dfs;
+                this.module_progress[index].dfs_ancestor = module_index;
+                this.module_progress[index].pending = 0;
+                *dfs += 1;
+                scc_stack.push(index);
+                let deps = this.evaluation_list(index);
+                Frame {
+                    index,
+                    module_index,
+                    deps,
+                    next_dep: 0,
+                    last_dep: None,
+                }
+            };
+        frames.push(push_frame(self, entry, dfs, scc_stack));
 
-    fn inner_module_evaluation_body(
-        &mut self,
-        index: usize,
-        dfs: &mut u32,
-        stack: &mut Vec<usize>,
-    ) -> Result<(), Fail<'gc>> {
-        let module_index = *dfs;
-        self.module_progress[index].dfs_ancestor = module_index;
-        self.module_progress[index].pending = 0;
-        *dfs += 1;
-        stack.push(index);
-        let deps = self.evaluation_list(index);
-        for dep in deps {
-            self.inner_module_evaluation(dep, dfs, stack)?;
-            let dep_status = self.module_progress[dep].status;
-            let required = if dep_status == ST_EVALUATING {
-                let ancestor = self.module_progress[dep].dfs_ancestor;
-                let mine = self.module_progress[index].dfs_ancestor;
-                self.module_progress[index].dfs_ancestor = mine.min(ancestor);
-                dep
-            } else {
-                let root_id = self.module_progress[dep].cycle_root;
-                let root = if root_id == u32::MAX {
+        let result: Result<(), Fail<'gc>> = loop {
+            let Some(frame) = frames.last_mut() else {
+                break Ok(());
+            };
+            if let Some(dep) = frame.last_dep.take() {
+                let index = frame.index;
+                let dep_status = self.module_progress[dep].status;
+                let required = if dep_status == ST_EVALUATING {
+                    let ancestor = self.module_progress[dep].dfs_ancestor;
+                    let mine = self.module_progress[index].dfs_ancestor;
+                    self.module_progress[index].dfs_ancestor = mine.min(ancestor);
                     dep
                 } else {
-                    usize::try_from(root_id).unwrap_or(dep)
+                    let root_id = self.module_progress[dep].cycle_root;
+                    let root = if root_id == u32::MAX {
+                        dep
+                    } else {
+                        usize::try_from(root_id).unwrap_or(dep)
+                    };
+                    if let Some(error) = self.module_progress[root].error {
+                        break Err(Fail::Throw(error));
+                    }
+                    root
                 };
-                if let Some(error) = self.module_progress[root].error {
-                    return Err(Fail::Throw(error));
+                let waits = self.module_progress[required].order.is_some()
+                    && !self.module_progress[required].done;
+                if waits {
+                    self.module_progress[index].pending += 1;
+                    let parent = u32::try_from(index).unwrap_or(u32::MAX);
+                    self.module_progress[required].parents.push(parent);
                 }
-                root
+            }
+            if frame.next_dep < frame.deps.len() {
+                let dep = frame.deps[frame.next_dep];
+                frame.next_dep += 1;
+                frame.last_dep = Some(dep);
+                let dep_status = self.module_progress[dep].status;
+                if dep_status == ST_EVALUATING_ASYNC || dep_status == ST_EVALUATED {
+                    if let Some(error) = self.module_progress[dep].error {
+                        break Err(Fail::Throw(error));
+                    }
+                    continue;
+                }
+                if dep_status == ST_EVALUATING {
+                    continue;
+                }
+                frames.push(push_frame(self, dep, dfs, scc_stack));
+                continue;
+            }
+            let Some(frame) = frames.pop() else {
+                break Ok(());
             };
-            let waits = self.module_progress[required].order.is_some()
-                && !self.module_progress[required].done;
-            if waits {
-                self.module_progress[index].pending += 1;
-                let parent = u32::try_from(index).unwrap_or(u32::MAX);
-                self.module_progress[required].parents.push(parent);
-            }
-        }
-        let pending = self.module_progress[index].pending;
-        let has_tla = self.module_progress[index].has_tla;
-        if has_tla || pending > 0 {
-            let order = self.module_async_counter;
-            self.module_async_counter += 1;
-            self.module_progress[index].order = Some(order);
-            if pending == 0 {
-                self.execute_async_module(index)?;
-            }
-        } else {
-            self.execute_sync_module(index)?;
-        }
-        if self.module_progress[index].dfs_ancestor == module_index {
-            loop {
-                let required = stack
-                    .pop()
-                    .ok_or_else(|| host("module cycle stack underflow"))?;
-                if self.module_progress[required].order.is_none() {
-                    self.module_progress[required].status = ST_EVALUATED;
-                    self.finish_import_waiters(required)?;
+            let index = frame.index;
+            let pending = self.module_progress[index].pending;
+            let has_tla = self.module_progress[index].has_tla;
+            let exec_res = if has_tla || pending > 0 {
+                let order = self.module_async_counter;
+                self.module_async_counter += 1;
+                self.module_progress[index].order = Some(order);
+                if pending == 0 {
+                    self.execute_async_module(index)
                 } else {
-                    self.module_progress[required].status = ST_EVALUATING_ASYNC;
+                    Ok(())
                 }
-                self.module_progress[required].cycle_root =
-                    u32::try_from(index).unwrap_or(u32::MAX);
-                if required == index {
-                    break;
+            } else {
+                self.execute_sync_module(index)
+            };
+            if let Err(err) = exec_res {
+                frames.push(frame);
+                break Err(err);
+            }
+            if self.module_progress[index].dfs_ancestor == frame.module_index {
+                while let Some(required) = scc_stack.pop() {
+                    if self.module_progress[required].order.is_none() {
+                        self.module_progress[required].status = ST_EVALUATED;
+                        if let Err(err) = self.finish_import_waiters(required) {
+                            frames.push(frame);
+                            return Err(err);
+                        }
+                    } else {
+                        self.module_progress[required].status = ST_EVALUATING_ASYNC;
+                    }
+                    self.module_progress[required].cycle_root =
+                        u32::try_from(index).unwrap_or(u32::MAX);
+                    if required == index {
+                        break;
+                    }
+                }
+            }
+        };
+        if let Err(Fail::Throw(error)) = &result {
+            for frame in frames.into_iter().rev() {
+                let index = frame.index;
+                if self.module_progress[index].status != ST_EVALUATED {
+                    self.module_progress[index].error = Some(*error);
+                    self.module_progress[index].status = ST_EVALUATED;
+                    self.module_progress[index].done = true;
+                    let _ = self.finish_import_waiters(index);
                 }
             }
         }
-        Ok(())
+        result
     }
 
     fn execute_sync_module(&mut self, index: usize) -> Result<(), Fail<'gc>> {
@@ -576,57 +625,62 @@ impl<'gc> Interp<'gc> {
 
     pub(crate) fn async_module_rejected(
         &mut self,
-        index: usize,
+        entry: usize,
         error: Val<'gc>,
     ) -> Result<(), Fail<'gc>> {
-        if self.module_progress[index].status == ST_EVALUATED {
-            return Ok(());
-        }
-        self.module_progress[index].error = Some(error);
-        self.module_progress[index].status = ST_EVALUATED;
-        self.module_progress[index].done = true;
-        self.finish_import_waiters(index)?;
-        let parents = self.module_progress[index].parents.clone();
-        for parent in parents {
-            let parent = usize::try_from(parent).unwrap_or(usize::MAX);
-            self.async_module_rejected(parent, error)?;
+        let mut stack = vec![entry];
+        while let Some(index) = stack.pop() {
+            if self.module_progress[index].status == ST_EVALUATED {
+                continue;
+            }
+            self.module_progress[index].error = Some(error);
+            self.module_progress[index].status = ST_EVALUATED;
+            self.module_progress[index].done = true;
+            self.finish_import_waiters(index)?;
+            let parents = self.module_progress[index].parents.clone();
+            for parent in parents.into_iter().rev() {
+                stack.push(usize::try_from(parent).unwrap_or(usize::MAX));
+            }
         }
         Ok(())
     }
 
     fn gather_available_ancestors(
         &mut self,
-        index: usize,
+        entry: usize,
         ready: &mut Vec<usize>,
     ) -> Result<(), Fail<'gc>> {
-        let parents = self.module_progress[index].parents.clone();
-        for parent_id in parents {
-            let ancestor = usize::try_from(parent_id).unwrap_or(usize::MAX);
-            if ancestor >= self.module_progress.len() || ready.contains(&ancestor) {
-                continue;
-            }
-            let root_id = self.module_progress[ancestor].cycle_root;
-            let root = if root_id == u32::MAX {
-                ancestor
-            } else {
-                usize::try_from(root_id).unwrap_or(ancestor)
-            };
-            if self
-                .module_progress
-                .get(root)
-                .and_then(|module| module.error)
-                .is_some()
-            {
-                continue;
-            }
-            if self.module_progress[ancestor].pending == 0 {
-                return Err(host("async parent has no pending dependency"));
-            }
-            self.module_progress[ancestor].pending -= 1;
-            if self.module_progress[ancestor].pending == 0 {
-                ready.push(ancestor);
-                if !self.module_progress[ancestor].has_tla {
-                    self.gather_available_ancestors(ancestor, ready)?;
+        let mut stack = vec![entry];
+        while let Some(index) = stack.pop() {
+            let parents = self.module_progress[index].parents.clone();
+            for parent_id in parents.into_iter().rev() {
+                let ancestor = usize::try_from(parent_id).unwrap_or(usize::MAX);
+                if ancestor >= self.module_progress.len() || ready.contains(&ancestor) {
+                    continue;
+                }
+                let root_id = self.module_progress[ancestor].cycle_root;
+                let root = if root_id == u32::MAX {
+                    ancestor
+                } else {
+                    usize::try_from(root_id).unwrap_or(ancestor)
+                };
+                if self
+                    .module_progress
+                    .get(root)
+                    .and_then(|module| module.error)
+                    .is_some()
+                {
+                    continue;
+                }
+                if self.module_progress[ancestor].pending == 0 {
+                    return Err(host("async parent has no pending dependency"));
+                }
+                self.module_progress[ancestor].pending -= 1;
+                if self.module_progress[ancestor].pending == 0 {
+                    ready.push(ancestor);
+                    if !self.module_progress[ancestor].has_tla {
+                        stack.push(ancestor);
+                    }
                 }
             }
         }

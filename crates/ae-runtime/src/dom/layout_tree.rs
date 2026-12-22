@@ -386,6 +386,8 @@ pub struct LayoutArena {
     texts: usize,
     /// Roots of pruned `display: none` / unrendered subtrees.
     hidden: usize,
+    /// Unsupported elements or depth-guarded subtrees replaced with an empty box.
+    unsupported: usize,
 }
 
 impl LayoutArena {
@@ -445,12 +447,42 @@ impl LayoutArena {
         images: &std::collections::HashMap<NodeSlot, (u32, u32)>,
         shape_images: ae_layout::ShapeImageMap,
     ) -> Result<Self, LayoutTreeError> {
+        Self::build_inner(document, styles, fonts, images, shape_images, false)
+    }
+
+    /// [`Self::build_with_resources`] in tolerant mode: unsupported replaced
+    /// elements, unknown node types, and stack-budget cutoffs fall back to an
+    /// empty box and are counted in [`Self::unsupported_element_count`].
+    ///
+    /// # Errors
+    /// Returns [`LayoutTreeError::NoRootElement`], [`LayoutTreeError::MissingStyle`],
+    /// or [`LayoutTreeError::Dom`] on structural failures.
+    pub fn build_with_resources_tolerant(
+        document: &Document,
+        styles: &StyleMap,
+        fonts: Arc<FontSet>,
+        images: &std::collections::HashMap<NodeSlot, (u32, u32)>,
+        shape_images: ae_layout::ShapeImageMap,
+    ) -> Result<Self, LayoutTreeError> {
+        Self::build_inner(document, styles, fonts, images, shape_images, true)
+    }
+
+    fn build_inner(
+        document: &Document,
+        styles: &StyleMap,
+        fonts: Arc<FontSet>,
+        images: &std::collections::HashMap<NodeSlot, (u32, u32)>,
+        shape_images: ae_layout::ShapeImageMap,
+        tolerant: bool,
+    ) -> Result<Self, LayoutTreeError> {
         let root_slot = document_element(document)?;
         let mut builder = Builder {
             document,
             styles,
             images,
             hidden: 0,
+            unsupported: 0,
+            tolerant,
             counters: std::collections::HashMap::new(),
             quote_depth: 0,
         };
@@ -470,6 +502,7 @@ impl LayoutArena {
             slots,
             texts,
             hidden: builder.hidden,
+            unsupported: builder.unsupported,
         })
     }
 
@@ -510,6 +543,37 @@ impl LayoutArena {
             styles,
             reuse,
         )?)
+    }
+
+    /// [`Self::layout_reusing`] in tolerant mode: unsupported layout values and
+    /// stack-budget cutoffs fall back instead of failing the document, counted
+    /// in [`LayoutResult::unsupported_values`].
+    ///
+    /// # Errors
+    /// Returns [`LayoutTreeError::Layout`] on text/font failures.
+    pub fn layout_tolerant_reusing(
+        &self,
+        constraint: &ConstraintSpace,
+        reuse: &ae_layout::LayoutReuse,
+    ) -> Result<LayoutResult, LayoutTreeError> {
+        let mut styles = Vec::with_capacity(self.slots.len());
+        self.root.collect_styles(&mut styles);
+        let mut result = ae_layout::layout_tolerant_reusing(
+            &self.root(),
+            &self.fonts,
+            constraint,
+            &self.shape_images,
+            styles,
+            reuse,
+        )?;
+        result.unsupported_values = result.unsupported_values.saturating_add(self.unsupported);
+        Ok(result)
+    }
+
+    /// Number of unsupported elements or depth-guarded subtrees replaced with empty boxes.
+    #[must_use]
+    pub fn unsupported_element_count(&self) -> usize {
+        self.unsupported
     }
 
     /// The face set every box of this tree shapes against.
@@ -563,6 +627,8 @@ struct Builder<'a> {
     /// Intrinsic sizes of decoded image resources, keyed by DOM slot.
     images: &'a std::collections::HashMap<NodeSlot, (u32, u32)>,
     hidden: usize,
+    unsupported: usize,
+    tolerant: bool,
     /// Counter scopes visible at the current document-order position.
     counters: std::collections::HashMap<String, Vec<CounterScope>>,
     /// Open generated-content quote nesting depth (CSS 2.2 §12.3.2).
@@ -598,13 +664,37 @@ impl Builder<'_> {
             .ok_or(LayoutTreeError::MissingStyle(slot))
     }
 
+    fn fallback_element(
+        &mut self,
+        name: String,
+        slot: NodeSlot,
+        style: Arc<ComputedStyle>,
+        err: LayoutTreeError,
+    ) -> Result<OwnedElement, LayoutTreeError> {
+        if !self.tolerant {
+            return Err(err);
+        }
+        self.unsupported = self.unsupported.saturating_add(1);
+        Ok(OwnedElement {
+            name,
+            style,
+            node: slot,
+            first_line: None,
+            marker: None,
+            ran_in: false,
+            children: Vec::new(),
+        })
+    }
+
     /// Builds one element box and its children.
     fn element(
         &mut self,
         slot: NodeSlot,
         style: Arc<ComputedStyle>,
     ) -> Result<OwnedElement, LayoutTreeError> {
-        check_stack()?;
+        if let Err(err) = check_stack() {
+            return self.fallback_element(String::new(), slot, style, err);
+        }
         let name = self.document.element_local_name(slot)?.to_owned();
         let html = is_html_element(self.document, slot)?;
         self.apply_counter_actions(slot, &style)?;
@@ -684,8 +774,8 @@ impl Builder<'_> {
             // represent a soft line-break opportunity as U+200B ZERO WIDTH SPACE.
             return Ok(self.generated_element(slot, name, style, "\u{200B}".to_owned()));
         }
-        if html {
-            reject_unsupported_element(&name)?;
+        if html && let Err(err) = reject_unsupported_element(&name) {
+            return self.fallback_element(name, slot, style, err);
         }
         // CSS Generated Content 3 §2: on a non-replaced element a textual
         // `content` value replaces the element's contents with the generated
@@ -1072,7 +1162,13 @@ impl Builder<'_> {
         parent: NodeSlot,
         children: &mut Vec<OwnedNode>,
     ) -> Result<(), LayoutTreeError> {
-        check_stack()?;
+        if let Err(err) = check_stack() {
+            if self.tolerant {
+                self.unsupported = self.unsupported.saturating_add(1);
+                return Ok(());
+            }
+            return Err(err);
+        }
         let mut cursor = self.document.first_child(parent)?;
         while let Some(child) = cursor {
             if self.document.node_type(child)? == 1 && is_html_element(self.document, child)? {
@@ -1541,7 +1637,13 @@ impl Builder<'_> {
             }
             3 => self.text(slot, text_parent, children)?,
             8 | 10 => {}
-            other => return Err(unsupported("node-type", &other.to_string())),
+            other => {
+                if self.tolerant {
+                    self.unsupported = self.unsupported.saturating_add(1);
+                } else {
+                    return Err(unsupported("node-type", &other.to_string()));
+                }
+            }
         }
         Ok(())
     }

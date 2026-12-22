@@ -90,6 +90,8 @@ pub struct LayoutResult {
     /// block) is skipped rather than failing the document. This counts the
     /// skipped subtrees so the gap is measured rather than silent.
     pub dropped_out_of_flow: usize,
+    /// Unsupported layout values or depth-guarded subtrees replaced with a fallback.
+    pub unsupported_values: usize,
 }
 
 /// Lays out `root` in `constraint`.
@@ -157,6 +159,41 @@ pub fn layout_reusing(
     )
 }
 
+/// [`layout_reusing`] in tolerant mode: unsupported layout values and stack-budget
+/// cutoffs fall back instead of failing the document, counted in
+/// [`LayoutResult::unsupported_values`].
+///
+/// # Errors
+/// Returns [`LayoutError::Text`] when shaping or font selection fails.
+pub fn layout_tolerant_reusing(
+    root: &ElementNode<'_>,
+    fonts: &std::sync::Arc<FontSet>,
+    constraint: &ConstraintSpace,
+    shape_images: &crate::shape_image::ShapeImageMap,
+    styles: Vec<std::sync::Arc<ComputedStyle>>,
+    reuse: &LayoutReuse,
+) -> Result<LayoutResult, LayoutError> {
+    let _guard = crate::error::FallbackGuard::enter();
+    let mut result = match layout_reusing(root, fonts, constraint, shape_images, styles, reuse) {
+        Ok(res) => res,
+        Err(LayoutError::Unsupported { .. }) => {
+            crate::error::record_fallback();
+            let mut fragment = block::empty_box().fragment;
+            fragment.node = root.node;
+            LayoutResult {
+                fragment_tree: FragmentTree { root: fragment },
+                break_token: None,
+                query_containers: Vec::new(),
+                dropped_out_of_flow: 0,
+                unsupported_values: 0,
+            }
+        }
+        Err(err) => return Err(err),
+    };
+    result.unsupported_values = crate::error::FallbackGuard::count();
+    Ok(result)
+}
+
 /// Lays out `root`, resuming at `break_token` when a previous fragment broke.
 ///
 /// # Errors
@@ -201,9 +238,23 @@ fn layout_with_break_and_resources(
         cache,
     );
     let mut exclusions = ExclusionSpace::new();
-    let mut laid = block::layout_block(root, &ctx, &mut exclusions)?;
+    let mut laid = match block::layout_block(root, &ctx, &mut exclusions) {
+        Ok(laid) => laid,
+        Err(LayoutError::Unsupported { .. }) if crate::error::fallback_enabled() => {
+            crate::error::record_fallback();
+            block::empty_box()
+        }
+        Err(err) => return Err(err),
+    };
     crate::flow::apply_sticky(&mut laid.fragment, constraint);
-    crate::marker::place(root, &mut laid.fragment, fonts, break_token)?;
+    let marker_res = crate::marker::place(root, &mut laid.fragment, fonts, break_token);
+    if let Err(LayoutError::Unsupported { .. }) = &marker_res
+        && crate::error::fallback_enabled()
+    {
+        crate::error::record_fallback();
+    } else {
+        marker_res?;
+    }
     Ok(LayoutResult {
         fragment_tree: FragmentTree {
             root: laid.fragment,
@@ -211,5 +262,6 @@ fn layout_with_break_and_resources(
         break_token: laid.break_token,
         query_containers: laid.containers,
         dropped_out_of_flow: laid.dropped_out_of_flow,
+        unsupported_values: 0,
     })
 }

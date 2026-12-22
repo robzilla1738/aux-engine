@@ -384,6 +384,8 @@ pub struct RenderDiagnostics {
     /// Every skipped subtree is counted here and the page still renders; the
     /// count is the status of that gap, not a silent drop.
     pub dropped_out_of_flow: usize,
+    /// Unsupported layout values, elements, or depth-guarded subtrees that fell back.
+    pub unsupported_layout_values: usize,
     /// Glyph outlines painted from a variable face's default instance because
     /// the glyph atlas key carries no variation coordinates.
     pub variable_font_glyphs: usize,
@@ -872,13 +874,21 @@ pub fn prepare_live_document_scene(
         || !image_store.paint.by_url.is_empty()
         || !image_store.paint.frames.is_empty()
         || cascade.sheet_count > cascade.inline_styles;
-    let svg = ae_runtime::dom::svg::layout_viewports(
+    let mut svg_unsupported_layout = 0usize;
+    let svg = match ae_runtime::dom::svg::layout_viewports(
         document,
         &cascade.styles,
         &laid.fragment_tree,
         &fonts,
-    )
-    .map_err(RenderError::Layout)?;
+    ) {
+        Ok(svg) => svg,
+        Err(LayoutTreeError::Unsupported { .. }) => {
+            svg_unsupported_layout = 1;
+            ae_runtime::dom::svg::SvgContent::default()
+        }
+        Err(err) => return Err(RenderError::Layout(err)),
+    };
+    let _ = svg_unsupported_layout;
     image_store.paint.svg = svg.fills;
     image_store.paint.frames =
         rasterize_nested_frames(&laid.fragment_tree.root, &cascade.styles, &options, &frames)?;

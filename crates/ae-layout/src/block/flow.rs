@@ -820,7 +820,11 @@ pub(super) fn push_inline<'a>(
         && !is_block_level(used.display)
         && !is_atomic_inline(used.display)
     {
-        return Err(LayoutError::unsupported("position", "sticky"));
+        if crate::error::fallback_enabled() {
+            crate::error::record_fallback();
+        } else {
+            return Err(LayoutError::unsupported("position", "sticky"));
+        }
     }
     if used.float_side.is_some() {
         let mut item = InlineItem::new(origin, InlineBody::Float(element));

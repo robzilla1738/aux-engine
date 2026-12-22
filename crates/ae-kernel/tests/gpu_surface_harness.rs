@@ -24,6 +24,58 @@ fn gpu_proc_binary() -> Result<PathBuf, Box<dyn std::error::Error>> {
     Ok(target_dir.join("ae-gpu-proc"))
 }
 
+fn sigkill(pid: u32) -> Result<(), Box<dyn std::error::Error>> {
+    let status = Command::new("kill")
+        .args(["-9", &pid.to_string()])
+        .status()?;
+    assert!(status.success());
+    Ok(())
+}
+
+/// Kills the GPU child and requires a bounded, typed crash report.
+///
+/// `kill` returns before the process is gone, so the child may still answer for a
+/// moment. The first operation it no longer answers must report the crash.
+fn kill_and_await_crash_report(
+    service: &mut GpuService,
+    pid: u32,
+) -> Result<(), Box<dyn std::error::Error>> {
+    sigkill(pid)?;
+    let started = Instant::now();
+    loop {
+        let answered = service
+            .create_swapchain(2, 32, 32, 4)
+            .and_then(|_| service.destroy_swapchain(2));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "operations against a killed child must fail fast"
+        );
+        match answered {
+            Ok(()) => {}
+            Err(GpuServiceError::ChildCrashed(_)) => return Ok(()),
+            Err(other) => return Err(other.into()),
+        }
+    }
+}
+
+/// A death the broker has time to notice is reported too, not hidden behind a
+/// silent restart that would lose the caller's swapchains.
+fn noticed_death_is_reported_before_restart(
+    service: &mut GpuService,
+    pid: u32,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let restarts = service.stats().restarts;
+    sigkill(pid)?;
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(matches!(
+        service.ensure_running(),
+        Err(GpuServiceError::ChildCrashed(_))
+    ));
+    assert_ne!(service.ensure_running()?, pid);
+    assert_eq!(service.stats().restarts, restarts + 1);
+    Ok(())
+}
+
 #[test]
 fn sandboxed_gpu_proc_10k_frames_exact_once_and_kill_recovery()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -116,19 +168,7 @@ fn sandboxed_gpu_proc_10k_frames_exact_once_and_kill_recovery()
     service.destroy_swapchain(1)?;
     drop(imported);
 
-    // Kill the GPU child directly and verify bounded failure + clean auto-restart.
-    let kill_rc = Command::new("kill")
-        .args(["-9", &pid1.to_string()])
-        .status()?;
-    assert!(kill_rc.success());
-
-    let started = Instant::now();
-    let chain2 = service.create_swapchain(2, 32, 32, 4);
-    assert!(
-        chain2.is_err(),
-        "first op against killed child must fail fast"
-    );
-    assert!(started.elapsed() < Duration::from_secs(2));
+    kill_and_await_crash_report(&mut service, pid1)?;
 
     let chain_recovered = service.create_swapchain(2, 32, 32, 4)?;
     assert_eq!(chain_recovered.buffer_count, 4);
@@ -142,20 +182,7 @@ fn sandboxed_gpu_proc_10k_frames_exact_once_and_kill_recovery()
     service.release_buffer(2, frame.slot, frame.signaled_value)?;
     service.destroy_swapchain(2)?;
 
-    // A death the broker has time to notice must be reported too, not hidden
-    // behind a silent restart that would lose the caller's swapchains.
-    let kill_rc = Command::new("kill")
-        .args(["-9", &pid2.to_string()])
-        .status()?;
-    assert!(kill_rc.success());
-    std::thread::sleep(Duration::from_millis(200));
-    assert!(matches!(
-        service.ensure_running(),
-        Err(GpuServiceError::ChildCrashed(_))
-    ));
-    let pid3 = service.ensure_running()?;
-    assert_ne!(pid3, pid2);
-    assert_eq!(service.stats().restarts, 2);
+    noticed_death_is_reported_before_restart(&mut service, pid2)?;
     service.shutdown();
     Ok(())
 }

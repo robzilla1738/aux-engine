@@ -1441,14 +1441,27 @@ mod tests {
         assert!(status.success(), "kill -9 failed");
 
         // The same live tab keeps running without reload and observes every committed write.
-        let after_kill = tab
-            .evaluate(
-                "localStorage.getItem('session') + ':' + \
-                 localStorage.getItem('counter') + ':' + \
-                 sessionStorage.getItem('ephemeral')",
-            )
-            .map_err(|e| e.to_string())?;
-        assert_eq!(after_kill, "keep-me:42:tab-alive");
+        // `kill` returns before the worker is gone (on Linux it dies through its PID
+        // namespace supervisor), so read until the restart is seen: each read must be right.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let after_kill = tab
+                .evaluate(
+                    "localStorage.getItem('session') + ':' + \
+                     localStorage.getItem('counter') + ':' + \
+                     sessionStorage.getItem('ephemeral')",
+                )
+                .map_err(|e| e.to_string())?;
+            assert_eq!(after_kill, "keep-me:42:tab-alive");
+            if partition.storage_process_restarts() != Some(0) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "storage process was not restarted after SIGKILL"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         assert_eq!(partition.storage_process_restarts(), Some(1));
         assert_ne!(partition.storage_process_pid(), Some(initial_pid));
 

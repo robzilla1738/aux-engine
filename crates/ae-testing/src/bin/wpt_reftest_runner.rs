@@ -15,6 +15,9 @@
 //! `wpt_reftest_runner --tests <dir> --out <json> [--out-dir <dir>] [--suite <label>]`
 //! `                   [--corpus-root <dir>] [--channel-threshold N] [--pixel-budget N]`
 //! `                   [--artifact-paths record|none] [--filter <substring>] [--limit N]`
+//! `                   [--chrome <path> | --use-pinned-chrome]`
+//! `                   [--chrome-channel-threshold N] [--chrome-pixel-budget N]`
+//! `                   [--chrome-timeout-ms N] [--chrome-only-when-self-pass]`
 //!
 //! A completed run exits zero even when tests fail: conformance state belongs in
 //! the JSON evidence, not in the process status. Argument, corpus, and
@@ -31,8 +34,14 @@
 //! no `rel=match` link is still selected when a sibling `<stem>-ref` document
 //! exists. A declared reference that is external, missing, or outside the
 //! corpus root is recorded as a `skip` with the reason, never silently dropped.
-//! `rel=mismatch` links are discovered and reported as explicit skips rather
-//! than misinterpreted as positive sibling comparisons.
+//! `rel=mismatch` (`!=`) links are executed directly: the test must differ from
+//! every declared mismatch reference outside the comparison tolerance. Tests
+//! with both `rel=match` and `rel=mismatch` links must match at least one
+//! positive reference and differ from every mismatch reference. When
+//! `--chrome` or `--use-pinned-chrome` is supplied, Chrome captures an
+//! 800x600 screenshot of the test document as an independent second oracle;
+//! `self_reference` and `chrome` columns are always reported separately so
+//! identical-wrong renders are surfaced as `false_positive_self_pass`.
 //!
 //! # Comparison policy
 //!
@@ -90,6 +99,10 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use ae_codec::decode_png;
 use ae_layout::LayoutError;
@@ -97,10 +110,10 @@ use ae_paint::PaintError;
 use ae_raster::{LinearColor, RasterError};
 use ae_runtime::dom::layout_tree::LayoutTreeError;
 use ae_shell_headless::render::{RenderError, RenderOptions, render_html, render_xhtml};
-use ae_specgen::{JsonValue, to_json_string_pretty};
+use ae_specgen::{JsonValue, parse_json, to_json_string_pretty};
 use ae_testing::receipt::{
-    CorpusInfo, EmitReceiptParams, ReceiptCounts, SelectionInfo, SelectionKind, now_rfc3339_utc,
-    probe_git, write_receipt_for_report,
+    CorpusInfo, EmitReceiptParams, ReceiptCounts, ReferenceInfo, SelectionInfo, SelectionKind,
+    now_rfc3339_utc, parse_receipt_json, probe_git, write_receipt_for_report,
 };
 
 /// Receipt schema frozen by `tools/evidence/bundle.py`.
@@ -115,6 +128,20 @@ const VIEWPORT_HEIGHT: f64 = 600.0;
 const DEFAULT_CHANNEL_THRESHOLD: u8 = 0;
 /// Default maximum number of pixels allowed to differ at all.
 const DEFAULT_PIXEL_BUDGET: u64 = 0;
+/// Default wall-clock budget for one headless Chrome screenshot.
+const DEFAULT_CHROME_TIMEOUT_MS: u64 = 15_000;
+/// Deterministic headless Chrome flags producing an exact 800x600 viewport PNG.
+const CHROME_FLAGS: &[&str] = &[
+    "--headless=new",
+    "--disable-gpu",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--hide-scrollbars",
+    "--force-device-scale-factor=1",
+    "--window-size=800,600",
+    "--virtual-time-budget=2000",
+];
+static CHROME_PROFILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn main() {
     if let Err(message) = run() {
@@ -139,6 +166,31 @@ struct RunnerArgs {
     artifact_paths: bool,
     filter: Option<String>,
     limit: Option<usize>,
+    chrome: Option<PathBuf>,
+    use_pinned_chrome: bool,
+    chrome_channel_threshold: Option<u8>,
+    chrome_pixel_budget: Option<u64>,
+    chrome_timeout_ms: u64,
+    chrome_only_when_self_pass: bool,
+}
+
+fn next_arg<'a>(args: &'a [String], index: &mut usize, flag: &str) -> Result<&'a str, String> {
+    *index += 1;
+    args.get(*index)
+        .map(String::as_str)
+        .ok_or_else(|| format!("missing {flag} value"))
+}
+
+fn parse_threshold(value: &str, flag: &str) -> Result<u8, String> {
+    value
+        .parse::<u8>()
+        .map_err(|_| format!("{flag} must be an integer 0..=255, got '{value}'"))
+}
+
+fn parse_budget(value: &str, flag: &str) -> Result<u64, String> {
+    value
+        .parse::<u64>()
+        .map_err(|_| format!("{flag} must be a non-negative integer, got '{value}'"))
 }
 
 fn parse_args(args: &[String]) -> Result<RunnerArgs, String> {
@@ -152,56 +204,31 @@ fn parse_args(args: &[String]) -> Result<RunnerArgs, String> {
     let mut artifact_paths = true;
     let mut filter = None;
     let mut limit = None;
+    let mut chrome = None;
+    let mut use_pinned_chrome = false;
+    let mut chrome_channel_threshold = None;
+    let mut chrome_pixel_budget = None;
+    let mut chrome_timeout_ms = DEFAULT_CHROME_TIMEOUT_MS;
+    let mut chrome_only_when_self_pass = false;
     let mut index = 1;
     while index < args.len() {
-        match args[index].as_str() {
-            "--tests" => {
-                index += 1;
-                tests = Some(PathBuf::from(
-                    args.get(index).ok_or("missing --tests value")?,
-                ));
-            }
-            "--out" => {
-                index += 1;
-                out = Some(PathBuf::from(args.get(index).ok_or("missing --out value")?));
-            }
-            "--out-dir" => {
-                index += 1;
-                out_dir = Some(PathBuf::from(
-                    args.get(index).ok_or("missing --out-dir value")?,
-                ));
-            }
-            "--suite" => {
-                index += 1;
-                suite = Some(args.get(index).ok_or("missing --suite value")?.clone());
-            }
+        let flag = args[index].as_str();
+        match flag {
+            "--tests" => tests = Some(PathBuf::from(next_arg(args, &mut index, flag)?)),
+            "--out" => out = Some(PathBuf::from(next_arg(args, &mut index, flag)?)),
+            "--out-dir" => out_dir = Some(PathBuf::from(next_arg(args, &mut index, flag)?)),
+            "--suite" => suite = Some(next_arg(args, &mut index, flag)?.to_owned()),
             "--corpus-root" => {
-                index += 1;
-                corpus_root = Some(PathBuf::from(
-                    args.get(index).ok_or("missing --corpus-root value")?,
-                ));
+                corpus_root = Some(PathBuf::from(next_arg(args, &mut index, flag)?));
             }
             "--channel-threshold" => {
-                index += 1;
-                let value = args.get(index).ok_or("missing --channel-threshold value")?;
-                channel_threshold = value.parse::<u8>().map_err(|_| {
-                    format!("--channel-threshold must be an integer 0..=255, got '{value}'")
-                })?;
+                channel_threshold = parse_threshold(next_arg(args, &mut index, flag)?, flag)?;
             }
             "--pixel-budget" => {
-                index += 1;
-                let value = args.get(index).ok_or("missing --pixel-budget value")?;
-                pixel_budget = value.parse::<u64>().map_err(|_| {
-                    format!("--pixel-budget must be a non-negative integer, got '{value}'")
-                })?;
+                pixel_budget = parse_budget(next_arg(args, &mut index, flag)?, flag)?;
             }
             "--artifact-paths" => {
-                index += 1;
-                artifact_paths = match args
-                    .get(index)
-                    .ok_or("missing --artifact-paths value")?
-                    .as_str()
-                {
+                artifact_paths = match next_arg(args, &mut index, flag)? {
                     "record" => true,
                     "none" => false,
                     other => {
@@ -211,17 +238,32 @@ fn parse_args(args: &[String]) -> Result<RunnerArgs, String> {
                     }
                 };
             }
-            "--filter" => {
-                index += 1;
-                filter = Some(args.get(index).ok_or("missing --filter value")?.clone());
-            }
+            "--filter" => filter = Some(next_arg(args, &mut index, flag)?.to_owned()),
             "--limit" => {
-                index += 1;
-                let value = args.get(index).ok_or("missing --limit value")?;
+                let value = next_arg(args, &mut index, flag)?;
                 limit = Some(value.parse::<usize>().map_err(|_| {
                     format!("--limit must be a non-negative integer, got '{value}'")
                 })?);
             }
+            "--chrome" => chrome = Some(PathBuf::from(next_arg(args, &mut index, flag)?)),
+            "--use-pinned-chrome" => use_pinned_chrome = true,
+            "--chrome-channel-threshold" => {
+                chrome_channel_threshold =
+                    Some(parse_threshold(next_arg(args, &mut index, flag)?, flag)?);
+            }
+            "--chrome-pixel-budget" => {
+                chrome_pixel_budget = Some(parse_budget(next_arg(args, &mut index, flag)?, flag)?);
+            }
+            "--chrome-timeout-ms" => {
+                let value = next_arg(args, &mut index, flag)?;
+                chrome_timeout_ms = value.parse::<u64>().map_err(|_| {
+                    format!("--chrome-timeout-ms must be a positive integer, got '{value}'")
+                })?;
+                if chrome_timeout_ms == 0 {
+                    return Err("--chrome-timeout-ms must be > 0".to_owned());
+                }
+            }
+            "--chrome-only-when-self-pass" => chrome_only_when_self_pass = true,
             other => return Err(format!("unknown argument '{other}'")),
         }
         index += 1;
@@ -239,6 +281,12 @@ fn parse_args(args: &[String]) -> Result<RunnerArgs, String> {
         artifact_paths,
         filter,
         limit,
+        chrome,
+        use_pinned_chrome,
+        chrome_channel_threshold,
+        chrome_pixel_budget,
+        chrome_timeout_ms,
+        chrome_only_when_self_pass,
     })
 }
 
@@ -255,6 +303,14 @@ fn run() -> Result<(), String> {
         .clone()
         .unwrap_or_else(|| suite_label(&args.tests));
     let default_out_dir = Path::new("target/wpt-reftest").join(&suite);
+    let chrome_oracle = if args.chrome.is_some() || args.use_pinned_chrome {
+        Some(resolve_chrome(
+            args.chrome.as_deref(),
+            Duration::from_millis(args.chrome_timeout_ms),
+        )?)
+    } else {
+        None
+    };
     let options = SuiteOptions {
         tests: absolute(&cwd, &args.tests),
         corpus_root: absolute(&cwd, args.corpus_root.as_deref().unwrap_or(&args.tests)),
@@ -267,6 +323,12 @@ fn run() -> Result<(), String> {
         filter: args.filter.clone(),
         limit: args.limit,
         suite: suite.clone(),
+        chrome: chrome_oracle.clone(),
+        chrome_channel_threshold: args
+            .chrome_channel_threshold
+            .unwrap_or(args.channel_threshold),
+        chrome_pixel_budget: args.chrome_pixel_budget.unwrap_or(args.pixel_budget),
+        chrome_only_when_self_pass: args.chrome_only_when_self_pass,
     };
     let report = run_suite(&options)?;
     let ended_at = now_rfc3339_utc();
@@ -274,6 +336,7 @@ fn run() -> Result<(), String> {
     write_json(&args.out, &json)?;
 
     let counters = report.counters();
+    let chrome_counters = report.chrome_counters();
     let counts = ReceiptCounts::from_buckets(
         u64::try_from(counters.passed).unwrap_or(0),
         u64::try_from(counters.failed).unwrap_or(0),
@@ -300,12 +363,27 @@ fn run() -> Result<(), String> {
             JsonValue::Number(f64::from(args.channel_threshold)),
         ),
         (
+            "chromeChannelThreshold".to_owned(),
+            JsonValue::Number(f64::from(options.chrome_channel_threshold)),
+        ),
+        (
+            "chromePixelBudget".to_owned(),
+            #[allow(clippy::cast_precision_loss)]
+            JsonValue::Number(options.chrome_pixel_budget as f64),
+        ),
+        (
             "pixelBudget".to_owned(),
             #[allow(clippy::cast_precision_loss)]
             JsonValue::Number(args.pixel_budget as f64),
         ),
     ]));
-    write_receipt_for_report(
+    let reference = chrome_oracle.as_ref().map(|oracle| ReferenceInfo {
+        name: "chrome-for-testing".to_owned(),
+        version: (!oracle.version.is_empty()).then(|| oracle.version.clone()),
+        sha256: Some(oracle.sha256.clone()),
+        flags: CHROME_FLAGS.iter().map(|flag| (*flag).to_owned()).collect(),
+    });
+    let receipt_path = write_receipt_for_report(
         &args.out,
         EmitReceiptParams {
             gate: format!("wpt/reftest/{suite}"),
@@ -324,9 +402,9 @@ fn run() -> Result<(), String> {
             },
             counts,
             tolerance,
-            timeout_ms: None,
+            timeout_ms: chrome_oracle.as_ref().map(|_| args.chrome_timeout_ms),
             process_model: "in-process".to_owned(),
-            reference: None,
+            reference,
             design: None,
             estimate: None,
             aa: None,
@@ -334,15 +412,21 @@ fn run() -> Result<(), String> {
         },
     )
     .map_err(|error| error.to_string())?;
+    enrich_sidecar_receipt(&receipt_path, &report)?;
     let _ = writeln!(
         std::io::stdout().lock(),
-        "wpt reftest {}: {} tests: {} pass, {} fail, {} error, {} skip -> {}",
+        "wpt reftest {}: {} tests: self_reference({} pass, {} fail, {} error, {} skip) chrome({} pass, {} fail, {} error, {} unmeasured, {} false_positive_self_pass) -> {}",
         report.suite,
         counters.total(),
         counters.passed,
         counters.failed,
         counters.errors,
         counters.skipped,
+        chrome_counters.passed,
+        chrome_counters.failed,
+        chrome_counters.errors,
+        chrome_counters.unmeasured,
+        chrome_counters.false_positive_self_passes,
         args.out.display()
     );
     Ok(())
@@ -453,11 +537,64 @@ fn validate_counters(counters: Counters, rows: usize) -> Result<(), String> {
 // Discovery
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MatchKind {
+    Match,
+    Mismatch,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ComparisonKind {
+    Match,
+    Mismatch,
+    Mixed,
+}
+
+impl ComparisonKind {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Match => "match",
+            Self::Mismatch => "mismatch",
+            Self::Mixed => "mixed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReferenceSpec {
+    kind: MatchKind,
+    path: PathBuf,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Pair {
     name: String,
     test: PathBuf,
-    reference: PathBuf,
+    references: Vec<ReferenceSpec>,
+}
+
+impl Pair {
+    fn comparison_kind(&self) -> ComparisonKind {
+        let has_match = self.references.iter().any(|r| r.kind == MatchKind::Match);
+        let has_mismatch = self
+            .references
+            .iter()
+            .any(|r| r.kind == MatchKind::Mismatch);
+        match (has_match, has_mismatch) {
+            (true, true) => ComparisonKind::Mixed,
+            (false, true) => ComparisonKind::Mismatch,
+            _ => ComparisonKind::Match,
+        }
+    }
+
+    #[cfg(test)]
+    fn primary_reference(&self) -> Option<&Path> {
+        self.references
+            .iter()
+            .find(|r| r.kind == MatchKind::Match)
+            .or_else(|| self.references.first())
+            .map(|r| r.path.as_path())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -508,53 +645,68 @@ fn discover_pairs(tests: &Path, corpus_root: &Path) -> Result<Discovery, String>
     for test in documents {
         let name = display_relative(&test, tests);
         let html = read_text(&test)?;
-        let references = match_references(&html);
-        if has_mismatch_reference(&html) {
-            discovery.skipped.push(SkipCase {
-                name,
-                reason: "rel=mismatch comparisons are not yet supported".to_owned(),
-            });
+        let matches = match_references(&html);
+        let mismatches = mismatch_references(&html);
+        let test_dir = test.parent().unwrap_or(tests);
+        if matches.is_empty() && mismatches.is_empty() {
+            let sibling = sibling_reference(&test);
+            if sibling.is_file() {
+                discovery.pairs.push(Pair {
+                    name,
+                    test,
+                    references: vec![ReferenceSpec {
+                        kind: MatchKind::Match,
+                        path: sibling,
+                    }],
+                });
+            }
             continue;
         }
-        let test_dir = test.parent().unwrap_or(tests);
-        match references.len() {
-            0 => {
-                let sibling = sibling_reference(&test);
-                if sibling.is_file() {
-                    discovery.pairs.push(Pair {
-                        name,
-                        test,
-                        reference: sibling,
-                    });
+        let mut references = Vec::with_capacity(matches.len() + mismatches.len());
+        let mut skip_reason = None;
+        for (kind, label, list) in [
+            (MatchKind::Match, "match", matches),
+            (MatchKind::Mismatch, "mismatch", mismatches),
+        ] {
+            for maybe_href in list {
+                match maybe_href {
+                    None => {
+                        skip_reason = Some(format!("rel={label} link has no href attribute"));
+                        break;
+                    }
+                    Some(href) => match resolve_reference(corpus_root, test_dir, &href) {
+                        Ok(reference) if reference.is_file() => {
+                            references.push(ReferenceSpec {
+                                kind,
+                                path: reference,
+                            });
+                        }
+                        Ok(reference) => {
+                            skip_reason = Some(format!(
+                                "missing {label} reference '{}'",
+                                display_relative(&reference, corpus_root)
+                            ));
+                            break;
+                        }
+                        Err(reason) => {
+                            skip_reason = Some(reason);
+                            break;
+                        }
+                    },
                 }
             }
-            1 => match &references[0] {
-                None => discovery.skipped.push(SkipCase {
-                    name,
-                    reason: "rel=match link has no href attribute".to_owned(),
-                }),
-                Some(href) => match resolve_reference(corpus_root, test_dir, href) {
-                    Ok(reference) if reference.is_file() => {
-                        discovery.pairs.push(Pair {
-                            name,
-                            test,
-                            reference,
-                        });
-                    }
-                    Ok(reference) => discovery.skipped.push(SkipCase {
-                        name,
-                        reason: format!(
-                            "missing reference '{}'",
-                            display_relative(&reference, corpus_root)
-                        ),
-                    }),
-                    Err(reason) => discovery.skipped.push(SkipCase { name, reason }),
-                },
-            },
-            count => discovery.skipped.push(SkipCase {
+            if skip_reason.is_some() {
+                break;
+            }
+        }
+        if let Some(reason) = skip_reason {
+            discovery.skipped.push(SkipCase { name, reason });
+        } else {
+            discovery.pairs.push(Pair {
                 name,
-                reason: format!("{count} rel=match links (multiple references are not supported)"),
-            }),
+                test,
+                references,
+            });
         }
     }
     Ok(discovery)
@@ -628,14 +780,24 @@ fn match_references(html: &str) -> Vec<Option<String>> {
     references
 }
 
-fn has_mismatch_reference(html: &str) -> bool {
-    link_tags(html).iter().any(|tag| {
+/// Returns one entry per `<link rel="mismatch">`: the href, or `None` when absent.
+fn mismatch_references(html: &str) -> Vec<Option<String>> {
+    let mut references = Vec::new();
+    for tag in link_tags(html) {
         let attributes = parse_attributes(tag);
-        attributes.get("rel").is_some_and(|rel| {
-            rel.split_ascii_whitespace()
-                .any(|token| token.eq_ignore_ascii_case("mismatch"))
-        })
-    })
+        if attributes
+            .get("rel")
+            .is_some_and(|rel| rel_has_mismatch(rel))
+        {
+            references.push(attributes.get("href").cloned());
+        }
+    }
+    references
+}
+
+fn rel_has_mismatch(rel: &str) -> bool {
+    rel.split_ascii_whitespace()
+        .any(|token| token.eq_ignore_ascii_case("mismatch"))
 }
 
 fn rel_has_match(rel: &str) -> bool {
@@ -1311,6 +1473,325 @@ fn classify_render_error(error: &RenderError) -> RenderOutcome {
 }
 
 // ---------------------------------------------------------------------------
+// Chrome second-oracle capture
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct ChromeOracle {
+    path: PathBuf,
+    version: String,
+    sha256: String,
+    timeout: Duration,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChromeStatus {
+    Pass,
+    Fail,
+    Error,
+    Unmeasured,
+}
+
+impl ChromeStatus {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Fail => "fail",
+            Self::Error => "error",
+            Self::Unmeasured => "unmeasured",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ChromeOutcome {
+    status: ChromeStatus,
+    max_channel_delta: Option<u8>,
+    differing_pixels: Option<u64>,
+    size: Option<(u32, u32)>,
+    reason: Option<String>,
+}
+
+impl ChromeOutcome {
+    const fn unmeasured() -> Self {
+        Self {
+            status: ChromeStatus::Unmeasured,
+            max_channel_delta: None,
+            differing_pixels: None,
+            size: None,
+            reason: None,
+        }
+    }
+
+    fn error(reason: String) -> Self {
+        Self {
+            status: ChromeStatus::Error,
+            max_channel_delta: None,
+            differing_pixels: None,
+            size: None,
+            reason: Some(reason),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ChromeCounters {
+    passed: usize,
+    failed: usize,
+    errors: usize,
+    unmeasured: usize,
+    false_positive_self_passes: usize,
+}
+
+impl ChromeCounters {
+    fn of(cases: &[CaseResult]) -> Self {
+        let mut out = Self::default();
+        for case in cases {
+            match case.chrome.status {
+                ChromeStatus::Pass => out.passed += 1,
+                ChromeStatus::Fail => out.failed += 1,
+                ChromeStatus::Error => out.errors += 1,
+                ChromeStatus::Unmeasured => out.unmeasured += 1,
+            }
+            if case.false_positive_self_pass {
+                out.false_positive_self_passes += 1;
+            }
+        }
+        out
+    }
+}
+
+fn resolve_chrome(explicit: Option<&Path>, timeout: Duration) -> Result<ChromeOracle, String> {
+    let path = if let Some(p) = explicit {
+        p.to_path_buf()
+    } else if let Ok(env_path) = env::var("AE_CHROME_BIN")
+        && !env_path.is_empty()
+    {
+        PathBuf::from(env_path)
+    } else {
+        find_pinned_chrome()?
+    };
+    if !path.is_file() {
+        return Err(format!("chrome binary not found at {}", path.display()));
+    }
+    let version_out = Command::new(&path)
+        .arg("--version")
+        .output()
+        .map_err(|err| format!("read chrome version {}: {err}", path.display()))?;
+    let version = String::from_utf8_lossy(&version_out.stdout)
+        .trim()
+        .to_owned();
+    let bytes = fs::read(&path).map_err(|err| format!("hash chrome {}: {err}", path.display()))?;
+    Ok(ChromeOracle {
+        path,
+        version,
+        sha256: sha256_hex(&bytes),
+        timeout,
+    })
+}
+
+fn find_pinned_chrome() -> Result<PathBuf, String> {
+    let pins = fs::read_to_string("corpus-pins.toml")
+        .map_err(|err| format!("read corpus-pins.toml: {err}"))?;
+    let version = parse_chrome_pin_version(&pins)
+        .ok_or("corpus-pins.toml missing [oracle.chrome-for-testing] version")?;
+    let rel = if cfg!(target_os = "macos") {
+        format!(
+            "oracles/chrome-for-testing/{version}/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"
+        )
+    } else {
+        format!("oracles/chrome-for-testing/{version}/chrome-linux64/chrome")
+    };
+    let mut roots = Vec::new();
+    for var in ["AUX_CORPORA_DIR", "AUX_CORPORA_ROOT"] {
+        if let Ok(val) = env::var(var)
+            && !val.is_empty()
+        {
+            roots.push(PathBuf::from(val));
+        }
+    }
+    roots.push(PathBuf::from(".corpora"));
+    if let Ok(out) = Command::new("git")
+        .args(["rev-parse", "--git-common-dir"])
+        .output()
+        && out.status.success()
+    {
+        let common = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if let Some(parent) = Path::new(&common).parent() {
+            roots.push(parent.join(".corpora"));
+        }
+    }
+    for root in roots {
+        let candidate = root.join(&rel);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    Err(format!(
+        "pinned chrome-for-testing {version} not found under AUX_CORPORA_DIR/AUX_CORPORA_ROOT/.corpora (pass --chrome)"
+    ))
+}
+
+fn parse_chrome_pin_version(pins: &str) -> Option<String> {
+    let mut in_section = false;
+    for line in pins.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            in_section = trimmed == "[oracle.chrome-for-testing]";
+            continue;
+        }
+        if in_section && let Some(rest) = trimmed.strip_prefix("version") {
+            let value = rest.trim_start().strip_prefix('=')?.trim();
+            return value
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .map(ToOwned::to_owned);
+        }
+    }
+    None
+}
+
+fn path_to_file_url(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let mut out = String::from(if raw.starts_with('/') {
+        "file://"
+    } else {
+        "file:///"
+    });
+    for byte in raw.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' | b':' => {
+                out.push(char::from(byte));
+            }
+            _ => {
+                let _ = write!(out, "%{byte:02X}");
+            }
+        }
+    }
+    out
+}
+
+struct EphemeralDir(PathBuf);
+
+impl EphemeralDir {
+    fn create(label: &str) -> Result<Self, String> {
+        let seq = CHROME_PROFILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = env::temp_dir().join(format!("ae-reftest-{label}-{}-{seq}", std::process::id()));
+        fs::create_dir_all(&path)
+            .map_err(|err| format!("create temp dir {}: {err}", path.display()))?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for EphemeralDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn capture_chrome_screenshot(
+    oracle: &ChromeOracle,
+    test_path: &Path,
+    out_png: &Path,
+) -> Result<(Vec<u8>, Image), String> {
+    if let Some(parent) = out_png.parent() {
+        fs::create_dir_all(parent).map_err(|err| format!("create {}: {err}", parent.display()))?;
+    }
+    let _ = fs::remove_file(out_png);
+    let profile = EphemeralDir::create("chrome-profile")?;
+    let mut cmd = Command::new(&oracle.path);
+    cmd.args(CHROME_FLAGS)
+        .arg(format!("--user-data-dir={}", profile.0.display()))
+        .arg(format!("--screenshot={}", out_png.display()))
+        .arg(path_to_file_url(test_path))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| format!("spawn chrome {}: {err}", oracle.path.display()))?;
+    let deadline = Instant::now() + oracle.timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "chrome screenshot timed out after {}ms",
+                        oracle.timeout.as_millis()
+                    ));
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("wait chrome: {err}"));
+            }
+        }
+    };
+    if !status.success() {
+        return Err(format!("chrome exited with {status}"));
+    }
+    let png = fs::read(out_png)
+        .map_err(|err| format!("read chrome screenshot {}: {err}", out_png.display()))?;
+    let decoded = decode_png(&png).map_err(|err| format!("decode chrome png: {err}"))?;
+    let image = Image {
+        width: decoded.width(),
+        height: decoded.height(),
+        rgba: decoded.rgba().to_vec(),
+    };
+    Ok((png, image))
+}
+
+fn evaluate_chrome_against_actual(
+    actual: &Image,
+    chrome: &Image,
+    channel_threshold: u8,
+    pixel_budget: u64,
+) -> ChromeOutcome {
+    let comparison = compare_images(actual, chrome);
+    let (status, reason) = comparison.verdict_within(DifferenceWindow {
+        min_threshold: 0,
+        threshold: channel_threshold,
+        min_pixel_budget: 0,
+        pixel_budget,
+    });
+    ChromeOutcome {
+        status: match status {
+            Status::Pass => ChromeStatus::Pass,
+            _ => ChromeStatus::Fail,
+        },
+        max_channel_delta: Some(comparison.max_channel_delta),
+        differing_pixels: Some(comparison.differing_pixels),
+        size: Some((chrome.width, chrome.height)),
+        reason: (!reason.is_empty()).then_some(reason),
+    }
+}
+
+fn mismatch_verdict(comparison: Comparison, window: DifferenceWindow) -> (Status, String) {
+    let differs = comparison.actual_size != comparison.expected_size
+        || comparison.max_channel_delta > window.threshold
+        || comparison.differing_pixels > window.pixel_budget;
+    if differs {
+        (Status::Pass, String::new())
+    } else {
+        (
+            Status::Fail,
+            format!(
+                "mismatch reference matched within tolerance (channel delta {} <= {}, differing pixels {} <= {})",
+                comparison.max_channel_delta,
+                window.threshold,
+                comparison.differing_pixels,
+                window.pixel_budget
+            ),
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Suite execution
 // ---------------------------------------------------------------------------
 
@@ -1327,6 +1808,10 @@ struct SuiteOptions {
     filter: Option<String>,
     limit: Option<usize>,
     suite: String,
+    chrome: Option<ChromeOracle>,
+    chrome_channel_threshold: u8,
+    chrome_pixel_budget: u64,
+    chrome_only_when_self_pass: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1340,13 +1825,18 @@ struct Artifact {
 struct CaseResult {
     name: String,
     status: Status,
+    comparison_kind: Option<ComparisonKind>,
     threshold: u8,
     pixel_budget: u64,
     max_channel_delta: Option<u8>,
     differing_pixels: Option<u64>,
+    mismatch_max_channel_delta: Option<u8>,
+    mismatch_differing_pixels: Option<u64>,
     actual: Option<Side>,
     expected: Option<Side>,
     reason: Option<String>,
+    chrome: ChromeOutcome,
+    false_positive_self_pass: bool,
     artifacts: Vec<Artifact>,
 }
 
@@ -1355,13 +1845,18 @@ impl CaseResult {
         Self {
             name,
             status: Status::Skip,
+            comparison_kind: None,
             threshold,
             pixel_budget,
             max_channel_delta: None,
             differing_pixels: None,
+            mismatch_max_channel_delta: None,
+            mismatch_differing_pixels: None,
             actual: None,
             expected: None,
             reason: Some(reason),
+            chrome: ChromeOutcome::unmeasured(),
+            false_positive_self_pass: false,
             artifacts: Vec::new(),
         }
     }
@@ -1373,12 +1868,17 @@ struct Report {
     background: LinearColor,
     threshold: u8,
     pixel_budget: u64,
+    chrome_oracle: Option<ChromeOracle>,
     cases: Vec<CaseResult>,
 }
 
 impl Report {
     fn counters(&self) -> Counters {
         Counters::of(&self.cases)
+    }
+
+    fn chrome_counters(&self) -> ChromeCounters {
+        ChromeCounters::of(&self.cases)
     }
 }
 
@@ -1426,26 +1926,33 @@ fn run_suite(options: &SuiteOptions) -> Result<Report, String> {
         background: options.background,
         threshold: options.channel_threshold,
         pixel_budget: options.pixel_budget,
+        chrome_oracle: options.chrome.clone(),
         cases,
     })
 }
 
+#[allow(clippy::too_many_lines)]
 fn execute_case(pair: &Pair, options: &SuiteOptions) -> Result<CaseResult, String> {
     let test_html = read_text(&pair.test)?;
-    let reference_html = read_text(&pair.reference)?;
+    let kind = pair.comparison_kind();
+    let primary_idx = pair
+        .references
+        .iter()
+        .position(|r| r.kind == MatchKind::Match)
+        .unwrap_or(0);
+    let primary_ref_html = read_text(&pair.references[primary_idx].path)?;
     let window = effective_window(
         options.channel_threshold,
         options.pixel_budget,
         &test_html,
-        &reference_html,
+        &primary_ref_html,
     );
     let threshold = window.threshold;
     let pixel_budget = window.pixel_budget;
     let actual = render_path(&pair.test, &test_html, options);
-    let expected = render_path(&pair.reference, &reference_html, options);
-    let mut artifacts = Vec::new();
     let artifact_dir = options.out_dir.join(artifact_slug(&pair.name));
     let record_paths = options.record_artifact_paths;
+    let mut artifacts = Vec::new();
     if let RenderOutcome::Rendered { png, .. } = &actual {
         record_artifact(
             &artifact_dir,
@@ -1456,74 +1963,210 @@ fn execute_case(pair: &Pair, options: &SuiteOptions) -> Result<CaseResult, Strin
             &mut artifacts,
         )?;
     }
-    if let RenderOutcome::Rendered { png, .. } = &expected {
-        record_artifact(
-            &artifact_dir,
-            "expected",
-            png,
-            &options.cwd,
-            record_paths,
-            &mut artifacts,
-        )?;
+
+    let mut rendered_refs = Vec::with_capacity(pair.references.len());
+    for (idx, spec) in pair.references.iter().enumerate() {
+        let html = if idx == primary_idx {
+            primary_ref_html.clone()
+        } else {
+            read_text(&spec.path)?
+        };
+        let outcome = render_path(&spec.path, &html, options);
+        if idx == primary_idx
+            && let RenderOutcome::Rendered { png, .. } = &outcome
+        {
+            record_artifact(
+                &artifact_dir,
+                "expected",
+                png,
+                &options.cwd,
+                record_paths,
+                &mut artifacts,
+            )?;
+        } else if spec.kind == MatchKind::Mismatch
+            && kind == ComparisonKind::Mixed
+            && let RenderOutcome::Rendered { png, .. } = &outcome
+        {
+            record_artifact(
+                &artifact_dir,
+                "mismatch_expected",
+                png,
+                &options.cwd,
+                record_paths,
+                &mut artifacts,
+            )?;
+        }
+        rendered_refs.push((spec.kind, outcome));
     }
 
+    let primary_expected_side = rendered_refs
+        .get(primary_idx)
+        .and_then(|(_, outcome)| outcome_side(outcome));
     let mut case = CaseResult {
         name: pair.name.clone(),
         status: Status::Error,
+        comparison_kind: Some(kind),
         threshold,
         pixel_budget,
         max_channel_delta: None,
         differing_pixels: None,
+        mismatch_max_channel_delta: None,
+        mismatch_differing_pixels: None,
         actual: outcome_side(&actual),
-        expected: outcome_side(&expected),
+        expected: primary_expected_side,
         reason: None,
+        chrome: ChromeOutcome::unmeasured(),
+        false_positive_self_pass: false,
         artifacts,
     };
 
-    match (actual, expected) {
-        (
-            RenderOutcome::Rendered {
-                image: actual,
-                side: actual_side,
-                ..
-            },
-            RenderOutcome::Rendered {
-                image: expected,
-                side: expected_side,
-                ..
-            },
-        ) => {
-            if actual_side.reftest_wait || expected_side.reftest_wait {
-                let side = if actual_side.reftest_wait {
-                    "actual"
-                } else {
-                    "expected"
-                };
-                case.reason = Some(format!(
-                    "{side}: reftest-wait class remained after the deterministic event loop idled"
-                ));
+    let actual_image = match &actual {
+        RenderOutcome::Rendered { image, side, .. } => {
+            if side.reftest_wait {
+                case.reason = Some(
+                    "actual: reftest-wait class remained after the deterministic event loop idled"
+                        .to_owned(),
+                );
+                None
             } else {
-                let comparison = compare_images(&actual, &expected);
-                let (status, reason) = comparison.verdict_within(window);
-                case.status = status;
-                case.max_channel_delta = Some(comparison.max_channel_delta);
-                case.differing_pixels = Some(comparison.differing_pixels);
-                if !reason.is_empty() {
-                    case.reason = Some(reason);
+                Some(image)
+            }
+        }
+        RenderOutcome::Unsupported(reason) => {
+            case.reason = Some(format!("actual: {reason}"));
+            None
+        }
+        RenderOutcome::Failed(detail) => {
+            case.reason = Some(format!("actual: {detail}"));
+            None
+        }
+    };
+
+    if let Some(actual_img) = actual_image {
+        let mut match_seen = false;
+        let mut match_passed = false;
+        let mut best_match_cmp: Option<Comparison> = None;
+        let mut best_match_reason = String::new();
+        let mut mismatch_failed_reason: Option<String> = None;
+        let mut mismatch_cmp: Option<Comparison> = None;
+        let mut ref_error: Option<String> = None;
+
+        for (ref_kind, outcome) in &rendered_refs {
+            let (expected_img, expected_side) = match outcome {
+                RenderOutcome::Rendered { image, side, .. } => (image, side),
+                RenderOutcome::Unsupported(reason) => {
+                    ref_error = Some(format!("expected: {reason}"));
+                    break;
+                }
+                RenderOutcome::Failed(detail) => {
+                    ref_error = Some(format!("expected: {detail}"));
+                    break;
+                }
+            };
+            if expected_side.reftest_wait {
+                ref_error = Some(
+                    "expected: reftest-wait class remained after the deterministic event loop idled"
+                        .to_owned(),
+                );
+                break;
+            }
+            let cmp = compare_images(actual_img, expected_img);
+            match ref_kind {
+                MatchKind::Match => {
+                    match_seen = true;
+                    let (st, rsn) = cmp.verdict_within(window);
+                    if st == Status::Pass {
+                        match_passed = true;
+                        best_match_cmp = Some(cmp);
+                        best_match_reason.clear();
+                    } else if !match_passed
+                        && best_match_cmp.is_none_or(|prev| {
+                            (cmp.max_channel_delta, cmp.differing_pixels)
+                                < (prev.max_channel_delta, prev.differing_pixels)
+                        })
+                    {
+                        best_match_cmp = Some(cmp);
+                        best_match_reason = rsn;
+                    }
+                }
+                MatchKind::Mismatch => {
+                    let (st, rsn) = mismatch_verdict(cmp, window);
+                    mismatch_cmp = Some(cmp);
+                    if st == Status::Fail && mismatch_failed_reason.is_none() {
+                        mismatch_failed_reason = Some(rsn);
+                    }
                 }
             }
         }
-        (RenderOutcome::Unsupported(reason), _) => {
-            case.reason = Some(format!("actual: {reason}"));
+
+        if let Some(err) = ref_error {
+            case.status = Status::Error;
+            case.reason = Some(err);
+        } else {
+            if let Some(cmp) = mismatch_cmp {
+                case.mismatch_max_channel_delta = Some(cmp.max_channel_delta);
+                case.mismatch_differing_pixels = Some(cmp.differing_pixels);
+            }
+            if match_seen {
+                if let Some(cmp) = best_match_cmp {
+                    case.max_channel_delta = Some(cmp.max_channel_delta);
+                    case.differing_pixels = Some(cmp.differing_pixels);
+                }
+                if !match_passed {
+                    case.status = Status::Fail;
+                    case.reason = Some(best_match_reason);
+                } else if let Some(rsn) = mismatch_failed_reason {
+                    case.status = Status::Fail;
+                    case.reason = Some(rsn);
+                } else {
+                    case.status = Status::Pass;
+                }
+            } else if let Some(rsn) = mismatch_failed_reason {
+                case.status = Status::Fail;
+                if let Some(cmp) = mismatch_cmp {
+                    case.max_channel_delta = Some(cmp.max_channel_delta);
+                    case.differing_pixels = Some(cmp.differing_pixels);
+                }
+                case.reason = Some(rsn);
+            } else {
+                // Mismatch pass: emit `differing_pixels` (required by `bundle.py` when
+                // side counts are present) while omitting `max_channel_delta` so
+                // `aux-engine-wpt-reftest/1` validation never mistakes a passing `!=`
+                // delta for a `==` threshold violation.
+                if let Some(cmp) = mismatch_cmp {
+                    case.differing_pixels = Some(cmp.differing_pixels);
+                }
+                case.status = Status::Pass;
+            }
         }
-        (_, RenderOutcome::Unsupported(reason)) => {
-            case.reason = Some(format!("expected: {reason}"));
-        }
-        (RenderOutcome::Failed(detail), _) => {
-            case.reason = Some(format!("actual: {detail}"));
-        }
-        (_, RenderOutcome::Failed(detail)) => {
-            case.reason = Some(format!("expected: {detail}"));
+
+        let should_run_chrome = options.chrome.is_some()
+            && (!options.chrome_only_when_self_pass || case.status == Status::Pass);
+        if should_run_chrome && let Some(oracle) = &options.chrome {
+            let chrome_png_path = artifact_dir.join("chrome.png");
+            match capture_chrome_screenshot(oracle, &pair.test, &chrome_png_path) {
+                Ok((png, chrome_img)) => {
+                    record_artifact(
+                        &artifact_dir,
+                        "chrome",
+                        &png,
+                        &options.cwd,
+                        record_paths,
+                        &mut case.artifacts,
+                    )?;
+                    case.chrome = evaluate_chrome_against_actual(
+                        actual_img,
+                        &chrome_img,
+                        options.chrome_channel_threshold,
+                        options.chrome_pixel_budget,
+                    );
+                }
+                Err(reason) => {
+                    case.chrome = ChromeOutcome::error(reason);
+                }
+            }
+            case.false_positive_self_pass =
+                case.status == Status::Pass && case.chrome.status == ChromeStatus::Fail;
         }
     }
     Ok(case)
@@ -1745,6 +2388,47 @@ fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
 // Receipt JSON
 // ---------------------------------------------------------------------------
 
+fn columns_json(report: &Report) -> JsonValue {
+    let counters = report.counters();
+    let chrome = report.chrome_counters();
+    let mut self_col = BTreeMap::new();
+    self_col.insert("passed".to_owned(), json_count(counters.passed));
+    self_col.insert("failed".to_owned(), json_count(counters.failed));
+    self_col.insert("errors".to_owned(), json_count(counters.errors));
+    self_col.insert("skipped".to_owned(), json_count(counters.skipped));
+    self_col.insert("total".to_owned(), json_count(counters.total()));
+    self_col.insert("executed".to_owned(), json_count(counters.executed()));
+
+    let mut chrome_col = BTreeMap::new();
+    chrome_col.insert("passed".to_owned(), json_count(chrome.passed));
+    chrome_col.insert("failed".to_owned(), json_count(chrome.failed));
+    chrome_col.insert("errors".to_owned(), json_count(chrome.errors));
+    chrome_col.insert("unmeasured".to_owned(), json_count(chrome.unmeasured));
+    chrome_col.insert(
+        "false_positive_self_passes".to_owned(),
+        json_count(chrome.false_positive_self_passes),
+    );
+
+    JsonValue::Object(BTreeMap::from([
+        ("self_reference".to_owned(), JsonValue::Object(self_col)),
+        ("chrome".to_owned(), JsonValue::Object(chrome_col)),
+    ]))
+}
+
+fn enrich_sidecar_receipt(receipt_path: &Path, report: &Report) -> Result<(), String> {
+    let raw = fs::read_to_string(receipt_path)
+        .map_err(|error| format!("read sidecar {}: {error}", receipt_path.display()))?;
+    let mut value = parse_json(&raw).map_err(|error| error.to_string())?;
+    let JsonValue::Object(ref mut map) = value else {
+        return Err("sidecar receipt is not a JSON object".to_owned());
+    };
+    map.insert("columns".to_owned(), columns_json(report));
+    let encoded = format!("{}\n", to_json_string_pretty(&value));
+    parse_receipt_json(&encoded).map_err(|error| error.to_string())?;
+    fs::write(receipt_path, encoded)
+        .map_err(|error| format!("write sidecar {}: {error}", receipt_path.display()))
+}
+
 fn receipt_json(report: &Report) -> String {
     let counters = report.counters();
     let mut root = BTreeMap::new();
@@ -1771,6 +2455,34 @@ fn receipt_json(report: &Report) -> String {
     };
     policy.insert("background".to_owned(), JsonValue::String(background));
     root.insert("policy".to_owned(), JsonValue::Object(policy));
+    root.insert("columns".to_owned(), columns_json(report));
+    let oracle_json = match &report.chrome_oracle {
+        Some(oracle) => JsonValue::Object(BTreeMap::from([
+            (
+                "name".to_owned(),
+                JsonValue::String("chrome-for-testing".to_owned()),
+            ),
+            (
+                "version".to_owned(),
+                JsonValue::String(oracle.version.clone()),
+            ),
+            (
+                "sha256".to_owned(),
+                JsonValue::String(oracle.sha256.clone()),
+            ),
+            (
+                "flags".to_owned(),
+                JsonValue::Array(
+                    CHROME_FLAGS
+                        .iter()
+                        .map(|f| JsonValue::String((*f).to_owned()))
+                        .collect(),
+                ),
+            ),
+        ])),
+        None => JsonValue::Null,
+    };
+    root.insert("chrome_oracle".to_owned(), oracle_json);
 
     root.insert(
         "tests".to_owned(),
@@ -1785,6 +2497,57 @@ fn receipt_json(report: &Report) -> String {
     format!("{}\n", to_json_string_pretty(&JsonValue::Object(root)))
 }
 
+fn self_reference_column_json(case: &CaseResult) -> JsonValue {
+    let mut self_col = BTreeMap::new();
+    self_col.insert(
+        "status".to_owned(),
+        JsonValue::String(case.status.as_str().to_owned()),
+    );
+    if let Some(kind) = case.comparison_kind {
+        self_col.insert(
+            "comparison_kind".to_owned(),
+            JsonValue::String(kind.as_str().to_owned()),
+        );
+    }
+    if let Some(delta) = case.max_channel_delta.or(case.mismatch_max_channel_delta) {
+        self_col.insert(
+            "max_channel_delta".to_owned(),
+            JsonValue::Number(f64::from(delta)),
+        );
+    }
+    if let Some(pixels) = case.differing_pixels.or(case.mismatch_differing_pixels) {
+        self_col.insert("differing_pixels".to_owned(), json_u64(pixels));
+    }
+    if let Some(reason) = &case.reason {
+        self_col.insert("reason".to_owned(), JsonValue::String(reason.clone()));
+    }
+    JsonValue::Object(self_col)
+}
+
+fn chrome_column_json(chrome: &ChromeOutcome) -> JsonValue {
+    let mut chrome_col = BTreeMap::new();
+    chrome_col.insert(
+        "status".to_owned(),
+        JsonValue::String(chrome.status.as_str().to_owned()),
+    );
+    if let Some(delta) = chrome.max_channel_delta {
+        chrome_col.insert(
+            "max_channel_delta".to_owned(),
+            JsonValue::Number(f64::from(delta)),
+        );
+    }
+    if let Some(pixels) = chrome.differing_pixels {
+        chrome_col.insert("differing_pixels".to_owned(), json_u64(pixels));
+    }
+    if let Some((w, h)) = chrome.size {
+        chrome_col.insert("size".to_owned(), JsonValue::String(format!("{w}x{h}")));
+    }
+    if let Some(reason) = &chrome.reason {
+        chrome_col.insert("reason".to_owned(), JsonValue::String(reason.clone()));
+    }
+    JsonValue::Object(chrome_col)
+}
+
 fn case_json(case: &CaseResult) -> JsonValue {
     let mut row = BTreeMap::new();
     row.insert("name".to_owned(), JsonValue::String(case.name.clone()));
@@ -1792,6 +2555,12 @@ fn case_json(case: &CaseResult) -> JsonValue {
         "status".to_owned(),
         JsonValue::String(case.status.as_str().to_owned()),
     );
+    if let Some(kind) = case.comparison_kind {
+        row.insert(
+            "comparison_kind".to_owned(),
+            JsonValue::String(kind.as_str().to_owned()),
+        );
+    }
     row.insert(
         "threshold".to_owned(),
         JsonValue::Number(f64::from(case.threshold)),
@@ -1806,6 +2575,24 @@ fn case_json(case: &CaseResult) -> JsonValue {
     if let Some(pixels) = case.differing_pixels {
         row.insert("differing_pixels".to_owned(), json_u64(pixels));
     }
+    if let Some(delta) = case.mismatch_max_channel_delta {
+        row.insert(
+            "mismatch_max_channel_delta".to_owned(),
+            JsonValue::Number(f64::from(delta)),
+        );
+    }
+    if let Some(pixels) = case.mismatch_differing_pixels {
+        row.insert("mismatch_differing_pixels".to_owned(), json_u64(pixels));
+    }
+    row.insert(
+        "self_reference".to_owned(),
+        self_reference_column_json(case),
+    );
+    row.insert("chrome".to_owned(), chrome_column_json(&case.chrome));
+    row.insert(
+        "false_positive_self_pass".to_owned(),
+        JsonValue::Bool(case.false_positive_self_pass),
+    );
     for (role, side) in [("actual", case.actual), ("expected", case.expected)] {
         if let Some(side) = side {
             let (width, height) = side.size;
@@ -1928,6 +2715,10 @@ mod tests {
             filter: None,
             limit: None,
             suite: "unit".to_owned(),
+            chrome: None,
+            chrome_channel_threshold: DEFAULT_CHANNEL_THRESHOLD,
+            chrome_pixel_budget: DEFAULT_PIXEL_BUDGET,
+            chrome_only_when_self_pass: false,
         }
     }
 
@@ -2031,20 +2822,168 @@ mod tests {
     }
 
     #[test]
-    fn mismatch_links_are_explicit_skips_not_positive_siblings()
+    fn mismatch_links_are_discovered_and_evaluated_as_inequality()
     -> Result<(), Box<dyn std::error::Error>> {
         let tree = TempTree::new("mismatch")?;
         tree.write(
-            "case.html",
-            r#"<!doctype html><link rel="mismatch" href="case-ref.html"><div></div>"#,
+            "same.html",
+            r#"<!doctype html><link rel="mismatch" href="same-ref.html"><body style="margin:0"><div style="width:20px;height:20px;background:red"></div></body>"#,
         )?;
-        tree.write("case-ref.html", "<!doctype html><div></div>")?;
+        tree.write(
+            "same-ref.html",
+            r#"<!doctype html><body style="margin:0"><div style="width:20px;height:20px;background:red"></div></body>"#,
+        )?;
+        tree.write(
+            "diff.html",
+            r#"<!doctype html><link rel="mismatch" href="diff-ref.html"><body style="margin:0"><div style="width:20px;height:20px;background:green"></div></body>"#,
+        )?;
+        tree.write(
+            "diff-ref.html",
+            r#"<!doctype html><body style="margin:0"><div style="width:20px;height:20px;background:red"></div></body>"#,
+        )?;
 
         let discovery = discover_pairs(&tree.root, &tree.root)?;
-        assert_eq!(discovery.pairs.len(), 0);
-        assert_eq!(discovery.skipped.len(), 1);
-        assert_eq!(discovery.skipped[0].name, "case.html");
-        assert!(discovery.skipped[0].reason.contains("rel=mismatch"));
+        assert_eq!(discovery.skipped.len(), 0);
+        assert_eq!(discovery.pairs.len(), 2);
+        assert_eq!(
+            discovery.pairs[0].comparison_kind(),
+            ComparisonKind::Mismatch
+        );
+
+        let report = run_suite(&render_options(&tree.root))?;
+        let diff_case = &report.cases[0];
+        let same_case = &report.cases[1];
+        assert_eq!(diff_case.name, "diff.html");
+        assert_eq!(diff_case.status, Status::Pass);
+        // Bundle validator rejects `status=pass` rows carrying `max_channel_delta > threshold`.
+        assert!(diff_case.max_channel_delta.is_none());
+        assert!(diff_case.mismatch_max_channel_delta.unwrap_or(0) > 0);
+        assert_eq!(same_case.name, "same.html");
+        assert_eq!(same_case.status, Status::Fail);
+        assert_eq!(same_case.max_channel_delta, Some(0));
+        assert!(
+            same_case
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.contains("mismatch reference matched"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_match_and_mismatch_references_enforce_both() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let tree = TempTree::new("mixed")?;
+        let green = r#"<!doctype html><body style="margin:0"><div style="width:16px;height:16px;background:rgb(0,128,0)"></div></body>"#;
+        let red = r#"<!doctype html><body style="margin:0"><div style="width:16px;height:16px;background:rgb(255,0,0)"></div></body>"#;
+        tree.write(
+            "ok.html",
+            r#"<!doctype html><link rel="match" href="green.html"><link rel="mismatch" href="red.html"><body style="margin:0"><div style="width:16px;height:16px;background:rgb(0,128,0)"></div></body>"#,
+        )?;
+        tree.write(
+            "bad.html",
+            r#"<!doctype html><link rel="match" href="green.html"><link rel="mismatch" href="green.html"><body style="margin:0"><div style="width:16px;height:16px;background:rgb(0,128,0)"></div></body>"#,
+        )?;
+        tree.write("green.html", green)?;
+        tree.write("red.html", red)?;
+
+        let report = run_suite(&render_options(&tree.root))?;
+        assert_eq!(report.cases[0].name, "bad.html");
+        assert_eq!(report.cases[0].comparison_kind, Some(ComparisonKind::Mixed));
+        assert_eq!(report.cases[0].status, Status::Fail);
+        assert_eq!(report.cases[1].name, "ok.html");
+        assert_eq!(report.cases[1].comparison_kind, Some(ComparisonKind::Mixed));
+        assert_eq!(report.cases[1].status, Status::Pass);
+        assert_eq!(report.cases[1].max_channel_delta, Some(0));
+        assert!(report.cases[1].mismatch_max_channel_delta.unwrap_or(0) > 0);
+        Ok(())
+    }
+
+    #[test]
+    fn chrome_oracle_catches_identical_wrong_self_reference_pass() {
+        // Negative control: both test and ref rendered identically wrong (red), so
+        // self-reference falsely passes, while the Chrome oracle column (green) catches it.
+        let aux_wrong = solid(8, 8, [255, 0, 0, 255]);
+        let chrome_right = solid(8, 8, [0, 128, 0, 255]);
+        let chrome_outcome = evaluate_chrome_against_actual(&aux_wrong, &chrome_right, 0, 0);
+        assert_eq!(chrome_outcome.status, ChromeStatus::Fail);
+        assert_eq!(chrome_outcome.max_channel_delta, Some(255));
+        assert_eq!(chrome_outcome.differing_pixels, Some(64));
+
+        let case = CaseResult {
+            name: "both-wrong.html".to_owned(),
+            status: Status::Pass,
+            comparison_kind: Some(ComparisonKind::Match),
+            threshold: 0,
+            pixel_budget: 0,
+            max_channel_delta: Some(0),
+            differing_pixels: Some(0),
+            mismatch_max_channel_delta: None,
+            mismatch_differing_pixels: None,
+            actual: Some(Side {
+                size: (8, 8),
+                ..Side::default()
+            }),
+            expected: Some(Side {
+                size: (8, 8),
+                ..Side::default()
+            }),
+            reason: None,
+            chrome: chrome_outcome,
+            false_positive_self_pass: true,
+            artifacts: Vec::new(),
+        };
+        let report = Report {
+            suite: "neg".to_owned(),
+            background: LinearColor::WHITE,
+            threshold: 0,
+            pixel_budget: 0,
+            chrome_oracle: None,
+            cases: vec![case],
+        };
+        let cc = report.chrome_counters();
+        assert_eq!(cc.failed, 1);
+        assert_eq!(cc.false_positive_self_passes, 1);
+        assert_eq!(report.counters().passed, 1);
+        let json = receipt_json(&report);
+        assert!(json.contains("\"false_positive_self_pass\": true"));
+        assert!(json.contains("\"false_positive_self_passes\": 1"));
+        assert!(json.contains("\"self_reference\""));
+        assert!(json.contains("\"chrome\""));
+    }
+
+    #[test]
+    fn encodes_file_urls_and_parses_chrome_args_and_pins() -> Result<(), String> {
+        assert_eq!(
+            path_to_file_url(Path::new("/tmp/a b#1.html")),
+            "file:///tmp/a%20b%231.html"
+        );
+        let pins = "[oracle.node-v8]\nversion = \"26.13.1\"\n[oracle.chrome-for-testing]\nversion = \"160.0.8195.7\"\n";
+        assert_eq!(
+            parse_chrome_pin_version(pins).as_deref(),
+            Some("160.0.8195.7")
+        );
+        let args = vec![
+            "runner".to_owned(),
+            "--tests".to_owned(),
+            "t".to_owned(),
+            "--out".to_owned(),
+            "o.json".to_owned(),
+            "--use-pinned-chrome".to_owned(),
+            "--chrome-channel-threshold".to_owned(),
+            "4".to_owned(),
+            "--chrome-pixel-budget".to_owned(),
+            "12".to_owned(),
+            "--chrome-timeout-ms".to_owned(),
+            "5000".to_owned(),
+            "--chrome-only-when-self-pass".to_owned(),
+        ];
+        let parsed = parse_args(&args)?;
+        assert!(parsed.use_pinned_chrome);
+        assert_eq!(parsed.chrome_channel_threshold, Some(4));
+        assert_eq!(parsed.chrome_pixel_budget, Some(12));
+        assert_eq!(parsed.chrome_timeout_ms, 5000);
+        assert!(parsed.chrome_only_when_self_pass);
         Ok(())
     }
 
@@ -2177,11 +3116,21 @@ mod tests {
         // `shared.html` is a reference, not a test: it has no match link and no
         // `-ref` sibling, so it is not selected.
         assert_eq!(names, vec!["a.html", "b.html"]);
-        assert_eq!(discovery.pairs[0].reference, tree.path("a-ref.html"));
-        assert_eq!(discovery.pairs[1].reference, tree.path("shared.html"));
+        assert_eq!(
+            discovery.pairs[0].primary_reference(),
+            Some(tree.path("a-ref.html").as_path())
+        );
+        assert_eq!(
+            discovery.pairs[1].primary_reference(),
+            Some(tree.path("shared.html").as_path())
+        );
         assert_eq!(discovery.skipped.len(), 1);
         assert_eq!(discovery.skipped[0].name, "c.html");
-        assert!(discovery.skipped[0].reason.contains("missing reference"));
+        assert!(
+            discovery.skipped[0]
+                .reason
+                .contains("missing match reference")
+        );
         Ok(())
     }
 
@@ -2208,8 +3157,8 @@ mod tests {
             .collect();
         assert_eq!(names, vec!["nested/a.xht", "z.html"]);
         assert_eq!(
-            discovery.pairs[0].reference,
-            tree.path("nested/refs/a-ref.xht")
+            discovery.pairs[0].primary_reference(),
+            Some(tree.path("nested/refs/a-ref.xht").as_path())
         );
         Ok(())
     }
@@ -2225,7 +3174,10 @@ mod tests {
 
         let discovery = discover_pairs(&tree.root, &tree.root)?;
         assert_eq!(discovery.pairs.len(), 1);
-        assert_eq!(discovery.pairs[0].reference, tree.path("case-ref.html"));
+        assert_eq!(
+            discovery.pairs[0].primary_reference(),
+            Some(tree.path("case-ref.html").as_path())
+        );
         Ok(())
     }
 
@@ -2250,10 +3202,13 @@ mod tests {
         let case = CaseResult {
             name: "case.html".to_owned(),
             status: Status::Pass,
+            comparison_kind: Some(ComparisonKind::Match),
             threshold: 0,
             pixel_budget: 0,
             max_channel_delta: Some(0),
             differing_pixels: Some(0),
+            mismatch_max_channel_delta: None,
+            mismatch_differing_pixels: None,
             actual: Some(Side {
                 size: (40, 20),
                 ..Side::default()
@@ -2263,6 +3218,8 @@ mod tests {
                 ..Side::default()
             }),
             reason: None,
+            chrome: ChromeOutcome::unmeasured(),
+            false_positive_self_pass: false,
             artifacts: vec![
                 Artifact {
                     role: "actual",
@@ -2281,6 +3238,7 @@ mod tests {
             background: LinearColor::WHITE,
             threshold: 0,
             pixel_budget: 0,
+            chrome_oracle: None,
             cases: vec![case],
         };
         let first = receipt_json(&report);

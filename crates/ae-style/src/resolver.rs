@@ -84,7 +84,7 @@ pub struct DefaultSupportsEvaluator;
 
 impl SupportsEvaluator for DefaultSupportsEvaluator {
     fn supports_declaration(&self, name: &str, value: &[ComponentValue]) -> bool {
-        validate_declaration_value(name, value)
+        crate::properties::property_has_effect(name) && validate_declaration_value(name, value)
     }
 
     fn supports_font_tech(&self, tech: &str) -> bool {

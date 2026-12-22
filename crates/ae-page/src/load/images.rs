@@ -227,6 +227,8 @@ impl ImageLruCache {
 struct DecodeTask {
     bytes: Vec<u8>,
     target_size: Option<(u32, u32)>,
+    /// URL fragment for `.svg` references (`#svgView(...)`, `#xywh=...`).
+    fragment: Option<String>,
     reply: mpsc::Sender<Option<DecodedAsset>>,
 }
 
@@ -245,11 +247,12 @@ struct ImageDecodeScheduler {
     queue: Arc<SchedulerQueue>,
 }
 
-type DecodeJob = (Vec<u8>, Option<(u32, u32)>);
+type DecodeJob = (Vec<u8>, Option<(u32, u32)>, Option<String>);
 
 struct PendingImageJob {
     key: String,
     bytes: Vec<u8>,
+    fragment: Option<String>,
 }
 
 impl ImageDecodeScheduler {
@@ -281,11 +284,12 @@ impl ImageDecodeScheduler {
                 .tasks
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for (bytes, target_size) in jobs {
+            for (bytes, target_size, fragment) in jobs {
                 let (tx, rx) = mpsc::channel();
                 guard.push_back(DecodeTask {
                     bytes,
                     target_size,
+                    fragment,
                     reply: tx,
                 });
                 receivers.push(rx);
@@ -317,12 +321,17 @@ fn worker_loop(queue: &SchedulerQueue) {
         let Some(task) = task else {
             continue;
         };
-        let decoded = decode_asset_on_worker(&task.bytes, task.target_size);
+        let decoded =
+            decode_asset_on_worker(&task.bytes, task.target_size, task.fragment.as_deref());
         let _ = task.reply.send(decoded);
     }
 }
 
-fn decode_asset_on_worker(bytes: &[u8], target_size: Option<(u32, u32)>) -> Option<DecodedAsset> {
+fn decode_asset_on_worker(
+    bytes: &[u8],
+    target_size: Option<(u32, u32)>,
+    fragment: Option<&str>,
+) -> Option<DecodedAsset> {
     OFF_THREAD_DECODES.fetch_add(1, Ordering::Relaxed);
     if let Ok(decoded) = ae_codec::decode_image(bytes) {
         let natural_size = (decoded.width(), decoded.height());
@@ -353,8 +362,13 @@ fn decode_asset_on_worker(bytes: &[u8], target_size: Option<(u32, u32)>) -> Opti
             image,
         });
     }
-    let (width, height, draws) = ae_runtime::dom::svg::rasterizable_svg_draws(bytes)?;
-    let image = ae_paint::rasterize_svg_draws(width, height, &draws)?;
+    let render = ae_runtime::dom::svg::rasterizable_svg_image(bytes, fragment)?;
+    let (full_w, full_h) = render.full_size;
+    let image = ae_paint::rasterize_svg_draws(full_w, full_h, &render.draws)?;
+    let image = match render.crop {
+        Some(crop) => crop_image(&image, crop)?,
+        None => image,
+    };
     let natural_size = (image.width, image.height);
     Some(DecodedAsset {
         natural_size,
@@ -362,10 +376,35 @@ fn decode_asset_on_worker(bytes: &[u8], target_size: Option<(u32, u32)>) -> Opti
     })
 }
 
+/// Copies the `[x, y, width, height]` region out of `image`.
+///
+/// Spec: Media Fragments URI 1.0 §4.2.1 — the fragment's region is the
+/// rendered resource.
+fn crop_image(image: &ae_raster::scene::Image, crop: [u32; 4]) -> Option<ae_raster::scene::Image> {
+    let [x, y, w, h] = crop;
+    if x == 0 && y == 0 && (w, h) == (image.width, image.height) {
+        return ae_raster::scene::Image::new(w, h, image.pixels.clone()).ok();
+    }
+    let x1 = x.checked_add(w)?.min(image.width);
+    let y1 = y.checked_add(h)?.min(image.height);
+    if x >= x1 || y >= y1 {
+        return None;
+    }
+    let (out_w, out_h) = (x1 - x, y1 - y);
+    let mut pixels = Vec::with_capacity((out_w as usize) * (out_h as usize) * 4);
+    for row in y..y1 {
+        let start = ((row * image.width + x) * 4) as usize;
+        let end = start + (out_w as usize) * 4;
+        pixels.extend_from_slice(&image.pixels[start..end]);
+    }
+    ae_raster::scene::Image::new(out_w, out_h, pixels).ok()
+}
+
 /// Decodes one raster image or standalone `.svg` asset on the dedicated
 /// background decode pool (never on the calling/main thread).
 pub(crate) fn decode_image_bytes(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
-    let mut results = ImageDecodeScheduler::global().decode_batch(vec![(bytes.to_vec(), None)]);
+    let mut results =
+        ImageDecodeScheduler::global().decode_batch(vec![(bytes.to_vec(), None, None)]);
     let asset = results.pop().flatten()?;
     Some((
         asset.image.width,
@@ -491,18 +530,12 @@ pub(crate) fn load_page_images(
         let Some(bytes) = loader.read_bytes(raw) else {
             return;
         };
-        if let Some(size) = ae_runtime::dom::svg::svg_intrinsic_size(&bytes) {
-            let fragment_ratio = svg_view_fragment_ratio(&bytes, raw);
-            image_natural.insert(
-                key.to_owned(),
-                (
-                    size.width,
-                    size.height,
-                    size.aspect_ratio.or(fragment_ratio),
-                ),
-            );
+        let fragment = raw.split_once('#').map(|(_, f)| f);
+        if let Some(size) = ae_runtime::dom::svg::svg_intrinsic_size_for_fragment(&bytes, fragment)
+        {
+            image_natural.insert(key.to_owned(), (size.width, size.height, size.aspect_ratio));
         }
-        if let Some(dims) = svg_natural_intrinsic_px(&bytes) {
+        if let Some(dims) = svg_natural_intrinsic_px_for_fragment(&bytes, fragment) {
             svg_intrinsic.insert(key.to_owned(), dims);
         }
     };
@@ -533,7 +566,12 @@ pub(crate) fn load_page_images(
                 record_natural(loader, raw, &key);
             } else if let Some(bytes) = loader.read_bytes(raw) {
                 record_natural(loader, raw, &key);
-                pending_jobs.push(PendingImageJob { key, bytes });
+                let fragment = raw.split_once('#').map(|(_, f)| f.to_owned());
+                pending_jobs.push(PendingImageJob {
+                    key,
+                    bytes,
+                    fragment,
+                });
             }
         }
     }
@@ -546,7 +584,7 @@ pub(crate) fn load_page_images(
             let hint = target_hints.get(&job.key).copied().flatten();
             keys.push(job.key);
             hints.push(hint);
-            batch.push((job.bytes, hint));
+            batch.push((job.bytes, hint, job.fragment));
         }
         let decoded = ImageDecodeScheduler::global().decode_batch(batch);
         for ((key, hint), asset) in keys.into_iter().zip(hints).zip(decoded) {
@@ -680,7 +718,14 @@ fn collect_canvas_bitmaps(document: &Document) -> HashMap<NodeSlot, Arc<ae_raste
 /// Computes the CSS Images 3 §4.3.1 / SVG 2 §8.12 natural intrinsic size (in
 /// CSS px) for a standalone `.svg` image asset.
 pub(crate) fn svg_natural_intrinsic_px(bytes: &[u8]) -> Option<(u32, u32)> {
-    let size = ae_runtime::dom::svg::svg_intrinsic_size(bytes)?;
+    svg_natural_intrinsic_px_for_fragment(bytes, None)
+}
+
+fn svg_natural_intrinsic_px_for_fragment(
+    bytes: &[u8],
+    fragment: Option<&str>,
+) -> Option<(u32, u32)> {
+    let size = ae_runtime::dom::svg::svg_intrinsic_size_for_fragment(bytes, fragment)?;
     let ratio = size.aspect_ratio.filter(|r| r.is_finite() && *r > 0.0);
     let (w, h) = match (size.width, size.height, ratio) {
         (Some(w), Some(h), _) => (w, h),
@@ -702,42 +747,6 @@ pub(crate) fn svg_natural_intrinsic_px(bytes: &[u8]) -> Option<(u32, u32)> {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let h_px = h.round().clamp(1.0, 16_384.0) as u32;
     Some((w_px, h_px))
-}
-
-fn svg_view_fragment_ratio(bytes: &[u8], raw_url: &str) -> Option<f64> {
-    let fragment = raw_url.split_once('#')?.1;
-    let text = std::str::from_utf8(bytes).ok()?;
-    let mut rest = text;
-    while let Some(offset) = rest.find("<view") {
-        let tag = &rest[offset..];
-        let end = tag.find('>')?;
-        let tag = &tag[..end];
-        rest = &tag[end..];
-        let attribute = |name: &str| -> Option<&str> {
-            let start = tag.find(name)? + name.len();
-            let value = tag
-                .get(start..)?
-                .trim_start()
-                .strip_prefix('=')?
-                .trim_start();
-            let quote = value.chars().next().filter(|c| *c == '"' || *c == '\'')?;
-            let value = value.get(1..)?;
-            value.split_once(quote).map(|(value, _)| value)
-        };
-        if attribute("id") != Some(fragment) {
-            continue;
-        }
-        let view_box = attribute("viewBox")?;
-        let mut numbers = view_box
-            .split(|c: char| c.is_ascii_whitespace() || c == ',')
-            .filter(|part| !part.is_empty());
-        let _min_x = numbers.next()?.parse::<f64>().ok()?;
-        let _min_y = numbers.next()?.parse::<f64>().ok()?;
-        let width = numbers.next()?.parse::<f64>().ok()?;
-        let height = numbers.next()?.parse::<f64>().ok()?;
-        return (width > 0.0 && height > 0.0).then_some(width / height);
-    }
-    None
 }
 
 #[cfg(test)]

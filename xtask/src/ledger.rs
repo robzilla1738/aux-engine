@@ -1,18 +1,42 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+
+/// Parsed command/receipt evidence reference from `security/unsafe-ledger.toml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EvidenceRef {
+    pub(crate) command: String,
+    pub(crate) receipt: String,
+}
 
 /// Parsed budget entry from `security/unsafe-ledger.toml`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LedgerBudget {
     pub(crate) tier: u8,
     pub(crate) max_unsafe_blocks: usize,
+    pub(crate) evidence: Vec<EvidenceRef>,
 }
 
-/// Summary row for a workspace crate.
+/// Parsed ledger file covering both `[[crate]]` and non-library `[[scope]]` entries.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ParsedLedger {
+    crates: BTreeMap<String, LedgerBudget>,
+    scopes: BTreeMap<String, LedgerBudget>,
+}
+
+/// Summary row for a workspace crate (`crates/<name>/src`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CrateAudit {
     pub(crate) name: String,
+    pub(crate) tier: u8,
+    pub(crate) actual_unsafe: usize,
+    pub(crate) max_unsafe: usize,
+}
+
+/// Summary row for a non-library scope (`apps/*`, tests, benches, examples, build scripts, fuzz, xtask).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ScopeAudit {
+    pub(crate) path: String,
     pub(crate) tier: u8,
     pub(crate) actual_unsafe: usize,
     pub(crate) max_unsafe: usize,
@@ -22,6 +46,7 @@ pub(crate) struct CrateAudit {
 #[derive(Debug, Default)]
 pub(crate) struct AuditReport {
     pub(crate) crates: Vec<CrateAudit>,
+    pub(crate) scopes: Vec<ScopeAudit>,
     pub(crate) violations: Vec<String>,
 }
 
@@ -29,14 +54,15 @@ pub(crate) fn audit_workspace(root: &Path) -> Result<AuditReport, String> {
     let ledger_path = root.join("security/unsafe-ledger.toml");
     let ledger_src = fs::read_to_string(&ledger_path)
         .map_err(|err| format!("failed to read {}: {err}", ledger_path.display()))?;
-    let budgets = parse_ledger(&ledger_src)?;
+    let ledger = parse_ledger(&ledger_src)?;
 
     let mut report = AuditReport::default();
     let crates_dir = root.join("crates");
     let mut crate_dirs = collect_immediate_dirs(&crates_dir)?;
     crate_dirs.sort();
+    let mut seen_crates = BTreeSet::new();
 
-    for dir in crate_dirs {
+    for dir in &crate_dirs {
         let Some(name) = dir
             .file_name()
             .and_then(|n| n.to_str())
@@ -44,54 +70,32 @@ pub(crate) fn audit_workspace(root: &Path) -> Result<AuditReport, String> {
         else {
             continue;
         };
-        let (tier, max_unsafe) = budgets
+        seen_crates.insert(name.clone());
+        let (tier, max_unsafe) = ledger
+            .crates
             .get(&name)
             .map_or((0, 0), |entry| (entry.tier, entry.max_unsafe_blocks));
 
-        if tier == 0 {
-            check_tier0_crate_root(&dir, &name, &mut report.violations)?;
+        if let Some(entry) = ledger.crates.get(&name) {
+            check_evidence(
+                root,
+                &format!("crate '{name}'"),
+                &entry.evidence,
+                &mut report.violations,
+            );
         }
-        check_module_reachability(&dir, &name, &mut report.violations)?;
+        if tier == 0 {
+            check_tier0_crate_root(dir, &name, &mut report.violations)?;
+        }
+        check_module_reachability(dir, &name, &mut report.violations)?;
 
         let rs_files = collect_rust_files(&dir.join("src"))?;
-        let mut actual_unsafe = 0;
-        for file in rs_files {
-            let source = fs::read_to_string(&file)
-                .map_err(|err| format!("failed to read {}: {err}", file.display()))?;
-            let scan = scan_rust_source(&source);
-            actual_unsafe += scan.unsafe_lines.len();
-
-            for line in scan.slop_hits {
-                report.violations.push(format!(
-                    "{}:{}: banned anti-slop macro (`todo!`, `unimplemented!`, or `dbg!`)",
-                    file.display(),
-                    line
-                ));
-            }
-
-            if tier == 0 {
-                for line in scan.allow_unsafe_lines {
-                    report.violations.push(format!(
-                        "{}:{}: Tier 0 crate '{}' must not allow unsafe_code",
-                        file.display(),
-                        line,
-                        name
-                    ));
-                }
-            } else {
-                for line in scan.unsafe_lines {
-                    if !has_nearby_safety_comment(&source, line) {
-                        report.violations.push(format!(
-                            "{}:{}: `unsafe` in Tier {} crate '{}' missing preceding `// SAFETY:` comment",
-                            file.display(),
-                            line,
-                            tier,
-                            name
-                        ));
-                    }
-                }
-            }
-        }
+        let actual_unsafe = audit_source_files(
+            &rs_files,
+            tier,
+            &format!("crate '{name}'"),
+            &mut report.violations,
+        )?;
 
         if actual_unsafe > max_unsafe {
             report.violations.push(format!(
@@ -107,28 +111,206 @@ pub(crate) fn audit_workspace(root: &Path) -> Result<AuditReport, String> {
         });
     }
 
-    // Also audit `xtask/src` for banned slop macros and Tier 0 safety.
-    for file in collect_rust_files(&root.join("xtask/src"))? {
-        let source = fs::read_to_string(&file)
-            .map_err(|err| format!("failed to read {}: {err}", file.display()))?;
-        let scan = scan_rust_source(&source);
-        for line in scan.slop_hits {
+    for crate_name in ledger.crates.keys() {
+        if !seen_crates.contains(crate_name) {
             report.violations.push(format!(
-                "{}:{}: banned anti-slop macro in xtask",
-                file.display(),
-                line
-            ));
-        }
-        for line in scan.unsafe_lines {
-            report.violations.push(format!(
-                "{}:{}: unexpected unsafe in Tier 0 xtask",
-                file.display(),
-                line
+                "ledger entry [[crate]] '{crate_name}' does not match any directory under crates/"
             ));
         }
     }
 
+    audit_non_library_scopes(root, &crate_dirs, &ledger.scopes, &mut report)?;
     Ok(report)
+}
+
+fn audit_non_library_scopes(
+    root: &Path,
+    crate_dirs: &[PathBuf],
+    scope_budgets: &BTreeMap<String, LedgerBudget>,
+    report: &mut AuditReport,
+) -> Result<(), String> {
+    let mut discovered = BTreeMap::new();
+    for dir in crate_dirs {
+        let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        for sub in ["tests", "benches", "examples"] {
+            let candidate = dir.join(sub);
+            if candidate.is_dir() {
+                discovered.insert(format!("crates/{name}/{sub}"), candidate);
+            }
+        }
+        let build_rs = dir.join("build.rs");
+        if build_rs.is_file() {
+            discovered.insert(format!("crates/{name}/build.rs"), build_rs);
+        }
+    }
+
+    let apps_dir = root.join("apps");
+    if apps_dir.is_dir() {
+        let mut app_dirs = collect_immediate_dirs(&apps_dir)?;
+        app_dirs.sort();
+        for dir in app_dirs {
+            if let Some(name) = dir.file_name().and_then(|n| n.to_str()) {
+                discovered.insert(format!("apps/{name}"), dir);
+            }
+        }
+    }
+
+    let fuzz_dir = root.join("fuzz");
+    if fuzz_dir.is_dir() {
+        discovered.insert("fuzz".to_owned(), fuzz_dir);
+    }
+
+    let xtask_dir = root.join("xtask");
+    if xtask_dir.is_dir() {
+        discovered.insert("xtask".to_owned(), xtask_dir);
+    }
+
+    for (scope_path, fs_path) in &discovered {
+        let budget = scope_budgets.get(scope_path);
+        let (tier, max_unsafe) =
+            budget.map_or((0, 0), |entry| (entry.tier, entry.max_unsafe_blocks));
+        if let Some(entry) = budget {
+            check_evidence(
+                root,
+                &format!("scope '{scope_path}'"),
+                &entry.evidence,
+                &mut report.violations,
+            );
+        }
+
+        let files = if fs_path.is_file() {
+            vec![fs_path.clone()]
+        } else {
+            collect_rust_files(fs_path)?
+        };
+        let actual_unsafe = audit_source_files(
+            &files,
+            tier,
+            &format!("scope '{scope_path}'"),
+            &mut report.violations,
+        )?;
+        if actual_unsafe > max_unsafe {
+            report.violations.push(format!(
+                "scope '{scope_path}' has {actual_unsafe} unsafe occurrence(s), exceeding ledger budget {max_unsafe}"
+            ));
+        }
+        if budget.is_some() || actual_unsafe > 0 {
+            report.scopes.push(ScopeAudit {
+                path: scope_path.clone(),
+                tier,
+                actual_unsafe,
+                max_unsafe,
+            });
+        }
+    }
+
+    for scope_path in scope_budgets.keys() {
+        if !discovered.contains_key(scope_path) {
+            report.violations.push(format!(
+                "ledger entry [[scope]] '{scope_path}' does not match any audited repository scope"
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn audit_source_files(
+    files: &[PathBuf],
+    tier: u8,
+    label: &str,
+    violations: &mut Vec<String>,
+) -> Result<usize, String> {
+    let mut actual_unsafe = 0;
+    for file in files {
+        let source = fs::read_to_string(file)
+            .map_err(|err| format!("failed to read {}: {err}", file.display()))?;
+        let scan = scan_rust_source(&source);
+        actual_unsafe += scan.unsafe_lines.len();
+
+        for line in scan.slop_hits {
+            violations.push(format!(
+                "{}:{}: banned anti-slop macro (`todo!`, `unimplemented!`, or `dbg!`)",
+                file.display(),
+                line
+            ));
+        }
+
+        if tier == 0 {
+            for line in scan.allow_unsafe_lines {
+                violations.push(format!(
+                    "{}:{}: Tier 0 {label} must not allow unsafe_code",
+                    file.display(),
+                    line
+                ));
+            }
+        } else {
+            for line in scan.unsafe_lines {
+                if !has_nearby_safety_comment(&source, line) {
+                    violations.push(format!(
+                        "{}:{}: `unsafe` in Tier {tier} {label} missing preceding `// SAFETY:` comment",
+                        file.display(),
+                        line
+                    ));
+                }
+            }
+        }
+    }
+    Ok(actual_unsafe)
+}
+
+fn check_evidence(
+    root: &Path,
+    label: &str,
+    evidence: &[EvidenceRef],
+    violations: &mut Vec<String>,
+) {
+    if evidence.is_empty() {
+        violations.push(format!("{label} missing `evidence` entries"));
+        return;
+    }
+    for item in evidence {
+        let cmd = item.command.trim();
+        if cmd.is_empty() || cmd.contains('\n') {
+            violations.push(format!(
+                "{label} evidence entry has invalid command: {cmd:?}"
+            ));
+        } else if let Some(first_token) = cmd.split_whitespace().next()
+            && !first_token.contains('=')
+            && first_token.contains('/')
+        {
+            let script = first_token.trim_start_matches("./");
+            if !root.join(script).is_file() {
+                violations.push(format!(
+                    "{label} evidence command script not found: '{first_token}'"
+                ));
+            }
+        }
+
+        let receipt = item.receipt.trim();
+        let receipt_path = Path::new(receipt);
+        if receipt.is_empty()
+            || receipt_path.is_absolute()
+            || receipt_path
+                .components()
+                .any(|part| matches!(part, Component::ParentDir))
+        {
+            violations.push(format!(
+                "{label} evidence receipt path must be repo-relative without '..': {receipt:?}"
+            ));
+            continue;
+        }
+        let full_path = root.join(receipt_path);
+        match fs::metadata(&full_path) {
+            Ok(meta) if meta.is_file() && meta.len() > 0 => {}
+            Ok(meta) if meta.is_file() => {
+                violations.push(format!("{label} evidence receipt is empty: '{receipt}'"));
+            }
+            _ => violations.push(format!("{label} evidence receipt not found: '{receipt}'")),
+        }
+    }
 }
 
 fn check_tier0_crate_root(
@@ -319,84 +501,220 @@ fn module_file_candidates(parent_file: &Path, module: &str) -> Vec<PathBuf> {
     ]
 }
 
-fn parse_ledger(src: &str) -> Result<BTreeMap<String, LedgerBudget>, String> {
-    let mut result = BTreeMap::new();
-    let mut current_name: Option<String> = None;
-    let mut current_tier: Option<u8> = None;
-    let mut current_max: Option<usize> = None;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SectionKind {
+    Crate,
+    Scope,
+}
 
-    let flush = |name: &mut Option<String>,
-                 tier: &mut Option<u8>,
-                 max: &mut Option<usize>,
-                 map: &mut BTreeMap<String, LedgerBudget>|
-     -> Result<(), String> {
-        if let Some(crate_name) = name.take() {
-            let t = tier
-                .take()
-                .ok_or_else(|| format!("ledger entry '{crate_name}' missing `tier`"))?;
-            let m = max.take().ok_or_else(|| {
-                format!("ledger entry '{crate_name}' missing `max_unsafe_blocks`")
-            })?;
-            if t != 1 && t != 2 {
-                return Err(format!(
-                    "ledger entry '{crate_name}' has invalid tier {t} (only Tier 1 or 2 permitted)"
-                ));
-            }
-            map.insert(
-                crate_name,
-                LedgerBudget {
-                    tier: t,
-                    max_unsafe_blocks: m,
-                },
-            );
-        }
-        Ok(())
-    };
+#[derive(Default)]
+struct PendingEntry {
+    kind: Option<SectionKind>,
+    key: Option<String>,
+    tier: Option<u8>,
+    max_unsafe_blocks: Option<usize>,
+    evidence: Vec<EvidenceRef>,
+}
 
-    for raw_line in src.lines() {
-        let line = raw_line.trim();
+fn parse_ledger(src: &str) -> Result<ParsedLedger, String> {
+    let mut parsed = ParsedLedger::default();
+    let mut current = PendingEntry::default();
+    let mut in_evidence = false;
+
+    let lines: Vec<&str> = src.lines().collect();
+    let mut idx = 0;
+    while idx < lines.len() {
+        let line = lines[idx].trim();
+        idx += 1;
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        if line == "[[crate]]" {
-            flush(
-                &mut current_name,
-                &mut current_tier,
-                &mut current_max,
-                &mut result,
-            )?;
+        if in_evidence {
+            if line == "]" {
+                in_evidence = false;
+                continue;
+            }
+            let item = line.trim_end_matches(',').trim();
+            if item.ends_with(']') {
+                let inner = item
+                    .trim_end_matches(']')
+                    .trim()
+                    .trim_end_matches(',')
+                    .trim();
+                if !inner.is_empty() {
+                    current.evidence.push(parse_evidence_item(inner)?);
+                }
+                in_evidence = false;
+            } else {
+                current.evidence.push(parse_evidence_item(item)?);
+            }
             continue;
         }
-        if let Some((key, val)) = line.split_once('=') {
-            let key = key.trim();
-            let val = val.trim();
-            match key {
-                "name" => {
-                    current_name = Some(val.trim_matches('"').to_owned());
-                }
-                "tier" => {
-                    current_tier = Some(
-                        val.parse::<u8>()
-                            .map_err(|err| format!("invalid tier '{val}': {err}"))?,
-                    );
-                }
-                "max_unsafe_blocks" => {
-                    current_max = Some(
-                        val.parse::<usize>()
-                            .map_err(|err| format!("invalid max_unsafe_blocks '{val}': {err}"))?,
-                    );
-                }
-                _ => {}
+        if line == "[[crate]]" || line == "[[scope]]" {
+            flush_entry(&mut current, &mut parsed)?;
+            current.kind = Some(if line == "[[crate]]" {
+                SectionKind::Crate
+            } else {
+                SectionKind::Scope
+            });
+            continue;
+        }
+        let Some((raw_key, raw_val)) = line.split_once('=') else {
+            continue;
+        };
+        let key = raw_key.trim();
+        let val = raw_val.trim();
+        match key {
+            "name" if current.kind == Some(SectionKind::Crate) => {
+                current.key = Some(parse_quoted_string(val, "name")?);
             }
+            "path" if current.kind == Some(SectionKind::Scope) => {
+                current.key = Some(parse_quoted_string(val, "path")?);
+            }
+            "tier" => {
+                current.tier = Some(
+                    val.parse::<u8>()
+                        .map_err(|err| format!("invalid tier '{val}': {err}"))?,
+                );
+            }
+            "max_unsafe_blocks" => {
+                current.max_unsafe_blocks = Some(
+                    val.parse::<usize>()
+                        .map_err(|err| format!("invalid max_unsafe_blocks '{val}': {err}"))?,
+                );
+            }
+            "evidence" => {
+                let Some(rest) = val.strip_prefix('[') else {
+                    return Err(format!("evidence must be an array of inline tables: {val}"));
+                };
+                if let Some(inline) = rest.strip_suffix(']') {
+                    let body = inline.trim();
+                    if !body.is_empty() {
+                        current.evidence.push(parse_evidence_item(body)?);
+                    }
+                } else {
+                    let body = rest.trim().trim_end_matches(',').trim();
+                    if !body.is_empty() {
+                        current.evidence.push(parse_evidence_item(body)?);
+                    }
+                    in_evidence = true;
+                }
+            }
+            _ => {}
         }
     }
-    flush(
-        &mut current_name,
-        &mut current_tier,
-        &mut current_max,
-        &mut result,
-    )?;
-    Ok(result)
+    if in_evidence {
+        return Err("unterminated `evidence` array in security/unsafe-ledger.toml".to_owned());
+    }
+    flush_entry(&mut current, &mut parsed)?;
+    Ok(parsed)
+}
+
+fn flush_entry(current: &mut PendingEntry, parsed: &mut ParsedLedger) -> Result<(), String> {
+    let Some(kind) = current.kind.take() else {
+        return Ok(());
+    };
+    let key = current
+        .key
+        .take()
+        .ok_or_else(|| "ledger entry missing `name` or `path`".to_owned())?;
+    let tier = current
+        .tier
+        .take()
+        .ok_or_else(|| format!("ledger entry '{key}' missing `tier`"))?;
+    let max_unsafe_blocks = current
+        .max_unsafe_blocks
+        .take()
+        .ok_or_else(|| format!("ledger entry '{key}' missing `max_unsafe_blocks`"))?;
+    let evidence = std::mem::take(&mut current.evidence);
+    if tier != 1 && tier != 2 {
+        return Err(format!(
+            "ledger entry '{key}' has invalid tier {tier} (only Tier 1 or 2 permitted)"
+        ));
+    }
+    if evidence.is_empty() {
+        return Err(format!(
+            "ledger entry '{key}' must define at least one {{ command, receipt }} evidence item"
+        ));
+    }
+    let map = match kind {
+        SectionKind::Crate => &mut parsed.crates,
+        SectionKind::Scope => &mut parsed.scopes,
+    };
+    if map.contains_key(&key) {
+        return Err(format!("duplicate ledger entry '{key}'"));
+    }
+    map.insert(
+        key,
+        LedgerBudget {
+            tier,
+            max_unsafe_blocks,
+            evidence,
+        },
+    );
+    Ok(())
+}
+
+fn parse_evidence_item(raw: &str) -> Result<EvidenceRef, String> {
+    let inner = raw
+        .strip_prefix('{')
+        .and_then(|s| s.strip_suffix('}'))
+        .ok_or_else(|| {
+            format!("evidence entry must be an inline table {{ command = \"...\", receipt = \"...\" }}, got: {raw}")
+        })?;
+    let mut command = None;
+    let mut receipt = None;
+    for part in split_top_level_commas(inner) {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (key, val) = trimmed
+            .split_once('=')
+            .ok_or_else(|| format!("invalid evidence field: {trimmed}"))?;
+        match key.trim() {
+            "command" => command = Some(parse_quoted_string(val.trim(), "command")?),
+            "receipt" => receipt = Some(parse_quoted_string(val.trim(), "receipt")?),
+            other => return Err(format!("unexpected evidence field '{other}'")),
+        }
+    }
+    let command = command.ok_or_else(|| format!("evidence entry missing `command`: {raw}"))?;
+    let receipt = receipt.ok_or_else(|| format!("evidence entry missing `receipt`: {raw}"))?;
+    Ok(EvidenceRef { command, receipt })
+}
+
+fn split_top_level_commas(input: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, ch) in input.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && in_quotes {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            continue;
+        }
+        if ch == ',' && !in_quotes {
+            parts.push(&input[start..idx]);
+            start = idx + 1;
+        }
+    }
+    parts.push(&input[start..]);
+    parts
+}
+
+fn parse_quoted_string(raw: &str, field: &str) -> Result<String, String> {
+    raw.strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .map(|s| s.replace("\\\"", "\"").replace("\\\\", "\\"))
+        .ok_or_else(|| format!("field '{field}' must be a quoted string, got: {raw}"))
 }
 
 fn collect_immediate_dirs(dir: &Path) -> Result<Vec<PathBuf>, String> {
@@ -424,6 +742,9 @@ fn collect_rust_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
         let entry = entry.map_err(|err| format!("dir entry error: {err}"))?;
         let path = entry.path();
         if path.is_dir() {
+            if path.file_name().and_then(|n| n.to_str()) == Some("target") {
+                continue;
+            }
             files.extend(collect_rust_files(&path)?);
         } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
             files.push(path);
@@ -676,23 +997,63 @@ mod tests {
     }
 
     #[test]
-    fn ledger_parser_reads_tier_and_budget() -> Result<(), String> {
+    fn ledger_parser_reads_crate_scope_and_evidence() -> Result<(), String> {
         let toml = r#"
             schema_version = 1
             [[crate]]
             name = "ae-ipc"
             tier = 1
             max_unsafe_blocks = 1
+            evidence = [
+              { command = "cargo test -p ae-ipc", receipt = "evidence/ipc.log" },
+            ]
+
+            [[scope]]
+            path = "apps/demo"
+            tier = 1
+            max_unsafe_blocks = 2
+            evidence = [
+              { command = "cargo test", receipt = "evidence/demo.log" },
+            ]
         "#;
         let parsed = parse_ledger(toml)?;
         assert_eq!(
-            parsed.get("ae-ipc"),
+            parsed.crates.get("ae-ipc"),
             Some(&LedgerBudget {
                 tier: 1,
                 max_unsafe_blocks: 1,
+                evidence: vec![EvidenceRef {
+                    command: "cargo test -p ae-ipc".to_owned(),
+                    receipt: "evidence/ipc.log".to_owned(),
+                }],
             })
         );
+        assert_eq!(
+            parsed.scopes.get("apps/demo").map(|s| s.max_unsafe_blocks),
+            Some(2)
+        );
         Ok(())
+    }
+
+    #[test]
+    fn ledger_parser_rejects_prose_and_empty_evidence() {
+        let prose = r#"
+            [[crate]]
+            name = "ae-ipc"
+            tier = 1
+            max_unsafe_blocks = 1
+            evidence = ["manual review"]
+        "#;
+        assert!(parse_ledger(prose).is_err());
+
+        let empty = r#"
+            [[crate]]
+            name = "ae-ipc"
+            tier = 1
+            max_unsafe_blocks = 1
+            evidence = []
+        "#;
+        assert!(parse_ledger(empty).is_err());
     }
 
     #[test]
@@ -758,6 +1119,143 @@ mod tests {
                 .iter()
                 .any(|violation| violation.contains("src/implementation.rs"))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn audit_workspace_catches_unledgered_apps_tests_build_fuzz_and_bad_evidence()
+    -> Result<(), String> {
+        let root = temp_fixture_root("whole-repo-ledger")?;
+        write_fixture(
+            &root.join("crates/demo/src/lib.rs"),
+            "#![forbid(unsafe_code)]\n",
+        )?;
+        write_fixture(
+            &root.join("crates/demo/tests/u.rs"),
+            "// SAFETY: test\nunsafe { }\n",
+        )?;
+        write_fixture(
+            &root.join("crates/demo/build.rs"),
+            "// SAFETY: build\nunsafe { }\n",
+        )?;
+        write_fixture(
+            &root.join("apps/sample/src/main.rs"),
+            "// SAFETY: app\nunsafe { }\n",
+        )?;
+        write_fixture(
+            &root.join("fuzz/fuzz_targets/x.rs"),
+            "// SAFETY: fuzz\nunsafe { }\n",
+        )?;
+        write_fixture(&root.join("evidence/ok.log"), "ok\n")?;
+        write_fixture(
+            &root.join("security/unsafe-ledger.toml"),
+            r#"
+schema_version = 1
+[[scope]]
+path = "apps/sample"
+tier = 1
+max_unsafe_blocks = 1
+evidence = [
+  { command = "tools/missing.sh", receipt = "evidence/missing.log" },
+  { command = "cargo test", receipt = "../escape.log" },
+]
+"#,
+        )?;
+
+        let report = audit_workspace(&root)?;
+        let _ = fs::remove_dir_all(&root);
+
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.contains("crates/demo/tests"))
+        );
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.contains("crates/demo/build.rs"))
+        );
+        assert!(report.violations.iter().any(|v| v.contains("scope 'fuzz'")));
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.contains("tools/missing.sh"))
+        );
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.contains("evidence/missing.log"))
+        );
+        assert!(report.violations.iter().any(|v| v.contains("without '..'")));
+        Ok(())
+    }
+
+    #[test]
+    fn audit_workspace_accepts_valid_scope_and_rejects_missing_safety_or_stale_entry()
+    -> Result<(), String> {
+        let root = temp_fixture_root("valid-and-stale")?;
+        write_fixture(
+            &root.join("crates/demo/src/lib.rs"),
+            "#![forbid(unsafe_code)]\n",
+        )?;
+        write_fixture(
+            &root.join("apps/ok/src/main.rs"),
+            "// SAFETY: test\nunsafe fn f() {}\n",
+        )?;
+        write_fixture(&root.join("evidence/ok.log"), "pass\n")?;
+        write_fixture(
+            &root.join("security/unsafe-ledger.toml"),
+            r#"
+schema_version = 1
+[[scope]]
+path = "apps/ok"
+tier = 1
+max_unsafe_blocks = 1
+evidence = [
+  { command = "cargo test", receipt = "evidence/ok.log" },
+]
+"#,
+        )?;
+        let clean = audit_workspace(&root)?;
+        assert!(
+            clean.violations.is_empty(),
+            "unexpected: {:?}",
+            clean.violations
+        );
+
+        write_fixture(&root.join("apps/ok/src/main.rs"), "unsafe fn f() {}\n")?;
+        write_fixture(
+            &root.join("security/unsafe-ledger.toml"),
+            r#"
+schema_version = 1
+[[scope]]
+path = "apps/ok"
+tier = 1
+max_unsafe_blocks = 1
+evidence = [
+  { command = "cargo test", receipt = "evidence/ok.log" },
+]
+[[scope]]
+path = "apps/gone"
+tier = 1
+max_unsafe_blocks = 1
+evidence = [
+  { command = "cargo test", receipt = "evidence/ok.log" },
+]
+"#,
+        )?;
+        let bad = audit_workspace(&root)?;
+        let _ = fs::remove_dir_all(&root);
+        assert!(
+            bad.violations
+                .iter()
+                .any(|v| v.contains("missing preceding `// SAFETY:` comment"))
+        );
+        assert!(bad.violations.iter().any(|v| v.contains("apps/gone")));
         Ok(())
     }
 

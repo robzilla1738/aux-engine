@@ -1,0 +1,14 @@
+   Compiling ae-codegen v0.1.0 (/Users/robert/.gemini/antigravity/worktrees/51a497e6-81be-4cc8-a185-cd3e6b3db6ed/swarm-prog-01-d0e5ae92/crates/ae-codegen)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 8.81s
+     Running tests/asm_diff.rs (/Volumes/1TB/aux-swarm-targets/prog-01/debug/deps/asm_diff-b097a2c042f1f881)
+
+running 7 tests
+test arm64_branches_labels_calls_and_indirect_calls_match_native ... ok
+test assembler_rejects_invalid_labels_ranges_registers_and_abi_violations ... ok
+test unwind_tables_encode_valid_eh_frame_compact_and_windows_pdata ... ok
+test x86_64_matches_reference_assembler_bytes_and_semantics ... ok
+test x86_64_randomized_differential_branches_mem_calls_xmm ... ok
+test x86_64_randomized_differential_against_rust_model ... ok
+test arm64_randomized_differential_branches_mem_fp_simd ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s

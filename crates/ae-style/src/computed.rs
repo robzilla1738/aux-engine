@@ -886,6 +886,16 @@ impl PropertyValue {
     /// Serializes the value back to a canonical-ish CSS string (debugging/CSSOM glue).
     #[must_use]
     pub fn serialize(&self) -> String {
+        /// Shortest 0..1 alpha that round-trips through `to_u8_rgba`.
+        fn alpha_fraction(alpha: u8) -> String {
+            let text = format!("{:.6}", f64::from(alpha) / 255.0);
+            let trimmed = text.trim_end_matches('0').trim_end_matches('.');
+            if trimmed.is_empty() {
+                "0".to_owned()
+            } else {
+                trimmed.to_owned()
+            }
+        }
         match self {
             Self::Keyword(k) => k.clone(),
             Self::Color(c) => {
@@ -893,7 +903,10 @@ impl PropertyValue {
                 if alpha == 255 {
                     format!("rgb({red}, {green}, {blue})")
                 } else {
-                    format!("rgba({red}, {green}, {blue}, {alpha})")
+                    // CSS Color 4 §4.1: the rgba() alpha is a 0..1 number, so
+                    // the serialization re-parses to the same color.
+                    let fraction = alpha_fraction(alpha);
+                    format!("rgba({red}, {green}, {blue}, {fraction})")
                 }
             }
             Self::DynamicColor(color) => {
@@ -907,7 +920,8 @@ impl PropertyValue {
                 if alpha == 255 {
                     format!("rgb({red}, {green}, {blue})")
                 } else {
-                    format!("rgba({red}, {green}, {blue}, {alpha})")
+                    let fraction = alpha_fraction(alpha);
+                    format!("rgba({red}, {green}, {blue}, {fraction})")
                 }
             }
             Self::Number(n) => format!("{n}"),

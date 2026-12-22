@@ -34,6 +34,7 @@ pub mod ruby;
 mod shape;
 mod shape_image;
 mod svg;
+mod svg_filter;
 mod svg_path;
 mod table;
 mod token;
@@ -53,16 +54,20 @@ pub use fragment::{Fragment, FragmentKind, FragmentTree, PhysicalRect, Positione
 pub use reuse::LayoutReuse;
 pub use shape_image::{ShapeImage, ShapeImageMap};
 pub use svg::{
-    SvgAlign, SvgAlignX, SvgAlignY, SvgDiffuseLighting, SvgDraw, SvgFill, SvgLayout, SvgLength,
-    SvgLinearGradient, SvgMeetOrSlice, SvgNode, SvgPaint, SvgPreserveAspectRatio, SvgRect,
-    SvgSizing, SvgSpread, SvgTextRun, SvgUsedSize, ViewBox, ViewportTransform, layout_svg,
-    layout_svg_with_sizing, layout_svg_with_sizing_and_font,
+    SvgAlign, SvgAlignX, SvgAlignY, SvgDraw, SvgLength, SvgLinearGradient, SvgMeetOrSlice, SvgNode,
+    SvgPaint, SvgPreserveAspectRatio, SvgSizing, SvgSpread, SvgTextRun, SvgUsedSize, ViewBox,
+    ViewportTransform,
+};
+pub use svg_filter::{
+    SvgBlendMode, SvgCompositeOp, SvgFilterGraph, SvgFilterInput, SvgFilterKind,
+    SvgFilterPrimitive, SvgLightSource, SvgTransferFn,
 };
 pub use svg_path::{
-    SampledSvgPath, SvgFillRule, SvgLineCap, SvgLineJoin, SvgPathDraw, SvgPathOp,
-    SvgRadialGradient, SvgStroke, circle_to_svg_ops, collect_svg_node_draws, ellipse_to_svg_ops,
-    line_to_svg_ops, mul_svg_affine, parse_svg_path_data, parse_svg_transform, poly_to_svg_ops,
-    rect_to_svg_ops, svg_viewport_affine,
+    SampledSvgPath, SvgDrawStats, SvgFillRule, SvgLineCap, SvgLineJoin, SvgPathDraw, SvgPathOp,
+    SvgRadialGradient, SvgStroke, circle_to_svg_ops, collect_svg_node_draws,
+    collect_svg_node_draws_with_stats, ellipse_to_svg_ops, line_to_svg_ops, mul_svg_affine,
+    parse_svg_path_data, parse_svg_transform, poly_to_svg_ops, rect_to_svg_ops,
+    svg_viewport_affine,
 };
 pub use token::BreakToken;
 pub use tree::{

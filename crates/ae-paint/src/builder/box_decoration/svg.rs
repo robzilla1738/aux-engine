@@ -1,16 +1,14 @@
-//! SVG 2 §14.2 and Filter Effects 1 §9.10. Rasterize paint servers in
-//! viewport space to a single bounded tile shared by all image backends.
+//! SVG 2 §13–§14: vector path draws emitted as ordinary display commands.
 
 use std::sync::Arc;
 
 use ae_base::NodeSlot;
-use ae_css::color::{Rgba, linear_to_srgb, srgb_to_linear};
+use ae_css::color::Rgba;
 use ae_layout::{
-    PhysicalRect, SvgDiffuseLighting, SvgDraw, SvgFill, SvgFillRule, SvgLineCap, SvgLineJoin,
-    SvgLinearGradient, SvgPaint, SvgPathDraw, SvgPathOp, SvgRadialGradient, SvgRect, SvgSpread,
-    SvgStroke, ViewportTransform,
+    SvgDraw, SvgFillRule, SvgLineCap, SvgLineJoin, SvgPaint, SvgPathDraw, SvgPathOp,
+    SvgRadialGradient, SvgSpread, SvgStroke,
 };
-use ae_raster::scene::{Image, pixel_byte_len};
+use ae_raster::scene::Image;
 use ae_raster::{
     CpuRasterizer, DisplayCommand, DisplayScene, FillRule, GradientKind, GradientSpace,
     GradientStop, LinearColor, Path, PathBuilder,
@@ -20,228 +18,9 @@ use super::{
     BoxRect, BuildDiagnostics, DisplayItem, DisplayItemKind, EffectNodeId, ScrollNodeId,
     TransformNodeId, linear_color,
 };
-use crate::display::ImageTile;
 
 // Cap the aggregate allocation per display list, including many small SVGs.
-const MAX_SURFACE_PIXELS: usize = 16 * 1024 * 1024;
-const MAX_COVERAGE_TESTS: usize = 64 * 1024 * 1024;
-
-pub(super) fn surface(
-    viewport: BoxRect,
-    fill: &SvgFill,
-    node: NodeSlot,
-    diagnostics: &mut BuildDiagnostics,
-) -> Option<DisplayItem> {
-    let first = fill.regions.first()?.rect;
-    let mut bounds = BoxRect::from_physical(first)?;
-    for region in &fill.regions[1..] {
-        let r = BoxRect::from_physical(region.rect)?;
-        bounds.x0 = bounds.x0.min(r.x0);
-        bounds.x1 = bounds.x1.max(r.x1);
-        bounds.y0 = bounds.y0.min(r.y0);
-        bounds.y1 = bounds.y1.max(r.y1);
-    }
-    bounds.x0 = bounds.x0.floor().max(0.0);
-    bounds.y0 = bounds.y0.floor().max(0.0);
-    bounds.x1 = bounds.x1.ceil().min(viewport.width());
-    bounds.y1 = bounds.y1.ceil().min(viewport.height());
-    if bounds.is_empty() {
-        return None;
-    }
-    let width = bounds.width().ceil() as u32;
-    let height = bounds.height().ceil() as u32;
-    let count = pixel_byte_len(width, height).ok()?;
-    let total = diagnostics.svg_surface_pixels.checked_add(count / 4)?;
-    if total > MAX_SURFACE_PIXELS
-        || (count / 4).checked_mul(fill.regions.len())? > MAX_COVERAGE_TESTS
-    {
-        return None;
-    }
-    let mut pixels = Vec::new();
-    pixels.try_reserve_exact(count).ok()?;
-    for row in 0..height {
-        let y = bounds.y0 + f64::from(row) + 0.5;
-        for col in 0..width {
-            let x = bounds.x0 + f64::from(col) + 0.5;
-            let color = if !fill.regions.iter().any(|rect| contains(*rect, x, y)) {
-                Rgba::TRANSPARENT
-            } else if let Some(light) = fill.lighting {
-                diffuse(&light, &fill.paint, x, y)
-            } else {
-                sample(&fill.paint, x, y)
-            };
-            pixels.extend_from_slice(&color.to_u8_rgba());
-        }
-    }
-    let rect = BoxRect {
-        x0: bounds.x0 + viewport.x0,
-        x1: bounds.x1 + viewport.x0,
-        y0: bounds.y0 + viewport.y0,
-        y1: bounds.y1 + viewport.y0,
-    }
-    .raster()?;
-    let image = Arc::new(Image::new(width, height, pixels).ok()?);
-    diagnostics.svg_surface_pixels = total;
-    Some(DisplayItem {
-        node,
-        kind: DisplayItemKind::Image(ImageTile { rect, image }),
-        transform: TransformNodeId::ROOT,
-        clip: None,
-        effect: EffectNodeId::ROOT,
-        scroll: ScrollNodeId::ROOT,
-    })
-}
-
-fn contains(shape: SvgRect, x: f64, y: f64) -> bool {
-    let PhysicalRect {
-        x: left,
-        y: top,
-        width,
-        height,
-    } = shape.rect;
-    let (x, y) = (x - left, y - top);
-    if x < 0.0 || x >= width || y < 0.0 || y >= height {
-        return false;
-    }
-    if shape.rx == 0.0 || shape.ry == 0.0 {
-        return true;
-    }
-    let dx = (shape.rx - x.min(width - x)).max(0.0) / shape.rx;
-    let dy = (shape.ry - y.min(height - y)).max(0.0) / shape.ry;
-    dx * dx + dy * dy <= 1.0
-}
-
-fn inverse(t: ViewportTransform, x: f64, y: f64) -> [f64; 2] {
-    [
-        (x - t.translate_x) / t.scale_x,
-        (y - t.translate_y) / t.scale_y,
-    ]
-}
-
-fn sample(paint: &SvgPaint, x: f64, y: f64) -> Rgba {
-    match paint {
-        SvgPaint::Solid(color) => *color,
-        SvgPaint::Linear(gradient) => gradient_color(gradient, x, y),
-    }
-}
-
-fn decode(value: f32, linear: bool) -> f64 {
-    if linear {
-        srgb_to_linear(f64::from(value))
-    } else {
-        f64::from(value)
-    }
-}
-
-fn encode(value: f64, linear: bool) -> f32 {
-    (if linear { linear_to_srgb(value) } else { value }) as f32
-}
-
-/// Spec: SVG 2 §§14.2.2, 14.2.4. Project before bounding-box stretching.
-/// Coincident stops take the last stop at that offset.
-fn gradient_color(g: &SvgLinearGradient, x: f64, y: f64) -> Rgba {
-    let [x, y] = inverse(g.units, x, y);
-    let [x0, y0] = g.start;
-    let dx = g.end[0] - x0;
-    let dy = g.end[1] - y0;
-    let length = dx * dx + dy * dy;
-    if length == 0.0 {
-        return g.stops.last().map_or(Rgba::TRANSPARENT, |last| last.1);
-    }
-    let t = ((x - x0) * dx + (y - y0) * dy) / length;
-    let t = match g.spread {
-        SvgSpread::Pad => t.clamp(0.0, 1.0),
-        SvgSpread::Repeat => t.rem_euclid(1.0),
-        SvgSpread::Reflect => 1.0 - (t.rem_euclid(2.0) - 1.0).abs(),
-    };
-    let end = g.stops.partition_point(|stop| stop.0 <= t);
-    let Some(&(to, b)) = g.stops.get(end) else {
-        return g.stops.last().map_or(Rgba::TRANSPARENT, |last| last.1);
-    };
-    if end == 0 {
-        return b;
-    }
-    let (from, a) = g.stops[end - 1];
-    let f = (t - from) / (to - from);
-    let channel = |u: f32, v: f32| {
-        encode(
-            decode(u, g.linear_rgb) * (1.0 - f) + decode(v, g.linear_rgb) * f,
-            g.linear_rgb,
-        )
-    };
-    Rgba::new(
-        channel(a.r, b.r),
-        channel(a.g, b.g),
-        channel(a.b, b.b),
-        a.a + (b.a - a.a) * f as f32,
-    )
-}
-
-/// Spec: Filter Effects 1 §9.10. The Sobel matrix separates into a
-/// [1,2,1] smoothing vector and a difference. One-sided differences at
-/// input boundaries have half the span of the central difference.
-fn normal(light: &SvgDiffuseLighting, paint: &SvgPaint, x: f64, y: f64) -> [f64; 3] {
-    let r = light.region;
-    let xs = [(x - 1.0 >= r.x), true, (x + 1.0 < r.x + r.width)];
-    let ys = [(y - 1.0 >= r.y), true, (y + 1.0 < r.y + r.height)];
-    let mut height = [[0.0; 3]; 3];
-    let delta = [-1.0, 0.0, 1.0];
-    for (row, &in_y) in ys.iter().enumerate() {
-        for (col, &in_x) in xs.iter().enumerate() {
-            let px = x + delta[col];
-            let py = y + delta[row];
-            if in_x && in_y && contains(light.source, px, py) {
-                height[row][col] = light.surface_scale * f64::from(sample(paint, px, py).a);
-            }
-        }
-    }
-    let slope = |horizontal: bool, along: [bool; 3], across: [bool; 3]| {
-        let start = usize::from(!along[0]);
-        let end = 1 + usize::from(along[2]);
-        if start == end {
-            return 0.0;
-        }
-        let mut diff = 0.0;
-        let mut weight = 0.0;
-        for (i, &valid) in across.iter().enumerate() {
-            if valid {
-                let w = if i == 1 { 2.0 } else { 1.0 };
-                let z = |j: usize| {
-                    if horizontal {
-                        height[i][j]
-                    } else {
-                        height[j][i]
-                    }
-                };
-                diff += w * (z(end) - z(start));
-                weight += w;
-            }
-        }
-        2.0 * diff / ((end - start) as f64 * weight)
-    };
-    [
-        -slope(true, xs, ys) * light.units.scale_x,
-        -slope(false, ys, xs) * light.units.scale_y,
-        height[1][1],
-    ]
-}
-
-/// Spec: Filter Effects 1 §§9.10 and 10.2. Diffuse output is opaque.
-fn diffuse(light: &SvgDiffuseLighting, paint: &SvgPaint, x: f64, y: f64) -> Rgba {
-    let [nx, ny, z] = normal(light, paint, x, y);
-    let [u, v] = inverse(light.units, x, y);
-    let [lx, ly, lz] = light.light;
-    let (dx, dy, dz) = (lx - u, ly - v, lz - z);
-    let denominator = (dx * dx + dy * dy + dz * dz).sqrt() * (nx * nx + ny * ny + 1.0).sqrt();
-    let intensity = if denominator > 0.0 {
-        light.diffuse_constant * ((nx * dx + ny * dy + dz) / denominator).max(0.0)
-    } else {
-        0.0
-    };
-    let channel = |c| encode(decode(c, light.linear_rgb) * intensity, light.linear_rgb);
-    let c = light.color;
-    Rgba::new(channel(c.r), channel(c.g), channel(c.b), 1.0)
-}
+pub(super) const MAX_SURFACE_PIXELS: usize = 16 * 1024 * 1024;
 
 pub(super) fn emit_path_draw(
     viewport: BoxRect,
@@ -438,18 +217,23 @@ fn paint_to_display_kind(
         if stops.is_empty() {
             return None;
         }
+        let (stops, repeating, extent) = apply_spread(stops, grad.spread);
         return Some(DisplayItemKind::FillGradient {
             path,
             fill_rule,
             kind: GradientKind::Radial {
                 cx: (viewport.x0 + grad.cx) as f32,
                 cy: (viewport.y0 + grad.cy) as f32,
-                rx: grad.rx as f32,
-                ry: grad.ry as f32,
+                rx: (grad.rx * extent) as f32,
+                ry: (grad.ry * extent) as f32,
             },
             stops,
-            repeating: matches!(grad.spread, SvgSpread::Repeat),
-            space: GradientSpace::Srgb,
+            repeating,
+            space: if grad.linear_rgb {
+                GradientSpace::LinearSrgb
+            } else {
+                GradientSpace::Srgb
+            },
         });
     }
     match paint {
@@ -463,10 +247,11 @@ fn paint_to_display_kind(
             })
         }
         SvgPaint::Linear(grad) => {
-            let sx = grad.start[0] * grad.units.scale_x + grad.units.translate_x;
-            let sy = grad.start[1] * grad.units.scale_y + grad.units.translate_y;
-            let ex = grad.end[0] * grad.units.scale_x + grad.units.translate_x;
-            let ey = grad.end[1] * grad.units.scale_y + grad.units.translate_y;
+            // Spec: SVG 2 §14.2.2 — the gradient projects in gradient space
+            // before the bounding-box stretch, so a non-uniform stretch
+            // shears the bands. Solve for the device-space line whose
+            // perpendicular projection reproduces `t(p)`.
+            let (sx, sy, ex, ey) = linear_gradient_device_line(grad);
             let stops = grad
                 .stops
                 .iter()
@@ -482,23 +267,83 @@ fn paint_to_display_kind(
             if stops.is_empty() {
                 return None;
             }
+            let (stops, repeating, extent) = apply_spread(stops, grad.spread);
+            let fx = ex + (ex - sx) * (extent - 1.0);
+            let fy = ey + (ey - sy) * (extent - 1.0);
             Some(DisplayItemKind::FillGradient {
                 path,
                 fill_rule,
                 kind: GradientKind::Linear {
                     x0: (viewport.x0 + sx) as f32,
                     y0: (viewport.y0 + sy) as f32,
-                    x1: (viewport.x0 + ex) as f32,
-                    y1: (viewport.y0 + ey) as f32,
+                    x1: (viewport.x0 + fx) as f32,
+                    y1: (viewport.y0 + fy) as f32,
                 },
                 stops,
-                repeating: matches!(grad.spread, SvgSpread::Repeat),
+                repeating,
                 space: if grad.linear_rgb {
                     GradientSpace::LinearSrgb
                 } else {
                     GradientSpace::Srgb
                 },
             })
+        }
+    }
+}
+
+/// Device-space `(x0, y0, x1, y1)` whose perpendicular projection equals the
+/// gradient-space offset `t` of [`SvgLinearGradient`] (SVG 2 §14.2.2).
+fn linear_gradient_device_line(grad: &ae_layout::SvgLinearGradient) -> (f64, f64, f64, f64) {
+    let u = &grad.units;
+    let d0 = grad.end[0] - grad.start[0];
+    let d1 = grad.end[1] - grad.start[1];
+    let len = d0 * d0 + d1 * d1;
+    let naive = (
+        grad.start[0] * u.scale_x + u.translate_x,
+        grad.start[1] * u.scale_y + u.translate_y,
+        grad.end[0] * u.scale_x + u.translate_x,
+        grad.end[1] * u.scale_y + u.translate_y,
+    );
+    if !(len > 0.0 && len.is_finite() && u.scale_x != 0.0 && u.scale_y != 0.0) {
+        return naive;
+    }
+    // t(p) = a*px + b*py + c over device coordinates.
+    let a = d0 / (u.scale_x * len);
+    let b = d1 / (u.scale_y * len);
+    let c =
+        -(u.translate_x * a + u.translate_y * b) - (grad.start[0] * d0 + grad.start[1] * d1) / len;
+    let norm = a * a + b * b;
+    if !(norm > 0.0 && norm.is_finite() && c.is_finite()) {
+        return naive;
+    }
+    let x0 = -c * a / norm;
+    let y0 = -c * b / norm;
+    (x0, y0, x0 + a / norm, y0 + b / norm)
+}
+
+/// Maps an SVG `spreadMethod` onto the raster gradient model.
+///
+/// Spec: SVG 2 §14.2.2 — `reflect` doubles the gradient vector and mirrors
+/// the stops so one repeating period covers a forward and a reverse pass.
+fn apply_spread(stops: Vec<GradientStop>, spread: SvgSpread) -> (Vec<GradientStop>, bool, f64) {
+    match spread {
+        SvgSpread::Pad => (stops, false, 1.0),
+        SvgSpread::Repeat => (stops, true, 1.0),
+        SvgSpread::Reflect => {
+            let mut mirrored = Vec::with_capacity(stops.len() * 2);
+            for stop in &stops {
+                mirrored.push(GradientStop {
+                    offset: stop.offset / 2.0,
+                    color: stop.color,
+                });
+            }
+            for stop in stops.iter().rev() {
+                mirrored.push(GradientStop {
+                    offset: 1.0 - stop.offset / 2.0,
+                    color: stop.color,
+                });
+            }
+            (mirrored, true, 2.0)
         }
     }
 }
@@ -528,6 +373,48 @@ pub fn rasterize_svg_draws(width: u32, height: u32, draws: &[SvgDraw]) -> Option
             idx += 1;
             continue;
         };
+        if let Some(filter) = &path_draw.filter {
+            let mut end = idx + 1;
+            while end < draws.len() {
+                if let SvgDraw::Path(next) = &draws[end]
+                    && next
+                        .filter
+                        .as_ref()
+                        .is_some_and(|other| Arc::ptr_eq(filter, other))
+                {
+                    end += 1;
+                } else {
+                    break;
+                }
+            }
+            let group: Vec<&SvgPathDraw> = draws[idx..end]
+                .iter()
+                .filter_map(|draw| match draw {
+                    SvgDraw::Path(p) => Some(p.as_ref()),
+                    SvgDraw::Text(_) => None,
+                })
+                .collect();
+            let mut scratch = BuildDiagnostics::default();
+            if let Some((x0, y0, image)) =
+                super::svg_filter::filtered_group_image(viewport, &group, filter, &mut scratch)
+                && let Some(rect) = (BoxRect {
+                    x0,
+                    y0,
+                    x1: x0 + f64::from(image.width),
+                    y1: y0 + f64::from(image.height),
+                })
+                .raster()
+            {
+                commands.push(DisplayCommand::Image {
+                    rect,
+                    image: Arc::new(image),
+                    opacity: 1.0,
+                    clip: None,
+                });
+            }
+            idx = end;
+            continue;
+        }
         if let Some(mask) = &path_draw.mask {
             let mut end = idx + 1;
             while end < draws.len() {
@@ -706,18 +593,131 @@ fn stroke_ops_to_path(
     offset_y: f64,
     stroke: &SvgStroke,
 ) -> Option<Path> {
-    let scale = f64::midpoint(tx[0].hypot(tx[1]), tx[2].hypot(tx[3]));
+    // Spec: SVG 2 §13.6 — `non-scaling-stroke` keeps the stroke width (and
+    // its dash pattern) in device pixels.
+    let scale = if stroke.non_scaling {
+        1.0
+    } else {
+        f64::midpoint(tx[0].hypot(tx[1]), tx[2].hypot(tx[3]))
+    };
     let half_w = 0.5 * stroke.width * scale;
     if !(half_w > 0.0 && half_w.is_finite()) {
         return None;
     }
     let subpaths = flatten_ops_to_subpaths(ops, tx, offset_x, offset_y);
     let mut builder = PathBuilder::new();
+    // Spec: SVG 2 §9.9 — `pathLength` rescales distance-along-the-path, so
+    // dash lengths multiply by computed length over the author's length.
+    let dash_scale = match stroke.path_length {
+        Some(author_length) => {
+            let computed: f64 = subpaths
+                .iter()
+                .map(|(pts, closed)| polyline_length(pts, *closed))
+                .sum();
+            if computed > 0.0 {
+                computed / author_length
+            } else {
+                scale
+            }
+        }
+        None => scale,
+    };
+    let pattern: Vec<f64> = stroke.dash_array.iter().map(|d| d * dash_scale).collect();
     for (pts, closed) in subpaths {
-        append_stroked_subpath(&pts, closed, half_w, stroke, &mut builder)?;
+        if pattern.is_empty() {
+            append_stroked_subpath(&pts, closed, half_w, stroke, &mut builder)?;
+            continue;
+        }
+        // Spec: SVG 2 §13.5.6 — a closed subpath dashes along its ring; each
+        // dash is an open segment with the stroke's caps.
+        let mut ring = pts.clone();
+        let needs_close = closed
+            && match (ring.first(), ring.last()) {
+                (Some(a), Some(b)) => (a[0] - b[0]).hypot(a[1] - b[1]) > 0.0,
+                _ => false,
+            };
+        if needs_close {
+            ring.extend(ring.first().copied());
+        }
+        for dash in dash_polyline(&ring, &pattern, stroke.dash_offset * dash_scale) {
+            append_stroked_subpath(&dash, false, half_w, stroke, &mut builder)?;
+        }
     }
     let path = builder.finish();
     (!path.is_empty()).then_some(path)
+}
+
+/// Total length of one flattened subpath in device pixels.
+fn polyline_length(pts: &[[f64; 2]], closed: bool) -> f64 {
+    let mut total: f64 = pts
+        .windows(2)
+        .map(|pair| (pair[1][0] - pair[0][0]).hypot(pair[1][1] - pair[0][1]))
+        .sum();
+    if closed && let (Some(first), Some(last)) = (pts.first(), pts.last()) {
+        total += (first[0] - last[0]).hypot(first[1] - last[1]);
+    }
+    total
+}
+
+/// Splits one flattened polyline into the "on" runs of a dash pattern.
+///
+/// Spec: SVG 2 §13.5.6 — the pattern alternates dash and gap lengths starting
+/// at `offset` into the pattern (negative offsets wrap).
+fn dash_polyline(pts: &[[f64; 2]], pattern: &[f64], offset: f64) -> Vec<Vec<[f64; 2]>> {
+    let total: f64 = pattern.iter().sum();
+    if pts.len() < 2 || total <= 0.0 || !total.is_finite() {
+        return vec![pts.to_vec()];
+    }
+    let mut phase = offset.rem_euclid(total);
+    let mut index = 0;
+    while phase >= pattern[index] {
+        phase -= pattern[index];
+        index = (index + 1) % pattern.len();
+    }
+    let mut on = index % 2 == 0;
+    let mut remaining = pattern[index] - phase;
+    let mut dashes: Vec<Vec<[f64; 2]>> = Vec::new();
+    let mut current: Vec<[f64; 2]> = if on { vec![pts[0]] } else { Vec::new() };
+    for pair in pts.windows(2) {
+        let [a, b] = [pair[0], pair[1]];
+        let seg_len = (b[0] - a[0]).hypot(b[1] - a[1]);
+        if seg_len <= 0.0 {
+            continue;
+        }
+        let mut consumed = 0.0;
+        while seg_len - consumed > remaining {
+            consumed += remaining;
+            let t = consumed / seg_len;
+            let point = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+            if on {
+                current.push(point);
+                if current.len() > 1 {
+                    dashes.push(std::mem::take(&mut current));
+                } else {
+                    current.clear();
+                }
+            } else {
+                current = vec![point];
+            }
+            on = !on;
+            index = (index + 1) % pattern.len();
+            remaining = pattern[index];
+            if remaining <= 0.0 {
+                // Zero-length entries flip state without advancing.
+                on = !on;
+                index = (index + 1) % pattern.len();
+                remaining = pattern[index].max(1e-9);
+            }
+        }
+        remaining -= seg_len - consumed;
+        if on {
+            current.push(b);
+        }
+    }
+    if on && current.len() > 1 {
+        dashes.push(current);
+    }
+    dashes
 }
 
 fn flatten_ops_to_subpaths(

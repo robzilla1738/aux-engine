@@ -9,10 +9,7 @@ use std::collections::HashMap;
 use ae_base::NodeSlot;
 use ae_css::{ComponentValue, Token, parse_component_values_str};
 use ae_dom::{Document, DomError};
-use ae_layout::{
-    ConstraintSpace, FragmentTree, PhysicalRect, SvgDraw, SvgFill, SvgLength, SvgNode, SvgRect,
-    SvgSizing, layout_svg_with_sizing, parse_svg_transform,
-};
+use ae_layout::{FragmentTree, PhysicalRect, SvgDraw, parse_svg_transform};
 use ae_render_tree::StyleMap;
 use ae_style::computed::PropertyValue;
 
@@ -22,7 +19,10 @@ mod vector;
 use text::Presentation;
 pub use text::text_char_positions;
 use vector::VectorContext;
-pub use vector::{SvgIntrinsicSize, rasterizable_svg_draws, svg_intrinsic_size};
+pub use vector::{
+    SvgImageRender, SvgIntrinsicSize, rasterizable_svg_draws, rasterizable_svg_image,
+    svg_intrinsic_size, svg_intrinsic_size_for_fragment,
+};
 
 use super::SVG_NAMESPACE_URI;
 use super::layout_tree::LayoutTreeError;
@@ -215,9 +215,27 @@ impl Viewport<'_> {
         let name = self.document.element_local_name(node)?;
         let context = self.presentation(node, inherited, contents)?;
         match name {
+            // A group that carries a filter, mask, or clip path is one paint
+            // unit (Filter Effects 1 §5): emit its whole subtree together so
+            // the effect applies to the group, not each leaf.
             "g" | "a" | "svg" if name != "svg" || contents => {
-                if let Some(first) = self.document.first_child(node)? {
+                if !contents && self.isolates(node)? {
+                    if self.subtree_has_text(node, budget)? {
+                        *unsupported += 1;
+                    } else {
+                        self.emit_subtree(root, node, vector_ctx, fills, unsupported)?;
+                    }
+                } else if let Some(first) = self.document.first_child(node)? {
                     pending.push((Some(first), context, branch_tx));
+                }
+            }
+            // Spec: SVG 2 §8.8 — a nested `svg` establishes a new viewport
+            // that clips its content by default.
+            "svg" => {
+                if self.subtree_has_text(node, budget)? {
+                    *unsupported += 1;
+                } else {
+                    self.emit_subtree(root, node, vector_ctx, fills, unsupported)?;
                 }
             }
             "text" if !contents => {
@@ -239,22 +257,150 @@ impl Viewport<'_> {
                     unsupported,
                 )?;
             }
-            "text" | "rect" if contents => {}
-            "rect" if !branch_tx && !self.has_vector_stroke(node)? => {
-                self.draw_plain_rect(node, context, budget, fills, unsupported)?;
+            // Spec: SVG 2 §5.8 — `switch` renders its first direct child
+            // whose conditional processing attributes evaluate to true.
+            "switch" => {
+                // Resolve nested `switch` chains iteratively so an adversarial
+                // document cannot grow the stack.
+                let mut chosen = self.switch_child(node)?;
+                let mut hops = 0;
+                while let Some(target) = chosen
+                    && self.document.element_local_name(target)? == "switch"
+                {
+                    hops += 1;
+                    if hops > 32 {
+                        chosen = None;
+                        break;
+                    }
+                    chosen = self.switch_child(target)?;
+                }
+                if let Some(target) = chosen {
+                    self.draw_element(
+                        root,
+                        target,
+                        context,
+                        branch_tx,
+                        pending,
+                        vector_ctx,
+                        budget,
+                        fills,
+                        unsupported,
+                    )?;
+                }
             }
+            "text" | "rect" if contents => {}
             "path" | "circle" | "ellipse" | "line" | "polyline" | "polygon" | "rect" => {
                 let ctx = match vector_ctx.as_mut() {
                     Some(ctx) => ctx,
                     None => vector_ctx.insert(VectorContext::build(self, root)?),
                 };
-                ctx.emit_element(self, root, node, fills)?;
+                let mut stats = ae_layout::SvgDrawStats::default();
+                ctx.emit_element(self, root, node, fills, &mut stats)?;
+                *unsupported += stats.unsupported;
             }
             "defs" | "clipPath" | "symbol" | "title" | "desc" | "style" | "script" | "metadata"
-            | "linearGradient" | "radialGradient" | "filter" | "pattern" | "stop" | "mask" => {}
+            | "linearGradient" | "radialGradient" | "filter" | "pattern" | "stop" | "mask"
+            | "marker" | "view" => {}
             _ => *unsupported += 1,
         }
         Ok(())
+    }
+
+    fn emit_subtree(
+        &self,
+        root: NodeSlot,
+        node: NodeSlot,
+        vector_ctx: &mut Option<VectorContext>,
+        fills: &mut Vec<SvgDraw>,
+        unsupported: &mut usize,
+    ) -> Result<(), LayoutTreeError> {
+        let ctx = match vector_ctx.as_mut() {
+            Some(ctx) => ctx,
+            None => vector_ctx.insert(VectorContext::build(self, root)?),
+        };
+        let mut stats = ae_layout::SvgDrawStats::default();
+        ctx.emit_group(self, root, node, fills, &mut stats)?;
+        *unsupported += stats.unsupported;
+        Ok(())
+    }
+
+    /// Spec: SVG 2 §5.8.2–5.8.5 — the first direct child whose conditional
+    /// processing attributes all evaluate to true. `requiredExtensions` and
+    /// `requiredFeatures` are false unless empty; `systemLanguage` matches an
+    /// `en` prefix, the engine's only configured language today.
+    fn switch_child(&self, node: NodeSlot) -> Result<Option<NodeSlot>, DomError> {
+        let mut child = self.document.first_child(node)?;
+        while let Some(slot) = child {
+            child = self.document.next_sibling(slot)?;
+            if self.document.node_type(slot)? != 1
+                || self.document.element_namespace_uri(slot)? != Some(SVG_NAMESPACE_URI)
+            {
+                continue;
+            }
+            let failed_required =
+                ["requiredExtensions", "requiredFeatures"]
+                    .into_iter()
+                    .any(|name| {
+                        self.document
+                            .attribute(slot, name)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|raw| !raw.trim().is_empty())
+                    });
+            if failed_required {
+                continue;
+            }
+            if let Some(langs) = self.document.attribute(slot, "systemLanguage")? {
+                let matches = langs
+                    .split(',')
+                    .map(str::trim)
+                    .any(|lang| lang == "en" || lang.starts_with("en-"));
+                if !matches {
+                    continue;
+                }
+            }
+            return Ok(Some(slot));
+        }
+        Ok(None)
+    }
+
+    /// Whether the element references a filter, mask, or clip path that makes
+    /// its subtree one paint unit.
+    fn isolates(&self, node: NodeSlot) -> Result<bool, DomError> {
+        for key in ["filter", "mask", "clip-path"] {
+            if self.value(node, key)?.is_some_and(|raw| {
+                !raw.trim().is_empty() && !raw.trim().eq_ignore_ascii_case("none")
+            }) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether any SVG `<text>` lives under `node` (text renders through the
+    /// shaped-glyph path, which group effects cannot composite yet).
+    fn subtree_has_text(&self, node: NodeSlot, budget: &mut usize) -> Result<bool, DomError> {
+        let mut pending = vec![node];
+        while let Some(current) = pending.pop() {
+            let Some(remaining) = budget.checked_sub(1) else {
+                return Ok(true);
+            };
+            *budget = remaining;
+            let mut child = self.document.first_child(current)?;
+            while let Some(slot) = child {
+                child = self.document.next_sibling(slot)?;
+                if self.document.node_type(slot)? != 1 {
+                    continue;
+                }
+                if self.document.element_namespace_uri(slot)? == Some(SVG_NAMESPACE_URI)
+                    && self.document.element_local_name(slot)? == "text"
+                {
+                    return Ok(true);
+                }
+                pending.push(slot);
+            }
+        }
+        Ok(false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -292,39 +438,9 @@ impl Viewport<'_> {
                 Some(ctx) => ctx,
                 None => vector_ctx.insert(VectorContext::build(self, root)?),
             };
-            ctx.emit_element(self, root, node, fills)?;
-        }
-        Ok(())
-    }
-
-    fn draw_plain_rect(
-        &self,
-        node: NodeSlot,
-        context: Presentation<'_>,
-        budget: &mut usize,
-        fills: &mut Vec<SvgDraw>,
-        unsupported: &mut usize,
-    ) -> Result<(), LayoutTreeError> {
-        let Some(shape) = self.rect(node)? else {
-            return Ok(());
-        };
-        let Some(operation) = self.paint(node, shape, context.fill, budget)? else {
-            *unsupported += 1;
-            return Ok(());
-        };
-        let Some(output) = operation.shape else {
-            return Ok(());
-        };
-        let Some(regions) = self.clip(node, output, budget)? else {
-            *unsupported += 1;
-            return Ok(());
-        };
-        if !regions.is_empty() {
-            fills.push(SvgDraw::Fill(Box::new(SvgFill {
-                regions,
-                paint: operation.paint,
-                lighting: operation.lighting,
-            })));
+            let mut stats = ae_layout::SvgDrawStats::default();
+            ctx.emit_element(self, root, node, fills, &mut stats)?;
+            *unsupported += stats.unsupported;
         }
         Ok(())
     }
@@ -379,116 +495,6 @@ impl Viewport<'_> {
     fn hidden(&self, node: NodeSlot) -> bool {
         self.styles.style(node).is_some_and(|style| matches!(style.get("display"), Some(PropertyValue::Keyword(key)) if key == "none"))
     }
-
-    /// Spec: SVG 2 §8.2, §8.9 and §10.2. Clip geometry uses the referencing
-    /// viewport's user coordinate system, including its `viewBox` transform.
-    fn rect(&self, node: NodeSlot) -> Result<Option<SvgRect>, LayoutTreeError> {
-        let attrs = geometry_attributes(self.document, node)?;
-        let children = [SvgNode::new("rect", &attrs, &[])];
-        let root = SvgNode::new("svg", &self.root, &children);
-        let size = SvgSizing {
-            width: SvgLength::Absolute(self.bounds.width),
-            height: SvgLength::Absolute(self.bounds.height),
-        };
-        let layout =
-            layout_svg_with_sizing(&root, size, &ConstraintSpace::horizontal(self.bounds.width))?;
-        Ok(layout.rects.into_iter().next())
-    }
-
-    /// Spec: CSS Masking 1 §5.1. Missing or invalid local targets do not
-    /// clip. A valid empty `clipPath` clips everything. Child shapes form a union.
-    fn clip(
-        &self,
-        node: NodeSlot,
-        shape: SvgRect,
-        budget: &mut usize,
-    ) -> Result<Option<Vec<SvgRect>>, LayoutTreeError> {
-        if intersect(shape.rect, self.bounds).is_none() {
-            return Ok(Some(Vec::new()));
-        }
-        // Preserve the original corner centers. The CSS viewport clips
-        // the finished path at paint time, without resizing the shape.
-        let default = || Some(vec![shape]);
-        let css = self
-            .styles
-            .style(node)
-            .and_then(|style| style.get("clip-path"))
-            .map(PropertyValue::serialize);
-        let Some(source) = css
-            .as_deref()
-            .or(self.document.attribute(node, "clip-path")?)
-        else {
-            return Ok(default());
-        };
-        let Some(id) = local_fragment(source) else {
-            return Ok(default());
-        };
-        let Some(&target) = self.ids.get(&(self.scope, id.as_str())) else {
-            return Ok(default());
-        };
-        if !is_svg(self.document, target, "clipPath")? {
-            return Ok(default());
-        }
-        if self
-            .document
-            .attribute(target, "clipPathUnits")?
-            .is_some_and(|units| units != "userSpaceOnUse")
-            || self.has_transform(target, false)?
-        {
-            return Ok(None);
-        }
-        let mut regions = Vec::new();
-        let mut child = self.document.first_child(target)?;
-        while let Some(slot) = child {
-            let Some(remaining) = budget.checked_sub(1) else {
-                return Ok(None);
-            };
-            *budget = remaining;
-            child = self.document.next_sibling(slot)?;
-            if self.document.node_type(slot)? != 1 || self.hidden(slot) {
-                continue;
-            }
-            if !is_svg(self.document, slot, "rect")? || self.has_transform(slot, false)? {
-                return Ok(None);
-            }
-            let Some(clip) = self.rect(slot)? else {
-                continue;
-            };
-            if let Some(rect) = intersect(shape.rect, clip.rect) {
-                let region = if rect == shape.rect && clip.rx == 0.0 && clip.ry == 0.0 {
-                    shape
-                } else if rect == clip.rect && shape.rx == 0.0 && shape.ry == 0.0 {
-                    clip
-                } else if [shape.rx, shape.ry, clip.rx, clip.ry]
-                    .iter()
-                    .all(|&radius| radius == 0.0)
-                {
-                    SvgRect {
-                        rect,
-                        rx: 0.0,
-                        ry: 0.0,
-                    }
-                } else {
-                    return Ok(None);
-                };
-                regions.push(region);
-            }
-        }
-        Ok(Some(regions))
-    }
-}
-
-fn intersect(a: PhysicalRect, b: PhysicalRect) -> Option<PhysicalRect> {
-    let x = a.x.max(b.x);
-    let y = a.y.max(b.y);
-    let width = (a.x + a.width).min(b.x + b.width) - x;
-    let height = (a.y + a.height).min(b.y + b.height) - y;
-    (width > 0.0 && height > 0.0).then_some(PhysicalRect {
-        x,
-        y,
-        width,
-        height,
-    })
 }
 
 fn local_fragment(raw: &str) -> Option<String> {

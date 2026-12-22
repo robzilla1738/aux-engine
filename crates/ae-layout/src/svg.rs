@@ -1,49 +1,32 @@
 #![forbid(unsafe_code)]
 
-//! Inline SVG layout: the viewport, the `viewBox` mapping, and `<rect>` content.
+//! Inline SVG sizing types: the viewport, its `viewBox` mapping, and the
+//! shared draw list produced by the one SVG geometry pass
+//! ([`crate::svg_path`]).
 //!
 //! Spec: SVG 2 §5.1 (`svg` `width`/`height` attributes), §8.2 (computing the
 //! equivalent transform of an SVG viewport), §8.6 (`viewBox`), §8.7
-//! (`preserveAspectRatio`), §8.8 (establishing a new SVG viewport), §8.9
-//! (percentage units), §8.12 (intrinsic sizing of SVG content), and §10.2
-//! (`rect`); CSS Images 3 §4.3.1 (default sizing algorithm and the 300×150
-//! default object size); CSS 2.2 §10.3.2 and §10.6.2 (used size of a replaced
-//! element) and §10.8.1 (baseline of a replaced inline).
+//! (`preserveAspectRatio`), §8.9 (percentage units), §8.12 (intrinsic sizing
+//! of SVG content); CSS Images 3 §4.3.1 (default sizing algorithm and the
+//! 300×150 default object size); CSS 2.2 §10.3.2 and §10.6.2 (used size of a
+//! replaced element).
 //!
 //! # Scope
 //!
-//! An inline `<svg>` is an atomic inline replaced box. This module sizes that box
-//! (its concrete object size) and maps the user coordinate system established by
-//! `viewBox`/`preserveAspectRatio` onto it, producing one box per rendered
-//! `<rect>`.
+//! This module holds the sizing model of an inline `<svg>` replaced box
+//! ([`SvgSizing`], [`SvgUsedSize`]), the `viewBox` machinery ([`ViewBox`],
+//! [`SvgPreserveAspectRatio`], [`ViewportTransform`]), the borrowed
+//! [`SvgNode`] element view, and the [`SvgDraw`] operations shared with the
+//! painter. Geometry collection for every rendered element lives in
+//! [`crate::svg_path::collect_svg_node_draws`], the single SVG drawing
+//! implementation.
 //!
-//! Layout reads the SVG attributes directly from a borrowed [`SvgNode`] tree
-//! because the crate's [`ElementNode`](crate::ElementNode) carries only a computed
-//! style. A caller that resolves `width`/`height` through the style layer builds a
-//! [`SvgSizing`] and calls [`layout_svg_with_sizing`]; [`layout_svg`] reads the
-//! presentation attributes instead.
-//!
-//! `g` and `a` group their children without introducing a coordinate system,
-//! a nested `svg` establishes a new viewport (§8.8) with its own `viewBox`, and
-//! `rect` is the only shape laid out. Elements that never render — `defs`,
-//! `title`, `desc`, `script`, paint servers, `symbol`, `clipPath`, `mask`,
-//! `marker`, `filter`, animation elements — are skipped. Every other graphics
-//! element, a `transform` attribute (`transform` is a CSS property that this
-//! layout does not parse), and a viewport-relative length in an attribute
-//! return [`LayoutError::Unsupported`] instead of producing a box with the
-//! wrong geometry. Font-relative lengths (`em`, `rem`, `ex`, `ch`, `cap`,
-//! `ic`, `lh`, `rlh`) resolve against the element's font metrics
-//! (CSS Values 4 §5.1.1).
-//!
-//! Percentages resolve as SVG 2 §8.9 specifies: an `x`/`width` percentage is a
-//! fraction of the `viewBox` width (the viewport width without a `viewBox`) and a
-//! `y`/`height` percentage is a fraction of the `viewBox` height. Painting —
-//! fills, strokes, clipping to the viewport, corner arcs — is the renderer's job;
-//! [`SvgRect`] keeps the used corner radii for it.
+//! Font-relative lengths (`em`, `rem`, `ex`, `ch`, `cap`, `ic`, `lh`, `rlh`)
+//! resolve against the element's font metrics (CSS Values 4 §5.1.1).
 
 use crate::constraint::ConstraintSpace;
 use crate::error::LayoutError;
-use crate::fragment::{Fragment, FragmentKind, PhysicalRect};
+use crate::fragment::PhysicalRect;
 use ae_css::values::{LengthUnit, ValueContext};
 
 mod text;
@@ -52,8 +35,6 @@ pub use text::SvgTextRun;
 /// Spec: SVG 2 §3.4. Graphics and text share document paint order.
 #[derive(Debug, Clone)]
 pub enum SvgDraw {
-    /// One clipped graphical fill.
-    Fill(Box<SvgFill>),
     /// A shaped text run with its SVG fill and baseline.
     Text(Box<SvgTextRun>),
     /// A filled and/or stroked vector path (`<path>`, `<circle>`, `<ellipse>`,
@@ -515,49 +496,6 @@ impl ViewportTransform {
             translate_y,
         }
     }
-
-    fn map_rect(self, rect: PhysicalRect) -> PhysicalRect {
-        PhysicalRect::new(
-            self.translate_x + rect.x * self.scale_x,
-            self.translate_y + rect.y * self.scale_y,
-            rect.width * self.scale_x,
-            rect.height * self.scale_y,
-        )
-    }
-
-    /// The mapping of `inner`'s user space through `self`.
-    fn compose(self, inner: Self) -> Self {
-        Self {
-            scale_x: self.scale_x * inner.scale_x,
-            scale_y: self.scale_y * inner.scale_y,
-            translate_x: self.scale_x * inner.translate_x + self.translate_x,
-            translate_y: self.scale_y * inner.translate_y + self.translate_y,
-        }
-    }
-}
-
-/// One painted `<rect>` in CSS pixels, relative to the viewport's top-left corner.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SvgRect {
-    /// The transformed shape box.
-    pub rect: PhysicalRect,
-    /// Used horizontal corner radius, already scaled.
-    pub rx: f64,
-    /// Used vertical corner radius, already scaled.
-    pub ry: f64,
-}
-
-/// A single SVG fill operation. Rectangles in this list form one union,
-/// so overlapping clip shapes never apply a translucent fill twice.
-/// Spec: CSS Masking 1 §5.1, SVG 2 §13.4.
-#[derive(Debug, Clone, PartialEq)]
-pub struct SvgFill {
-    /// Shapes relative to the viewport, in CSS pixels.
-    pub regions: Vec<SvgRect>,
-    /// Source paint before any diffuse lighting pass.
-    pub paint: SvgPaint,
-    /// A point-light filter evaluated from the source alpha, before clipping.
-    pub lighting: Option<SvgDiffuseLighting>,
 }
 
 /// Resolved source paint, in SVG viewport coordinates.
@@ -596,359 +534,6 @@ pub enum SvgSpread {
     Repeat,
     /// Reverse every other repetition.
     Reflect,
-}
-
-/// Spec: Filter Effects 1 §§9.10 and 10.2. Point-light diffuse shading.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SvgDiffuseLighting {
-    /// Source graphic in viewport pixels before the filter or clip path.
-    pub source: SvgRect,
-    /// Filter input bounds in viewport pixels.
-    pub region: PhysicalRect,
-    /// Maps primitive coordinates to viewport pixels.
-    pub units: ViewportTransform,
-    /// Light location in primitive coordinates.
-    pub light: [f64; 3],
-    /// Surface elevation for a source alpha of one.
-    pub surface_scale: f64,
-    /// Multiplier for the diffuse reflection.
-    pub diffuse_constant: f64,
-    /// Resolved lighting-color.
-    pub color: ae_css::Rgba,
-    /// Use linear light unless color-interpolation-filters selects sRGB.
-    pub linear_rgb: bool,
-}
-
-/// A laid-out inline SVG viewport.
-#[derive(Debug, Clone, PartialEq)]
-pub struct SvgLayout {
-    /// Used viewport width in CSS pixels.
-    pub width: f64,
-    /// Used viewport height in CSS pixels.
-    pub height: f64,
-    /// User-space to CSS-pixel mapping from the `viewBox` (SVG 2 §8.2).
-    pub transform: ViewportTransform,
-    /// Painted `<rect>` boxes in CSS pixels.
-    pub rects: Vec<SvgRect>,
-    rendered: bool,
-}
-
-impl SvgLayout {
-    /// Whether the element renders content.
-    ///
-    /// A zero-sized viewport or a `viewBox` with a zero width or height disables
-    /// rendering (SVG 2 §8.6 and §10.2).
-    #[must_use]
-    pub fn is_rendered(&self) -> bool {
-        self.rendered
-    }
-
-    /// The atomic inline baseline, measured from the box's top edge.
-    ///
-    /// Spec: CSS 2.2 §10.8.1 — the baseline of an inline replaced element is its
-    /// bottom margin edge, so an outer `<svg>` sits on the line's baseline with
-    /// its bottom edge.
-    #[must_use]
-    pub fn baseline(&self) -> f64 {
-        self.height
-    }
-
-    /// Converts the viewport into a fragment at the origin of the containing block.
-    ///
-    /// The viewport is [`FragmentKind::InlineBlock`], the atomic inline replaced
-    /// box; each child rectangle is [`FragmentKind::Block`]. Corner radii stay on
-    /// [`SvgRect`] for the painter.
-    #[must_use]
-    pub fn into_fragment(self) -> Fragment {
-        let mut fragment = Fragment::new(
-            FragmentKind::InlineBlock,
-            PhysicalRect::new(0.0, 0.0, self.width, self.height),
-            None,
-        );
-        fragment.children = self
-            .rects
-            .into_iter()
-            .map(|item| Fragment::new(FragmentKind::Block, item.rect, None))
-            .collect();
-        fragment
-    }
-}
-
-/// The user coordinate system that child elements are laid out in.
-#[derive(Debug, Clone, Copy)]
-struct Context {
-    /// User-space width: the `viewBox` width, or the viewport width without one.
-    user_width: f64,
-    /// User-space height: the `viewBox` height, or the viewport height without one.
-    user_height: f64,
-    /// Current user-space to CSS-pixel mapping.
-    transform: ViewportTransform,
-    /// Font metrics for font-relative lengths in geometry attributes.
-    font: ValueContext,
-}
-
-/// Lays out one inline `<svg>` element in `constraint`.
-///
-/// The viewport is sized from the element's `width`/`height` attributes, then its
-/// `viewBox` is mapped onto the used size (SVG 2 §8.2).
-///
-/// # Errors
-/// Returns [`LayoutError::Unsupported`] for a value this layout does not model: a
-/// `transform` attribute, a font- or viewport-relative unit in an attribute, or a
-/// graphics element other than `rect`.
-pub fn layout_svg(
-    root: &SvgNode<'_>,
-    constraint: &ConstraintSpace,
-) -> Result<SvgLayout, LayoutError> {
-    layout_svg_with_sizing(
-        root,
-        SvgSizing::from_attributes(root.attributes)?,
-        constraint,
-    )
-}
-
-/// Lays out one inline `<svg>` element with `sizing` from the style layer.
-///
-/// Use this entry point when `width`/`height` come from computed style rather than
-/// from the presentation attributes. Font-relative geometry attributes resolve
-/// against the initial 16px font; pass the element's computed font through
-/// [`layout_svg_with_sizing_and_font`] when it is known.
-///
-/// # Errors
-/// Same failures as [`layout_svg`].
-pub fn layout_svg_with_sizing(
-    root: &SvgNode<'_>,
-    sizing: SvgSizing,
-    constraint: &ConstraintSpace,
-) -> Result<SvgLayout, LayoutError> {
-    layout_svg_with_sizing_and_font(root, sizing, constraint, 16.0, 16.0)
-}
-
-/// Lays out one inline `<svg>` element with the element's font metrics.
-///
-/// Spec: CSS Values 4 §5.1.1 — `em`, `rem`, `ex`, `ch`, `cap`, `ic`, `lh`,
-/// and `rlh` in a geometry attribute resolve against the element's computed
-/// font, exactly like a CSS length in a property value.
-///
-/// # Errors
-/// Same failures as [`layout_svg`].
-pub fn layout_svg_with_sizing_and_font(
-    root: &SvgNode<'_>,
-    sizing: SvgSizing,
-    constraint: &ConstraintSpace,
-    font_size: f64,
-    root_font_size: f64,
-) -> Result<SvgLayout, LayoutError> {
-    reject_transform(root)?;
-    let font = crate::used::value_context(font_size, root_font_size, None);
-    let view_box = root.attribute("viewBox").and_then(ViewBox::parse);
-    let preserve = root
-        .attribute("preserveAspectRatio")
-        .and_then(SvgPreserveAspectRatio::parse)
-        .unwrap_or(SvgPreserveAspectRatio::DEFAULT);
-    let used = sizing.used_size_in(constraint, view_box.and_then(ViewBox::ratio), &font);
-    let disabled = used.width <= 0.0
-        || used.height <= 0.0
-        || view_box.is_some_and(|view_box| view_box.width <= 0.0 || view_box.height <= 0.0);
-    let transform = match view_box {
-        Some(view_box) => ViewportTransform::for_viewport(
-            PhysicalRect::new(0.0, 0.0, used.width, used.height),
-            view_box,
-            preserve,
-        ),
-        None => ViewportTransform::IDENTITY,
-    };
-    let mut rects = Vec::new();
-    if !disabled {
-        let context = Context {
-            user_width: view_box.map_or(used.width, |view_box| view_box.width),
-            user_height: view_box.map_or(used.height, |view_box| view_box.height),
-            transform,
-            font,
-        };
-        layout_children(root, &context, &mut rects)?;
-    }
-    Ok(SvgLayout {
-        width: used.width,
-        height: used.height,
-        transform,
-        rects,
-        rendered: !disabled,
-    })
-}
-
-fn layout_children(
-    parent: &SvgNode<'_>,
-    context: &Context,
-    rects: &mut Vec<SvgRect>,
-) -> Result<(), LayoutError> {
-    for child in parent.children {
-        layout_element(child, context, rects)?;
-    }
-    Ok(())
-}
-
-fn layout_element(
-    node: &SvgNode<'_>,
-    context: &Context,
-    rects: &mut Vec<SvgRect>,
-) -> Result<(), LayoutError> {
-    reject_transform(node)?;
-    match node.name {
-        "g" | "a" => layout_children(node, context, rects),
-        "svg" => layout_nested_viewport(node, context, rects),
-        "rect" => layout_rect(node, context, rects),
-        name if never_rendered(name) => Ok(()),
-        name => Err(LayoutError::unsupported("svg element", name)),
-    }
-}
-
-/// Rejects a `transform` attribute: `transform` is a CSS property and this layout
-/// does not parse transform lists, so a box would be misplaced.
-fn reject_transform(node: &SvgNode<'_>) -> Result<(), LayoutError> {
-    match node
-        .attribute("transform")
-        .map(str::trim)
-        .filter(|transform| !transform.is_empty())
-    {
-        Some(transform) => Err(LayoutError::unsupported("transform", transform)),
-        None => Ok(()),
-    }
-}
-
-/// Elements that produce no box of their own (SVG 2 §5, §8.8, §11, §13).
-fn never_rendered(name: &str) -> bool {
-    matches!(
-        name,
-        "defs"
-            | "desc"
-            | "title"
-            | "metadata"
-            | "style"
-            | "script"
-            | "symbol"
-            | "view"
-            | "clipPath"
-            | "mask"
-            | "marker"
-            | "pattern"
-            | "linearGradient"
-            | "radialGradient"
-            | "filter"
-            | "animate"
-            | "animateMotion"
-            | "animateTransform"
-            | "set"
-            | "discard"
-    )
-}
-
-/// A nested `svg` establishes a new viewport (SVG 2 §8.8).
-fn layout_nested_viewport(
-    node: &SvgNode<'_>,
-    context: &Context,
-    rects: &mut Vec<SvgRect>,
-) -> Result<(), LayoutError> {
-    let x = length(node, "x")?
-        .and_then(|length| length.resolve_coordinate(context.user_width, &context.font))
-        .unwrap_or(0.0);
-    let y = length(node, "y")?
-        .and_then(|length| length.resolve_coordinate(context.user_height, &context.font))
-        .unwrap_or(0.0);
-    // A nested viewport with `auto` width or height is 100% of the parent
-    // viewport (SVG 2 §8.8 and §5.1).
-    let width = length(node, "width")?
-        .and_then(|length| length.resolve_size(context.user_width, &context.font))
-        .unwrap_or(context.user_width);
-    let height = length(node, "height")?
-        .and_then(|length| length.resolve_size(context.user_height, &context.font))
-        .unwrap_or(context.user_height);
-    if width <= 0.0 || height <= 0.0 {
-        return Ok(());
-    }
-    let view_box = node.attribute("viewBox").and_then(ViewBox::parse);
-    if view_box.is_some_and(|view_box| view_box.width <= 0.0 || view_box.height <= 0.0) {
-        return Ok(());
-    }
-    let preserve = node
-        .attribute("preserveAspectRatio")
-        .and_then(SvgPreserveAspectRatio::parse)
-        .unwrap_or(SvgPreserveAspectRatio::DEFAULT);
-    let inner = match view_box {
-        Some(view_box) => ViewportTransform::for_viewport(
-            PhysicalRect::new(x, y, width, height),
-            view_box,
-            preserve,
-        ),
-        None => ViewportTransform {
-            translate_x: x,
-            translate_y: y,
-            ..ViewportTransform::IDENTITY
-        },
-    };
-    let child = Context {
-        user_width: view_box.map_or(width, |view_box| view_box.width),
-        user_height: view_box.map_or(height, |view_box| view_box.height),
-        transform: context.transform.compose(inner),
-        font: context.font,
-    };
-    layout_children(node, &child, rects)
-}
-
-fn layout_rect(
-    node: &SvgNode<'_>,
-    context: &Context,
-    rects: &mut Vec<SvgRect>,
-) -> Result<(), LayoutError> {
-    let x = length(node, "x")?
-        .and_then(|length| length.resolve_coordinate(context.user_width, &context.font))
-        .unwrap_or(0.0);
-    let y = length(node, "y")?
-        .and_then(|length| length.resolve_coordinate(context.user_height, &context.font))
-        .unwrap_or(0.0);
-    // `auto` is 0 for the shape's width and height, and a zero or negative size
-    // disables rendering (SVG 2 §10.2).
-    let width = length(node, "width")?
-        .and_then(|length| length.resolve_size(context.user_width, &context.font))
-        .unwrap_or(0.0);
-    let height = length(node, "height")?
-        .and_then(|length| length.resolve_size(context.user_height, &context.font))
-        .unwrap_or(0.0);
-    if width <= 0.0 || height <= 0.0 {
-        return Ok(());
-    }
-    let (rx, ry) = corner_radii(node, width, height, &context.font)?;
-    rects.push(SvgRect {
-        rect: context
-            .transform
-            .map_rect(PhysicalRect::new(x, y, width, height)),
-        rx: rx * context.transform.scale_x,
-        ry: ry * context.transform.scale_y,
-    });
-    Ok(())
-}
-
-/// Used `rx`/`ry` for a `<rect>` (SVG 2 §10.2): mirror `auto`, then clamp to half
-/// the used width or height so the straight segments never invert.
-fn corner_radii(
-    node: &SvgNode<'_>,
-    width: f64,
-    height: f64,
-    font: &ValueContext,
-) -> Result<(f64, f64), LayoutError> {
-    let rx = length(node, "rx")?.and_then(|length| length.resolve_size(width, font));
-    let ry = length(node, "ry")?.and_then(|length| length.resolve_size(height, font));
-    let (rx, ry) = match (rx, ry) {
-        (None, None) => (0.0, 0.0),
-        (Some(rx), None) => (rx, rx),
-        (None, Some(ry)) => (ry, ry),
-        (Some(rx), Some(ry)) => (rx, ry),
-    };
-    Ok((rx.min(width / 2.0), ry.min(height / 2.0)))
-}
-
-fn length(node: &SvgNode<'_>, name: &str) -> Result<Option<SvgLength>, LayoutError> {
-    node.attribute(name).map_or(Ok(None), parse_length)
 }
 
 /// Parses a length attribute or property value.
@@ -1095,7 +680,8 @@ fn parse_number_list(text: &str) -> Option<Vec<f64>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fragment::PhysicalRect;
+    use crate::svg_path::{SvgPathOp, collect_svg_node_draws};
+    use ae_css::Rgba;
 
     fn near(label: &str, actual: f64, expected: f64) -> Result<(), String> {
         if (actual - expected).abs() <= 0.01 {
@@ -1103,13 +689,6 @@ mod tests {
         } else {
             Err(format!("{label}: {actual} != {expected}"))
         }
-    }
-
-    fn near_rect(label: &str, actual: PhysicalRect, expected: PhysicalRect) -> Result<(), String> {
-        near(&format!("{label} x"), actual.x, expected.x)?;
-        near(&format!("{label} y"), actual.y, expected.y)?;
-        near(&format!("{label} width"), actual.width, expected.width)?;
-        near(&format!("{label} height"), actual.height, expected.height)
     }
 
     fn node<'a>(
@@ -1128,87 +707,136 @@ mod tests {
         node("rect", attributes, &[])
     }
 
-    fn render(
+    fn used(attributes: &[(&str, &str)], available_inline: f64) -> Result<SvgUsedSize, String> {
+        let sizing = SvgSizing::from_attributes(attributes).map_err(|err| err.to_string())?;
+        let ratio = attributes
+            .iter()
+            .find(|(k, _)| *k == "viewBox")
+            .and_then(|(_, v)| ViewBox::parse(v))
+            .and_then(ViewBox::ratio);
+        Ok(sizing.used_size(&ConstraintSpace::horizontal(available_inline), ratio))
+    }
+
+    /// Device-space bounds of the first path draw's points, transform applied.
+    fn first_path_bounds(
         attributes: &[(&str, &str)],
         children: &[SvgNode<'_>],
-        available_inline: f64,
-    ) -> Result<SvgLayout, String> {
-        layout_svg(
-            &svg(attributes, children),
-            &ConstraintSpace::horizontal(available_inline),
-        )
-        .map_err(|err| err.to_string())
+        w: f64,
+        h: f64,
+    ) -> Result<(f64, f64, f64, f64), String> {
+        let root = svg(attributes, children);
+        let draws = collect_svg_node_draws(&root, w, h, Rgba::BLACK);
+        let SvgDraw::Path(path) = draws.first().ok_or("no draws")? else {
+            return Err("expected path draw".to_owned());
+        };
+        let t = path.transform;
+        let map = |p: [f64; 2]| {
+            [
+                t[0] * p[0] + t[2] * p[1] + t[4],
+                t[1] * p[0] + t[3] * p[1] + t[5],
+            ]
+        };
+        let mut min = [f64::INFINITY; 2];
+        let mut max = [f64::NEG_INFINITY; 2];
+        let mut include = |p: [f64; 2]| {
+            let m = map(p);
+            min[0] = min[0].min(m[0]);
+            min[1] = min[1].min(m[1]);
+            max[0] = max[0].max(m[0]);
+            max[1] = max[1].max(m[1]);
+        };
+        for op in &path.ops {
+            match *op {
+                SvgPathOp::MoveTo(p) | SvgPathOp::LineTo(p) => include(p),
+                SvgPathOp::QuadTo { end, .. } | SvgPathOp::CubicTo { end, .. } => include(end),
+                SvgPathOp::Close => {}
+            }
+        }
+        Ok((min[0], min[1], max[0] - min[0], max[1] - min[1]))
+    }
+
+    fn near_bounds(
+        label: &str,
+        actual: (f64, f64, f64, f64),
+        expected: (f64, f64, f64, f64),
+    ) -> Result<(), String> {
+        near(&format!("{label} x"), actual.0, expected.0)?;
+        near(&format!("{label} y"), actual.1, expected.1)?;
+        near(&format!("{label} width"), actual.2, expected.2)?;
+        near(&format!("{label} height"), actual.3, expected.3)
     }
 
     #[test]
     fn view_box_ratio_sizes_an_auto_viewport() -> Result<(), String> {
-        let layout = render(&[("viewBox", "0 0 100 50")], &[], 800.0)?;
-        near("width", layout.width, 800.0)?;
-        near("height", layout.height, 400.0)?;
-        near("scale x", layout.transform.scale_x, 8.0)?;
-        near("scale y", layout.transform.scale_y, 8.0)?;
-        assert!(layout.is_rendered());
-        Ok(())
+        let size = used(&[("viewBox", "0 0 100 50")], 800.0)?;
+        near("width", size.width, 800.0)?;
+        near("height", size.height, 400.0)?;
+        let vt = ViewportTransform::for_viewport(
+            PhysicalRect::new(0.0, 0.0, size.width, size.height),
+            ViewBox::parse("0 0 100 50").ok_or("viewBox")?,
+            SvgPreserveAspectRatio::DEFAULT,
+        );
+        near("scale x", vt.scale_x, 8.0)?;
+        near("scale y", vt.scale_y, 8.0)
     }
 
     #[test]
     fn default_object_size_when_nothing_is_specified() -> Result<(), String> {
-        let layout = render(&[], &[], 800.0)?;
-        near("width", layout.width, 300.0)?;
-        near("height", layout.height, 150.0)
+        let size = used(&[], 800.0)?;
+        near("width", size.width, 300.0)?;
+        near("height", size.height, 150.0)
     }
 
     #[test]
     fn definite_width_uses_the_view_box_ratio_for_height() -> Result<(), String> {
-        let layout = render(&[("width", "40"), ("viewBox", "0 0 200 100")], &[], 800.0)?;
-        near("width", layout.width, 40.0)?;
-        near("height", layout.height, 20.0)
+        let size = used(&[("width", "40"), ("viewBox", "0 0 200 100")], 800.0)?;
+        near("width", size.width, 40.0)?;
+        near("height", size.height, 20.0)
     }
 
     #[test]
     fn definite_height_uses_the_view_box_ratio_for_width() -> Result<(), String> {
-        let layout = render(&[("height", "40"), ("viewBox", "0 0 200 100")], &[], 800.0)?;
-        near("width", layout.width, 80.0)?;
-        near("height", layout.height, 40.0)
+        let size = used(&[("height", "40"), ("viewBox", "0 0 200 100")], 800.0)?;
+        near("width", size.width, 80.0)?;
+        near("height", size.height, 40.0)
     }
 
     #[test]
     fn definite_sizes_win_over_the_ratio() -> Result<(), String> {
-        let layout = render(
+        let size = used(
             &[("width", "120"), ("height", "60"), ("viewBox", "0 0 10 10")],
-            &[],
             800.0,
         )?;
-        near("width", layout.width, 120.0)?;
-        near("height", layout.height, 60.0)
+        near("width", size.width, 120.0)?;
+        near("height", size.height, 60.0)
     }
 
     #[test]
     fn percent_width_resolves_against_the_containing_block() -> Result<(), String> {
-        let layout = render(&[("width", "50%")], &[], 640.0)?;
-        near("width", layout.width, 320.0)?;
-        near("height", layout.height, 150.0)
+        let size = used(&[("width", "50%")], 640.0)?;
+        near("width", size.width, 320.0)?;
+        near("height", size.height, 150.0)
     }
 
     #[test]
     fn percent_height_needs_a_definite_containing_block() -> Result<(), String> {
-        let root = svg(&[("height", "50%")], &[]);
-        let indefinite = layout_svg(&root, &ConstraintSpace::horizontal(640.0))
-            .map_err(|err| err.to_string())?;
+        let sizing =
+            SvgSizing::from_attributes(&[("height", "50%")]).map_err(|err| err.to_string())?;
+        let indefinite = sizing.used_size(&ConstraintSpace::horizontal(640.0), None);
         near("indefinite width", indefinite.width, 300.0)?;
         near("indefinite height", indefinite.height, 150.0)?;
         let mut constraint = ConstraintSpace::horizontal(640.0);
         constraint.available_block = Some(400.0);
-        let definite = layout_svg(&root, &constraint).map_err(|err| err.to_string())?;
+        let definite = sizing.used_size(&constraint, None);
         near("definite width", definite.width, 300.0)?;
         near("definite height", definite.height, 200.0)
     }
 
     #[test]
     fn length_units_convert_to_user_units() -> Result<(), String> {
-        let layout = render(&[("width", "1in")], &[], 800.0)?;
-        near("width", layout.width, 96.0)?;
-        near("height", layout.height, 150.0)
+        let size = used(&[("width", "1in")], 800.0)?;
+        near("width", size.width, 96.0)?;
+        near("height", size.height, 150.0)
     }
 
     #[test]
@@ -1216,184 +844,109 @@ mod tests {
         // Spec: CSS Values 4 §5.1.1 — `em` is the element's computed font
         // size, `rem` the root font size, and `ex`/`ch` are font metrics.
         // The default context is 16px / 16px.
-        let layout = render(&[("width", "2em")], &[], 800.0)?;
-        near("em width", layout.width, 32.0)?;
-        near("em height", layout.height, 150.0)?;
-        let root = render(&[("height", "2rem"), ("width", "40")], &[], 800.0)?;
-        near("rem height", root.height, 32.0)?;
-        let ex = render(&[("width", "4ex")], &[], 800.0)?;
-        near("ex width", ex.width, 32.0)?;
-        let ch = render(&[("width", "8ch")], &[], 800.0)?;
-        near("ch width", ch.width, 64.0)?;
-        Ok(())
-    }
-
-    #[test]
-    fn font_relative_shape_attributes_use_the_element_font() -> Result<(), String> {
-        // Spec: CSS Values 4 §5.1.1 and SVG 2 §8.9. A geometry attribute is
-        // a CSS length, so `1em` resolves against the element's font size.
-        let child = rect(&[
-            ("x", "1em"),
-            ("y", "2ex"),
-            ("width", "4em"),
-            ("height", "100"),
-        ]);
-        let children = [child];
-        let root = svg(&[("width", "200"), ("viewBox", "0 0 200 100")], &children);
-        let constraint = ConstraintSpace::horizontal(200.0);
-        let layout = layout_svg(&root, &constraint).map_err(|err| err.to_string())?;
-        near_rect(
-            "rect",
-            layout.rects[0].rect,
-            PhysicalRect::new(16.0, 16.0, 64.0, 100.0),
+        near("em width", used(&[("width", "2em")], 800.0)?.width, 32.0)?;
+        near(
+            "rem height",
+            used(&[("height", "2rem"), ("width", "40")], 800.0)?.height,
+            32.0,
         )?;
-        Ok(())
+        near("ex width", used(&[("width", "4ex")], 800.0)?.width, 32.0)?;
+        near("ch width", used(&[("width", "8ch")], 800.0)?.width, 64.0)
     }
 
     #[test]
     fn explicit_font_context_overrides_the_default() -> Result<(), String> {
         // A caller that knows the element's computed font passes it through
         // instead of accepting the 16px initial font size.
-        let root = svg(&[("width", "2em")], &[]);
-        let sizing = SvgSizing::from_attributes(root.attributes).map_err(|err| err.to_string())?;
+        let sizing =
+            SvgSizing::from_attributes(&[("width", "2em")]).map_err(|err| err.to_string())?;
         let used =
             sizing.used_size_with_font(&ConstraintSpace::horizontal(800.0), None, 10.0, 20.0);
         near("em width", used.width, 20.0)?;
-        near("em height", used.height, 150.0)?;
-        Ok(())
+        near("em height", used.height, 150.0)
     }
 
     #[test]
     fn view_box_meet_centers_content() -> Result<(), String> {
         let child = rect(&[("x", "0"), ("y", "0"), ("width", "50"), ("height", "50")]);
-        let layout = render(
-            &[
-                ("width", "300"),
-                ("height", "150"),
-                ("viewBox", "0 0 100 100"),
-            ],
-            &[child],
-            800.0,
-        )?;
-        near("scale", layout.transform.scale_x, 1.5)?;
-        near("translate x", layout.transform.translate_x, 75.0)?;
-        near("translate y", layout.transform.translate_y, 0.0)?;
-        near_rect(
-            "rect",
-            layout.rects[0].rect,
-            PhysicalRect::new(75.0, 0.0, 75.0, 75.0),
-        )
+        let attrs = [
+            ("width", "300"),
+            ("height", "150"),
+            ("viewBox", "0 0 100 100"),
+        ];
+        let bounds = first_path_bounds(&attrs, std::slice::from_ref(&child), 300.0, 150.0)?;
+        near_bounds("rect", bounds, (75.0, 0.0, 75.0, 75.0))
     }
 
     #[test]
     fn view_box_slice_covers_the_viewport() -> Result<(), String> {
         let child = rect(&[("width", "50"), ("height", "50")]);
-        let layout = render(
-            &[
-                ("width", "300"),
-                ("height", "150"),
-                ("viewBox", "0 0 100 100"),
-                ("preserveAspectRatio", "xMidYMid slice"),
-            ],
-            &[child],
-            800.0,
-        )?;
-        near("scale", layout.transform.scale_x, 3.0)?;
-        near("translate x", layout.transform.translate_x, 0.0)?;
-        near("translate y", layout.transform.translate_y, -75.0)?;
-        near_rect(
-            "rect",
-            layout.rects[0].rect,
-            PhysicalRect::new(0.0, -75.0, 150.0, 150.0),
-        )
+        let attrs = [
+            ("width", "300"),
+            ("height", "150"),
+            ("viewBox", "0 0 100 100"),
+            ("preserveAspectRatio", "xMidYMid slice"),
+        ];
+        let bounds = first_path_bounds(&attrs, std::slice::from_ref(&child), 300.0, 150.0)?;
+        near_bounds("rect", bounds, (0.0, -75.0, 150.0, 150.0))
     }
 
     #[test]
     fn view_box_none_stretches_each_axis() -> Result<(), String> {
         let child = rect(&[("width", "50"), ("height", "50")]);
-        let layout = render(
-            &[
-                ("width", "300"),
-                ("height", "150"),
-                ("viewBox", "0 0 100 100"),
-                ("preserveAspectRatio", "none"),
-            ],
-            &[child],
-            800.0,
-        )?;
-        near("scale x", layout.transform.scale_x, 3.0)?;
-        near("scale y", layout.transform.scale_y, 1.5)?;
-        near_rect(
-            "rect",
-            layout.rects[0].rect,
-            PhysicalRect::new(0.0, 0.0, 150.0, 75.0),
-        )
+        let attrs = [
+            ("width", "300"),
+            ("height", "150"),
+            ("viewBox", "0 0 100 100"),
+            ("preserveAspectRatio", "none"),
+        ];
+        let bounds = first_path_bounds(&attrs, std::slice::from_ref(&child), 300.0, 150.0)?;
+        near_bounds("rect", bounds, (0.0, 0.0, 150.0, 75.0))
     }
 
     #[test]
     fn view_box_offset_translates_content() -> Result<(), String> {
         let child = rect(&[("x", "10"), ("y", "20"), ("width", "100"), ("height", "50")]);
-        let layout = render(
-            &[
-                ("width", "100"),
-                ("height", "50"),
-                ("viewBox", "10 20 100 50"),
-            ],
-            &[child],
-            800.0,
-        )?;
-        near("translate x", layout.transform.translate_x, -10.0)?;
-        near("translate y", layout.transform.translate_y, -20.0)?;
-        near_rect(
-            "rect",
-            layout.rects[0].rect,
-            PhysicalRect::new(0.0, 0.0, 100.0, 50.0),
-        )
+        let attrs = [
+            ("width", "100"),
+            ("height", "50"),
+            ("viewBox", "10 20 100 50"),
+        ];
+        let bounds = first_path_bounds(&attrs, std::slice::from_ref(&child), 100.0, 50.0)?;
+        near_bounds("rect", bounds, (0.0, 0.0, 100.0, 50.0))
     }
 
     #[test]
     fn view_box_alignment_x_max_keeps_content_at_the_right() -> Result<(), String> {
         let child = rect(&[("width", "20"), ("height", "20")]);
-        let layout = render(
-            &[
-                ("width", "300"),
-                ("height", "200"),
-                ("viewBox", "0 0 100 100"),
-                ("preserveAspectRatio", "xMaxYMax meet"),
-            ],
-            &[child],
-            800.0,
-        )?;
-        near("scale", layout.transform.scale_x, 2.0)?;
-        near("translate x", layout.transform.translate_x, 100.0)?;
-        near("translate y", layout.transform.translate_y, 0.0)?;
-        near_rect(
-            "rect",
-            layout.rects[0].rect,
-            PhysicalRect::new(100.0, 0.0, 40.0, 40.0),
-        )
+        let attrs = [
+            ("width", "300"),
+            ("height", "200"),
+            ("viewBox", "0 0 100 100"),
+            ("preserveAspectRatio", "xMaxYMax meet"),
+        ];
+        let bounds = first_path_bounds(&attrs, std::slice::from_ref(&child), 300.0, 200.0)?;
+        near_bounds("rect", bounds, (100.0, 0.0, 40.0, 40.0))
     }
 
     #[test]
-    fn zero_sized_view_box_disables_rendering() -> Result<(), String> {
+    fn zero_sized_view_box_disables_rendering() {
         let child = rect(&[("width", "10"), ("height", "10")]);
-        let layout = render(&[("viewBox", "0 0 0 10")], &[child], 800.0)?;
-        assert!(!layout.is_rendered());
-        assert_eq!(layout.rects.len(), 0, "no boxes are produced");
-        Ok(())
+        let root = svg(&[("viewBox", "0 0 0 10")], std::slice::from_ref(&child));
+        let draws = collect_svg_node_draws(&root, 300.0, 150.0, Rgba::BLACK);
+        assert_eq!(draws.len(), 0, "no draws are produced");
     }
 
     #[test]
     fn invalid_view_box_keeps_the_identity_mapping() -> Result<(), String> {
         let child = rect(&[("x", "10"), ("y", "10"), ("width", "20"), ("height", "20")]);
-        let layout = render(&[("viewBox", "0 0 -10 10")], &[child], 800.0)?;
-        near("scale x", layout.transform.scale_x, 1.0)?;
-        near("translate x", layout.transform.translate_x, 0.0)?;
-        near_rect(
-            "rect",
-            layout.rects[0].rect,
-            PhysicalRect::new(10.0, 10.0, 20.0, 20.0),
-        )
+        let bounds = first_path_bounds(
+            &[("viewBox", "0 0 -10 10")],
+            std::slice::from_ref(&child),
+            300.0,
+            150.0,
+        )?;
+        near_bounds("rect", bounds, (10.0, 10.0, 20.0, 20.0))
     }
 
     #[test]
@@ -1446,20 +999,13 @@ mod tests {
             ("width", "50%"),
             ("height", "25%"),
         ]);
-        let layout = render(
-            &[
-                ("width", "200"),
-                ("height", "100"),
-                ("viewBox", "0 0 200 100"),
-            ],
-            &[child],
-            800.0,
-        )?;
-        near_rect(
-            "rect",
-            layout.rects[0].rect,
-            PhysicalRect::new(20.0, 10.0, 100.0, 25.0),
-        )
+        let attrs = [
+            ("width", "200"),
+            ("height", "100"),
+            ("viewBox", "0 0 200 100"),
+        ];
+        let bounds = first_path_bounds(&attrs, std::slice::from_ref(&child), 200.0, 100.0)?;
+        near_bounds("rect", bounds, (20.0, 10.0, 100.0, 25.0))
     }
 
     #[test]
@@ -1470,16 +1016,15 @@ mod tests {
             ("width", "80"),
             ("height", "30"),
         ]);
-        let layout = render(&[("width", "200"), ("height", "100")], &[child], 800.0)?;
-        near_rect(
-            "offset",
-            layout.rects[0].rect,
-            PhysicalRect::new(-50.0, -5.0, 80.0, 30.0),
-        )
+        let attrs = [("width", "200"), ("height", "100")];
+        let bounds = first_path_bounds(&attrs, std::slice::from_ref(&child), 200.0, 100.0)?;
+        near_bounds("offset", bounds, (-50.0, -5.0, 80.0, 30.0))
     }
 
     #[test]
     fn rect_corner_radii_mirror_then_clamp() -> Result<(), String> {
+        // Spec: SVG 2 §10.2 — a missing `ry` mirrors `rx`, then both clamp to
+        // half the used width and height.
         let child = rect(&[
             ("x", "10"),
             ("y", "10"),
@@ -1487,34 +1032,57 @@ mod tests {
             ("height", "30"),
             ("rx", "80"),
         ]);
-        let layout = render(&[("width", "200"), ("height", "100")], &[child], 800.0)?;
-        near("rx", layout.rects[0].rx, 50.0)?;
-        near("ry", layout.rects[0].ry, 15.0)
+        let attrs = [("width", "200"), ("height", "100")];
+        let root = svg(&attrs, std::slice::from_ref(&child));
+        let draws = collect_svg_node_draws(&root, 200.0, 100.0, Rgba::BLACK);
+        let SvgDraw::Path(path) = draws.first().ok_or("no draws")? else {
+            return Err("expected path draw".to_owned());
+        };
+        // rx clamps to w/2 = 50, mirrored ry clamps to h/2 = 15: the rounded
+        // rect starts at x + rx and its first arc lands at (x + w, y + ry).
+        match path.ops.first() {
+            Some(SvgPathOp::MoveTo([x, y])) => {
+                near("start x", *x, 60.0)?;
+                near("start y", *y, 10.0)?;
+            }
+            other => return Err(format!("expected MoveTo, got {other:?}")),
+        }
+        let arc_end = path.ops.iter().find_map(|op| match op {
+            SvgPathOp::CubicTo { end, .. } => Some(*end),
+            _ => None,
+        });
+        let [ex, ey] = arc_end.ok_or("expected rounded corner")?;
+        near("arc end x", ex, 110.0)?;
+        near("arc end y", ey, 25.0)
     }
 
     #[test]
-    fn rect_without_a_positive_size_is_not_rendered() -> Result<(), String> {
+    fn rect_without_a_positive_size_is_not_rendered() {
         let missing = rect(&[("width", "10")]);
-        let layout = render(&[("width", "200")], &[missing], 800.0)?;
-        assert_eq!(layout.rects.len(), 0, "no boxes are produced");
+        let root = svg(&[("width", "200")], std::slice::from_ref(&missing));
+        assert_eq!(
+            collect_svg_node_draws(&root, 200.0, 150.0, Rgba::BLACK).len(),
+            0
+        );
         let negative = rect(&[("width", "-10"), ("height", "10")]);
-        let layout = render(&[("width", "200")], &[negative], 800.0)?;
-        assert_eq!(layout.rects.len(), 0, "no boxes are produced");
-        Ok(())
+        let root = svg(&[("width", "200")], std::slice::from_ref(&negative));
+        assert_eq!(
+            collect_svg_node_draws(&root, 200.0, 150.0, Rgba::BLACK).len(),
+            0
+        );
     }
 
     #[test]
-    fn never_rendered_children_are_skipped() -> Result<(), String> {
+    fn never_rendered_children_are_skipped() {
         let painter = rect(&[("width", "10"), ("height", "10")]);
         let defs = node("defs", &[], std::slice::from_ref(&painter));
         let title = node("title", &[], &[]);
-        let layout = render(
-            &[("width", "200"), ("height", "100")],
-            &[defs, title],
-            800.0,
-        )?;
-        assert_eq!(layout.rects.len(), 0, "no boxes are produced");
-        Ok(())
+        let children = [defs, title];
+        let root = svg(&[("width", "200"), ("height", "100")], &children);
+        assert_eq!(
+            collect_svg_node_draws(&root, 200.0, 100.0, Rgba::BLACK).len(),
+            0
+        );
     }
 
     #[test]
@@ -1522,16 +1090,13 @@ mod tests {
         let painter = rect(&[("x", "5"), ("y", "5"), ("width", "10"), ("height", "10")]);
         let group = node("g", &[], std::slice::from_ref(&painter));
         let link = node("a", &[], std::slice::from_ref(&group));
-        let layout = render(&[("width", "200"), ("height", "100")], &[link], 800.0)?;
-        near_rect(
-            "rect",
-            layout.rects[0].rect,
-            PhysicalRect::new(5.0, 5.0, 10.0, 10.0),
-        )
+        let attrs = [("width", "200"), ("height", "100")];
+        let bounds = first_path_bounds(&attrs, std::slice::from_ref(&link), 200.0, 100.0)?;
+        near_bounds("rect", bounds, (5.0, 5.0, 10.0, 10.0))
     }
 
     #[test]
-    fn nested_svg_establishes_a_new_viewport() -> Result<(), String> {
+    fn nested_svg_establishes_a_new_viewport_and_clips_to_it() -> Result<(), String> {
         let painter = rect(&[("width", "25"), ("height", "25")]);
         let inner = node(
             "svg",
@@ -1544,82 +1109,20 @@ mod tests {
             ],
             std::slice::from_ref(&painter),
         );
-        let layout = render(&[("width", "200"), ("height", "200")], &[inner], 800.0)?;
-        near_rect(
-            "rect",
-            layout.rects[0].rect,
-            PhysicalRect::new(10.0, 10.0, 50.0, 50.0),
-        )
-    }
-
-    #[test]
-    fn unsupported_shape_is_reported() -> Result<(), String> {
-        let circle = node("circle", &[("r", "5")], &[]);
-        let root = svg(&[("width", "200")], std::slice::from_ref(&circle));
-        match layout_svg(&root, &ConstraintSpace::horizontal(800.0)) {
-            Err(LayoutError::Unsupported { property, value }) => {
-                assert_eq!(property, "svg element");
-                assert_eq!(value, "circle");
-                Ok(())
-            }
-            other => Err(format!("{other:?}")),
-        }
-    }
-
-    #[test]
-    fn root_transform_is_reported() -> Result<(), String> {
-        let root = svg(&[("width", "200"), ("transform", "rotate(45)")], &[]);
-        match layout_svg(&root, &ConstraintSpace::horizontal(800.0)) {
-            Err(LayoutError::Unsupported { property, value }) => {
-                assert_eq!(property, "transform");
-                assert_eq!(value, "rotate(45)");
-                Ok(())
-            }
-            other => Err(format!("{other:?}")),
-        }
-    }
-
-    #[test]
-    fn transform_attribute_is_reported() -> Result<(), String> {
-        let painter = rect(&[("width", "10"), ("height", "10"), ("transform", "scale(2)")]);
-        let root = svg(&[("width", "200")], std::slice::from_ref(&painter));
-        match layout_svg(&root, &ConstraintSpace::horizontal(800.0)) {
-            Err(LayoutError::Unsupported { property, value }) => {
-                assert_eq!(property, "transform");
-                assert_eq!(value, "scale(2)");
-                Ok(())
-            }
-            other => Err(format!("{other:?}")),
-        }
-    }
-
-    #[test]
-    fn baseline_and_fragment_mirror_the_viewport() -> Result<(), String> {
-        let painter = rect(&[("x", "5"), ("y", "5"), ("width", "10"), ("height", "10")]);
-        let layout = render(
-            &[
-                ("width", "120"),
-                ("height", "60"),
-                ("viewBox", "0 0 120 60"),
-            ],
-            &[painter],
-            800.0,
-        )?;
-        near("baseline", layout.baseline(), 60.0)?;
-        let fragment = layout.into_fragment();
-        assert_eq!(fragment.kind, FragmentKind::InlineBlock);
-        near_rect(
-            "fragment",
-            fragment.rect,
-            PhysicalRect::new(0.0, 0.0, 120.0, 60.0),
-        )?;
-        assert_eq!(fragment.children.len(), 1);
-        assert_eq!(fragment.children[0].kind, FragmentKind::Block);
-        near_rect(
-            "child",
-            fragment.children[0].rect,
-            PhysicalRect::new(5.0, 5.0, 10.0, 10.0),
-        )
+        let attrs = [("width", "200"), ("height", "200")];
+        let root = svg(&attrs, std::slice::from_ref(&inner));
+        let draws = collect_svg_node_draws(&root, 200.0, 200.0, Rgba::BLACK);
+        let SvgDraw::Path(path) = draws.first().ok_or("no draws")? else {
+            return Err("expected path draw".to_owned());
+        };
+        // 25 user units scale 2x inside the viewport that starts at (10, 10).
+        let origin = [path.transform[4], path.transform[5]];
+        near("origin x", origin[0], 10.0)?;
+        near("origin y", origin[1], 10.0)?;
+        near("scale x", path.transform[0], 2.0)?;
+        // The nested viewport clips: the draw carries a viewport mask.
+        assert!(path.mask.is_some(), "nested svg content is clipped");
+        Ok(())
     }
 
     #[test]

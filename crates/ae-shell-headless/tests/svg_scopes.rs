@@ -99,15 +99,18 @@ fn unsupported_transforms_are_counted_without_painting_misplaced_shapes() -> Tes
         r#"<svg style="display:block" width="80" height="20">
         <rect style="transform:translateX(5px)" width="30" height="20" fill="red"/>
         <clipPath id="cut"><rect transform="scale(2)" width="10" height="10"/></clipPath>
-        <rect width="80" height="20" fill="red" clip-path="url(#cut)"/>
+        <rect width="80" height="20" fill="blue" clip-path="url(#cut)"/>
         <rect x="60" width="20" height="20" fill="green"/></svg>
         <svg style="display:block" width="80" height="20" transform="bogus(10)">
         <rect width="80" height="20" fill="red"/></svg>"#,
     )?;
+    // Spec: SVG 2 §8.5 & CSS Masking 1 §5.1 — the `scale(2)` clip shape is a
+    // 20x20 region, so the blue rect paints clipped to it. The CSS-transform
+    // rect and the invalid root transform stay refused and counted.
     let reference = render(
-        "<div style='margin-left:60px;width:20px;height:20px;background:green'></div><div style='height:20px'></div>",
+        "<div style='height:20px'><div style='display:inline-block;width:20px;height:20px;background:blue'></div><div style='display:inline-block;margin-left:40px;width:20px;height:20px;background:green'></div></div><div style='height:20px'></div>",
     )?;
-    assert_eq!(actual.diagnostics.unsupported_svg_elements, 3);
+    assert_eq!(actual.diagnostics.unsupported_svg_elements, 2);
     assert_eq!(actual.png, reference.png);
     Ok(())
 }

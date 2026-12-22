@@ -9,7 +9,7 @@ use ae_base::NodeSlot;
 use ae_css::parser::serialize_component_values;
 use ae_css::{Rgba, Stylesheet, parse_declaration_list};
 use ae_dom::DomError;
-use ae_layout::{ConstraintSpace, SvgDraw, SvgSizing, ViewBox, collect_svg_node_draws};
+use ae_layout::{ConstraintSpace, SvgDraw, SvgSizing, ViewBox, collect_svg_node_draws_with_stats};
 use ae_style::computed::PropertyValue;
 use ae_style::{Element as StyleElement, ElementState, MatchingContext, matches_complex};
 use ae_xml::{XmlDocument, XmlParser};
@@ -37,6 +37,21 @@ const SVG_CSS_PROPERTIES: &[&str] = &[
     "stop-opacity",
     "clip-path",
     "clip-rule",
+    "filter",
+    "color-interpolation",
+    "color-interpolation-filters",
+    "flood-color",
+    "flood-opacity",
+    "lighting-color",
+    "mask-type",
+    "stroke-dasharray",
+    "stroke-dashoffset",
+    "vector-effect",
+    "visibility",
+    "marker",
+    "marker-start",
+    "marker-mid",
+    "marker-end",
 ];
 
 const SVG_ATTR_NAMES: &[&str] = &[
@@ -122,6 +137,7 @@ impl SvgArena {
         width: f64,
         height: f64,
         current_color: Rgba,
+        stats: &mut ae_layout::SvgDrawStats,
     ) -> Vec<SvgDraw> {
         let mut levels: Vec<Vec<(usize, usize, usize)>> = vec![vec![(root_idx, 0, 0)]];
         let mut total = 1usize;
@@ -166,7 +182,8 @@ impl SvgArena {
             levels.len() - 1,
             &[],
             &mut |root| {
-                draws = collect_svg_node_draws(root, width, height, current_color);
+                draws =
+                    collect_svg_node_draws_with_stats(root, width, height, current_color, stats);
             },
         );
         draws
@@ -274,6 +291,33 @@ pub fn svg_intrinsic_size(bytes: &[u8]) -> Option<SvgIntrinsicSize> {
 /// Spec: SVG 2 §8.6, §8.12 and CSS Images 3 §4.3.1.
 #[must_use]
 pub fn rasterizable_svg_draws(bytes: &[u8]) -> Option<(u32, u32, Vec<SvgDraw>)> {
+    let render = rasterizable_svg_image(bytes, None)?;
+    Some((render.width, render.height, render.draws))
+}
+
+/// The rendering plan for one standalone `.svg` image reference.
+#[derive(Debug, Clone)]
+pub struct SvgImageRender {
+    /// Natural raster width in pixels (the crop's width for a spatial fragment).
+    pub width: u32,
+    /// Natural raster height in pixels.
+    pub height: u32,
+    /// Vector operations at the uncropped document size.
+    pub draws: Vec<SvgDraw>,
+    /// Spatial media-fragment crop `[x, y, width, height]` inside the full
+    /// raster whose size is [`Self::full_size`].
+    pub crop: Option<[u32; 4]>,
+    /// The uncropped document raster size.
+    pub full_size: (u32, u32),
+}
+
+/// [`rasterizable_svg_draws`] with the reference URL's fragment applied.
+///
+/// Spec: SVG 2 §8.6 (`svgView(...)` and `<view>` fragments) and Media
+/// Fragments URI 1.0 §4.2.1 (`xywh=` spatial fragments). An invalid fragment
+/// is ignored and the whole document renders.
+#[must_use]
+pub fn rasterizable_svg_image(bytes: &[u8], fragment: Option<&str>) -> Option<SvgImageRender> {
     let text = std::str::from_utf8(bytes).ok()?;
     let trimmed = text.trim_start_matches(['\u{feff}', ' ', '\t', '\r', '\n']);
     if !trimmed.starts_with('<') {
@@ -294,9 +338,308 @@ pub fn rasterizable_svg_draws(bytes: &[u8]) -> Option<(u32, u32, Vec<SvgDraw>)> 
     let stylesheets = collect_xml_stylesheets(&doc, root_id);
     let mut arena = SvgArena::new();
     let root_idx = push_xml_subtree(&doc, root_id, root_id, &stylesheets, &mut arena, 0)?;
+    let parsed_fragment = fragment.and_then(parse_svg_fragment);
+    if let Some(SvgFragmentView {
+        view_box,
+        preserve,
+        transform,
+    }) = resolve_view_fragment(&arena, root_idx, parsed_fragment.as_ref())
+    {
+        let attrs = &mut arena.nodes[root_idx].attrs;
+        if let Some(vb) = view_box {
+            attrs.retain(|(k, _)| k != "viewBox");
+            attrs.insert(0, ("viewBox".to_owned(), vb));
+        }
+        if let Some(par) = preserve {
+            attrs.retain(|(k, _)| k != "preserveAspectRatio");
+            attrs.insert(0, ("preserveAspectRatio".to_owned(), par));
+        }
+        if let Some(t) = transform {
+            attrs.retain(|(k, _)| k != "transform");
+            attrs.insert(0, ("transform".to_owned(), t));
+        }
+    }
     let (width, height) = resolve_xml_svg_size(&arena.nodes[root_idx].attrs)?;
-    let draws = arena.collect_draws(root_idx, f64::from(width), f64::from(height), Rgba::BLACK);
-    Some((width, height, draws))
+    let mut stats = ae_layout::SvgDrawStats::default();
+    let draws = arena.collect_draws(
+        root_idx,
+        f64::from(width),
+        f64::from(height),
+        Rgba::BLACK,
+        &mut stats,
+    );
+    let crop = match parsed_fragment {
+        Some(SvgFragment::Spatial {
+            x,
+            y,
+            w,
+            h,
+            percent,
+        }) => spatial_crop(x, y, w, h, percent, width, height),
+        _ => None,
+    };
+    let (out_w, out_h) = crop.map_or((width, height), |c| (c[2], c[3]));
+    Some(SvgImageRender {
+        width: out_w,
+        height: out_h,
+        draws,
+        crop,
+        full_size: (width, height),
+    })
+}
+
+/// Natural size of the `.svg` image with its URL fragment applied, for layout.
+#[must_use]
+pub fn svg_intrinsic_size_for_fragment(
+    bytes: &[u8],
+    fragment: Option<&str>,
+) -> Option<SvgIntrinsicSize> {
+    let base = svg_intrinsic_size(bytes)?;
+    match fragment.and_then(parse_svg_fragment) {
+        Some(SvgFragment::Spatial { .. }) => {
+            // The spatial crop has a definite pixel size.
+            let render = rasterizable_svg_image(bytes, fragment)?;
+            Some(SvgIntrinsicSize {
+                width: Some(f64::from(render.width)),
+                height: Some(f64::from(render.height)),
+                aspect_ratio: Some(f64::from(render.width) / f64::from(render.height)),
+            })
+        }
+        Some(SvgFragment::View(view)) => {
+            let ratio = view
+                .view_box
+                .as_deref()
+                .and_then(ae_layout::ViewBox::parse)
+                .and_then(ae_layout::ViewBox::ratio);
+            Some(SvgIntrinsicSize {
+                aspect_ratio: ratio.or(base.aspect_ratio),
+                ..base
+            })
+        }
+        Some(SvgFragment::ViewId(_)) => {
+            let render = rasterizable_svg_image(bytes, fragment)?;
+            Some(SvgIntrinsicSize {
+                aspect_ratio: (render.height > 0)
+                    .then(|| f64::from(render.width) / f64::from(render.height))
+                    .or(base.aspect_ratio),
+                ..base
+            })
+        }
+        None => Some(base),
+    }
+}
+
+/// One parsed SVG image URL fragment.
+#[derive(Debug, Clone)]
+enum SvgFragment {
+    /// `xywh=` spatial media fragment.
+    Spatial {
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+        percent: bool,
+    },
+    /// `svgView(...)` parameters.
+    View(SvgFragmentView),
+    /// A bare `<view>` element id.
+    ViewId(String),
+}
+
+#[derive(Debug, Clone, Default)]
+struct SvgFragmentView {
+    view_box: Option<String>,
+    preserve: Option<String>,
+    transform: Option<String>,
+}
+
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            #[allow(clippy::cast_possible_truncation)]
+            out.push((hi * 16 + lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_owned())
+}
+
+fn parse_svg_fragment(raw: &str) -> Option<SvgFragment> {
+    let decoded = percent_decode(raw.trim());
+    let raw = decoded.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    // Media fragments combine with `&`; the last valid spatial value wins.
+    if raw.contains('=') && !raw.starts_with("svgView(") {
+        let mut spatial = None;
+        for param in raw.split('&') {
+            if let Some(value) = param.strip_prefix("xywh=") {
+                spatial = parse_xywh(value).or(spatial);
+            }
+        }
+        return spatial;
+    }
+    if let Some(inner) = raw
+        .strip_prefix("svgView(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        return parse_svg_view(inner).map(SvgFragment::View);
+    }
+    Some(SvgFragment::ViewId(raw.to_owned()))
+}
+
+/// Spec: Media Fragments URI 1.0 §4.2.1.
+fn parse_xywh(value: &str) -> Option<SvgFragment> {
+    let (percent, rest) = if let Some(rest) = value.strip_prefix("percent:") {
+        (true, rest)
+    } else if let Some(rest) = value.strip_prefix("pixel:") {
+        (false, rest)
+    } else {
+        (false, value)
+    };
+    let mut numbers = Vec::new();
+    for token in rest.split(',') {
+        let token = token.trim();
+        if token.is_empty() || !token.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        numbers.push(token.parse::<f64>().ok()?);
+    }
+    let [x, y, w, h] = numbers.as_slice() else {
+        return None;
+    };
+    (*w > 0.0 && *h > 0.0).then_some(SvgFragment::Spatial {
+        x: *x,
+        y: *y,
+        w: *w,
+        h: *h,
+        percent,
+    })
+}
+
+fn parse_svg_view(inner: &str) -> Option<SvgFragmentView> {
+    let mut view = SvgFragmentView::default();
+    for entry in split_svg_view_entries(inner) {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            return None;
+        }
+        let (name, args) = entry.split_once('(')?;
+        let args = args.strip_suffix(')')?;
+        match name {
+            "viewBox" => {
+                view.view_box = Some(args.replace(',', " "));
+            }
+            "preserveAspectRatio" => view.preserve = Some(args.to_owned()),
+            "transform" => view.transform = Some(args.to_owned()),
+            "zoomAndPan" | "viewTarget" => {}
+            _ => return None,
+        }
+    }
+    Some(view)
+}
+
+/// Splits `svgView` entries on `;` outside parentheses.
+fn split_svg_view_entries(inner: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0_usize;
+    let mut start = 0;
+    for (idx, ch) in inner.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ';' if depth == 0 => {
+                out.push(&inner[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&inner[start..]);
+    out
+}
+
+fn resolve_view_fragment(
+    arena: &SvgArena,
+    root_idx: usize,
+    fragment: Option<&SvgFragment>,
+) -> Option<SvgFragmentView> {
+    match fragment? {
+        SvgFragment::View(view) => Some(view.clone()),
+        SvgFragment::ViewId(id) => {
+            let _ = root_idx;
+            let node = arena.nodes.iter().find(|node| {
+                node.name == "view" && node.attrs.iter().any(|(k, v)| k == "id" && v == id)
+            })?;
+            let attr = |name: &str| {
+                node.attrs
+                    .iter()
+                    .find(|(k, _)| k == name)
+                    .map(|(_, v)| v.clone())
+            };
+            Some(SvgFragmentView {
+                view_box: attr("viewBox"),
+                preserve: attr("preserveAspectRatio"),
+                transform: None,
+            })
+        }
+        SvgFragment::Spatial { .. } => None,
+    }
+}
+
+/// Clamped integer crop rectangle inside `width`x`height`, or `None` when the
+/// region is invalid so the whole image renders (Media Fragments URI 1.0 §7).
+fn spatial_crop(
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    percent: bool,
+    width: u32,
+    height: u32,
+) -> Option<[u32; 4]> {
+    let (fw, fh) = (f64::from(width), f64::from(height));
+    let (mut x, mut y, mut w, mut h) = if percent {
+        if x > 100.0 || y > 100.0 || w > 100.0 || h > 100.0 {
+            return None;
+        }
+        (
+            x / 100.0 * fw,
+            y / 100.0 * fh,
+            w / 100.0 * fw,
+            h / 100.0 * fh,
+        )
+    } else {
+        (x, y, w, h)
+    };
+    if x >= fw || y >= fh {
+        return None;
+    }
+    w = w.min(fw - x);
+    h = h.min(fh - y);
+    x = x.clamp(0.0, fw);
+    y = y.clamp(0.0, fh);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let rect = [
+        x.round() as u32,
+        y.round() as u32,
+        (w.round() as u32).max(1),
+        (h.round() as u32).max(1),
+    ];
+    (rect[2] > 0 && rect[3] > 0).then_some(rect)
 }
 
 /// Lightweight [`ae_style::Element`] adapter over an [`XmlDocument`] element so
@@ -644,7 +987,11 @@ pub(super) struct VectorContext {
 impl VectorContext {
     pub(super) fn build(view: &Viewport<'_>, root: NodeSlot) -> Result<Self, DomError> {
         let mut arena = SvgArena::new();
-        let root_attrs = view.svg_node_attrs(root)?;
+        let mut root_attrs = view.svg_node_attrs(root)?;
+        // The outermost `transform` attribute maps onto the CSS `transform`
+        // property of the replaced box (SVG 2, The transform property), so the
+        // geometry pass must not apply it a second time inside the viewport.
+        root_attrs.retain(|(key, _)| key != "transform");
         arena.push("svg", root_attrs);
         let defs_idx = arena.push("defs", Vec::new());
 
@@ -695,8 +1042,42 @@ impl VectorContext {
         root: NodeSlot,
         node: NodeSlot,
         fills: &mut Vec<SvgDraw>,
+        stats: &mut ae_layout::SvgDrawStats,
     ) -> Result<(), DomError> {
         self.arena.nodes.truncate(self.base_len);
+        let leaf_idx = self.arena.push(
+            view.document.element_local_name(node)?,
+            view.svg_node_attrs(node)?,
+        );
+        self.emit_wrapped(view, root, node, leaf_idx, fills, stats)
+    }
+
+    /// Emits `node` with its full subtree, so a group filter, mask, or clip
+    /// path composites the group as one paint unit.
+    pub(super) fn emit_group(
+        &mut self,
+        view: &Viewport<'_>,
+        root: NodeSlot,
+        node: NodeSlot,
+        fills: &mut Vec<SvgDraw>,
+        stats: &mut ae_layout::SvgDrawStats,
+    ) -> Result<(), DomError> {
+        self.arena.nodes.truncate(self.base_len);
+        let Some(subtree_idx) = clone_dom_subtree(view, node, &mut self.arena, 0)? else {
+            return Ok(());
+        };
+        self.emit_wrapped(view, root, node, subtree_idx, fills, stats)
+    }
+
+    fn emit_wrapped(
+        &mut self,
+        view: &Viewport<'_>,
+        root: NodeSlot,
+        node: NodeSlot,
+        emitted_idx: usize,
+        fills: &mut Vec<SvgDraw>,
+        stats: &mut ae_layout::SvgDrawStats,
+    ) -> Result<(), DomError> {
         let mut ancestors = Vec::new();
         let mut cursor = view.document.parent(node)?;
         while let Some(parent) = cursor {
@@ -706,14 +1087,8 @@ impl VectorContext {
             ancestors.push(parent);
             cursor = view.document.parent(parent)?;
         }
-        ancestors.reverse();
-
-        let leaf_idx = self.arena.push(
-            view.document.element_local_name(node)?,
-            view.svg_node_attrs(node)?,
-        );
-        let mut child_idx = leaf_idx;
-        for anc in ancestors.into_iter().rev() {
+        let mut child_idx = emitted_idx;
+        for anc in ancestors {
             let anc_idx = self.arena.push(
                 view.document.element_local_name(anc)?,
                 view.svg_node_attrs(anc)?,
@@ -722,9 +1097,13 @@ impl VectorContext {
             child_idx = anc_idx;
         }
         self.arena.nodes[0].children = vec![self.defs_idx, child_idx];
-        let draws =
-            self.arena
-                .collect_draws(0, view.bounds.width, view.bounds.height, self.current_color);
+        let draws = self.arena.collect_draws(
+            0,
+            view.bounds.width,
+            view.bounds.height,
+            self.current_color,
+            stats,
+        );
         fills.extend(draws);
         Ok(())
     }
@@ -761,7 +1140,15 @@ fn collect_local_defs(
         collect_node_id_refs(view, slot, external_refs)?;
         let is_def = matches!(
             name,
-            "defs" | "symbol" | "linearGradient" | "radialGradient" | "mask" | "clipPath"
+            "defs"
+                | "symbol"
+                | "linearGradient"
+                | "radialGradient"
+                | "mask"
+                | "clipPath"
+                | "marker"
+                | "pattern"
+                | "filter"
         ) || view
             .document
             .attribute(slot, "id")?
@@ -795,7 +1182,17 @@ fn collect_node_id_refs(
     {
         out.push(id.to_owned());
     }
-    for key in ["fill", "stroke", "mask", "clip-path"] {
+    for key in [
+        "fill",
+        "stroke",
+        "mask",
+        "clip-path",
+        "filter",
+        "marker",
+        "marker-start",
+        "marker-mid",
+        "marker-end",
+    ] {
         if let Some(raw) = view.value(node, key)?
             && let Some(id) = super::local_fragment(&raw)
         {
@@ -857,33 +1254,34 @@ impl Viewport<'_> {
                     attrs.push((prop.to_owned(), value.serialize()));
                 }
             }
+            // The computed `currentColor` so resources resolve it at their
+            // own definition site (CSS Color 4 §7.1).
+            attrs.push((
+                "color".to_owned(),
+                PropertyValue::Color(style.current_color()).serialize(),
+            ));
         }
         for &name in SVG_ATTR_NAMES {
             if let Some(value) = self.value(node, name)? {
                 attrs.push((name.to_owned(), value));
             }
         }
+        // Every remaining raw attribute, so geometry, filter primitive, and
+        // resource attributes survive the clone without a hand-kept list. A
+        // key already pushed (CSS-cascaded or listed) wins: the borrowed
+        // [`ae_layout::SvgNode`] resolves the first match.
+        for name in self.document.attribute_names(node)? {
+            if attrs.iter().any(|(key, _)| *key == name) {
+                continue;
+            }
+            if let Some(value) = self.document.attribute(node, &name)? {
+                attrs.push((name, value.to_owned()));
+            }
+        }
         if let Some(href) = self.use_href_attr(node)? {
             attrs.push(("href".to_owned(), href.to_owned()));
         }
         Ok(attrs)
-    }
-
-    pub(super) fn has_vector_stroke(&self, node: NodeSlot) -> Result<bool, DomError> {
-        let Some(stroke) = self.value(node, "stroke")? else {
-            return Ok(false);
-        };
-        let stroke = stroke.trim();
-        if stroke.is_empty() || stroke.eq_ignore_ascii_case("none") {
-            return Ok(false);
-        }
-        if let Some(width) = self.value(node, "stroke-width")?
-            && let Ok(n) = width.trim().trim_end_matches("px").parse::<f64>()
-            && n <= 0.0
-        {
-            return Ok(false);
-        }
-        Ok(true)
     }
 }
 

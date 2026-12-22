@@ -157,8 +157,12 @@ fn gradients_and_filters_resolve_in_their_own_shadow_tree() -> TestResult {
 
 #[test]
 fn unsupported_effects_are_counted_only_for_referenced_resources() -> TestResult {
+    // `feDiffuseLighting` without a light source cannot be evaluated, so the
+    // referencing rect is refused (never approximated) and counted once. The
+    // radial gradient and the unused filter are fully supported.
     let page = render_html(
-        r#"<!doctype html><svg width="20" height="10">
+        r#"<!doctype html><style>body{margin:0}svg{display:block}</style>
+    <svg width="20" height="10">
       <defs>
         <filter id="unused"><feGaussianBlur/></filter>
         <filter id="bad"><feFlood/><feDiffuseLighting/></filter>
@@ -169,7 +173,11 @@ fn unsupported_effects_are_counted_only_for_referenced_resources() -> TestResult
     </svg>"#,
         &RenderOptions::new(80.0),
     )?;
-    assert_eq!(page.diagnostics.unsupported_svg_elements, 2);
+    assert_eq!(page.diagnostics.unsupported_svg_elements, 1);
+    let image = ae_codec::decode_png(&page.png)?;
+    // The refused filtered rect paints nothing; the radial-filled rect paints.
+    sample(&image, 2, 5, [255, 255, 255])?;
+    sample(&image, 15, 5, [255, 0, 0])?;
     Ok(())
 }
 
@@ -182,16 +190,87 @@ fn svg_var_fill_substitutes_custom_properties_and_active_mask_skips_unmasked_pai
     )?;
     sample(&var_image, 10, 5, [0, 128, 0])?;
 
+    // Spec: CSS Masking 1 §7 — the white mask keeps the left half visible
+    // and hides the right half.
     let masked = render_html(
         r#"<!doctype html><style>body{margin:0}svg{display:block}</style><body>
         <svg width="20" height="10">
-          <mask id="cut"><rect width="20" height="10" fill="white"/></mask>
+          <mask id="cut"><rect width="10" height="10" fill="white"/></mask>
           <rect width="20" height="10" fill="rgb(255, 0, 0)" mask="url(#cut)"/>
         </svg>"#,
         &RenderOptions::new(80.0),
     )?;
-    assert_eq!(masked.diagnostics.unsupported_svg_elements, 1);
+    assert_eq!(masked.diagnostics.unsupported_svg_elements, 0);
     let masked_image = ae_codec::decode_png(&masked.png)?;
-    sample(&masked_image, 10, 5, [255, 255, 255])?;
+    sample(&masked_image, 5, 5, [255, 0, 0])?;
+    sample(&masked_image, 15, 5, [255, 255, 255])?;
+    Ok(())
+}
+
+#[test]
+fn stroke_dasharray_splits_a_line_into_butt_capped_dashes() -> TestResult {
+    let image = render(
+        r#"<svg width="20" height="10">
+        <line x1="0" y1="5" x2="20" y2="5" stroke="black" stroke-width="10"
+              stroke-dasharray="4 6"/>
+    </svg>"#,
+    )?;
+    let reference = render(
+        "<div style='position:absolute;left:0;top:0;width:4px;height:10px;background:black'></div>\
+         <div style='position:absolute;left:10px;top:0;width:4px;height:10px;background:black'></div>",
+    )?;
+    assert_eq!(image.rgba(), reference.rgba());
+    Ok(())
+}
+
+#[test]
+fn fe_offset_shifts_the_source_graphic_inside_the_filter_region() -> TestResult {
+    let image = render(
+        r#"<svg width="20" height="10">
+        <filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="20" height="10">
+          <feOffset dx="5" dy="0"/>
+        </filter>
+        <rect width="10" height="10" fill="red" filter="url(#f)"/>
+    </svg>"#,
+    )?;
+    let reference =
+        render("<div style='margin-left:5px;width:10px;height:10px;background:red'></div>")?;
+    assert_eq!(image.rgba(), reference.rgba());
+    Ok(())
+}
+
+#[test]
+fn marker_end_places_oriented_content_at_the_last_vertex() -> TestResult {
+    // A 4x4 user-unit marker at the line's end, auto-oriented along +x, with
+    // refX/refY centering it on the vertex. markerUnits defaults to
+    // strokeWidth = 2, so the marker viewport spans 8x8 device pixels.
+    let image = render(
+        r#"<svg width="40" height="10">
+        <defs>
+          <marker id="m" markerWidth="4" markerHeight="4" refX="2" refY="2" orient="auto">
+            <rect width="4" height="4" fill="blue"/>
+          </marker>
+        </defs>
+        <line x1="0" y1="5" x2="32" y2="5" stroke="none" stroke-width="2" marker-end="url(#m)"/>
+    </svg>"#,
+    )?;
+    sample(&image, 30, 5, [0, 0, 255])?;
+    sample(&image, 33, 3, [0, 0, 255])?;
+    sample(&image, 20, 5, [255, 255, 255])?;
+    Ok(())
+}
+
+#[test]
+fn visibility_hidden_skips_painting_until_a_child_restores_it() -> TestResult {
+    let image = render(
+        r#"<svg width="20" height="10">
+        <g visibility="hidden">
+          <rect width="10" height="10" fill="red"/>
+          <rect x="10" width="10" height="10" visibility="visible" fill="green"/>
+        </g>
+    </svg>"#,
+    )?;
+    sample(&image, 5, 5, [255, 255, 255])?;
+    sample(&image, 15, 5, [0, 128, 0])?;
     Ok(())
 }

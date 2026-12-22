@@ -4,7 +4,6 @@ use super::Corners;
 use super::Edges;
 use super::ItemClip;
 use super::ItemTransform;
-use super::Radius;
 use super::fill_item;
 use super::gradient;
 use super::linear_color;
@@ -12,7 +11,6 @@ use super::mask::emit_gradient_masked_background;
 use super::mask::emit_masked_background;
 use super::mask::emit_masked_gradient_layer;
 use super::mask::mask_image_url;
-use super::rect_path;
 use super::rounded_rect_path;
 use super::shadow::shrink_corners_by_edges;
 use super::svg;
@@ -343,12 +341,39 @@ pub(in crate::builder) fn emit_svg(
     let mut overflows = false;
     let mut draw_idx = 0;
     while draw_idx < draws.len() {
-        let fill = match &draws[draw_idx] {
-            ae_layout::SvgDraw::Fill(fill) => {
-                draw_idx += 1;
-                fill
-            }
+        match &draws[draw_idx] {
             ae_layout::SvgDraw::Path(path_draw) => {
+                if let Some(filter) = &path_draw.filter {
+                    let mut group = vec![path_draw.as_ref()];
+                    let mut next_idx = draw_idx + 1;
+                    while next_idx < draws.len() {
+                        if let ae_layout::SvgDraw::Path(next_path) = &draws[next_idx]
+                            && next_path
+                                .filter
+                                .as_ref()
+                                .is_some_and(|other| std::sync::Arc::ptr_eq(filter, other))
+                        {
+                            group.push(next_path.as_ref());
+                            next_idx += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if super::svg_filter::emit_filtered_path_group(
+                        viewport,
+                        &group,
+                        filter,
+                        slot,
+                        diagnostics,
+                        items,
+                    ) {
+                        overflows = true;
+                    } else {
+                        diagnostics.unsupported_svg_surfaces += 1;
+                    }
+                    draw_idx = next_idx;
+                    continue;
+                }
                 if let Some(mask) = &path_draw.mask {
                     let mut group = vec![path_draw.as_ref()];
                     let mut next_idx = draw_idx + 1;
@@ -382,7 +407,6 @@ pub(in crate::builder) fn emit_svg(
                     overflows = true;
                 }
                 draw_idx += 1;
-                continue;
             }
             ae_layout::SvgDraw::Text(run) => {
                 // Glyph ink can extend outside its typographic bounds.
@@ -420,54 +444,7 @@ pub(in crate::builder) fn emit_svg(
                     });
                 }
                 draw_idx += 1;
-                continue;
             }
-        };
-        let (ae_layout::SvgPaint::Solid(rgba), None) = (&fill.paint, &fill.lighting) else {
-            if let Some(item) = svg::surface(viewport, fill, slot, diagnostics) {
-                diagnostics.image_items += 1;
-                items.push(item);
-            } else {
-                diagnostics.unsupported_svg_surfaces += 1;
-            }
-            continue;
-        };
-        let Some(color) = linear_color(*rgba) else {
-            diagnostics.unresolved_images += 1;
-            continue;
-        };
-        let mut path = Path::builder();
-        let mut has_regions = false;
-        for region in &fill.regions {
-            let mut geometry = region.rect;
-            geometry.x += viewport.x0;
-            geometry.y += viewport.y0;
-            let Some(rect) = BoxRect::from_physical(geometry) else {
-                diagnostics.invalid_rects += 1;
-                continue;
-            };
-            overflows |= rect.x0 < viewport.x0
-                || rect.y0 < viewport.y0
-                || rect.x1 > viewport.x1
-                || rect.y1 > viewport.y1;
-            let corners = Corners::all(Radius {
-                x: region.rx,
-                y: region.ry,
-            });
-            let result = if corners.is_zero() {
-                rect_path(&mut path, rect, true)
-            } else {
-                rounded_rect_path(&mut path, rect, corners, true)
-            };
-            if result.is_err() {
-                diagnostics.invalid_rects += 1;
-                continue;
-            }
-            has_regions = true;
-        }
-        if has_regions {
-            items.push(fill_item(slot, path.finish(), color));
-            diagnostics.image_items += 1;
         }
     }
     ((overflows || !corners.is_zero()) && start < items.len()).then_some(ItemClip {

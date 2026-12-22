@@ -280,7 +280,7 @@ impl DiskCache {
             return None;
         }
         let path = self.entry_path(key_hash);
-        let raw = fs::read(&path).ok();
+        let raw = read_bounded_entry_file(&path);
         let Some(data) = raw.as_deref().and_then(decode_entry) else {
             let _ = fs::remove_file(&path);
             if let Some(removed) = self.records.remove(key_hash) {
@@ -483,7 +483,7 @@ impl DiskCache {
             if !is_entry {
                 continue;
             }
-            let raw = fs::read(&path).ok();
+            let raw = read_bounded_entry_file(&path);
             let Some(data) = raw.as_deref().and_then(decode_entry) else {
                 let _ = fs::remove_file(&path);
                 continue;
@@ -875,6 +875,15 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 fn write_and_sync(file: &mut File, bytes: &[u8]) -> io::Result<()> {
     file.write_all(bytes)?;
     file.sync_all()
+}
+
+fn read_bounded_entry_file(path: &Path) -> Option<Vec<u8>> {
+    let max_file_len = u64::try_from(FRAME_HEADER_LEN.saturating_add(MAX_DISK_ENTRY_BYTES)).ok()?;
+    let meta = fs::metadata(path).ok()?;
+    if meta.len() > max_file_len {
+        return None;
+    }
+    fs::read(path).ok()
 }
 
 fn cleanup_temp_files(dir: &Path) {

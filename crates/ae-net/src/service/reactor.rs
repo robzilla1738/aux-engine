@@ -374,6 +374,8 @@ impl Reactor {
             stage: LoadStage::Empty,
             registered: false,
             cached_for_revalidation: None,
+            hop_revalidation_headers: Vec::new(),
+            normalized_uri: String::new(),
             cache_capture: None,
         };
         match self.begin_hop(&mut load, 0) {
@@ -408,6 +410,8 @@ impl Reactor {
     ) -> Result<HopOutcome, ClientError> {
         let _ = slot_hint;
         load.cached_for_revalidation = None;
+        load.hop_revalidation_headers.clear();
+        load.normalized_uri.clear();
         load.cache_capture = None;
         let mut url =
             Url::parse(&load.desc.url).map_err(|e| ClientError::InvalidUrl(e.to_string()))?;
@@ -436,6 +440,7 @@ impl Reactor {
             .port_or_known_default()
             .ok_or_else(|| ClientError::InvalidUrl("URL missing port".to_owned()))?;
         let uri = url.serialize(true);
+        load.normalized_uri.clone_from(&uri);
         if matches!(load.desc.method.as_str(), "GET" | "HEAD") {
             let (decision, entry) = self.cache.lookup_arc(
                 &load.desc.partition,
@@ -458,13 +463,8 @@ impl Reactor {
         }
         if let Some(stored) = load.cached_for_revalidation.as_ref() {
             for (name, value) in stored.revalidation_headers() {
-                if load.desc.headers.contains(&name) {
-                    continue;
-                }
-                if let (Ok(field), Ok(header_value)) =
-                    (HeaderName::new(&name), HeaderValue::from_str_value(&value))
-                {
-                    load.desc.headers.append(field, header_value);
+                if !load.desc.headers.contains(&name) {
+                    load.hop_revalidation_headers.push((name, value));
                 }
             }
         }
@@ -799,8 +799,9 @@ impl Reactor {
                         cookie_header,
                     };
                 } else {
+                    let hop_desc = hop_request_desc(&load.desc, &load.hop_revalidation_headers);
                     let req_bytes = build_http1_request_bytes(
-                        &load.desc,
+                        &hop_desc,
                         &self.user_agent,
                         &authority,
                         &target,
@@ -856,8 +857,9 @@ impl Reactor {
                         CLIENT_INITIAL_STREAM_WINDOW,
                         CLIENT_INITIAL_CONN_WINDOW,
                     ));
+                    let hop_desc = hop_request_desc(&load.desc, &load.hop_revalidation_headers);
                     let fields = build_h2_request_fields(
-                        &load.desc,
+                        &hop_desc,
                         &self.user_agent,
                         &scheme,
                         &authority,
@@ -888,8 +890,9 @@ impl Reactor {
                         goaway: false,
                     });
                 } else {
+                    let hop_desc = hop_request_desc(&load.desc, &load.hop_revalidation_headers);
                     let req_bytes = build_http1_request_bytes(
-                        &load.desc,
+                        &hop_desc,
                         &self.user_agent,
                         &authority,
                         &target,
@@ -1023,7 +1026,27 @@ struct ActiveLoad {
     stage: LoadStage,
     registered: bool,
     cached_for_revalidation: Option<CachedResponse>,
+    hop_revalidation_headers: Vec<(String, String)>,
+    normalized_uri: String,
     cache_capture: Option<CacheCapture>,
+}
+
+fn hop_request_desc<'a>(
+    desc: &'a RequestDescriptor,
+    revalidation_headers: &[(String, String)],
+) -> std::borrow::Cow<'a, RequestDescriptor> {
+    if revalidation_headers.is_empty() {
+        return std::borrow::Cow::Borrowed(desc);
+    }
+    let mut cloned = desc.clone();
+    for (name, value) in revalidation_headers {
+        if let (Ok(field), Ok(header_value)) =
+            (HeaderName::new(name), HeaderValue::from_str_value(value))
+        {
+            cloned.headers.append(field, header_value);
+        }
+    }
+    std::borrow::Cow::Owned(cloned)
 }
 
 struct CacheCapture {
@@ -1041,6 +1064,7 @@ struct CacheCapture {
 impl CacheCapture {
     fn maybe_start(
         desc: &RequestDescriptor,
+        normalized_uri: &str,
         status: u16,
         headers: &Headers,
         now: u64,
@@ -1065,7 +1089,7 @@ impl CacheCapture {
         Some(Self {
             status,
             headers: headers.clone(),
-            uri: desc.url.clone(),
+            uri: normalized_uri.to_owned(),
             method: desc.method.clone(),
             vary_key: HttpCache::vary_key_for(headers, &desc.headers),
             stored_at_unix: now,
@@ -1615,7 +1639,7 @@ fn process_head_and_redirect(
         "GET" | "HEAD" | "OPTIONS" | "TRACE"
     ) && status < 400
     {
-        cache.invalidate(&load.desc.partition, &load.desc.url);
+        cache.invalidate(&load.desc.partition, &load.normalized_uri);
     }
     if is_redirect(status) {
         match resolve_redirect(
@@ -1787,8 +1811,13 @@ fn feed_h1(
             return Err(StepOutcome::CachedBody(body));
         }
         let body_queue = ResponseBodyQueue::new(&mut resp_head.headers, &load.desc.method);
-        load.cache_capture =
-            CacheCapture::maybe_start(&load.desc, resp_head.status, &resp_head.headers, now_unix());
+        load.cache_capture = CacheCapture::maybe_start(
+            &load.desc,
+            &load.normalized_uri,
+            resp_head.status,
+            &resp_head.headers,
+            now_unix(),
+        );
         let head = ResponseHead {
             url: load.desc.url.clone(),
             status: resp_head.status,
@@ -1930,6 +1959,7 @@ fn drive_http2(
                                     ResponseBodyQueue::new(&mut headers, &load.desc.method);
                                 load.cache_capture = CacheCapture::maybe_start(
                                     &load.desc,
+                                    &load.normalized_uri,
                                     status,
                                     &headers,
                                     now_unix(),

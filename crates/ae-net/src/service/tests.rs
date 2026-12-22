@@ -1072,3 +1072,140 @@ fn network_service_clear_site_data_clears_origin_cache_and_cookies()
     srv.join().map_err(|_| "server panicked")?;
     Ok(())
 }
+
+#[test]
+fn network_service_normalizes_fragment_uri_for_cache_and_invalidation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (addr, log, stop, srv) = spawn_recording_http_server(|req| match req.path.as_str() {
+        "/frag.txt" => {
+            let body = b"frag-cached";
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nCache-Control: max-age=3600\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .into_bytes()
+            .into_iter()
+            .chain(body.iter().copied())
+            .collect()
+        }
+        _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+    })?;
+
+    let svc = NetworkService::new(test_ua(), test_client_config())?;
+    let partition = make_partition(10, "http", "127.0.0.1", Some(addr.port()))?;
+    let (_, rx1) = svc.start(RequestDescriptor::get(
+        &format!("http://{addr}/frag.txt#sec"),
+        partition.clone(),
+    ))?;
+    assert!(!collect_body(&rx1, Duration::from_secs(3))?.0.from_cache);
+
+    let (_, rx2) = svc.start(RequestDescriptor::get(
+        &format!("http://{addr}/frag.txt#sec"),
+        partition.clone(),
+    ))?;
+    assert!(
+        collect_body(&rx2, Duration::from_secs(3))?.0.from_cache,
+        "fragment URI must hit normalized cache key"
+    );
+    assert_eq!(log.lock().map_err(|_| "lock poisoned")?.len(), 1);
+
+    let mut post =
+        RequestDescriptor::get(&format!("http://{addr}/frag.txt#other"), partition.clone());
+    post.method = "POST".to_owned();
+    let (_, rx_post) = svc.start(post)?;
+    let _ = collect_body(&rx_post, Duration::from_secs(3))?;
+
+    let (_, rx3) = svc.start(RequestDescriptor::get(
+        &format!("http://{addr}/frag.txt#again"),
+        partition,
+    ))?;
+    assert!(
+        !collect_body(&rx3, Duration::from_secs(3))?.0.from_cache,
+        "POST with fragment must invalidate normalized cache key"
+    );
+    assert_eq!(log.lock().map_err(|_| "lock poisoned")?.len(), 3);
+
+    stop.store(true, Ordering::Release);
+    srv.join().map_err(|_| "server panicked")?;
+    Ok(())
+}
+
+#[test]
+fn network_service_does_not_leak_revalidation_validators_across_redirects()
+-> Result<(), Box<dyn std::error::Error>> {
+    let seen_redir = Arc::new(AtomicUsize::new(0));
+    let seen_redir_srv = Arc::clone(&seen_redir);
+    let (addr, log, stop, srv) = spawn_recording_http_server(move |req| match req.path.as_str() {
+        "/redir" => {
+            if seen_redir_srv.fetch_add(1, Ordering::AcqRel) == 0 {
+                let body = b"initial";
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nCache-Control: max-age=0\r\nETag: \"orig\"\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .into_bytes()
+                .into_iter()
+                .chain(body.iter().copied())
+                .collect()
+            } else {
+                b"HTTP/1.1 302 Found\r\nLocation: /target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+            }
+        }
+        "/target" => {
+            let body = b"target-body";
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .into_bytes()
+            .into_iter()
+            .chain(body.iter().copied())
+            .collect()
+        }
+        _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+    })?;
+
+    let svc = NetworkService::new(test_ua(), test_client_config())?;
+    let partition = make_partition(11, "http", "127.0.0.1", Some(addr.port()))?;
+    let (_, rx1) = svc.start(RequestDescriptor::get(
+        &format!("http://{addr}/redir"),
+        partition.clone(),
+    ))?;
+    assert_eq!(collect_body(&rx1, Duration::from_secs(3))?.1, b"initial");
+
+    let (_, rx2) = svc.start(RequestDescriptor::get(
+        &format!("http://{addr}/redir"),
+        partition,
+    ))?;
+    assert_eq!(
+        collect_body(&rx2, Duration::from_secs(3))?.1,
+        b"target-body"
+    );
+
+    let requests = log.lock().map_err(|_| "lock poisoned")?;
+    let reval = requests
+        .iter()
+        .skip(1)
+        .find(|r| r.path == "/redir")
+        .ok_or("missing revalidation /redir request")?;
+    assert_eq!(reval.header("if-none-match"), Some("\"orig\""));
+    let target = requests
+        .iter()
+        .find(|r| r.path == "/target")
+        .ok_or("missing /target request")?;
+    assert_eq!(
+        target.header("if-none-match"),
+        None,
+        "If-None-Match must not leak across redirects"
+    );
+    assert_eq!(
+        target.header("if-modified-since"),
+        None,
+        "If-Modified-Since must not leak across redirects"
+    );
+    drop(requests);
+
+    stop.store(true, Ordering::Release);
+    srv.join().map_err(|_| "server panicked")?;
+    Ok(())
+}

@@ -1716,31 +1716,53 @@ impl HttpCache {
             uri: uri.to_owned(),
             vary_key: vary_key.to_vec(),
         };
-        let hash = disk_key_hash(&lookup_key);
-        let data = self.disk.as_mut()?.get_entry(&hash)?;
+        let old_hash = disk_key_hash(&lookup_key);
+        let mut data = self.disk.as_mut()?.get_entry(&old_hash)?;
         if header_text(&data.headers, "etag") != expected_etag
             || header_text(&data.headers, "last-modified") != expected_last_modified
         {
             return None;
         }
-        self.promote_disk_entry(data);
-        let net_like_partition = NetworkPartitionKey::new(
-            pk.storage_partition,
-            pk.top_level_site.clone(),
-            pk.frame_site.clone(),
-            ae_url::Origin::new_opaque(),
-        );
-        self.freshen_validated(
-            &net_like_partition,
-            method,
-            uri,
-            vary_key,
-            expected_etag,
-            expected_last_modified,
+        apply_validation_to_fields(
+            data.status,
+            &mut data.headers,
+            &mut data.stored_at_unix,
+            &mut data.age_secs,
+            &mut data.date_unix,
+            &mut data.freshness_lifetime_secs,
             response_headers,
-            request_headers,
             now_unix,
-        )
+        );
+        data.key.vary_key = Self::vary_key_for(&data.headers, request_headers);
+        data.no_vary_search_header = header_combined(&data.headers, "no-vary-search");
+        data.lru_seq = self.bump_lru();
+        let new_hash = disk_key_hash(&data.key);
+        if let Some(disk) = self.disk.as_mut() {
+            if old_hash != new_hash {
+                let _ = disk.remove(&old_hash);
+            }
+            let _ = disk.put_entry(&data);
+            self.sync_disk_index();
+        }
+        let response = CachedResponse {
+            status: data.status,
+            headers: data.headers.clone(),
+            body: Arc::clone(&data.body),
+            stored_at_unix: data.stored_at_unix,
+            freshness_lifetime_secs: data.freshness_lifetime_secs,
+            method: data.key.method.clone(),
+            uri: data.key.uri.clone(),
+            vary_key: data.key.vary_key.clone(),
+            date_unix: data.date_unix,
+            age_secs: data.age_secs,
+            no_vary_search: data
+                .no_vary_search_header
+                .as_deref()
+                .and_then(NoVarySearch::parse),
+        };
+        // Promote only if it fits `self.max_bytes`; never recurse back into `freshen_validated`.
+        self.promote_disk_entry(data);
+        Some(response)
     }
 
     /// Attaches a compiled code-cache side entry to an existing complete HTTP cache entry.
@@ -1904,6 +1926,9 @@ impl HttpCache {
         }
         if drop_complete_variant {
             self.remove_matching_entry_variant(&key, &entry.vary_key, true);
+            if self.disk.is_some() {
+                self.sync_disk_index();
+            }
         }
 
         let new_body = entry.body.clone();
@@ -4631,6 +4656,59 @@ mod net08_tests {
         assert!(is_potentially_trustworthy_host(true, "example.com"));
         assert!(is_potentially_trustworthy_host(false, "127.0.0.1"));
         assert!(!is_potentially_trustworthy_host(false, "example.com"));
+        Ok(())
+    }
+
+    #[test]
+    fn freshen_validated_on_disk_only_entry_does_not_stack_overflow() -> TestResult<()> {
+        let dir = TempDir::new("disk-only-304")?;
+        let p = key(1, "example.com", "example.com", "example.com")?;
+        let uri = "https://example.com/big.js";
+        let req = Headers::new();
+
+        // max_memory_bytes = 0 forces every entry to live on disk only (never promoted to RAM).
+        let mut cache = HttpCache::with_disk(dir.path().to_path_buf(), 0, 65_536)?;
+        cache.store_arc(
+            &p,
+            response(
+                uri,
+                b"disk-only-body",
+                &[("cache-control", "max-age=0"), ("etag", "\"d1\"")],
+                1000,
+                0,
+            )?,
+        );
+        assert!(cache.is_empty());
+
+        let mut reval = Headers::new();
+        reval
+            .append_str("cache-control", "max-age=600")
+            .map_err(|e| format!("{e:?}"))?;
+        reval
+            .append_str("etag", "\"d1\"")
+            .map_err(|e| format!("{e:?}"))?;
+        let updated = cache
+            .freshen_validated(
+                &p,
+                "GET",
+                uri,
+                &[],
+                Some("\"d1\""),
+                None,
+                &reval,
+                &req,
+                1005,
+            )
+            .ok_or("expected disk-only 304 freshen to succeed")?;
+        assert_eq!(updated.body.as_ref(), b"disk-only-body");
+        assert_eq!(updated.freshness_lifetime_secs, 600);
+
+        let (dec, hit) = cache.lookup_arc(&p, "GET", uri, &req, 1010);
+        assert_eq!(dec, CacheDecision::Fresh);
+        assert_eq!(
+            hit.as_ref().map(|r| r.body.as_ref()),
+            Some(b"disk-only-body".as_slice())
+        );
         Ok(())
     }
 }

@@ -640,6 +640,12 @@ impl RuntimeDomHost {
         ))
     }
 
+    /// Active CSSOM rule overrides and `adoptedStyleSheets` for the primary document.
+    #[must_use]
+    pub fn cssom_state(&self) -> (std::collections::HashMap<NodeSlot, String>, AdoptedSheetMap) {
+        primary_cssom_state(Some(&self.shared))
+    }
+
     /// Replaces the [`DocumentView`] backing CSSOM, layout, and media-query
     /// queries across every clone of this host, invalidating cached style and
     /// layout snapshots (CSSOM View §4 & §5).
@@ -4816,6 +4822,33 @@ impl DomHost for RuntimeDomHost {
             let cached = self.cached_layout(document, &overrides, &adopted)?;
             hit_test::box_metrics_in(&cached.0, &cached.1, viewport, document, slot)
         })
+    }
+
+    fn set_element_scroll_offset(
+        &mut self,
+        element: u64,
+        x: f64,
+        y: f64,
+    ) -> Result<(), DomHostError> {
+        let (index, slot) = unpack(element);
+        if index != 0 {
+            return Ok(());
+        }
+        let doc = self.document_at(index)?;
+        let mut borrowed = doc
+            .try_borrow_mut()
+            .map_err(|_| DomHostError::Host("document is busy".to_owned()))?;
+        #[allow(clippy::cast_possible_truncation)]
+        let (sx, sy) = (x as f32, y as f32);
+        let prev = borrowed.element_scroll_offset(slot);
+        borrowed.set_element_scroll_offset(slot, sx, sy);
+        let next = borrowed.element_scroll_offset(slot);
+        drop(borrowed);
+        if next != prev {
+            self.bump_primary_layout_epoch();
+            self.style.mark_dirty();
+        }
+        Ok(())
     }
 
     fn intersection_clip_rect(

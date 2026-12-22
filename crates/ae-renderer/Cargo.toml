@@ -19,6 +19,7 @@ ae-raster.workspace = true
 ae-render-tree.workspace = true
 ae-runtime.workspace = true
 ae-sandbox.workspace = true
+ae-text.workspace = true
 ae-url.workspace = true
 
 [lints]

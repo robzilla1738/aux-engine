@@ -269,6 +269,273 @@ pub fn load_matching_face(fonts: &[SystemFont], query: &FontQuery) -> Result<Fac
     Err(TextError::DiscoveryFailed)
 }
 
+/// Magic prefix identifying a packed read-only brokered font bundle (`"AEFB"`).
+pub const FONT_BUNDLE_MAGIC: [u8; 4] = *b"AEFB";
+/// Wire format version for packed brokered font bundles.
+pub const FONT_BUNDLE_VERSION: u32 = 1;
+/// Maximum accepted size of a brokered font bundle (64 MiB).
+pub const MAX_FONT_BUNDLE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_FONT_BUNDLE_FACES: usize = 512;
+const MAX_FONT_BUNDLE_BLOBS: usize = 256;
+
+const STANDARD_FAMILIES: [&str; 15] = [
+    "serif",
+    "sans-serif",
+    "monospace",
+    "system-ui",
+    "ui-sans-serif",
+    "ui-serif",
+    "ui-monospace",
+    "ui-rounded",
+    "Helvetica Neue",
+    "Arial",
+    "Verdana",
+    "Georgia",
+    "Times New Roman",
+    "Menlo",
+    "Courier New",
+];
+
+const SYMBOL_FALLBACK_FAMILIES: [&str; 4] = [
+    "Apple Symbols",
+    "DejaVu Sans",
+    "Noto Sans Symbols",
+    "Lucida Grande",
+];
+
+/// Packs the standard system font selection into a compact, deduplicated binary
+/// bundle suitable for placing in a read-only sealed shared-memory buffer and
+/// sending to a sandboxed child renderer (`R03`).
+///
+/// Each distinct font file is stored exactly once even when multiple faces
+/// share a `.ttc` collection.
+#[must_use]
+pub fn pack_font_bundle(fonts: &[SystemFont]) -> Vec<u8> {
+    if fonts.is_empty() {
+        return Vec::new();
+    }
+    let index = FontIndex::build(fonts);
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut blob_index_by_path: HashMap<String, Option<usize>> = HashMap::new();
+    let mut blobs: Vec<Vec<u8>> = Vec::new();
+    let mut entries: Vec<(&SystemFont, usize)> = Vec::new();
+    let mut total_blob_bytes = 0_usize;
+
+    let mut pick = |family: &str, weight: u16, italic: bool| -> bool {
+        let Some(font) = pick_indexed_descriptor(fonts, &index, family, weight, italic, &mut seen)
+        else {
+            return false;
+        };
+        let blob_idx = match blob_index_by_path.get(&font.path) {
+            Some(Some(idx)) => *idx,
+            Some(None) => return false,
+            None => {
+                let Ok(bytes) = std::fs::read(&font.path) else {
+                    blob_index_by_path.insert(font.path.clone(), None);
+                    return false;
+                };
+                if blobs.len() >= MAX_FONT_BUNDLE_BLOBS
+                    || total_blob_bytes.saturating_add(bytes.len()) > MAX_FONT_BUNDLE_BYTES - 4096
+                {
+                    blob_index_by_path.insert(font.path.clone(), None);
+                    return false;
+                }
+                let idx = blobs.len();
+                total_blob_bytes = total_blob_bytes.saturating_add(bytes.len());
+                blobs.push(bytes);
+                blob_index_by_path.insert(font.path.clone(), Some(idx));
+                idx
+            }
+        };
+        if entries.len() < MAX_FONT_BUNDLE_FACES {
+            entries.push((font, blob_idx));
+            true
+        } else {
+            false
+        }
+    };
+
+    for family in STANDARD_FAMILIES {
+        for weight in [400u16, 500u16, 600u16, 700u16] {
+            for italic in [false, true] {
+                let _ = pick(family, weight, italic);
+            }
+        }
+    }
+    for symbol_family in SYMBOL_FALLBACK_FAMILIES {
+        if pick(symbol_family, 400, false) {
+            break;
+        }
+    }
+    encode_font_bundle(&entries, &blobs)
+}
+
+fn encode_font_bundle(entries: &[(&SystemFont, usize)], blobs: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&FONT_BUNDLE_MAGIC);
+    out.extend_from_slice(&FONT_BUNDLE_VERSION.to_le_bytes());
+    out.extend_from_slice(&u32::try_from(entries.len()).unwrap_or(0).to_le_bytes());
+    out.extend_from_slice(&u32::try_from(blobs.len()).unwrap_or(0).to_le_bytes());
+    for (font, blob_idx) in entries {
+        let fam = font.family.as_bytes();
+        let ps = font.postscript.as_bytes();
+        out.extend_from_slice(&u32::try_from(fam.len()).unwrap_or(0).to_le_bytes());
+        out.extend_from_slice(fam);
+        out.extend_from_slice(&u32::try_from(ps.len()).unwrap_or(0).to_le_bytes());
+        out.extend_from_slice(ps);
+        out.extend_from_slice(&font.weight.to_le_bytes());
+        out.push(u8::from(font.italic));
+        out.push(0);
+        out.extend_from_slice(&u32::try_from(*blob_idx).unwrap_or(0).to_le_bytes());
+    }
+    for blob in blobs {
+        out.extend_from_slice(&u32::try_from(blob.len()).unwrap_or(0).to_le_bytes());
+        out.extend_from_slice(blob);
+    }
+    out
+}
+
+fn take_u32_le(rest: &mut &[u8]) -> Result<u32, TextError> {
+    if rest.len() < 4 {
+        return Err(TextError::InvalidFont);
+    }
+    let val = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]);
+    *rest = &rest[4..];
+    Ok(val)
+}
+
+fn take_bytes<'a>(rest: &mut &'a [u8], len: usize) -> Result<&'a [u8], TextError> {
+    if rest.len() < len {
+        return Err(TextError::InvalidFont);
+    }
+    let (head, tail) = rest.split_at(len);
+    *rest = tail;
+    Ok(head)
+}
+
+/// Unpacks a read-only brokered font bundle without touching the filesystem (`R03`).
+///
+/// # Errors
+/// Returns [`TextError::InvalidFont`] on bad magic, version, bounds, or UTF-8.
+pub fn unpack_font_bundle(bytes: &[u8]) -> Result<crate::face::FontSet, TextError> {
+    if bytes.len() > MAX_FONT_BUNDLE_BYTES || bytes.len() < 16 {
+        return Err(TextError::InvalidFont);
+    }
+    let (magic, mut rest) = bytes.split_at(4);
+    if magic != FONT_BUNDLE_MAGIC {
+        return Err(TextError::InvalidFont);
+    }
+    if take_u32_le(&mut rest)? != FONT_BUNDLE_VERSION {
+        return Err(TextError::InvalidFont);
+    }
+    let face_count =
+        usize::try_from(take_u32_le(&mut rest)?).map_err(|_| TextError::InvalidFont)?;
+    let blob_count =
+        usize::try_from(take_u32_le(&mut rest)?).map_err(|_| TextError::InvalidFont)?;
+    if face_count > MAX_FONT_BUNDLE_FACES || blob_count > MAX_FONT_BUNDLE_BLOBS {
+        return Err(TextError::InvalidFont);
+    }
+    let mut descriptors = Vec::with_capacity(face_count);
+    for _ in 0..face_count {
+        let fam_len =
+            usize::try_from(take_u32_le(&mut rest)?).map_err(|_| TextError::InvalidFont)?;
+        let family = std::str::from_utf8(take_bytes(&mut rest, fam_len)?)
+            .map_err(|_| TextError::InvalidFont)?
+            .to_owned();
+        let ps_len =
+            usize::try_from(take_u32_le(&mut rest)?).map_err(|_| TextError::InvalidFont)?;
+        let postscript = std::str::from_utf8(take_bytes(&mut rest, ps_len)?)
+            .map_err(|_| TextError::InvalidFont)?
+            .to_owned();
+        if rest.len() < 4 {
+            return Err(TextError::InvalidFont);
+        }
+        let weight = u16::from_le_bytes([rest[0], rest[1]]);
+        let italic_byte = rest[2];
+        if italic_byte > 1 {
+            return Err(TextError::InvalidFont);
+        }
+        rest = &rest[4..];
+        let blob_idx =
+            usize::try_from(take_u32_le(&mut rest)?).map_err(|_| TextError::InvalidFont)?;
+        if blob_idx >= blob_count {
+            return Err(TextError::InvalidFont);
+        }
+        descriptors.push((
+            SystemFont {
+                family,
+                postscript,
+                style: String::new(),
+                path: String::new(),
+                weight,
+                stretch: 100.0,
+                italic: italic_byte == 1,
+            },
+            blob_idx,
+        ));
+    }
+    let mut blobs = Vec::with_capacity(blob_count);
+    for _ in 0..blob_count {
+        let len = usize::try_from(take_u32_le(&mut rest)?).map_err(|_| TextError::InvalidFont)?;
+        let raw = take_bytes(&mut rest, len)?;
+        blobs.push(Blob::from(raw.to_vec()));
+    }
+    if !rest.is_empty() {
+        return Err(TextError::InvalidFont);
+    }
+    let mut faces = Vec::with_capacity(descriptors.len());
+    for (desc, blob_idx) in descriptors {
+        if let Ok(face) = desc.load_from_blob(&blobs[blob_idx]) {
+            faces.push(face);
+        }
+    }
+    Ok(crate::face::FontSet::new(faces))
+}
+
+fn pick_indexed_descriptor<'a>(
+    fonts: &'a [SystemFont],
+    index: &FontIndex,
+    family: &str,
+    weight: u16,
+    italic: bool,
+    seen: &mut HashSet<(String, String)>,
+) -> Option<&'a SystemFont> {
+    let trimmed = family.trim();
+    let generic = GenericFamily::parse(trimmed);
+    let literal = crate::face::family_name(trimmed).to_ascii_lowercase();
+    let mut candidates = Vec::new();
+    if let Some(named) = index.by_family.get(&literal) {
+        candidates.extend_from_slice(named);
+    }
+    if let Some(gen_family) = generic {
+        for &idx in &index.by_generic[gen_family.index()] {
+            if !candidates.contains(&idx) {
+                candidates.push(idx);
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+    let query = FontQuery {
+        families: vec![trimmed.to_owned()],
+        weight,
+        italic,
+        ..Default::default()
+    };
+    sort_group(fonts, &mut candidates, &query, generic);
+    let idx = candidates.into_iter().next()?;
+    let font = fonts.get(idx)?;
+    let key = (
+        font.family.to_ascii_lowercase(),
+        font.postscript.to_ascii_lowercase(),
+    );
+    if !seen.insert(key) {
+        return None;
+    }
+    Some(font)
+}
+
 /// Loads a deduplicated set of standard host faces covering CSS generic families
 /// (regular/medium/semibold/bold, upright/italic), widely used web-safe named
 /// families, and a compact symbol/arrow fallback face.
@@ -290,23 +557,7 @@ pub fn load_standard_system_faces(fonts: &[SystemFont]) -> Vec<Face> {
     let mut seen: HashSet<(String, String)> = HashSet::new();
     let mut blobs: HashMap<String, Option<Blob>> = HashMap::new();
 
-    for family in [
-        "serif",
-        "sans-serif",
-        "monospace",
-        "system-ui",
-        "ui-sans-serif",
-        "ui-serif",
-        "ui-monospace",
-        "ui-rounded",
-        "Helvetica Neue",
-        "Arial",
-        "Verdana",
-        "Georgia",
-        "Times New Roman",
-        "Menlo",
-        "Courier New",
-    ] {
+    for family in STANDARD_FAMILIES {
         for weight in [400u16, 500u16, 600u16, 700u16] {
             for italic in [false, true] {
                 try_load_indexed(
@@ -325,12 +576,7 @@ pub fn load_standard_system_faces(fonts: &[SystemFont]) -> Vec<Face> {
     // Load at most one compact symbol/arrow fallback face (e.g., Apple Symbols
     // on macOS ~0.9 MB) so arrows and UI symbols render without pulling multiple
     // multi-megabyte fallback collections into every process.
-    for symbol_family in [
-        "Apple Symbols",
-        "DejaVu Sans",
-        "Noto Sans Symbols",
-        "Lucida Grande",
-    ] {
+    for symbol_family in SYMBOL_FALLBACK_FAMILIES {
         if try_load_indexed(
             fonts,
             &index,
@@ -903,6 +1149,36 @@ mod tests {
                 }),
                 "{alias} italic should match italic .AppleSystemUIFont, got {:?}",
                 italic_face.map(|f| (f.family(), f.italic()))
+            );
+        }
+    }
+
+    #[test]
+    fn font_bundle_round_trips_and_rejects_corrupt_headers() {
+        let desc = font("Aux Test", "", 400, 100.0, false, "");
+        let builtin = crate::builtin_face().ok();
+        assert!(builtin.is_some());
+        assert!(super::unpack_font_bundle(b"bad").is_err());
+        assert!(super::unpack_font_bundle(b"XXXX\x01\0\0\0\0\0\0\0\0\0\0\0").is_err());
+        let empty = super::encode_font_bundle(&[], &[]);
+        assert!(
+            super::unpack_font_bundle(&empty)
+                .ok()
+                .is_some_and(|set| set.is_empty())
+        );
+        let mut bad_idx = super::encode_font_bundle(&[(&desc, 0)], &[]);
+        assert!(super::unpack_font_bundle(&bad_idx).is_err());
+        bad_idx[4] = 99;
+        assert!(super::unpack_font_bundle(&bad_idx).is_err());
+
+        #[cfg(target_vendor = "apple")]
+        if let Ok(system) = super::discover_system_fonts() {
+            let packed = super::pack_font_bundle(&system);
+            assert!(!packed.is_empty());
+            let unpacked = super::unpack_font_bundle(&packed).ok();
+            assert!(
+                unpacked.as_ref().is_some_and(|set| !set.is_empty()),
+                "packed macOS font bundle must unpack without filesystem access"
             );
         }
     }

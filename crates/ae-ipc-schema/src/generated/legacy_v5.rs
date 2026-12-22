@@ -42,6 +42,12 @@ pub const MAX_STRING_BYTES: usize = 4096;
 /// Bound constant `MAX_HTML_BYTES`.
 pub const MAX_HTML_BYTES: usize = 262_144;
 
+/// Bound constant `MAX_HTML_SHM_BYTES`.
+pub const MAX_HTML_SHM_BYTES: usize = 33_554_432;
+
+/// Bound constant `MAX_FONT_SHM_BYTES`.
+pub const MAX_FONT_SHM_BYTES: usize = 67_108_864;
+
 /// Bound constant `MAX_EXPR_BYTES`.
 pub const MAX_EXPR_BYTES: usize = 65536;
 
@@ -1897,6 +1903,32 @@ pub enum LegacyKernel {
         /// Field `op`.
         op: LegacyDomOp,
     },
+    /// Message `AttachFonts`.
+    AttachFonts {
+        /// Field `bytes`.
+        bytes: u32,
+    },
+    /// Message `LoadDocumentShm`.
+    LoadDocumentShm {
+        /// Field `view`.
+        view: ViewId,
+        /// Field `nav`.
+        nav: NavId,
+        /// Field `task`.
+        task: TaskId,
+        /// Field `request`.
+        request: u64,
+        /// Field `url`.
+        url: String,
+        /// Field `html_bytes`.
+        html_bytes: u32,
+        /// Field `scroll_x`.
+        scroll_x: i32,
+        /// Field `scroll_y`.
+        scroll_y: i32,
+        /// Field `first_frame`.
+        first_frame: u64,
+    },
 }
 
 /// Endpoint receiver trait for [`LegacyKernel`] messages.
@@ -2051,6 +2083,21 @@ pub trait LegacyKernelHandler {
         nav: NavId,
         request: u64,
         op: LegacyDomOp,
+    ) -> Result<(), Self::Error>;
+    /// Handles [`LegacyKernel::AttachFonts`].
+    fn on_attach_fonts(&mut self, bytes: u32) -> Result<(), Self::Error>;
+    /// Handles [`LegacyKernel::LoadDocumentShm`].
+    fn on_load_document_shm(
+        &mut self,
+        view: ViewId,
+        nav: NavId,
+        task: TaskId,
+        request: u64,
+        url: String,
+        html_bytes: u32,
+        scroll_x: i32,
+        scroll_y: i32,
+        first_frame: u64,
     ) -> Result<(), Self::Error>;
 }
 
@@ -2314,6 +2361,32 @@ pub fn encode_legacy_kernel_into(
             w.write_u64(*request);
             op.encode(&mut w)?;
         }
+        LegacyKernel::AttachFonts { bytes } => {
+            w.write_legacy_header(INTERFACE_VERSION, 24);
+            w.write_u32(*bytes);
+        }
+        LegacyKernel::LoadDocumentShm {
+            view,
+            nav,
+            task,
+            request,
+            url,
+            html_bytes,
+            scroll_x,
+            scroll_y,
+            first_frame,
+        } => {
+            w.write_legacy_header(INTERFACE_VERSION, 25);
+            view.encode(&mut w);
+            nav.encode(&mut w);
+            task.encode(&mut w);
+            w.write_u64(*request);
+            w.write_str(url, MAX_STRING_BYTES)?;
+            w.write_u32(*html_bytes);
+            w.write_i32(*scroll_x);
+            w.write_i32(*scroll_y);
+            w.write_u64(*first_frame);
+        }
     }
     if out.len() > crate::MAX_MESSAGE_BYTES {
         return Err(WireError::FrameTooLarge);
@@ -2478,6 +2551,20 @@ pub fn decode_legacy_kernel(
             request: r.read_u64()?,
             op: LegacyDomOp::decode(&mut r)?,
         },
+        24 => LegacyKernel::AttachFonts {
+            bytes: r.read_u32()?,
+        },
+        25 => LegacyKernel::LoadDocumentShm {
+            view: ViewId::decode(&mut r)?,
+            nav: NavId::decode(&mut r)?,
+            task: TaskId::decode(&mut r)?,
+            request: r.read_u64()?,
+            url: r.read_str(MAX_STRING_BYTES)?.to_owned(),
+            html_bytes: r.read_u32()?,
+            scroll_x: r.read_i32()?,
+            scroll_y: r.read_i32()?,
+            first_frame: r.read_u64()?,
+        },
         other => return Err(WireError::UnknownTag(other)),
     };
     r.finish()?;
@@ -2633,6 +2720,28 @@ pub fn dispatch_legacy_kernel<H: LegacyKernelHandler>(
             request,
             op,
         } => receiver.on_dom(view, nav, request, op),
+        LegacyKernel::AttachFonts { bytes } => receiver.on_attach_fonts(bytes),
+        LegacyKernel::LoadDocumentShm {
+            view,
+            nav,
+            task,
+            request,
+            url,
+            html_bytes,
+            scroll_x,
+            scroll_y,
+            first_frame,
+        } => receiver.on_load_document_shm(
+            view,
+            nav,
+            task,
+            request,
+            url,
+            html_bytes,
+            scroll_x,
+            scroll_y,
+            first_frame,
+        ),
     }
 }
 
@@ -2876,6 +2985,31 @@ pub fn trace_legacy_kernel(bytes: &[u8], handles: &[RawHandle]) -> Result<String
             nav.trace(),
             format!("{}", request),
             op.trace()
+        ),
+        LegacyKernel::AttachFonts { bytes } => {
+            format!("AttachFonts {{ bytes={} }}", format!("{}", bytes))
+        }
+        LegacyKernel::LoadDocumentShm {
+            view,
+            nav,
+            task,
+            request,
+            url,
+            html_bytes,
+            scroll_x,
+            scroll_y,
+            first_frame,
+        } => format!(
+            "LoadDocumentShm {{ view={}, nav={}, task={}, request={}, url={}, html_bytes={}, scroll_x={}, scroll_y={}, first_frame={} }}",
+            view.trace(),
+            nav.trace(),
+            task.trace(),
+            format!("{}", request),
+            trace_str(url),
+            format!("{}", html_bytes),
+            format!("{}", scroll_x),
+            format!("{}", scroll_y),
+            format!("{}", first_frame)
         ),
     };
     Ok(format!("LegacyV5.v5 LegacyKernel::{body}"))
@@ -4365,6 +4499,18 @@ mod generated_tests {
                 nav: NavId::new(1),
                 request: 4,
                 op: LegacyDomOp::State(-6),
+            },
+            LegacyKernel::AttachFonts { bytes: 3 },
+            LegacyKernel::LoadDocumentShm {
+                view: ViewId::new(1).ok_or(WireError::InvalidDomainValue)?,
+                nav: NavId::new(1),
+                task: TaskId::new(1).ok_or(WireError::InvalidDomainValue)?,
+                request: 4,
+                url: "sample".to_owned(),
+                html_bytes: 3,
+                scroll_x: -5,
+                scroll_y: -5,
+                first_frame: 4,
             },
         ])
     }

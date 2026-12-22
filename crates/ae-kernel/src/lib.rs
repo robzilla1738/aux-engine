@@ -421,6 +421,81 @@ impl RendererHandle {
         Ok(self.channel.send(msg)?)
     }
 
+    /// Delivers a host-brokered `AEFB` font bundle over a read-only sealed SHM
+    /// buffer (`R03`).
+    ///
+    /// # Errors
+    /// Returns [`KernelError`] if the bundle exceeds [`ae_ipc_schema::MAX_FONT_SHM_BYTES`]
+    /// or creating/sending the shared-memory descriptor fails.
+    pub fn attach_font_bundle(&mut self, bundle: &[u8]) -> Result<(), KernelError> {
+        if bundle.len() > ae_ipc_schema::MAX_FONT_SHM_BYTES {
+            return Err(KernelError::Inbound("font bundle exceeds 64 MiB"));
+        }
+        let bytes = u32::try_from(bundle.len())
+            .map_err(|_| KernelError::Inbound("font bundle overflow"))?;
+        let ring = ae_ipc::shm::Ring::create_readonly("ae-fonts", bundle)
+            .map_err(|_| KernelError::Inbound("font SHM create failed"))?;
+        self.channel
+            .send_with_fd(&KernelToRenderer::AttachFonts { bytes }, ring.raw_fd())?;
+        Ok(())
+    }
+
+    /// Sends `LoadDocument` inline when `html` fits [`ae_ipc_schema::MAX_HTML_BYTES`],
+    /// or over a read-only sealed SHM buffer (`LoadDocumentShm`) otherwise (`R03`).
+    ///
+    /// # Errors
+    /// Returns [`KernelError`] if `html` exceeds [`ae_ipc_schema::MAX_HTML_SHM_BYTES`]
+    /// or transport fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_load_document(
+        &mut self,
+        view: ViewId,
+        nav: NavId,
+        task: TaskId,
+        request: u64,
+        url: &str,
+        html: &str,
+        scroll_x: i32,
+        scroll_y: i32,
+        first_frame: u64,
+    ) -> Result<(), KernelError> {
+        if html.len() <= ae_ipc_schema::MAX_HTML_BYTES {
+            return self.send(&KernelToRenderer::LoadDocument {
+                view,
+                nav,
+                task,
+                request,
+                url: url.to_owned(),
+                html: html.to_owned(),
+                scroll_x,
+                scroll_y,
+                first_frame,
+            });
+        }
+        if html.len() > ae_ipc_schema::MAX_HTML_SHM_BYTES {
+            return Err(KernelError::Inbound("HTML payload exceeds 32 MiB"));
+        }
+        let html_bytes =
+            u32::try_from(html.len()).map_err(|_| KernelError::Inbound("HTML length overflow"))?;
+        let ring = ae_ipc::shm::Ring::create_readonly("ae-html", html.as_bytes())
+            .map_err(|_| KernelError::Inbound("HTML SHM create failed"))?;
+        self.channel.send_with_fd(
+            &KernelToRenderer::LoadDocumentShm {
+                view,
+                nav,
+                task,
+                request,
+                url: url.to_owned(),
+                html_bytes,
+                scroll_x,
+                scroll_y,
+                first_frame,
+            },
+            ring.raw_fd(),
+        )?;
+        Ok(())
+    }
+
     /// Reads one reply if the child has already produced one.
     ///
     /// # Errors

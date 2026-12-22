@@ -125,7 +125,7 @@ use ae_text::TextError;
 
 pub use crate::load::net_loader::SharedSubresourceCache;
 
-use crate::frames::{LoadedFrame, rasterize_nested_frames};
+use crate::frames::{LoadedFrame, rasterize_nested_frames, sync_live_frames};
 use crate::layout::{
     Cascade, PageLayout, layout_page_with_frames, layout_with_clamped_scroll, resolve_styles,
 };
@@ -626,6 +626,8 @@ impl LiveLoaderKey {
 pub struct LiveRenderCache {
     loader_key: Option<LiveLoaderKey>,
     opened: Option<OpenedLoader>,
+    brokered_fonts: Option<Arc<FontSet>>,
+    frames: HashMap<NodeSlot, LoadedFrame>,
     caches: PageRenderCaches,
     glyph_text: Option<GlyphText>,
     resource_revision: u64,
@@ -652,13 +654,51 @@ impl LiveRenderCache {
 
     /// Drops all retained loader, image, font, container-query, and glyph
     /// caches and advances [`Self::resource_revision`].
+    ///
+    /// Host-brokered fonts are retained across navigations because they belong
+    /// to the process rather than one document.
     pub fn clear(&mut self) {
         self.loader_key = None;
         self.opened = None;
-        self.caches = PageRenderCaches::default();
+        self.frames.clear();
+        let brokered_fonts = self.brokered_fonts.clone();
+        self.caches = PageRenderCaches {
+            brokered_fonts,
+            ..PageRenderCaches::default()
+        };
         self.glyph_text = None;
         self.last_resource_signature = None;
         self.resource_revision = self.resource_revision.wrapping_add(1);
+    }
+
+    /// Installs or clears host-brokered read-only font faces for sandboxed
+    /// child renderers so no filesystem access is required.
+    pub fn set_brokered_fonts(&mut self, fonts: Option<Arc<FontSet>>) {
+        self.brokered_fonts.clone_from(&fonts);
+        self.caches.brokered_fonts = fonts;
+        self.caches.font_set = None;
+        self.glyph_text = None;
+        self.last_resource_signature = None;
+        self.resource_revision = self.resource_revision.wrapping_add(1);
+    }
+
+    /// Synchronizes active CSSOM stylesheet rule overrides and
+    /// `adoptedStyleSheets` before rendering or live layout queries.
+    pub fn set_cssom_state(
+        &mut self,
+        overrides: HashMap<NodeSlot, String>,
+        adopted: AdoptedSheetMap,
+    ) {
+        let changed =
+            self.caches.cssom_overrides != overrides || self.caches.adopted_sheets != adopted;
+        if changed {
+            self.caches.cssom_overrides = overrides;
+            self.caches.adopted_sheets = adopted;
+            self.caches.font_set = None;
+            self.caches.last_styles = None;
+            self.last_resource_signature = None;
+            self.resource_revision = self.resource_revision.wrapping_add(1);
+        }
     }
 
     /// Approximate heap bytes currently held by cached decoded images and the
@@ -755,7 +795,7 @@ pub fn render_live_document_view_cached(
     cache: &mut LiveRenderCache,
 ) -> Result<LiveFrame, RenderError> {
     cache.sync_loader(base)?;
-    let frames = HashMap::new();
+    sync_live_frames(document, base, &mut cache.frames)?;
     let mut options = base.clone();
     options.scroll = Some(document.scroll_offset());
     let loader = cache.opened.as_mut().and_then(OpenedLoader::as_page);
@@ -764,7 +804,7 @@ pub fn render_live_document_view_cached(
             document,
             &options,
             loader,
-            &frames,
+            &cache.frames,
             &mut cache.caches,
             Some(&mut cache.glyph_text),
         )?;
@@ -796,19 +836,35 @@ pub fn resolve_live_document_styles(
     base: &RenderOptions,
     cache: &mut LiveRenderCache,
 ) -> Result<ae_render_tree::StyleMap, RenderError> {
+    let empty_overrides = HashMap::new();
+    let empty_adopted = AdoptedSheetMap::new();
+    resolve_live_document_styles_with_cssom(document, base, &empty_overrides, &empty_adopted, cache)
+}
+
+/// Resolves computed styles including live CSSOM stylesheet overrides and
+/// `adoptedStyleSheets` (`R03`).
+///
+/// # Errors
+/// Returns [`RenderError`] when stylesheet loading or cascade resolution fails.
+#[allow(clippy::implicit_hasher)]
+pub fn resolve_live_document_styles_with_cssom(
+    document: &Document,
+    base: &RenderOptions,
+    sheet_overrides: &HashMap<NodeSlot, String>,
+    adopted_sheets: &AdoptedSheetMap,
+    cache: &mut LiveRenderCache,
+) -> Result<ae_render_tree::StyleMap, RenderError> {
     cache.sync_loader(base)?;
     let mut options = base.clone();
     options.scroll = Some(document.scroll_offset());
     let loader = cache.opened.as_mut().and_then(OpenedLoader::as_page);
-    let empty_overrides = HashMap::new();
-    let empty_adopted = AdoptedSheetMap::new();
     let empty_containers = HashMap::new();
     let cascade = resolve_styles(
         document,
         &options,
         loader,
-        &empty_overrides,
-        &empty_adopted,
+        sheet_overrides,
+        adopted_sheets,
         &empty_containers,
         &mut cache.caches.cascades,
     )?;
@@ -830,13 +886,32 @@ pub fn layout_live_document(
     base: &RenderOptions,
     cache: &mut LiveRenderCache,
 ) -> Result<(ae_render_tree::StyleMap, ae_layout::Fragment), RenderError> {
+    let empty_overrides = HashMap::new();
+    let empty_adopted = AdoptedSheetMap::new();
+    layout_live_document_with_cssom(document, base, &empty_overrides, &empty_adopted, cache)
+}
+
+/// Resolves computed styles and box layout including live CSSOM overrides and
+/// `adoptedStyleSheets` (`R03`).
+///
+/// # Errors
+/// Returns [`RenderError`] when stylesheet loading, cascade, or layout fails.
+#[allow(clippy::implicit_hasher)]
+pub fn layout_live_document_with_cssom(
+    document: &Document,
+    base: &RenderOptions,
+    sheet_overrides: &HashMap<NodeSlot, String>,
+    adopted_sheets: &AdoptedSheetMap,
+    cache: &mut LiveRenderCache,
+) -> Result<(ae_render_tree::StyleMap, ae_layout::Fragment), RenderError> {
     cache.sync_loader(base)?;
-    let frames = HashMap::new();
+    sync_live_frames(document, base, &mut cache.frames)?;
+    cache.set_cssom_state(sheet_overrides.clone(), adopted_sheets.clone());
     let mut options = base.clone();
     options.scroll = Some(document.scroll_offset());
     let loader = cache.opened.as_mut().and_then(OpenedLoader::as_page);
     let (layout, _) =
-        layout_with_clamped_scroll(document, &options, loader, &frames, &mut cache.caches)?;
+        layout_with_clamped_scroll(document, &options, loader, &cache.frames, &mut cache.caches)?;
     Ok((layout.cascade.styles, layout.laid.fragment_tree.root))
 }
 
@@ -853,12 +928,12 @@ pub fn prepare_live_document_scene(
     cache: &mut LiveRenderCache,
 ) -> Result<PreparedLiveScene, RenderError> {
     cache.sync_loader(base)?;
-    let frames = HashMap::new();
+    sync_live_frames(document, base, &mut cache.frames)?;
     let mut options = base.clone();
     options.scroll = Some(document.scroll_offset());
     let loader = cache.opened.as_mut().and_then(OpenedLoader::as_page);
     let (layout, scroll) =
-        layout_with_clamped_scroll(document, &options, loader, &frames, &mut cache.caches)?;
+        layout_with_clamped_scroll(document, &options, loader, &cache.frames, &mut cache.caches)?;
     let PageLayout {
         cascade,
         fonts,
@@ -885,8 +960,13 @@ pub fn prepare_live_document_scene(
         Err(err) => return Err(RenderError::Layout(err)),
     };
     image_store.paint.svg = svg.fills;
-    image_store.paint.frames =
-        rasterize_nested_frames(&laid.fragment_tree.root, &cascade.styles, &options, &frames)?;
+    image_store.paint.frames = rasterize_nested_frames(
+        &laid.fragment_tree.root,
+        &cascade.styles,
+        &options,
+        &cache.frames,
+        cache.brokered_fonts.as_ref(),
+    )?;
     let resource_sig = compute_resource_signature(
         &cascade,
         &fonts,
@@ -984,6 +1064,7 @@ pub fn render_url(url: &str, options: &RenderOptions) -> Result<RenderedPage, Re
 #[derive(Default)]
 pub(crate) struct PageRenderCaches {
     pub(crate) decoded_images: HashMap<String, Arc<ae_raster::scene::Image>>,
+    pub(crate) brokered_fonts: Option<Arc<FontSet>>,
     pub(crate) font_set: Option<CachedFontSet>,
     pub(crate) cssom_overrides: HashMap<NodeSlot, String>,
     pub(crate) adopted_sheets: AdoptedSheetMap,

@@ -181,10 +181,16 @@ impl<'gc> Interp<'gc> {
             (metrics.scroll_width - cw).max(0.0)
         };
         let clamped = n.clamp(0.0, max_scroll) + 0.0;
-        let key = if is_top {
-            "\0scrollTop"
+        let (key, other_key) = if is_top {
+            ("\0scrollTop", "\0scrollLeft")
         } else {
-            "\0scrollLeft"
+            ("\0scrollLeft", "\0scrollTop")
+        };
+        let other_stored = self.get_str(this, other_key)?;
+        let other = if self.is_undefined(other_stored) {
+            0.0
+        } else {
+            self.to_number(other_stored)?.max(0.0)
         };
         if let Some(cell) = this.cell {
             self.def_val(
@@ -196,6 +202,12 @@ impl<'gc> Interp<'gc> {
                 true,
             )?;
         }
+        let (next_x, next_y) = if is_top {
+            (other, clamped)
+        } else {
+            (clamped, other)
+        };
+        self.dom_host_call(|host| host.set_element_scroll_offset(element, next_x, next_y))?;
         Ok(Val::undef())
     }
 

@@ -10,6 +10,8 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Instant;
 
 use ae_base::NodeSlot;
@@ -25,8 +27,8 @@ use ae_ipc_schema::{
 };
 use ae_js_vm::DomHostError;
 use ae_page::render::{
-    LiveRenderCache, RenderOptions, layout_live_document, render_live_document_view_cached,
-    resolve_live_document_styles,
+    LiveRenderCache, RenderOptions, layout_live_document_with_cssom,
+    render_live_document_view_cached, resolve_live_document_styles_with_cssom,
 };
 use ae_raster::LinearColor;
 use ae_render_tree::StyleMap;
@@ -39,7 +41,7 @@ use ae_runtime::dom::{AdoptedSheetMap, node_handle, node_slot};
 /// page's own script, never re-entrantly.
 struct LiveView {
     options: RenderOptions,
-    cache: RefCell<LiveRenderCache>,
+    cache: Rc<RefCell<LiveRenderCache>>,
 }
 
 impl std::fmt::Debug for LiveView {
@@ -61,22 +63,45 @@ impl DocumentView for LiveView {
     }
 
     fn styles(&self, document: &Document) -> Result<StyleMap, DomHostError> {
+        self.styles_with_cssom(document, &HashMap::new(), &AdoptedSheetMap::new())
+    }
+
+    fn styles_with_cssom(
+        &self,
+        document: &Document,
+        sheet_overrides: &HashMap<NodeSlot, String>,
+        adopted_sheets: &AdoptedSheetMap,
+    ) -> Result<StyleMap, DomHostError> {
         let mut cache = self.cache.borrow_mut();
-        resolve_live_document_styles(document, &self.options, &mut cache).map_err(host_error)
+        resolve_live_document_styles_with_cssom(
+            document,
+            &self.options,
+            sheet_overrides,
+            adopted_sheets,
+            &mut cache,
+        )
+        .map_err(host_error)
     }
 
     fn layout(&self, document: &Document) -> Result<(StyleMap, ae_layout::Fragment), DomHostError> {
-        let mut cache = self.cache.borrow_mut();
-        layout_live_document(document, &self.options, &mut cache).map_err(host_error)
+        self.layout_with_cssom(document, &HashMap::new(), &AdoptedSheetMap::new())
     }
 
     fn layout_with_cssom(
         &self,
         document: &Document,
-        _sheet_overrides: &HashMap<NodeSlot, String>,
-        _adopted_sheets: &AdoptedSheetMap,
+        sheet_overrides: &HashMap<NodeSlot, String>,
+        adopted_sheets: &AdoptedSheetMap,
     ) -> Result<(StyleMap, ae_layout::Fragment), DomHostError> {
-        self.layout(document)
+        let mut cache = self.cache.borrow_mut();
+        layout_live_document_with_cssom(
+            document,
+            &self.options,
+            sheet_overrides,
+            adopted_sheets,
+            &mut cache,
+        )
+        .map_err(host_error)
     }
 }
 
@@ -115,9 +140,9 @@ pub(crate) struct Page {
     embed: Embed,
     frame_seq: FrameSeq,
     script_errors: Vec<String>,
-    /// Persistent render cache retaining parsed sheets, fonts, `@container`
-    /// boxes, and the glyph atlas across ticks, scrolls, and input repaints.
-    render_cache: LiveRenderCache,
+    /// Single persistent render cache shared with [`LiveView`] across style/layout
+    /// queries, ticks, scrolls, accessibility, geometry, and input repaints (`R03`).
+    render_cache: Rc<RefCell<LiveRenderCache>>,
     /// Frame ring, carried across documents of the same view.
     ring: Option<ae_ipc::shm::Ring>,
     /// Previous raster, for damage diffing.
@@ -148,7 +173,7 @@ impl Page {
             embed: Embed::empty().map_err(|err| PageError::new(err.to_string()))?,
             frame_seq: FrameSeq::new(first_frame).unwrap_or(FrameSeq::FIRST),
             script_errors: Vec::new(),
-            render_cache: LiveRenderCache::new(),
+            render_cache: Rc::new(RefCell::new(LiveRenderCache::new())),
             ring: None,
             previous: None,
         })
@@ -177,6 +202,7 @@ impl Page {
         scale_milli: u32,
         scroll: (i32, i32),
         first_frame: u64,
+        brokered_fonts: Option<Arc<ae_text::FontSet>>,
     ) -> Result<(Self, LoadReport), PageError> {
         let started = Instant::now();
         let mut options = render_options(width, height, scale_milli);
@@ -221,9 +247,13 @@ impl Page {
                 .and_then(|dir| read_relative(dir, spec))
                 .ok_or_else(|| format!("cannot read module {spec}"))
         });
-        embed.set_document_view(std::rc::Rc::new(LiveView {
+        let render_cache = Rc::new(RefCell::new(LiveRenderCache::new()));
+        if brokered_fonts.is_some() {
+            render_cache.borrow_mut().set_brokered_fonts(brokered_fonts);
+        }
+        embed.set_document_view(Rc::new(LiveView {
             options: options.clone(),
-            cache: RefCell::new(LiveRenderCache::default()),
+            cache: Rc::clone(&render_cache),
         }));
 
         let before_epoch = embed.dom_mutation_epoch();
@@ -246,7 +276,7 @@ impl Page {
             embed,
             frame_seq: FrameSeq::new(first_frame).unwrap_or(FrameSeq::FIRST),
             script_errors: report.errors,
-            render_cache: LiveRenderCache::new(),
+            render_cache,
             ring: None,
             previous: None,
         };
@@ -840,9 +870,13 @@ impl Page {
         let Some(document) = self.embed.document() else {
             return Err(PageError::new("page has no live document"));
         };
-        let mut cache = LiveRenderCache::new();
-        let (_styles, fragment) = layout_live_document(&document, &options, &mut cache)
-            .map_err(|err| PageError::new(err.to_string()))?;
+        let (overrides, adopted) = self.embed.cssom_state();
+        let mut cache = self.render_cache.borrow_mut();
+        cache.set_cssom_state(overrides.clone(), adopted.clone());
+        let (_styles, fragment) =
+            layout_live_document_with_cssom(&document, &options, &overrides, &adopted, &mut cache)
+                .map_err(|err| PageError::new(err.to_string()))?;
+        drop(cache);
         let focused_slot = document.focused_element();
         let mut out = Vec::new();
         let mut stack: Vec<_> = roots.iter().rev().collect();
@@ -1052,9 +1086,13 @@ impl Page {
                     }));
                 };
                 let options = render_options(self.width, self.height, self.scale_milli);
-                let mut cache = LiveRenderCache::new();
-                let (_styles, fragment) = layout_live_document(&document, &options, &mut cache)
-                    .map_err(|err| PageError::new(err.to_string()))?;
+                let (overrides, adopted) = self.embed.cssom_state();
+                let mut cache = self.render_cache.borrow_mut();
+                let (_styles, fragment) = layout_live_document_with_cssom(
+                    &document, &options, &overrides, &adopted, &mut cache,
+                )
+                .map_err(|err| PageError::new(err.to_string()))?;
+                drop(cache);
                 let bounds = slot_bounds(&fragment, &document, slot)
                     .map_err(|err| PageError::new(err.to_string()))?;
                 Ok(DomResult::Geometry(match bounds {
@@ -1353,13 +1391,21 @@ impl Page {
             return Ok(0);
         }
         let options = render_options(self.width, self.height, self.scale_milli);
-        let mut cache = LiveRenderCache::new();
-        let (_styles, fragment) = layout_live_document(&document, &options, &mut cache)
-            .map_err(|err| PageError::new(err.to_string()))?;
+        let (overrides, adopted) = self.embed.cssom_state();
+        let mut cache = self.render_cache.borrow_mut();
+        let (_styles, fragment) =
+            layout_live_document_with_cssom(&document, &options, &overrides, &adopted, &mut cache)
+                .map_err(|err| PageError::new(err.to_string()))?;
+        drop(cache);
         let mut count = 0_u16;
         count_selection_fragments(&fragment, &document, &mut count)
             .map_err(|err| PageError::new(err.to_string()))?;
         Ok(count)
+    }
+
+    /// Installs or clears host-brokered read-only fonts on the shared cache.
+    pub(crate) fn set_brokered_fonts(&self, fonts: Option<Arc<ae_text::FontSet>>) {
+        self.render_cache.borrow_mut().set_brokered_fonts(fonts);
     }
 
     /// Re-renders and returns the frame (used by input and eval paths).
@@ -1370,18 +1416,22 @@ impl Page {
         self.render()
     }
 
-    /// Lays out and rasterizes the viewport using the page's persistent render
-    /// cache so parsed sheets, fonts, container measurements, and glyph masks
-    /// survive across ticks, scrolls, and input repaints.
+    /// Lays out and rasterizes the viewport using the page's single shared
+    /// render cache (also backing [`LiveView`]) so parsed sheets, fonts,
+    /// frames, container measurements, and glyph masks stay coherent.
     fn render(&mut self) -> Result<Image, PageError> {
         let mut options = render_options(self.width, self.height, self.scale_milli);
+        let (overrides, adopted) = self.embed.cssom_state();
         let document = self
             .embed
             .document()
             .ok_or_else(|| PageError::new("page has no live document"))?;
         options.scroll = Some(document.scroll_offset());
-        let live = render_live_document_view_cached(&document, &options, &mut self.render_cache)
+        let mut cache = self.render_cache.borrow_mut();
+        cache.set_cssom_state(overrides, adopted);
+        let live = render_live_document_view_cached(&document, &options, &mut cache)
             .map_err(|err| PageError::new(err.to_string()))?;
+        drop(cache);
         Ok(Image {
             width: live.image.width,
             height: live.image.height,
@@ -2094,6 +2144,7 @@ mod tests {
             1000,
             (0, 0),
             1,
+            None,
         )
         .map_err(|error| error.to_string())?;
         // First timer fires with no DOM mutation: the callback ran but no frame
@@ -2160,7 +2211,18 @@ mod tests {
         let html =
             r#"<!doctype html><html><body><img src="/slow.png"><input id="search"></body></html>"#;
         let view = ViewId::new(1).ok_or("view id")?;
-        let loaded = Page::load(view, NavId::new(1), &url, html, 640, 480, 1000, (0, 0), 1);
+        let loaded = Page::load(
+            view,
+            NavId::new(1),
+            &url,
+            html,
+            640,
+            480,
+            1000,
+            (0, 0),
+            1,
+            None,
+        );
         let stops = match loaded {
             Ok((mut page, _report)) => page.focusables().map_err(|error| error.to_string()),
             Err(error) => Err(error.to_string()),

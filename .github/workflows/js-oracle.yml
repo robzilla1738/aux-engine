@@ -1,0 +1,82 @@
+name: JS Differential Oracle
+
+on:
+  schedule:
+    # Nightly broad differential sweep (04:15 UTC)
+    - cron: "15 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  js-oracle:
+    name: JS Differential Oracle (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS arm64 (Chrome + JSC)
+            os: macos-15
+          - name: Linux x86-64 (Chrome)
+            os: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.0
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+
+      - name: Cache pinned corpora
+        uses: actions/cache@v4
+        with:
+          path: .corpora
+          key: corpora-${{ runner.os }}-${{ hashFiles('corpus-pins.toml') }}
+          restore-keys: corpora-${{ runner.os }}-
+
+      - name: Provision pinned Chrome for Testing
+        run: node tools/ci/provision-corpora.ts --corpora-root .corpora --out target/provision-report.json
+
+      - name: Build release ae_oracle_js
+        run: cargo build --release -p ae-testing --bin ae_oracle_js
+
+      - name: Run JS differential unit tests and negative control
+        run: |
+          node --test tools/oracles/js-differential.test.ts
+          node tools/oracles/js-differential.ts --count 50 --negative-control --output target/js-oracle-negctl.json
+
+      - name: Run 10,000-program differential oracle against pinned Chrome (and JSC on macOS)
+        run: |
+          node tools/oracles/js-differential.ts \
+            --count 10000 \
+            --seed 20261222 \
+            --output target/js-oracle-10k.json
+
+      - name: Upload JS differential reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: js-oracle-${{ matrix.os }}
+          path: |
+            target/js-oracle-negctl.json
+            target/js-oracle-10k.json
+          retention-days: 30

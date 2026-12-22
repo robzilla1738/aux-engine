@@ -20,7 +20,11 @@ fn wire_window_url_and_fetch(
     base: &RenderOptions,
     view: &Rc<PageView>,
 ) -> Result<(), RenderError> {
-    let storage_runtime = ae_runtime::WebStorageRuntime::new(ae_base::StoragePartitionId::new(0));
+    let storage_runtime = ae_runtime::WebStorageRuntime::in_memory(
+        ae_base::StoragePartitionId::new(0),
+        ae_runtime::DEFAULT_STORAGE_QUOTA,
+        ae_runtime::WEB_STORAGE_BOTTLE_QUOTA,
+    );
     let storage_url = base
         .document_url
         .as_deref()

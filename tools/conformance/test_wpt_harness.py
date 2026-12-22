@@ -786,8 +786,8 @@ class HardeningTest(unittest.TestCase):
             '<link rel="match" href="reftest-ref.html">\n<div>hang</div>\n',
         )
         self.fixture.write(
-            "dom/reftest-crash.html",
-            '<link rel="match" href="reftest-ref.html">\n<div>crash</div>\n',
+            "dom/reftest-boom.html",
+            '<link rel="match" href="reftest-ref.html">\n<div>boom</div>\n',
         )
         self.fixture.write(
             "dom/extra-reftest.html",
@@ -818,7 +818,7 @@ class HardeningTest(unittest.TestCase):
                     continue
                 if path.name == "reftest-hang.html":
                     time.sleep(5)
-                if path.name in ("reftest-crash.html", "prefix-reftest.html"):
+                if path.name in ("reftest-boom.html", "prefix-reftest.html"):
                     os.kill(os.getpid(), signal.SIGSEGV)
                 rows.append({"name": name, "status": "pass", "differing_pixels": 0, "max_channel_delta": 0})
             out.parent.mkdir(parents=True, exist_ok=True)
@@ -828,11 +828,13 @@ class HardeningTest(unittest.TestCase):
         receipt = self._run(timeout_ms=250)
         by_url = {row["url"]: row for row in receipt["run"]["results"]}
         self.assertEqual(by_url["/dom/reftest.html"]["status"], "pass")
+        self.assertEqual(by_url["/dom/reftest.html"]["runner"], "reftest")
         self.assertEqual(by_url["/dom/extra-reftest.html"]["status"], "pass")
         self.assertEqual(by_url["/dom/reftest-hang.html"]["status"], "fail")
         self.assertEqual(by_url["/dom/reftest-hang.html"]["reason"], "timeout-250ms")
-        self.assertEqual(by_url["/dom/reftest-crash.html"]["status"], "fail")
-        self.assertEqual(by_url["/dom/reftest-crash.html"]["reason"], "crash-signal:SIGSEGV")
+        self.assertEqual(by_url["/dom/reftest-boom.html"]["runner"], "reftest")
+        self.assertEqual(by_url["/dom/reftest-boom.html"]["status"], "fail")
+        self.assertEqual(by_url["/dom/reftest-boom.html"]["reason"], "crash-signal:SIGSEGV")
         self.assertEqual(by_url["/dom/prefix-reftest.html"]["status"], "fail")
         self.assertEqual(by_url["/dom/prefix-reftest.html"]["reason"], "crash-signal:SIGSEGV")
 
@@ -916,11 +918,11 @@ class HardeningTest(unittest.TestCase):
         ckpt = work / "checkpoint.jsonl"
         lines = ckpt.read_text(encoding="utf-8").splitlines()
         self.assertGreaterEqual(len(lines), 2)
-        ckpt.write_text("\n".join(lines[:-1]) + '\n{"torn":', encoding="utf-8")
+        ckpt.write_text("\n".join(lines[1:]) + '\n{"torn":', encoding="utf-8")
         log_path.write_text("", encoding="utf-8")
         resumed = self._run(out=self.fixture.repo / "r2.json", work_dir=work, resume=True)
         resumed_calls = log_path.read_text(encoding="utf-8").splitlines()
-        self.assertEqual(len(resumed_calls), 1)
+        self.assertEqual(resumed_calls, ["a.html"])
         self.assertEqual(resumed["run"]["results_digest"], first["run"]["results_digest"])
         self.assertEqual(resumed["run"]["results"], first["run"]["results"])
 

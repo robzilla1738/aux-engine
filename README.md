@@ -4,15 +4,22 @@ Aux Engine (`ae-*`) is an experimental, standalone, clean-room web engine writte
 
 > **Experimental Research Preview**: Aux Engine is under active development and is **NOT suitable for sensitive or authenticated browsing** (banking, credentials, personal accounts, or untrusted hostile sites). See [SECURITY.md](SECURITY.md), [RELEASE-NOTES-PREVIEW.md](docs/RELEASE-NOTES-PREVIEW.md), and [COMPATIBILITY-MATRIX.md](docs/COMPATIBILITY-MATRIX.md).
 
-## Research Preview Snapshot
+## Current state
 
-See [RESEARCH-PREVIEW-STATUS.md](docs/RESEARCH-PREVIEW-STATUS.md) and [COMPATIBILITY-MATRIX.md](docs/COMPATIBILITY-MATRIX.md) for live tracked metrics (`main` @ `b87ca40f3`, Wave 5):
+[STATUS.md](docs/STATUS.md) is the current scoreboard. It is generated from receipts under [`evidence/`](evidence/), names the commit each result was measured at when the receipt records one, and counts every test that did not run as a failure or an open gap. The latest receipts, with a full verification at `e8069b1a9` on December 22, 2026, show:
 
-- **Memory Safety Architecture**: `44 / 54` `ae-*` crates (plus `xtask`, `45` total) enforce `#![forbid(unsafe_code)]` (Tier 0); `185` audited `unsafe` sites across `10` Tier 1/2 crates (`cargo xtask ledger`: `0` violations, [UNSAFE-FLOOR.md](docs/security/UNSAFE-FLOOR.md), [unsafe-ledger.toml](security/unsafe-ledger.toml)).
-- **Verification & Miri**: `cargo xtask verify` passes **4,260+** workspace tests (`0` failed, `8` ignored across `220` suites), `cargo-deny`, `oxlint` (`0/0` across `37` repo files), and fuzz target checks; CI `Verify` passes across `macOS arm64`, `Linux x86-64`, and `Linux arm64`, and Miri strict provenance (`-D implicit_provenance_casts` + `cargo +nightly miri test`) passes with `c3e25adfa` merged.
-- **Standards & Real-Site Baseline**: **52,336 / 52,336** runnable Test262 cases (`100.000%` Tier 0; `1,050 / 1,328` 9-dir native JIT), **673 / 678** WPT CSS reftests (`672` exact), pinned React 19 / Vue 3 / Svelte 5 framework tests (`3 / 3`), and Wave 5 100-site compatibility at **43 / 100** recognizably correct desktop (**+21** vs clean baseline; `45.5` fidelity), **66 / 100** meaningful desktop (**68 / 100** Wave 4), **10 / 20** priority recognizable, **5 / 5** local interaction probes, and **0** crashes.
-- **Performance & Memory**: `perf_lab --enforce` measures **26.06 ms** cold start, **0.14 ms** spare renderer assignment, and `0` frame drops across `60 / 120 / 240 Hz`; live Wave 5 RSS runs at `70.6–379.9 MB` (`10.0%–52.1%` of Chrome's process tree, `withaux.com` `12.47 s` warm).
-- **Native macOS Preview**: Headless CLI tools run on macOS and Linux; on Apple Silicon (`macOS arm64`), `ae-shell` builds a native 2x Retina browser window (`Aux Engine Preview.app` `34M`, native `device_scale` page rendering) with multi-tab browsing, `NSMenu` bar, Find-in-Page, Zoom, New Tab Page, per-tab `SharedSubresourceCache`, standalone `15M` `.dmg` (`packaging/macos/`), and `out/aux-engine-preview-demo.mp4` walkthrough.
+- **Memory safety**: 44 of the 54 `ae-*` crates and `xtask` enforce `#![forbid(unsafe_code)]`. The other 10 crates hold 215 counted `unsafe` lines, exactly their ledger budgets, with 0 violations ([ledger](security/unsafe-ledger.toml), [floor](docs/security/UNSAFE-FLOOR.md)).
+- **Verification**: `cargo xtask verify` passed 5,079 tests with 0 failures and 13 ignored on Linux x86-64. CI runs it on macOS arm64, Linux x86-64 and Linux arm64, and runs Miri strict provenance on the portable crates.
+- **JavaScript**: the interpreter passes 52,336 of 52,336 runnable Test262 cases. The tier 2 compiler passes 42,481 of 52,218. Tiers 1 and 3 have no full run.
+- **Rendering**: all pairs pass in the CSS display, nesting, shadow and shapes reftest suites, and 320 of 321 in CSS color with 1 skipped. The full WPT corpus is not run yet, with 5 of 134,275 items recorded as passing.
+- **Real sites**: in the 100-site lab, 72 desktop renders are meaningful, 63 are recognizable, 10 time out and none crash.
+- **Speed**: cold live renders of three real pages took 4.7 to 10.2 times as long as Chrome. On the 300-page local replay, first paint is 1.149 times Chrome's, while load time, CPU and memory are lower.
+
+Page loading, script speed and stack limits changed in `main` after those receipts. [Changes since the receipts](docs/STATUS.md#changes-since-these-receipts) lists them. They have been timed on local test pages only, not on live sites.
+
+**Known crash**: a page with extremely deep markup nesting can exhaust the native stack and end the process that renders it. Runaway script recursion no longer does. It throws a `RangeError` that the page can catch.
+
+On Apple Silicon, `ae-shell` also builds a native browser window, `Aux Engine Preview.app`, with tabs, Find-in-Page, zoom and Retina rendering. Linux has the headless tools and no native window. The [preview release notes](docs/RELEASE-NOTES-PREVIEW.md) and [compatibility matrix](docs/COMPATIBILITY-MATRIX.md) are dated records of the December 15 preview.
 
 ## Run locally
 
@@ -77,8 +84,8 @@ cargo xtask verify
 The [verification runner](xtask/src/main.rs) checks formatting, builds all
 targets, runs Clippy and workspace tests, checks spec generation, runs a
 fixture-based differential smoke test, type-checks the fuzz targets, and
-audits dependencies and unsafe code. It also runs Oxlint and checks WPT
-exclusions. Local runs skip the dependency audit if `cargo-deny` is missing
+audits dependencies and unsafe code. It also checks the language bindings,
+runs Oxlint and checks WPT exclusions. Local runs skip the dependency audit if `cargo-deny` is missing
 and skip both JavaScript tooling checks if Oxlint is missing.
 
 [Cargo](.cargo/config.toml) sets `AUX_CORPORA_DIR` to the ignored
@@ -96,11 +103,13 @@ full conformance runs.
 
 | Area | Start here |
 | --- | --- |
-| Research Preview & Compat | [Preview release notes](docs/RELEASE-NOTES-PREVIEW.md), [Preview status](docs/RESEARCH-PREVIEW-STATUS.md), [Compatibility matrix](docs/COMPATIBILITY-MATRIX.md), [Status baseline](docs/STATUS.md) |
+| Current status | [Generated scoreboard](docs/STATUS.md), [Moonshot 05 report and work queue](docs/MOONSHOT-05-STATUS.md), [scoreboard tool](tools/scoreboard/README.md) |
+| December 2026 preview (dated) | [Preview release notes](docs/RELEASE-NOTES-PREVIEW.md), [Preview status](docs/RESEARCH-PREVIEW-STATUS.md), [Compatibility matrix](docs/COMPATIBILITY-MATRIX.md) |
 | Architecture and milestones | [Specification](SPEC.md), [execution graph](docs/ROADMAP-EXECUTION-GRAPH.md), [working rules](AGENTS.md), [Evidence bundle](docs/EVIDENCE-BUNDLE.md) |
 | Engine crates | [Workspace members](Cargo.toml), [crate sources](crates/), [render contract](docs/lane-contracts/render.md) |
 | Shells, packaging & compat lab | [Headless CLI](crates/ae-shell-headless/src/main.rs), [reference shell](crates/ae-shell/src/main.rs), [macOS packaging](packaging/macos/README.md), [Compat Lab](tools/compat/README.md), [Rust SDK](crates/ae-embed/), [bindings](bindings/) |
-| Safety, proofs & testing | [Unsafe ledger](security/unsafe-ledger.toml), [Unsafe floor](docs/security/UNSAFE-FLOOR.md), [Red-team pack](docs/security/REDTEAM-PACK.md), [proofs](proofs/README.md), [fuzzing](fuzz/README.md), [performance lab](docs/perf-lab.md) |
+| Speed | [Phase trace](docs/MOONSHOT-05-TRACE.md), [page load lab](tools/perf/page_load_lab.py), [performance lab](docs/perf-lab.md), [tuning runbook](docs/perf-tuning.md) |
+| Safety, proofs & testing | [Unsafe ledger](security/unsafe-ledger.toml), [Unsafe floor](docs/security/UNSAFE-FLOOR.md), [Red-team pack](docs/security/REDTEAM-PACK.md), [proofs](proofs/README.md), [fuzzing](fuzz/README.md), [conformance harnesses](tools/conformance/README.md) |
 
 ## Clean-Room & AI-Assisted Engineering
 

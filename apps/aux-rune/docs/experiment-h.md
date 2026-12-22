@@ -1,5 +1,9 @@
 # Experiment H — Rune native hosting on macOS
 
+> **Dated report.** This records the first hosting experiment as it was run. The commands in §7 now
+> build the later app, which runs a longer scenario and 24 tests. See [`../README.md`](../README.md)
+> for the current app.
+
 Feasibility and hazard report for hosting Aux Engine page views in a Rune-owned window on Apple
 Silicon, one app-side owner, no engine edits. The diagnostic here is what the plan calls a
 *synthetic* view: moving test geometry in an Aux-owned `NSView`, attached to Rune's native view

@@ -19,6 +19,17 @@ tolerances, timeouts, or engine budgets were changed to move a number. Faster
 claims use the same work on the same host; where correctness changed the
 amount of work (Wikipedia full-page capture), both dimensions are reported.
 
+> **Since this report (December 22, 2026):** pull requests
+> [#1](https://github.com/robzilla1738/aux-engine/pull/1),
+> [#2](https://github.com/robzilla1738/aux-engine/pull/2) and
+> [#3](https://github.com/robzilla1738/aux-engine/pull/3) landed after the
+> measurements below. They remove the full old-space scan in minor
+> collections, reuse style and layout work between passes, and turn runaway
+> script recursion into a catchable error. The live pages, replay and site lab
+> have not been measured again, so every number below stands as recorded.
+> The phase trace now has 14 phases. See
+> [Changes since these receipts](STATUS.md#changes-since-these-receipts).
+
 ## Gate state at final integration
 
 | Gate | Result | Evidence / note |
@@ -199,8 +210,10 @@ priority recognizable is up (13→15) and priority meaningful is 16→15.
   `GetProp` key path. Local captured GitHub mirror: wall 9.100 → 7.37–7.47 s
   (~18–19% faster), `script_run` 6.809 → 5.20–5.28 s, byte-identical PNG;
   guarding `string_constant_cache_stays_rooted_across_gc_and_eval_links`.
-  Remaining untouched hotspots: per-minor-GC full old-space scan, full
-  style/layout rebuilds, repeated eager style passes in Wikipedia's pump.
+  Hotspots untouched at the time: per-minor-GC full old-space scan, full
+  style/layout rebuilds, repeated eager style passes in Wikipedia's pump. #1
+  (style and layout reuse) and #2 (the old-space scan) have since changed
+  these paths.
 - **Conformance harnesses** (`fbaea6c3c`, `d218028ab`): whole-corpus WPT
   inventory/harness/dependency probe/selected smoke, Test262 all-tier
   orchestrator, 100-site preflight wrapper, failure ranking; receipts under
@@ -278,11 +291,12 @@ the 134,270 unrun WPT items and 52,336 unrun tier1/tier3 Test262 cases.
    budgeted pump. Owner: runtime-net.
 2. **JS VM — full-function page JIT and GC/rooting cost**: extend beyond
    guarded regions/loop OSR, add full-function lowering/deopt coverage, and
-   eliminate remaining per-minor-GC old-space scan and script allocation
-   hotspots. Owner: js-vm.
+   reduce the remaining script allocation cost. The per-minor-GC old-space
+   scan is gone since #2. Owner: js-vm.
 3. **Renderer/style/layout — live-page and replay paint parity**: GitHub
    11.42 s vs Chrome 1.117 s, Wikipedia 5.19 s vs 0.559 s, MDN 3.57 s vs
-   0.754 s; 300-page replay FP ratio median 1.149×. Reduce repeated
+   0.754 s; 300-page replay FP ratio median 1.149×. First re-measure these
+   with #1 and #2 in place, then reduce what remains of the repeated
    style/layout rebuilds (Wikipedia `style` 1.45 s, `layout` 0.69 s),
    `idle_wait` (GitHub 6.0 s, Wikipedia 2.5 s), and raster cost. Owner:
    style/layout/renderer.

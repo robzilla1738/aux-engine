@@ -37,9 +37,11 @@ node tools/compat/live-lab.ts --priority-only --label baseline-priority-20
 ```
 
 Flags:
+- `--corpus <file>`: site list to run (defaults to `evidence/compat-lab/corpus-100.json`).
 - `--priority-only`: run only the 20 priority sites.
 - `--sites id1,id2`: run a comma-separated subset of site IDs or URLs.
-- `--out-dir <dir>`: output directory for screenshots, heatmaps, and `dashboard.html` (defaults under `$CARGO_TARGET_DIR/runs/<label>`).
+- `--out-dir <dir>`: output directory for screenshots, heatmaps, and `dashboard.html` (defaults to `$CARGO_TARGET_DIR/runs/<label>`, or `target-compat-lab/runs/<label>` when that variable is unset).
+- `--label <name>`: name of the run, used in its default output directory and reports.
 - `--save-evidence <path.json>`: write compact telemetry/metrics summary JSON (without binary PNGs) into `evidence/compat-lab/`.
 - `--compare <baseline.json>`: compare results against a prior baseline JSON (defaults to `evidence/compat-lab/baseline-100-2026-12-15.json` when present) and render before/after deltas in `dashboard.html`.
 - `--timeout-ms <ms>`: per-render timeout budget (default `35000`).
@@ -60,12 +62,13 @@ interactive usability while keeping all 100 sites in the denominator.
   aligned 1:1 with `corpus-100.json`. Validate against Chrome for Testing with:
   `node tools/compat/journey-lab.ts --concurrency 6 --save-evidence evidence/compat-lab/journeys-100-chrome-validation-YYYY-MM-DD.json`
 - `tools/compat/native-report.ts` defines the `aux-engine/native-journey-report@1`
-  schema for real native window (`ae-shell`) journey results, ingested and displayed
+  and `@2` schemas for real native window (`ae-shell`) journey results, ingested and displayed
   separately from headless scores in `tools/compat/dashboard.ts`.
 - `tools/compat/native-journey-lab.ts` translates pinned tasks from `journeys-100.json`
   into `ae-shell window --script` journeys (supporting `--all`, `--batch <offset:limit>`,
   `--resume <report.json>`, `--headless-report <report.json>` overlap reporting, and
-  POSIX process-group cleanup) and writes `aux-engine/native-journey-report@1` evidence.
+  POSIX process-group cleanup) and writes `aux-engine/native-journey-report@2` evidence,
+  scored both ways (`v1-native-legacy` and `v3-strict`).
 - Run scoring and manifest verification tests with:
   `node --test tools/compat/compat-scoring.test.ts`
 

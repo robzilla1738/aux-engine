@@ -19,15 +19,15 @@ tools. It lists exactly what the current host can and cannot observe.
 | `latency.py` | Display-timing analysis over a recorded run: present interval distribution against 60 Hz and 120 Hz periods. |
 | `negatives.py` | The five required negative tests, each with a synthetic self-test proving the detector bites. |
 | `verdict.py` | Per-milestone verdict template with the plan's thresholds copied verbatim. |
+| `lock.py` | The exclusive measurement slot: `status`, `acquire`, `release`, and `run -- <command>` so a rebuild honours the slot. |
+| `endurance.py` | The endurance gate: 12 tabs, one hour, ≥100 mixed ops, stall and wrong-view detection, 10 % footprint drift on whole-tree RSS. |
 
 The shell's `aux-engine/cpu-trace@2` block (refresh rate and source, expected vs
 presented frames, on-time share, missed 120 Hz frames, input percentiles split
 chrome/page) is what `evidence/perf/preview-cpu/qualify.py` gates on. See
 `evidence/perf/moonshot03/AUDIT.md` §6 for the semantics and the remaining asks.
-| `lock.py` | The exclusive measurement slot: `status`, `acquire`, `release`, and `run -- <command>` so a rebuild honours the slot. |
-| `endurance.py` | The endurance gate: 12 tabs, one hour, ≥100 mixed ops, stall and wrong-view detection, 10 % footprint drift on whole-tree RSS. |
 
-`fixtures/ms03/` holds three `file://` smoke pages (`static`, `tall`, `form`) used for
+`tools/compat/fixtures/ms03/` holds three `file://` smoke pages (`static`, `tall`, `form`) used for
 the early experiments. The measured runs use `serve.py` routes instead, because
 `file://` navigations emit no `nav_*` trace events (see `AUDIT.md` §3.4).
 
@@ -46,7 +46,7 @@ python3 tools/compat/ms03/lock.py run --purpose "baseline replay" -- \
   python3 tools/compat/ms03/replay.py --suite all \
     --out-dir evidence/perf/moonshot03 --label "baseline-$(git rev-parse --short=12 HEAD)"
 python3 tools/compat/ms03/latency.py \
-    --run evidence/perf/moonshot03/baseline-<label> --suite scroll
+    --run evidence/perf/moonshot03/baseline/<label> --suite scroll
 
 python3 tools/compat/ms03/endurance.py --duration-s 3600
 
@@ -56,8 +56,8 @@ python3 tools/compat/ms03/verdict.py \
 
 ## Measurement slot
 
-One timing run and one rebuild must not overlap. `replay.py` and `negatives.py`
-hold `evidence/perf/moonshot03/.measurement-slot.lock` for their whole run and
+One timing run and one rebuild must not overlap. `replay.py`,
+`negatives.py` and `endurance.py` hold `evidence/perf/moonshot03/.measurement-slot.lock` for their whole run and
 exit `3` on a live holder. A rebuild wraps itself:
 
 ```sh
@@ -78,13 +78,16 @@ sibling relink from landing mid-run.
   exits, drops and rejected frames in separate keys.
 - **No averaging away a failure.** Every trial row is written; the headline is a
   percentile over rows plus the raw list.
-- **Conditions are asserted, not assumed.** A drifted run records
-  `CONDITION-DRIFT.txt` in its evidence directory instead of silently changing
-  meaning.
-- **The toolset writes only** under the directory passed to `--out-dir`, plus
-  `/tmp` scratch for the detector self-test.
+- **Conditions are asserted, not assumed.** A drifted run says so in its
+  evidence instead of silently changing meaning: `negatives.py` writes
+  `CONDITION-DRIFT.txt`, `replay.py` records it under `conditions` in
+  `summary.json`, and `endurance.py` under `condition_drift`.
+- **The toolset writes only** to the path passed to `--out-dir` or `--out`, plus
+  the measurement lock in `evidence/perf/moonshot03/` and `/tmp/ms03-selftest`
+  for the detector self-test.
 
 ## Exit codes
 
 `0` all checks pass · `1` a check failed · `2` missing binary or input · `3`
-condition drift.
+condition drift from `conditions.py assert`, or a busy measurement slot from the
+timing runs. `lock.py` itself returns `1` when the slot is busy.

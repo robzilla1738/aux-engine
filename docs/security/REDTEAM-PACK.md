@@ -20,8 +20,8 @@ Attack surface in scope:
 3. **Side channels**: Spectre bounds-check masking (`ae-codegen` `spectre.rs`),
    JIT constant blinding, cross-site leaks (site-per-process, partitioned
    pools/caches/cookies in `ae-kernel`).
-4. **Supply chain**: `deny.toml` + `cargo-vet` posture; vendored/pinned
-   dependencies (`Cargo.lock`, `corpus-pins.toml`).
+4. **Supply chain**: `deny.toml`, enforced by `cargo-deny` in CI, and pinned
+   dependencies (`Cargo.lock`, `corpus-pins.toml`). `cargo-vet` is not set up.
 
 Out of scope: DoS/resource-exhaustion without a safety impact, social
 engineering, third-party sites/services, and the legacy-proposal WAST files
@@ -32,13 +32,18 @@ current-spec conformance claim).
 ## 2. Targets & build
 
 - [Headless rendering](../../README.md#run-locally), the `ae-shell` reference
-  CLI (no native window yet), and the `ae-embed` SDK.
+  CLI and its native macOS arm64 window (Linux has no native window), and
+  the `ae-embed` SDK.
 - [Fuzz workspace](../../fuzz/README.md) with six libFuzzer targets and a
-  separate `jit_diff` runner. Seed corpora are local inputs.
-- Sanitizer builds: `RUSTFLAGS="-Zsanitizer=address"
-  cargo +nightly test --workspace` (ASan); ThreadSanitizer on the Linux
-  fleet (`-Zsanitizer=thread`); Miri strict provenance:
-  `cargo +nightly miri test -p ae-base -p ae-ipc-schema -p ae-url`.
+  separate `jit_diff` runner. Small seed sets for the HTML, CSS, JavaScript
+  and Wasm targets are in `fuzz/seeds/`. Larger corpora are local inputs.
+- Sanitizers run through `tools/proofs/run-sanitizers.sh`: `asan` covers the
+  `ae-url` model tests, and `tsan` covers `ae-base` and the `ae-gc`
+  concurrency tests. Both target macOS arm64. Nothing sanitizes the whole
+  workspace yet.
+- Miri strict provenance runs in CI on `ae-base`, `ae-ipc-schema`,
+  `ae-testing` and `xtask`. `run-sanitizers.sh miri-strict` covers the
+  `ae-url` model tests.
 - Proof models under test: `proofs/verus/*`, `proofs/smt-isle/*`,
   `crates/ae-{gc,url}/tests/verus_model_conformance.rs`,
   `crates/ae-codegen/src/arm64.rs::imm_model_tests`.
@@ -76,7 +81,16 @@ terms finalize at program launch on the chosen platform (see §5).
 - [ ] Remediation window → retest → sign-off letter (required for N21).
 - [ ] Launch public bounty with the table in §4; publish hall of fame.
 
-## 6. Evidence available for review
+## 6. Known open defects
+
+- A document with extremely deep nesting can exhaust the native stack in the
+  HTML, CSS, SVG and XSLT code, in layout and in the paint walk, and so can a
+  very deep module graph. The process aborts. Runaway script recursion is
+  guarded and throws a catchable `RangeError`.
+- Script recursion that keeps a lot of data at each level can use 1.5 to 3 GB
+  before the guard stops it, and strings have no maximum length.
+
+## 7. Evidence available for review
 
 - [Integration status](../STATUS.md) tracks verification and open milestones.
 - [Proof and sanitizer records](../../proofs/README.md) include model checks
@@ -89,7 +103,7 @@ terms finalize at program launch on the chosen platform (see §5).
 1. Stand up Fuzzilli (`swift run -c release Fuzzilli --profile v8 …`) on
    the Linux fleet with 8+ workers; mount the `ae-js-vm` differential
    adapter (`tools/oracles/adapters/bin/oracle-aux` vs V8/JSC references).
-2. Seed with `fuzz/corpus/*` + Test262 corpus; run 72h wall-clock.
+2. Seed with `fuzz/seeds/js_parse/` + Test262 corpus; run 72h wall-clock.
 3. Triage: dedupe by stack hash; file anything with a web-reachable
    backtrace as ≥ Medium per §4; re-run `cargo xtask verify` on fixes.
 4. Archive the Fuzzilli `corpus/` + logs to `evidence/fuzz/fuzzilli-72h/`.

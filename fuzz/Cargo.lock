@@ -51,7 +51,9 @@ name = "ae-devtools"
 version = "0.1.0"
 dependencies = [
  "ae-a11y",
+ "ae-base",
  "ae-gc",
+ "ae-jit",
  "ae-js-vm",
 ]
 
@@ -87,6 +89,15 @@ name = "ae-encoding"
 version = "0.1.0"
 dependencies = [
  "encoding_rs",
+]
+
+[[package]]
+name = "ae-extensions"
+version = "0.1.0"
+dependencies = [
+ "ae-gc",
+ "ae-js-vm",
+ "serde_json",
 ]
 
 [[package]]
@@ -143,6 +154,7 @@ version = "0.1.0"
 name = "ae-js-bytecode"
 version = "0.1.0"
 dependencies = [
+ "ae-base",
  "ae-js-syntax",
  "ae-regex",
 ]
@@ -151,6 +163,7 @@ dependencies = [
 name = "ae-js-syntax"
 version = "0.1.0"
 dependencies = [
+ "ae-base",
  "unicode-ident",
 ]
 
@@ -158,6 +171,7 @@ dependencies = [
 name = "ae-js-vm"
 version = "0.1.0"
 dependencies = [
+ "ae-base",
  "ae-css",
  "ae-encoding",
  "ae-gc",
@@ -168,6 +182,7 @@ dependencies = [
  "ae-storage",
  "ae-url",
  "ae-wasm",
+ "ae-xslt",
  "fixed_decimal",
  "icu_calendar",
  "icu_casemap",
@@ -239,6 +254,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ae-pdf"
+version = "0.1.0"
+dependencies = [
+ "ae-codec",
+]
+
+[[package]]
 name = "ae-raster"
 version = "0.1.0"
 dependencies = [
@@ -250,6 +272,7 @@ dependencies = [
 name = "ae-regex"
 version = "0.1.0"
 dependencies = [
+ "ae-base",
  "icu_casemap",
  "icu_collections",
  "icu_locale_core",
@@ -275,6 +298,7 @@ dependencies = [
  "ae-css",
  "ae-dom",
  "ae-gc",
+ "ae-jit",
  "ae-js-vm",
  "ae-layout",
  "ae-render-tree",
@@ -355,6 +379,7 @@ dependencies = [
  "ae-base",
  "ae-codec",
  "ae-compositor",
+ "ae-dom",
  "ae-gc",
  "ae-html",
  "ae-ipc-schema",
@@ -417,6 +442,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ae-xslt"
+version = "0.1.0"
+dependencies = [
+ "ae-base",
+ "ae-xml",
+]
+
+[[package]]
 name = "alloc-no-stdlib"
 version = "2.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -447,15 +480,34 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 name = "aux-engine-fuzz"
 version = "0.1.0"
 dependencies = [
+ "ae-agent",
+ "ae-codec",
  "ae-css",
+ "ae-encoding",
+ "ae-extensions",
+ "ae-gc",
  "ae-html",
  "ae-ipc-schema",
  "ae-jit",
+ "ae-js-bytecode",
  "ae-js-syntax",
  "ae-js-vm",
+ "ae-layout",
+ "ae-net",
+ "ae-pdf",
+ "ae-regex",
+ "ae-runtime",
+ "ae-shader",
+ "ae-specgen",
+ "ae-storage",
+ "ae-storage-kv",
+ "ae-style",
  "ae-testing",
+ "ae-text",
  "ae-url",
  "ae-wasm",
+ "ae-xml",
+ "ae-xslt",
  "libfuzzer-sys",
 ]
 
@@ -1275,6 +1327,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
 
 [[package]]
+name = "itoa"
+version = "1.0.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
+
+[[package]]
 name = "ixdtf"
 version = "0.6.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1813,6 +1871,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_json"
+version = "1.0.157"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
+dependencies = [
+ "itoa",
+ "memchr",
+ "serde",
+ "serde_core",
+ "zmij",
+]
+
+[[package]]
 name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2334,3 +2405,9 @@ dependencies = [
  "quote",
  "syn 3.0.10",
 ]
+
+[[package]]
+name = "zmij"
+version = "1.0.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"

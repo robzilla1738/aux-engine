@@ -1,0 +1,1 @@
+interface Foo { readonly attribute DOMString bar; };

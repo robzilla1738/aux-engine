@@ -1,0 +1,4 @@
+Cache-Control: max-age=60, stale-while-revalidate=30
+ETag: "abc"
+Age: 5
+Content-Length: 10

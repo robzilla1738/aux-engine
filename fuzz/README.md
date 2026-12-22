@@ -1,58 +1,84 @@
-# Aux Engine fuzz targets
+# Aux Engine fuzz farm
 
 This directory is intentionally a standalone Cargo workspace so `cargo-fuzz` instrumentation and
 its lockfile never weaken or perturb the main workspace dependency graph.
 
-## libFuzzer targets
+## Coverage invariant
 
-| Target | Crate entry point | Input model |
-| --- | --- | --- |
-| `html_parse` | `ae_html::parse_document`, `parse_fragment`, `scan_preloads`, `Tokenizer::from_units` | lossy UTF-8 text and raw UTF-16 code units |
-| `css_parse` | `ae_css::tokenize`, `parser::*`, `selector::parse_selector_list_str`, `Stylesheet::parse` | lossy UTF-8 text |
-| `url_parse` | `ae_url::Url::parse`, `parse_with_base`, URL setters | lossy UTF-8, absolute and relative URLs, structural checks on accepted URLs |
-| `wasm_decode` | `ae_wasm::Module::parse` | raw bytes, unmodified |
-| `js_parse` | `ae_js_syntax::parse_script`, `parse_module`, `parse_script_units` | lossy UTF-8 text and raw UTF-16 code units |
-| `ipc_schema_decode` | `ae_ipc_schema::decode_kernel_message`, `decode_renderer_message` | raw bytes plus a structure-aware mutation layer |
+[`registry.json`](registry.json) classifies every crate under `crates/` as either a parser/decoder
+crate mapped to one or more libFuzzer targets or a documented non-parser crate. Run the CI check:
 
-Malformed input is expected. Decoding must terminate without a panic, hang,
-out-of-bounds access, or unbounded allocation. The URL target also checks
-host, port, and credential invariants on successful parses.
-
-The seventh binary, [`jit_diff`](targets/jit_diff/README.md), runs separately
-through Cargo. It compares generated expressions in the interpreter and
-baseline JIT.
-
-The parser targets model the byte-to-text boundary explicitly instead of hiding it: HTML and CSS
-decode with `String::from_utf8_lossy` (the decoder never fails), and the HTML and JS targets also
-feed the raw bytes through the UTF-16 entry points, which is the only way an unpaired surrogate can
-reach the lexer and is the input model used by html5lib-tests and ECMA-262.
-
-## Running
-
-Use a nightly Rust toolchain for libFuzzer. Install `cargo-fuzz` once and run from the repository root.
-
-```fish
-cargo install cargo-fuzz --locked
-cargo +nightly fuzz build html_parse
-cargo +nightly fuzz run html_parse -- -max_total_time=3600 -timeout=5 -max_len=262144
+```sh
+python3 -B fuzz/check_coverage.py
 ```
 
-The local corpus directories under `fuzz/corpus/<target>/` are ignored by
-Git. A few tracked starting inputs live in `fuzz/seeds/<target>/` for
-`html_parse`, `css_parse`, `js_parse` and `wasm_decode`. Pass that directory
-after the corpus directory to use them. `url_parse` and `ipc_schema_decode`
-have none, so supply an external corpus if needed.
-The separate [fuzz manifest](Cargo.toml) and lockfile keep instrumentation
-dependencies out of the engine workspace.
+It fails if a crate is unclassified, a parser crate has no registered target, a target does not
+reference its declared crate, or any `fuzz_targets/*.rs` file is unregistered or omits
+`#![no_main]` / `#![forbid(unsafe_code)]`.
 
-For merge-gate smoke coverage, `ae_testing::ipc_fuzz::run_ipc_totality_suite` already performs a
-deterministic bit-flip, truncation, and seeded-PRNG totality corpus in the main workspace. The continuous IPC target also exercises structured mutations.
+## Targets
 
-Crash artifacts must be minimized and added to regression tests with their input bytes, decoder
-direction, `ae-ipc-schema` revision, and sanitizer/backtrace evidence. Do not delete or edit corpus
-inputs to make failures disappear.
+There are 42 libFuzzer targets covering every parser and decoder crate on `main`, plus the
+standalone [`jit_diff`](targets/jit_diff/README.md) differential binary:
 
+- **Web core:** `html_parse`, `css_parse`, `style_parse`, `svg_parse`, `url_parse`, `js_parse`,
+  `js_bytecode_decode`, `regex_parse`, `wasm_decode`, `webidl_parse`, `xml_parse`, `xslt_parse`,
+  `encoding_decode`, `data_url_decode`, `pdf_parse`
+- **Networking & security headers:** `http1_parse`, `h2_decode`, `h3_decode`, `hpack_decode`,
+  `qpack_dyn_decode`, `cookies_parse`, `csp_security_parse`, `http_cache_parse`,
+  `net_protocols_parse`, `mime_parse`
+- **Images & compression:** `image_decode`, `image_png_decode`, `image_jpeg_decode`,
+  `image_webp_decode`, `image_gif_decode`, `image_bmp_decode`, `image_ico_decode`,
+  `compression_decode`
+- **Fonts:** `font_opentype_parse`, `font_woff_decode`
+- **Storage, runtime & IPC:** `storage_durable_decode`, `structured_clone_decode`,
+  `extensions_parse`, `shader_parse`, `gc_snapshot_decode`, `agent_replay_decode`,
+  `ipc_schema_decode`
 
-## IPC schema decode target
+Malformed input is expected. Every target enforces totality: no panic, hang, out-of-bounds read,
+or unbounded allocation. `url_parse` additionally asserts Verus structural invariants on accepted
+URLs, and `ipc_schema_decode` pairs raw wire bytes with `ae_testing::ipc_fuzz` structured mutations.
 
-`ipc_schema_decode` fuzzes both kernel-to-renderer and renderer-to-kernel decode directions. In addition to raw byte coverage, it routes input through `ae_testing::ipc_fuzz::mutate_valid_frame_structured`, a deterministic structure-aware mutation layer seeded from valid wire frames and targeting header, length, string, scalar, and trailing-frame fields. This layer is explicit and schema-model based; it is not yet generated from a future Vest schema. The decoder contract is canonical byte-exact round-trip: normalization of uppercase or otherwise noncanonical wire domain text is a hard decode error.
+## Farm workflow (`farm.py`)
+
+Persistent corpora live at `$AUX_CORPORA_DIR/fuzz/corpus/<target>/` when `AUX_CORPORA_DIR` is set,
+otherwise `fuzz/corpus/<target>/` (ignored by Git). Tracked starting inputs live under
+`fuzz/seeds/<target>/` and are copied into the persistent corpus without overwriting mutated files.
+
+```sh
+python3 -B fuzz/farm.py list
+python3 -B fuzz/farm.py sync-seeds
+python3 -B fuzz/farm.py run --target html_parse --time 60
+python3 -B fuzz/farm.py run --all --time 5 --report target/fuzz-summary.json
+python3 -B fuzz/farm.py triage --minimize
+python3 -B fuzz/farm.py minimize --target <T> --input <artifact> --out <minimized>
+python3 -B fuzz/farm.py cmin --target <T>
+python3 -B fuzz/farm.py coverage --target <T> --out target/cov-<T>.json
+python3 -B fuzz/farm.py status
+```
+
+`farm.py status` tracks corpus sizes, open artifacts, and cumulative CPU-hours against the
+72 CPU-hour per-target release goal. `coverage` requires `llvm-tools-preview` on nightly and fails
+non-zero when absent.
+
+## Rule 10 (private crash handling)
+
+Do **not** commit, post, or upload unfixed exploitable crashes to public PRs, issues, logs, or CI
+artifacts. `farm.py run` and `farm.py triage` emit only redacted summaries (`target`, `kind`,
+normalized signature hash, byte length, SHA-256 prefix) on stdout and store full details and
+minimized reproducers inside the private triage directory (`$AUX_FUZZ_TRIAGE_DIR` or
+`<corpus-dir>/.triage`, mode `0700`/`0600`). After a fix ships, commit the minimized regression test
+with the fix.
+
+## Verification
+
+```sh
+python3 -B fuzz/check_coverage.py
+python3 -B -m unittest -v fuzz/test_farm.py
+cargo +nightly fuzz list
+cargo +nightly fuzz check
+```
+
+`test_farm.py` includes an end-to-end negative control that compiles a temporary libFuzzer target
+with a seeded parser bug and proves `farm.py` catches, redacts, triages, and minimizes it to the
+exact minimal trigger.

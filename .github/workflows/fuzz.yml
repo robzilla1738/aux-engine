@@ -1,0 +1,113 @@
+name: Fuzz Farm
+
+on:
+  pull_request:
+    paths:
+      - "fuzz/**"
+      - "crates/**"
+      - ".github/workflows/fuzz.yml"
+  push:
+    branches: [main]
+    paths:
+      - "fuzz/**"
+      - "crates/**"
+      - ".github/workflows/fuzz.yml"
+  schedule:
+    # Nightly bounded fuzzing sweep (04:30 UTC).
+    - cron: "30 4 * * *"
+  workflow_dispatch:
+    inputs:
+      seconds_per_target:
+        description: "libFuzzer seconds per target"
+        required: false
+        default: "10"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  coverage-and-check:
+    name: Fuzz registry, farm tests & target check
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Verify every parser/decoder crate has a registered fuzz target
+        run: python3 -B fuzz/check_coverage.py
+
+      - name: Install nightly Rust + cargo-fuzz
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: llvm-tools-preview
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+
+      - name: Install cargo-fuzz
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+
+      - name: Run fuzz farm unit & negative-control tests
+        run: python3 -B -m unittest -v fuzz/test_farm.py
+
+      - name: List and type-check all fuzz targets
+        run: |
+          cargo +nightly fuzz list
+          cargo +nightly fuzz check
+
+  nightly-fuzz:
+    name: Nightly fuzz sweep (redacted summary only)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install nightly Rust + llvm-tools
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: llvm-tools-preview
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+
+      - name: Install cargo-fuzz
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+
+      - name: Restore persistent fuzz corpus
+        uses: actions/cache@v4
+        with:
+          path: fuzz/corpus
+          key: fuzz-corpus-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: |
+            fuzz-corpus-${{ runner.os }}-
+
+      - name: Run bounded sweep across all targets
+        env:
+          SECONDS: ${{ inputs.seconds_per_target || '10' }}
+        run: |
+          # Rule 10: do not upload raw crash artifacts from a public repository workflow.
+          python3 -B fuzz/farm.py run --all --time "$SECONDS" --timeout 5 --report fuzz/target/fuzz-run-summary.json
+
+      - name: Upload redacted run summary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-run-summary
+          path: fuzz/target/fuzz-run-summary.json
+          if-no-files-found: ignore

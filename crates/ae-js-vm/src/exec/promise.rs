@@ -71,6 +71,11 @@ struct ResolvingFunctions<'gc> {
 
 // 3.0: try records carry the argument-stack and mark depths of their `Try`.
 const CONT_MAGIC: f64 = 3.0;
+
+/// One try record as a continuation serializes it: `start_pc`, `catch_pc`,
+/// `finally_pc`, `end_pc`, then the frame-relative environment length,
+/// argument-stack length and mark length, and the phase tag.
+type SavedTryRec = (u32, u32, u32, u32, usize, usize, usize, u32);
 const CONT_STRICT: u32 = 1;
 const CONT_DERIVED: u32 = 2;
 const CONT_CONSTRUCTING: u32 = 4;
@@ -2604,7 +2609,7 @@ impl<'gc> Interp<'gc> {
             .iter()
             .map(|mark| mark.saturating_sub(arg_base))
             .collect();
-        let tries: Vec<(u32, u32, u32, u32, usize, usize, usize, u32)> = frame
+        let tries: Vec<SavedTryRec> = frame
             .tries
             .iter()
             .map(|rec| {

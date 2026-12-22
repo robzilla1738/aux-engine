@@ -384,6 +384,146 @@ impl HstsStore {
             None
         }
     }
+
+    /// Read-only view of stored HSTS entries.
+    #[must_use]
+    pub fn entries(&self) -> &[HstsEntry] {
+        &self.entries
+    }
+
+    /// Encodes non-expired entries into a checksummed binary blob.
+    /// Spec: RFC 6797 §8.1 (persistent host cache).
+    #[must_use]
+    pub fn encode(&self, now_unix: u64) -> Vec<u8> {
+        crate::cache_disk::encode_hsts_entries(&self.entries, now_unix)
+    }
+
+    /// Decodes a checksummed HSTS blob, pruning expired entries and rejecting
+    /// IP literals or malformed domains.
+    #[must_use]
+    pub fn decode(raw: &[u8], now_unix: u64) -> Option<Self> {
+        let decoded = crate::cache_disk::decode_hsts_entries(raw, now_unix)?;
+        let mut entries = Vec::with_capacity(decoded.len());
+        for entry in decoded {
+            if let Some(host) = canonical_hsts_host(&entry.host) {
+                entries.retain(|existing: &HstsEntry| existing.host != host);
+                entries.push(HstsEntry {
+                    host,
+                    include_subdomains: entry.include_subdomains,
+                    expires_unix: entry.expires_unix,
+                });
+            }
+        }
+        Some(Self { entries })
+    }
+
+    /// Atomically persists non-expired HSTS entries to `path`.
+    ///
+    /// # Errors
+    /// Returns an I/O error if directory creation or atomic write fails.
+    pub fn save_to_path(&self, path: &std::path::Path, now_unix: u64) -> std::io::Result<()> {
+        crate::cache_disk::save_hsts_to_path(path, &self.entries, now_unix)
+    }
+
+    /// Loads persisted HSTS entries from `path`, returning an empty store when absent.
+    ///
+    /// # Errors
+    /// Returns `InvalidData` when the file fails verification or any non-`NotFound` I/O error.
+    pub fn load_from_path(path: &std::path::Path, now_unix: u64) -> std::io::Result<Self> {
+        let decoded = crate::cache_disk::load_hsts_from_path(path, now_unix)?;
+        let mut entries = Vec::with_capacity(decoded.len());
+        for entry in decoded {
+            if let Some(host) = canonical_hsts_host(&entry.host) {
+                entries.retain(|existing: &HstsEntry| existing.host != host);
+                entries.push(HstsEntry {
+                    host,
+                    include_subdomains: entry.include_subdomains,
+                    expires_unix: entry.expires_unix,
+                });
+            }
+        }
+        Ok(Self { entries })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Clear-Site-Data — W3C Clear Site Data §3
+// ---------------------------------------------------------------------------
+
+/// Parsed `Clear-Site-Data` response directive set.
+///
+/// Spec: W3C Clear Site Data §3.1 (parsing) and §4 (clearing operations).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ClearSiteData {
+    /// `"cache"` — clear HTTP cache and code-cache side entries for the origin.
+    pub cache: bool,
+    /// `"cookies"` — clear cookies matching the origin.
+    pub cookies: bool,
+    /// `"storage"` — clear origin storage (surfaced to kernel/storage layer).
+    pub storage: bool,
+    /// `"executionContexts"` — reload/clear execution contexts for the origin.
+    pub execution_contexts: bool,
+}
+
+impl ClearSiteData {
+    /// Parses all `Clear-Site-Data` field values in `headers`.
+    ///
+    /// Per W3C Clear Site Data §3.1, only exact case-sensitive quoted strings
+    /// (`"cache"`, `"cookies"`, `"storage"`, `"executionContexts"`, `"*"`) are
+    /// honored; unquoted or unrecognized tokens are ignored.
+    #[must_use]
+    pub fn parse(headers: &Headers) -> Self {
+        let mut out = Self::default();
+        for value in headers.get_all("clear-site-data") {
+            let Some(text) = value.as_str() else {
+                continue;
+            };
+            for raw in text.split(',') {
+                let token = raw.trim();
+                match token {
+                    "\"cache\"" => out.cache = true,
+                    "\"cookies\"" => out.cookies = true,
+                    "\"storage\"" => out.storage = true,
+                    "\"executionContexts\"" => out.execution_contexts = true,
+                    "\"*\"" => {
+                        out = Self {
+                            cache: true,
+                            cookies: true,
+                            storage: true,
+                            execution_contexts: true,
+                        };
+                    }
+                    _ => {}
+                }
+            }
+        }
+        out
+    }
+
+    /// Returns whether any clear directive was requested.
+    #[must_use]
+    pub const fn any(&self) -> bool {
+        self.cache || self.cookies || self.storage || self.execution_contexts
+    }
+}
+
+/// Whether an origin is potentially trustworthy for honoring `Clear-Site-Data`.
+///
+/// Spec: W3C Secure Contexts §3.2 / Clear Site Data §3.1.
+#[must_use]
+pub fn is_potentially_trustworthy_host(secure: bool, host: &str) -> bool {
+    if secure {
+        return true;
+    }
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    bare.eq_ignore_ascii_case("localhost")
+        || bare.to_ascii_lowercase().ends_with(".localhost")
+        || bare
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 // ---------------------------------------------------------------------------

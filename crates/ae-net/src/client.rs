@@ -22,6 +22,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -31,8 +32,9 @@ use ae_url::{Origin, Url};
 use rustls::{ClientConnection, StreamOwned};
 
 use crate::cache::{
-    CacheDecision, CacheEntry, HttpCache, PartialCacheView, freshness_lifetime,
-    is_partial_storable, is_storable, now_unix, partial_response_store_allowed,
+    CacheDecision, CacheEntry, CachedResponse, HttpCache, PartialCacheView, freshness_lifetime,
+    is_partial_storable, is_storable, is_storable_with_validators, now_unix,
+    partial_response_store_allowed,
 };
 use crate::cookies::CookieStore;
 use crate::h2::{
@@ -48,7 +50,7 @@ use crate::range::{
     serialize_multipart_byteranges,
 };
 use crate::reputation::{ReputationVerdict, UrlReputationDelegate};
-use crate::security::HstsStore;
+use crate::security::{ClearSiteData, HstsStore, is_potentially_trustworthy_host};
 use crate::tls::{self, ALPN_H2, ALPN_HTTP11};
 use crate::ua::UserAgent;
 
@@ -178,7 +180,7 @@ fn decode_content_encoding(method: &str, response: &mut FetchResponse) -> Result
 
 /// Builds a response served from a stored cache entry, generating the `Age`
 /// header required by RFC 9111 §4 (replacing any stored value).
-fn cached_response(url: &str, entry: &CacheEntry, now_unix: u64) -> FetchResponse {
+fn cached_response(url: &str, entry: &CachedResponse, now_unix: u64) -> FetchResponse {
     let mut headers = entry.headers.clone();
     let age = entry.current_age(now_unix).to_string();
     drop(headers.set_str("age", &age));
@@ -187,7 +189,7 @@ fn cached_response(url: &str, entry: &CacheEntry, now_unix: u64) -> FetchRespons
         status: entry.status,
         status_text: String::new(),
         headers,
-        body: entry.body.clone(),
+        body: entry.body.to_vec(),
         protocol: NegotiatedProtocol::Http11,
         from_cache: true,
         redirected: false,
@@ -408,7 +410,7 @@ fn range_not_satisfiable_response(
 /// (serving byte ranges from a complete selected representation).
 fn cached_entry_response(
     url: &str,
-    entry: &CacheEntry,
+    entry: &CachedResponse,
     requested: &RequestedRange,
     now_unix: u64,
     from_cache: bool,
@@ -918,6 +920,8 @@ pub struct HttpClient {
     ///
     /// Spec: RFC 5861 §3.
     pub background_revalidate: bool,
+    /// Optional persistent HSTS file path (`<dir>/hsts.bin`).
+    hsts_path: Option<PathBuf>,
     /// In-flight background revalidations, polled non-blockingly at the start
     /// of each fetch.
     pending_refreshes: Vec<BackgroundRefresh>,
@@ -964,8 +968,39 @@ impl HttpClient {
             max_redirects: 20,
             timeouts: Timeouts::default(),
             background_revalidate: true,
+            hsts_path: None,
             pending_refreshes: Vec::new(),
         }
+    }
+
+    /// Builds a client backed by a persistent disk HTTP cache and HSTS store under `dir`.
+    ///
+    /// # Errors
+    /// Returns an I/O error if `dir` cannot be initialized.
+    pub fn with_disk_cache(
+        user_agent: UserAgent,
+        tls_config: Arc<rustls::ClientConfig>,
+        dir: PathBuf,
+        max_memory_bytes: usize,
+        max_disk_bytes: usize,
+    ) -> io::Result<Self> {
+        let cache = HttpCache::with_disk(dir.join("cache"), max_memory_bytes, max_disk_bytes)?;
+        let hsts_path = dir.join("hsts.bin");
+        let hsts = HstsStore::load_from_path(&hsts_path, now_unix()).unwrap_or_default();
+        Ok(Self {
+            pool: ConnectionPool::default(),
+            cookies: CookieStore::default(),
+            cache,
+            hsts,
+            reputation: None,
+            tls_config,
+            user_agent,
+            max_redirects: 20,
+            timeouts: Timeouts::default(),
+            background_revalidate: true,
+            hsts_path: Some(hsts_path),
+            pending_refreshes: Vec::new(),
+        })
     }
 
     /// Performs a fetch end-to-end with the SPEC §6 pipeline:
@@ -1148,18 +1183,15 @@ impl HttpClient {
         let now = now_unix();
         let uri = url.serialize(true);
         let requested_range = parse_request_range(request);
-        let mut cached_for_revalidation: Option<CacheEntry> = None;
+        let mut cached_for_revalidation: Option<CachedResponse> = None;
         if matches!(request.method.as_str(), "GET" | "HEAD") {
-            let (decision, entry_snapshot) = {
-                let (decision, entry) = self.cache.lookup(
-                    &request.partition,
-                    &request.method,
-                    &uri,
-                    &request.headers,
-                    now,
-                );
-                (decision, entry.cloned())
-            };
+            let (decision, entry_snapshot) = self.cache.lookup_arc(
+                &request.partition,
+                &request.method,
+                &uri,
+                &request.headers,
+                now,
+            );
             match decision {
                 CacheDecision::Fresh => {
                     if let Some(entry) = entry_snapshot {
@@ -1268,26 +1300,68 @@ impl HttpClient {
         let response_had_content_encoding = has_non_identity_content_encoding(&response.headers);
         decode_content_encoding(&request.method, &mut response)?;
 
-        // 6. Response processing: cookies, HSTS, cache.
+        // 6. Response processing: cookies, Clear-Site-Data, HSTS, cache.
         self.process_response_cookies(request, &host, &target, secure, &response.headers);
+        let clear = ClearSiteData::parse(&response.headers);
+        if clear.any() && is_potentially_trustworthy_host(secure, &host) {
+            if clear.cache {
+                self.cache.clear_origin(
+                    request.partition.storage_partition,
+                    &scheme,
+                    &host,
+                    Some(port),
+                );
+            }
+            if clear.cookies {
+                self.cookies.clear_origin(&host);
+            }
+        }
         if secure
             && let Some(hsts_value) = response
                 .headers
                 .get("strict-transport-security")
                 .and_then(|v| v.as_str())
+            && self.hsts.process_header(&host, hsts_value, now).is_ok()
+            && let Some(path) = self.hsts_path.as_deref()
         {
-            let _ = self.hsts.process_header(&host, hsts_value, now);
+            let _ = self.hsts.save_to_path(path, now);
         }
         // RFC 9111 §4.3.3/§4.3.4: a 304 validates the stored response; merge
-        // its header fields into the stored entry and serve the stored body.
+        // its header fields in place (preserving Arc body and code-cache entries)
+        // and serve the stored body.
         if response.status == 304
-            && let Some(stored) = cached_for_revalidation.take()
+            && let Some(mut stored) = cached_for_revalidation.take()
         {
-            let mut updated = stored;
-            updated.apply_validation_response(&response.headers, now);
-            updated.vary_key =
-                crate::cache::HttpCache::vary_key_for(&updated.headers, &request.headers);
-            self.cache.store(&request.partition, updated.clone());
+            let expected_etag = stored
+                .headers
+                .get("etag")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned);
+            let expected_lm = stored
+                .headers
+                .get("last-modified")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned);
+            let updated = self
+                .cache
+                .freshen_validated(
+                    &request.partition,
+                    &stored.method,
+                    &stored.uri,
+                    &stored.vary_key,
+                    expected_etag.as_deref(),
+                    expected_lm.as_deref(),
+                    &response.headers,
+                    &request.headers,
+                    now,
+                )
+                .unwrap_or_else(|| {
+                    stored.apply_validation_response(&response.headers, now);
+                    stored.vary_key =
+                        crate::cache::HttpCache::vary_key_for(&stored.headers, &request.headers);
+                    self.cache.store_arc(&request.partition, stored.clone());
+                    stored
+                });
             if let Some(conn) = pooled {
                 self.pool.put(key, conn);
             }
@@ -1406,7 +1480,7 @@ impl HttpClient {
         &mut self,
         request: &FetchRequest,
         uri: &str,
-        entry: &CacheEntry,
+        entry: &CachedResponse,
     ) -> bool {
         let key = (
             request.partition.clone(),
@@ -1726,38 +1800,40 @@ impl HttpClient {
             let _ = self.cache.store_partial(&request.partition, entry);
             return;
         }
-        if !is_storable(
+        let lifetime = freshness_lifetime(&response.headers, response.status, received_at);
+        if !is_storable_with_validators(
             &request.method,
             response.status,
             request_cc.as_deref(),
             &response.headers,
+            lifetime,
         ) {
-            return;
-        }
-        let lifetime = freshness_lifetime(&response.headers, response.status, received_at);
-        if lifetime == 0 {
             return;
         }
         // RFC 9111 §4.1: the secondary cache key is the request's values for the
         // response's Vary-named headers — never an empty stub, or variants
         // collapse onto each other and the wrong representation is served.
-        self.cache.store(
+        let date_unix = response
+            .headers
+            .get("date")
+            .and_then(|v| v.as_str())
+            .and_then(crate::cache::parse_http_date);
+        let age_secs = crate::cache::age_value(&response.headers);
+        let no_vary_search = crate::cache::NoVarySearch::from_headers(&response.headers);
+        self.cache.store_arc(
             &request.partition,
-            CacheEntry {
+            CachedResponse {
                 status: response.status,
                 headers: response.headers.clone(),
-                body: response.body.clone(),
+                body: Arc::from(response.body.as_slice()),
                 stored_at_unix: received_at,
                 freshness_lifetime_secs: lifetime,
                 method: request.method.clone(),
                 uri: uri.to_owned(),
                 vary_key,
-                date_unix: response
-                    .headers
-                    .get("date")
-                    .and_then(|v| v.as_str())
-                    .and_then(crate::cache::parse_http_date),
-                age_secs: crate::cache::age_value(&response.headers),
+                date_unix,
+                age_secs,
+                no_vary_search,
             },
         );
     }
@@ -3697,6 +3773,40 @@ mod fetch_client_tests {
         assert!(third.from_cache);
         assert_eq!(third.body, b"cached-body");
         assert_eq!(server.request_count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn zero_lifetime_validator_response_is_stored_and_revalidated() -> TestResult<()> {
+        let server = ScriptedServer::start(vec![
+            ScriptedResponse::ok(b"validator-body".to_vec())
+                .header("cache-control", "max-age=0")
+                .header("etag", "\"zero-v1\""),
+            ScriptedResponse::with_status(304, Vec::new())
+                .header("cache-control", "max-age=300")
+                .header("etag", "\"zero-v1\""),
+        ])?;
+        let mut http = client()?;
+        let url = server.url("/zero-life");
+        let first = http.fetch(&FetchRequest::get(&url, partition()?))?;
+        assert_eq!(first.status, 200);
+        assert_eq!(first.body, b"validator-body");
+        assert!(!first.from_cache);
+
+        let second = http.fetch(&FetchRequest::get(&url, partition()?))?;
+        assert!(
+            second.from_cache,
+            "zero-lifetime response with ETag must be stored and revalidated with 304"
+        );
+        assert_eq!(second.status, 200);
+        assert_eq!(second.body, b"validator-body");
+        assert_eq!(
+            server
+                .requests()
+                .get(1)
+                .and_then(|r| r.header("if-none-match")),
+            Some("\"zero-v1\"")
+        );
         Ok(())
     }
 

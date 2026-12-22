@@ -21,6 +21,7 @@ pub mod resolver;
 mod tests;
 
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -29,7 +30,6 @@ use std::thread::ThreadId;
 use ae_base::{SiteKey, StoragePartitionId};
 use ae_url::Origin;
 
-use crate::cache::HttpCache;
 use crate::client::{ClientError, NegotiatedProtocol, RedirectMode, Timeouts, shared_tls_config};
 use crate::cookies::{Cookie, CookieStore};
 use crate::dns::{ConnectionCandidate, ResolverConfig};
@@ -227,12 +227,14 @@ pub enum LoadCommand {
 }
 
 /// Shared state owned by the reactor for one [`StoragePartitionId`].
+///
+/// The HTTP cache is held once on the reactor thread keyed by
+/// [`crate::cache::CachePartitionKey`] so one global memory+disk LRU budget
+/// governs all storage partitions.
 #[derive(Debug, Default)]
 pub struct PartitionState {
     /// Partitioned cookie jar (CHIPS-aware).
     pub cookies: CookieStore,
-    /// Partitioned HTTP cache.
-    pub cache: HttpCache,
     /// HSTS host policy cache.
     pub hsts: HstsStore,
 }
@@ -263,11 +265,12 @@ impl NetworkService {
         user_agent: UserAgent,
         tls_config: Arc<rustls::ClientConfig>,
     ) -> Result<Self, ClientError> {
-        Self::with_configs(
+        Self::with_all_configs(
             user_agent,
             tls_config,
             ResolverConfig::system(),
             PoolLimits::default(),
+            None,
         )
     }
 
@@ -278,11 +281,12 @@ impl NetworkService {
         tls_config: Arc<rustls::ClientConfig>,
         resolver_config: ResolverConfig,
     ) -> Result<Self, ClientError> {
-        Self::with_configs(
+        Self::with_all_configs(
             user_agent,
             tls_config,
             resolver_config,
             PoolLimits::default(),
+            None,
         )
     }
 
@@ -292,7 +296,13 @@ impl NetworkService {
         tls_config: Arc<rustls::ClientConfig>,
         limits: PoolLimits,
     ) -> Result<Self, ClientError> {
-        Self::with_configs(user_agent, tls_config, ResolverConfig::system(), limits)
+        Self::with_all_configs(
+            user_agent,
+            tls_config,
+            ResolverConfig::system(),
+            limits,
+            None,
+        )
     }
 
     /// Creates a service with explicit DNS resolver and HTTP/2 pool limits.
@@ -302,7 +312,36 @@ impl NetworkService {
         resolver_config: ResolverConfig,
         limits: PoolLimits,
     ) -> Result<Self, ClientError> {
-        let reactor = ReactorHandle::spawn(user_agent, tls_config, resolver_config, limits)?;
+        Self::with_all_configs(user_agent, tls_config, resolver_config, limits, None)
+    }
+
+    /// Creates a service backed by a persistent disk HTTP cache and HSTS store under `dir`.
+    pub fn with_disk_cache(
+        user_agent: UserAgent,
+        tls_config: Arc<rustls::ClientConfig>,
+        dir: PathBuf,
+        max_memory_bytes: usize,
+        max_disk_bytes: usize,
+    ) -> Result<Self, ClientError> {
+        Self::with_all_configs(
+            user_agent,
+            tls_config,
+            ResolverConfig::system(),
+            PoolLimits::default(),
+            Some((dir, max_memory_bytes, max_disk_bytes)),
+        )
+    }
+
+    /// Creates a service with explicit DNS resolver, HTTP/2 pool limits, and optional disk cache.
+    pub fn with_all_configs(
+        user_agent: UserAgent,
+        tls_config: Arc<rustls::ClientConfig>,
+        resolver_config: ResolverConfig,
+        limits: PoolLimits,
+        disk_config: Option<(PathBuf, usize, usize)>,
+    ) -> Result<Self, ClientError> {
+        let reactor =
+            ReactorHandle::spawn(user_agent, tls_config, resolver_config, limits, disk_config)?;
         Ok(Self {
             reactor,
             next_id: AtomicU64::new(1),

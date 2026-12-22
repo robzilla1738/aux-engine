@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -21,7 +22,10 @@ use mio::net::TcpStream;
 use mio::{Events, Interest, Poll, Token, Waker};
 use rustls::ClientConnection;
 
-use crate::cache::now_unix;
+use crate::cache::{
+    CacheDecision, CachedResponse, HttpCache, NoVarySearch, age_value, freshness_lifetime,
+    is_storable_with_validators, now_unix, parse_http_date,
+};
 use crate::client::{ClientError, NegotiatedProtocol, TimeoutStage};
 use crate::cookies::Cookie;
 use crate::dns::{ConnectionCandidate, ResolverConfig};
@@ -29,8 +33,9 @@ use crate::h2::{
     CLIENT_INITIAL_CONN_WINDOW, CLIENT_INITIAL_STREAM_WINDOW, ERROR_CANCEL, ERROR_REFUSED_STREAM,
     ExtensiblePriority, H2Connection, H2Event,
 };
-use crate::headers::Headers;
+use crate::headers::{HeaderName, HeaderValue, Headers};
 use crate::partition::NetworkPartitionKey;
+use crate::security::{ClearSiteData, HstsStore, is_potentially_trustworthy_host};
 use crate::tls::{self, ALPN_H2};
 use crate::ua::UserAgent;
 
@@ -52,6 +57,7 @@ use super::{
 const WAKE_TOKEN: Token = Token(0);
 const READ_BUF_BYTES: usize = 64 * 1024;
 const EVENTS_CAPACITY: usize = 1024;
+const MAX_CACHE_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy)]
 enum TokenOwner {
@@ -123,7 +129,16 @@ impl ReactorHandle {
         tls_config: Arc<rustls::ClientConfig>,
         resolver_config: ResolverConfig,
         limits: PoolLimits,
+        disk_config: Option<(PathBuf, usize, usize)>,
     ) -> Result<Self, ClientError> {
+        let (cache, disk_dir) = match disk_config {
+            Some((dir, max_mem, max_disk)) => {
+                let cache = HttpCache::with_disk(dir.join("cache"), max_mem, max_disk)
+                    .map_err(|e| ClientError::Transport(format!("open disk cache: {e}")))?;
+                (cache, Some(dir))
+            }
+            None => (HttpCache::default(), None),
+        };
         let poll =
             Poll::new().map_err(|e| ClientError::Transport(format!("create reactor poll: {e}")))?;
         let waker = Arc::new(
@@ -151,6 +166,8 @@ impl ReactorHandle {
                     resolve_waiters: HashMap::new(),
                     partitions: HashMap::new(),
                     pool: H2Pool::new(limits),
+                    cache,
+                    disk_dir,
                     slots: Vec::new(),
                     by_id: HashMap::new(),
                     token_owners: HashMap::new(),
@@ -207,6 +224,8 @@ struct Reactor {
     resolve_waiters: HashMap<LoadId, Sender<Result<Vec<ConnectionCandidate>, ClientError>>>,
     partitions: HashMap<StoragePartitionId, PartitionState>,
     pool: H2Pool,
+    cache: HttpCache,
+    disk_dir: Option<PathBuf>,
     slots: Vec<Option<ActiveLoad>>,
     by_id: HashMap<LoadId, usize>,
     token_owners: HashMap<Token, TokenOwner>,
@@ -414,8 +433,8 @@ impl Reactor {
                 ReactorMsg::ClearPartition { partition, reply } => {
                     if let Some(state) = self.partitions.get_mut(&partition.storage_partition) {
                         state.cookies.clear_partition(&partition);
-                        state.cache.clear_partition(&partition);
                     }
+                    self.cache.clear_partition(&partition);
                     let _ = reply.send(());
                 }
                 ReactorMsg::PoolStats { reply } => {
@@ -460,7 +479,10 @@ impl Reactor {
     }
 
     fn finish_end(&mut self, slot_idx: usize) {
-        if let Some(load) = self.remove_slot(slot_idx) {
+        if let Some(mut load) = self.remove_slot(slot_idx) {
+            if let Some(capture) = load.cache_capture.take() {
+                capture.commit(&load.desc, &mut self.cache);
+            }
             let _ = load.event_tx.send(LoadEvent::End { id: load.id });
         }
     }
@@ -495,6 +517,10 @@ impl Reactor {
             deadline,
             stage: LoadStage::Empty,
             token: None,
+            cached_for_revalidation: None,
+            hop_revalidation_headers: Vec::new(),
+            normalized_uri: String::new(),
+            cache_capture: None,
         };
         let slot_idx = self.alloc_slot(load);
         if let Err(err) = self.begin_hop(slot_idx) {
@@ -514,14 +540,19 @@ impl Reactor {
             include_credentials,
             is_top_level,
             method,
+            req_headers,
             redirect_same_site,
             client_origin,
             ancestors,
             raw_url,
         ) = {
-            let Some(load) = self.slots.get(slot_idx).and_then(Option::as_ref) else {
+            let Some(load) = self.slots.get_mut(slot_idx).and_then(Option::as_mut) else {
                 return Ok(());
             };
+            load.cached_for_revalidation = None;
+            load.hop_revalidation_headers.clear();
+            load.normalized_uri.clear();
+            load.cache_capture = None;
             let parsed =
                 Url::parse(&load.desc.url).map_err(|e| ClientError::InvalidUrl(e.to_string()))?;
             (
@@ -531,6 +562,7 @@ impl Reactor {
                 load.desc.include_credentials,
                 load.desc.is_top_level_navigation,
                 load.desc.method.clone(),
+                load.desc.headers.clone(),
                 load.redirect_chain_same_site,
                 load.desc.client_origin.clone(),
                 load.desc.ancestor_frame_sites.clone(),
@@ -538,10 +570,12 @@ impl Reactor {
             )
         };
         let now = now_unix();
-        let state = self
-            .partitions
-            .entry(partition.storage_partition)
-            .or_default();
+        let state = partition_state_mut(
+            &mut self.partitions,
+            self.disk_dir.as_deref(),
+            partition.storage_partition,
+            now,
+        );
         if url.scheme() == "http"
             && let Some(upgraded) = state.hsts.upgrade_url(&raw_url, now)
         {
@@ -561,6 +595,49 @@ impl Reactor {
         let port = url
             .port_or_known_default()
             .ok_or_else(|| ClientError::InvalidUrl("URL missing port".to_owned()))?;
+        let uri = url.serialize(true);
+        if let Some(load) = self.slots[slot_idx].as_mut() {
+            load.normalized_uri.clone_from(&uri);
+        }
+        if matches!(method.as_str(), "GET" | "HEAD") {
+            let (decision, entry) =
+                self.cache
+                    .lookup_arc(&partition, &method, &uri, &req_headers, now);
+            match decision {
+                CacheDecision::Fresh => {
+                    if let Some(cached) = entry {
+                        let done = self.slots[slot_idx]
+                            .as_mut()
+                            .is_some_and(|load| deliver_cached_entry(load, &cached, now));
+                        if done {
+                            self.finish_end(slot_idx);
+                        }
+                        return Ok(());
+                    }
+                }
+                CacheDecision::Revalidate | CacheDecision::StaleWhileRevalidate => {
+                    if let Some(load) = self.slots[slot_idx].as_mut() {
+                        load.cached_for_revalidation = entry;
+                    }
+                }
+                CacheDecision::Miss | CacheDecision::Uncacheable => {}
+            }
+        }
+        if let Some(load) = self.slots[slot_idx].as_mut()
+            && let Some(stored) = load.cached_for_revalidation.as_ref()
+        {
+            for (name, value) in stored.revalidation_headers() {
+                if !load.desc.headers.contains(&name) {
+                    load.hop_revalidation_headers.push((name, value));
+                }
+            }
+        }
+        let state = partition_state_mut(
+            &mut self.partitions,
+            self.disk_dir.as_deref(),
+            partition.storage_partition,
+            now,
+        );
         let authority = authority_for(&host, port, &scheme);
         let target = request_target(&url);
         let secure = scheme == "https";
@@ -700,7 +777,16 @@ impl Reactor {
         pool_opt_in: bool,
     ) -> Result<(), ClientError> {
         if !secure {
-            return self.start_race(slot_idx, candidates, host, authority, target, cookie_header);
+            return self.start_race(
+                slot_idx,
+                candidates,
+                scheme,
+                host,
+                port,
+                authority,
+                target,
+                cookie_header,
+            );
         }
         let addrs: Vec<SocketAddr> = candidates.iter().map(|c| c.addr).collect();
         let (id, tls_config, disallow_coalescing, pool_key) = {
@@ -815,11 +901,14 @@ impl Reactor {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start_race(
         &mut self,
         slot_idx: usize,
         candidates: Vec<ConnectionCandidate>,
+        scheme: String,
         host: String,
+        port: u16,
         authority: String,
         target: String,
         cookie_header: Option<String>,
@@ -837,7 +926,9 @@ impl Reactor {
         if let Some(load) = self.slots[slot_idx].as_mut() {
             load.stage = LoadStage::Racing {
                 racer,
+                scheme,
                 host,
+                port,
                 authority,
                 target,
                 cookie_header,
@@ -995,7 +1086,9 @@ impl Reactor {
                     };
                     let LoadStage::Racing {
                         mut racer,
+                        scheme,
                         host,
+                        port,
                         authority,
                         target,
                         cookie_header,
@@ -1016,8 +1109,9 @@ impl Reactor {
                         }
                         let _ = self.poll.registry().deregister(&mut loser.tcp);
                     }
+                    let hop_desc = hop_request_desc(&load.desc, &load.hop_revalidation_headers);
                     let req_bytes = build_http1_request_bytes(
-                        &load.desc,
+                        &hop_desc,
                         &self.user_agent,
                         &authority,
                         &target,
@@ -1025,7 +1119,9 @@ impl Reactor {
                     );
                     load.stage = LoadStage::Http1(Http1Stage {
                         transport: NonBlockTransport::Plain(winner.tcp),
+                        scheme,
                         host,
+                        port,
                         target,
                         secure: false,
                         write_buf: req_bytes,
@@ -1384,6 +1480,9 @@ impl Reactor {
             if !load.paused && load.credit > 0 {
                 let chunk = queue.drain_up_to(load.credit);
                 if !chunk.is_empty() {
+                    if let Some(capture) = load.cache_capture.as_mut() {
+                        capture.push(&chunk);
+                    }
                     let len = chunk.len();
                     load.credit = load.credit.saturating_sub(len);
                     let _ = load.event_tx.send(LoadEvent::Data { id: load.id, chunk });
@@ -1424,7 +1523,7 @@ impl Reactor {
 
     fn flush_credit_and_pump(&mut self, slot_idx: usize, read_buf: &mut [u8]) {
         let outcome = match self.slots[slot_idx].as_mut() {
-            Some(load) => load.flush_h1_body_under_credit(),
+            Some(load) => load.flush_body_under_credit(),
             None => PumpOutcome::Continue,
         };
         match outcome {
@@ -1498,6 +1597,23 @@ impl Reactor {
                     self.finish_error(slot_idx, LoadError::Client(err));
                 }
             }
+            StepOutcome::CachedBody(body) => {
+                let done = if let Some(load) = self.slots[slot_idx].as_mut() {
+                    load.deregister(&self.poll, &mut self.token_owners);
+                    let offset = flush_cached_slice(load, &body, 0);
+                    if offset >= body.len() {
+                        true
+                    } else {
+                        load.stage = LoadStage::CachedBody { body, offset };
+                        false
+                    }
+                } else {
+                    false
+                };
+                if done {
+                    self.finish_end(slot_idx);
+                }
+            }
             StepOutcome::Ended => {
                 self.finish_end(slot_idx);
             }
@@ -1522,7 +1638,10 @@ impl Reactor {
         };
         let stage = std::mem::replace(&mut load.stage, LoadStage::Empty);
         match stage {
-            LoadStage::Empty | LoadStage::Resolving { .. } => StepOutcome::Wait,
+            LoadStage::Empty | LoadStage::Resolving { .. } | LoadStage::CachedBody { .. } => {
+                load.stage = stage;
+                StepOutcome::Wait
+            }
             LoadStage::Racing { .. } => {
                 load.stage = stage;
                 StepOutcome::Wait
@@ -1531,6 +1650,8 @@ impl Reactor {
                 let outcome = drive_http1(
                     load,
                     &mut self.partitions,
+                    &mut self.cache,
+                    self.disk_dir.as_deref(),
                     &mut st,
                     readable,
                     writable,
@@ -1670,6 +1791,24 @@ impl Reactor {
                     }
                     for id in result.requeue_waiters {
                         self.redispatch_waiter(id);
+                    }
+                    for (id, body) in result.cached_body {
+                        if let Some(&slot_idx) = self.by_id.get(&id) {
+                            let done = if let Some(load) = self.slots[slot_idx].as_mut() {
+                                let offset = flush_cached_slice(load, &body, 0);
+                                if offset >= body.len() {
+                                    true
+                                } else {
+                                    load.stage = LoadStage::CachedBody { body, offset };
+                                    false
+                                }
+                            } else {
+                                false
+                            };
+                            if done {
+                                self.finish_end(slot_idx);
+                            }
+                        }
                     }
                     if let Some(fatal_err) = result.fatal_error {
                         self.close_conn(conn_idx, Some(fatal_err));
@@ -1897,10 +2036,23 @@ impl Reactor {
                     res.retries.push((lid, RetryKind::Misdirected, true));
                     return;
                 }
+                let (conn_scheme, conn_port) = self
+                    .pool
+                    .slots
+                    .get(conn_idx)
+                    .and_then(Option::as_ref)
+                    .map_or_else(
+                        || ("https".to_owned(), 443),
+                        |c| (c.key.scheme.clone(), c.key.port),
+                    );
                 let redir = match process_head_and_redirect(
                     load,
                     &mut self.partitions,
+                    &mut self.cache,
+                    self.disk_dir.as_deref(),
+                    &conn_scheme,
                     &target_host,
+                    conn_port,
                     &target,
                     true,
                     status,
@@ -1923,7 +2075,29 @@ impl Reactor {
                     res.redirects.push((lid, pending));
                     return;
                 }
+                if status == 304
+                    && let Some(body) = handle_304_revalidation(
+                        load,
+                        &mut self.cache,
+                        &headers,
+                        NegotiatedProtocol::Http2,
+                    )
+                {
+                    h2.streams.remove(&stream_id);
+                    if !end_stream {
+                        let _ = h2.h2.reset_stream(stream_id, ERROR_CANCEL);
+                    }
+                    res.cached_body.push((lid, body));
+                    return;
+                }
                 let mut body_queue = ResponseBodyQueue::new(&mut headers, &load.desc.method);
+                load.cache_capture = CacheCapture::maybe_start(
+                    &load.desc,
+                    &load.normalized_uri,
+                    status,
+                    &headers,
+                    now_unix(),
+                );
                 if end_stream && let Err(e) = body_queue.finish() {
                     h2.streams.remove(&stream_id);
                     res.failed.push((lid, e));
@@ -2058,6 +2232,9 @@ impl Reactor {
             if !load.paused && load.credit > 0 {
                 let chunk = queue.drain_up_to(load.credit);
                 if !chunk.is_empty() {
+                    if let Some(capture) = load.cache_capture.as_mut() {
+                        capture.push(&chunk);
+                    }
                     let len = chunk.len();
                     load.credit = load.credit.saturating_sub(len);
                     let _ = load.event_tx.send(LoadEvent::Data { id: lid, chunk });
@@ -2151,8 +2328,9 @@ impl Reactor {
                 ..
             } = std::mem::replace(&mut load.stage, LoadStage::Empty)
         {
+            let hop_desc = hop_request_desc(&load.desc, &load.hop_revalidation_headers);
             let req_bytes = build_http1_request_bytes(
-                &load.desc,
+                &hop_desc,
                 &self.user_agent,
                 &authority,
                 &target,
@@ -2160,7 +2338,9 @@ impl Reactor {
             );
             load.stage = LoadStage::Http1(Http1Stage {
                 transport: NonBlockTransport::Tls(tcp, tls),
+                scheme: conn.key.scheme.clone(),
                 host: target_host,
+                port: conn.key.port,
                 target,
                 secure: true,
                 write_buf: req_bytes,
@@ -2251,8 +2431,9 @@ impl Reactor {
             let Some(load) = self.slots[slot_idx].as_mut() else {
                 continue;
             };
+            let hop_desc = hop_request_desc(&load.desc, &load.hop_revalidation_headers);
             let fields = build_h2_request_fields(
-                &load.desc,
+                &hop_desc,
                 &self.user_agent,
                 &scheme,
                 &authority,
@@ -2717,6 +2898,7 @@ struct H2StepResult {
     retries: Vec<(LoadId, RetryKind, bool)>,
     redirects: Vec<(LoadId, PendingRedirect)>,
     requeue_waiters: Vec<LoadId>,
+    cached_body: Vec<(LoadId, Arc<[u8]>)>,
 }
 
 struct ActiveLoad {
@@ -2733,6 +2915,176 @@ struct ActiveLoad {
     deadline: Option<Instant>,
     stage: LoadStage,
     token: Option<Token>,
+    cached_for_revalidation: Option<CachedResponse>,
+    hop_revalidation_headers: Vec<(String, String)>,
+    normalized_uri: String,
+    cache_capture: Option<CacheCapture>,
+}
+
+fn hop_request_desc<'a>(
+    desc: &'a RequestDescriptor,
+    revalidation_headers: &[(String, String)],
+) -> std::borrow::Cow<'a, RequestDescriptor> {
+    if revalidation_headers.is_empty() {
+        return std::borrow::Cow::Borrowed(desc);
+    }
+    let mut cloned = desc.clone();
+    for (name, value) in revalidation_headers {
+        if let (Ok(field), Ok(header_value)) =
+            (HeaderName::new(name), HeaderValue::from_str_value(value))
+        {
+            cloned.headers.append(field, header_value);
+        }
+    }
+    std::borrow::Cow::Owned(cloned)
+}
+
+struct CacheCapture {
+    status: u16,
+    headers: Headers,
+    uri: String,
+    method: String,
+    vary_key: Vec<(String, String)>,
+    stored_at_unix: u64,
+    lifetime_secs: u64,
+    body: Vec<u8>,
+    overflowed: bool,
+}
+
+impl CacheCapture {
+    fn maybe_start(
+        desc: &RequestDescriptor,
+        normalized_uri: &str,
+        status: u16,
+        headers: &Headers,
+        now: u64,
+    ) -> Option<Self> {
+        let request_cc = desc
+            .headers
+            .get_all("cache-control")
+            .into_iter()
+            .filter_map(|v| v.as_str())
+            .collect::<Vec<_>>();
+        let request_cc = (!request_cc.is_empty()).then(|| request_cc.join(", "));
+        let lifetime_secs = freshness_lifetime(headers, status, now);
+        if !is_storable_with_validators(
+            &desc.method,
+            status,
+            request_cc.as_deref(),
+            headers,
+            lifetime_secs,
+        ) {
+            return None;
+        }
+        Some(Self {
+            status,
+            headers: headers.clone(),
+            uri: normalized_uri.to_owned(),
+            method: desc.method.clone(),
+            vary_key: HttpCache::vary_key_for(headers, &desc.headers),
+            stored_at_unix: now,
+            lifetime_secs,
+            body: Vec::new(),
+            overflowed: false,
+        })
+    }
+
+    fn push(&mut self, chunk: &[u8]) {
+        if self.overflowed {
+            return;
+        }
+        if self.body.len().saturating_add(chunk.len()) > MAX_CACHE_CAPTURE_BYTES {
+            self.overflowed = true;
+            self.body.clear();
+            return;
+        }
+        self.body.extend_from_slice(chunk);
+    }
+
+    fn commit(self, desc: &RequestDescriptor, cache: &mut HttpCache) {
+        if self.overflowed {
+            return;
+        }
+        let date_unix = self
+            .headers
+            .get("date")
+            .and_then(|v| v.as_str())
+            .and_then(parse_http_date);
+        let age_secs = age_value(&self.headers);
+        let no_vary_search = NoVarySearch::from_headers(&self.headers);
+        cache.store_arc(
+            &desc.partition,
+            CachedResponse {
+                status: self.status,
+                headers: self.headers,
+                body: Arc::from(self.body),
+                stored_at_unix: self.stored_at_unix,
+                freshness_lifetime_secs: self.lifetime_secs,
+                method: self.method,
+                uri: self.uri,
+                vary_key: self.vary_key,
+                date_unix,
+                age_secs,
+                no_vary_search,
+            },
+        );
+    }
+}
+
+fn hsts_partition_path(disk_dir: &Path, id: StoragePartitionId) -> PathBuf {
+    disk_dir.join("hsts").join(format!("{}.bin", id.raw()))
+}
+
+fn partition_state_mut<'a>(
+    partitions: &'a mut HashMap<StoragePartitionId, PartitionState>,
+    disk_dir: Option<&Path>,
+    id: StoragePartitionId,
+    now: u64,
+) -> &'a mut PartitionState {
+    partitions.entry(id).or_insert_with(|| {
+        let hsts = disk_dir
+            .and_then(|dir| HstsStore::load_from_path(&hsts_partition_path(dir, id), now).ok())
+            .unwrap_or_default();
+        PartitionState {
+            cookies: crate::cookies::CookieStore::default(),
+            hsts,
+        }
+    })
+}
+
+fn flush_cached_slice(load: &mut ActiveLoad, body: &Arc<[u8]>, mut offset: usize) -> usize {
+    if !load.paused && load.credit > 0 && offset < body.len() {
+        let take = load.credit.min(body.len() - offset);
+        let chunk = body[offset..offset + take].to_vec();
+        offset += take;
+        load.credit = load.credit.saturating_sub(take);
+        let _ = load.event_tx.send(LoadEvent::Data { id: load.id, chunk });
+    }
+    offset
+}
+
+fn deliver_cached_entry(load: &mut ActiveLoad, entry: &CachedResponse, now: u64) -> bool {
+    let mut headers = entry.headers.clone();
+    let age = entry.current_age(now).to_string();
+    let _ = headers.set_str("age", &age);
+    let head = ResponseHead {
+        url: load.desc.url.clone(),
+        status: entry.status,
+        status_text: String::new(),
+        headers,
+        protocol: NegotiatedProtocol::Http11,
+        from_cache: true,
+    };
+    let _ = load.event_tx.send(LoadEvent::Head { id: load.id, head });
+    let offset = flush_cached_slice(load, &entry.body, 0);
+    if offset >= entry.body.len() {
+        return true;
+    }
+    load.stage = LoadStage::CachedBody {
+        body: Arc::clone(&entry.body),
+        offset,
+    };
+    false
 }
 
 impl ActiveLoad {
@@ -2740,6 +3092,7 @@ impl ActiveLoad {
         match &mut self.stage {
             LoadStage::Http1(st) => Some(st.transport.tcp_mut()),
             LoadStage::Empty
+            | LoadStage::CachedBody { .. }
             | LoadStage::Resolving { .. }
             | LoadStage::Racing { .. }
             | LoadStage::H2Waiter { .. }
@@ -2768,6 +3121,7 @@ impl ActiveLoad {
     fn desired_interest(&self) -> Option<Interest> {
         match &self.stage {
             LoadStage::Empty
+            | LoadStage::CachedBody { .. }
             | LoadStage::Resolving { .. }
             | LoadStage::Racing { .. }
             | LoadStage::H2Waiter { .. }
@@ -2780,24 +3134,43 @@ impl ActiveLoad {
         }
     }
 
-    fn flush_h1_body_under_credit(&mut self) -> PumpOutcome {
-        let LoadStage::Http1(st) = &mut self.stage else {
-            return PumpOutcome::Continue;
-        };
-        let Some(queue) = st.body_queue.as_mut() else {
-            return PumpOutcome::Continue;
-        };
-        if !self.paused && self.credit > 0 {
-            let chunk = queue.drain_up_to(self.credit);
-            if !chunk.is_empty() {
-                self.credit = self.credit.saturating_sub(chunk.len());
-                let _ = self.event_tx.send(LoadEvent::Data { id: self.id, chunk });
+    fn flush_body_under_credit(&mut self) -> PumpOutcome {
+        match &mut self.stage {
+            LoadStage::CachedBody { body, offset } => {
+                if !self.paused && self.credit > 0 && *offset < body.len() {
+                    let take = self.credit.min(body.len() - *offset);
+                    let chunk = body[*offset..*offset + take].to_vec();
+                    *offset += take;
+                    self.credit = self.credit.saturating_sub(take);
+                    let _ = self.event_tx.send(LoadEvent::Data { id: self.id, chunk });
+                }
+                if *offset >= body.len() {
+                    PumpOutcome::Ended
+                } else {
+                    PumpOutcome::Continue
+                }
             }
-        }
-        if queue.is_completely_drained() {
-            PumpOutcome::Ended
-        } else {
-            PumpOutcome::Continue
+            LoadStage::Http1(st) => {
+                let Some(queue) = st.body_queue.as_mut() else {
+                    return PumpOutcome::Continue;
+                };
+                if !self.paused && self.credit > 0 {
+                    let chunk = queue.drain_up_to(self.credit);
+                    if !chunk.is_empty() {
+                        if let Some(capture) = self.cache_capture.as_mut() {
+                            capture.push(&chunk);
+                        }
+                        self.credit = self.credit.saturating_sub(chunk.len());
+                        let _ = self.event_tx.send(LoadEvent::Data { id: self.id, chunk });
+                    }
+                }
+                if queue.is_completely_drained() {
+                    PumpOutcome::Ended
+                } else {
+                    PumpOutcome::Continue
+                }
+            }
+            _ => PumpOutcome::Continue,
         }
     }
 }
@@ -2813,6 +3186,10 @@ fn combine_interest(want_read: bool, want_write: bool) -> Option<Interest> {
 
 enum LoadStage {
     Empty,
+    CachedBody {
+        body: Arc<[u8]>,
+        offset: usize,
+    },
     Resolving {
         scheme: String,
         host: String,
@@ -2825,7 +3202,9 @@ enum LoadStage {
     },
     Racing {
         racer: HappyEyeballsRacer,
+        scheme: String,
         host: String,
+        port: u16,
         authority: String,
         target: String,
         cookie_header: Option<String>,
@@ -2857,7 +3236,9 @@ enum LoadStage {
 
 struct Http1Stage {
     transport: NonBlockTransport,
+    scheme: String,
     host: String,
+    port: u16,
     target: String,
     secure: bool,
     write_buf: Vec<u8>,
@@ -2882,6 +3263,7 @@ enum PumpOutcome {
 enum StepOutcome {
     Wait,
     Ended,
+    CachedBody(Arc<[u8]>),
     Redirect(PendingRedirect),
     Error(ClientError),
 }
@@ -3078,7 +3460,11 @@ fn flush_tls_outbound(
 fn process_head_and_redirect(
     load: &mut ActiveLoad,
     partitions: &mut HashMap<StoragePartitionId, PartitionState>,
+    cache: &mut HttpCache,
+    disk_dir: Option<&Path>,
+    scheme: &str,
     host: &str,
+    port: u16,
     target: &str,
     secure: bool,
     status: u16,
@@ -3087,9 +3473,12 @@ fn process_head_and_redirect(
     protocol: NegotiatedProtocol,
 ) -> Result<Option<PendingRedirect>, ClientError> {
     let now = now_unix();
-    let state = partitions
-        .entry(load.desc.partition.storage_partition)
-        .or_default();
+    let state = partition_state_mut(
+        partitions,
+        disk_dir,
+        load.desc.partition.storage_partition,
+        now,
+    );
     store_response_cookies(
         &mut state.cookies,
         &load.desc.partition,
@@ -3100,12 +3489,38 @@ fn process_head_and_redirect(
         &headers,
         now,
     );
+    let clear = ClearSiteData::parse(&headers);
+    if clear.any() && is_potentially_trustworthy_host(secure, host) {
+        if clear.cache {
+            cache.clear_origin(
+                load.desc.partition.storage_partition,
+                scheme,
+                host,
+                Some(port),
+            );
+        }
+        if clear.cookies {
+            state.cookies.clear_origin(host);
+        }
+    }
     if secure
         && let Some(hsts) = headers
             .get("strict-transport-security")
             .and_then(|v| v.as_str())
+        && state.hsts.process_header(host, hsts, now).is_ok()
+        && let Some(dir) = disk_dir
     {
-        let _ = state.hsts.process_header(host, hsts, now);
+        let _ = state.hsts.save_to_path(
+            &hsts_partition_path(dir, load.desc.partition.storage_partition),
+            now,
+        );
+    }
+    if !matches!(
+        load.desc.method.as_str(),
+        "GET" | "HEAD" | "OPTIONS" | "TRACE"
+    ) && status < 400
+    {
+        cache.invalidate(&load.desc.partition, &load.normalized_uri);
     }
     if is_redirect(status) {
         match resolve_redirect(
@@ -3129,9 +3544,62 @@ fn process_head_and_redirect(
     Ok(None)
 }
 
+fn handle_304_revalidation(
+    load: &mut ActiveLoad,
+    cache: &mut HttpCache,
+    response_headers: &Headers,
+    protocol: NegotiatedProtocol,
+) -> Option<Arc<[u8]>> {
+    let mut stored = load.cached_for_revalidation.take()?;
+    let now = now_unix();
+    let expected_etag = stored
+        .headers
+        .get("etag")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
+    let expected_lm = stored
+        .headers
+        .get("last-modified")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
+    let updated = cache
+        .freshen_validated(
+            &load.desc.partition,
+            &stored.method,
+            &stored.uri,
+            &stored.vary_key,
+            expected_etag.as_deref(),
+            expected_lm.as_deref(),
+            response_headers,
+            &load.desc.headers,
+            now,
+        )
+        .unwrap_or_else(|| {
+            stored.apply_validation_response(response_headers, now);
+            stored.vary_key = HttpCache::vary_key_for(&stored.headers, &load.desc.headers);
+            cache.store_arc(&load.desc.partition, stored.clone());
+            stored
+        });
+    let mut headers = updated.headers.clone();
+    let age = updated.current_age(now).to_string();
+    let _ = headers.set_str("age", &age);
+    let head = ResponseHead {
+        url: load.desc.url.clone(),
+        status: updated.status,
+        status_text: String::new(),
+        headers,
+        protocol,
+        from_cache: true,
+    };
+    let _ = load.event_tx.send(LoadEvent::Head { id: load.id, head });
+    Some(updated.body)
+}
+
 fn drive_http1(
     load: &mut ActiveLoad,
     partitions: &mut HashMap<StoragePartitionId, PartitionState>,
+    cache: &mut HttpCache,
+    disk_dir: Option<&Path>,
     st: &mut Http1Stage,
     readable: bool,
     writable: bool,
@@ -3151,13 +3619,15 @@ fn drive_http1(
             match st.transport.read_some(read_buf) {
                 Ok(0) => {
                     st.eof = true;
-                    if let Err(err) = feed_h1(load, partitions, st, &[], true) {
+                    if let Err(err) = feed_h1(load, partitions, cache, disk_dir, st, &[], true) {
                         return err;
                     }
                     break;
                 }
                 Ok(n) => {
-                    if let Err(err) = feed_h1(load, partitions, st, &read_buf[..n], false) {
+                    if let Err(err) =
+                        feed_h1(load, partitions, cache, disk_dir, st, &read_buf[..n], false)
+                    {
                         return err;
                     }
                     if st.head.is_some()
@@ -3184,6 +3654,8 @@ fn drive_http1(
 fn feed_h1(
     load: &mut ActiveLoad,
     partitions: &mut HashMap<StoragePartitionId, PartitionState>,
+    cache: &mut HttpCache,
+    disk_dir: Option<&Path>,
     st: &mut Http1Stage,
     bytes: &[u8],
     eof: bool,
@@ -3196,7 +3668,11 @@ fn feed_h1(
         let maybe_redir = process_head_and_redirect(
             load,
             partitions,
+            cache,
+            disk_dir,
+            &st.scheme,
             &st.host,
+            st.port,
             &st.target,
             st.secure,
             resp_head.status,
@@ -3208,7 +3684,20 @@ fn feed_h1(
         if let Some(redir) = maybe_redir {
             return Err(StepOutcome::Redirect(redir));
         }
+        if resp_head.status == 304
+            && let Some(body) =
+                handle_304_revalidation(load, cache, &resp_head.headers, NegotiatedProtocol::Http11)
+        {
+            return Err(StepOutcome::CachedBody(body));
+        }
         let body_queue = ResponseBodyQueue::new(&mut resp_head.headers, &load.desc.method);
+        load.cache_capture = CacheCapture::maybe_start(
+            &load.desc,
+            &load.normalized_uri,
+            resp_head.status,
+            &resp_head.headers,
+            now_unix(),
+        );
         let head = ResponseHead {
             url: load.desc.url.clone(),
             status: resp_head.status,
@@ -3229,6 +3718,9 @@ fn feed_h1(
         if !load.paused && load.credit > 0 {
             let chunk = queue.drain_up_to(load.credit);
             if !chunk.is_empty() {
+                if let Some(capture) = load.cache_capture.as_mut() {
+                    capture.push(&chunk);
+                }
                 load.credit = load.credit.saturating_sub(chunk.len());
                 let _ = load.event_tx.send(LoadEvent::Data { id: load.id, chunk });
             }

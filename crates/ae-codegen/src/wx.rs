@@ -946,7 +946,10 @@ pub(crate) fn validate_leaf_bytes(target: TargetArch, bytes: &[u8]) -> Result<()
 /// Runs `bytes` for `target` on the host when a strict W^X JIT page can be published.
 pub(crate) fn execute(target: TargetArch, bytes: &[u8], args: &[u64]) -> Result<u64, CodegenError> {
     validate_leaf_bytes(target, bytes)?;
-    if Some(target) != TargetArch::HOST {
+    if Some(target) != TargetArch::HOST
+        || (cfg!(all(target_os = "windows", target_arch = "x86_64"))
+            && target == TargetArch::X86_64)
+    {
         return Err(CodegenError::JitUnavailable);
     }
     #[cfg(any(
@@ -955,10 +958,7 @@ pub(crate) fn execute(target: TargetArch, bytes: &[u8], args: &[u64]) -> Result<
             target_os = "linux",
             any(target_arch = "aarch64", target_arch = "x86_64")
         ),
-        all(
-            target_os = "windows",
-            any(target_arch = "aarch64", target_arch = "x86_64")
-        )
+        all(target_os = "windows", target_arch = "aarch64")
     ))]
     {
         Ok(platform::Page::from_code(target, bytes)?.invoke(0, args))
@@ -969,10 +969,7 @@ pub(crate) fn execute(target: TargetArch, bytes: &[u8], args: &[u64]) -> Result<
             target_os = "linux",
             any(target_arch = "aarch64", target_arch = "x86_64")
         ),
-        all(
-            target_os = "windows",
-            any(target_arch = "aarch64", target_arch = "x86_64")
-        )
+        all(target_os = "windows", target_arch = "aarch64")
     )))]
     {
         let _ = args;

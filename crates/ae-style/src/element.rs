@@ -13,7 +13,11 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use crate::bloom::StyleBloom;
 use crate::container::ContainerBox;
+
+/// HTML namespace URI (WHATWG Infra §8).
+pub(crate) const HTML_NAMESPACE: &str = "http://www.w3.org/1999/xhtml";
 
 /// Maximum element-tree recursion depth for style resolution. Hostile or corrupt trees
 /// deeper than this budget resolve with default styles rather than overflowing the stack.
@@ -96,8 +100,35 @@ pub trait Element: Clone + PartialEq {
     fn tag_name(&self) -> String;
     /// Namespace URI; empty string means no namespace. HTML elements use the HTML namespace.
     fn namespace(&self) -> String;
+    /// Whether [`Element::namespace`] is `uri`.
+    fn has_namespace(&self, uri: &str) -> bool {
+        self.namespace() == uri
+    }
+    /// Whether a type selector naming `name` matches this element's local name.
+    ///
+    /// Spec: Selectors 4 §4.3. In HTML documents, type selectors compare ASCII
+    /// case-insensitively with HTML elements. Foreign elements (SVG, `MathML`)
+    /// and elements of XML documents compare case-sensitively.
+    fn has_type(&self, name: &str) -> bool {
+        let tag = self.tag_name();
+        if self.has_namespace(HTML_NAMESPACE) {
+            tag.eq_ignore_ascii_case(name)
+        } else {
+            tag == name
+        }
+    }
     /// `id` attribute value, if any.
     fn id(&self) -> Option<String>;
+    /// Whether the id is `id`, ignoring ASCII case when `fold_case`.
+    fn has_id(&self, id: &str, fold_case: bool) -> bool {
+        self.id().is_some_and(|own| {
+            if fold_case {
+                own.eq_ignore_ascii_case(id)
+            } else {
+                own == id
+            }
+        })
+    }
     /// Full quirks mode (WHATWG DOM §4.5). XML and standards documents
     /// compare class tokens verbatim.
     fn in_quirks_mode(&self) -> bool {
@@ -111,6 +142,34 @@ pub trait Element: Clone + PartialEq {
     fn attribute(&self, name: &str) -> Option<String>;
     /// Parent element, skipping non-element nodes.
     fn parent_element(&self) -> Option<Self>;
+
+    /// Ancestor-filter bits this element adds for its descendants, keyed the way
+    /// the matcher builds pruning masks (`#id`, `.class`, lowercase tag).
+    fn bloom_bits(&self) -> u128 {
+        // Lowercase tag names so mixed-case SVG ancestors (`linearGradient`) and
+        // uppercase HTML tags never cause a false negative.
+        let mut bits = StyleBloom::mask_with(None, &self.tag_name(), true);
+        if let Some(id) = self.id() {
+            bits |= StyleBloom::mask_with(Some(b'#'), &id, false);
+        }
+        if let Some(classes) = self.class_attr() {
+            for class in classes.split_ascii_whitespace() {
+                bits |= StyleBloom::mask_with(Some(b'.'), class, false);
+            }
+        }
+        bits
+    }
+
+    /// [`Element::bloom_bits`] of every [`Element::parent_element`] ancestor.
+    fn ancestor_bloom_bits(&self) -> u128 {
+        let mut bits = 0;
+        let mut ancestor = self.parent_element();
+        while let Some(current) = ancestor {
+            bits |= current.bloom_bits();
+            ancestor = current.parent_element();
+        }
+        bits
+    }
 
     /// Spec: CSS Conditional 5 §5.4. Query containers follow the flat tree.
     /// An assigned node looks at its slot before the enclosing host.

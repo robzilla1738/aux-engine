@@ -296,7 +296,11 @@ impl StyleResolver {
     /// Sets the tree-scoped `@font-face` prefix for a shadow root's stylesheets
     /// and rebuilds scoped definitions.
     pub fn set_font_scope(&mut self, prefix: impl Into<String>) {
-        self.font_scope = Some(prefix.into());
+        let prefix = prefix.into();
+        if self.font_scope.as_ref() == Some(&prefix) {
+            return;
+        }
+        self.font_scope = Some(prefix);
         self.markers = Arc::new(MarkerScope::collect(self));
         self.sharing_cache.clear();
     }
@@ -304,7 +308,6 @@ impl StyleResolver {
     /// Retain the outer name scope for references unresolved in the shadow root.
     /// Spec: CSS Shadow 1, "Shadow DOM and CSS Names".
     pub fn inherit_names_from(&mut self, outer: &Self) {
-        self.sharing_cache.clear();
         // A resolver is private to its tree and published only after setup.
         let parent = &outer.markers;
         let inherited = if parent.counters.is_empty()
@@ -315,6 +318,15 @@ impl StyleResolver {
         } else {
             Some(Arc::clone(parent))
         };
+        let unchanged = match (&self.markers.parent, &inherited) {
+            (None, None) => true,
+            (Some(current), Some(next)) => Arc::ptr_eq(current, next),
+            _ => false,
+        };
+        if unchanged {
+            return;
+        }
+        self.sharing_cache.clear();
         Arc::make_mut(&mut self.markers).parent = inherited;
     }
 }

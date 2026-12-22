@@ -658,8 +658,6 @@ fn align_in_area(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
     use ae_css::parse_component_values_str;
     use ae_style::computed::{ComputedStyle, compute_value};
     use ae_text::{FontSet, builtin_face};
@@ -689,7 +687,7 @@ mod tests {
     }
 
     fn styles(pairs: &[(&str, &str)]) -> ComputedStyle {
-        let mut properties = HashMap::new();
+        let mut properties = ae_style::PropertyMap::default();
         for (name, value) in pairs {
             properties.insert(
                 (*name).to_owned(),

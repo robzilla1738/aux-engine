@@ -15,11 +15,16 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
+use ae_base::fast_hash::FastHashMap;
 use ae_css::color::{CssColor, Rgba, parse_color_from_values};
 use ae_css::conditional::StyleQuery;
 use ae_css::parser::{ComponentValue, RawDeclaration, trim_whitespace_slice};
 use ae_css::tokenizer::Token;
 use ae_css::values::{LengthPercentage, resolve_math_number_or_percentage};
+
+/// Longhand values keyed by lowercase property name. Layout reads a style
+/// dozens of times per box, so the table uses the fast hasher.
+pub type PropertyMap = FastHashMap<String, PropertyValue>;
 
 /// Typed computed value for one property.
 ///
@@ -441,7 +446,7 @@ pub struct ComputedStyle {
     /// Whether this text run was projected through a boxless `display: contents` ancestor.
     pub text_box: TextBoxOrigin,
     /// Longhand properties keyed by lowercase property name.
-    pub properties: HashMap<String, PropertyValue>,
+    pub properties: PropertyMap,
     /// Display value before CSS Display 3 §2.7 blockification rewrote the
     /// computed value. Layout needs this counterfactual because an absolutely
     /// positioned box's static position asks what would have happened with
@@ -1945,7 +1950,7 @@ mod tests {
 
     #[test]
     fn style_query_matches_computed_values_and_boolean_logic() {
-        let mut properties = HashMap::new();
+        let mut properties = PropertyMap::default();
         for (name, value) in [
             ("color", "red"),
             ("display", "grid"),

@@ -2139,7 +2139,7 @@ fn append_text_item(
 /// their parent and take initial values for non-inherited properties.
 fn anonymous_style(container: &ComputedStyle, display: &str) -> Arc<ComputedStyle> {
     use ae_style::computed::is_inherited_property;
-    let mut properties = std::collections::HashMap::new();
+    let mut properties = ae_style::PropertyMap::default();
     properties.insert(
         "display".to_owned(),
         PropertyValue::Keyword(display.to_owned()),

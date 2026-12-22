@@ -861,7 +861,6 @@ mod tests {
         clippy::cast_precision_loss
     )]
 
-    use std::collections::HashMap;
     use std::sync::Arc;
 
     use ae_base::NodeSlot;
@@ -883,7 +882,7 @@ mod tests {
     type TestResult = Result<(), String>;
 
     fn styles(pairs: &[(&str, &str)]) -> ComputedStyle {
-        let mut properties = HashMap::new();
+        let mut properties = ae_style::PropertyMap::default();
         for (name, value) in pairs {
             properties.insert(
                 (*name).to_owned(),

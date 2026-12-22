@@ -1828,7 +1828,6 @@ fn is_identity(matrix: AffineTransform) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
     use std::sync::Arc;
 
     use ae_css::parse_component_values_str;
@@ -1849,7 +1848,7 @@ mod tests {
     type TestResult = Result<(), String>;
 
     fn styles(pairs: &[(&str, &str)]) -> ComputedStyle {
-        let mut properties = HashMap::new();
+        let mut properties = ae_style::PropertyMap::default();
         for (name, value) in pairs {
             properties.insert(
                 (*name).to_owned(),

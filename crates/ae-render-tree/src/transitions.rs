@@ -31,6 +31,7 @@
 //! by the document clock end to end. The split is confined to reading the
 //! current time; start/interrupt/evaluate logic is otherwise parallel.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -47,6 +48,7 @@ use ae_dom::{
     AnimationEventKind, Document, PendingAnimationEvent, PendingTransitionEnd,
     PendingTransitionLifecycle, TransitionLifecycleKind,
 };
+use ae_style::ComputedStyle;
 use ae_style::computed::PropertyValue;
 
 use crate::StyleMap;
@@ -60,7 +62,7 @@ struct DisplayTransitionConfig {
     easing: String,
 }
 
-fn tokens_of(style: &ae_style::ComputedStyle, name: &str) -> Vec<ae_css::ComponentValue> {
+fn tokens_of(style: &ComputedStyle, name: &str) -> Vec<ae_css::ComponentValue> {
     match style.get(name) {
         Some(PropertyValue::Tokens(tokens)) => tokens.clone(),
         Some(value) => parse_component_values_str(&value.serialize()),
@@ -70,7 +72,7 @@ fn tokens_of(style: &ae_style::ComputedStyle, name: &str) -> Vec<ae_css::Compone
 
 /// Spec: CSS Transitions 2 §2.1. A property covered more than once uses the
 /// last covering list entry; shorter sibling lists repeat.
-fn display_config(style: &ae_style::ComputedStyle) -> Option<DisplayTransitionConfig> {
+fn display_config(style: &ComputedStyle) -> Option<DisplayTransitionConfig> {
     let properties = parse_transition_property(&tokens_of(style, "transition-property")).ok()?;
     if properties.is_empty() {
         return None;
@@ -142,7 +144,7 @@ fn split_list_entry(values: &[ae_css::ComponentValue], wanted: usize) -> Option<
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
-fn computed_display(style: &ae_style::ComputedStyle) -> String {
+fn computed_display(style: &ComputedStyle) -> String {
     match style.get("display") {
         Some(PropertyValue::Keyword(keyword)) => keyword.clone(),
         _ => "inline".to_owned(),
@@ -260,7 +262,7 @@ struct OpacityTransitionConfig {
 
 /// Spec: CSS Transitions 2 §2.1. A property covered more than once uses the
 /// last covering list entry; shorter sibling lists repeat.
-fn opacity_config(style: &ae_style::ComputedStyle) -> Option<OpacityTransitionConfig> {
+fn opacity_config(style: &ComputedStyle) -> Option<OpacityTransitionConfig> {
     let properties = parse_transition_property(&tokens_of(style, "transition-property")).ok()?;
     if properties.is_empty() {
         return None;
@@ -327,7 +329,7 @@ fn opacity_config(style: &ae_style::ComputedStyle) -> Option<OpacityTransitionCo
 /// Spec: CSS Color Level 3 §3.2 (opacity is clamped to `[0, 1]`; initial `1`).
 /// Computed values already clamp; the defensive clamp keeps untrusted token
 /// streams (which compute to non-numeric forms) at the initial value.
-fn computed_opacity(style: &ae_style::ComputedStyle) -> f64 {
+fn computed_opacity(style: &ComputedStyle) -> f64 {
     match style.get("opacity") {
         Some(PropertyValue::Number(value)) if value.is_finite() => value.clamp(0.0, 1.0),
         Some(PropertyValue::Percentage(value)) if value.is_finite() => {
@@ -556,11 +558,91 @@ fn generic_transition_timing(
     (duration_ms + delay_ms > 0.0).then_some((duration_ms, delay_ms))
 }
 
+/// Serialized transitionable values of the computed styles elements share.
+///
+/// A style is immutable once cascaded and many elements hold the same one, so
+/// its values are serialized once and an element whose style did not change is
+/// recognized by identity. Each entry holds its style, which keeps the address
+/// it is keyed by from being reused.
+#[derive(Debug, Default)]
+pub(crate) struct ComparableStyles {
+    previous: HashMap<usize, ComparableStyle>,
+    current: HashMap<usize, ComparableStyle>,
+}
+
+type SerializedValues = Arc<HashMap<String, String>>;
+
+#[derive(Debug)]
+struct ComparableStyle {
+    _style: Arc<ComputedStyle>,
+    values: SerializedValues,
+}
+
+impl ComparableStyles {
+    fn values(&mut self, style: &Arc<ComputedStyle>) -> SerializedValues {
+        let address = Arc::as_ptr(style).addr();
+        if let Some(known) = self.current.get(&address) {
+            return Arc::clone(&known.values);
+        }
+        let entry = self
+            .previous
+            .remove(&address)
+            .unwrap_or_else(|| ComparableStyle {
+                _style: Arc::clone(style),
+                values: Arc::new(
+                    style
+                        .properties
+                        .iter()
+                        .filter(|(name, _)| !is_non_transitionable_longhand(name))
+                        .map(|(name, value)| (name.clone(), value.serialize()))
+                        .collect(),
+                ),
+            });
+        let values = Arc::clone(&entry.values);
+        self.current.insert(address, entry);
+        values
+    }
+
+    /// Ends one style computation. Styles it did not see are released.
+    fn finish_pass(&mut self) {
+        self.previous = std::mem::take(&mut self.current);
+    }
+}
+
+/// The parsed `transition-*` lists that cover non-`opacity`, non-`display`
+/// longhands.
+struct PropertyTransitionConfig {
+    properties: Vec<TransitionProperty>,
+    durations: Vec<ae_css::values::Time>,
+    delays: Vec<ae_css::values::Time>,
+}
+
+impl PropertyTransitionConfig {
+    fn of(style: &ComputedStyle) -> Self {
+        let properties = tokens_of(style, "transition-property");
+        Self {
+            properties: if properties.is_empty() {
+                vec![TransitionProperty::All]
+            } else {
+                parse_transition_property(&properties).unwrap_or_default()
+            },
+            durations: parse_transition_duration(&tokens_of(style, "transition-duration"))
+                .unwrap_or_default(),
+            delays: parse_transition_delay(&tokens_of(style, "transition-delay"))
+                .unwrap_or_default(),
+        }
+    }
+}
+
 /// Spec: CSS Transitions 2 §§2.4–2.5, §4. Track transitions for non-`opacity`,
 /// non-`display` longhands on the document transition clock and queue one
 /// `transitionend` completion per finished transition.
 #[allow(clippy::too_many_lines)]
-pub(crate) fn apply_property_transitions(document: &Document, map: &mut StyleMap) {
+pub(crate) fn apply_property_transitions(
+    document: &Document,
+    map: &mut StyleMap,
+    comparable: &mut ComparableStyles,
+) {
     let now = document.transition_time_ms();
     let nodes: Vec<NodeSlot> = map.style_nodes().collect();
     for node in nodes {
@@ -568,30 +650,7 @@ pub(crate) fn apply_property_transitions(document: &Document, map: &mut StyleMap
             continue;
         };
         let after_display = computed_display(style);
-        let prop_tokens = tokens_of(style, "transition-property");
-        let properties = if prop_tokens.is_empty() {
-            vec![TransitionProperty::All]
-        } else {
-            parse_transition_property(&prop_tokens).unwrap_or_default()
-        };
-        let dur_tokens = tokens_of(style, "transition-duration");
-        let durations = if dur_tokens.is_empty() {
-            Vec::new()
-        } else {
-            parse_transition_duration(&dur_tokens).unwrap_or_default()
-        };
-        let del_tokens = tokens_of(style, "transition-delay");
-        let delays = if del_tokens.is_empty() {
-            Vec::new()
-        } else {
-            parse_transition_delay(&del_tokens).unwrap_or_default()
-        };
-        let mut current_props = std::collections::HashMap::new();
-        for (name, val) in &style.properties {
-            if !is_non_transitionable_longhand(name) {
-                current_props.insert(name.clone(), val.serialize());
-            }
-        }
+        let current_props = comparable.values(style);
         let any_running = document.with_transitions_mut(node, |state| {
             if after_display == "none" {
                 let mut cancelled_keys: Vec<String> =
@@ -611,10 +670,13 @@ pub(crate) fn apply_property_transitions(document: &Document, map: &mut StyleMap
                             });
                     }
                 }
-                state.natural_properties.clear();
+                state.natural_properties = SerializedValues::default();
                 return false;
             }
-            if !state.natural_properties.is_empty() {
+            let changed = !Arc::ptr_eq(&state.natural_properties, &current_props)
+                && state.natural_properties != current_props;
+            if changed && !state.natural_properties.is_empty() {
+                let config = PropertyTransitionConfig::of(style);
                 let mut all_keys: Vec<String> = current_props.keys().cloned().collect();
                 for old_k in state.natural_properties.keys() {
                     if !current_props.contains_key(old_k) {
@@ -650,9 +712,12 @@ pub(crate) fn apply_property_transitions(document: &Document, map: &mut StyleMap
                                 );
                             }
                         }
-                        if let Some((duration_ms, delay_ms)) =
-                            generic_transition_timing(&properties, &durations, &delays, &key)
-                        {
+                        if let Some((duration_ms, delay_ms)) = generic_transition_timing(
+                            &config.properties,
+                            &config.durations,
+                            &config.delays,
+                            &key,
+                        ) {
                             let init_elapsed_s = ((-delay_ms).clamp(0.0, duration_ms)) / 1000.0;
                             state
                                 .pending_transition_lifecycle
@@ -708,6 +773,7 @@ pub(crate) fn apply_property_transitions(document: &Document, map: &mut StyleMap
             map.transitions_active = true;
         }
     }
+    comparable.finish_pass();
 }
 
 /// Spec: CSS Animations 1 §4.2. Reconcile the animation list and queue

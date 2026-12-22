@@ -21,7 +21,7 @@
 //! subtree) is read from the DOM once and answers `s` times. It changes no observable
 //! projection behaviour, only when the DOM is read.
 
-use std::cell::RefCell;
+use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
 
 use ae_base::NodeSlot;
@@ -146,6 +146,47 @@ impl DomElement<'_> {
         false
     }
 
+    fn read_state(&self) -> ElementState {
+        // Spec: WHATWG HTML §4.5.1.1 — `:any-link` matches `a`, `area`, and `link` with an
+        // `href` attribute. Placeholder state is captured once per build from the live control.
+        // Offline exception: an empty `href` points at the document itself, which the
+        // renderer just loaded, so the link is trivially visited — matching the WPT
+        // reftest harness, where the loaded page is always in history.
+        let visited = !self.cache.suppress_visited
+            && self.facts.link
+            && self.attr("href").is_some_and(|href| href.is_empty());
+        let focus = self.document.focused_element() == Some(self.slot);
+        let hover = self.cache.is_hovered(self.document, self.slot);
+        // Spec: WHATWG HTML §4.10.5.1.3 (`checkedness`) and §4.10.10 (`selectedness`).
+        let checked = self.facts.is_html
+            && match &*self.facts.tag {
+                "input" => self.document.checkedness(self.slot).unwrap_or(false),
+                "option" => self.attribute("selected").is_some(),
+                _ => false,
+            };
+        let disableable = self.facts.is_html && DISABLEABLE.contains(&&*self.facts.tag);
+        let disabled = disableable && self.actually_disabled();
+        let open = self.facts.is_html
+            && OPENABLE.contains(&&*self.facts.tag)
+            && self.attribute("open").is_some();
+        ElementState {
+            link: self.facts.link,
+            placeholder_shown: self.facts.placeholder_shown,
+            visited,
+            focus,
+            // Spec: Selectors 4 §8.2. The document records the modality of the
+            // focus that produced this state; a script or pointer focus is not
+            // focus-visible, a keyboard focus is.
+            focus_visible: focus && self.document.focus_visible(),
+            hover,
+            checked,
+            disabled,
+            enabled: disableable && !disabled,
+            open,
+            ..ElementState::default()
+        }
+    }
+
     /// Whether `descendant` is in this fieldset's first `legend` subtree.
     fn legend_exempts(&self, descendant: NodeSlot) -> bool {
         let mut child = self.first_child_element();
@@ -163,11 +204,62 @@ impl Element for DomElement<'_> {
     fn tag_name(&self) -> String {
         // `ae-dom` stores HTML local names ASCII-lowercase and foreign names verbatim
         // (WHATWG DOM createElement), which is exactly Selectors 4's matching basis.
-        self.facts.tag.to_string()
+        str::to_owned(&self.facts.tag)
     }
 
     fn namespace(&self) -> String {
-        self.facts.namespace.to_string()
+        str::to_owned(&self.facts.namespace)
+    }
+
+    // The matcher compares names many times per element, so these answer from the
+    // facts without copying them.
+
+    fn has_namespace(&self, uri: &str) -> bool {
+        *self.facts.namespace == *uri
+    }
+
+    fn has_type(&self, name: &str) -> bool {
+        if self.facts.is_html {
+            self.facts.tag.eq_ignore_ascii_case(name)
+        } else {
+            *self.facts.tag == *name
+        }
+    }
+
+    fn has_id(&self, id: &str, fold_case: bool) -> bool {
+        self.facts.id.as_deref().is_some_and(|own| {
+            if fold_case {
+                own.eq_ignore_ascii_case(id)
+            } else {
+                own == id
+            }
+        })
+    }
+
+    fn ancestor_bloom_bits(&self) -> u128 {
+        // A handle local to one tree stops at its shadow root. The memo is shared,
+        // so it always describes the whole chain, which only costs that handle a
+        // few extra candidates.
+        let mut next = Self {
+            tree_local: false,
+            ..self.clone()
+        }
+        .parent_element();
+        let mut bits = 0;
+        let mut pending = Vec::new();
+        while let Some(ancestor) = next {
+            if let Some(known) = ancestor.facts.subtree_bloom.get() {
+                bits = known;
+                break;
+            }
+            next = ancestor.parent_element();
+            pending.push(ancestor);
+        }
+        for ancestor in pending.iter().rev() {
+            bits |= ancestor.bloom_bits();
+            ancestor.facts.subtree_bloom.set(Some(bits));
+        }
+        bits
     }
 
     fn id(&self) -> Option<String> {
@@ -260,44 +352,7 @@ impl Element for DomElement<'_> {
     }
 
     fn state(&self) -> ElementState {
-        // Spec: WHATWG HTML §4.5.1.1 — `:any-link` matches `a`, `area`, and `link` with an
-        // `href` attribute. Placeholder state is captured once per build from the live control.
-        // Offline exception: an empty `href` points at the document itself, which the
-        // renderer just loaded, so the link is trivially visited — matching the WPT
-        // reftest harness, where the loaded page is always in history.
-        let visited = !self.cache.suppress_visited
-            && self.facts.link
-            && self.attr("href").is_some_and(|href| href.is_empty());
-        let focus = self.document.focused_element() == Some(self.slot);
-        let hover = self.cache.is_hovered(self.document, self.slot);
-        // Spec: WHATWG HTML §4.10.5.1.3 (`checkedness`) and §4.10.10 (`selectedness`).
-        let checked = self.facts.is_html
-            && match &*self.facts.tag {
-                "input" => self.document.checkedness(self.slot).unwrap_or(false),
-                "option" => self.attribute("selected").is_some(),
-                _ => false,
-            };
-        let disableable = self.facts.is_html && DISABLEABLE.contains(&&*self.facts.tag);
-        let disabled = disableable && self.actually_disabled();
-        let open = self.facts.is_html
-            && OPENABLE.contains(&&*self.facts.tag)
-            && self.attribute("open").is_some();
-        ElementState {
-            link: self.facts.link,
-            placeholder_shown: self.facts.placeholder_shown,
-            visited,
-            focus,
-            // Spec: Selectors 4 §8.2. The document records the modality of the
-            // focus that produced this state; a script or pointer focus is not
-            // focus-visible, a keyboard focus is.
-            focus_visible: focus && self.document.focus_visible(),
-            hover,
-            checked,
-            disabled,
-            enabled: disableable && !disabled,
-            open,
-            ..ElementState::default()
-        }
+        *self.facts.state.get_or_init(|| self.read_state())
     }
 
     fn lang(&self) -> Option<String> {
@@ -486,6 +541,10 @@ struct NodeFacts {
     /// ask for them.
     parent: Option<NodeSlot>,
     attributes: Box<[AttributeFact]>,
+    /// State pseudo-class flags, collected when a selector first asks.
+    state: OnceCell<ElementState>,
+    /// Ancestor-filter bits of this element and every ancestor, once known.
+    subtree_bloom: Cell<Option<u128>>,
 }
 
 impl NodeFacts {
@@ -514,6 +573,8 @@ impl NodeFacts {
             placeholder_shown: false,
             parent,
             attributes: attribute_snapshot(document, slot),
+            state: OnceCell::new(),
+            subtree_bloom: Cell::new(None),
         };
         facts.id = facts.attribute("id").map(Box::from);
         facts.class = facts.attribute("class").map(Box::from);

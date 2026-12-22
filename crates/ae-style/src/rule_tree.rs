@@ -4,7 +4,7 @@
 //! rule sequences so two elements with the same winning rules share one path node, which in
 //! turn keys the style-sharing cache.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
@@ -51,6 +51,8 @@ impl RuleNode {
 #[derive(Debug)]
 pub struct RuleTree {
     root: Rc<RuleNode>,
+    /// Nodes below the root.
+    nodes: Cell<usize>,
 }
 
 impl Default for RuleTree {
@@ -70,7 +72,20 @@ impl RuleTree {
                 depth: 0,
                 children: RefCell::new(HashMap::new()),
             }),
+            nodes: Cell::new(0),
         }
+    }
+
+    /// Number of distinct non-empty rule paths and their prefixes.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.nodes.get()
+    }
+
+    /// Whether no rule path was inserted yet.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     /// Root (empty) path.
@@ -93,6 +108,7 @@ impl RuleTree {
             children: RefCell::new(HashMap::new()),
         });
         path.children.borrow_mut().insert(step, Rc::clone(&node));
+        self.nodes.set(self.nodes.get().saturating_add(1));
         node
     }
 

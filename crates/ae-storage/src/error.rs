@@ -161,6 +161,7 @@ impl From<KvError> for StorageError {
             KvError::Corrupt => Self::Corrupt,
             KvError::NotFound => Self::NotFound,
             KvError::AlreadyExists => Self::AlreadyExists,
+            KvError::Locked => Self::Busy,
             KvError::Io(message) => Self::Io(message),
         }
     }

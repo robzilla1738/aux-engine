@@ -205,6 +205,62 @@ fn run_wal_crash_sweep(iterations: usize) -> Result<(), KvError> {
 }
 
 #[test]
+fn meta_and_blob_crash_points_recover_or_report_corrupt() -> Result<(), KvError> {
+    let dir = TempDir::new("meta-blob");
+    let mut store = DurableStore::create(&dir.path)?;
+    let big = vec![0x42u8; 8_192];
+    let mut tx = store.transaction();
+    tx.insert(b"k1", b"v1")?;
+    tx.insert(b"blob", &big)?;
+    store.commit(tx)?;
+    store.compact()?;
+    let mut tx = store.transaction();
+    tx.insert(b"k2", b"v2")?;
+    store.commit(tx)?;
+    store.compact()?;
+    drop(store);
+
+    // Leave a torn `.tmp` blob file behind; open must ignore and remove it.
+    let tmp_dir = dir.path.join("blobs").join("01");
+    fs::create_dir_all(&tmp_dir).map_err(|e| KvError::Io(e.to_string()))?;
+    let tmp_blob = tmp_dir.join("0000000000000099.blob.tmp");
+    fs::write(&tmp_blob, b"partial-blob-write").map_err(|e| KvError::Io(e.to_string()))?;
+
+    let reopened = DurableStore::open(&dir.path)?;
+    assert!(
+        !tmp_blob.exists(),
+        "torn .tmp blob should be removed on open"
+    );
+    assert_eq!(reopened.snapshot().get(b"blob"), Some(big.clone()));
+    assert_eq!(
+        reopened.snapshot().get(b"k2").as_deref(),
+        Some(b"v2".as_slice())
+    );
+    drop(reopened);
+
+    // Torn single meta slot recovers cleanly to the surviving valid meta slot.
+    let data_path = dir.path.join("data.db");
+    let orig = fs::read(&data_path).map_err(|e| KvError::Io(e.to_string()))?;
+    let mut slot0_bad = orig.clone();
+    slot0_bad[10] ^= 0xff;
+    fs::write(&data_path, &slot0_bad).map_err(|e| KvError::Io(e.to_string()))?;
+    let recovered = DurableStore::open(&dir.path)?;
+    assert_eq!(
+        recovered.snapshot().get(b"k1").as_deref(),
+        Some(b"v1".as_slice())
+    );
+    drop(recovered);
+
+    // Corrupting BOTH meta slots fails closed with Corrupt (never silent empty).
+    let mut both_bad = orig;
+    both_bad[10] ^= 0xff;
+    both_bad[16_384 + 10] ^= 0xff;
+    fs::write(&data_path, &both_bad).map_err(|e| KvError::Io(e.to_string()))?;
+    assert_eq!(DurableStore::open(&dir.path).err(), Some(KvError::Corrupt));
+    Ok(())
+}
+
+#[test]
 fn wal_crash_recovery_smoke_200_points() -> Result<(), KvError> {
     run_wal_crash_sweep(200)
 }

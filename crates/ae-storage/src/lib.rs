@@ -22,9 +22,10 @@
 //! mediation allows it. Device reads stay hidden until the embedder grants them.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use ae_base::StoragePartitionId;
-use ae_storage_kv::{Snapshot, Store, Transaction};
+use ae_storage_kv::{DurableOptions, DurableStore, Snapshot, Store, Transaction};
 
 pub mod crypto;
 pub mod devices;
@@ -35,7 +36,6 @@ pub mod webauthn;
 mod cache;
 mod clone;
 mod codec;
-mod durable;
 mod error;
 mod idb;
 mod idb_cursor;
@@ -49,7 +49,6 @@ pub use clone::{
     ArrayEntry, CloneError, Graph, NodeId, TypedArrayKind, UncloneableKind, ValueNode, deserialize,
     serialize, structured_clone,
 };
-pub use durable::DurablePartition;
 pub use error::StorageError;
 pub use idb::{IndexSpec, IndexedRecord};
 pub use idb_cursor::{CursorDirection, IndexCursor, IndexEntry, RecordEntry, StoreCursor};
@@ -271,23 +270,138 @@ impl Partition {
 impl StorageSnapshot {
     /// Encoded bytes visible to this snapshot.
     #[must_use]
-    pub const fn bytes(&self) -> u64 {
+    pub fn bytes(&self) -> u64 {
         self.inner.bytes()
     }
 
     pub(crate) fn read(&self) -> &Snapshot {
         &self.inner
     }
+}
 
-    pub(crate) fn pairs(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
-        self.inner.scan(&ae_storage_kv::KeyRange::all()).collect()
+/// Partition backed directly by [`ae_storage_kv::DurableStore`].
+///
+/// Partition identity and quota live inside the store's double-buffered meta
+/// header so there is only one on-disk durability format across `ae-storage`
+/// and `ae-storage-kv`.
+#[derive(Debug)]
+pub struct DurablePartition {
+    store: DurableStore,
+    id: StoragePartitionId,
+    quota: u64,
+}
+
+impl DurablePartition {
+    /// Creates an empty durable partition.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::AlreadyExists`], [`StorageError::Busy`], or [`StorageError::Io`].
+    pub fn create(
+        directory: &Path,
+        id: StoragePartitionId,
+        quota: u64,
+    ) -> Result<Self, StorageError> {
+        let mut user_meta = Vec::with_capacity(16);
+        user_meta.extend_from_slice(&id.raw().to_le_bytes());
+        user_meta.extend_from_slice(&quota.to_le_bytes());
+        let options = DurableOptions {
+            user_meta,
+            ..DurableOptions::default()
+        };
+        let store = DurableStore::create_with_options(directory, options)?;
+        Ok(Self { store, id, quota })
+    }
+
+    /// Opens an existing durable partition and recovers the last valid
+    /// committed prefix.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::NotFound`], [`StorageError::Busy`],
+    /// [`StorageError::Corrupt`], or [`StorageError::Io`].
+    pub fn open(directory: &Path) -> Result<Self, StorageError> {
+        let store = DurableStore::open(directory)?;
+        let meta = store.user_meta();
+        if meta.len() != 16 {
+            return Err(StorageError::Corrupt);
+        }
+        let id = u64::from_le_bytes(
+            meta.get(0..8)
+                .ok_or(StorageError::Corrupt)?
+                .try_into()
+                .map_err(|_| StorageError::Corrupt)?,
+        );
+        let quota = u64::from_le_bytes(
+            meta.get(8..16)
+                .ok_or(StorageError::Corrupt)?
+                .try_into()
+                .map_err(|_| StorageError::Corrupt)?,
+        );
+        Ok(Self {
+            store,
+            id: StoragePartitionId::new(id),
+            quota,
+        })
+    }
+
+    /// Partition identifier stored in the store header.
+    #[must_use]
+    pub const fn id(&self) -> StoragePartitionId {
+        self.id
+    }
+
+    /// Hard byte cap stored in the store header.
+    #[must_use]
+    pub const fn quota(&self) -> u64 {
+        self.quota
+    }
+
+    /// Committed revision.
+    #[must_use]
+    pub const fn revision(&self) -> u64 {
+        self.store.revision()
+    }
+
+    /// Encoded bytes in the committed revision.
+    #[must_use]
+    pub fn used(&self) -> u64 {
+        self.store.bytes()
+    }
+
+    /// Overlay of the committed revision.
+    #[must_use]
+    pub fn begin(&self, mode: TxMode) -> StorageTx {
+        StorageTx {
+            inner: self.store.transaction(),
+            quota: self.quota,
+            writable: matches!(mode, TxMode::ReadWrite),
+            handles: BTreeMap::new(),
+            next_handle: 1,
+        }
+    }
+
+    /// Publishes `transaction` through the single `ae-storage-kv` durable log.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::Conflict`], [`StorageError::TooLarge`], or [`StorageError::Io`].
+    pub fn commit(&mut self, transaction: StorageTx) -> Result<u64, StorageError> {
+        self.store
+            .commit(transaction.inner)
+            .map_err(StorageError::from)
+    }
+
+    /// Flushes any pending relaxed-durability writes to disk.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::Io`].
+    pub fn sync(&mut self) -> Result<(), StorageError> {
+        self.store.sync().map_err(StorageError::from)
     }
 }
 
 impl StorageTx {
     /// Encoded bytes, including uncommitted writes.
     #[must_use]
-    pub const fn used(&self) -> u64 {
+    pub fn used(&self) -> u64 {
         self.inner.bytes()
     }
 
@@ -332,5 +446,81 @@ impl StorageTx {
         }
         self.inner = fork;
         Ok(value)
+    }
+}
+
+#[cfg(test)]
+mod durable_partition_tests {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::*;
+
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let ticks = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let name = format!(
+                "ae-storage-part-{}-{}-{ticks}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            );
+            Self(std::env::temp_dir().join(name))
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn committed_records_survive_reopen_and_uncommitted_ones_do_not() -> Result<(), StorageError> {
+        let dir = TempDir::new();
+        let durable = DurablePartition::create(&dir.0, StoragePartitionId::new(7), 8_192)?;
+        let mut tx = durable.begin(TxMode::ReadWrite);
+        tx.create_database("books")?;
+        tx.create_store("books", "shelf", &[])?;
+        tx.put_record("books", "shelf", b"a", b"first", &[])?;
+        drop(tx);
+        drop(durable);
+
+        let reopened = DurablePartition::open(&dir.0)?;
+        assert_eq!(reopened.revision(), 0);
+        assert_eq!(reopened.id().raw(), 7);
+        drop(reopened);
+
+        let kept = dir.0.join("kept");
+        let mut durable = DurablePartition::create(&kept, StoragePartitionId::new(7), 8_192)?;
+        let mut tx = durable.begin(TxMode::ReadWrite);
+        tx.create_database("books")?;
+        tx.create_store("books", "shelf", &[])?;
+        tx.put_record("books", "shelf", b"a", b"first", &[])?;
+        durable.commit(tx)?;
+        let mut tx = durable.begin(TxMode::ReadWrite);
+        tx.put_record("books", "shelf", b"a", b"second", &[])?;
+        tx.put_record("books", "shelf", b"b", b"", &[])?;
+        let revision = durable.commit(tx)?;
+        durable.sync()?;
+        drop(durable);
+
+        let opened = DurablePartition::open(&kept)?;
+        assert_eq!(opened.revision(), revision);
+        assert_eq!(opened.quota(), 8_192);
+        let ro = opened.begin(TxMode::ReadOnly);
+        assert_eq!(
+            ro.get_record("books", "shelf", b"a")?,
+            Some(b"second".to_vec())
+        );
+        assert_eq!(ro.get_record("books", "shelf", b"b")?, Some(Vec::new()));
+        Ok(())
     }
 }

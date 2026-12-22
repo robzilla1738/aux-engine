@@ -241,6 +241,41 @@ impl SharedRenderer {
         self.handle.send(msg)
     }
 
+    /// Delivers a host-brokered `AEFB` font bundle over read-only sealed SHM (`R03`).
+    pub(crate) fn attach_font_bundle(&mut self, bundle: &[u8]) -> Result<(), KernelError> {
+        self.handle.attach_font_bundle(bundle)
+    }
+
+    /// Sends `LoadDocument` inline or over read-only sealed SHM (`R03`),
+    /// recording the request and task routes like [`Self::send`] does.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn send_load_document(
+        &mut self,
+        view: ViewId,
+        nav: NavId,
+        task: TaskId,
+        request: u64,
+        url: &str,
+        html: &str,
+        scroll_x: i32,
+        scroll_y: i32,
+        first_frame: u64,
+    ) -> Result<(), KernelError> {
+        self.request_views.insert(request, view);
+        self.task_views.insert(task, view);
+        self.handle.send_load_document(
+            view,
+            nav,
+            task,
+            request,
+            url,
+            html,
+            scroll_x,
+            scroll_y,
+            first_frame,
+        )
+    }
+
     fn record_route(&mut self, msg: &KernelToRenderer) {
         match msg {
             KernelToRenderer::LoadDocument {

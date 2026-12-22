@@ -260,8 +260,13 @@ pub(crate) fn rasterize_document_image_with_glyph_cache(
         Err(err) => return Err(RenderError::Layout(err)),
     };
     image_store.paint.svg = svg.fills;
-    image_store.paint.frames =
-        rasterize_nested_frames(&laid.fragment_tree.root, &cascade.styles, base, frames)?;
+    image_store.paint.frames = rasterize_nested_frames(
+        &laid.fragment_tree.root,
+        &cascade.styles,
+        base,
+        frames,
+        caches.brokered_fonts.as_ref(),
+    )?;
     let resource_sig = compute_resource_signature(
         &cascade,
         &fonts,
@@ -294,6 +299,14 @@ pub(crate) fn rasterize_document_image_with_glyph_cache(
     builder.set_selected_fragments(
         selected_text_slots(&laid.fragment_tree.root, document).map_err(RenderError::Html)?,
     );
+    if !document.element_scroll_offsets().is_empty() {
+        let offsets = document
+            .element_scroll_offsets()
+            .iter()
+            .map(|(&slot, &(x, y))| (slot, ae_raster::Point { x, y }))
+            .collect();
+        builder.set_element_scroll_offsets(offsets);
+    }
     builder.set_tree_order(document_tree_order(document, &styles).map_err(RenderError::Html)?);
     let display_list = builder.build();
     let mut local_text;
@@ -542,6 +555,7 @@ impl DocumentCharset {
 fn font_set_key(
     system_fonts: bool,
     needs_cjk: bool,
+    has_brokered: bool,
     sheets: &[Arc<Stylesheet>],
     charset: &DocumentCharset,
 ) -> FontSetKey {
@@ -558,20 +572,22 @@ fn font_set_key(
             }
         }
     }
-    (system_fonts, needs_cjk, faces)
+    (system_fonts || has_brokered, needs_cjk, faces)
 }
 
 pub(crate) fn assemble_fonts(
     system_fonts: bool,
+    brokered_fonts: Option<&Arc<FontSet>>,
     sheets: &[Arc<Stylesheet>],
     charset: &DocumentCharset,
     loader: Option<&dyn PageLoader>,
     cache: Option<&mut Option<CachedFontSet>>,
 ) -> Result<(Arc<FontSet>, usize, usize), RenderError> {
-    let needs_cjk = system_fonts && charset.needs_cjk_fallback();
+    let has_brokered = brokered_fonts.is_some();
+    let needs_cjk = system_fonts && !has_brokered && charset.needs_cjk_fallback();
     let key = cache
         .as_ref()
-        .map(|_| font_set_key(system_fonts, needs_cjk, sheets, charset));
+        .map(|_| font_set_key(system_fonts, needs_cjk, has_brokered, sheets, charset));
     if let (Some(cache), Some(key)) = (cache.as_deref(), key.as_ref())
         && let Some((cached_key, fonts, installed, skipped)) = cache
         && cached_key == key
@@ -579,7 +595,15 @@ pub(crate) fn assemble_fonts(
         return Ok((Arc::clone(fonts), *installed, *skipped));
     }
     let builtin = FontSet::builtin().map_err(RenderError::Font)?;
-    let mut fonts = if system_fonts && !system_faces().is_empty() {
+    let mut fonts = if let Some(brokered) = brokered_fonts {
+        let mut set = (**brokered).clone();
+        for idx in 0..builtin.len() {
+            if let Some(face) = builtin.get(idx) {
+                set.push(face.clone());
+            }
+        }
+        set
+    } else if system_fonts && !system_faces().is_empty() {
         let mut set = FontSet::new(system_faces().to_vec());
         if needs_cjk {
             for face in cjk_system_faces() {

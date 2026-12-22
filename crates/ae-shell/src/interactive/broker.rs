@@ -15,9 +15,9 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-/// Largest resource the broker inlines, keeping one document comfortably under
-/// the IPC message cap.
-const MAX_RESOURCE_BYTES: usize = 192 * 1024;
+/// Largest single resource the broker inlines (4 MiB). Larger brokered
+/// documents cross to the child via read-only shared memory (`LoadDocumentShm`).
+const MAX_RESOURCE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Bound on the module graph walk.
 const MAX_MODULES: usize = 32;

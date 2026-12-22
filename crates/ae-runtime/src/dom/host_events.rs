@@ -418,6 +418,36 @@ impl RuntimeDomHost {
             hit_test::offsets_in(&cached.0, &cached.1, doc, slot)
         })
     }
+    /// Records a CSSOM View §7 element scroll offset `(scrollLeft, scrollTop)`
+    /// on the backing document so paint shifts the scroll container's contents.
+    pub(super) fn dh_set_element_scroll_offset(
+        &mut self,
+        element: u64,
+        x: f64,
+        y: f64,
+    ) -> Result<(), DomHostError> {
+        let (index, slot) = unpack(element);
+        if index != 0 {
+            return Ok(());
+        }
+        let doc = self.document_at(index)?;
+        let mut borrowed = doc
+            .try_borrow_mut()
+            .map_err(|_| DomHostError::Host("document is busy".to_owned()))?;
+        #[allow(clippy::cast_possible_truncation)]
+        let (sx, sy) = (x as f32, y as f32);
+        let prev = borrowed.element_scroll_offset(slot);
+        borrowed.set_element_scroll_offset(slot, sx, sy);
+        let next = borrowed.element_scroll_offset(slot);
+        drop(borrowed);
+        if next != prev {
+            if let Ok(mut shared) = self.shared.try_borrow_mut() {
+                shared.bump_paint_epoch();
+            }
+            self.style.mark_dirty();
+        }
+        Ok(())
+    }
     pub(super) fn dh_client_rects(
         &mut self,
         element: u64,

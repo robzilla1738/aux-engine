@@ -265,6 +265,61 @@ impl ProcHandle {
         }
     }
 
+    /// Delivers a host-brokered `AEFB` font bundle over read-only sealed SHM (`R03`).
+    fn attach_font_bundle(&mut self, bundle: &[u8]) -> Result<(), KernelError> {
+        match self {
+            Self::Owned(handle) => handle.attach_font_bundle(bundle),
+            Self::Shared(shared) => shared
+                .lock()
+                .map_err(|_| KernelError::ProtocolViolation("shared renderer lock poisoned"))?
+                .attach_font_bundle(bundle),
+        }
+    }
+
+    /// Sends `LoadDocument` inline or over read-only sealed SHM when the
+    /// markup exceeds the inline message bound (`R03`).
+    #[allow(clippy::too_many_arguments)]
+    fn send_load_document(
+        &mut self,
+        view: ViewId,
+        nav: NavId,
+        task: TaskId,
+        request: u64,
+        url: &str,
+        html: &str,
+        scroll_x: i32,
+        scroll_y: i32,
+        first_frame: u64,
+    ) -> Result<(), KernelError> {
+        match self {
+            Self::Owned(handle) => handle.send_load_document(
+                view,
+                nav,
+                task,
+                request,
+                url,
+                html,
+                scroll_x,
+                scroll_y,
+                first_frame,
+            ),
+            Self::Shared(shared) => shared
+                .lock()
+                .map_err(|_| KernelError::ProtocolViolation("shared renderer lock poisoned"))?
+                .send_load_document(
+                    view,
+                    nav,
+                    task,
+                    request,
+                    url,
+                    html,
+                    scroll_x,
+                    scroll_y,
+                    first_frame,
+                ),
+        }
+    }
+
     fn try_take_for_view(
         &mut self,
         view: ViewId,
@@ -1172,6 +1227,18 @@ impl IsolatedSession {
         self.submit_load_at(frame, url, html, view, nav, first_frame, trace, now)
     }
 
+    /// Sends a host-brokered `AEFB` font bundle over read-only sealed SHM to `process`.
+    ///
+    /// # Errors
+    /// Returns [`KernelError`] if `process` is unknown or SHM transfer fails.
+    pub fn attach_font_bundle(
+        &mut self,
+        process: ProcessId,
+        bundle: &[u8],
+    ) -> Result<(), KernelError> {
+        self.processes.handle(process)?.attach_font_bundle(bundle)
+    }
+
     /// Submits a load for an explicit `(view, nav)`.
     ///
     /// # Errors
@@ -1199,17 +1266,7 @@ impl IsolatedSession {
             height: extent.height,
             scale_milli: extent.scale_milli,
         })?;
-        handle.send(&KernelToRenderer::LoadDocument {
-            view,
-            nav,
-            task,
-            request: id.raw(),
-            url: url.to_owned(),
-            html: html.to_owned(),
-            scroll_x: 0,
-            scroll_y: 0,
-            first_frame,
-        })?;
+        handle.send_load_document(view, nav, task, id.raw(), url, html, 0, 0, first_frame)?;
         trace.event(
             "nav_started",
             Some(view.raw()),

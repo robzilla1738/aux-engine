@@ -377,6 +377,7 @@ dependencies = [
  "ae-render-tree",
  "ae-runtime",
  "ae-sandbox",
+ "ae-text",
  "ae-url",
 ]
 
@@ -506,6 +507,7 @@ dependencies = [
  "ae-runtime",
  "ae-shell-headless",
  "ae-specgen",
+ "ae-text",
  "ae-url",
  "ae-wasm",
  "ae-webidl",

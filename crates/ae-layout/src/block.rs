@@ -226,6 +226,7 @@ fn layout_block_contents(
     exclusions: &mut ExclusionSpace,
     run: Option<&[InlineItem<'_>]>,
 ) -> Result<LaidBox, LayoutError> {
+    LayoutError::check_stack()?;
     // Spec: CSS Writing Modes 4 §3.1 and §5. A vertical formatting context is
     // formatted in logical coordinates (inline axis down, block axis across)
     // and transposed back once at the boundary, so block flow and line fitting

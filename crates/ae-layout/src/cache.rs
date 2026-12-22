@@ -316,23 +316,48 @@ impl LayoutCache {
 }
 
 fn index_tree(
-    element: &ElementNode<'_>,
+    root: &ElementNode<'_>,
     map: &mut FxHashMap<usize, BoxId>,
     styles: &mut FxHashSet<usize>,
     reuse: &LayoutReuse,
 ) -> BoxId {
-    styles.insert(std::ptr::from_ref(element.style).addr());
-    let children: Vec<BoxId> = element
-        .children
-        .iter()
-        .filter_map(|child| match child {
-            Node::Element(nested) => Some(index_tree(nested, map, styles, reuse)),
-            Node::Text(_) => None,
-        })
-        .collect();
-    let id = reuse.intern_box(element, &children);
-    map.insert(std::ptr::from_ref(element).addr(), id);
-    id
+    enum Task<'a> {
+        Enter(&'a ElementNode<'a>),
+        Exit {
+            element: &'a ElementNode<'a>,
+            child_start: usize,
+        },
+    }
+
+    let mut stack = vec![Task::Enter(root)];
+    let mut results: Vec<BoxId> = Vec::new();
+    while let Some(task) = stack.pop() {
+        match task {
+            Task::Enter(element) => {
+                styles.insert(std::ptr::from_ref(element.style).addr());
+                let child_start = results.len();
+                stack.push(Task::Exit {
+                    element,
+                    child_start,
+                });
+                for child in element.children.iter().rev() {
+                    if let Node::Element(nested) = child {
+                        stack.push(Task::Enter(nested));
+                    }
+                }
+            }
+            Task::Exit {
+                element,
+                child_start,
+            } => {
+                let children = results.split_off(child_start);
+                let id = reuse.intern_box(element, &children);
+                map.insert(std::ptr::from_ref(element).addr(), id);
+                results.push(id);
+            }
+        }
+    }
+    results.pop().unwrap_or_else(|| reuse.intern_box(root, &[]))
 }
 
 #[cfg(test)]

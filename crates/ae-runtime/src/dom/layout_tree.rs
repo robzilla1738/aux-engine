@@ -185,6 +185,21 @@ struct OwnedElement {
     children: Vec<OwnedNode>,
 }
 
+impl Drop for OwnedElement {
+    fn drop(&mut self) {
+        // Iterative drop so deeply nested layout trees never overflow the call stack.
+        let mut stack = std::mem::take(&mut self.children);
+        while let Some(node) = stack.pop() {
+            match node {
+                OwnedNode::Element(mut element) | OwnedNode::Anonymous(mut element) => {
+                    stack.append(&mut element.children);
+                }
+                OwnedNode::Text(_) => {}
+            }
+        }
+    }
+}
+
 /// One rendered text run. Adjacent DOM text nodes are already merged.
 #[derive(Debug)]
 struct OwnedText {
@@ -207,40 +222,23 @@ enum OwnedNode {
     Text(OwnedText),
 }
 
-impl OwnedNode {
-    /// Borrowed view for [`ae_layout::Node`]. Infallible: every arena node is initialized.
-    fn view(&self) -> Node<'_> {
-        match self {
-            Self::Element(element) => Node::Element(element.view()),
-            Self::Anonymous(element) => Node::Element(ElementNode {
-                node: None,
-                ..element.view()
-            }),
-            Self::Text(text) => match &text.inline {
-                None => Node::Text(&text.data),
-                Some((parent, style)) => Node::Element(ElementNode {
-                    name: "",
-                    style,
-                    node: Some(*parent),
-                    first_line: None,
-                    marker: None,
-                    children: vec![Node::Text(&text.data)],
-                }),
-            },
-        }
-    }
-}
-
 impl OwnedElement {
     /// Index the final projection so suppressed whitespace has no slot and
     /// anonymous wrappers appear in the same order as in the borrowed view.
     fn record_slots(&self, slots: &mut Vec<NodeSlot>) -> usize {
-        slots.push(self.node);
         let mut texts = 0;
-        for child in &self.children {
-            match child {
+        let mut stack: Vec<&OwnedNode> = Vec::new();
+        slots.push(self.node);
+        for child in self.children.iter().rev() {
+            stack.push(child);
+        }
+        while let Some(node) = stack.pop() {
+            match node {
                 OwnedNode::Element(element) | OwnedNode::Anonymous(element) => {
-                    texts += element.record_slots(slots);
+                    slots.push(element.node);
+                    for child in element.children.iter().rev() {
+                        stack.push(child);
+                    }
                 }
                 OwnedNode::Text(text) => {
                     if let Some((parent, _)) = &text.inline {
@@ -256,15 +254,18 @@ impl OwnedElement {
 
     /// Every shared style the borrowed view of this subtree refers to.
     fn collect_styles(&self, styles: &mut Vec<Arc<ComputedStyle>>) {
-        styles.push(Arc::clone(&self.style));
-        styles.extend(self.first_line.iter().chain(&self.marker).cloned());
-        for child in &self.children {
-            match child {
-                OwnedNode::Element(element) | OwnedNode::Anonymous(element) => {
-                    element.collect_styles(styles);
-                }
-                OwnedNode::Text(text) => {
-                    styles.extend(text.inline.iter().map(|(_, style)| Arc::clone(style)));
+        let mut stack = vec![self];
+        while let Some(element) = stack.pop() {
+            styles.push(Arc::clone(&element.style));
+            styles.extend(element.first_line.iter().chain(&element.marker).cloned());
+            for child in element.children.iter().rev() {
+                match child {
+                    OwnedNode::Element(nested) | OwnedNode::Anonymous(nested) => {
+                        stack.push(nested);
+                    }
+                    OwnedNode::Text(text) => {
+                        styles.extend(text.inline.iter().map(|(_, style)| Arc::clone(style)));
+                    }
                 }
             }
         }
@@ -272,13 +273,90 @@ impl OwnedElement {
 
     /// Borrowed view for [`ae_layout::ElementNode`].
     fn view(&self) -> ElementNode<'_> {
-        ElementNode {
-            name: &self.name,
-            style: &self.style,
-            node: Some(self.node),
-            first_line: self.first_line.as_deref(),
-            marker: self.marker.as_deref(),
-            children: self.children.iter().map(OwnedNode::view).collect(),
+        enum Task<'a> {
+            Node(&'a OwnedNode),
+            Finish {
+                element: &'a OwnedElement,
+                anonymous: bool,
+                child_count: usize,
+            },
+        }
+        // Iterative post-order construction avoids overflowing the call stack on deep trees.
+        let mut stack = Vec::with_capacity(self.children.len() + 1);
+        stack.push(Task::Finish {
+            element: self,
+            anonymous: false,
+            child_count: self.children.len(),
+        });
+        for child in &self.children {
+            stack.push(Task::Node(child));
+        }
+        let mut built: Vec<Node<'_>> = Vec::new();
+        while let Some(task) = stack.pop() {
+            match task {
+                Task::Node(OwnedNode::Element(element)) => {
+                    stack.push(Task::Finish {
+                        element,
+                        anonymous: false,
+                        child_count: element.children.len(),
+                    });
+                    for child in &element.children {
+                        stack.push(Task::Node(child));
+                    }
+                }
+                Task::Node(OwnedNode::Anonymous(element)) => {
+                    stack.push(Task::Finish {
+                        element,
+                        anonymous: true,
+                        child_count: element.children.len(),
+                    });
+                    for child in &element.children {
+                        stack.push(Task::Node(child));
+                    }
+                }
+                Task::Node(OwnedNode::Text(text)) => {
+                    let node = match &text.inline {
+                        None => Node::Text(&text.data),
+                        Some((parent, style)) => Node::Element(ElementNode {
+                            name: "",
+                            style,
+                            node: Some(*parent),
+                            first_line: None,
+                            marker: None,
+                            children: vec![Node::Text(&text.data)],
+                        }),
+                    };
+                    built.push(node);
+                }
+                Task::Finish {
+                    element,
+                    anonymous,
+                    child_count,
+                } => {
+                    let split = built.len().saturating_sub(child_count);
+                    let mut children = built.split_off(split);
+                    children.reverse();
+                    built.push(Node::Element(ElementNode {
+                        name: &element.name,
+                        style: &element.style,
+                        node: if anonymous { None } else { Some(element.node) },
+                        first_line: element.first_line.as_deref(),
+                        marker: element.marker.as_deref(),
+                        children,
+                    }));
+                }
+            }
+        }
+        match built.pop() {
+            Some(Node::Element(root)) => root,
+            _ => ElementNode {
+                name: &self.name,
+                style: &self.style,
+                node: Some(self.node),
+                first_line: self.first_line.as_deref(),
+                marker: self.marker.as_deref(),
+                children: Vec::new(),
+            },
         }
     }
 }
@@ -501,6 +579,16 @@ struct CounterScope {
     owner: NodeSlot,
 }
 
+fn check_stack() -> Result<(), LayoutTreeError> {
+    if ae_base::stack::exhausted() {
+        return Err(LayoutTreeError::Unsupported {
+            property: "layout".to_owned(),
+            value: "nesting depth exceeded stack budget".to_owned(),
+        });
+    }
+    Ok(())
+}
+
 impl Builder<'_> {
     /// Cascaded style for `slot`, or [`LayoutTreeError::MissingStyle`].
     fn style(&self, slot: NodeSlot) -> Result<Arc<ComputedStyle>, LayoutTreeError> {
@@ -516,6 +604,7 @@ impl Builder<'_> {
         slot: NodeSlot,
         style: Arc<ComputedStyle>,
     ) -> Result<OwnedElement, LayoutTreeError> {
+        check_stack()?;
         let name = self.document.element_local_name(slot)?.to_owned();
         let html = is_html_element(self.document, slot)?;
         self.apply_counter_actions(slot, &style)?;
@@ -983,6 +1072,7 @@ impl Builder<'_> {
         parent: NodeSlot,
         children: &mut Vec<OwnedNode>,
     ) -> Result<(), LayoutTreeError> {
+        check_stack()?;
         let mut cursor = self.document.first_child(parent)?;
         while let Some(child) = cursor {
             if self.document.node_type(child)? == 1 && is_html_element(self.document, child)? {
@@ -1530,18 +1620,21 @@ fn insert_inside_markers(root: &mut OwnedElement) {
     }
     fn count_items(element: &OwnedElement) -> i32 {
         let mut count = 0_i32;
-        for child in &element.children {
-            let (OwnedNode::Element(child) | OwnedNode::Anonymous(child)) = child else {
-                continue;
-            };
-            if keyword(&child.style, "display") == Some("none") {
-                continue;
-            }
-            if is_list_item(&child.style) {
-                count = count.saturating_add(1);
-            }
-            if !is_list(child) {
-                count = count.saturating_add(count_items(child));
+        let mut stack = vec![element];
+        while let Some(current) = stack.pop() {
+            for child in &current.children {
+                let (OwnedNode::Element(child) | OwnedNode::Anonymous(child)) = child else {
+                    continue;
+                };
+                if keyword(&child.style, "display") == Some("none") {
+                    continue;
+                }
+                if is_list_item(&child.style) {
+                    count = count.saturating_add(1);
+                }
+                if !is_list(child) {
+                    stack.push(child);
+                }
             }
         }
         count
@@ -1588,49 +1681,132 @@ fn insert_inside_markers(root: &mut OwnedElement) {
         next: i32,
         step: i32,
     }
-    fn visit(element: &mut OwnedElement, counter: &mut Counter) {
-        let display = keyword(&element.style, "display");
-        if display == Some("none") {
-            return;
+    enum Target<'a> {
+        Root(&'a mut OwnedElement),
+        Element(OwnedElement),
+        Anonymous(OwnedElement),
+    }
+    impl Target<'_> {
+        fn get(&self) -> &OwnedElement {
+            match self {
+                Self::Root(elem) => elem,
+                Self::Element(elem) | Self::Anonymous(elem) => elem,
+            }
+        }
+        fn get_mut(&mut self) -> &mut OwnedElement {
+            match self {
+                Self::Root(elem) => elem,
+                Self::Element(elem) | Self::Anonymous(elem) => elem,
+            }
+        }
+    }
+    struct VisitFrame<'a> {
+        target: Target<'a>,
+        remaining: std::vec::IntoIter<OwnedNode>,
+        processed: Vec<OwnedNode>,
+        item_ordinal: Option<i32>,
+        pushed_scope: bool,
+    }
+    fn enter_frame<'a>(
+        mut target: Target<'a>,
+        scopes: &mut Vec<Counter>,
+    ) -> Option<VisitFrame<'a>> {
+        let element = target.get();
+        if keyword(&element.style, "display") == Some("none") {
+            return None;
         }
         let item_ordinal = if is_list_item(&element.style) {
+            let scope = scopes.last_mut()?;
             let ordinal = if element.name == "li" {
-                element.style.list_ordinal.unwrap_or(counter.next)
+                element.style.list_ordinal.unwrap_or(scope.next)
             } else {
-                counter.next
+                scope.next
             };
-            counter.next = ordinal.saturating_add(counter.step);
+            scope.next = ordinal.saturating_add(scope.step);
             Some(ordinal)
         } else {
             None
         };
-        let mut local;
-        let scope = if is_list(element) {
+        let pushed_scope = if is_list(element) {
             let reversed = element.name == "ol" && element.style.reversed_list;
-            local = Counter {
+            scopes.push(Counter {
                 next: element
                     .style
                     .list_ordinal
                     .unwrap_or_else(|| if reversed { count_items(element) } else { 1 }),
                 step: if reversed { -1 } else { 1 },
-            };
-            &mut local
+            });
+            true
         } else {
-            counter
+            false
         };
-        for child in &mut element.children {
-            match child {
-                OwnedNode::Element(child) | OwnedNode::Anonymous(child) => visit(child, scope),
-                OwnedNode::Text(_) => {}
+        let remaining = std::mem::take(&mut target.get_mut().children).into_iter();
+        Some(VisitFrame {
+            target,
+            remaining,
+            processed: Vec::new(),
+            item_ordinal,
+            pushed_scope,
+        })
+    }
+    let mut scopes = vec![Counter { next: 1, step: 1 }];
+    let Some(first) = enter_frame(Target::Root(root), &mut scopes) else {
+        return;
+    };
+    let mut frames = vec![first];
+    while let Some(mut frame) = frames.pop() {
+        match frame.remaining.next() {
+            Some(OwnedNode::Element(child)) => {
+                if let Some(child_frame) = enter_frame(Target::Element(child), &mut scopes) {
+                    frames.push(frame);
+                    frames.push(child_frame);
+                } else {
+                    // Display:none element is skipped without pushing a frame.
+                    frames.push(frame);
+                }
+            }
+            Some(OwnedNode::Anonymous(child)) => {
+                if let Some(child_frame) = enter_frame(Target::Anonymous(child), &mut scopes) {
+                    frames.push(frame);
+                    frames.push(child_frame);
+                } else {
+                    frames.push(frame);
+                }
+            }
+            Some(text @ OwnedNode::Text(_)) => {
+                frame.processed.push(text);
+                frames.push(frame);
+            }
+            None => {
+                frame.target.get_mut().children = frame.processed;
+                if frame.pushed_scope {
+                    scopes.pop();
+                }
+                if let Some(ordinal) = frame.item_ordinal
+                    && let Some(marker) = make_marker(frame.target.get(), ordinal)
+                {
+                    frame
+                        .target
+                        .get_mut()
+                        .children
+                        .insert(0, OwnedNode::Element(marker));
+                }
+                match frame.target {
+                    Target::Root(_) => break,
+                    Target::Element(elem) => {
+                        if let Some(parent) = frames.last_mut() {
+                            parent.processed.push(OwnedNode::Element(elem));
+                        }
+                    }
+                    Target::Anonymous(elem) => {
+                        if let Some(parent) = frames.last_mut() {
+                            parent.processed.push(OwnedNode::Anonymous(elem));
+                        }
+                    }
+                }
             }
         }
-        if let Some(ordinal) = item_ordinal
-            && let Some(marker) = make_marker(element, ordinal)
-        {
-            element.children.insert(0, OwnedNode::Element(marker));
-        }
     }
-    visit(root, &mut Counter { next: 1, step: 1 });
 }
 
 /// Applies the legacy `display: run-in` box-tree transformation.
@@ -1705,27 +1881,27 @@ fn is_run_in_blocking_display(display: &str) -> bool {
 /// internal boxes are layout-internal rather than block-level flow boxes;
 /// their anonymous-table fixup happens independently.
 fn contains_run_in_blocking_box(element: &OwnedElement) -> bool {
-    fn visit_children(children: &[OwnedNode]) -> bool {
-        children.iter().any(|child| {
-            let (OwnedNode::Element(child) | OwnedNode::Anonymous(child)) = child else {
-                return false;
-            };
-            if is_out_of_flow(&child.style) {
-                return false;
+    let mut stack: Vec<&OwnedNode> = element.children.iter().rev().collect();
+    while let Some(child) = stack.pop() {
+        let (OwnedNode::Element(child) | OwnedNode::Anonymous(child)) = child else {
+            continue;
+        };
+        if is_out_of_flow(&child.style) {
+            continue;
+        }
+        let Some(display) = display_of_style(&child.style) else {
+            continue;
+        };
+        if is_run_in_display(&child.style) || is_run_in_blocking_display(display) {
+            return true;
+        }
+        if matches!(display, "inline" | "ruby") {
+            for nested in child.children.iter().rev() {
+                stack.push(nested);
             }
-            let Some(display) = display_of_style(&child.style) else {
-                return false;
-            };
-            if is_run_in_display(&child.style) || is_run_in_blocking_display(display) {
-                return true;
-            }
-            if matches!(display, "inline" | "ruby") {
-                return visit_children(&child.children);
-            }
-            false
-        })
+        }
     }
-    visit_children(&element.children)
+    false
 }
 
 fn set_display(style: &mut Arc<ComputedStyle>, display: &str) {
@@ -1738,16 +1914,19 @@ fn set_display(style: &mut Arc<ComputedStyle>, display: &str) {
 /// Converts a legacy flow run-in containing a block into its final block box.
 /// Children are inspected before they are rewritten, so a nested run-in still
 /// inhibits its ancestor even when the nested box itself later becomes inline.
-fn prevent_contained_run_ins(element: &mut OwnedElement) {
-    if display_of_style(&element.style) == Some("run-in")
-        && !is_out_of_flow(&element.style)
-        && contains_run_in_blocking_box(element)
-    {
-        set_display(&mut element.style, "block");
-    }
-    for child in &mut element.children {
-        if let OwnedNode::Element(child) | OwnedNode::Anonymous(child) = child {
-            prevent_contained_run_ins(child);
+fn prevent_contained_run_ins(root: &mut OwnedElement) {
+    let mut stack = vec![root];
+    while let Some(element) = stack.pop() {
+        if display_of_style(&element.style) == Some("run-in")
+            && !is_out_of_flow(&element.style)
+            && contains_run_in_blocking_box(element)
+        {
+            set_display(&mut element.style, "block");
+        }
+        for child in element.children.iter_mut().rev() {
+            if let OwnedNode::Element(child) | OwnedNode::Anonymous(child) = child {
+                stack.push(child);
+            }
         }
     }
 }
@@ -2030,20 +2209,26 @@ fn block_run_ins_before_run_ins(children: &mut [OwnedNode], parent_style: &Compu
     }
 }
 
-fn block_run_ins_before_run_ins_recursive(element: &mut OwnedElement) {
-    block_run_ins_before_run_ins(&mut element.children, &element.style);
-    for child in &mut element.children {
-        if let OwnedNode::Element(child) | OwnedNode::Anonymous(child) = child {
-            block_run_ins_before_run_ins_recursive(child);
+fn block_run_ins_before_run_ins_recursive(root: &mut OwnedElement) {
+    let mut stack = vec![root];
+    while let Some(element) = stack.pop() {
+        block_run_ins_before_run_ins(&mut element.children, &element.style);
+        for child in element.children.iter_mut().rev() {
+            if let OwnedNode::Element(child) | OwnedNode::Anonymous(child) = child {
+                stack.push(child);
+            }
         }
     }
 }
 
-fn reparent_run_in_sequences(element: &mut OwnedElement) {
-    while move_one_run_in_sequence(&mut element.children, &element.style) {}
-    for child in &mut element.children {
-        if let OwnedNode::Element(child) | OwnedNode::Anonymous(child) = child {
-            reparent_run_in_sequences(child);
+fn reparent_run_in_sequences(root: &mut OwnedElement) {
+    let mut stack = vec![root];
+    while let Some(element) = stack.pop() {
+        while move_one_run_in_sequence(&mut element.children, &element.style) {}
+        for child in element.children.iter_mut().rev() {
+            if let OwnedNode::Element(child) | OwnedNode::Anonymous(child) = child {
+                stack.push(child);
+            }
         }
     }
 }
@@ -2053,47 +2238,49 @@ fn reparent_run_in_sequences(element: &mut OwnedElement) {
 /// legacy block behavior asserted by the WPT run-in suite. Floating and
 /// absolutely positioned boxes are blockified by CSS Display 3 §2.7 before
 /// run-in layout, so they use the block-side equivalent.
-fn finish_run_in_boxes(element: &mut OwnedElement) {
-    for child in &mut element.children {
-        if let OwnedNode::Element(child) | OwnedNode::Anonymous(child) = child {
-            finish_run_in_boxes(child);
-        }
-    }
-    let Some(display) = display_of_style(&element.style).map(str::to_owned) else {
-        return;
-    };
-    if !is_run_in_display(&element.style) {
-        return;
-    }
-    let ran_in = element.ran_in;
-    let replacement = if is_out_of_flow(&element.style) {
-        match display.as_str() {
-            "run-in" | "run-in list-item" | "run-in flow-root" | "run-in flow-root list-item" => {
-                Some("block")
+fn finish_run_in_boxes(root: &mut OwnedElement) {
+    let mut stack = vec![root];
+    while let Some(element) = stack.pop() {
+        if let Some(display) = display_of_style(&element.style).map(str::to_owned)
+            && is_run_in_display(&element.style)
+        {
+            let ran_in = element.ran_in;
+            let replacement = if is_out_of_flow(&element.style) {
+                match display.as_str() {
+                    "run-in"
+                    | "run-in list-item"
+                    | "run-in flow-root"
+                    | "run-in flow-root list-item" => Some("block"),
+                    "run-in table" => Some("table"),
+                    "run-in flex" => Some("flex"),
+                    "run-in grid" => Some("grid"),
+                    "run-in grid-lanes" => Some("grid-lanes"),
+                    "run-in ruby" => Some("block ruby"),
+                    "run-in math" => Some("block math"),
+                    _ => None,
+                }
+            } else {
+                match display.as_str() {
+                    "run-in" | "run-in list-item" => Some(if ran_in { "inline" } else { "block" }),
+                    "run-in flow-root" | "run-in flow-root list-item" => Some("inline-block"),
+                    "run-in table" => Some("inline-table"),
+                    "run-in flex" => Some("inline-flex"),
+                    "run-in grid" => Some("inline-grid"),
+                    "run-in grid-lanes" => Some("inline grid-lanes"),
+                    "run-in ruby" => Some("ruby"),
+                    "run-in math" => Some("inline math"),
+                    _ => None,
+                }
+            };
+            if let Some(replacement) = replacement {
+                set_display(&mut element.style, replacement);
             }
-            "run-in table" => Some("table"),
-            "run-in flex" => Some("flex"),
-            "run-in grid" => Some("grid"),
-            "run-in grid-lanes" => Some("grid-lanes"),
-            "run-in ruby" => Some("block ruby"),
-            "run-in math" => Some("block math"),
-            _ => None,
         }
-    } else {
-        match display.as_str() {
-            "run-in" | "run-in list-item" => Some(if ran_in { "inline" } else { "block" }),
-            "run-in flow-root" | "run-in flow-root list-item" => Some("inline-block"),
-            "run-in table" => Some("inline-table"),
-            "run-in flex" => Some("inline-flex"),
-            "run-in grid" => Some("inline-grid"),
-            "run-in grid-lanes" => Some("inline grid-lanes"),
-            "run-in ruby" => Some("ruby"),
-            "run-in math" => Some("inline math"),
-            _ => None,
+        for child in element.children.iter_mut().rev() {
+            if let OwnedNode::Element(child) | OwnedNode::Anonymous(child) = child {
+                stack.push(child);
+            }
         }
-    };
-    if let Some(replacement) = replacement {
-        set_display(&mut element.style, replacement);
     }
 }
 
@@ -2209,69 +2396,223 @@ fn is_block_container_display(style: &ComputedStyle) -> bool {
 /// Spec: CSS Pseudo-Elements 4 §2.2 and §3.7 — `::first-letter` inherits from the
 /// innermost inline (including `display: contents`) ancestor containing the first letter,
 /// with only properties explicitly overridden on `::first-letter` taking precedence.
+fn first_letter_text_replacement(
+    text: &OwnedText,
+    originating: NodeSlot,
+    orig_style: &ComputedStyle,
+    first_letter_style: &ComputedStyle,
+) -> Option<Vec<OwnedNode>> {
+    let (lead, letter, tail) = split_first_letter(&text.data)?;
+    let mut fl_style = first_letter_style.clone();
+    if let Some((_, text_parent_style)) = &text.inline {
+        inherit_from_inline_ancestor(&mut fl_style, orig_style, text_parent_style);
+    }
+    let floated = matches!(
+        fl_style.get("float"),
+        Some(PropertyValue::Keyword(f)) if f == "left" || f == "right"
+    );
+    fl_style.properties.insert(
+        "display".to_owned(),
+        PropertyValue::Keyword(if floated { "block" } else { "inline" }.to_owned()),
+    );
+    fl_style.box_pseudo = Some(ae_style::computed::BoxPseudo::FirstLetter);
+    let node_slot = text.node;
+    let orig_inline = text.inline.clone();
+    let mut out = Vec::new();
+    if !lead.is_empty() {
+        out.push(OwnedNode::Text(OwnedText {
+            node: node_slot,
+            data: lead.to_owned(),
+            inline: orig_inline.clone(),
+        }));
+    }
+    out.push(OwnedNode::Element(OwnedElement {
+        name: "first-letter".to_owned(),
+        style: Arc::new(fl_style),
+        node: originating,
+        first_line: None,
+        marker: None,
+        ran_in: false,
+        children: vec![OwnedNode::Text(OwnedText {
+            node: node_slot,
+            data: letter.to_owned(),
+            inline: None,
+        })],
+    }));
+    if !tail.is_empty() {
+        out.push(OwnedNode::Text(OwnedText {
+            node: node_slot,
+            data: tail.to_owned(),
+            inline: orig_inline,
+        }));
+    }
+    Some(out)
+}
+
+fn finish_first_letter_frame(
+    frames: &mut Vec<FirstLetterFrame>,
+    frame: FirstLetterFrame,
+    found: bool,
+    out_children: &mut Vec<OwnedNode>,
+    returning: &mut Option<(bool, Vec<OwnedNode>)>,
+) -> Option<bool> {
+    if frame.parent_node.is_some() {
+        let done_children = frame.children;
+        frames.push(FirstLetterFrame {
+            children: Vec::new(),
+            ..frame
+        });
+        *returning = Some((found, done_children));
+        None
+    } else {
+        *out_children = frame.children;
+        Some(found)
+    }
+}
+
+fn unwind_first_letter_frame(
+    frames: &mut [FirstLetterFrame],
+    mut frame: FirstLetterFrame,
+    found: bool,
+    returned_children: Vec<OwnedNode>,
+    out_children: &mut Vec<OwnedNode>,
+    returning: &mut Option<(bool, Vec<OwnedNode>)>,
+) -> Option<bool> {
+    if let Some((mut child_elem, is_anon)) = frame.parent_node.take() {
+        child_elem.children = returned_children;
+        let restored = if is_anon {
+            OwnedNode::Anonymous(child_elem)
+        } else {
+            OwnedNode::Element(child_elem)
+        };
+        if let Some(parent_frame) = frames.last_mut() {
+            let slot = parent_frame.index;
+            parent_frame.children.insert(slot, restored);
+            if found {
+                *returning = Some((true, std::mem::take(&mut parent_frame.children)));
+            } else {
+                parent_frame.index = slot + 1;
+            }
+        }
+        None
+    } else {
+        *out_children = returned_children;
+        Some(found)
+    }
+}
+
+struct FirstLetterFrame {
+    children: Vec<OwnedNode>,
+    index: usize,
+    originating_style: Option<Arc<ComputedStyle>>,
+    first_letter_style: Arc<ComputedStyle>,
+    parent_node: Option<(OwnedElement, bool)>,
+}
+
+fn push_first_letter_child(
+    frames: &mut Vec<FirstLetterFrame>,
+    mut frame: FirstLetterFrame,
+    idx: usize,
+    is_anon: bool,
+    originating_style: &ComputedStyle,
+) {
+    let removed = frame.children.remove(idx);
+    let (OwnedNode::Element(mut child_elem) | OwnedNode::Anonymous(mut child_elem)) = removed
+    else {
+        return;
+    };
+    let child_children = std::mem::take(&mut child_elem.children);
+    let (next_orig, next_fl) = if is_anon {
+        (
+            frame.originating_style.clone(),
+            Arc::clone(&frame.first_letter_style),
+        )
+    } else {
+        let orig_style = frame
+            .originating_style
+            .as_deref()
+            .unwrap_or(originating_style);
+        let mut nested_fl = (*frame.first_letter_style).clone();
+        inherit_from_inline_ancestor(&mut nested_fl, orig_style, &child_elem.style);
+        (Some(Arc::clone(&child_elem.style)), Arc::new(nested_fl))
+    };
+    frames.push(frame);
+    frames.push(FirstLetterFrame {
+        children: child_children,
+        index: 0,
+        originating_style: next_orig,
+        first_letter_style: next_fl,
+        parent_node: Some((child_elem, is_anon)),
+    });
+}
+
 fn apply_first_letter(
     children: &mut Vec<OwnedNode>,
     originating: NodeSlot,
     originating_style: &ComputedStyle,
     first_letter_style: &Arc<ComputedStyle>,
 ) -> bool {
-    for index in 0..children.len() {
-        match &mut children[index] {
+    let mut frames = vec![FirstLetterFrame {
+        children: std::mem::take(children),
+        index: 0,
+        originating_style: None,
+        first_letter_style: Arc::clone(first_letter_style),
+        parent_node: None,
+    }];
+    let mut returning: Option<(bool, Vec<OwnedNode>)> = None;
+    loop {
+        let Some(mut frame) = frames.pop() else {
+            break returning.is_some_and(|(found, _)| found);
+        };
+        if let Some((found, returned_children)) = returning.take() {
+            if let Some(res) = unwind_first_letter_frame(
+                &mut frames,
+                frame,
+                found,
+                returned_children,
+                children,
+                &mut returning,
+            ) {
+                break res;
+            }
+            continue;
+        }
+        if frame.index >= frame.children.len() {
+            if let Some(res) =
+                finish_first_letter_frame(&mut frames, frame, false, children, &mut returning)
+            {
+                break res;
+            }
+            continue;
+        }
+        let idx = frame.index;
+        let orig_style = frame
+            .originating_style
+            .as_deref()
+            .unwrap_or(originating_style);
+        let is_anon = match &frame.children[idx] {
             OwnedNode::Text(text) => {
-                let replacement = split_first_letter(&text.data).map(|(lead, letter, tail)| {
-                    let mut fl_style = (**first_letter_style).clone();
-                    if let Some((_, text_parent_style)) = &text.inline {
-                        inherit_from_inline_ancestor(
-                            &mut fl_style,
-                            originating_style,
-                            text_parent_style,
-                        );
+                if let Some(replacement) = first_letter_text_replacement(
+                    text,
+                    originating,
+                    orig_style,
+                    &frame.first_letter_style,
+                ) {
+                    frame.children.splice(idx..=idx, replacement);
+                    if let Some(res) = finish_first_letter_frame(
+                        &mut frames,
+                        frame,
+                        true,
+                        children,
+                        &mut returning,
+                    ) {
+                        break res;
                     }
-                    let floated = matches!(
-                        fl_style.get("float"),
-                        Some(PropertyValue::Keyword(f)) if f == "left" || f == "right"
-                    );
-                    fl_style.properties.insert(
-                        "display".to_owned(),
-                        PropertyValue::Keyword(if floated { "block" } else { "inline" }.to_owned()),
-                    );
-                    fl_style.box_pseudo = Some(ae_style::computed::BoxPseudo::FirstLetter);
-                    let node_slot = text.node;
-                    let orig_inline = text.inline.clone();
-                    let mut out = Vec::new();
-                    if !lead.is_empty() {
-                        out.push(OwnedNode::Text(OwnedText {
-                            node: node_slot,
-                            data: lead.to_owned(),
-                            inline: orig_inline.clone(),
-                        }));
-                    }
-                    out.push(OwnedNode::Element(OwnedElement {
-                        name: "first-letter".to_owned(),
-                        style: Arc::new(fl_style),
-                        node: originating,
-                        first_line: None,
-                        marker: None,
-                        ran_in: false,
-                        children: vec![OwnedNode::Text(OwnedText {
-                            node: node_slot,
-                            data: letter.to_owned(),
-                            inline: None,
-                        })],
-                    }));
-                    if !tail.is_empty() {
-                        out.push(OwnedNode::Text(OwnedText {
-                            node: node_slot,
-                            data: tail.to_owned(),
-                            inline: orig_inline,
-                        }));
-                    }
-                    out
-                });
-                if let Some(replacement) = replacement {
-                    children.splice(index..=index, replacement);
-                    return true;
+                } else {
+                    frame.index += 1;
+                    frames.push(frame);
                 }
+                continue;
             }
             OwnedNode::Element(nested) => {
                 let is_inline = match nested.style.get("display") {
@@ -2279,34 +2620,24 @@ fn apply_first_letter(
                     Some(PropertyValue::Keyword(d)) => d == "inline",
                     _ => false,
                 };
-                if is_inline {
-                    let mut nested_fl = (**first_letter_style).clone();
-                    inherit_from_inline_ancestor(&mut nested_fl, originating_style, &nested.style);
-                    if apply_first_letter(
-                        &mut nested.children,
-                        originating,
-                        &nested.style,
-                        &Arc::new(nested_fl),
+                if !is_inline {
+                    if let Some(res) = finish_first_letter_frame(
+                        &mut frames,
+                        frame,
+                        false,
+                        children,
+                        &mut returning,
                     ) {
-                        return true;
+                        break res;
                     }
-                } else {
-                    return false;
+                    continue;
                 }
+                false
             }
-            OwnedNode::Anonymous(anon) => {
-                if apply_first_letter(
-                    &mut anon.children,
-                    originating,
-                    originating_style,
-                    first_letter_style,
-                ) {
-                    return true;
-                }
-            }
-        }
+            OwnedNode::Anonymous(_) => true,
+        };
+        push_first_letter_child(&mut frames, frame, idx, is_anon, originating_style);
     }
-    false
 }
 
 fn inherit_from_inline_ancestor(

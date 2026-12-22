@@ -49,6 +49,17 @@ struct OwnedElement {
     children: Vec<OwnedNode>,
 }
 
+impl Drop for OwnedElement {
+    fn drop(&mut self) {
+        let mut stack = std::mem::take(&mut self.children);
+        while let Some(node) = stack.pop() {
+            if let OwnedNode::Element(mut element) = node {
+                stack.append(&mut element.children);
+            }
+        }
+    }
+}
+
 enum OwnedNode {
     Element(Box<OwnedElement>),
     Text(String),

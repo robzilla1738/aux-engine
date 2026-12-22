@@ -28,6 +28,16 @@ impl LayoutError {
             value: value.to_owned(),
         }
     }
+
+    pub(crate) fn check_stack() -> Result<(), Self> {
+        if ae_base::stack::exhausted() {
+            return Err(Self::unsupported(
+                "layout",
+                "nesting depth exceeded stack budget",
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl fmt::Display for LayoutError {

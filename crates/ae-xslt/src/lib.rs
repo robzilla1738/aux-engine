@@ -32,31 +32,9 @@ use xpath::{
 ///
 /// XSLT 1.0 and `XPath` 1.0 do not define a feature limit on template or expression
 /// depth. Non-terminating templates are rejected by cycle detection. This ceiling
-/// exists only so a terminating walk that is deeper than the process stack can return
-/// an error instead of aborting. It is stack protection, not a stylesheet limit.
+/// and [`ae_base::stack::exhausted`] protect the process stack so a deep walk
+/// returns an error instead of aborting. It is stack protection, not a stylesheet limit.
 pub(crate) const STACK_PROTECTION_LIMIT: usize = 16_384;
-
-/// Stack reserved for one public transform or `XPath` evaluation.
-///
-/// Unoptimized frames are large. [`STACK_PROTECTION_LIMIT`] has to fit here so a walk that
-/// reaches the ceiling returns an error instead of aborting. Nested evaluation stays on this
-/// stack and does not start another thread.
-const STACK_PROTECTION_BYTES: usize = 256 * 1024 * 1024;
-
-fn with_stack_protection<T: Send>(work: impl FnOnce() -> T + Send) -> Result<T, XsltError> {
-    std::thread::scope(|scope| {
-        let handle = std::thread::Builder::new()
-            .stack_size(STACK_PROTECTION_BYTES)
-            .spawn_scoped(scope, work)
-            .map_err(|error| {
-                XsltError::new(format!("XSLT stack protection could not start: {error}"))
-            })?;
-        match handle.join() {
-            Ok(value) => Ok(value),
-            Err(payload) => std::panic::resume_unwind(payload),
-        }
-    })
-}
 
 pub(crate) const XSLT_NAMESPACE: &str = "http://www.w3.org/1999/XSL/Transform";
 
@@ -943,7 +921,7 @@ fn collect_document_namespaces(
 /// # Errors
 /// Returns an error for XML or `XPath` syntax/evaluation failures.
 pub fn evaluate_xpath(source_xml: &str, expression: &str) -> Result<XPathResult, XsltError> {
-    with_stack_protection(|| evaluate_xpath_on_stack(source_xml, expression))?
+    evaluate_xpath_on_stack(source_xml, expression)
 }
 
 fn evaluate_xpath_on_stack(source_xml: &str, expression: &str) -> Result<XPathResult, XsltError> {
@@ -1825,7 +1803,7 @@ impl XsltStylesheet {
         self.calls.borrow_mut().clear();
         self.key_cache.borrow_mut().clear();
         self.key_building.borrow_mut().clear();
-        with_stack_protection(|| self.transform_on_stack(source_xml, parameters, loader))?
+        self.transform_on_stack(source_xml, parameters, loader)
     }
 
     fn transform_on_stack(
@@ -1928,6 +1906,9 @@ impl XsltStylesheet {
     /// A repeated `(template, node, parameters)` frame is non-termination. The length
     /// check is only [`STACK_PROTECTION_LIMIT`], which protects the process stack.
     fn enter_call(&self, frame: CallFrame) -> Result<CallGuard<'_>, XsltError> {
+        if ae_base::stack::exhausted() {
+            return Err(XsltError::new("XSLT stack protection limit exceeded"));
+        }
         {
             let calls = self.calls.borrow();
             if calls.len() >= STACK_PROTECTION_LIMIT {

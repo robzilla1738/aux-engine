@@ -435,7 +435,18 @@ fn terminating_two_hundred_element_chain_is_not_a_cycle() -> Result<(), String> 
         <xsl:output method="text"/>
         <xsl:template match="a"><xsl:apply-templates/></xsl:template>
     </xsl:stylesheet>"#;
-    assert_eq!(transform(ss, &source, &[])?, "ok");
+    // Run on the standard 8 MiB page thread budget instead of libtest's 2 MiB default.
+    let bytes = ae_base::stack::PAGE_THREAD_BYTES;
+    let out = std::thread::Builder::new()
+        .stack_size(bytes)
+        .spawn(move || {
+            ae_base::stack::declare_thread(bytes);
+            transform(ss, &source, &[])
+        })
+        .map_err(|e| e.to_string())?
+        .join()
+        .map_err(|_| "page thread panicked".to_owned())??;
+    assert_eq!(out, "ok");
     Ok(())
 }
 

@@ -51,6 +51,18 @@ pub struct ElementNode<'a> {
     pub children: Vec<Node<'a>>,
 }
 
+impl Drop for ElementNode<'_> {
+    fn drop(&mut self) {
+        // Iterative drop so deeply nested element trees never overflow the call stack.
+        let mut stack = std::mem::take(&mut self.children);
+        while let Some(node) = stack.pop() {
+            if let Node::Element(mut element) = node {
+                stack.append(&mut element.children);
+            }
+        }
+    }
+}
+
 /// A child of an element.
 #[derive(Debug, Clone)]
 pub enum Node<'a> {

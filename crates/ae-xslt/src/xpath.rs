@@ -630,7 +630,7 @@ impl Parser {
         &mut self,
         f: impl FnOnce(&mut Self) -> Result<T, XsltError>,
     ) -> Result<T, XsltError> {
-        if self.depth >= crate::STACK_PROTECTION_LIMIT {
+        if self.depth >= crate::STACK_PROTECTION_LIMIT || ae_base::stack::exhausted() {
             return Err(XsltError::new("XPath stack protection limit exceeded"));
         }
         self.depth += 1;
@@ -1473,7 +1473,7 @@ fn eval_expr(
     ctx: &XPathContext<'_, '_>,
     depth: usize,
 ) -> Result<XPathValue, XsltError> {
-    if depth >= crate::STACK_PROTECTION_LIMIT {
+    if depth >= crate::STACK_PROTECTION_LIMIT || ae_base::stack::exhausted() {
         return Err(XsltError::new("XPath stack protection limit exceeded"));
     }
     match expr {
@@ -2315,7 +2315,7 @@ fn pattern_expression_matches(
     ctx: &XPathContext<'_, '_>,
     depth: usize,
 ) -> Result<bool, XsltError> {
-    if depth >= crate::STACK_PROTECTION_LIMIT {
+    if depth >= crate::STACK_PROTECTION_LIMIT || ae_base::stack::exhausted() {
         return Err(XsltError::new("XPath stack protection limit exceeded"));
     }
     match expr {

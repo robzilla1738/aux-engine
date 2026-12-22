@@ -397,6 +397,7 @@ pub(crate) fn layout_lines(
     exclusions: &mut ExclusionSpace,
     resume: Option<&BreakToken>,
 ) -> Result<LineLayout, LayoutError> {
+    LayoutError::check_stack()?;
     let runs = shape_items(items, ctx)?;
     let strut = strut(ctx);
     let strut_ascent = strut.ascent;

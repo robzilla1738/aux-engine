@@ -281,6 +281,16 @@ impl Fragment {
     }
 }
 
+impl Drop for Fragment {
+    fn drop(&mut self) {
+        // Iterative drop so deeply nested fragment trees never overflow the call stack.
+        let mut stack = std::mem::take(&mut self.children);
+        while let Some(mut child) = stack.pop() {
+            stack.append(&mut child.children);
+        }
+    }
+}
+
 /// The root fragment of one layout fragment.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FragmentTree {
@@ -309,38 +319,41 @@ impl FragmentTree {
     /// while clipping traversal at non-root scroll containers (`scrollport`).
     #[must_use]
     pub fn scrollable_overflow_height(&self) -> f64 {
-        fn visit(frag: &Fragment, is_root: bool, max_y: &mut f64) {
+        let mut max_y = (self.root.rect.y + self.root.rect.height).max(0.0);
+        let mut stack = vec![(&self.root, true)];
+        while let Some((frag, is_root)) = stack.pop() {
             let bottom = frag.rect.y + frag.rect.height;
-            if bottom.is_finite() && bottom > *max_y {
-                *max_y = bottom;
+            if bottom.is_finite() && bottom > max_y {
+                max_y = bottom;
             }
             if !is_root && frag.scrollport {
-                return;
+                continue;
             }
-            for child in &frag.children {
-                visit(child, false, max_y);
+            for child in frag.children.iter().rev() {
+                stack.push((child, false));
             }
         }
-        let mut max_y = (self.root.rect.y + self.root.rect.height).max(0.0);
-        visit(&self.root, true, &mut max_y);
         max_y
     }
 }
 
-pub(crate) fn translate(fragment: &mut Fragment, dx: f64, dy: f64) {
+pub(crate) fn translate(root: &mut Fragment, dx: f64, dy: f64) {
     if dx.abs() <= f64::EPSILON && dy.abs() <= f64::EPSILON {
         return;
     }
-    fragment.rect.x += dx;
-    fragment.rect.y += dy;
-    if let Some((y, _)) = &mut fragment.inline_content_box {
-        *y += dy;
-    }
-    for glyph in &mut fragment.glyphs {
-        glyph.x += dx;
-        glyph.y += dy;
-    }
-    for child in &mut fragment.children {
-        translate(child, dx, dy);
+    let mut stack = vec![root];
+    while let Some(fragment) = stack.pop() {
+        fragment.rect.x += dx;
+        fragment.rect.y += dy;
+        if let Some((y, _)) = &mut fragment.inline_content_box {
+            *y += dy;
+        }
+        for glyph in &mut fragment.glyphs {
+            glyph.x += dx;
+            glyph.y += dy;
+        }
+        for child in &mut fragment.children {
+            stack.push(child);
+        }
     }
 }

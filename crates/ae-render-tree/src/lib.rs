@@ -823,137 +823,161 @@ fn check_first_letter_pseudo(
     ControlFlow::Continue(())
 }
 
-fn visit_first_letter_child(
-    map: &StyleMap,
+enum FirstLetterStep<'a> {
+    Skip,
+    Descend(&'a Arc<ComputedStyle>),
+    Stop,
+}
+
+fn classify_first_letter_element<'a>(
+    map: &'a StyleMap,
     document: &Document,
     slot: NodeSlot,
-    current_style: &Arc<ComputedStyle>,
-) -> Result<std::ops::ControlFlow<Option<Arc<ComputedStyle>>>, DomError> {
+) -> Result<FirstLetterStep<'a>, DomError> {
     use ae_style::computed::PropertyValue;
-    use std::ops::ControlFlow;
 
     const HTML_NS: &str = "http://www.w3.org/1999/xhtml";
     const SVG_NS: &str = "http://www.w3.org/2000/svg";
 
-    match document.node_type(slot)? {
-        3 => {
-            let data = document.character_data(slot)?;
-            if data.chars().any(|ch| !ch.is_ascii_whitespace()) {
-                return Ok(ControlFlow::Break(Some(Arc::clone(current_style))));
-            }
-        }
-        1 => {
-            let Some(style) = map.style(slot) else {
-                return Ok(ControlFlow::Continue(()));
-            };
-            if matches!(style.get("display"), Some(PropertyValue::Keyword(d)) if d == "none") {
-                return Ok(ControlFlow::Continue(()));
-            }
-            let ns = document.element_namespace_uri(slot)?;
-            let tag = document.element_local_name(slot)?;
-            if ns == Some(HTML_NS)
-                && tag == "input"
-                && document
-                    .attribute(slot, "type")?
-                    .is_some_and(|t| t.eq_ignore_ascii_case("hidden"))
-            {
-                return Ok(ControlFlow::Continue(()));
-            }
-            if matches!(
-                style.get("position"),
-                Some(PropertyValue::Keyword(p)) if p == "absolute" || p == "fixed"
-            ) {
-                return Ok(ControlFlow::Continue(()));
-            }
-            if matches!(
-                style.get("float"),
-                Some(PropertyValue::Keyword(f)) if f == "left" || f == "right"
-            ) {
-                return Ok(ControlFlow::Break(None));
-            }
-            if ns == Some(SVG_NS) && tag == "svg" {
-                if matches!(
-                    style.get("display"),
-                    Some(PropertyValue::Keyword(d)) if d == "contents"
-                ) {
-                    return Ok(ControlFlow::Continue(()));
-                }
-                return Ok(ControlFlow::Break(None));
-            }
-            if ns == Some(HTML_NS)
-                && matches!(
-                    tag,
-                    "audio"
-                        | "button"
-                        | "canvas"
-                        | "embed"
-                        | "iframe"
-                        | "img"
-                        | "input"
-                        | "object"
-                        | "select"
-                        | "textarea"
-                )
-                && !matches!(
-                    style.get("display"),
-                    Some(PropertyValue::Keyword(d)) if d == "contents"
-                )
-            {
-                return Ok(ControlFlow::Break(None));
-            }
-            if is_non_atomic_inline_or_contents(style) {
-                if let ControlFlow::Break(res) =
-                    find_first_letter_parent(map, document, slot, style)?
-                {
-                    return Ok(ControlFlow::Break(res));
-                }
-            } else {
-                return Ok(ControlFlow::Break(None));
-            }
-        }
-        _ => {}
+    let Some(style) = map.style(slot) else {
+        return Ok(FirstLetterStep::Skip);
+    };
+    if matches!(style.get("display"), Some(PropertyValue::Keyword(d)) if d == "none") {
+        return Ok(FirstLetterStep::Skip);
     }
-    Ok(ControlFlow::Continue(()))
+    let ns = document.element_namespace_uri(slot)?;
+    let tag = document.element_local_name(slot)?;
+    if ns == Some(HTML_NS)
+        && tag == "input"
+        && document
+            .attribute(slot, "type")?
+            .is_some_and(|t| t.eq_ignore_ascii_case("hidden"))
+    {
+        return Ok(FirstLetterStep::Skip);
+    }
+    if matches!(
+        style.get("position"),
+        Some(PropertyValue::Keyword(p)) if p == "absolute" || p == "fixed"
+    ) {
+        return Ok(FirstLetterStep::Skip);
+    }
+    if matches!(
+        style.get("float"),
+        Some(PropertyValue::Keyword(f)) if f == "left" || f == "right"
+    ) {
+        return Ok(FirstLetterStep::Stop);
+    }
+    if ns == Some(SVG_NS) && tag == "svg" {
+        return Ok(
+            if matches!(style.get("display"), Some(PropertyValue::Keyword(d)) if d == "contents") {
+                FirstLetterStep::Skip
+            } else {
+                FirstLetterStep::Stop
+            },
+        );
+    }
+    if ns == Some(HTML_NS)
+        && matches!(
+            tag,
+            "audio"
+                | "button"
+                | "canvas"
+                | "embed"
+                | "iframe"
+                | "img"
+                | "input"
+                | "object"
+                | "select"
+                | "textarea"
+        )
+        && !matches!(style.get("display"), Some(PropertyValue::Keyword(d)) if d == "contents")
+    {
+        return Ok(FirstLetterStep::Stop);
+    }
+    Ok(if is_non_atomic_inline_or_contents(style) {
+        FirstLetterStep::Descend(style)
+    } else {
+        FirstLetterStep::Stop
+    })
 }
 
 fn find_first_letter_parent(
     map: &StyleMap,
     document: &Document,
-    parent: NodeSlot,
-    current_style: &Arc<ComputedStyle>,
+    root: NodeSlot,
+    root_style: &Arc<ComputedStyle>,
 ) -> Result<std::ops::ControlFlow<Option<Arc<ComputedStyle>>>, DomError> {
     use std::ops::ControlFlow;
 
-    if let ControlFlow::Break(res) = check_first_letter_pseudo(map.before(parent)) {
-        return Ok(ControlFlow::Break(res));
+    enum Task<'a> {
+        Before(NodeSlot),
+        After(NodeSlot),
+        Child(NodeSlot, &'a Arc<ComputedStyle>),
     }
 
-    let assigned = map.assigned_nodes(parent);
-    if assigned.is_empty() {
-        let container = document
-            .shadow_root_for_rendering(parent)?
-            .unwrap_or(parent);
-        let mut cursor = document.first_child(container)?;
-        while let Some(slot) = cursor {
-            if let ControlFlow::Break(res) =
-                visit_first_letter_child(map, document, slot, current_style)?
-            {
-                return Ok(ControlFlow::Break(res));
+    fn push_children<'a>(
+        stack: &mut Vec<Task<'a>>,
+        map: &StyleMap,
+        document: &Document,
+        parent: NodeSlot,
+        style: &'a Arc<ComputedStyle>,
+    ) -> Result<(), DomError> {
+        stack.push(Task::After(parent));
+        let assigned = map.assigned_nodes(parent);
+        if assigned.is_empty() {
+            let container = document
+                .shadow_root_for_rendering(parent)?
+                .unwrap_or(parent);
+            let mut kids = Vec::new();
+            let mut cursor = document.first_child(container)?;
+            while let Some(slot) = cursor {
+                kids.push(slot);
+                cursor = document.next_sibling(slot)?;
             }
-            cursor = document.next_sibling(slot)?;
-        }
-    } else {
-        for &slot in assigned {
-            if let ControlFlow::Break(res) =
-                visit_first_letter_child(map, document, slot, current_style)?
-            {
-                return Ok(ControlFlow::Break(res));
+            for slot in kids.into_iter().rev() {
+                stack.push(Task::Child(slot, style));
+            }
+        } else {
+            for &slot in assigned.iter().rev() {
+                stack.push(Task::Child(slot, style));
             }
         }
+        stack.push(Task::Before(parent));
+        Ok(())
     }
 
-    if let ControlFlow::Break(res) = check_first_letter_pseudo(map.after(parent)) {
-        return Ok(ControlFlow::Break(res));
+    // Iterative pre-order walk avoids overflowing the call stack on deep inline chains.
+    let mut stack = Vec::new();
+    push_children(&mut stack, map, document, root, root_style)?;
+    while let Some(task) = stack.pop() {
+        match task {
+            Task::Before(parent) => {
+                if let ControlFlow::Break(res) = check_first_letter_pseudo(map.before(parent)) {
+                    return Ok(ControlFlow::Break(res));
+                }
+            }
+            Task::After(parent) => {
+                if let ControlFlow::Break(res) = check_first_letter_pseudo(map.after(parent)) {
+                    return Ok(ControlFlow::Break(res));
+                }
+            }
+            Task::Child(slot, current_style) => match document.node_type(slot)? {
+                3 => {
+                    let data = document.character_data(slot)?;
+                    if data.chars().any(|ch| !ch.is_ascii_whitespace()) {
+                        return Ok(ControlFlow::Break(Some(Arc::clone(current_style))));
+                    }
+                }
+                1 => match classify_first_letter_element(map, document, slot)? {
+                    FirstLetterStep::Skip => {}
+                    FirstLetterStep::Descend(style) => {
+                        push_children(&mut stack, map, document, slot, style)?;
+                    }
+                    FirstLetterStep::Stop => return Ok(ControlFlow::Break(None)),
+                },
+                _ => {}
+            },
+        }
     }
     Ok(ControlFlow::Continue(()))
 }

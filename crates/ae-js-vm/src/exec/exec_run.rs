@@ -6,8 +6,8 @@ use ae_gc::{Gc, GcBarrierToken, GcError, GcField, GcScope};
 use ae_js_bytecode::{Constant, Op, Program};
 
 use super::{
-    ABSENT, EvalOutcome, Fail, Frame, Interp, NO_DST, PKey, Pending, Phase, Val, VariableEnv,
-    VmError, compiled_private_key, host, host_gc, jit,
+    ABSENT, EvalOutcome, Fail, Frame, Interp, NO_DST, PKey, Pending, Phase, RegexpStatics, Val,
+    VariableEnv, VmError, compiled_private_key, host, host_gc, jit,
 };
 
 pub(crate) fn fail_gc<'gc>(err: GcError) -> Fail<'gc> {
@@ -416,7 +416,7 @@ impl<'gc> Interp<'gc> {
         symbols: Vec<Option<String>>,
         symbol_registry: Vec<(String, u32)>,
         bigints: Vec<crate::bigint::BigInt>,
-        regexp_statics: [String; 14],
+        regexp_statics: RegexpStatics,
         prng: u64,
         buffer_registry: ae_gc::FinalizationRegistryId,
     ) -> Result<Self, VmError> {

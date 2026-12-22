@@ -291,7 +291,7 @@ pub fn svg_intrinsic_size(bytes: &[u8]) -> Option<SvgIntrinsicSize> {
 /// Spec: SVG 2 §8.6, §8.12 and CSS Images 3 §4.3.1.
 #[must_use]
 pub fn rasterizable_svg_draws(bytes: &[u8]) -> Option<(u32, u32, Vec<SvgDraw>)> {
-    let render = rasterizable_svg_image(bytes, None)?;
+    let render = rasterizable_svg_image(bytes, None, None)?;
     Some((render.width, render.height, render.draws))
 }
 
@@ -309,6 +309,8 @@ pub struct SvgImageRender {
     pub crop: Option<[u32; 4]>,
     /// The uncropped document raster size.
     pub full_size: (u32, u32),
+    /// The document's natural raster size, before any target resizing.
+    pub natural: (u32, u32),
 }
 
 /// [`rasterizable_svg_draws`] with the reference URL's fragment applied.
@@ -317,7 +319,11 @@ pub struct SvgImageRender {
 /// Fragments URI 1.0 §4.2.1 (`xywh=` spatial fragments). An invalid fragment
 /// is ignored and the whole document renders.
 #[must_use]
-pub fn rasterizable_svg_image(bytes: &[u8], fragment: Option<&str>) -> Option<SvgImageRender> {
+pub fn rasterizable_svg_image(
+    bytes: &[u8],
+    fragment: Option<&str>,
+    target: Option<(u32, u32)>,
+) -> Option<SvgImageRender> {
     let text = std::str::from_utf8(bytes).ok()?;
     let trimmed = text.trim_start_matches(['\u{feff}', ' ', '\t', '\r', '\n']);
     if !trimmed.starts_with('<') {
@@ -359,15 +365,7 @@ pub fn rasterizable_svg_image(bytes: &[u8], fragment: Option<&str>) -> Option<Sv
             attrs.insert(0, ("transform".to_owned(), t));
         }
     }
-    let (width, height) = resolve_xml_svg_size(&arena.nodes[root_idx].attrs)?;
-    let mut stats = ae_layout::SvgDrawStats::default();
-    let draws = arena.collect_draws(
-        root_idx,
-        f64::from(width),
-        f64::from(height),
-        Rgba::BLACK,
-        &mut stats,
-    );
+    let (natural_w, natural_h) = resolve_xml_svg_size(&arena.nodes[root_idx].attrs)?;
     let crop = match parsed_fragment {
         Some(SvgFragment::Spatial {
             x,
@@ -375,16 +373,32 @@ pub fn rasterizable_svg_image(bytes: &[u8], fragment: Option<&str>) -> Option<Sv
             w,
             h,
             percent,
-        }) => spatial_crop(x, y, w, h, percent, width, height),
+        }) => spatial_crop(x, y, w, h, percent, natural_w, natural_h),
         _ => None,
     };
-    let (out_w, out_h) = crop.map_or((width, height), |c| (c[2], c[3]));
+    // Spec: CSS Images 3 §5 — a vector image renders at the size it is used,
+    // so a target raster size redraws the geometry instead of scaling pixels.
+    // A spatial crop is defined over the natural raster and keeps it.
+    let (raster_w, raster_h) = match (crop, target) {
+        (None, Some((w, h))) if w > 0 && h > 0 => (w.min(8192), h.min(8192)),
+        _ => (natural_w, natural_h),
+    };
+    let mut stats = ae_layout::SvgDrawStats::default();
+    let draws = arena.collect_draws(
+        root_idx,
+        f64::from(raster_w),
+        f64::from(raster_h),
+        Rgba::BLACK,
+        &mut stats,
+    );
+    let (out_w, out_h) = crop.map_or((raster_w, raster_h), |c| (c[2], c[3]));
     Some(SvgImageRender {
         width: out_w,
         height: out_h,
         draws,
         crop,
-        full_size: (width, height),
+        full_size: (raster_w, raster_h),
+        natural: crop.map_or((natural_w, natural_h), |c| (c[2], c[3])),
     })
 }
 
@@ -397,8 +411,17 @@ pub fn svg_intrinsic_size_for_fragment(
     let base = svg_intrinsic_size(bytes)?;
     match fragment.and_then(parse_svg_fragment) {
         Some(SvgFragment::Spatial { .. }) => {
-            // The spatial crop has a definite pixel size.
-            let render = rasterizable_svg_image(bytes, fragment)?;
+            // The crop of a document with definite dimensions has the crop's
+            // pixel size; a dimensionless document stays dimensionless, so a
+            // CSS background still stretches it over the painting area.
+            if base.width.is_none() && base.height.is_none() {
+                return Some(SvgIntrinsicSize {
+                    width: None,
+                    height: None,
+                    aspect_ratio: None,
+                });
+            }
+            let render = rasterizable_svg_image(bytes, fragment, None)?;
             Some(SvgIntrinsicSize {
                 width: Some(f64::from(render.width)),
                 height: Some(f64::from(render.height)),
@@ -417,7 +440,7 @@ pub fn svg_intrinsic_size_for_fragment(
             })
         }
         Some(SvgFragment::ViewId(_)) => {
-            let render = rasterizable_svg_image(bytes, fragment)?;
+            let render = rasterizable_svg_image(bytes, fragment, None)?;
             Some(SvgIntrinsicSize {
                 aspect_ratio: (render.height > 0)
                     .then(|| f64::from(render.width) / f64::from(render.height))

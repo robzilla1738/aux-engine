@@ -889,10 +889,7 @@ fn parse_dash_array(raw: &str, viewport: (f64, f64)) -> Vec<f64> {
     }
     let diag = f64::midpoint(viewport.0 * viewport.0, viewport.1 * viewport.1).sqrt();
     let mut dashes = Vec::new();
-    for token in raw
-        .split([',', ' ', '\t', '\n', '\r'])
-        .filter(|t| !t.is_empty())
-    {
+    for token in split_outside_parens(raw) {
         let Some(value) = parse_dash_length(token, diag) else {
             return Vec::new();
         };
@@ -911,8 +908,52 @@ fn parse_dash_array(raw: &str, viewport: (f64, f64)) -> Vec<f64> {
     dashes
 }
 
+/// Splits a dash list on commas and whitespace outside parentheses, so a
+/// `calc(25% + 25px)` entry stays whole.
+fn split_outside_parens(raw: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0_usize;
+    let mut start = 0;
+    for (idx, ch) in raw.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' | ' ' | '\t' | '\n' | '\r' if depth == 0 => {
+                if idx > start {
+                    out.push(&raw[start..idx]);
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if raw.len() > start {
+        out.push(&raw[start..]);
+    }
+    out
+}
+
 fn parse_dash_length(token: &str, basis: f64) -> Option<f64> {
     let token = token.trim();
+    // CSS Values 4 §10: a `calc()` sum of lengths and percentages.
+    if let Some(inner) = token
+        .strip_prefix("calc(")
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        let mut total = 0.0;
+        let mut sign = 1.0;
+        for part in inner.split_whitespace() {
+            match part {
+                "+" => sign = 1.0,
+                "-" => sign = -1.0,
+                term => {
+                    total += sign * parse_dash_length(term, basis)?;
+                    sign = 1.0;
+                }
+            }
+        }
+        return Some(total);
+    }
     if let Some(pct) = token.strip_suffix('%') {
         let value = pct.trim().parse::<f64>().ok().filter(|v| v.is_finite())?;
         return Some(value / 100.0 * basis);
@@ -1635,7 +1676,7 @@ fn resolve_svg_filter(
         // CSS filter function lists on SVG elements are not evaluated here.
         return FilterResolution::Refused;
     };
-    let Some(&node) = ctx.defs.get(id) else {
+    let Some(&node) = ctx.defs.get(id.as_str()) else {
         return FilterResolution::Invalid;
     };
     if node.name != "filter" {
@@ -1773,7 +1814,7 @@ fn walk_svg_node<'a>(
     // Spec: CSS Masking 1 §7 — `mask="url(#id)"` composites the element's
     // subtree through the referenced `<mask>` definition's alpha (or luminance).
     let mask_arc = match svg_prop(node, "mask").and_then(extract_url_fragment_id) {
-        Some(mask_id) => match resolve_svg_mask(mask_id, &state, tx, viewport, ctx, depth) {
+        Some(mask_id) => match resolve_svg_mask(&mask_id, &state, tx, viewport, ctx, depth) {
             Some(arc) if arc.is_empty() => return,
             other => other,
         },
@@ -1782,7 +1823,7 @@ fn walk_svg_node<'a>(
     // Spec: CSS Masking 1 §5.1 — `clip-path="url(#id)"` clips the element's
     // subtree to the union of shapes inside the referenced `<clipPath>`.
     let clip_arc = match svg_prop(node, "clip-path").and_then(extract_url_fragment_id) {
-        Some(clip_id) => match resolve_svg_clip_path(clip_id, tx, viewport, ctx, depth) {
+        Some(clip_id) => match resolve_svg_clip_path(&clip_id, tx, viewport, ctx, depth) {
             Some(arc) if arc.is_empty() => return,
             other => other,
         },
@@ -2035,7 +2076,7 @@ fn emit_markers(
         let Some(id) = extract_url_fragment_id(raw) else {
             continue;
         };
-        let Some(&marker) = ctx.defs.get(id) else {
+        let Some(&marker) = ctx.defs.get(id.as_str()) else {
             continue;
         };
         if marker.name != "marker" {
@@ -2154,14 +2195,39 @@ fn vertex_angle(vertex: &MarkerVertex) -> f64 {
     }
 }
 
-fn extract_url_fragment_id(raw: &str) -> Option<&str> {
+fn extract_url_fragment_id(raw: &str) -> Option<String> {
     let inner = raw
         .trim()
         .strip_prefix("url(")
         .and_then(|s| s.strip_suffix(')'))?
         .trim()
         .trim_matches(['"', '\'']);
-    inner.strip_prefix('#').filter(|id| !id.is_empty())
+    let id = inner.strip_prefix('#').filter(|id| !id.is_empty())?;
+    // URL fragments may percent-encode identifier characters (URL §2.1).
+    Some(percent_decode_fragment(id))
+}
+
+fn percent_decode_fragment(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[index + 1] as char).to_digit(16),
+                (bytes[index + 2] as char).to_digit(16),
+            )
+        {
+            #[allow(clippy::cast_possible_truncation)]
+            out.push((hi * 16 + lo) as u8);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_owned())
 }
 
 fn parse_clip_rule(node: &SvgNode<'_>, inherited: SvgFillRule) -> SvgFillRule {
@@ -2705,9 +2771,10 @@ fn resolve_paint(
     }
     if let Some(rest) = val.strip_prefix("url(").and_then(|s| s.strip_suffix(')')) {
         let id = rest.trim().trim_matches(['"', '\'']).strip_prefix('#')?;
+        let id = percent_decode_fragment(id);
         return ctx
             .grads
-            .get(id)
+            .get(id.as_str())
             .map(|def| resolve_gradient_def(def, tx, bbox));
     }
     parse_svg_color(val, state.current_color)

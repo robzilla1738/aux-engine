@@ -362,13 +362,18 @@ fn decode_asset_on_worker(
             image,
         });
     }
-    decode_svg_asset(bytes, fragment, 0)
+    decode_svg_asset(bytes, fragment, target_size, 0)
 }
 
 /// Rasterizes one standalone `.svg` asset, resolving nested `data:` `<image>`
 /// references up to a small depth (SVG-as-image loads no external resources).
-fn decode_svg_asset(bytes: &[u8], fragment: Option<&str>, depth: usize) -> Option<DecodedAsset> {
-    let render = ae_runtime::dom::svg::rasterizable_svg_image(bytes, fragment)?;
+fn decode_svg_asset(
+    bytes: &[u8],
+    fragment: Option<&str>,
+    target_size: Option<(u32, u32)>,
+    depth: usize,
+) -> Option<DecodedAsset> {
+    let render = ae_runtime::dom::svg::rasterizable_svg_image(bytes, fragment, target_size)?;
     let (full_w, full_h) = render.full_size;
     let mut nested: HashMap<String, Arc<ae_raster::scene::Image>> = HashMap::new();
     if depth < 3 {
@@ -409,7 +414,7 @@ fn decode_svg_asset(bytes: &[u8], fragment: Option<&str>, depth: usize) -> Optio
                         image: Arc::new(img),
                     })
             } else {
-                decode_svg_asset(&data_bytes, data_fragment, depth + 1)
+                decode_svg_asset(&data_bytes, data_fragment, None, depth + 1)
             };
             if let Some(asset) = decoded {
                 nested.insert(href.to_owned(), asset.image);
@@ -421,7 +426,7 @@ fn decode_svg_asset(bytes: &[u8], fragment: Option<&str>, depth: usize) -> Optio
         Some(crop) => crop_image(&image, crop)?,
         None => image,
     };
-    let natural_size = (image.width, image.height);
+    let natural_size = render.natural;
     Some(DecodedAsset {
         natural_size,
         image: Arc::new(image),

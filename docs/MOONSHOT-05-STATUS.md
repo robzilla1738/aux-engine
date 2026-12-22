@@ -6,8 +6,9 @@ Baseline `main` SHA: `78981346836b756743e69e26166f53d8d229457d`
 scoreboard truth follow-up (`f2270768f`) and CI portability fixes
 (`01799826d`, macOS Clippy + Miri test scope; `391a616b3`, shared platform TLS
 config cache + warmed concurrency tests; `dea78bec9`, scaled progressive
-concurrency fixture delays while preserving the 1.8× ratio) is
-`dea78bec9ea1b6d817e7c595b90567f483a776b3`; every receipt records the SHA it
+concurrency fixture delays preserving the 1.8× ratio; `e8069b1a9`, scaled the
+slow-async non-blocking fixture preserving its 0.48 ratio) is
+`e8069b1a960c75556fcd8539cd90de97397a6531`; every receipt records the SHA it
 was measured at. Governing contract: `SPEC.md` §1, §23,
 §24, §29. Baseline evidence: [BASELINE.md](../evidence/moonshot05/BASELINE.md).
 Generated dashboard: [STATUS.md](STATUS.md).
@@ -22,7 +23,7 @@ amount of work (Wikipedia full-page capture), both dimensions are reported.
 
 | Gate | Result | Evidence / note |
 | --- | --- | --- |
-| Linux x86-64 `cargo xtask verify` | **PASS, exit 0 — 5,079 passed, 0 failed, 13 ignored** across 269 result groups; 54 ledgered Tier 1/2 crates, 215/215 unsafe blocks, 0 unsafe violations, Oxlint 0 warnings/errors | Boat VM `bx_uuv9a5qv` (Ubuntu 24.04 x86-64, 8 vCPU, 15 GiB, rustc 1.99.0), final code tree `dea78bec9`; log sha256 `def490a63423e01409c10c4203686c23738a184eb025113b23d206d58f928f81` (`evidence/moonshot05/verify-linux-x86_64-final.log`, receipt `evidence/moonshot05/receipts/verify-linux-x86_64.json`); verified again on the tree including scoreboard truth, Miri/Clippy portability, TLS config cache, and scaled progressive concurrency fixtures (00:17:05 UTC, 2026-12-22). |
+| Linux x86-64 `cargo xtask verify` | **PASS, exit 0 — 5,079 passed, 0 failed, 13 ignored** across 269 result groups; 54 ledgered Tier 1/2 crates, 215/215 unsafe blocks, 0 unsafe violations, Oxlint 0 warnings/errors | Boat VM `bx_uuv9a5qv` (Ubuntu 24.04 x86-64, 8 vCPU, 15 GiB, rustc 1.99.0), final code tree `e8069b1a9`; log sha256 `877bccf1c293789442aa16a2c3b709c677e6684c1fb0128cc0a76110a396a58d` (`evidence/moonshot05/verify-linux-x86_64-final.log`, receipt `evidence/moonshot05/receipts/verify-linux-x86_64.json`); verified again on the tree including scoreboard truth, Miri/Clippy portability, TLS config cache, and scaled progressive fixture ratios (01:09:26 UTC, 2026-12-22). |
 | Linux arm64 `cargo xtask verify` | **PASS in GitHub Actions** — `Verify (Linux arm64)` succeeded in CI run [50933751438](https://github.com/robzilla1738/aux-engine/actions/runs/50933751438) on commit `81e6c6b03` | No local arm64 runner; native `ubuntu-24.04-arm` job passed all verify steps. |
 | macOS arm64 `cargo xtask verify` | **PASS in GitHub Actions** — `Verify (macOS arm64)` succeeded in CI run [50933751438](https://github.com/robzilla1738/aux-engine/actions/runs/50933751438) on commit `81e6c6b03` | Native `macos-15` job passed Clippy, workspace tests, native Test262 and WPT rendering. Local macOS host remains blocked by unreachable `MTLCompilerService` (launchd/XPC error 141), not an engine verdict. |
 | Full WPT corpus (all standard directories, wptserve + testdriver) | **FAIL — 5/134,275 passed, 134,270 unmeasured counted as failures** (134,266 not selected + 4 selected items blocked by missing worker/jsshell runtime dependencies); 30 missing dependencies recorded | Whole denominator: 134,275 manifest items, 272 standard directories (282 top-level), 0 items in excluded directories on the pinned checkout. Receipt: `evidence/moonshot05/receipts/conformance-wpt-full-corpus.json`; denominator/dependency/smoke raw receipts under `evidence/moonshot05/conformance/`. |
@@ -213,11 +214,11 @@ priority recognizable is up (13→15) and priority meaningful is 16→15.
 ## Verification receipts
 
 - Linux x86-64 final VM verify: `evidence/moonshot05/verify-linux-x86_64-final.log`
-  (sha256 `def490a63423e01409c10c4203686c23738a184eb025113b23d206d58f928f81`,
+  (sha256 `877bccf1c293789442aa16a2c3b709c677e6684c1fb0128cc0a76110a396a58d`,
   5,079 passed / 0 failed / 13 ignored / 269 groups, exit 0,
   `All Aux Engine verification gates passed.`) and stamped receipt
   `evidence/moonshot05/receipts/verify-linux-x86_64.json` at
-  `dea78bec9ea1b6d817e7c595b90567f483a776b3`.
+  `e8069b1a960c75556fcd8539cd90de97397a6531`.
 - Release binary build for all final measurements:
   `evidence/moonshot05/final/release-build-linux-x86_64.log` (5 binaries built
   from `e25d6b224`, exit 0).
@@ -242,7 +243,8 @@ priority recognizable is up (13→15) and priority meaningful is 16→15.
   config sharing trust roots across clients with `clients_share_cached_platform_tls_config`
   plus pre-timing TLS warm-up and 500ms/900ms (same 1.8× ratio) fixture delays
   in the progressive concurrency tests; serial fetches still exceed the
-  threshold and production timeouts/budgets are unchanged.
+  threshold; the slow-async non-blocking fixture uses 5s/2.4s (same 0.48
+  ratio). Production timeouts/budgets are unchanged.
 
 ## Scoreboard dashboard deltas
 
@@ -265,7 +267,7 @@ whole-corpus failure receipts. The generated status is deterministic and
 `node tools/scoreboard/cli.ts check` exits 0 with 0 regressions and 0 parse
 errors. The machine-readable dashboard
 (`evidence/moonshot05/scoreboard-dashboard.json`) records tip
-`dea78bec9ea1b6d817e7c595b90567f483a776b3` and every ranked failure including
+`e8069b1a960c75556fcd8539cd90de97397a6531` and every ranked failure including
 the 134,270 unrun WPT items and 52,336 unrun tier1/tier3 Test262 cases.
 
 ## Remaining work queue (next assignments)

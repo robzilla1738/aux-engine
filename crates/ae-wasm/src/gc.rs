@@ -308,6 +308,10 @@ unsafe impl Trace for WasmStruct {
             updater.update_field(&mut slot.edge);
         }
     }
+
+    // `slots` and `null_edge` are plain fields, so replacing an edge takes `&mut WasmStruct`
+    // from the collector or `write_field`.
+    const BARRIERED_EDGES: bool = true;
 }
 
 impl WasmStruct {

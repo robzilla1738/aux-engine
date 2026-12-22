@@ -97,6 +97,7 @@ pub mod snapshot;
 pub mod trusted_space;
 pub mod weak;
 
+mod forwarding;
 mod immix;
 mod nursery;
 mod satb;

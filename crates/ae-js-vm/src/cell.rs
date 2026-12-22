@@ -1480,6 +1480,10 @@ unsafe impl Trace for JsCell {
             update_slot(&mut extra.capability_reject, updater);
         }
     }
+
+    // Every edge above is owned directly by the cell, its `Vec`s, or its boxes. None sits in a
+    // `Cell`, `RefCell`, or lock, so replacing one takes `&mut JsCell` from the collector.
+    const BARRIERED_EDGES: bool = true;
 }
 
 impl SnapshotCodec for JsCell {

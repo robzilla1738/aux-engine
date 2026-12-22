@@ -11,7 +11,7 @@
 #![allow(unsafe_code)]
 
 use std::any::{TypeId, type_name};
-use std::collections::HashMap;
+use std::cell::Cell;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
@@ -23,6 +23,7 @@ use ae_base::{Atom, NodeSlot};
 use crate::cage::CompressedPtr;
 use crate::error::GcError;
 use crate::external_table::ExternalHandle;
+use crate::forwarding::ForwardingTable;
 
 /// Visitor passed to [`Trace::trace`] to discover outgoing GC references.
 #[derive(Debug)]
@@ -91,22 +92,43 @@ impl<'a> Tracer<'a> {
 /// (nursery scavenging and Immix opportunistic evacuation).
 #[derive(Debug)]
 pub struct PointerUpdater<'a> {
-    forwarding: &'a HashMap<CompressedPtr, CompressedPtr>,
+    forwarding: &'a ForwardingTable,
+    /// Raw `[min, max)` bounds of the semi-space survivors were copied into.
+    young_range: (u32, u32),
+    /// Whether an updated field points into `young_range`. A minor scavenge reads this back to
+    /// learn, from the one pass that already visits every edge, whether an old-space cell still
+    /// belongs in the remembered set. A `Cell` because [`Self::update_field`] takes `&self`.
+    saw_young: Cell<bool>,
 }
 
 impl<'a> PointerUpdater<'a> {
     /// Creates a pointer updater backed by a Trusted Space forwarding table.
-    pub(crate) fn new(forwarding: &'a HashMap<CompressedPtr, CompressedPtr>) -> Self {
-        Self { forwarding }
+    pub(crate) fn new(forwarding: &'a ForwardingTable) -> Self {
+        Self::with_young_range(forwarding, (0, 0))
+    }
+
+    /// Like [`Self::new`], and also notes whether any visited field ends up inside the raw
+    /// address interval `[young_range.0, young_range.1)`.
+    pub(crate) fn with_young_range(
+        forwarding: &'a ForwardingTable,
+        young_range: (u32, u32),
+    ) -> Self {
+        Self {
+            forwarding,
+            young_range,
+            saw_young: Cell::new(false),
+        }
+    }
+
+    /// Whether a field visited since construction points into the young range.
+    pub(crate) const fn saw_young(&self) -> bool {
+        self.saw_young.get()
     }
 
     /// Resolves `ptr` through the forwarding map, returning `ptr` unchanged if not moved.
     #[must_use]
     pub fn forward(&self, ptr: CompressedPtr) -> CompressedPtr {
-        if ptr.is_null() {
-            return ptr;
-        }
-        self.forwarding.get(&ptr).copied().unwrap_or(ptr)
+        self.forwarding.resolve(ptr)
     }
 
     /// Legacy compatibility hook for compressed integers. Raw compressed integers are not
@@ -122,6 +144,9 @@ impl<'a> PointerUpdater<'a> {
         let next = self.forward(current);
         if next != current {
             field.raw.store(next.raw(), Ordering::Release);
+        }
+        if (self.young_range.0..self.young_range.1).contains(&next.raw()) {
+            self.saw_young.set(true);
         }
     }
 
@@ -144,8 +169,11 @@ impl<'a> PointerUpdater<'a> {
 /// barrier transactions; interior mutability does not grant an exception. They must not mutate
 /// object state while tracing, must be deterministic for an unchanged object, and must not panic.
 /// Incorrect implementations can make reachable objects collectable or leave stale forwarding
-/// addresses, so manual implementations are an explicit memory-safety proof obligation. The
-/// collector additionally rescans authoritative edge sets at safepoints as defense in depth.
+/// addresses, so manual implementations are an explicit memory-safety proof obligation.
+///
+/// As defense in depth, a minor scavenge re-reads the edges of every old-space cell whose type
+/// leaves [`Trace::BARRIERED_EDGES`] at its default. Types that set the constant are re-read only
+/// after a barrier transaction touched them.
 // SAFETY: implementors accept the complete-edge proof obligation documented above.
 pub unsafe trait Trace: 'static {
     /// Visits every outgoing GC reference held by `self`.
@@ -159,6 +187,20 @@ pub unsafe trait Trace: 'static {
     /// Defaults to `false` so barrier transactions and sweeping can skip
     /// DOM-slot ownership sync in O(1) for non-DOM cells.
     const MAY_HAVE_DOM_SLOT: bool = false;
+
+    /// Whether the outgoing edges of this type can change **only** while the collector has handed
+    /// out exclusive access to the cell (or inside [`crate::GcScope::write_field`]).
+    ///
+    /// Set this to `true` only when no edge slot is reachable for replacement through `&self`:
+    /// no `Mutex`, `RwLock`, `RefCell`, `Cell` or similar container may hold a [`GcField`]. The
+    /// collector then remembers old-space cells of the type exactly when a barrier transaction
+    /// opened them, and a minor scavenge no longer visits the rest of old space. Setting it on a
+    /// type that does move edges behind `&self` breaks the [`Trace`] safety contract: a young cell
+    /// reachable only through such an edge would be freed while still referenced.
+    ///
+    /// Defaults to `false`, which keeps every old-space cell of the type in the scan at each
+    /// minor safepoint.
+    const BARRIERED_EDGES: bool = false;
 
     /// Optional inline DOM [`NodeSlot`] owned by this GC cell for Dual-Region `SoA` reclamation.
     ///
@@ -351,6 +393,9 @@ unsafe impl<T: ?Sized + 'static> Trace for GcField<T> {
     fn update_pointers(&mut self, updater: &mut PointerUpdater<'_>) {
         updater.update_field(self);
     }
+
+    // The only `&self` store into the slot is `swap_with_barrier`, which `write_field` wraps.
+    const BARRIERED_EDGES: bool = true;
 }
 
 #[derive(Debug)]
@@ -463,10 +508,10 @@ impl RootRegistry {
         }
     }
 
-    pub(crate) fn apply_forwarding(&mut self, forwarding: &HashMap<CompressedPtr, CompressedPtr>) {
+    pub(crate) fn apply_forwarding(&mut self, forwarding: &ForwardingTable) {
         for slot in &mut self.slots {
             if slot.active
-                && let Some(&moved) = forwarding.get(&slot.ptr)
+                && let Some(moved) = forwarding.get(slot.ptr)
             {
                 slot.ptr = moved;
             }
@@ -549,6 +594,7 @@ macro_rules! impl_leaf_trace {
             unsafe impl Trace for $ty {
                 fn trace(&self, _tracer: &mut Tracer<'_>) {}
                 fn update_pointers(&mut self, _updater: &mut PointerUpdater<'_>) {}
+                const BARRIERED_EDGES: bool = true;
             }
         )*
     };
@@ -616,6 +662,8 @@ unsafe impl<T: Trace> Trace for DomNodeCell<T> {
     }
 
     const MAY_HAVE_DOM_SLOT: bool = true;
+
+    const BARRIERED_EDGES: bool = T::BARRIERED_EDGES;
 
     fn dom_node_slot(&self) -> Option<NodeSlot> {
         Some(self.slot)

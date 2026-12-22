@@ -8,10 +8,10 @@
 //! pointers are recorded in Trusted Space, remembered old-to-young references are updated,
 //! dead nursery objects are finalized, and From/To semi-spaces swap in microseconds.
 
-use std::collections::{BTreeSet, HashMap};
-
 use crate::cage::{CAGE_ALIGNMENT, CAGE_CHUNK_SIZE, CompressedPtr, HeapCage, align_up};
 use crate::error::GcError;
+use crate::forwarding::ForwardingTable;
+use crate::trusted_space::CellSet;
 
 /// One semi-space inside the nursery region of the 32 GiB cage.
 #[derive(Debug, Clone)]
@@ -50,6 +50,13 @@ impl SemiSpace {
 
     pub(crate) const fn capacity(&self) -> usize {
         self.capacity
+    }
+
+    /// Raw `[min, max)` compressed-pointer encoding bounds of the whole semi-space.
+    fn raw_range(&self) -> (u32, u32) {
+        let min_raw = u32::try_from(self.base_offset / CAGE_ALIGNMENT).unwrap_or(0);
+        let max_raw = u32::try_from(self.end_offset() / CAGE_ALIGNMENT).unwrap_or(u32::MAX);
+        (min_raw, max_raw)
     }
 
     pub(crate) fn try_bump_alloc(
@@ -105,62 +112,89 @@ impl SemiSpace {
     }
 }
 
-/// Precise remembered object set tracking old-to-young references.
+/// Old-space cells whose edges a minor scavenge has to read.
+///
+/// Spec: SPEC.md §9 (Generational Bump-Allocated Nursery, remembered sets).
+///
+/// `opened` is conservative by construction: the collector adds an old-space owner whenever it
+/// hands out `&mut` access to it, before any mutator code runs, instead of asking afterwards what
+/// that code wrote. An owner leaves the set only when a scavenge has read all of its edges and
+/// found none into the nursery. `unbarriered` holds the old-space cells whose type does not promise
+/// [`crate::Trace::BARRIERED_EDGES`]; they stay until they die.
 #[derive(Debug, Default)]
 pub(crate) struct RememberedSet {
-    old_owners: BTreeSet<CompressedPtr>,
+    opened: CellSet,
+    unbarriered: CellSet,
+    /// Owner most recently added to `opened`, so a run of stores into one container costs one
+    /// compare per store. Null whenever that owner may have left the set.
+    latest: CompressedPtr,
 }
 
 impl RememberedSet {
-    pub(crate) const fn new() -> Self {
-        Self {
-            old_owners: BTreeSet::new(),
-        }
-    }
-
-    /// Records an old-space object whose `GcField` was updated to point into the nursery.
-    pub(crate) fn record_old_to_young(&mut self, owner: CompressedPtr) {
-        if owner.offset().is_some() {
-            self.old_owners.insert(owner);
-        }
-    }
-
-    /// Returns `true` when `owner` is already recorded in the remembered set.
-    pub(crate) fn contains(&self, owner: CompressedPtr) -> bool {
-        self.old_owners.contains(&owner)
-    }
-
-    /// Returns all currently remembered old-space owners.
-    pub(crate) fn owners(&self) -> impl Iterator<Item = CompressedPtr> + '_ {
-        self.old_owners.iter().copied()
-    }
-
-    /// Number of remembered old-space owner objects.
-    pub(crate) fn owner_count(&self) -> usize {
-        self.old_owners.len()
-    }
-
-    /// Removes a swept or relocated old-space owner.
-    pub(crate) fn remove(&mut self, owner: CompressedPtr) {
-        self.old_owners.remove(&owner);
-    }
-
-    /// Replaces the remembered set with a freshly rebuilt set of old owners.
-    pub(crate) fn replace_owners(&mut self, new_owners: BTreeSet<CompressedPtr>) {
-        self.old_owners = new_owners;
-    }
-
-    /// Updates remembered old-space owner addresses after moving collection (e.g., Immix evacuation).
-    pub(crate) fn apply_forwarding(&mut self, forwarding: &HashMap<CompressedPtr, CompressedPtr>) {
-        if self.old_owners.is_empty() || forwarding.is_empty() {
+    /// Records an old-space owner whose edges may now point into the nursery.
+    #[inline]
+    pub(crate) fn record_opened(&mut self, owner: CompressedPtr) {
+        if owner == self.latest || owner.is_null() {
             return;
         }
-        let mut updated = BTreeSet::new();
-        for owner in std::mem::take(&mut self.old_owners) {
-            let next = forwarding.get(&owner).copied().unwrap_or(owner);
-            updated.insert(next);
+        self.opened.insert(owner);
+        self.latest = owner;
+    }
+
+    /// Records an old-space cell of a type without the barriered-edges promise.
+    pub(crate) fn record_unbarriered(&mut self, owner: CompressedPtr) {
+        if !owner.is_null() {
+            self.unbarriered.insert(owner);
         }
-        self.old_owners = updated;
+    }
+
+    /// Whether the next minor scavenge will read the edges of `owner`.
+    pub(crate) fn covers(&self, owner: CompressedPtr) -> bool {
+        self.opened.contains(&owner) || self.unbarriered.contains(&owner)
+    }
+
+    /// Every owner the next minor scavenge has to read, each exactly once.
+    pub(crate) fn owners(&self) -> impl Iterator<Item = CompressedPtr> + '_ {
+        let unopened = self
+            .unbarriered
+            .iter()
+            .filter(|owner| !self.opened.contains(owner));
+        self.opened.iter().chain(unopened).copied()
+    }
+
+    /// Number of old-space owners recorded by barriers or kept by the last scavenge.
+    pub(crate) fn owner_count(&self) -> usize {
+        self.opened.len()
+    }
+
+    /// Removes a swept old-space owner.
+    pub(crate) fn remove(&mut self, owner: CompressedPtr) {
+        self.opened.remove(&owner);
+        self.unbarriered.remove(&owner);
+        self.latest = CompressedPtr::NULL;
+    }
+
+    /// Replaces the opened owners with those a scavenge found to still point into the nursery.
+    pub(crate) fn replace_opened(&mut self, owners: &[CompressedPtr]) {
+        self.opened.clear();
+        self.opened.extend(owners.iter().copied());
+        self.latest = CompressedPtr::NULL;
+    }
+
+    /// Updates owner addresses after old-space cells moved (Immix evacuation).
+    pub(crate) fn apply_forwarding(&mut self, forwarding: &ForwardingTable) {
+        if forwarding.is_empty() {
+            return;
+        }
+        for owners in [&mut self.opened, &mut self.unbarriered] {
+            if owners.iter().any(|owner| forwarding.get(*owner).is_some()) {
+                *owners = owners
+                    .iter()
+                    .map(|owner| forwarding.resolve(*owner))
+                    .collect();
+            }
+        }
+        self.latest = CompressedPtr::NULL;
     }
 }
 
@@ -178,7 +212,7 @@ pub(crate) struct NurserySpace {
 
 impl NurserySpace {
     /// Initializes a From/To nursery pair inside `[base_offset, base_offset + 2 * semi_space_bytes)`.
-    pub(crate) const fn new(base_offset: usize, semi_space_bytes: usize, tenure_age: u8) -> Self {
+    pub(crate) fn new(base_offset: usize, semi_space_bytes: usize, tenure_age: u8) -> Self {
         let from_space = SemiSpace::new(base_offset, semi_space_bytes);
         let to_space = SemiSpace::new(base_offset + semi_space_bytes, semi_space_bytes);
         let max_obj = if semi_space_bytes / 8 > 4096 {
@@ -193,7 +227,7 @@ impl NurserySpace {
             region_end: base_offset + semi_space_bytes * 2,
             tenure_age,
             max_nursery_object_size: max_obj,
-            remembered: RememberedSet::new(),
+            remembered: RememberedSet::default(),
         }
     }
 
@@ -232,10 +266,13 @@ impl NurserySpace {
 
     /// Raw `[min, max)` compressed-pointer encoding bounds for From-Space.
     pub(crate) fn active_from_space_raw_range(&self) -> (u32, u32) {
-        let min_raw = u32::try_from(self.from_space.base_offset() / CAGE_ALIGNMENT).unwrap_or(0);
-        let max_raw =
-            u32::try_from(self.from_space.end_offset() / CAGE_ALIGNMENT).unwrap_or(u32::MAX);
-        (min_raw, max_raw)
+        self.from_space.raw_range()
+    }
+
+    /// Raw `[min, max)` compressed-pointer encoding bounds for To-Space, where a scavenge in
+    /// progress copies the survivors that stay young.
+    pub(crate) fn survivor_raw_range(&self) -> (u32, u32) {
+        self.to_space.raw_range()
     }
 
     /// Returns all cell addresses allocated or restored in the currently active From-Space.

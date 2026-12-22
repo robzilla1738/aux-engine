@@ -10,7 +10,7 @@
 //! - Out-of-cage hidden-class / shape descriptor slots (`ShapeDescriptor`)
 
 use std::any::{TypeId, type_name};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
@@ -83,6 +83,8 @@ impl std::hash::Hasher for CellHasher {
 pub(crate) type CellBuildHasher = std::hash::BuildHasherDefault<CellHasher>;
 /// Cell metadata map keyed by cage offset.
 pub(crate) type CellMap<V> = HashMap<CompressedPtr, V, CellBuildHasher>;
+/// Set of cells keyed by cage offset.
+pub(crate) type CellSet = HashSet<CompressedPtr, CellBuildHasher>;
 
 /// Tri-color SATB marking state for a GC cell (stored out-of-cage in Trusted Space).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -178,6 +180,9 @@ pub struct TypeDescriptor {
     pub concurrent_trace_safe: bool,
     /// `true` when `T::MAY_HAVE_DOM_SLOT` is set (e.g. `DomNodeCell<T>`).
     pub may_have_dom_slot: bool,
+    /// `true` when `T::BARRIERED_EDGES` is set, so an old-space cell of this type is visited by a
+    /// minor scavenge only after a barrier transaction opened it.
+    pub barriered_edges: bool,
     pub(crate) trace_fn: TraceFn,
     pub(crate) trace_sync_fn: Option<SyncTraceFn>,
     pub(crate) update_fn: UpdateFn,
@@ -572,6 +577,7 @@ impl TrustedSpace {
             align: align_of::<T>(),
             concurrent_trace_safe: trace_sync_fn.is_some(),
             may_have_dom_slot: T::MAY_HAVE_DOM_SLOT,
+            barriered_edges: T::BARRIERED_EDGES,
             trace_fn: trace_trampoline::<T>,
             trace_sync_fn,
             update_fn: update_trampoline::<T>,

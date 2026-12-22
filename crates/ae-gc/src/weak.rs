@@ -13,13 +13,13 @@
 #![allow(unsafe_code)]
 
 use std::any::{TypeId, type_name};
-use std::collections::HashMap;
 use std::fmt;
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use crate::cage::CompressedPtr;
+use crate::forwarding::ForwardingTable;
 use crate::rooting::{PointerUpdater, Trace, Tracer};
 
 static NEXT_WEAK_TABLE_ID: AtomicU64 = AtomicU64::new(1);
@@ -113,6 +113,9 @@ unsafe impl<T: 'static> Trace for WeakRef<T> {
 
     // Target relocation is handled directly in `WeakTable::apply_forwarding`.
     fn update_pointers(&mut self, _updater: &mut PointerUpdater<'_>) {}
+
+    // No strong edges at all.
+    const BARRIERED_EDGES: bool = true;
 }
 
 #[derive(Debug)]
@@ -269,10 +272,10 @@ impl WeakTable {
     }
 
     /// Updates live weak targets after moving GC (nursery scavenge or Immix evacuation).
-    pub(crate) fn apply_forwarding(&mut self, forwarding: &HashMap<CompressedPtr, CompressedPtr>) {
+    pub(crate) fn apply_forwarding(&mut self, forwarding: &ForwardingTable) {
         for slot in &mut self.slots {
             if let Some(target) = slot.target
-                && let Some(&moved) = forwarding.get(&target)
+                && let Some(moved) = forwarding.get(target)
             {
                 slot.target = Some(moved);
             }
@@ -407,20 +410,20 @@ impl FinalizationTable {
         fired
     }
 
-    pub(crate) fn apply_forwarding(&mut self, forwarding: &HashMap<CompressedPtr, CompressedPtr>) {
+    pub(crate) fn apply_forwarding(&mut self, forwarding: &ForwardingTable) {
         for entry in &mut self.entries {
-            if let Some(&moved) = forwarding.get(&entry.target) {
+            if let Some(moved) = forwarding.get(entry.target) {
                 entry.target = moved;
             }
             if let Some(held) = entry.held_gc
-                && let Some(&moved) = forwarding.get(&held)
+                && let Some(moved) = forwarding.get(held)
             {
                 entry.held_gc = Some(moved);
             }
         }
         for rec in &mut self.pending {
             if let Some(held) = rec.held_gc
-                && let Some(&moved) = forwarding.get(&held)
+                && let Some(moved) = forwarding.get(held)
             {
                 rec.held_gc = Some(moved);
             }
@@ -552,12 +555,12 @@ impl EphemeronTable {
     }
 
     /// Updates keys and values after moving collection.
-    pub(crate) fn apply_forwarding(&mut self, forwarding: &HashMap<CompressedPtr, CompressedPtr>) {
+    pub(crate) fn apply_forwarding(&mut self, forwarding: &ForwardingTable) {
         for entry in &mut self.entries {
-            if let Some(&moved_k) = forwarding.get(&entry.key) {
+            if let Some(moved_k) = forwarding.get(entry.key) {
                 entry.key = moved_k;
             }
-            if let Some(&moved_v) = forwarding.get(&entry.value) {
+            if let Some(moved_v) = forwarding.get(entry.value) {
                 entry.value = moved_v;
             }
         }

@@ -15,6 +15,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::cage::{CageMapping, CompressedPtr};
+use crate::forwarding::ForwardingTable;
 use crate::rooting::Tracer;
 use crate::trusted_space::{ConcurrentCellDirectory, MarkSlab};
 
@@ -710,28 +711,25 @@ impl SatbCoordinator {
     /// The caller must already have paused/quiesced the worker or be executing at a STW
     /// safepoint. Mark identity lives in the per-cell mark slot and therefore moves with the
     /// object; only these queued compressed addresses need rewriting.
-    pub(crate) fn apply_forwarding(
-        &self,
-        forwarding: &std::collections::HashMap<CompressedPtr, CompressedPtr>,
-    ) {
+    pub(crate) fn apply_forwarding(&self, forwarding: &ForwardingTable) {
         self.pause_worker();
         if let Ok(mut gray) = self.shared.gray_queue.lock() {
             for ptr in gray.iter_mut() {
-                if let Some(&moved) = forwarding.get(ptr) {
+                if let Some(moved) = forwarding.get(*ptr) {
                     *ptr = moved;
                 }
             }
         }
         if let Ok(mut mgray) = self.shared.mutator_gray_queue.lock() {
             for ptr in mgray.iter_mut() {
-                if let Some(&moved) = forwarding.get(ptr) {
+                if let Some(moved) = forwarding.get(*ptr) {
                     *ptr = moved;
                 }
             }
         }
         if let Ok(mut satb) = self.shared.satb_buffer.lock() {
             for ptr in &mut *satb {
-                if let Some(&moved) = forwarding.get(ptr) {
+                if let Some(moved) = forwarding.get(*ptr) {
                     *ptr = moved;
                 }
             }

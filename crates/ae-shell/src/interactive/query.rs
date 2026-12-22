@@ -339,6 +339,16 @@ impl InteractiveBrowser {
     pub fn has_active_dom_animations(&mut self) -> bool {
         let frame_ids: Vec<FrameId> = self.frames.keys().copied().collect();
         for frame_id in frame_ids {
+            if self.frame_is_busy(frame_id) {
+                if self
+                    .cached_states
+                    .get(&frame_id)
+                    .is_some_and(|state| state.active_transitions || state.pending_animation_events)
+                {
+                    return true;
+                }
+                continue;
+            }
             let Ok(state) = self.child_state(frame_id) else {
                 continue;
             };
@@ -359,6 +369,15 @@ impl InteractiveBrowser {
         let mut earliest: Option<i64> = None;
         let mut any_active = false;
         for frame_id in frame_ids {
+            if self.frame_is_busy(frame_id) {
+                if let Some(state) = self.cached_states.get(&frame_id) {
+                    any_active |= state.active_transitions || state.pending_animation_events;
+                    if let Some(deadline) = state.next_wake_deadline_ms {
+                        earliest = Some(earliest.map_or(deadline, |current| current.min(deadline)));
+                    }
+                }
+                continue;
+            }
             let Ok(state) = self.child_state_at(frame_id, now_ms) else {
                 continue;
             };
@@ -388,6 +407,9 @@ impl InteractiveBrowser {
         #[allow(clippy::cast_precision_loss)]
         let now = now_ms as f64;
         for frame_id in frame_ids {
+            if self.frame_is_busy(frame_id) {
+                continue;
+            }
             let _ =
                 self.kernel
                     .advance_animation_clock_frame(frame_id, child_now, &mut self.trace)?;
@@ -420,6 +442,9 @@ impl InteractiveBrowser {
         let child_now = now_ms.max(0) as u64;
         let mut shadow_errors = Vec::new();
         for frame_id in frame_ids {
+            if self.frame_is_busy(frame_id) {
+                continue;
+            }
             // The child owns the document, so its timers and animation frames
             // are the ones that mutate what is displayed and the ones whose
             // result the host reports.

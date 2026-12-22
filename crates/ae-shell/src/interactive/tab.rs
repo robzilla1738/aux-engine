@@ -484,6 +484,7 @@ impl InteractiveBrowser {
         if let Some(frame) = self.frames.get_mut(&frame_id) {
             frame.known_scroll = (state.scroll_x, state.scroll_y);
         }
+        self.cached_states.insert(frame_id, state.clone());
         if let Some(slot) = state.focused_handle.and_then(slot_from_handle) {
             self.note_child_handle(frame_id, slot);
         }
@@ -720,6 +721,82 @@ impl InteractiveBrowser {
         Ok(id)
     }
 
+    /// Sets the pending-request age after which a frame is flagged unresponsive.
+    pub const fn set_hang_threshold(&mut self, threshold: Duration) {
+        self.kernel.set_hang_threshold(threshold);
+    }
+
+    /// Bounds pointer, key, and IME input acknowledgements independently of
+    /// longer document loads.
+    pub const fn set_input_ack_timeout(&mut self, timeout: Duration) {
+        self.kernel.set_input_ack_timeout(timeout);
+    }
+
+    /// Whether the hang monitor currently marks `frame_id` unresponsive.
+    #[must_use]
+    pub fn is_frame_unresponsive(&self, frame_id: FrameId) -> bool {
+        self.kernel.is_frame_unresponsive(frame_id)
+    }
+
+    /// Whether any frame owned by this tab is currently marked unresponsive.
+    #[must_use]
+    pub fn has_unresponsive_frame(&self) -> bool {
+        !self.kernel.unresponsive_frames().is_empty()
+    }
+
+    /// Whether a cancelled task on `frame_id` is still awaiting its renderer
+    /// `Cancelled` acknowledgement.
+    #[must_use]
+    pub fn awaiting_cancel_ack(&self, frame_id: FrameId) -> bool {
+        self.kernel.awaiting_cancel_ack(frame_id)
+    }
+
+    /// Whether `frame_id` should skip synchronous UI-thread queries right now.
+    #[must_use]
+    pub fn frame_is_busy(&self, frame_id: FrameId) -> bool {
+        self.pending_on_frame(frame_id) > 0
+            || self.kernel.is_frame_unresponsive(frame_id)
+            || self.kernel.awaiting_cancel_ack(frame_id)
+    }
+
+    /// Whether any frame in this tab has pending work, is unresponsive, or is
+    /// awaiting a cancel acknowledgement.
+    #[must_use]
+    pub fn any_frame_busy(&self) -> bool {
+        !self.pending.is_empty()
+            || self.has_unresponsive_frame()
+            || self
+                .frames
+                .keys()
+                .any(|frame| self.kernel.awaiting_cancel_ack(*frame))
+    }
+
+    /// Cancels all in-flight work on `frame_id` without blocking the UI thread.
+    pub fn stop_frame(&mut self, frame_id: FrameId) -> usize {
+        let ids: Vec<ae_kernel::RequestId> = self
+            .pending
+            .iter()
+            .filter(|(_, pending)| pending.frame == frame_id)
+            .map(|(id, _)| *id)
+            .collect();
+        let stopped = self.kernel.stop_frame(frame_id, &mut self.trace);
+        for id in ids {
+            self.pending.remove(&id);
+            self.requests_settled = self.requests_settled.saturating_add(1);
+        }
+        stopped
+    }
+
+    /// Cancels all in-flight work across every frame in this tab without blocking.
+    pub fn stop_all_frames(&mut self) -> usize {
+        let frame_ids: Vec<FrameId> = self.frames.keys().copied().collect();
+        let mut stopped = 0_usize;
+        for frame_id in frame_ids {
+            stopped = stopped.saturating_add(self.stop_frame(frame_id));
+        }
+        stopped
+    }
+
     /// Polls every in-flight request without blocking and applies the answers.
     ///
     /// Requests whose deadline expired are settled here too. A stale refusal on
@@ -823,7 +900,13 @@ impl InteractiveBrowser {
                 if let ae_kernel::Outcome::Load(ref load) | ae_kernel::Outcome::Scroll(ref load) =
                     outcome
                 {
+                    if matches!(outcome, ae_kernel::Outcome::Load(_)) {
+                        self.cached_states.remove(&pending.frame);
+                    }
                     self.accept_presented(load, pending.document, pending.generation);
+                }
+                if let ae_kernel::Outcome::Dom(DomResult::State(ref state)) = outcome {
+                    self.cached_states.insert(pending.frame, state.clone());
                 }
                 if let ae_kernel::Outcome::Eval(ref eval) = outcome
                     && let Some(frame) = eval.frame.as_ref()

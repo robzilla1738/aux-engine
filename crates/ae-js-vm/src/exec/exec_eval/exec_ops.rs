@@ -4301,14 +4301,14 @@ impl<'gc> Interp<'gc> {
         // one at entry — the op runs before any body scope opens — and the
         // positional names ride the cell's key list, empty where a duplicate
         // shadow leaves the index unmapped.
-        let mut mapped = {
-            let frame = self.frames.last().ok_or_else(|| host("no frame"))?;
-            self.meta(frame.func)?.mapped_params.clone()
-        };
         // CreateMappedArgumentsObject links only the indices backed by an
         // actual argument — positions at or beyond the argument count never
         // enter the map even when a formal exists there (ECMA-262 §10.4.4.7).
-        mapped.truncate(count);
+        let mapped: Vec<String> = {
+            let frame = self.frames.last().ok_or_else(|| host("no frame"))?;
+            let formals = &self.byte_func(frame.func)?.mapped_params;
+            formals.iter().take(count).cloned().collect()
+        };
         let param_env = if mapped.is_empty() {
             None
         } else {
@@ -4618,7 +4618,7 @@ impl<'gc> Interp<'gc> {
         // The base constructor can collect, so reload the constructor from its frame.
         let callee = Val::from_cell(self.super_constructor(owner)?);
         let snap = self.func_snap(callee)?;
-        let inits = self.meta(snap.func_id)?.field_inits;
+        let inits = self.byte_func(snap.func_id)?.field_inits.clone();
         self.run_inits(&inits, result, snap.env, callee)
     }
 
@@ -4725,11 +4725,12 @@ impl<'gc> Interp<'gc> {
         } else {
             None
         };
-        let name = meta.name.clone();
+        let compiled = self.byte_func(func)?;
+        let name = compiled.name.clone().unwrap_or_default();
         // The closure carries its `[[SourceText]]` so `Function.prototype
         // .toString` stays correct even after the program that produced it is
         // no longer the running one (eval, other realms, snapshots).
-        let source = meta.source.clone().unwrap_or_default();
+        let source = compiled.source.clone();
         let length = f64::from(meta.length);
         let strict = meta.strict;
         let arrow = meta.arrow;
@@ -4755,7 +4756,7 @@ impl<'gc> Interp<'gc> {
             cell.env = token.field_option(env);
             cell.func_id = func;
             cell.name = name;
-            cell.text = source;
+            cell.source_text = source;
             cell.length = length;
             cell.strict = strict;
             cell.arrow = arrow;
@@ -4802,7 +4803,7 @@ impl<'gc> Interp<'gc> {
             false,
             true,
         )?;
-        let is_generator_fn = self.meta(func)?.is_generator && !meta.arrow;
+        let is_generator_fn = meta.is_generator && !meta.arrow;
         if is_generator_fn {
             let proto_parent = if meta.is_async {
                 self.async_generator_proto
@@ -10815,10 +10816,10 @@ impl<'gc> Interp<'gc> {
             return Ok(None);
         };
         let object = self.scope.get(cell).map_err(fail_gc)?;
-        if object.kind != KIND_FUNCTION || object.native_id != 0 || object.text.is_empty() {
+        if object.kind != KIND_FUNCTION || object.native_id != 0 {
             return Ok(None);
         }
-        Ok(Some(object.text.clone()))
+        Ok(object.source_text.as_deref().cloned())
     }
 
     pub(crate) fn binary(
@@ -12999,7 +13000,9 @@ impl<'gc> Interp<'gc> {
         if mark > self.arg_stack.len() {
             return Err(host("bad argument mark"));
         }
-        Ok(self.arg_stack.split_off(mark))
+        let mut args = self.slot_pool.take();
+        args.extend(self.arg_stack.drain(mark..));
+        Ok(args)
     }
 
     fn launch(
@@ -13155,7 +13158,7 @@ impl<'gc> Interp<'gc> {
             let arg_roots: Vec<_> = args.iter().map(|&a| vm.root_native(a)).collect();
             let instance = vm.make_instance(new_target_root.get(vm))?;
             let instance_root = vm.root_native(instance);
-            let inits = vm.meta(snap.func_id)?.field_inits;
+            let inits = vm.byte_func(snap.func_id)?.field_inits.clone();
             if !inits.is_empty() {
                 vm.run_inits(
                     &inits,
@@ -13512,10 +13515,14 @@ impl<'gc> Interp<'gc> {
         } else {
             None
         };
+        let regs = crate::frame::Registers::pooled(
+            value::u32_as_usize(meta.registers),
+            &mut self.slot_pool,
+        );
         self.frames.push(Frame {
             func,
             pc: 0,
-            regs: crate::frame::Registers::new(value::u32_as_usize(meta.registers)),
+            regs,
             env_base,
             entry_envs: env_base,
             this_bits: this.bits,
@@ -13720,7 +13727,10 @@ impl<'gc> Interp<'gc> {
             return Ok(());
         }
         self.envs.truncate(entry);
-        self.frames.pop();
+        if let Some(frame) = self.frames.pop() {
+            self.slot_pool.give(frame.regs.into_slots());
+            self.slot_pool.give(frame.args);
+        }
         if ctor_reference {
             return Err(self
                 .reference_error("Must call super constructor in derived class before returning"));

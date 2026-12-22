@@ -6,6 +6,8 @@
 
 use std::fmt;
 
+use ae_js_syntax::SourceText;
+
 /// Number, string, `BigInt`, or no payload. Booleans, null, and undefined are opcodes.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Constant {
@@ -82,7 +84,7 @@ pub struct ByteFunc {
     /// functions that have no source text: the script body, field
     /// initializers, static blocks, private installers, and the function
     /// produced by the `Function` constructor.
-    pub source: Option<String>,
+    pub source: Option<SourceText>,
 }
 
 /// Compiled script and the functions it closes over.
@@ -965,7 +967,7 @@ impl Program {
         write_u32(&mut out, u32_len(self.functions.len()));
         for func in &self.functions {
             write_opt_str(&mut out, func.name.as_deref());
-            write_opt_str(&mut out, func.source.as_deref());
+            write_opt_str(&mut out, func.source.as_deref().map(String::as_str));
             write_u32(&mut out, func.length);
             write_u32(&mut out, func.registers);
             out.push(u8::from(func.strict));
@@ -1052,7 +1054,7 @@ impl Program {
         for _ in 0..func_len {
             let name = read_opt_str(bytes, &mut i)?;
             let source = if with_source {
-                read_opt_str(bytes, &mut i)?
+                read_opt_str(bytes, &mut i)?.map(SourceText::new)
             } else {
                 None
             };

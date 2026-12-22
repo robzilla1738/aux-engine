@@ -165,7 +165,7 @@ mod tests {
             });
         };
         assert_eq!(
-            func.source.as_deref(),
+            func.source.as_deref().map(String::as_str),
             Some("function /*b*/ f /*c*/ ( ) /*d*/ { /*e*/ }")
         );
         let Some(Stmt::Class(class)) = parsed.body.get(1) else {
@@ -182,9 +182,12 @@ mod tests {
                 column: 1,
             });
         };
-        assert_eq!(func.source.as_deref(), Some("s ( ) { }"));
         assert_eq!(
-            class.source.as_deref(),
+            func.source.as_deref().map(String::as_str),
+            Some("s ( ) { }")
+        );
+        assert_eq!(
+            class.source.as_deref().map(String::as_str),
             Some("class C { static /*g*/ s ( ) { } }")
         );
         let Some(Stmt::Var { decls, .. }) = parsed.body.get(2) else {
@@ -201,7 +204,10 @@ mod tests {
                 column: 1,
             });
         };
-        assert_eq!(func.source.as_deref(), Some("( x ) /*h*/ => x"));
+        assert_eq!(
+            func.source.as_deref().map(String::as_str),
+            Some("( x ) /*h*/ => x")
+        );
         Ok(())
     }
 

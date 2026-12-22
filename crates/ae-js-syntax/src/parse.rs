@@ -237,10 +237,18 @@ pub fn parse_dynamic_function(
         is_async,
         is_generator,
         strict: directive,
+        mentions_arguments: parameter_parser.arguments_mentions != 0
+            || body_parser.arguments_mentions != 0,
         // The parameter and body texts were parsed separately; there is no
         // single production in the original source to slice.
         source: None,
     })
+}
+
+/// Whether an identifier token can name, or let code name, the enclosing
+/// function's arguments object. Escapes are already decoded in the token.
+fn may_reach_arguments(token: &Tok) -> bool {
+    matches!(token, Tok::Ident(name) if name == "arguments" || name == "eval")
 }
 
 struct Mark {
@@ -257,6 +265,9 @@ struct Parser<'a> {
     /// Byte offset just past the most recently consumed token. A function's
     /// `[[SourceText]]` ends here once its closing brace has been consumed.
     last_end: usize,
+    /// How many `arguments` and `eval` identifier tokens were read so far. The
+    /// count only grows: tokens read again after a rewind count again.
+    arguments_mentions: usize,
     in_async: bool,
     /// Module goal. `await` is reserved as a binding name in every nested
     /// function, not only in async functions.
@@ -318,6 +329,7 @@ impl<'a> Parser<'a> {
         let cur = lex.read(true)?;
         Ok(Self {
             lex,
+            arguments_mentions: usize::from(may_reach_arguments(&cur.kind)),
             cur,
             last_end: 0,
             in_async: false,
@@ -387,6 +399,9 @@ impl<'a> Parser<'a> {
         }
         self.last_end = self.cur.end;
         self.cur = self.lex.read(regex)?;
+        if may_reach_arguments(&self.cur.kind) {
+            self.arguments_mentions += 1;
+        }
         self.last_regex_flag = regex;
         Ok(())
     }
@@ -409,8 +424,8 @@ impl<'a> Parser<'a> {
     /// never produces. Transcoded eval source maps its unpaired-surrogate
     /// sentinels back to the replacement character, because a Rust `String`
     /// cannot carry the surrogate itself.
-    fn source_slice(&self, start: usize, end: usize) -> Option<String> {
-        self.lex.source_text(start, end)
+    fn source_slice(&self, start: usize, end: usize) -> Option<SourceText> {
+        self.lex.source_text(start, end).map(SourceText::new)
     }
 
     fn bump_if(&mut self, expected: Tok) -> Result<bool, SyntaxError> {
@@ -2956,6 +2971,7 @@ impl<'a> Parser<'a> {
             is_async,
             is_generator: false,
             strict,
+            mentions_arguments: true,
             source,
         }))
     }
@@ -3368,6 +3384,9 @@ impl<'a> Parser<'a> {
         let outer_generator_params = self.in_generator;
         self.in_generator = false;
         let outer_labels = std::mem::take(&mut self.active_labels);
+        // The current token is still the `(`, so everything the parameters
+        // and the body hold is read after this point.
+        let mentions_before = self.arguments_mentions;
         self.expect(Tok::LParen, "'('")?;
         let params_result = self.parse_params(depth + 1);
         self.in_generator = outer_generator_params;
@@ -3456,6 +3475,7 @@ impl<'a> Parser<'a> {
             is_async,
             is_generator,
             strict,
+            mentions_arguments: self.arguments_mentions != mentions_before,
             source,
         })
     }

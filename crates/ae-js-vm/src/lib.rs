@@ -6842,6 +6842,108 @@ probe(function() {
     }
 
     #[test]
+    fn function_source_text_survives_eval_collection_and_snapshot() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // `[[SourceText]]` belongs to the function, not to the program that
+        // happened to be running when it was created (ECMA-262 §20.2.3.5).
+        eval(
+            &mut realm,
+            "function outer() { return function inner(a) { return a; }; }
+             var kept = [outer(), outer(), (0, eval)('(function fromEval() { return 7; })')];
+             var shape = () => kept.map(String).join('|') + '|' + outer;",
+        )?;
+        let expected = "function inner(a) { return a; }|function inner(a) { return a; }|\
+                        function fromEval() { return 7; }|\
+                        function outer() { return function inner(a) { return a; }; }";
+        assert_eq!(eval(&mut realm, "shape()")?, expected);
+        realm.collect_minor()?;
+        realm.collect_minor()?;
+        assert_eq!(eval(&mut realm, "shape()")?, expected);
+        let saved = realm.snapshot()?;
+        eval(&mut realm, "kept = []; outer = null")?;
+        realm.restore(&saved)?;
+        assert_eq!(eval(&mut realm, "shape()")?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn arguments_object_is_observable_from_every_form_that_can_reach_it() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // ECMA-262 §10.2.11 steps 15 to 22. The object is only skipped when
+        // neither the function nor the arrows and direct evals inside it can
+        // name it, so each of these must still see its own call's arguments.
+        for (source, expected) in [
+            ("(function () { return arguments.length; })(1, 2)", "2"),
+            ("(function () { return (() => arguments[0])(); })(5)", "5"),
+            (
+                "(function () { return (() => () => arguments[1])()(); })(5, 6)",
+                "6",
+            ),
+            (
+                "(function () { return eval('arguments.length'); })(1, 2, 3)",
+                "3",
+            ),
+            (
+                "(function () { return (() => eval('arguments[0]'))(); })(8)",
+                "8",
+            ),
+            ("(function (a, b = arguments[0]) { return b; })(4)", "4"),
+            (
+                "(function (a = eval('arguments.length')) { return a; })()",
+                "0",
+            ),
+            (
+                "(function () { return `${arguments.length}`; })(1, 1, 1, 1)",
+                "4",
+            ),
+            ("(function () { return \\u0061rguments.length; })(1)", "1"),
+            (
+                "(function () { return { arguments }.arguments.length; })(1)",
+                "1",
+            ),
+            (
+                "(function () { class K { [arguments[0]]() { return 'm'; } } return new K().k(); })('k')",
+                "m",
+            ),
+            (
+                "(function () { return (function () { return arguments.length; })(1) + arguments.length; })(1, 2)",
+                "3",
+            ),
+            ("(function (a) { arguments[0] = 9; return a; })(1)", "9"),
+            (
+                "(function (a) { 'use strict'; arguments[0] = 9; return a; })(1)",
+                "1",
+            ),
+            ("(function () { return typeof arguments; })()", "object"),
+            ("(function (arguments) { return arguments; })(3)", "3"),
+            (
+                "(function () { var arguments; return arguments.length; })(1)",
+                "1",
+            ),
+            (
+                "(function () { with ({ x: 1 }) { return arguments.length + x; } })(1)",
+                "2",
+            ),
+            (
+                "({ get v() { return arguments.length; } }).v + ({ m() { return arguments[0]; } }).m('z')",
+                "0z",
+            ),
+            (
+                "[...(function* () { yield arguments.length; yield* arguments; })(1, 2)].join()",
+                "2,1,2",
+            ),
+            (
+                "Function('return arguments.length')(1, 2) + new Function('a = arguments.length', 'return a')()",
+                "2",
+            ),
+        ] {
+            assert_eq!(eval(&mut realm, source)?, expected, "{source}");
+        }
+        assert_throws(&mut realm, "(() => arguments)()", "ReferenceError")?;
+        Ok(())
+    }
+
+    #[test]
     fn dynamic_async_function_constructor_and_eval_environment_after_await() -> Result<(), VmError>
     {
         let mut realm = realm()?;

@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 use ae_gc::cage::CompressedPtr;
 use ae_gc::snapshot::{SnapshotCodec, SnapshotEdgeBuilder};
 use ae_gc::{GcField, PointerUpdater, SnapshotError, Trace, Tracer};
+use ae_js_syntax::SourceText;
 
 use crate::value;
 
@@ -852,11 +853,13 @@ pub(crate) struct JsCell {
     pub number: f64,
     /// Function name, error name, or binding name cache.
     pub name: String,
-    /// String contents, error message, regexp source, or — for a function
-    /// cell — the exact source text of the production that created it
-    /// (`[[SourceText]]`, ECMA-262 §20.2.3.5). Empty for built-ins, bound
-    /// functions, and other engine-made callables.
+    /// String contents, error message, or regexp source.
     pub text: String,
+    /// Exact source text of the production that created this function
+    /// (`[[SourceText]]`, ECMA-262 §20.2.3.5), shared with the compiled
+    /// function and every other closure over it. `None` for built-ins, bound
+    /// functions, other engine-made callables, and every non-function cell.
+    pub source_text: Option<SourceText>,
     /// `[[Prototype]]`.
     pub proto: GcField<JsCell>,
     /// Own string and symbol properties, in insertion order.
@@ -969,6 +972,7 @@ impl JsCell {
             number: 0.0,
             name: String::new(),
             text: String::new(),
+            source_text: None,
             proto: GcField::null(),
             props: Vec::new(),
             prop_index: None,
@@ -1505,7 +1509,12 @@ impl SnapshotCodec for JsCell {
         push_f64(&mut out, self.length);
         push_f64(&mut out, self.number);
         push_str(&mut out, &self.name);
-        push_str(&mut out, &self.text);
+        // A function keeps its source text in the `text` slot of the encoding,
+        // which no function cell uses for anything else.
+        push_str(
+            &mut out,
+            self.source_text.as_deref().map_or(&self.text, |text| text),
+        );
         push_str(&mut out, self.flags_str());
         let keys = self.keys_slice();
         push_u32(&mut out, u32_len(keys.len())?);
@@ -1664,7 +1673,12 @@ impl SnapshotCodec for JsCell {
         cell.length = cur.f64()?;
         cell.number = cur.f64()?;
         cell.name = cur.str()?;
-        cell.text = cur.str()?;
+        let text = cur.str()?;
+        if cell.kind == KIND_FUNCTION && cell.native_id == 0 && !text.is_empty() {
+            cell.source_text = Some(SourceText::new(text));
+        } else {
+            cell.text = text;
+        }
         let flags = cur.str()?;
         if !flags.is_empty() {
             cell.extra_mut().flags = flags;

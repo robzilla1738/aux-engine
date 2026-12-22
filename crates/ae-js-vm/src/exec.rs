@@ -2312,7 +2312,6 @@ struct Frame<'gc> {
 }
 
 struct Meta {
-    name: String,
     length: u32,
     registers: u32,
     strict: bool,
@@ -2326,13 +2325,8 @@ struct Meta {
     script: bool,
     is_async: bool,
     is_generator: bool,
-    field_inits: Vec<u32>,
     no_arguments: bool,
-    mapped_params: Vec<String>,
     non_simple_params: bool,
-    /// `[[SourceText]]` of a user-defined function; `None` for
-    /// engine-created functions (ECMA-262 §20.2.3.5).
-    source: Option<String>,
 }
 
 /// Per-module state for Cyclic Module evaluation (ECMA-262 §16.2.1.6).
@@ -2474,6 +2468,7 @@ pub(crate) struct Interp<'gc> {
     frames: Vec<Frame<'gc>>,
     envs: Vec<Gc<'gc, JsCell>>,
     arg_stack: Vec<Val<'gc>>,
+    slot_pool: crate::frame::SlotPool<'gc>,
     marks: Vec<usize>,
     /// Callee cells of in-flight native calls, innermost last. Natives run
     /// without bytecode frames, so error branding reads the active builtin's

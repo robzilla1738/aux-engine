@@ -384,7 +384,53 @@ pub(crate) struct Registers<'gc> {
     values: Vec<Val<'gc>>,
 }
 
+/// Slot buffers of finished calls, kept for the next ones.
+///
+/// Every bytecode call needs a register file and an argument list. Buffers go
+/// back empty, so nothing here is a root and no value outlives its frame.
+#[derive(Default)]
+pub(crate) struct SlotPool<'gc> {
+    free: Vec<Vec<Val<'gc>>>,
+}
+
+impl<'gc> SlotPool<'gc> {
+    /// Buffers kept at most: enough for the call depth ordinary code moves
+    /// through, without holding what one deep recursion needed.
+    const MAX_BUFFERS: usize = 64;
+    /// Larger buffers go back to the allocator.
+    const MAX_SLOTS: usize = 256;
+
+    /// An empty buffer, reused when one is available.
+    pub(crate) fn take(&mut self) -> Vec<Val<'gc>> {
+        self.free.pop().unwrap_or_default()
+    }
+
+    /// Returns a finished call's buffer.
+    pub(crate) fn give(&mut self, mut buffer: Vec<Val<'gc>>) {
+        if buffer.capacity() == 0
+            || buffer.capacity() > Self::MAX_SLOTS
+            || self.free.len() >= Self::MAX_BUFFERS
+        {
+            return;
+        }
+        buffer.clear();
+        self.free.push(buffer);
+    }
+}
+
 impl<'gc> Registers<'gc> {
+    /// `count` undefined slots in a buffer from `pool`.
+    pub(crate) fn pooled(count: usize, pool: &mut SlotPool<'gc>) -> Self {
+        let mut values = pool.take();
+        values.resize(count, Val::undef());
+        Self { values }
+    }
+
+    /// Gives the storage up, for [`SlotPool::give`].
+    pub(crate) fn into_slots(self) -> Vec<Val<'gc>> {
+        self.values
+    }
+
     /// `count` undefined slots.
     pub(crate) fn new(count: usize) -> Self {
         Self {

@@ -620,6 +620,7 @@ impl<'gc> Interp<'gc> {
             frames: Vec::new(),
             envs: Vec::new(),
             arg_stack: Vec::new(),
+            slot_pool: crate::frame::SlotPool::default(),
             marks: Vec::new(),
             native_callees: Vec::new(),
             resume_pins: Vec::new(),

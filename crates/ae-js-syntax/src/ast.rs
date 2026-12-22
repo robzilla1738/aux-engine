@@ -2,6 +2,16 @@
 //!
 //! Spec: ECMA-262 §13 (statements), §14 (functions), §15 (classes), Annex B.
 
+use std::sync::Arc;
+
+/// `[[SourceText]]` of a function or class (ECMA-262 §20.2.3.5).
+///
+/// Shared by the syntax tree, the compiled function, and every closure made
+/// from it, because a bundle's outer functions can span most of the script.
+/// The handle is one word wide: every engine object has room for one, and only
+/// functions use it.
+pub type SourceText = Arc<String>;
+
 /// How a numeric literal was spelled. Strict mode rejects the legacy forms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NumericLegacy {
@@ -118,6 +128,14 @@ pub struct Func {
     pub is_generator: bool,
     /// Inherited strictness or a `"use strict"` prologue.
     pub strict: bool,
+    /// The identifier `arguments` or `eval` occurs somewhere in the parameters
+    /// or body, nested functions and property names included. When it does
+    /// not, neither a reference nor a direct eval can reach the function's
+    /// arguments object, so creating it is unobservable (ECMA-262 §10.2.11
+    /// steps 15–22). May also be `true` when the token right after the function
+    /// is one of the two, and always is for arrows, which have no such object of
+    /// their own; both only cost the allocation.
+    pub mentions_arguments: bool,
     /// Exact source text of the production that created this function
     /// (`FunctionDeclaration`, `MethodDefinition`, `ArrowFunction`, ...),
     /// byte-for-byte and with line terminators unnormalised. This is the
@@ -126,7 +144,7 @@ pub struct Func {
     /// engine synthesizes without source text (the `Function` constructor
     /// and eval's parameter/body split), which fall back to the
     /// NativeFunction form.
-    pub source: Option<String>,
+    pub source: Option<SourceText>,
 }
 
 /// Class declaration or expression.
@@ -144,7 +162,7 @@ pub struct Class {
     /// Exact source text of the `ClassDeclaration` / `ClassExpression`,
     /// decorators included. A class constructor's `[[SourceText]]` is the
     /// class itself, not its `constructor` method (ECMA-262 §20.2.3.5).
-    pub source: Option<String>,
+    pub source: Option<SourceText>,
 }
 
 /// One class element.

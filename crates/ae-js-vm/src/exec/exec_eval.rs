@@ -2254,14 +2254,20 @@ impl<'gc> Interp<'gc> {
         }
     }
 
-    pub(super) fn meta(&self, id: u32) -> Result<Meta, Fail<'gc>> {
-        let func = self
-            .program
+    /// The compiled function behind `id` in the running program.
+    pub(super) fn byte_func(&self, id: u32) -> Result<&ae_js_bytecode::ByteFunc, Fail<'gc>> {
+        self.program
             .functions
             .get(value::u32_as_usize(id))
-            .ok_or_else(|| host("bad function"))?;
+            .ok_or_else(|| host("bad function"))
+    }
+
+    /// The fixed-size facts about a function that every call needs. Its name,
+    /// source text, and parameter lists stay in the program: read them through
+    /// [`Self::byte_func`] where they are used.
+    pub(super) fn meta(&self, id: u32) -> Result<Meta, Fail<'gc>> {
+        let func = self.byte_func(id)?;
         Ok(Meta {
-            name: func.name.clone().unwrap_or_default(),
             length: func.length,
             registers: func.registers,
             strict: func.strict,
@@ -2273,11 +2279,8 @@ impl<'gc> Interp<'gc> {
             script: func.script,
             is_async: func.is_async,
             is_generator: func.is_generator,
-            field_inits: func.field_inits.clone(),
             no_arguments: func.no_arguments,
-            mapped_params: func.mapped_params.clone(),
             non_simple_params: func.non_simple_params,
-            source: func.source.clone(),
         })
     }
 

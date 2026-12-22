@@ -66,8 +66,28 @@ pub enum CodegenError {
     RegisterAllocation,
     /// Spill slots did not fit in one `sub sp` immediate.
     FrameTooLarge,
-    /// The encoder was asked to emit an immediate it cannot represent.
+    /// An immediate or operand is outside the instruction encoding range.
     Encode,
+    /// A label was bound more than once.
+    DuplicateLabel {
+        /// Label identifier.
+        id: u32,
+    },
+    /// A branch or PC-relative reference targeted a label that was never bound.
+    UnboundLabel {
+        /// Label identifier.
+        id: u32,
+    },
+    /// A branch or PC-relative displacement did not fit its instruction field.
+    BranchOutOfRange {
+        /// Byte offset from the referencing instruction to the target.
+        offset: i64,
+    },
+    /// A register index was outside the architecture's register file.
+    InvalidRegister {
+        /// Rejected register index.
+        reg: u8,
+    },
     /// Machine code was empty or not a multiple of four bytes.
     TruncatedCode,
     /// The byte emulator found an encoding this core does not produce.
@@ -135,6 +155,12 @@ impl fmt::Display for CodegenError {
             Self::RegisterAllocation => formatter.write_str("register allocation failed"),
             Self::FrameTooLarge => formatter.write_str("spill frame does not fit an add immediate"),
             Self::Encode => formatter.write_str("instruction immediate is not encodable"),
+            Self::DuplicateLabel { id } => write!(formatter, "label {id} was bound more than once"),
+            Self::UnboundLabel { id } => write!(formatter, "label {id} was never bound"),
+            Self::BranchOutOfRange { offset } => {
+                write!(formatter, "branch displacement {offset} is out of range")
+            }
+            Self::InvalidRegister { reg } => write!(formatter, "invalid register index {reg}"),
             Self::TruncatedCode => formatter.write_str("machine code is empty or misaligned"),
             Self::UnknownInstruction { word } => {
                 write!(formatter, "unknown instruction word {word:#010x}")

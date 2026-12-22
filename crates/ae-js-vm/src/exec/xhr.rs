@@ -166,14 +166,14 @@ fn alloc_tagged_proto<'gc>(
 ) -> Result<Gc<'gc, JsCell>, GcError> {
     let proto = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_ORDINARY);
-        cell.proto = token.field(parent_proto);
+        cell.set_proto(token.field(parent_proto));
         cell
     })?;
     let tag = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(crate::cell::KIND_STRING);
-        cell.extensible = false;
-        name.clone_into(&mut cell.text);
-        cell.proto = token.field(string_proto);
+        cell.set_extensible(false);
+        cell.assign_text(name);
+        cell.set_proto(token.field(string_proto));
         cell
     })?;
     def_gc_key(
@@ -207,7 +207,7 @@ fn install_iface<'gc>(
         function_proto,
         constructible,
     )?;
-    scope.write_field(ctor, |cell| &cell.proto, Some(parent_ctor))?;
+    scope.write_field(ctor, |cell| cell.proto(), Some(parent_ctor))?;
     def_gc(scope, ctor, "prototype", proto, false, false, false)?;
     def_gc(scope, proto, "constructor", ctor, true, false, true)?;
     def_gc(scope, global, name, ctor, true, false, true)?;
@@ -480,10 +480,10 @@ impl<'gc> Interp<'gc> {
         let time_stamp = self.dom_event_next_time_stamp()?;
         let cell = self.alloc_with(|token| {
             let mut c = JsCell::blank(KIND_DOM_EVENT);
-            c.proto = token.field(proto);
-            c.primitive_id = flags;
-            type_name.clone_into(&mut c.text);
-            c.number = time_stamp;
+            c.set_proto(token.field(proto));
+            c.set_primitive_id(flags);
+            c.assign_text(type_name);
+            c.set_number(time_stamp);
             c
         })?;
         let val = Val::from_cell(cell);
@@ -550,9 +550,9 @@ impl<'gc> Interp<'gc> {
         let xhr_key = self.dom_event_target_allocate_key()?;
         let xhr_cell = self.alloc_with(|token| {
             let mut obj = JsCell::blank(KIND_DOM_EVENT_TARGET);
-            obj.proto = token.field(xhr_proto);
-            BRAND_XHR.clone_into(&mut obj.name);
-            obj.text.clone_from(&xhr_key);
+            obj.set_proto(token.field(xhr_proto));
+            obj.assign_name(BRAND_XHR);
+            obj.assign_text(&xhr_key);
             obj
         })?;
         let xhr = apply_new_target(self, Val::from_cell(xhr_cell), new_target)?;
@@ -561,9 +561,9 @@ impl<'gc> Interp<'gc> {
         let upload_key = self.dom_event_target_allocate_key()?;
         let upload_cell = self.alloc_with(|token| {
             let mut obj = JsCell::blank(KIND_DOM_EVENT_TARGET);
-            obj.proto = token.field(upload_proto);
-            BRAND_XHR_UPLOAD.clone_into(&mut obj.name);
-            obj.text.clone_from(&upload_key);
+            obj.set_proto(token.field(upload_proto));
+            obj.assign_name(BRAND_XHR_UPLOAD);
+            obj.assign_text(&upload_key);
             obj
         })?;
         let upload = Val::from_cell(upload_cell);
@@ -611,10 +611,10 @@ impl<'gc> Interp<'gc> {
             return Err(self.type_error("Illegal invocation"));
         }
         let obj = self.scope.get(cell).map_err(fail_gc)?;
-        if obj.name != BRAND_XHR {
+        if obj.name() != BRAND_XHR {
             return Err(self.type_error("Illegal invocation"));
         }
-        Ok(obj.text.clone())
+        Ok(obj.text().to_owned())
     }
 
     fn require_xhr_et_key(
@@ -629,11 +629,11 @@ impl<'gc> Interp<'gc> {
             return Err(self.type_error("Illegal invocation"));
         }
         let obj = self.scope.get(cell).map_err(fail_gc)?;
-        let valid = obj.name == BRAND_XHR || (allow_upload && obj.name == BRAND_XHR_UPLOAD);
+        let valid = obj.name() == BRAND_XHR || (allow_upload && obj.name() == BRAND_XHR_UPLOAD);
         if !valid {
             return Err(self.type_error("Illegal invocation"));
         }
-        Ok(obj.text.clone())
+        Ok(obj.text().to_owned())
     }
 
     fn xhr_state(&mut self, key: &str) -> Result<Val<'gc>, Fail<'gc>> {
@@ -1731,10 +1731,10 @@ impl<'gc> Interp<'gc> {
         let time_stamp = self.dom_event_next_time_stamp()?;
         let cell = self.alloc_with(|token| {
             let mut c = JsCell::blank(KIND_DOM_EVENT);
-            c.proto = token.field(proto);
-            c.primitive_id = FLAG_INITIALIZED | FLAG_TRUSTED;
-            event_type.clone_into(&mut c.text);
-            c.number = time_stamp;
+            c.set_proto(token.field(proto));
+            c.set_primitive_id(FLAG_INITIALIZED | FLAG_TRUSTED);
+            c.assign_text(event_type);
+            c.set_number(time_stamp);
             c
         })?;
         let event = Val::from_cell(cell);

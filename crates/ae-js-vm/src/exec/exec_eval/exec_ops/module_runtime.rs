@@ -106,7 +106,7 @@ impl<'gc> Interp<'gc> {
     }
 
     fn module_index(&self, cell: Gc<'gc, JsCell>) -> Result<usize, Fail<'gc>> {
-        let id = self.scope.get(cell).map_err(fail_gc)?.primitive_id;
+        let id = self.scope.get(cell).map_err(fail_gc)?.primitive_id();
         let index = usize::try_from(id).unwrap_or(usize::MAX);
         if index >= self.module_graph.len() {
             return Err(host("module namespace is outside the active graph"));
@@ -133,8 +133,8 @@ impl<'gc> Interp<'gc> {
         // Keep the referrer with the closure, independent of subsequent graphs.
         self.scope
             .mutate_cell(env, |cell, _| {
-                cell.primitive_id = 1;
-                cell.name = id;
+                cell.set_primitive_id(1);
+                cell.set_name(id);
             })
             .map_err(fail_gc)?;
         self.module_envs.push(env);
@@ -275,7 +275,7 @@ impl<'gc> Interp<'gc> {
 
     fn namespace_is_deferred(&self, cell: Gc<'gc, JsCell>) -> Result<bool, Fail<'gc>> {
         let object = self.scope.get(cell).map_err(fail_gc)?;
-        Ok(object.kind == KIND_MODULE_NS && object.arrow)
+        Ok(object.kind() == KIND_MODULE_NS && object.arrow())
     }
 
     fn defer_symbol_like(&self, cell: Gc<'gc, JsCell>, name: &str) -> Result<bool, Fail<'gc>> {
@@ -574,7 +574,7 @@ impl<'gc> Interp<'gc> {
         let Some(cell) = callee.cell() else {
             return Err(host("module reaction is not a function"));
         };
-        let id = self.scope.get(cell).map_err(fail_gc)?.primitive_id;
+        let id = self.scope.get(cell).map_err(fail_gc)?.primitive_id();
         let index = usize::try_from(id).unwrap_or(usize::MAX);
         if index >= self.module_progress.len() {
             return Err(host("module reaction index is outside the graph"));
@@ -837,10 +837,10 @@ impl<'gc> Interp<'gc> {
         let id = u32::try_from(module).unwrap_or(u32::MAX);
         let cell = self.alloc_with(|token| {
             let mut object = JsCell::blank(KIND_MODULE_NS);
-            object.primitive_id = id;
-            object.env = token.field(env);
+            object.set_primitive_id(id);
+            object.set_env(token.field(env));
             // `arrow` marks a deferred namespace. Namespaces are not functions.
-            object.arrow = deferred;
+            object.set_arrow(deferred);
             object
         })?;
         let cell_root = self.root_cell(cell);
@@ -861,7 +861,7 @@ impl<'gc> Interp<'gc> {
         let cell = cell_root.get(self);
         self.scope
             .mutate_cell(cell, |object, _| {
-                object.extensible = false;
+                object.set_extensible(false);
             })
             .map_err(fail_gc)?;
         let env = self.module_env(module)?;
@@ -920,8 +920,8 @@ impl<'gc> Interp<'gc> {
                 .scope
                 .get(env_root.get(vm))
                 .map_err(fail_gc)?
-                .name
-                .clone();
+                .name()
+                .to_owned();
             let url = vm.new_string(&id)?;
             vm.def_val(
                 obj_root.get(vm),
@@ -936,11 +936,11 @@ impl<'gc> Interp<'gc> {
                 .scope
                 .alloc_with(|token| {
                     let mut cell = JsCell::blank(crate::cell::KIND_FUNCTION);
-                    cell.proto = token.field(func_proto);
-                    cell.native_id = crate::native::N_IMPORT_META_RESOLVE;
-                    cell.length = 1.0;
-                    "resolve".clone_into(&mut cell.name);
-                    id.clone_into(&mut cell.text);
+                    cell.set_proto(token.field(func_proto));
+                    cell.set_native_id(crate::native::N_IMPORT_META_RESOLVE);
+                    cell.set_length(1.0);
+                    cell.assign_name("resolve");
+                    cell.assign_text(&id);
                     cell
                 })
                 .map_err(fail_gc)?;
@@ -967,7 +967,12 @@ impl<'gc> Interp<'gc> {
         let Some(callee_cell) = callee.cell else {
             return Err(self.type_error("Illegal invocation"));
         };
-        let base = self.scope.get(callee_cell).map_err(fail_gc)?.text.clone();
+        let base = self
+            .scope
+            .get(callee_cell)
+            .map_err(fail_gc)?
+            .text()
+            .to_owned();
         let specifier = self.to_string(args.first().copied().unwrap_or_else(Val::undef))?;
         let resolved = crate::module_rec::resolve_specifier_with_map(
             &base,
@@ -992,12 +997,12 @@ impl<'gc> Interp<'gc> {
             }
             seen.push(raw);
             let object = self.scope.get(cell).map_err(fail_gc)?;
-            if object.kind == KIND_ENV && object.primitive_id != 0 {
+            if object.kind() == KIND_ENV && object.primitive_id() != 0 {
                 return Ok(Some(cell));
             }
             env = self
                 .scope
-                .read_field(cell, |object| &object.parent)
+                .read_field(cell, |object| object.parent())
                 .map_err(fail_gc)?;
         }
         Ok(None)
@@ -1099,7 +1104,7 @@ impl<'gc> Interp<'gc> {
         if self.kind(cell)? != KIND_MODULE_SOURCE {
             return Ok(Val::undef());
         }
-        let name = self.scope.get(cell).map_err(fail_gc)?.name.clone();
+        let name = self.scope.get(cell).map_err(fail_gc)?.name().to_owned();
         if name.is_empty() {
             return Ok(Val::undef());
         }
@@ -1137,8 +1142,8 @@ impl<'gc> Interp<'gc> {
         };
         let instance = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_MODULE_SOURCE);
-            cell.proto = token.field(class_proto_cell);
-            "ModuleSource".clone_into(&mut cell.name);
+            cell.set_proto(token.field(class_proto_cell));
+            cell.assign_name("ModuleSource");
             cell
         })?;
         let object = Val::from_cell(instance);
@@ -1167,7 +1172,7 @@ impl<'gc> Interp<'gc> {
         let global = self.active_realm_global()?;
         let slots = self
             .scope
-            .read_field(global, |cell| &cell.target)
+            .read_field(global, |cell| cell.target())
             .map_err(fail_gc)?
             .ok_or_else(|| host("realm global lacks its intrinsic table"))?;
         let proto = self.get_str(Val::from_cell(slots), "ams_proto")?;
@@ -1201,7 +1206,7 @@ impl<'gc> Interp<'gc> {
 
     pub(crate) fn import_referrer(&self) -> Result<String, Fail<'gc>> {
         match self.active_module_env()? {
-            Some(env) => Ok(self.scope.get(env).map_err(fail_gc)?.name.clone()),
+            Some(env) => Ok(self.scope.get(env).map_err(fail_gc)?.name().to_owned()),
             None => Ok(self.script_referrer.clone()),
         }
     }

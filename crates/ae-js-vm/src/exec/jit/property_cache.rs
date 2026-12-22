@@ -199,9 +199,9 @@ impl PropertyCache {
         // is the ordinary `[[Set]]` outcome only for the same kinds, and an
         // array-index name is resolved before the property list even there.
         let servable = match receiver {
-            OwnReceiver::Ordinary => object.kind == KIND_ORDINARY,
+            OwnReceiver::Ordinary => object.kind() == KIND_ORDINARY,
             OwnReceiver::IndexedLoad => matches!(
-                object.kind,
+                object.kind(),
                 KIND_ORDINARY | KIND_FUNCTION | KIND_ARRAY | KIND_ARGUMENTS
             ),
         };
@@ -332,7 +332,7 @@ fn probe(
 ) -> Result<Option<OwnSlot>, CacheMiss> {
     let Some(prop) = usize::try_from(slot)
         .ok()
-        .and_then(|index| object.props.get(index))
+        .and_then(|index| object.props().get(index))
     else {
         return Ok(None);
     };
@@ -474,7 +474,7 @@ mod tests {
         let mut cell = object(&[("x", 1.0)]);
         // The crate's accessor shape: no getter or setter function is needed
         // for the cache to refuse it.
-        cell.props[0].accessor = true;
+        cell.props_mut()[0].accessor = true;
         assert_eq!(
             cache.resolve(&cell, "x", PropertySiteKind::Load, OwnReceiver::Ordinary),
             Err(CacheMiss::Accessor)
@@ -486,7 +486,7 @@ mod tests {
     fn a_read_only_property_refuses_a_store_but_serves_a_load() {
         let mut cache = PropertyCache::new();
         let mut cell = object(&[("x", 1.0)]);
-        cell.props[0].writable = false;
+        cell.props_mut()[0].writable = false;
         assert_eq!(
             cache.resolve(&cell, "x", PropertySiteKind::Store, OwnReceiver::Ordinary),
             Err(CacheMiss::ReadOnly)
@@ -502,9 +502,7 @@ mod tests {
     fn an_exotic_receiver_or_index_name_refuses_a_store() {
         let mut cache = PropertyCache::new();
         let mut array = JsCell::blank(crate::cell::KIND_ARRAY);
-        array
-            .props
-            .push(Prop::data(Key::Str("x".into()), value::float_bits(1.0)));
+        array.push_prop(Prop::data(Key::Str("x".into()), value::float_bits(1.0)));
         assert_eq!(
             cache.resolve(&array, "x", PropertySiteKind::Store, OwnReceiver::Ordinary),
             Err(CacheMiss::NotPlainObject)

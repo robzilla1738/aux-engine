@@ -369,7 +369,7 @@ impl<'gc> Interp<'gc> {
     }
 
     pub(crate) fn style_mode(&mut self, cell: Gc<'gc, JsCell>) -> Result<u32, Fail<'gc>> {
-        Ok(self.scope.get(cell).map_err(fail_gc)?.primitive_id)
+        Ok(self.scope.get(cell).map_err(fail_gc)?.primitive_id())
     }
 
     fn ensure_style_writable(&mut self, cell: Gc<'gc, JsCell>) -> Result<(), Fail<'gc>> {
@@ -383,7 +383,7 @@ impl<'gc> Interp<'gc> {
     }
 
     fn style_element(&mut self, cell: Gc<'gc, JsCell>) -> Result<u64, Fail<'gc>> {
-        let text = self.scope.get(cell).map_err(fail_gc)?.text.clone();
+        let text = self.scope.get(cell).map_err(fail_gc)?.text().to_owned();
         text.parse::<u64>()
             .map_err(|_| host("CSSStyleDeclaration holds a corrupt element handle"))
     }
@@ -402,7 +402,7 @@ impl<'gc> Interp<'gc> {
         &mut self,
         cell: Gc<'gc, JsCell>,
     ) -> Result<Option<Gc<'gc, JsCell>>, Fail<'gc>> {
-        let raw = self.scope.get(cell).map_err(fail_gc)?.target.raw();
+        let raw = self.scope.get(cell).map_err(fail_gc)?.target().raw();
         if raw.is_null() {
             Ok(None)
         } else {
@@ -498,7 +498,7 @@ impl<'gc> Interp<'gc> {
                 let Some(rule) = self.style_owner_rule(cell)? else {
                     return Ok(Vec::new());
                 };
-                let text = self.scope.get(rule).map_err(fail_gc)?.text.clone();
+                let text = self.scope.get(rule).map_err(fail_gc)?.text().to_owned();
                 self.parse_validated_block(&text)
             }
             _ => Ok(Vec::new()),
@@ -519,7 +519,7 @@ impl<'gc> Interp<'gc> {
                 };
                 self.scope
                     .mutate_cell(rule, |r, _| {
-                        text.clone_into(&mut r.text);
+                        r.assign_text(&text);
                     })
                     .map_err(fail_gc)?;
                 self.cssom_flush_rule_mutation(rule)
@@ -635,11 +635,11 @@ impl<'gc> Interp<'gc> {
             .map_err(fail_gc)?;
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_DOM_STYLE);
-            cell.proto = token.field(proto);
-            cell.primitive_id = STYLE_COMPUTED;
-            cell.text = handle.to_string();
+            cell.set_proto(token.field(proto));
+            cell.set_primitive_id(STYLE_COMPUTED);
+            cell.set_text(handle.to_string());
             if let Some(pseudo) = pseudo {
-                cell.extra_mut().keys.push(pseudo);
+                cell.extra_mut().keys_mut().push(pseudo);
             }
             cell
         })?;
@@ -657,9 +657,9 @@ impl<'gc> Interp<'gc> {
             .map_err(fail_gc)?;
         self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_DOM_STYLE);
-            cell.proto = token.field(proto);
-            cell.primitive_id = STYLE_RULE;
-            cell.target = token.field(rule_cell);
+            cell.set_proto(token.field(proto));
+            cell.set_primitive_id(STYLE_RULE);
+            cell.set_target(token.field(rule_cell));
             cell
         })
     }
@@ -690,9 +690,9 @@ impl<'gc> Interp<'gc> {
             .map_err(fail_gc)?;
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_DOM_STYLE);
-            cell.proto = token.field(proto);
-            cell.primitive_id = STYLE_INLINE;
-            cell.text = element.to_string();
+            cell.set_proto(token.field(proto));
+            cell.set_primitive_id(STYLE_INLINE);
+            cell.set_text(element.to_string());
             cell
         })?;
         let value = Val::from_cell(cell);

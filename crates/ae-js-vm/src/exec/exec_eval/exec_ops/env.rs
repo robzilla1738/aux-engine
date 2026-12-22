@@ -72,7 +72,7 @@ impl<'gc> Interp<'gc> {
         // reads it directly rather than walking.
         self.scope
             .mutate_cell_payload(env, |cell| {
-                cell.derived = true;
+                cell.set_derived(true);
             })
             .map_err(fail_gc)?;
         let frame = self.frames.last_mut().ok_or_else(|| host("no frame"))?;
@@ -726,10 +726,10 @@ impl<'gc> Interp<'gc> {
     ) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
         self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_ENV);
-            cell.derived = derived;
-            cell.with_obj = with_obj;
-            cell.parent = token.field_option(parent);
-            cell.target = token.field_option(target);
+            cell.set_derived(derived);
+            cell.set_with_obj(with_obj);
+            cell.set_parent(token.field_option(parent));
+            cell.set_target(token.field_option(target));
             cell
         })
     }
@@ -739,13 +739,13 @@ impl<'gc> Interp<'gc> {
         // edges are validated individually by `resolve_field`.
         let object = self.scope.get(env).map_err(fail_gc)?;
         Ok(EnvSnap {
-            derived: object.derived,
-            parent: self.scope.resolve_field(&object.parent).map_err(fail_gc)?,
+            derived: object.derived(),
+            parent: self.scope.resolve_field(object.parent()).map_err(fail_gc)?,
         })
     }
 
     fn env_parent_null(&self, env: Gc<'gc, JsCell>) -> Result<bool, Fail<'gc>> {
-        Ok(self.scope.get(env).map_err(fail_gc)?.parent.is_null())
+        Ok(self.scope.get(env).map_err(fail_gc)?.parent().is_null())
     }
 
     pub(super) fn var_env(&self) -> Result<Option<Gc<'gc, JsCell>>, Fail<'gc>> {
@@ -784,15 +784,15 @@ impl<'gc> Interp<'gc> {
             let (with_obj, binding, mut parent, target) = {
                 let object = self.scope.get(env).map_err(fail_gc)?;
                 let binding = object.binding_pos(name);
-                let parent = self.scope.resolve_field(&object.parent).map_err(fail_gc)?;
+                let parent = self.scope.resolve_field(object.parent()).map_err(fail_gc)?;
                 // The target edge backs a `with` object environment only;
                 // resolving it elsewhere would validate a null edge per level.
-                let target = if object.with_obj {
-                    self.scope.resolve_field(&object.target).map_err(fail_gc)?
+                let target = if object.with_obj() {
+                    self.scope.resolve_field(object.target()).map_err(fail_gc)?
                 } else {
                     None
                 };
-                (object.with_obj, binding, parent, target)
+                (object.with_obj(), binding, parent, target)
             };
             let mut env = env;
             if with_obj && let Some(target) = target {
@@ -819,7 +819,7 @@ impl<'gc> Interp<'gc> {
                     let cur_env = env_root.get(vm);
                     let cur_parent = {
                         let object = vm.scope.get(cur_env).map_err(fail_gc)?;
-                        vm.scope.resolve_field(&object.parent).map_err(fail_gc)?
+                        vm.scope.resolve_field(object.parent()).map_err(fail_gc)?
                     };
                     Ok((None, cur_env, cur_parent))
                 })?;
@@ -941,7 +941,7 @@ impl<'gc> Interp<'gc> {
                 .bindings_slice()
                 .get(view.index)
                 .map(|binding| &binding.slot.edge)
-                .unwrap_or(&object.proto)
+                .unwrap_or(object.proto())
         })
     }
 

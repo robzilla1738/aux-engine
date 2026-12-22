@@ -127,14 +127,14 @@ pub(super) fn proto_with_tag<'gc>(
 ) -> Result<Gc<'gc, JsCell>, GcError> {
     let proto = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_ORDINARY);
-        cell.proto = token.field(parent_proto);
+        cell.set_proto(token.field(parent_proto));
         cell
     })?;
     let tag = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_STRING);
-        cell.extensible = false;
-        tag_name.clone_into(&mut cell.text);
-        cell.proto = token.field(string_proto);
+        cell.set_extensible(false);
+        cell.assign_text(tag_name);
+        cell.set_proto(token.field(string_proto));
         cell
     })?;
     def_gc_key(
@@ -250,7 +250,7 @@ pub(crate) fn install<'gc>(
     // 3. Hidden blob URL store (URL.createObjectURL / revokeObjectURL are attached in native.rs)
     let store = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_ORDINARY);
-        cell.proto = token.field(object_proto);
+        cell.set_proto(token.field(object_proto));
         cell
     })?;
     def_gc(scope, cache, KEY_BLOB_URL_STORE, store, true, false, true)?;
@@ -490,12 +490,12 @@ pub(crate) fn install<'gc>(
 
     let nav_obj = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_ORDINARY);
-        cell.proto = token.field(nav_proto);
+        cell.set_proto(token.field(nav_proto));
         cell
     })?;
     let clipboard_obj = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_ORDINARY);
-        cell.proto = token.field(object_proto);
+        cell.set_proto(token.field(object_proto));
         cell
     })?;
     let write_text = make_fn(
@@ -717,9 +717,9 @@ impl<'gc> Interp<'gc> {
         let fn_proto = self.function_proto;
         let cell = self.alloc_with(|token| {
             let mut c = JsCell::blank(KIND_FUNCTION);
-            c.proto = token.field(fn_proto);
-            c.native_id = native_id;
-            c.target = token.field(target);
+            c.set_proto(token.field(fn_proto));
+            c.set_native_id(native_id);
+            c.set_target(token.field(target));
             c
         })?;
         Ok(Val::from_cell(cell))
@@ -731,7 +731,7 @@ impl<'gc> Interp<'gc> {
         };
         let target = self
             .scope
-            .read_field(fn_cell, |c| &c.target)
+            .read_field(fn_cell, |c| c.target())
             .map_err(fail_gc)?
             .ok_or_else(|| host("callback target missing"))?;
         Ok(Val::from_cell(target))
@@ -789,7 +789,7 @@ impl<'gc> Interp<'gc> {
         let Some(cell) = v.cell else {
             return Ok(false);
         };
-        let brand = self.scope.get(cell).map_err(fail_gc)?.primitive_id;
+        let brand = self.scope.get(cell).map_err(fail_gc)?.primitive_id();
         Ok(brand == BRAND_BLOB || brand == BRAND_FILE)
     }
 
@@ -797,14 +797,14 @@ impl<'gc> Interp<'gc> {
         let Some(cell) = v.cell else {
             return Ok(false);
         };
-        Ok(self.scope.get(cell).map_err(fail_gc)?.primitive_id == BRAND_FILE)
+        Ok(self.scope.get(cell).map_err(fail_gc)?.primitive_id() == BRAND_FILE)
     }
 
     fn blob_cell(&mut self, this: Val<'gc>) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
         let Some(cell) = this.cell else {
             return Err(self.type_error("Illegal invocation"));
         };
-        let brand = self.scope.get(cell).map_err(fail_gc)?.primitive_id;
+        let brand = self.scope.get(cell).map_err(fail_gc)?.primitive_id();
         if brand != BRAND_BLOB && brand != BRAND_FILE {
             return Err(self.type_error("Illegal invocation"));
         }
@@ -815,7 +815,7 @@ impl<'gc> Interp<'gc> {
         let Some(cell) = this.cell else {
             return Err(self.type_error("Illegal invocation"));
         };
-        if self.scope.get(cell).map_err(fail_gc)?.primitive_id != BRAND_FILE {
+        if self.scope.get(cell).map_err(fail_gc)?.primitive_id() != BRAND_FILE {
             return Err(self.type_error("Illegal invocation"));
         }
         Ok(cell)
@@ -850,8 +850,8 @@ impl<'gc> Interp<'gc> {
         let proto = self.sb_proto(KEY_BLOB_PROTO)?;
         let cell = self.alloc_with(|token| {
             let mut c = JsCell::blank(KIND_ORDINARY);
-            c.proto = token.field(proto);
-            c.primitive_id = BRAND_BLOB;
+            c.set_proto(token.field(proto));
+            c.set_primitive_id(BRAND_BLOB);
             c
         })?;
         let norm_mime = normalize_blob_mime(mime_type);
@@ -886,8 +886,8 @@ impl<'gc> Interp<'gc> {
         let proto = self.sb_proto(KEY_FILE_PROTO)?;
         let cell = self.alloc_with(|token| {
             let mut c = JsCell::blank(KIND_ORDINARY);
-            c.proto = token.field(proto);
-            c.primitive_id = BRAND_FILE;
+            c.set_proto(token.field(proto));
+            c.set_primitive_id(BRAND_FILE);
             c
         })?;
         let norm_mime = normalize_blob_mime(mime_type);
@@ -1193,7 +1193,12 @@ impl<'gc> Interp<'gc> {
             .scope
             .handle_from_named_root::<JsCell>(URL_BASE_ROOT)
             .map_err(fail_gc)?;
-        let base_text = self.scope.get(base_cell).map_err(fail_gc)?.text.clone();
+        let base_text = self
+            .scope
+            .get(base_cell)
+            .map_err(fail_gc)?
+            .text()
+            .to_owned();
         let origin_str = ParsedUrl::parse(&base_text)
             .ok()
             .map(|u| u.origin().serialize())
@@ -1250,14 +1255,14 @@ impl<'gc> Interp<'gc> {
         let Some(cell) = v.cell else {
             return Ok(false);
         };
-        Ok(self.scope.get(cell).map_err(fail_gc)?.primitive_id == BRAND_READABLE_STREAM)
+        Ok(self.scope.get(cell).map_err(fail_gc)?.primitive_id() == BRAND_READABLE_STREAM)
     }
 
     fn rs_cell(&mut self, this: Val<'gc>) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
         let Some(cell) = this.cell else {
             return Err(self.type_error("Illegal invocation"));
         };
-        if self.scope.get(cell).map_err(fail_gc)?.primitive_id != BRAND_READABLE_STREAM {
+        if self.scope.get(cell).map_err(fail_gc)?.primitive_id() != BRAND_READABLE_STREAM {
             return Err(self.type_error("Illegal invocation"));
         }
         Ok(cell)
@@ -1267,7 +1272,7 @@ impl<'gc> Interp<'gc> {
         let Some(cell) = this.cell else {
             return Err(self.type_error("Illegal invocation"));
         };
-        if self.scope.get(cell).map_err(fail_gc)?.primitive_id != BRAND_RS_DEFAULT_READER {
+        if self.scope.get(cell).map_err(fail_gc)?.primitive_id() != BRAND_RS_DEFAULT_READER {
             return Err(self.type_error("Illegal invocation"));
         }
         Ok(cell)
@@ -1277,7 +1282,7 @@ impl<'gc> Interp<'gc> {
         let Some(cell) = this.cell else {
             return Err(self.type_error("Illegal invocation"));
         };
-        if self.scope.get(cell).map_err(fail_gc)?.primitive_id != BRAND_RS_DEFAULT_CTRL {
+        if self.scope.get(cell).map_err(fail_gc)?.primitive_id() != BRAND_RS_DEFAULT_CTRL {
             return Err(self.type_error("Illegal invocation"));
         }
         Ok(cell)
@@ -1314,14 +1319,14 @@ impl<'gc> Interp<'gc> {
         let ctrl_proto = self.sb_proto(KEY_RS_CTRL_PROTO)?;
         let stream_cell = self.alloc_with(|token| {
             let mut c = JsCell::blank(KIND_ORDINARY);
-            c.proto = token.field(rs_proto);
-            c.primitive_id = BRAND_READABLE_STREAM;
+            c.set_proto(token.field(rs_proto));
+            c.set_primitive_id(BRAND_READABLE_STREAM);
             c
         })?;
         let ctrl_cell = self.alloc_with(|token| {
             let mut c = JsCell::blank(KIND_ORDINARY);
-            c.proto = token.field(ctrl_proto);
-            c.primitive_id = BRAND_RS_DEFAULT_CTRL;
+            c.set_proto(token.field(ctrl_proto));
+            c.set_primitive_id(BRAND_RS_DEFAULT_CTRL);
             c
         })?;
         let stream = Val::from_cell(stream_cell);
@@ -1907,7 +1912,7 @@ impl<'gc> Interp<'gc> {
             self.async_reject_result(p, err)?;
             return Ok(Val::from_cell(p));
         };
-        if self.scope.get(cell).map_err(fail_gc)?.primitive_id != BRAND_READABLE_STREAM {
+        if self.scope.get(cell).map_err(fail_gc)?.primitive_id() != BRAND_READABLE_STREAM {
             let p = self.new_async_promise()?;
             let err = self.sb_make_type_error_val("Illegal invocation")?;
             self.async_reject_result(p, err)?;
@@ -1955,8 +1960,8 @@ impl<'gc> Interp<'gc> {
         }
         let reader_cell = self.alloc_with(|token| {
             let mut c = JsCell::blank(KIND_ORDINARY);
-            c.proto = token.field(proto);
-            c.primitive_id = BRAND_RS_DEFAULT_READER;
+            c.set_proto(token.field(proto));
+            c.set_primitive_id(BRAND_RS_DEFAULT_READER);
             c
         })?;
         let reader = Val::from_cell(reader_cell);
@@ -2015,7 +2020,7 @@ impl<'gc> Interp<'gc> {
             self.async_reject_result(p, err)?;
             return Ok(Val::from_cell(p));
         };
-        if self.scope.get(cell).map_err(fail_gc)?.primitive_id != BRAND_RS_DEFAULT_READER {
+        if self.scope.get(cell).map_err(fail_gc)?.primitive_id() != BRAND_RS_DEFAULT_READER {
             let p = self.new_async_promise()?;
             let err = self.sb_make_type_error_val("Illegal invocation")?;
             self.async_reject_result(p, err)?;
@@ -2035,7 +2040,7 @@ impl<'gc> Interp<'gc> {
             self.async_reject_result(p, err)?;
             return Ok(Val::from_cell(p));
         };
-        if self.scope.get(cell).map_err(fail_gc)?.primitive_id != BRAND_RS_DEFAULT_READER {
+        if self.scope.get(cell).map_err(fail_gc)?.primitive_id() != BRAND_RS_DEFAULT_READER {
             let p = self.new_async_promise()?;
             let err = self.sb_make_type_error_val("Illegal invocation")?;
             self.async_reject_result(p, err)?;
@@ -2063,7 +2068,7 @@ impl<'gc> Interp<'gc> {
                 }
                 return Ok(p_root.get(vm));
             };
-            if vm.scope.get(cell).map_err(fail_gc)?.primitive_id != BRAND_RS_DEFAULT_READER {
+            if vm.scope.get(cell).map_err(fail_gc)?.primitive_id() != BRAND_RS_DEFAULT_READER {
                 let err = vm.sb_make_type_error_val("Illegal invocation")?;
                 if let Some(p_cell) = p_root.get(vm).cell {
                     vm.async_reject_result(p_cell, err)?;
@@ -2746,8 +2751,8 @@ impl<'gc> Interp<'gc> {
         let iter_proto = self.sb_proto(KEY_RS_ASYNC_ITER_PROTO)?;
         let cell = self.alloc_with(|token| {
             let mut c = JsCell::blank(KIND_ORDINARY);
-            c.proto = token.field(iter_proto);
-            c.primitive_id = BRAND_RS_ASYNC_ITER;
+            c.set_proto(token.field(iter_proto));
+            c.set_primitive_id(BRAND_RS_ASYNC_ITER);
             c
         })?;
         self.def_val(
@@ -2784,7 +2789,7 @@ impl<'gc> Interp<'gc> {
             self.async_reject_result(p, err)?;
             return Ok(Val::from_cell(p));
         };
-        if self.scope.get(cell).map_err(fail_gc)?.primitive_id != BRAND_RS_ASYNC_ITER {
+        if self.scope.get(cell).map_err(fail_gc)?.primitive_id() != BRAND_RS_ASYNC_ITER {
             let err = self.sb_make_type_error_val("Illegal invocation")?;
             self.async_reject_result(p, err)?;
             return Ok(Val::from_cell(p));
@@ -2853,7 +2858,7 @@ impl<'gc> Interp<'gc> {
             self.async_reject_result(p, err)?;
             return Ok(Val::from_cell(p));
         };
-        if self.scope.get(cell).map_err(fail_gc)?.primitive_id != BRAND_RS_ASYNC_ITER {
+        if self.scope.get(cell).map_err(fail_gc)?.primitive_id() != BRAND_RS_ASYNC_ITER {
             let err = self.sb_make_type_error_val("Illegal invocation")?;
             self.async_reject_result(p, err)?;
             return Ok(Val::from_cell(p));
@@ -3062,7 +3067,7 @@ impl<'gc> Interp<'gc> {
         let chunk = self.get_str(res, "value")?;
         let is_u8 = if let Some(cell) = chunk.cell {
             let state = self.scope.get(cell).map_err(fail_gc)?;
-            state.kind == KIND_TYPED_ARRAY && state.primitive_id == EL_UINT8
+            state.kind() == KIND_TYPED_ARRAY && state.primitive_id() == EL_UINT8
         } else {
             false
         };

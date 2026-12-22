@@ -337,7 +337,7 @@ pub(crate) fn install<'gc>(
     for (index, name) in BARPROP_NAMES.iter().enumerate() {
         let bar = scope.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_ORDINARY);
-            cell.proto = token.field(bar_proto);
+            cell.set_proto(token.field(bar_proto));
             cell
         })?;
         scope.mutate_cell(bar, |cell, _| {

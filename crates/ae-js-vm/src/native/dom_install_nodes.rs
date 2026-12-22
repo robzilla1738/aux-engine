@@ -324,7 +324,7 @@ pub(super) fn install_dom_nodes<'gc>(
     // the element (WHATWG HTML §4.13.3). Every other use is still "Illegal
     // constructor", which the native reports.
     mutate(scope, html_element_ctor, |cell, _| {
-        cell.native_id = N_DOM_HTML_ELEMENT_CTOR;
+        cell.set_native_id(N_DOM_HTML_ELEMENT_CTOR);
     })?;
     // WHATWG HTML §3.2.6.5: `[SameObject] readonly attribute DOMStringMap
     // dataset`, the live view of the element's `data-*` attributes.
@@ -1961,12 +1961,12 @@ pub(super) fn install_dom_nodes<'gc>(
     for name in ["keys", "values", "entries", "forEach"] {
         let slot = scope
             .get(array_proto)?
-            .props
+            .props()
             .iter()
             .position(|prop| matches!(&prop.key, Key::Str(key) if key.as_str() == name));
         if let Some(slot) = slot {
             if let Some(shared) =
-                scope.read_field(array_proto, |cell| &cell.props[slot].value.edge)?
+                scope.read_field(array_proto, |cell| &cell.props()[slot].value.edge)?
             {
                 if name == "values" {
                     array_values = Some(shared);
@@ -2070,8 +2070,8 @@ pub(super) fn install_dom_nodes<'gc>(
     )?;
     let implementation = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_DOM_IMPLEMENTATION);
-        cell.proto = token.field(implementation_proto);
-        cell.text = document_handle.to_string();
+        cell.set_proto(token.field(implementation_proto));
+        cell.set_text(document_handle.to_string());
         cell
     })?;
 

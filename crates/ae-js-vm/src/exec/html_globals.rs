@@ -108,13 +108,13 @@ pub(crate) fn install<'gc>(
 
     let pre_proto = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_ORDINARY);
-        cell.proto = token.field(event_proto);
+        cell.set_proto(token.field(event_proto));
         cell
     })?;
     let tag = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_STRING);
-        cell.proto = token.field(string_proto);
-        "PromiseRejectionEvent".clone_into(&mut cell.text);
+        cell.set_proto(token.field(string_proto));
+        cell.assign_text("PromiseRejectionEvent");
         cell
     })?;
     def_gc_key(
@@ -148,11 +148,11 @@ pub(crate) fn install<'gc>(
 
     let pre_ctor = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(crate::cell::KIND_FUNCTION);
-        cell.constructable = true;
-        cell.native_id = N_PROMISE_REJECTION_EVENT_CTOR;
-        cell.length = 2.0;
-        "PromiseRejectionEvent".clone_into(&mut cell.name);
-        cell.proto = token.field(event_ctor);
+        cell.set_constructable(true);
+        cell.set_native_id(N_PROMISE_REJECTION_EVENT_CTOR);
+        cell.set_length(2.0);
+        cell.assign_name("PromiseRejectionEvent");
+        cell.set_proto(token.field(event_ctor));
         cell
     })?;
     def_num(

@@ -52,7 +52,7 @@ pub(crate) fn install<'gc>(
 ) -> Result<Gc<'gc, JsCell>, GcError> {
     let registry = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_ARRAY);
-        cell.proto = token.field(array_proto);
+        cell.set_proto(token.field(array_proto));
         cell
     })?;
     def_num(

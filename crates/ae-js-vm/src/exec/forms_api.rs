@@ -102,7 +102,7 @@ impl<'gc> Interp<'gc> {
         if self.kind(cell)? != KIND_DOM_COLLECTION {
             return Ok(false);
         }
-        Ok(self.scope.get(cell).map_err(fail_gc)?.primitive_id == FORM_DATA_KIND)
+        Ok(self.scope.get(cell).map_err(fail_gc)?.primitive_id() == FORM_DATA_KIND)
     }
 
     /// The HTML element interface a live handle belongs to, if any.
@@ -901,7 +901,7 @@ impl<'gc> Interp<'gc> {
         // without a host call.
         let proto = self
             .scope
-            .read_field(cell, |wrapper| &wrapper.proto)
+            .read_field(cell, |wrapper| wrapper.proto())
             .map_err(fail_gc)?;
         let form_proto = self
             .scope
@@ -976,13 +976,13 @@ impl<'gc> Interp<'gc> {
             return Err(self.type_error("Illegal invocation"));
         };
         if self.kind(cell)? != KIND_DOM_COLLECTION
-            || self.scope.get(cell).map_err(fail_gc)?.primitive_id != FORM_DATA_KIND
+            || self.scope.get(cell).map_err(fail_gc)?.primitive_id() != FORM_DATA_KIND
         {
             return Err(self.type_error("Illegal invocation"));
         }
         match self
             .scope
-            .read_field(cell, |collection| &collection.target)
+            .read_field(cell, |collection| collection.target())
             .map_err(fail_gc)?
         {
             Some(entries) => Ok(Val::from_cell(entries)),
@@ -1062,7 +1062,7 @@ impl<'gc> Interp<'gc> {
             return Ok(false);
         };
         Ok(self.kind(cell)? == KIND_DOM_COLLECTION
-            && self.scope.get(cell).map_err(fail_gc)?.primitive_id == FORM_DATA_KIND)
+            && self.scope.get(cell).map_err(fail_gc)?.primitive_id() == FORM_DATA_KIND)
     }
 
     /// WHATWG XHR §5.1 "create an entry" conversion for `FormData.append` / `set`.
@@ -1117,9 +1117,9 @@ impl<'gc> Interp<'gc> {
         };
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_DOM_COLLECTION);
-            cell.proto = token.field(proto);
-            cell.target = token.field(entries_cell);
-            cell.primitive_id = FORM_DATA_KIND;
+            cell.set_proto(token.field(proto));
+            cell.set_target(token.field(entries_cell));
+            cell.set_primitive_id(FORM_DATA_KIND);
             cell
         })?;
         let this = Val::from_cell(cell);

@@ -77,7 +77,7 @@ pub(super) fn install_symbol_prototype<'gc>(
     set_proto(scope, proto, object_proto)?;
     if !scope
         .get(ctor)?
-        .props
+        .props()
         .iter()
         .any(|prop| matches!(&prop.key, Key::Str(name) if name == "prototype"))
     {
@@ -85,7 +85,7 @@ pub(super) fn install_symbol_prototype<'gc>(
     }
     if !scope
         .get(proto)?
-        .props
+        .props()
         .iter()
         .any(|prop| matches!(&prop.key, Key::Str(name) if name == "constructor"))
     {
@@ -154,15 +154,15 @@ pub(crate) fn restore_symbol_prototype(
     let string_proto = scope.handle_from_named_root::<JsCell>("string.proto")?;
     let function_proto = scope.handle_from_named_root::<JsCell>("function.proto")?;
     let slot =
-        scope.get(global)?.props.iter().position(|prop| {
+        scope.get(global)?.props().iter().position(|prop| {
             matches!(&prop.key, Key::Str(name) if name == "Symbol") && !prop.accessor
         });
     let existing = slot
-        .map(|index| scope.read_field(global, |cell| &cell.props[index].value.edge))
+        .map(|index| scope.read_field(global, |cell| &cell.props()[index].value.edge))
         .transpose()?
         .flatten();
     let ctor = match existing {
-        Some(ctor) if scope.get(ctor)?.native_id == N_SYMBOL => ctor,
+        Some(ctor) if scope.get(ctor)?.native_id() == N_SYMBOL => ctor,
         _ => make_fn(scope, "Symbol", 0, N_SYMBOL, function_proto, false)?,
     };
     let proto = install_symbol_prototype(scope, ctor, object_proto, string_proto, function_proto)?;

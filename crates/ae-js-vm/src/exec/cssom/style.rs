@@ -7,17 +7,17 @@ impl<'gc> Interp<'gc> {
     ) -> Result<(), Fail<'gc>> {
         self.scope
             .mutate_cell(rule_cell, |c, _| {
-                c.home = ae_gc::GcField::null();
-                c.parent = ae_gc::GcField::null();
+                c.set_home(ae_gc::GcField::null());
+                c.set_parent(ae_gc::GcField::null());
             })
             .map_err(fail_gc)?;
         if let Some(list_cell) = self
             .scope
-            .read_field(rule_cell, |c| &c.target)
+            .read_field(rule_cell, |c| c.target())
             .map_err(fail_gc)?
             && let Some(arr_cell) = self
                 .scope
-                .read_field(list_cell, |c| &c.target)
+                .read_field(list_cell, |c| c.target())
                 .map_err(fail_gc)?
         {
             let len = value::to_uint32(self.length_of(Val::from_cell(arr_cell))?);
@@ -38,12 +38,12 @@ impl<'gc> Interp<'gc> {
         sheet_cell: Gc<'gc, JsCell>,
         owner: u64,
     ) -> Result<(), Fail<'gc>> {
-        if self.scope.get(sheet_cell).map_err(fail_gc)?.primitive_id == SHEET_CONSTRUCTED {
+        if self.scope.get(sheet_cell).map_err(fail_gc)?.primitive_id() == SHEET_CONSTRUCTED {
             return Ok(());
         }
         let has_list = self
             .scope
-            .read_field(sheet_cell, |c| &c.target)
+            .read_field(sheet_cell, |c| c.target())
             .map_err(fail_gc)?
             .is_some();
         let host_text = match self.dom_host.as_mut() {
@@ -70,9 +70,9 @@ impl<'gc> Interp<'gc> {
         let (kind, header, decl_text, aux) = {
             let view = self.scope.get(rule_cell).map_err(fail_gc)?;
             (
-                view.primitive_id,
-                view.name.clone(),
-                view.text.clone(),
+                view.primitive_id(),
+                view.name().to_owned(),
+                view.text().to_owned(),
                 view.keys_slice().to_vec(),
             )
         };
@@ -170,14 +170,14 @@ impl<'gc> Interp<'gc> {
     ) -> Result<Vec<String>, Fail<'gc>> {
         let Some(list_cell) = self
             .scope
-            .read_field(grouping_cell, |c| &c.target)
+            .read_field(grouping_cell, |c| c.target())
             .map_err(fail_gc)?
         else {
             return Ok(Vec::new());
         };
         let Some(arr_cell) = self
             .scope
-            .read_field(list_cell, |c| &c.target)
+            .read_field(list_cell, |c| c.target())
             .map_err(fail_gc)?
         else {
             return Ok(Vec::new());
@@ -212,14 +212,14 @@ impl<'gc> Interp<'gc> {
     fn serialize_sheet_rules(&mut self, sheet_cell: Gc<'gc, JsCell>) -> Result<String, Fail<'gc>> {
         let Some(list_cell) = self
             .scope
-            .read_field(sheet_cell, |c| &c.target)
+            .read_field(sheet_cell, |c| c.target())
             .map_err(fail_gc)?
         else {
             return Ok(String::new());
         };
         let Some(arr_cell) = self
             .scope
-            .read_field(list_cell, |c| &c.target)
+            .read_field(list_cell, |c| c.target())
             .map_err(fail_gc)?
         else {
             return Ok(String::new());
@@ -236,7 +236,12 @@ impl<'gc> Interp<'gc> {
             }
         }
         let body = out.join("\n");
-        let media = self.scope.get(sheet_cell).map_err(fail_gc)?.name.clone();
+        let media = self
+            .scope
+            .get(sheet_cell)
+            .map_err(fail_gc)?
+            .name()
+            .to_owned();
         if !media.trim().is_empty() && !body.is_empty() {
             Ok(format!("@media {media} {{\n{body}\n}}"))
         } else {
@@ -245,11 +250,11 @@ impl<'gc> Interp<'gc> {
     }
 
     fn flush_sheet(&mut self, sheet_cell: Gc<'gc, JsCell>) -> Result<(), Fail<'gc>> {
-        let mode = self.scope.get(sheet_cell).map_err(fail_gc)?.primitive_id;
+        let mode = self.scope.get(sheet_cell).map_err(fail_gc)?.primitive_id();
         let css_text = self.serialize_sheet_rules(sheet_cell)?;
         self.scope
             .mutate_cell(sheet_cell, |c, _| {
-                css_text.clone_into(&mut c.extra_mut().flags);
+                c.extra_mut().assign_flags(&css_text);
             })
             .map_err(fail_gc)?;
         if mode == SHEET_CONSTRUCTED {
@@ -268,7 +273,7 @@ impl<'gc> Interp<'gc> {
     ) -> Result<(), Fail<'gc>> {
         if let Some(sheet_cell) = self
             .scope
-            .read_field(rule_cell, |c| &c.home)
+            .read_field(rule_cell, |c| c.home())
             .map_err(fail_gc)?
         {
             self.flush_sheet(sheet_cell)?;
@@ -316,7 +321,7 @@ impl<'gc> Interp<'gc> {
             if self.kind(sheet_cell)? != KIND_DOM_STYLE_SHEET {
                 continue;
             }
-            let disabled = self.scope.get(sheet_cell).map_err(fail_gc)?.iter_done;
+            let disabled = self.scope.get(sheet_cell).map_err(fail_gc)?.iter_done();
             if disabled {
                 continue;
             }
@@ -437,10 +442,10 @@ impl<'gc> Interp<'gc> {
         let key = self.dom_event_target_allocate_key()?;
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_ORDINARY);
-            cell.proto = token.field(proto);
-            BRAND_MQL.clone_into(&mut cell.name);
-            cell.text = normalized;
-            cell.extra_mut().keys.push(key.clone());
+            cell.set_proto(token.field(proto));
+            cell.assign_name(BRAND_MQL);
+            cell.set_text(normalized);
+            cell.extra_mut().keys_mut().push(key.clone());
             cell
         })?;
         let obj = Val::from_cell(cell);
@@ -459,7 +464,7 @@ impl<'gc> Interp<'gc> {
             return Ok(None);
         }
         let obj = self.scope.get(cell).map_err(fail_gc)?;
-        if obj.name != BRAND_MQL {
+        if obj.name() != BRAND_MQL {
             return Ok(None);
         }
         Ok(obj.keys_slice().first().cloned())
@@ -491,7 +496,7 @@ impl<'gc> Interp<'gc> {
         let Some(cell) = this.cell else {
             return Err(self.type_error("Illegal invocation"));
         };
-        if self.scope.get(cell).map_err(fail_gc)?.name != BRAND_MQL {
+        if self.scope.get(cell).map_err(fail_gc)?.name() != BRAND_MQL {
             return Err(self.type_error("Illegal invocation"));
         }
         Ok(cell)
@@ -499,13 +504,13 @@ impl<'gc> Interp<'gc> {
 
     pub(super) fn mql_media(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.require_mql_cell(this)?;
-        let media = self.scope.get(cell).map_err(fail_gc)?.text.clone();
+        let media = self.scope.get(cell).map_err(fail_gc)?.text().to_owned();
         self.new_string(&media)
     }
 
     pub(super) fn mql_matches(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.require_mql_cell(this)?;
-        let query = self.scope.get(cell).map_err(fail_gc)?.text.clone();
+        let query = self.scope.get(cell).map_err(fail_gc)?.text().to_owned();
         let matched = if self.dom_host.is_some() {
             let (_, m) = self.dom_host_call_raw(|host| Ok(host.media_query_matches(&query)))?;
             m
@@ -553,17 +558,17 @@ impl<'gc> Interp<'gc> {
             .map_err(fail_gc)?;
         let sheet_cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_DOM_STYLE_SHEET);
-            cell.proto = token.field(proto);
-            cell.primitive_id = SHEET_CONSTRUCTED;
-            cell.iter_done = disabled;
-            cell.text = base_url;
-            cell.name = media_text;
+            cell.set_proto(token.field(proto));
+            cell.set_primitive_id(SHEET_CONSTRUCTED);
+            cell.set_iter_done(disabled);
+            cell.set_text(base_url);
+            cell.set_name(media_text);
             cell
         })?;
         let (list_cell, _) = self.alloc_rule_list(sheet_cell)?;
         self.scope
             .mutate_cell(sheet_cell, |c, token| {
-                c.target = token.field(list_cell);
+                c.set_target(token.field(list_cell));
             })
             .map_err(fail_gc)?;
         apply_new_target(self, Val::from_cell(sheet_cell), new_target)
@@ -571,7 +576,7 @@ impl<'gc> Interp<'gc> {
 
     fn extract_media_init(&mut self, val: Val<'gc>) -> Result<String, Fail<'gc>> {
         if let Some(cell) = val.cell
-            && self.scope.get(cell).map_err(fail_gc)?.name == BRAND_MEDIA_LIST
+            && self.scope.get(cell).map_err(fail_gc)?.name() == BRAND_MEDIA_LIST
         {
             return self.media_list_read_text(cell);
         }
@@ -588,7 +593,7 @@ impl<'gc> Interp<'gc> {
         if self.kind(cell)? != KIND_DOM_STYLE_SHEET {
             return Err(self.type_error("Illegal invocation"));
         }
-        if self.scope.get(cell).map_err(fail_gc)?.primitive_id == SHEET_DOM {
+        if self.scope.get(cell).map_err(fail_gc)?.primitive_id() == SHEET_DOM {
             let owner = self.dom_cell_handle(cell)?;
             self.cssom_ensure_dom_sheet_initialized(cell, owner)?;
         }
@@ -601,7 +606,7 @@ impl<'gc> Interp<'gc> {
     ) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
         match self
             .scope
-            .read_field(sheet_cell, |c| &c.target)
+            .read_field(sheet_cell, |c| c.target())
             .map_err(fail_gc)?
         {
             Some(list) => Ok(list),
@@ -609,7 +614,7 @@ impl<'gc> Interp<'gc> {
                 let (list, _) = self.alloc_rule_list(sheet_cell)?;
                 self.scope
                     .mutate_cell(sheet_cell, |c, token| {
-                        c.target = token.field(list);
+                        c.set_target(token.field(list));
                     })
                     .map_err(fail_gc)?;
                 Ok(list)
@@ -723,7 +728,7 @@ impl<'gc> Interp<'gc> {
         args: &[Val<'gc>],
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let sheet_cell = self.require_sheet_cell(this)?;
-        if self.scope.get(sheet_cell).map_err(fail_gc)?.primitive_id != SHEET_CONSTRUCTED {
+        if self.scope.get(sheet_cell).map_err(fail_gc)?.primitive_id() != SHEET_CONSTRUCTED {
             return Err(self.dom_exception(
                 "NotAllowedError",
                 "replaceSync can only be called on a constructed CSSStyleSheet",
@@ -744,7 +749,7 @@ impl<'gc> Interp<'gc> {
         args: &[Val<'gc>],
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let sheet_cell = self.require_sheet_cell(this)?;
-        if self.scope.get(sheet_cell).map_err(fail_gc)?.primitive_id != SHEET_CONSTRUCTED {
+        if self.scope.get(sheet_cell).map_err(fail_gc)?.primitive_id() != SHEET_CONSTRUCTED {
             let err = match self.dom_exception(
                 "NotAllowedError",
                 "replace can only be called on a constructed CSSStyleSheet",
@@ -776,7 +781,7 @@ impl<'gc> Interp<'gc> {
         let sheet_cell = self.require_sheet_cell(this)?;
         if let Some(existing) = self
             .scope
-            .read_field(sheet_cell, |c| &c.parent)
+            .read_field(sheet_cell, |c| c.parent())
             .map_err(fail_gc)?
         {
             return Ok(Val::from_cell(existing));
@@ -784,7 +789,7 @@ impl<'gc> Interp<'gc> {
         let ml = self.alloc_media_list(sheet_cell, 0)?;
         self.scope
             .mutate_cell(sheet_cell, |c, token| {
-                c.parent = token.field(ml);
+                c.set_parent(token.field(ml));
             })
             .map_err(fail_gc)?;
         Ok(Val::from_cell(ml))
@@ -855,7 +860,7 @@ impl<'gc> Interp<'gc> {
             if self.kind(sheet_cell)? != KIND_DOM_STYLE_SHEET {
                 return Err(self.type_error("adoptedStyleSheets member is not a CSSStyleSheet"));
             }
-            if self.scope.get(sheet_cell).map_err(fail_gc)?.primitive_id != SHEET_CONSTRUCTED {
+            if self.scope.get(sheet_cell).map_err(fail_gc)?.primitive_id() != SHEET_CONSTRUCTED {
                 return Err(self
                     .dom_exception("NotAllowedError", "Can't adopt non-constructed stylesheets"));
             }
@@ -911,10 +916,10 @@ impl<'gc> Interp<'gc> {
     ) -> Result<(), Fail<'gc>> {
         if let Some(owner) = self
             .scope
-            .read_field(list_cell, |c| &c.parent)
+            .read_field(list_cell, |c| c.parent())
             .map_err(fail_gc)?
             && self.kind(owner)? == KIND_DOM_STYLE_SHEET
-            && self.scope.get(owner).map_err(fail_gc)?.primitive_id == SHEET_DOM
+            && self.scope.get(owner).map_err(fail_gc)?.primitive_id() == SHEET_DOM
         {
             let handle = self.dom_cell_handle(owner)?;
             self.cssom_ensure_dom_sheet_initialized(owner, handle)?;
@@ -930,7 +935,7 @@ impl<'gc> Interp<'gc> {
         self.refresh_rule_list_owner_if_needed(list_cell)?;
         let Some(arr_cell) = self
             .scope
-            .read_field(list_cell, |c| &c.target)
+            .read_field(list_cell, |c| c.target())
             .map_err(fail_gc)?
         else {
             return Ok(0);
@@ -950,7 +955,7 @@ impl<'gc> Interp<'gc> {
         }
         let Some(arr_cell) = self
             .scope
-            .read_field(list_cell, |c| &c.target)
+            .read_field(list_cell, |c| c.target())
             .map_err(fail_gc)?
         else {
             return Ok(None);
@@ -1034,7 +1039,7 @@ impl<'gc> Interp<'gc> {
         let new_rule = self.alloc_rule_tree(parsed, sheet_cell, parent_rule)?;
         let old_arr = self
             .scope
-            .read_field(list_cell, |c| &c.target)
+            .read_field(list_cell, |c| c.target())
             .map_err(fail_gc)?
             .ok_or_else(|| host("CSSRuleList lost its backing array"))?;
         let next_arr = self.new_array()?;
@@ -1056,7 +1061,7 @@ impl<'gc> Interp<'gc> {
         }
         self.scope
             .mutate_cell(list_cell, |c, token| {
-                c.target = token.field(next_arr_cell);
+                c.set_target(token.field(next_arr_cell));
             })
             .map_err(fail_gc)?;
         Ok(index)
@@ -1071,7 +1076,7 @@ impl<'gc> Interp<'gc> {
     ) -> Result<(), Fail<'gc>> {
         let Some(arr_cell) = self
             .scope
-            .read_field(list_cell, |c| &c.target)
+            .read_field(list_cell, |c| c.target())
             .map_err(fail_gc)?
         else {
             return Ok(());
@@ -1081,7 +1086,7 @@ impl<'gc> Interp<'gc> {
                 let r = self.get_index(Val::from_cell(arr_cell), i)?;
                 if let Some(rc) = r.cell
                     && !matches!(
-                        self.scope.get(rc).map_err(fail_gc)?.primitive_id,
+                        self.scope.get(rc).map_err(fail_gc)?.primitive_id(),
                         RULE_IMPORT | RULE_LAYER_STATEMENT
                     )
                 {
@@ -1096,7 +1101,7 @@ impl<'gc> Interp<'gc> {
                 let r = self.get_index(Val::from_cell(arr_cell), i)?;
                 if let Some(rc) = r.cell
                     && !matches!(
-                        self.scope.get(rc).map_err(fail_gc)?.primitive_id,
+                        self.scope.get(rc).map_err(fail_gc)?.primitive_id(),
                         RULE_IMPORT | RULE_NAMESPACE | RULE_LAYER_STATEMENT
                     )
                 {
@@ -1109,7 +1114,7 @@ impl<'gc> Interp<'gc> {
             for i in index..len {
                 let r = self.get_index(Val::from_cell(arr_cell), i)?;
                 if let Some(rc) = r.cell
-                    && self.scope.get(rc).map_err(fail_gc)?.primitive_id == RULE_IMPORT
+                    && self.scope.get(rc).map_err(fail_gc)?.primitive_id() == RULE_IMPORT
                 {
                     return Err(self.dom_exception(
                         "InvalidStateError",
@@ -1122,12 +1127,12 @@ impl<'gc> Interp<'gc> {
                 let r = self.get_index(Val::from_cell(arr_cell), i)?;
                 if let Some(rc) = r.cell
                     && matches!(
-                        self.scope.get(rc).map_err(fail_gc)?.primitive_id,
+                        self.scope.get(rc).map_err(fail_gc)?.primitive_id(),
                         RULE_IMPORT | RULE_NAMESPACE
                     )
                 {
                     if new_kind == RULE_LAYER_STATEMENT
-                        && self.scope.get(rc).map_err(fail_gc)?.primitive_id == RULE_IMPORT
+                        && self.scope.get(rc).map_err(fail_gc)?.primitive_id() == RULE_IMPORT
                     {
                         continue;
                     }
@@ -1155,7 +1160,7 @@ impl<'gc> Interp<'gc> {
         }
         let old_arr = self
             .scope
-            .read_field(list_cell, |c| &c.target)
+            .read_field(list_cell, |c| c.target())
             .map_err(fail_gc)?
             .ok_or_else(|| host("CSSRuleList lost its backing array"))?;
         let next_arr = self.new_array()?;
@@ -1176,7 +1181,7 @@ impl<'gc> Interp<'gc> {
         }
         self.scope
             .mutate_cell(list_cell, |c, token| {
-                c.target = token.field(next_arr_cell);
+                c.set_target(token.field(next_arr_cell));
             })
             .map_err(fail_gc)?;
         Ok(())
@@ -1205,7 +1210,7 @@ impl<'gc> Interp<'gc> {
         pred: impl FnOnce(u32) -> bool,
     ) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
         let cell = self.require_rule_cell(this)?;
-        let kind = self.scope.get(cell).map_err(fail_gc)?.primitive_id;
+        let kind = self.scope.get(cell).map_err(fail_gc)?.primitive_id();
         if !pred(kind) {
             return Err(self.type_error("Illegal invocation"));
         }
@@ -1214,7 +1219,7 @@ impl<'gc> Interp<'gc> {
 
     pub(super) fn rule_type_getter(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.require_rule_cell(this)?;
-        let kind = self.scope.get(cell).map_err(fail_gc)?.primitive_id;
+        let kind = self.scope.get(cell).map_err(fail_gc)?.primitive_id();
         let legacy_type = if kind <= RULE_SUPPORTS { kind } else { 0 };
         Ok(Val::number(f64::from(legacy_type)))
     }
@@ -1232,7 +1237,7 @@ impl<'gc> Interp<'gc> {
         let cell = self.require_rule_cell(this)?;
         match self
             .scope
-            .read_field(cell, |c| &c.parent)
+            .read_field(cell, |c| c.parent())
             .map_err(fail_gc)?
         {
             Some(parent) => Ok(Val::from_cell(parent)),
@@ -1245,7 +1250,7 @@ impl<'gc> Interp<'gc> {
         this: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.require_rule_cell(this)?;
-        match self.scope.read_field(cell, |c| &c.home).map_err(fail_gc)? {
+        match self.scope.read_field(cell, |c| c.home()).map_err(fail_gc)? {
             Some(sheet) => Ok(Val::from_cell(sheet)),
             None => Ok(Val::null()),
         }
@@ -1257,7 +1262,7 @@ impl<'gc> Interp<'gc> {
     ) -> Result<NestingMode, Fail<'gc>> {
         let mut cursor = Some(rule_cell);
         while let Some(curr) = cursor {
-            let kind = self.scope.get(curr).map_err(fail_gc)?.primitive_id;
+            let kind = self.scope.get(curr).map_err(fail_gc)?.primitive_id();
             if kind == RULE_STYLE {
                 return Ok(NestingMode::StyleRule);
             }
@@ -1266,7 +1271,7 @@ impl<'gc> Interp<'gc> {
             }
             cursor = self
                 .scope
-                .read_field(curr, |c| &c.parent)
+                .read_field(curr, |c| c.parent())
                 .map_err(fail_gc)?;
         }
         Ok(NestingMode::TopLevel)
@@ -1279,7 +1284,7 @@ impl<'gc> Interp<'gc> {
         let cell = self.require_rule_of(this, is_grouping_rule_kind)?;
         let list = self
             .scope
-            .read_field(cell, |c| &c.target)
+            .read_field(cell, |c| c.target())
             .map_err(fail_gc)?
             .ok_or_else(|| host("CSSGroupingRule missing CSSRuleList"))?;
         Ok(Val::from_cell(list))
@@ -1301,12 +1306,12 @@ impl<'gc> Interp<'gc> {
         };
         let list_cell = self
             .scope
-            .read_field(group_cell, |c| &c.target)
+            .read_field(group_cell, |c| c.target())
             .map_err(fail_gc)?
             .ok_or_else(|| host("CSSGroupingRule missing CSSRuleList"))?;
         let sheet_cell = match self
             .scope
-            .read_field(group_cell, |c| &c.home)
+            .read_field(group_cell, |c| c.home())
             .map_err(fail_gc)?
         {
             Some(s) => s,
@@ -1331,7 +1336,7 @@ impl<'gc> Interp<'gc> {
             {
                 self.scope
                     .mutate_cell(child_cell, |c, _| {
-                        c.home = ae_gc::GcField::null();
+                        c.set_home(ae_gc::GcField::null());
                     })
                     .map_err(fail_gc)?;
             }
@@ -1353,7 +1358,7 @@ impl<'gc> Interp<'gc> {
         let index = self.dom_unsigned_long(idx_arg)?;
         let list_cell = self
             .scope
-            .read_field(group_cell, |c| &c.target)
+            .read_field(group_cell, |c| c.target())
             .map_err(fail_gc)?
             .ok_or_else(|| host("CSSGroupingRule missing CSSRuleList"))?;
         self.delete_from_rule_list(list_cell, index)?;
@@ -1368,7 +1373,7 @@ impl<'gc> Interp<'gc> {
         let cell = self.require_rule_of(this, |k| {
             matches!(k, RULE_MEDIA | RULE_SUPPORTS | RULE_CONTAINER)
         })?;
-        let text = self.scope.get(cell).map_err(fail_gc)?.name.clone();
+        let text = self.scope.get(cell).map_err(fail_gc)?.name().to_owned();
         self.new_string(&text)
     }
 
@@ -1387,7 +1392,7 @@ impl<'gc> Interp<'gc> {
         let ml = self.alloc_media_list(cell, 1)?;
         self.scope
             .mutate_cell(cell, |c, token| {
-                c.extra_mut().captured_this = token.field(ml);
+                c.extra_mut().set_captured_this(token.field(ml));
             })
             .map_err(fail_gc)?;
         Ok(Val::from_cell(ml))
@@ -1407,7 +1412,7 @@ impl<'gc> Interp<'gc> {
         this: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.require_rule_of(this, |k| k == RULE_STYLE)?;
-        let text = self.scope.get(cell).map_err(fail_gc)?.name.clone();
+        let text = self.scope.get(cell).map_err(fail_gc)?.name().to_owned();
         self.new_string(&text)
     }
 
@@ -1421,7 +1426,7 @@ impl<'gc> Interp<'gc> {
         let raw_sel = self.to_string(value)?;
         let parent_mode = match self
             .scope
-            .read_field(cell, |c| &c.parent)
+            .read_field(cell, |c| c.parent())
             .map_err(fail_gc)?
         {
             Some(parent_rule) => self.grouping_nesting_mode(parent_rule)?,
@@ -1431,7 +1436,7 @@ impl<'gc> Interp<'gc> {
         if let Some(normalized) = parse_and_normalize_selector_prelude(&tokens, parent_mode) {
             self.scope
                 .mutate_cell(cell, |c, _| {
-                    c.name = normalized;
+                    c.set_name(normalized);
                 })
                 .map_err(fail_gc)?;
             self.cssom_flush_rule_mutation(cell)?;
@@ -1443,13 +1448,13 @@ impl<'gc> Interp<'gc> {
         let cell = self.require_rule_of(this, |k| {
             matches!(k, RULE_STYLE | RULE_NESTED_DECLARATIONS | RULE_FONT_FACE)
         })?;
-        if let Some(style) = self.scope.read_field(cell, |c| &c.env).map_err(fail_gc)? {
+        if let Some(style) = self.scope.read_field(cell, |c| c.env()).map_err(fail_gc)? {
             return Ok(Val::from_cell(style));
         }
         let style = self.alloc_rule_style_declaration(cell)?;
         self.scope
             .mutate_cell(cell, |c, token| {
-                c.env = token.field(style);
+                c.set_env(token.field(style));
             })
             .map_err(fail_gc)?;
         Ok(Val::from_cell(style))
@@ -1466,7 +1471,7 @@ impl<'gc> Interp<'gc> {
 
     pub(super) fn layer_block_name(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.require_rule_of(this, |k| k == RULE_LAYER_BLOCK)?;
-        let name = self.scope.get(cell).map_err(fail_gc)?.name.clone();
+        let name = self.scope.get(cell).map_err(fail_gc)?.name().to_owned();
         self.new_string(&name)
     }
 
@@ -1502,7 +1507,7 @@ impl<'gc> Interp<'gc> {
 
     pub(super) fn property_rule_name(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.require_rule_of(this, |k| k == RULE_PROPERTY)?;
-        let name = self.scope.get(cell).map_err(fail_gc)?.name.clone();
+        let name = self.scope.get(cell).map_err(fail_gc)?.name().to_owned();
         self.new_string(&name)
     }
 
@@ -1588,10 +1593,10 @@ impl<'gc> Interp<'gc> {
         let proto = self.cssom_proto(PROTO_MEDIA_LIST)?;
         self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_ORDINARY);
-            cell.proto = token.field(proto);
-            BRAND_MEDIA_LIST.clone_into(&mut cell.name);
-            cell.primitive_id = owner_kind;
-            cell.target = token.field(owner);
+            cell.set_proto(token.field(proto));
+            cell.assign_name(BRAND_MEDIA_LIST);
+            cell.set_primitive_id(owner_kind);
+            cell.set_target(token.field(owner));
             cell
         })
     }
@@ -1600,7 +1605,7 @@ impl<'gc> Interp<'gc> {
         let Some(cell) = this.cell else {
             return Err(self.type_error("Illegal invocation"));
         };
-        if self.scope.get(cell).map_err(fail_gc)?.name != BRAND_MEDIA_LIST {
+        if self.scope.get(cell).map_err(fail_gc)?.name() != BRAND_MEDIA_LIST {
             return Err(self.type_error("Illegal invocation"));
         }
         Ok(cell)
@@ -1609,12 +1614,12 @@ impl<'gc> Interp<'gc> {
     fn media_list_read_text(&mut self, ml_cell: Gc<'gc, JsCell>) -> Result<String, Fail<'gc>> {
         let Some(owner) = self
             .scope
-            .read_field(ml_cell, |c| &c.target)
+            .read_field(ml_cell, |c| c.target())
             .map_err(fail_gc)?
         else {
             return Ok(String::new());
         };
-        Ok(self.scope.get(owner).map_err(fail_gc)?.name.clone())
+        Ok(self.scope.get(owner).map_err(fail_gc)?.name().to_owned())
     }
 
     fn media_list_write_text(
@@ -1622,17 +1627,17 @@ impl<'gc> Interp<'gc> {
         ml_cell: Gc<'gc, JsCell>,
         new_text: String,
     ) -> Result<(), Fail<'gc>> {
-        let owner_kind = self.scope.get(ml_cell).map_err(fail_gc)?.primitive_id;
+        let owner_kind = self.scope.get(ml_cell).map_err(fail_gc)?.primitive_id();
         let Some(owner) = self
             .scope
-            .read_field(ml_cell, |c| &c.target)
+            .read_field(ml_cell, |c| c.target())
             .map_err(fail_gc)?
         else {
             return Ok(());
         };
         self.scope
             .mutate_cell(owner, |c, _| {
-                c.name = new_text;
+                c.set_name(new_text);
             })
             .map_err(fail_gc)?;
         if owner_kind == 0 {
@@ -1758,9 +1763,9 @@ impl<'gc> Interp<'gc> {
             .ok_or_else(|| host("StylePropertyMapReadOnly prototype missing"))?;
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_ORDINARY);
-            cell.proto = token.field(proto);
-            "StylePropertyMapReadOnly".clone_into(&mut cell.name);
-            cell.text = handle.to_string();
+            cell.set_proto(token.field(proto));
+            cell.assign_name("StylePropertyMapReadOnly");
+            cell.set_text(handle.to_string());
             cell
         })?;
         Ok(Val::from_cell(cell))
@@ -1771,10 +1776,10 @@ impl<'gc> Interp<'gc> {
             return Err(self.type_error("Illegal invocation"));
         };
         let borrowed = self.scope.get(cell).map_err(fail_gc)?;
-        if borrowed.name != "StylePropertyMapReadOnly" {
+        if borrowed.name() != "StylePropertyMapReadOnly" {
             return Err(self.type_error("Illegal invocation"));
         }
-        let raw = borrowed.text.clone();
+        let raw = borrowed.text().to_owned();
         raw.parse::<u64>()
             .map_err(|_| self.type_error("Illegal invocation"))
     }
@@ -1810,9 +1815,9 @@ impl<'gc> Interp<'gc> {
             .ok_or_else(|| host("CSSStyleValue prototype missing"))?;
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_ORDINARY);
-            cell.proto = token.field(proto);
-            "CSSStyleValue".clone_into(&mut cell.name);
-            cell.text = serialized;
+            cell.set_proto(token.field(proto));
+            cell.assign_name("CSSStyleValue");
+            cell.set_text(serialized);
             cell
         })?;
         Ok(Val::from_cell(cell))
@@ -1845,10 +1850,10 @@ impl<'gc> Interp<'gc> {
             return Err(self.type_error("Illegal invocation"));
         };
         let borrowed = self.scope.get(cell).map_err(fail_gc)?;
-        if borrowed.name != "CSSStyleValue" {
+        if borrowed.name() != "CSSStyleValue" {
             return Err(self.type_error("Illegal invocation"));
         }
-        let text = borrowed.text.clone();
+        let text = borrowed.text().to_owned();
         self.new_string(&text)
     }
 
@@ -1868,7 +1873,7 @@ impl<'gc> Interp<'gc> {
             if let Some(anim_cell) = anim.cell {
                 if let Some(proto_cell) = anim_proto {
                     self.scope
-                        .write_field(anim_cell, |c| &c.proto, Some(proto_cell))
+                        .write_field(anim_cell, |c| c.proto(), Some(proto_cell))
                         .map_err(fail_gc)?;
                 }
                 let name_val = self.new_string(&name)?;

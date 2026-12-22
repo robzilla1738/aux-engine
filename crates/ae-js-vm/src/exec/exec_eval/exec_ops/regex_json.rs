@@ -256,7 +256,7 @@ impl<'gc> Interp<'gc> {
             return Ok(());
         };
         self.scope
-            .mutate_cell_payload(cell, |object| object.raw_json = on)
+            .mutate_cell_payload(cell, |object| object.set_raw_json(on))
             .map_err(fail_gc)
     }
 
@@ -266,7 +266,7 @@ impl<'gc> Interp<'gc> {
             return Ok(false);
         };
         let object = self.scope.get(cell).map_err(fail_gc)?;
-        Ok(object.raw_json)
+        Ok(object.raw_json())
     }
 
     pub(crate) fn regexp_compile_method(
@@ -282,10 +282,10 @@ impl<'gc> Interp<'gc> {
         // realm's %RegExp% constructor. Subclasses and cross-realm instances
         // throw, using the compile function's own realm for the TypeError.
         if let Some(cell) = this.cell {
-            let subclass = self.scope.get(cell).map_err(fail_gc)?.derived;
+            let subclass = self.scope.get(cell).map_err(fail_gc)?.derived();
             let created = self
                 .scope
-                .read_field(cell, |object| &object.realm)
+                .read_field(cell, |object| object.realm())
                 .map_err(fail_gc)?
                 .unwrap_or(self.global);
             let here = self.active_realm_global()?;
@@ -326,10 +326,10 @@ impl<'gc> Interp<'gc> {
         let units = units.unwrap_or_default();
         self.scope
             .mutate_cell(cell, |object, _| {
-                object.text.clone_from(&source);
+                object.assign_text(&source);
                 let extra = object.extra_mut();
-                extra.flags.clone_from(&flag_text);
-                extra.code_units.clone_from(&units);
+                extra.assign_flags(&flag_text);
+                extra.code_units_mut().clone_from(&units);
             })
             .map_err(fail_gc)?;
         // The lastIndex reset is a strict `[[Set]]` (ECMA-262 §B.2.4.1) — a
@@ -371,19 +371,19 @@ impl<'gc> Interp<'gc> {
         let needs_cache = {
             let object = self.scope.get(cell).map_err(fail_gc)?;
             object.code_units_slice().is_empty()
-                && !object.text.is_empty()
-                && (!object.text.is_ascii() || object.text.len() > SHORT_TEXT_UNITS)
+                && !object.text().is_empty()
+                && (!object.text().is_ascii() || object.text().len() > SHORT_TEXT_UNITS)
         };
         if needs_cache {
             let encoded: Vec<u16> = self
                 .scope
                 .get(cell)
                 .map_err(fail_gc)?
-                .text
+                .text()
                 .encode_utf16()
                 .collect();
             self.scope
-                .mutate_cell_payload(cell, |object| object.extra_mut().code_units = encoded)
+                .mutate_cell_payload(cell, |object| object.extra_mut().set_code_units(encoded))
                 .map_err(fail_gc)?;
         }
         Ok(Some(cell))
@@ -425,11 +425,11 @@ impl<'gc> Interp<'gc> {
                 let object = vm.scope.get(text_cell).map_err(fail_gc)?;
                 let mut widened = [0_u16; SHORT_TEXT_UNITS];
                 let units: &[u16] =
-                    if !object.code_units_slice().is_empty() || object.text.is_empty() {
+                    if !object.code_units_slice().is_empty() || object.text().is_empty() {
                         object.code_units_slice()
                     } else {
-                        let slice = &mut widened[..object.text.len()];
-                        for (unit, byte) in slice.iter_mut().zip(object.text.bytes()) {
+                        let slice = &mut widened[..object.text().len()];
+                        for (unit, byte) in slice.iter_mut().zip(object.text().bytes()) {
                             *unit = u16::from(byte);
                         }
                         slice
@@ -554,7 +554,7 @@ impl<'gc> Interp<'gc> {
         };
         let lookup = {
             let object = self.scope.get(cell).map_err(fail_gc)?;
-            self.regex_cache.get(&object.text, object.flags_str())
+            self.regex_cache.get(object.text(), object.flags_str())
         };
         lookup.map_err(|err| self.source_error(err.is_stack_exhausted(), &err.to_string()))
     }
@@ -1250,17 +1250,17 @@ impl<'gc> Interp<'gc> {
             .ok_or_else(|| host("matchAll clone without a cell"))?;
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_ITER);
-            cell.proto = token.field(proto);
-            cell.target = token.field(clone_cell);
-            cell.primitive_id = ITER_RE_MATCHALL;
-            cell.number = if global { 1.0 } else { 0.0 };
+            cell.set_proto(token.field(proto));
+            cell.set_target(token.field(clone_cell));
+            cell.set_primitive_id(ITER_RE_MATCHALL);
+            cell.set_number(if global { 1.0 } else { 0.0 });
             // The cursor lives in the clone's `lastIndex`; `iter_index` carries
             // the `fullUnicode` flag the matched-empty step advances by.
-            cell.iter_index = u32::from(full_unicode);
+            cell.set_iter_index(u32::from(full_unicode));
             // The subject rides in the cell's exact code units; `text` keeps
             // its lossy display copy (ECMA-262 §6.1.4).
-            cell.text = String::from_utf16_lossy(&text_units);
-            cell.extra_mut().code_units = text_units;
+            cell.set_text(String::from_utf16_lossy(&text_units));
+            cell.extra_mut().set_code_units(text_units);
             cell
         })?;
         Ok(Val::from_cell(cell))
@@ -1277,15 +1277,15 @@ impl<'gc> Interp<'gc> {
         let (text, global, unicode) = {
             let object = self.scope.get(cell).map_err(fail_gc)?;
             let units = if object.code_units_slice().is_empty() {
-                utf16_units(&object.text)
+                utf16_units(object.text())
             } else {
                 object.code_units_slice().to_vec()
             };
-            (units, object.number == 1.0, object.iter_index != 0)
+            (units, object.number() == 1.0, object.iter_index() != 0)
         };
         let target = self
             .scope
-            .read_field(cell, |object| &object.target)
+            .read_field(cell, |object| object.target())
             .map_err(fail_gc)?;
         let Some(target) = target else {
             self.finish_iter(cell)?;
@@ -1495,7 +1495,7 @@ impl<'gc> Interp<'gc> {
         }
         let (text, units) = {
             let object = self.scope.get(cell).map_err(fail_gc)?;
-            (object.text.clone(), object.code_units_slice().to_vec())
+            (object.text().to_owned(), object.code_units_slice().to_vec())
         };
         if !units.is_empty() {
             return self.new_string_units(&escape_regexp_pattern_units(&units));
@@ -1516,7 +1516,7 @@ impl<'gc> Interp<'gc> {
     fn regexp_prototype_brand(&mut self, cell: Gc<'gc, JsCell>) -> Result<Option<bool>, Fail<'gc>> {
         let marker = self
             .scope
-            .read_field(cell, |c| &c.target)
+            .read_field(cell, |c| c.target())
             .map_err(fail_gc)?;
         let Some(owner) = marker else {
             return Ok(None);
@@ -1773,7 +1773,7 @@ impl<'gc> Interp<'gc> {
             return Err(host("regexp missing"));
         };
         let object = self.scope.get(cell).map_err(fail_gc)?;
-        Ok((object.text.clone(), object.flags_str().to_owned()))
+        Ok((object.text().to_owned(), object.flags_str().to_owned()))
     }
 
     /// Exact `[[OriginalSource]]` code units of a RegExp receiver whose literal
@@ -1783,7 +1783,7 @@ impl<'gc> Interp<'gc> {
             return Ok(None);
         };
         let object = self.scope.get(cell).map_err(fail_gc)?;
-        if object.kind == KIND_REGEXP && !object.code_units_slice().is_empty() {
+        if object.kind() == KIND_REGEXP && !object.code_units_slice().is_empty() {
             return Ok(Some(object.code_units_slice().to_vec()));
         }
         Ok(None)

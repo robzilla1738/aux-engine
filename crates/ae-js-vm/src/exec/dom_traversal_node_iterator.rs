@@ -76,14 +76,14 @@ impl<'gc> Interp<'gc> {
         if self.kind(cell)? != KIND_DOM_NODE {
             return Err(self.type_error("parameter 1 is not of type 'Node'"));
         }
-        let text = self.scope.get(cell).map_err(fail_gc)?.text.clone();
+        let text = self.scope.get(cell).map_err(fail_gc)?.text().to_owned();
         text.parse::<u64>()
             .map_err(|_| host("DOM wrapper holds a corrupt handle"))
     }
 
     /// The iterator's root handle.
     fn dom_node_iterator_root_handle(&mut self, cell: Gc<'gc, JsCell>) -> Result<u64, Fail<'gc>> {
-        let text = self.scope.get(cell).map_err(fail_gc)?.text.clone();
+        let text = self.scope.get(cell).map_err(fail_gc)?.text().to_owned();
         text.parse::<u64>()
             .map_err(|_| host("NodeIterator holds a corrupt root handle"))
     }
@@ -105,7 +105,7 @@ impl<'gc> Interp<'gc> {
                 .map_err(|_| host("NodeIterator holds a corrupt reference handle"))?,
             None => root,
         };
-        let before = borrowed.primitive_id & FLAG_POINTER_BEFORE_REFERENCE != 0;
+        let before = borrowed.primitive_id() & FLAG_POINTER_BEFORE_REFERENCE != 0;
         Ok((reference, before))
     }
 
@@ -118,7 +118,7 @@ impl<'gc> Interp<'gc> {
     ) -> Result<(), Fail<'gc>> {
         self.scope
             .mutate_cell(cell, |object, _| {
-                let keys = &mut object.extra_mut().keys;
+                let keys = object.extra_mut().keys_mut();
                 if keys.is_empty() {
                     keys.push(String::new());
                 }
@@ -127,9 +127,9 @@ impl<'gc> Interp<'gc> {
                     reference.to_string().clone_into(slot);
                 }
                 if before {
-                    object.primitive_id |= FLAG_POINTER_BEFORE_REFERENCE;
+                    object.set_primitive_id(object.primitive_id() | FLAG_POINTER_BEFORE_REFERENCE);
                 } else {
-                    object.primitive_id &= !FLAG_POINTER_BEFORE_REFERENCE;
+                    object.set_primitive_id(object.primitive_id() & !FLAG_POINTER_BEFORE_REFERENCE);
                 }
             })
             .map_err(fail_gc)
@@ -141,7 +141,7 @@ impl<'gc> Interp<'gc> {
         cell: Gc<'gc, JsCell>,
     ) -> Result<Option<(u64, bool)>, Fail<'gc>> {
         let borrowed = self.scope.get(cell).map_err(fail_gc)?;
-        if borrowed.primitive_id & FLAG_HAS_CANDIDATE == 0 {
+        if borrowed.primitive_id() & FLAG_HAS_CANDIDATE == 0 {
             return Ok(None);
         }
         let Some(text) = borrowed.keys_slice().get(1).filter(|text| !text.is_empty()) else {
@@ -150,7 +150,7 @@ impl<'gc> Interp<'gc> {
         let candidate = text
             .parse::<u64>()
             .map_err(|_| host("NodeIterator holds a corrupt candidate handle"))?;
-        let before = borrowed.primitive_id & FLAG_CANDIDATE_BEFORE != 0;
+        let before = borrowed.primitive_id() & FLAG_CANDIDATE_BEFORE != 0;
         Ok(Some((candidate, before)))
     }
 
@@ -162,7 +162,7 @@ impl<'gc> Interp<'gc> {
     ) -> Result<(), Fail<'gc>> {
         self.scope
             .mutate_cell(cell, |object, _| {
-                let keys = &mut object.extra_mut().keys;
+                let keys = object.extra_mut().keys_mut();
                 if keys.len() < 2 {
                     keys.resize(2, String::new());
                 }
@@ -172,19 +172,19 @@ impl<'gc> Interp<'gc> {
                             slot.clear();
                             node.to_string().clone_into(slot);
                         }
-                        object.primitive_id |= FLAG_HAS_CANDIDATE;
+                        object.set_primitive_id(object.primitive_id() | FLAG_HAS_CANDIDATE);
                         if before {
-                            object.primitive_id |= FLAG_CANDIDATE_BEFORE;
+                            object.set_primitive_id(object.primitive_id() | FLAG_CANDIDATE_BEFORE);
                         } else {
-                            object.primitive_id &= !FLAG_CANDIDATE_BEFORE;
+                            object.set_primitive_id(object.primitive_id() & !FLAG_CANDIDATE_BEFORE);
                         }
                     }
                     None => {
                         if let Some(slot) = keys.get_mut(1) {
                             slot.clear();
                         }
-                        object.primitive_id &= !FLAG_HAS_CANDIDATE;
-                        object.primitive_id &= !FLAG_CANDIDATE_BEFORE;
+                        object.set_primitive_id(object.primitive_id() & !FLAG_HAS_CANDIDATE);
+                        object.set_primitive_id(object.primitive_id() & !FLAG_CANDIDATE_BEFORE);
                     }
                 }
             })
@@ -200,9 +200,9 @@ impl<'gc> Interp<'gc> {
         self.scope
             .mutate_cell(cell, |object, _| {
                 if active {
-                    object.primitive_id |= FLAG_ACTIVE;
+                    object.set_primitive_id(object.primitive_id() | FLAG_ACTIVE);
                 } else {
-                    object.primitive_id &= !FLAG_ACTIVE;
+                    object.set_primitive_id(object.primitive_id() & !FLAG_ACTIVE);
                 }
             })
             .map_err(fail_gc)
@@ -222,7 +222,7 @@ impl<'gc> Interp<'gc> {
 
     /// `whatToShow` for this iterator.
     fn dom_node_iterator_what_to_show(&mut self, cell: Gc<'gc, JsCell>) -> Result<u32, Fail<'gc>> {
-        Ok(self.scope.get(cell).map_err(fail_gc)?.iter_index)
+        Ok(self.scope.get(cell).map_err(fail_gc)?.iter_index())
     }
 
     /// The first node following `node` in the iterator collection (tree order,
@@ -297,7 +297,7 @@ impl<'gc> Interp<'gc> {
         cell: Gc<'gc, JsCell>,
         node: u64,
     ) -> Result<bool, Fail<'gc>> {
-        if self.scope.get(cell).map_err(fail_gc)?.primitive_id & FLAG_ACTIVE != 0 {
+        if self.scope.get(cell).map_err(fail_gc)?.primitive_id() & FLAG_ACTIVE != 0 {
             return Err(self.dom_exception(
                 "InvalidStateError",
                 "The NodeIterator is already running its filter",
@@ -505,7 +505,7 @@ impl<'gc> Interp<'gc> {
         // A reentrant traversal reaches "filter node" and throws there, but it
         // must not disturb the in-flight outer traversal's candidate reference,
         // so the same condition is rejected before any state is written.
-        if self.scope.get(cell).map_err(fail_gc)?.primitive_id & FLAG_ACTIVE != 0 {
+        if self.scope.get(cell).map_err(fail_gc)?.primitive_id() & FLAG_ACTIVE != 0 {
             return Err(self.dom_exception(
                 "InvalidStateError",
                 "The NodeIterator is already running its filter",
@@ -588,16 +588,16 @@ impl<'gc> Interp<'gc> {
             .map_err(fail_gc)?;
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_DOM_NODE_ITERATOR);
-            cell.proto = token.field(proto);
-            cell.text = root.to_string();
+            cell.set_proto(token.field(proto));
+            cell.set_text(root.to_string());
             let extra = cell.extra_mut();
-            extra.keys.push(root.to_string());
-            extra.keys.push(String::new());
+            extra.keys_mut().push(root.to_string());
+            extra.keys_mut().push(String::new());
             if let Some(filter) = filter {
-                write_slot(token, &mut extra.promise_result, filter);
+                write_slot(token, extra.promise_result_mut(), filter);
             }
-            cell.iter_index = mask;
-            cell.primitive_id = FLAG_POINTER_BEFORE_REFERENCE;
+            cell.set_iter_index(mask);
+            cell.set_primitive_id(FLAG_POINTER_BEFORE_REFERENCE);
             cell
         })?;
         let weak = self.scope.weak(cell).map_err(fail_gc)?;

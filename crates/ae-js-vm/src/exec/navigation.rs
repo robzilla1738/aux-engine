@@ -197,14 +197,14 @@ fn alloc_proto<'gc>(
 ) -> Result<Gc<'gc, JsCell>, GcError> {
     let proto = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_ORDINARY);
-        cell.proto = token.field(parent);
+        cell.set_proto(token.field(parent));
         cell
     })?;
     let tag = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(crate::cell::KIND_STRING);
-        cell.extensible = false;
-        name.clone_into(&mut cell.text);
-        cell.proto = token.field(string_proto);
+        cell.set_extensible(false);
+        cell.assign_text(name);
+        cell.set_proto(token.field(string_proto));
         cell
     })?;
     def_gc_key(
@@ -286,8 +286,8 @@ pub(crate) fn install<'gc>(
 
     let loc_singleton = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_ORDINARY);
-        cell.proto = token.field(location_proto);
-        cell.primitive_id = BRAND_LOCATION;
+        cell.set_proto(token.field(location_proto));
+        cell.set_primitive_id(BRAND_LOCATION);
         cell
     })?;
     // Web IDL `[LegacyUnforgeable]` members live directly on the `Location`
@@ -454,8 +454,8 @@ pub(crate) fn install<'gc>(
 
     let hist_singleton = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_ORDINARY);
-        cell.proto = token.field(history_proto);
-        cell.primitive_id = BRAND_HISTORY;
+        cell.set_proto(token.field(history_proto));
+        cell.set_primitive_id(BRAND_HISTORY);
         cell
     })?;
     def_gc(
@@ -469,7 +469,7 @@ pub(crate) fn install<'gc>(
     )?;
     let hist_entries = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_ARRAY);
-        cell.proto = token.field(array_proto);
+        cell.set_proto(token.field(array_proto));
         cell
     })?;
     def_gc(
@@ -520,11 +520,11 @@ pub(crate) fn install<'gc>(
     )?;
     let pop_ctor = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(crate::cell::KIND_FUNCTION);
-        cell.constructable = true;
-        cell.native_id = N_POP_STATE_EVENT_CTOR;
-        cell.length = 1.0;
-        "PopStateEvent".clone_into(&mut cell.name);
-        cell.proto = token.field(event_ctor);
+        cell.set_constructable(true);
+        cell.set_native_id(N_POP_STATE_EVENT_CTOR);
+        cell.set_length(1.0);
+        cell.assign_name("PopStateEvent");
+        cell.set_proto(token.field(event_ctor));
         cell
     })?;
     crate::native::def_num(
@@ -570,11 +570,11 @@ pub(crate) fn install<'gc>(
     def_accessor_pair(scope, hash_change_proto, "newURL", Some(new_get), None)?;
     let hash_ctor = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(crate::cell::KIND_FUNCTION);
-        cell.constructable = true;
-        cell.native_id = N_HASH_CHANGE_EVENT_CTOR;
-        cell.length = 1.0;
-        "HashChangeEvent".clone_into(&mut cell.name);
-        cell.proto = token.field(event_ctor);
+        cell.set_constructable(true);
+        cell.set_native_id(N_HASH_CHANGE_EVENT_CTOR);
+        cell.set_length(1.0);
+        cell.assign_name("HashChangeEvent");
+        cell.set_proto(token.field(event_ctor));
         cell
     })?;
     crate::native::def_num(
@@ -631,7 +631,7 @@ impl<'gc> Interp<'gc> {
             .scope
             .handle_from_named_root::<JsCell>(URL_BASE_ROOT)
             .map_err(fail_gc)?;
-        Ok(self.scope.get(cell).map_err(fail_gc)?.text.clone())
+        Ok(self.scope.get(cell).map_err(fail_gc)?.text().to_owned())
     }
 
     fn nav_set_url_base_raw(&mut self, href: &str) -> Result<(), Fail<'gc>> {
@@ -640,7 +640,7 @@ impl<'gc> Interp<'gc> {
             .handle_from_named_root::<JsCell>(URL_BASE_ROOT)
             .map_err(fail_gc)?;
         self.scope
-            .mutate_cell(cell, |c, _| href.clone_into(&mut c.text))
+            .mutate_cell(cell, |c, _| c.assign_text(href))
             .map_err(fail_gc)
     }
 
@@ -725,7 +725,7 @@ impl<'gc> Interp<'gc> {
         let Some(cell) = this.cell else {
             return Err(self.type_error("Illegal invocation"));
         };
-        if self.scope.get(cell).map_err(fail_gc)?.primitive_id != BRAND_LOCATION {
+        if self.scope.get(cell).map_err(fail_gc)?.primitive_id() != BRAND_LOCATION {
             return Err(self.type_error("Illegal invocation"));
         }
         Ok(())
@@ -735,7 +735,7 @@ impl<'gc> Interp<'gc> {
         let Some(cell) = this.cell else {
             return Err(self.type_error("Illegal invocation"));
         };
-        if self.scope.get(cell).map_err(fail_gc)?.primitive_id != BRAND_HISTORY {
+        if self.scope.get(cell).map_err(fail_gc)?.primitive_id() != BRAND_HISTORY {
             return Err(self.type_error("Illegal invocation"));
         }
         Ok(())
@@ -1032,10 +1032,10 @@ impl<'gc> Interp<'gc> {
         let time_stamp = (self.performance.now_ms() * 200.0).floor() / 200.0;
         let cell = self.alloc_with(|token| {
             let mut c = JsCell::blank(KIND_DOM_EVENT);
-            c.proto = token.field(proto);
-            c.primitive_id = flags;
-            type_name.clone_into(&mut c.text);
-            c.number = time_stamp;
+            c.set_proto(token.field(proto));
+            c.set_primitive_id(flags);
+            c.assign_text(type_name);
+            c.set_number(time_stamp);
             c
         })?;
         let val = Val::from_cell(cell);

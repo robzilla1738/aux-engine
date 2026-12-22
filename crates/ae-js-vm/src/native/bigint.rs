@@ -89,7 +89,7 @@ pub(super) fn install_bigint_prototype<'gc>(
     set_proto(scope, proto, object_proto)?;
     if !scope
         .get(ctor)?
-        .props
+        .props()
         .iter()
         .any(|prop| matches!(&prop.key, Key::Str(name) if name == "prototype"))
     {
@@ -122,9 +122,9 @@ pub(super) fn install_bigint_prototype<'gc>(
     )?;
     let tag = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_STRING);
-        cell.extensible = false;
-        "BigInt".clone_into(&mut cell.text);
-        cell.proto = token.field(string_proto);
+        cell.set_extensible(false);
+        cell.assign_text("BigInt");
+        cell.set_proto(token.field(string_proto));
         cell
     })?;
     def_gc_key(
@@ -153,15 +153,15 @@ pub(crate) fn restore_bigint_prototype(
     let string_proto = scope.handle_from_named_root::<JsCell>("string.proto")?;
     let function_proto = scope.handle_from_named_root::<JsCell>("function.proto")?;
     let slot =
-        scope.get(global)?.props.iter().position(|prop| {
+        scope.get(global)?.props().iter().position(|prop| {
             matches!(&prop.key, Key::Str(name) if name == "BigInt") && !prop.accessor
         });
     let existing = slot
-        .map(|index| scope.read_field(global, |cell| &cell.props[index].value.edge))
+        .map(|index| scope.read_field(global, |cell| &cell.props()[index].value.edge))
         .transpose()?
         .flatten();
     let ctor = match existing {
-        Some(ctor) if scope.get(ctor)?.native_id == N_BIGINT => ctor,
+        Some(ctor) if scope.get(ctor)?.native_id() == N_BIGINT => ctor,
         _ => make_bigint_ctor(scope, function_proto)?,
     };
     let proto = install_bigint_prototype(scope, ctor, object_proto, string_proto, function_proto)?;

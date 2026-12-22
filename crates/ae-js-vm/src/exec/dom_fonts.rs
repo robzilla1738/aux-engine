@@ -14,7 +14,7 @@ impl<'gc> Interp<'gc> {
             && self.kind(set)? == KIND_DOM_EVENT_TARGET
             && self
                 .scope
-                .read_field(set, |object| &object.target)
+                .read_field(set, |object| object.target())
                 .map_err(fail_gc)?
                 .is_some()
         {
@@ -208,9 +208,9 @@ impl<'gc> Interp<'gc> {
         let promise = self.new_async_promise()?;
         let set = self.alloc_with(|token| {
             let mut object = JsCell::blank(KIND_DOM_EVENT_TARGET);
-            object.proto = token.field(proto);
-            object.target = token.field(promise);
-            object.text.clone_from(&key);
+            object.set_proto(token.field(proto));
+            object.set_target(token.field(promise));
+            object.assign_text(&key);
             object
         })?;
         let value = Val::from_cell(set);
@@ -232,7 +232,7 @@ impl<'gc> Interp<'gc> {
             && self.kind(set)? == KIND_DOM_EVENT_TARGET
             && let Some(promise) = self
                 .scope
-                .read_field(set, |object| &object.target)
+                .read_field(set, |object| object.target())
                 .map_err(fail_gc)?
         {
             return Ok(Val::from_cell(promise));

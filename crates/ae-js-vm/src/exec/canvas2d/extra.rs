@@ -19,7 +19,7 @@ impl<'gc> Interp<'gc> {
         let proto = self.canvas_proto(TEXT_METRICS_PROTO_KEY)?;
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_TEXT_METRICS);
-            cell.proto = token.field(proto);
+            cell.set_proto(token.field(proto));
             cell
         })?;
         let values = [
@@ -899,8 +899,8 @@ impl<'gc> Interp<'gc> {
         let proto = self.canvas_proto(GRADIENT_PROTO_KEY)?;
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_CANVAS_GRADIENT);
-            cell.proto = token.field(proto);
-            cell.primitive_id = kind;
+            cell.set_proto(token.field(proto));
+            cell.set_primitive_id(kind);
             cell
         })?;
         let stops = self.new_array()?;
@@ -1015,9 +1015,9 @@ impl<'gc> Interp<'gc> {
         let proto = self.canvas_proto(PATTERN_PROTO_KEY)?;
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_CANVAS_PATTERN);
-            cell.proto = token.field(proto);
-            cell.text = source_element.to_string();
-            cell.name = repetition;
+            cell.set_proto(token.field(proto));
+            cell.set_text(source_element.to_string());
+            cell.set_name(repetition);
             cell
         })?;
         let identity = self.new_array()?;
@@ -1118,7 +1118,7 @@ impl<'gc> Interp<'gc> {
                 }
             }
             KIND_OFFSCREEN_CANVAS | KIND_IMAGE_BITMAP => {
-                let text = self.scope.get(cell).map_err(fail_gc)?.text.clone();
+                let text = self.scope.get(cell).map_err(fail_gc)?.text().to_owned();
                 Ok(text.parse::<u64>().ok())
             }
             _ => Err(self.type_error("parameter 1 is not a CanvasImageSource")),
@@ -1324,7 +1324,7 @@ impl<'gc> Interp<'gc> {
         };
         let proto = self
             .scope
-            .read_field(cell, |cell_ref| &cell_ref.proto)
+            .read_field(cell, |cell_ref| cell_ref.proto())
             .map_err(fail_gc)?;
         let expected = self.canvas_proto(IMAGE_DATA_PROTO_KEY)?;
         if proto != Some(expected) {
@@ -1650,7 +1650,7 @@ impl<'gc> Interp<'gc> {
         if self.kind(cell)? != KIND_OFFSCREEN_CANVAS {
             return Err(self.type_error("Illegal invocation"));
         }
-        let text = self.scope.get(cell).map_err(fail_gc)?.text.clone();
+        let text = self.scope.get(cell).map_err(fail_gc)?.text().to_owned();
         let element = text
             .parse::<u64>()
             .map_err(|_| host("OffscreenCanvas holds a corrupt canvas handle"))?;
@@ -1674,8 +1674,8 @@ impl<'gc> Interp<'gc> {
         let proto = self.canvas_proto(OFFSCREEN_CANVAS_PROTO_KEY)?;
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_OFFSCREEN_CANVAS);
-            cell.proto = token.field(proto);
-            cell.text = element.to_string();
+            cell.set_proto(token.field(proto));
+            cell.set_text(element.to_string());
             cell
         })?;
         let value = Val::from_cell(cell);
@@ -1688,8 +1688,8 @@ impl<'gc> Interp<'gc> {
         let proto = self.canvas_proto(IMAGE_BITMAP_PROTO_KEY)?;
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_IMAGE_BITMAP);
-            cell.proto = token.field(proto);
-            cell.text = element.to_string();
+            cell.set_proto(token.field(proto));
+            cell.set_text(element.to_string());
             cell
         })?;
         Ok(Val::from_cell(cell))
@@ -1702,7 +1702,7 @@ impl<'gc> Interp<'gc> {
         if self.kind(cell)? != KIND_IMAGE_BITMAP {
             return Err(self.type_error("Illegal invocation"));
         }
-        let text = self.scope.get(cell).map_err(fail_gc)?.text.clone();
+        let text = self.scope.get(cell).map_err(fail_gc)?.text().to_owned();
         text.parse::<u64>()
             .map_err(|_| host("ImageBitmap holds a corrupt canvas handle"))
     }
@@ -1807,10 +1807,10 @@ impl<'gc> Interp<'gc> {
             };
             let cell = self.alloc_with(|token| {
                 let mut cell = JsCell::blank(KIND_CANVAS_CONTEXT);
-                cell.proto = token.field(proto);
-                cell.primitive_id = space_id | OFFSCREEN_CONTEXT_FLAG;
-                cell.text = element.to_string();
-                DEFAULT_FILL.clone_into(&mut cell.name);
+                cell.set_proto(token.field(proto));
+                cell.set_primitive_id(space_id | OFFSCREEN_CONTEXT_FLAG);
+                cell.set_text(element.to_string());
+                cell.assign_name(DEFAULT_FILL);
                 cell
             })?;
             let value = Val::from_cell(cell);
@@ -1836,9 +1836,9 @@ impl<'gc> Interp<'gc> {
         let proto = self.canvas_proto(BITMAP_RENDERER_PROTO_KEY)?;
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_CANVAS_CONTEXT);
-            cell.proto = token.field(proto);
-            cell.primitive_id = BITMAP_RENDERER_FLAG | OFFSCREEN_CONTEXT_FLAG;
-            cell.text = element.to_string();
+            cell.set_proto(token.field(proto));
+            cell.set_primitive_id(BITMAP_RENDERER_FLAG | OFFSCREEN_CONTEXT_FLAG);
+            cell.set_text(element.to_string());
             cell
         })?;
         let value = Val::from_cell(cell);
@@ -1982,7 +1982,7 @@ impl<'gc> Interp<'gc> {
         if self.kind(cell)? != KIND_CANVAS_CONTEXT {
             return Err(self.type_error("Illegal invocation"));
         }
-        if self.scope.get(cell).map_err(fail_gc)?.primitive_id & BITMAP_RENDERER_FLAG == 0 {
+        if self.scope.get(cell).map_err(fail_gc)?.primitive_id() & BITMAP_RENDERER_FLAG == 0 {
             return Err(self.type_error("Illegal invocation"));
         }
         Ok(cell)

@@ -150,6 +150,9 @@ pub struct Fragment {
     /// Center X positions (CSS pixels) of emphasis-eligible clusters in this
     /// text fragment (CSS Text Decoration 4 §3.4 `text-emphasis-skip`).
     pub emphasis_marks: Vec<f64>,
+    /// Overridden font size (CSS pixels) for an `initial-letter` fragment
+    /// (CSS Inline 3 §2), ignoring declared `font-size`.
+    pub initial_letter_font_size: Option<f64>,
     /// Nearest positioned DOM ancestor whose paint layer owns this hoisted
     /// float fragment (CSS 2.2 Appendix E step 8).
     paint_group: Option<NodeSlot>,
@@ -223,6 +226,7 @@ impl Fragment {
             clip_from: None,
             inline_content_box: None,
             emphasis_marks: Vec::new(),
+            initial_letter_font_size: None,
             paint_group: None,
         }
     }

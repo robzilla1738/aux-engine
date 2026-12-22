@@ -346,10 +346,15 @@ pub(super) fn emit_text(
         diagnostics.hidden_text_fragments += 1;
         return;
     }
-    let Ok(face) = face_id(style) else {
+    let Ok(mut face) = face_id(style) else {
         diagnostics.unresolved_faces += 1;
         return;
     };
+    if let Some(scaled) = fragment.initial_letter_font_size
+        && let Some(px) = narrow(scaled).filter(|size| *size > 0.0)
+    {
+        face.size_px = px;
+    }
     let Ok(color) = text_color(style) else {
         diagnostics.unresolved_colors += 1;
         return;
@@ -724,7 +729,10 @@ fn parse_emphasis_style_value(value: &PropertyValue, vertical: bool) -> Option<T
     };
     let mut fill: Option<TextEmphasisFill> = None;
     let mut shape: Option<TextEmphasisShape> = None;
-    let apply_kw = |kw: &str, fill: &mut Option<TextEmphasisFill>, shape: &mut Option<TextEmphasisShape>| -> Option<bool> {
+    let apply_kw = |kw: &str,
+                    fill: &mut Option<TextEmphasisFill>,
+                    shape: &mut Option<TextEmphasisShape>|
+     -> Option<bool> {
         let lower = kw.to_ascii_lowercase();
         match lower.as_str() {
             "none" => Some(false),

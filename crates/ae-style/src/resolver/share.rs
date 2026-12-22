@@ -89,7 +89,14 @@ pub(super) fn first_letter_longhand(name: &str) -> bool {
         || name.starts_with("border-")
         || matches!(
             name.as_str(),
-            "float" | "margin" | "padding" | "border" | "opacity"
+            "float"
+                | "margin"
+                | "padding"
+                | "border"
+                | "opacity"
+                | "initial-letter"
+                | "initial-letter-align"
+                | "initial-letter-wrap"
         )
 }
 

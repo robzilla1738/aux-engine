@@ -426,7 +426,9 @@ fn lower_glyph_run(
     // Spec: CSS Text Decoration 4 §4 — shadows paint in reverse declaration
     // order behind the glyphs and decorations.
     for shadow in run.shadows.iter().rev() {
-        lower_text_shadow(run, shadow, face_key, paint, transform, clip, text, commands)?;
+        lower_text_shadow(
+            run, shadow, face_key, paint, transform, clip, text, commands,
+        )?;
     }
 
     // Glyph masks are rasterized upright at one size, so only a uniform,
@@ -437,7 +439,17 @@ fn lower_glyph_run(
         && transform.a > 0.0
         && transform.a.to_bits() == transform.d.to_bits();
     if plain {
-        emit_plain_glyph_run(run, face_key, run.color, (0.0, 0.0), paint, transform, clip, text, commands)?;
+        emit_plain_glyph_run(
+            run,
+            face_key,
+            run.color,
+            (0.0, 0.0),
+            paint,
+            transform,
+            clip,
+            text,
+            commands,
+        )?;
     } else {
         lower_glyph_outlines(run, face_key, paint, transform, clip, text, commands)?;
     }
@@ -563,9 +575,25 @@ fn lower_text_shadow(
             commands,
         )?;
     } else {
-        lower_glyph_outlines(&shifted_run, face_key, paint, transform, clip, text, commands)?;
+        lower_glyph_outlines(
+            &shifted_run,
+            face_key,
+            paint,
+            transform,
+            clip,
+            text,
+            commands,
+        )?;
     }
-    lower_decorations(&shifted_run, face_key, paint, transform, clip, text, commands)?;
+    lower_decorations(
+        &shifted_run,
+        face_key,
+        paint,
+        transform,
+        clip,
+        text,
+        commands,
+    )?;
     if blurred {
         commands.push(DisplayCommand::EndLayer {
             opacity: 1.0,
@@ -611,10 +639,7 @@ fn lower_text_emphasis(
     }
 }
 
-fn add_emphasis_polygon(
-    builder: &mut ae_raster::PathBuilder,
-    points: &[Point],
-) -> Option<()> {
+fn add_emphasis_polygon(builder: &mut ae_raster::PathBuilder, points: &[Point]) -> Option<()> {
     let first = points.first()?;
     builder.move_to(first.x, first.y).ok()?;
     for point in points.iter().skip(1) {

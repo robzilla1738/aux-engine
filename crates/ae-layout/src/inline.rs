@@ -472,7 +472,9 @@ pub(crate) fn layout_lines(
     // lines (<= 6 lines) or reduce short orphan last lines.
     if resume.is_none()
         && ctx.constraint.fragmentainer_block_size.is_none()
-        && !runs.iter().any(|r| r.is_float || r.initial_letter.is_some())
+        && !runs
+            .iter()
+            .any(|r| r.is_float || r.initial_letter.is_some())
         && matches!(
             ctx.block.text_wrap_style,
             TextWrapStyle::Balance | TextWrapStyle::Pretty
@@ -550,7 +552,9 @@ pub(crate) fn layout_lines(
             0.0
         };
         let band_available = (band.width - indent).max(0.0);
-        let available = max_wrap_width.map_or(band_available, |w| (w - indent).max(0.0).min(band_available));
+        let available = max_wrap_width.map_or(band_available, |w| {
+            (w - indent).max(0.0).min(band_available)
+        });
         let use_first_line = first_line && ctx.first_line.is_some();
         let mut band = band;
         let mut fitted = fit_line_with_hyphens(
@@ -580,8 +584,9 @@ pub(crate) fn layout_lines(
             }
             band = line_band(ctx, exclusions, local_y, probe);
             let band_available = (band.width - indent).max(0.0);
-            let available =
-                max_wrap_width.map_or(band_available, |w| (w - indent).max(0.0).min(band_available));
+            let available = max_wrap_width.map_or(band_available, |w| {
+                (w - indent).max(0.0).min(band_available)
+            });
             fitted = fit_line_with_hyphens(
                 &runs,
                 cursor,
@@ -603,8 +608,9 @@ pub(crate) fn layout_lines(
             band_height = next_height;
             band = line_band(ctx, exclusions, local_y, band_height);
             let band_available = (band.width - indent).max(0.0);
-            let available =
-                max_wrap_width.map_or(band_available, |w| (w - indent).max(0.0).min(band_available));
+            let available = max_wrap_width.map_or(band_available, |w| {
+                (w - indent).max(0.0).min(band_available)
+            });
             fitted = fit_line_with_hyphens(
                 &runs,
                 cursor,
@@ -1116,23 +1122,31 @@ fn build_shaped_run(
         narrow: skip_narrow,
     };
     let mut prev_ch = prev_run_char;
+    let mut prev_was_soft_hyphen = false;
     for (i, cluster) in clusters.iter_mut().enumerate() {
-        let slice = prepared
-            .get(cluster.start..cluster.end)
-            .unwrap_or("");
+        let slice = prepared.get(cluster.start..cluster.end).unwrap_or("");
         emphasis_ok[i] = !cluster.is_newline && !ae_text::should_skip_emphasis(slice, skip_opts);
         let cur_ch = slice.chars().next();
         if let (Some(p), Some(c)) = (prev_ch, cur_ch)
             && !cluster.is_newline
+            && !used.is_vertical
         {
             autospace_before[i] =
                 ae_text::autospace_between_em(p, c, used.text_autospace) * used.font_size;
+        }
+        // UAX #14 emits a plain break_before after U+00AD; clear it so `hyphens: none`
+        // suppresses the break and `manual`/`auto` classify it as a hyphenated break
+        // that renders `hyphenate-character`.
+        if prev_was_soft_hyphen {
+            cluster.break_before = false;
+            prev_was_soft_hyphen = false;
         }
         // Soft hyphen (U+00AD): always invisible when unbroken; permits hyphenated
         // break immediately after when `hyphens` is `manual` or `auto`.
         if slice.chars().any(ae_text::is_soft_hyphen) {
             cluster.advance = 0.0;
             cluster.glyphs.clear();
+            prev_was_soft_hyphen = true;
             if used.hyphens != Hyphens::None && i + 1 < n {
                 hyphen_break_before[i + 1] = true;
             }
@@ -1141,35 +1155,25 @@ fn build_shaped_run(
             prev_ch = Some(last);
         }
     }
-    if used.hyphens == Hyphens::Auto {
-        let lim = used.hyphenate_limit_chars;
-        let mut byte_idx = 0;
-        let bytes = prepared.as_bytes();
-        while byte_idx < bytes.len() {
-            if !bytes[byte_idx].is_ascii_alphabetic() {
-                byte_idx += 1;
-                continue;
-            }
-            let start = byte_idx;
-            while byte_idx < bytes.len() && bytes[byte_idx].is_ascii_alphabetic() {
-                byte_idx += 1;
-            }
-            if let Some(word) = prepared.get(start..byte_idx) {
-                for rel in ae_text::auto_hyphenate_points(word, lim.word, lim.before, lim.after) {
-                    let abs = start + rel;
-                    if let Some(ci) = clusters.iter().position(|c| c.start == abs) {
-                        hyphen_break_before[ci] = true;
-                    }
-                }
-            }
-        }
+    // Spec: CSS Text 3 §5.4 — automatic hyphenation requires a language tag.
+    if used.hyphens == Hyphens::Auto && used.font.lang.is_some() {
+        mark_auto_hyphen_points(
+            prepared,
+            &clusters,
+            used.hyphenate_limit_chars,
+            &mut hyphen_break_before,
+        );
     }
     let has_hyphen = hyphen_break_before.iter().any(|&h| h);
     let (hyphen_glyphs, hyphen_advance, hyphen_face_index) = if has_hyphen
         && !used.hyphenate_character.is_empty()
-        && let Ok(hshaped) =
-            shape_cached(&used.hyphenate_character, &used.font, fonts, &used.features, cache)
-    {
+        && let Ok(hshaped) = shape_cached(
+            &used.hyphenate_character,
+            &used.font,
+            fonts,
+            &used.features,
+            cache,
+        ) {
         let mut gs = Vec::new();
         let mut adv = 0.0;
         let mut fi = 0;
@@ -1197,6 +1201,34 @@ fn build_shaped_run(
         hyphen_advance,
         hyphen_face_index,
         hyphen_limit_lines: used.hyphenate_limit_lines,
+    }
+}
+
+fn mark_auto_hyphen_points(
+    prepared: &str,
+    clusters: &[Cluster],
+    lim: crate::used::HyphenateLimitChars,
+    hyphen_break_before: &mut [bool],
+) {
+    let mut byte_idx = 0;
+    let bytes = prepared.as_bytes();
+    while byte_idx < bytes.len() {
+        if !bytes[byte_idx].is_ascii_alphabetic() {
+            byte_idx += 1;
+            continue;
+        }
+        let start = byte_idx;
+        while byte_idx < bytes.len() && bytes[byte_idx].is_ascii_alphabetic() {
+            byte_idx += 1;
+        }
+        if let Some(word) = prepared.get(start..byte_idx) {
+            for rel in ae_text::auto_hyphenate_points(word, lim.word, lim.before, lim.after) {
+                let abs = start + rel;
+                if let Some(ci) = clusters.iter().position(|c| c.start == abs) {
+                    hyphen_break_before[ci] = true;
+                }
+            }
+        }
     }
 }
 
@@ -1837,8 +1869,7 @@ fn record_soft_break(
     if !line.progressed {
         return;
     }
-    let hyphen_allowed = shaped
-        .wraps
+    let hyphen_allowed = shaped.wraps
         && shaped
             .hyphen_break_before
             .get(line.end.cluster)
@@ -1863,7 +1894,11 @@ fn record_soft_break(
         line.end
     };
     let is_hyphen = !can_break(cluster, shaped) && hyphen_allowed;
-    let extra_ink = if is_hyphen { shaped.hyphen_advance } else { 0.0 };
+    let extra_ink = if is_hyphen {
+        shaped.hyphen_advance
+    } else {
+        0.0
+    };
     line.last_break = Some(LineBreak {
         resume,
         content_end,
@@ -3482,7 +3517,13 @@ fn place_initial_letter(
         (((il.spec.size - 1.0) * line_h + ctx.block.font_size * cap_ratio) / cap_ratio).max(line_h);
     let mut font = il.font.clone();
     font.size_px = scaled_size;
-    let shaped = shape_cached(&il.text, &font, ctx.fonts, &il.features, ctx.cache.as_deref())?;
+    let shaped = shape_cached(
+        &il.text,
+        &font,
+        ctx.fonts,
+        &il.features,
+        ctx.cache.as_deref(),
+    )?;
     let mut width = 0.0;
     let mut ascent = scaled_size * cap_ratio;
     let mut descent = scaled_size * (1.0 - cap_ratio);
@@ -3514,6 +3555,7 @@ fn place_initial_letter(
     fragment.box_pseudo = il.box_pseudo;
     fragment.glyphs = glyphs;
     fragment.line_ascent = ascent;
+    fragment.initial_letter_font_size = Some(scaled_size);
     let side = if rtl {
         FloatSide::Right
     } else {
@@ -3540,14 +3582,8 @@ fn simulate_wrap(
         if cursor.item >= runs.len() {
             break;
         }
-        let fitted = fit_line_with_hyphens(
-            runs,
-            cursor,
-            width,
-            strut,
-            first_line,
-            consecutive_hyphens,
-        );
+        let fitted =
+            fit_line_with_hyphens(runs, cursor, width, strut, first_line, consecutive_hyphens);
         if fitted.stuck && fitted.end == cursor {
             break;
         }
@@ -3633,12 +3669,7 @@ fn ellipsis_text(mode: &BlockEllipsis) -> Option<&str> {
 
 /// Truncates `line` to fit `ellipsis` within `available`, preferring the last
 /// space boundary when one fits (CSS Overflow 4 §4 `block-ellipsis`).
-fn apply_line_ellipsis(
-    line: &mut Fragment,
-    ellipsis: &str,
-    available: f64,
-    ctx: &LineContext<'_>,
-) {
+fn apply_line_ellipsis(line: &mut Fragment, ellipsis: &str, available: f64, ctx: &LineContext<'_>) {
     let Ok(shaped) = shape_cached(
         ellipsis,
         &ctx.block.font,

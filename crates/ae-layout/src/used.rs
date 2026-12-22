@@ -392,6 +392,7 @@ pub(crate) struct UsedStyle {
     pub line_clamp: Option<usize>,
     pub block_ellipsis: BlockEllipsis,
     pub emphasis_skip: (bool, bool, bool, bool),
+    pub is_vertical: bool,
 }
 
 pub(crate) fn resolve_cached(
@@ -506,6 +507,7 @@ pub(crate) fn resolve_with_fonts(
         line_clamp: line_clamp_of(style),
         block_ellipsis: block_ellipsis_of(style),
         emphasis_skip: emphasis_skip_of(style),
+        is_vertical: is_vertical_writing_mode(style),
         font,
         features: font_features(style)?,
         font_size,
@@ -2163,6 +2165,13 @@ fn finite_u16(value: f64, min: u16, max: u16) -> Option<u16> {
     format!("{rounded:.0}").parse().ok()
 }
 
+fn is_vertical_writing_mode(style: &ComputedStyle) -> bool {
+    matches!(
+        style.get("writing-mode"),
+        Some(PropertyValue::Keyword(kw)) if !kw.eq_ignore_ascii_case("horizontal-tb")
+    )
+}
+
 fn text_wrap_style_of(style: &ComputedStyle) -> TextWrapStyle {
     if let Some(value) = style.get("text-wrap-style")
         && let PropertyValue::Keyword(kw) = value
@@ -2234,9 +2243,7 @@ fn hyphenate_limit_chars_of(style: &ComputedStyle) -> HyphenateLimitChars {
     let nums: Vec<Option<usize>> = tokens
         .iter()
         .filter_map(|cv| match cv {
-            ComponentValue::PreservedToken(Token::Ident(id))
-                if id.eq_ignore_ascii_case("auto") =>
-            {
+            ComponentValue::PreservedToken(Token::Ident(id)) if id.eq_ignore_ascii_case("auto") => {
                 Some(None)
             }
             ComponentValue::PreservedToken(Token::Number {
@@ -2257,7 +2264,8 @@ fn hyphenate_limit_chars_of(style: &ComputedStyle) -> HyphenateLimitChars {
 
 fn hyphenate_limit_lines_of(style: &ComputedStyle) -> Option<usize> {
     match style.get("hyphenate-limit-lines") {
-        Some(PropertyValue::Number(n)) if *n >= 0.0 && n.is_finite() => {
+        Some(PropertyValue::Number(n)) if *n >= 0.0 && n.is_finite() =>
+        {
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             Some(*n as usize)
         }
@@ -2276,18 +2284,16 @@ fn text_autospace_of(style: &ComputedStyle) -> ae_text::AutospaceOptions {
         return ae_text::AutospaceOptions::default();
     };
     let mut opts = ae_text::AutospaceOptions::NONE;
-    let apply = |kw: &str, opts: &mut ae_text::AutospaceOptions| match kw
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "normal" | "auto" => *opts = ae_text::AutospaceOptions::default(),
-        "no-autospace" => *opts = ae_text::AutospaceOptions::NONE,
-        "ideograph-alpha" => opts.ideograph_alpha = true,
-        "ideograph-numeric" => opts.ideograph_numeric = true,
-        "punctuation" => opts.punctuation = true,
-        "replace" => opts.replace = true,
-        _ => {}
-    };
+    let apply =
+        |kw: &str, opts: &mut ae_text::AutospaceOptions| match kw.to_ascii_lowercase().as_str() {
+            "normal" | "auto" => *opts = ae_text::AutospaceOptions::default(),
+            "no-autospace" => *opts = ae_text::AutospaceOptions::NONE,
+            "ideograph-alpha" => opts.ideograph_alpha = true,
+            "ideograph-numeric" => opts.ideograph_numeric = true,
+            "punctuation" => opts.punctuation = true,
+            "replace" => opts.replace = true,
+            _ => {}
+        };
     match value {
         PropertyValue::Keyword(kw) => apply(kw, &mut opts),
         PropertyValue::Tokens(tokens) => {
@@ -2303,7 +2309,18 @@ fn text_autospace_of(style: &ComputedStyle) -> ae_text::AutospaceOptions {
 }
 
 fn initial_letter_of(style: &ComputedStyle) -> Option<InitialLetter> {
-    let PropertyValue::Tokens(tokens) = style.get("initial-letter")? else {
+    let value = style.get("initial-letter")?;
+    if let PropertyValue::Number(n) = value
+        && *n >= 1.0
+        && n.is_finite()
+    {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        return Some(InitialLetter {
+            size: *n,
+            sink: (*n as usize).max(1),
+        });
+    }
+    let PropertyValue::Tokens(tokens) = value else {
         return None;
     };
     let mut size: Option<f64> = None;
@@ -2406,7 +2423,8 @@ fn emphasis_skip_of(style: &ComputedStyle) -> (bool, bool, bool, bool) {
         return (true, true, false, false);
     };
     let mut skip = (false, false, false, false);
-    let apply = |kw: &str, s: &mut (bool, bool, bool, bool)| match kw.to_ascii_lowercase().as_str() {
+    let apply = |kw: &str, s: &mut (bool, bool, bool, bool)| match kw.to_ascii_lowercase().as_str()
+    {
         "spaces" => s.0 = true,
         "punctuation" => s.1 = true,
         "symbols" => s.2 = true,

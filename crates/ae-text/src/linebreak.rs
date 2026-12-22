@@ -247,10 +247,16 @@ pub fn auto_hyphenate_points(
 ) -> Vec<usize> {
     let chars: Vec<(usize, char)> = word.char_indices().collect();
     let len = chars.len();
-    if len < min_word || min_before + min_after > len || !chars.iter().all(|(_, c)| c.is_ascii_alphabetic()) {
+    if len < min_word
+        || min_before + min_after > len
+        || !chars.iter().all(|(_, c)| c.is_ascii_alphabetic())
+    {
         return Vec::new();
     }
-    let lower: Vec<u8> = chars.iter().map(|(_, c)| c.to_ascii_lowercase() as u8).collect();
+    let lower: Vec<u8> = chars
+        .iter()
+        .map(|(_, c)| c.to_ascii_lowercase() as u8)
+        .collect();
     let is_vowel = |b: u8| matches!(b, b'a' | b'e' | b'i' | b'o' | b'u' | b'y');
     let mut points = Vec::new();
     let mut push_if_valid = |char_idx: usize| {
@@ -264,13 +270,19 @@ pub fn auto_hyphenate_points(
         }
     };
     let word_lower: String = lower.iter().map(|b| char::from(*b)).collect();
-    for prefix in ["inter", "trans", "under", "super", "multi", "micro", "macro", "hyper", "pre", "pro", "non", "sub", "mis", "dis", "un", "re", "de"] {
+    for prefix in [
+        "inter", "trans", "under", "super", "multi", "micro", "macro", "hyper", "pre", "pro",
+        "non", "sub", "mis", "dis", "un", "re", "de",
+    ] {
         if word_lower.starts_with(prefix) && len > prefix.len() + 2 {
             push_if_valid(prefix.len());
             break;
         }
     }
-    for suffix in ["ation", "ition", "ement", "ment", "ness", "able", "ible", "tion", "sion", "ence", "ance", "less", "ship", "ing", "ity", "ous", "ful", "ize", "ise", "ers", "est", "ly"] {
+    for suffix in [
+        "ation", "ition", "ement", "ment", "ness", "able", "ible", "tion", "sion", "ence", "ance",
+        "less", "ship", "ing", "ity", "ous", "ful", "ize", "ise", "ers", "est", "ly",
+    ] {
         if word_lower.ends_with(suffix) && len > suffix.len() + 2 {
             push_if_valid(len - suffix.len());
             break;
@@ -920,5 +932,57 @@ mod tests {
         let text = "Hello, 中文。World!";
         let typed = offsets(text, WrapOptions::default());
         assert_eq!(line_break_opportunities(text), typed);
+    }
+
+    #[test]
+    fn autospace_inserts_eighth_em_between_ideograph_and_alpha_or_digit() {
+        use super::{AutospaceOptions, autospace_between_em};
+        let normal = AutospaceOptions::default();
+        assert!((autospace_between_em('国', 'A', normal) - 0.125).abs() < 1e-12);
+        assert!((autospace_between_em('A', '国', normal) - 0.125).abs() < 1e-12);
+        assert!((autospace_between_em('国', '1', normal) - 0.125).abs() < 1e-12);
+        assert_eq!(autospace_between_em('A', 'B', normal), 0.0);
+        assert_eq!(autospace_between_em('国', '語', normal), 0.0);
+        assert_eq!(autospace_between_em('国', 'A', AutospaceOptions::NONE), 0.0);
+        assert_eq!(autospace_between_em('国', '。', normal), 0.0);
+        let punct = AutospaceOptions {
+            punctuation: true,
+            ..AutospaceOptions::NONE
+        };
+        assert!((autospace_between_em('国', '(', punct) - 0.125).abs() < 1e-12);
+    }
+
+    #[test]
+    fn soft_hyphen_and_auto_hyphenate_respect_limits() {
+        use super::{auto_hyphenate_points, is_soft_hyphen};
+        assert!(is_soft_hyphen('\u{00AD}'));
+        assert!(!is_soft_hyphen('-'));
+        assert_eq!(auto_hyphenate_points("cat", 5, 2, 2), Vec::<usize>::new());
+        let pts = auto_hyphenate_points("implementation", 5, 2, 2);
+        assert_ne!(pts.len(), 0);
+        assert!(
+            pts.iter()
+                .all(|&p| p >= 2 && p <= "implementation".len() - 2)
+        );
+        let strict = auto_hyphenate_points("happy", 5, 3, 3);
+        assert_eq!(strict, Vec::<usize>::new());
+        let relaxed = auto_hyphenate_points("happy", 5, 2, 2);
+        assert!(relaxed.contains(&3));
+    }
+
+    #[test]
+    fn emphasis_skip_filters_spaces_punctuation_and_narrow() {
+        use super::{EmphasisSkip, should_skip_emphasis};
+        let default = EmphasisSkip::default();
+        assert!(should_skip_emphasis(" ", default));
+        assert!(should_skip_emphasis("。", default));
+        assert!(!should_skip_emphasis("試", default));
+        assert!(!should_skip_emphasis("A", default));
+        let narrow = EmphasisSkip {
+            narrow: true,
+            ..default
+        };
+        assert!(should_skip_emphasis("A", narrow));
+        assert!(!should_skip_emphasis("試", narrow));
     }
 }

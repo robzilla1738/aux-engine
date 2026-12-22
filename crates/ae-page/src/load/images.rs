@@ -48,14 +48,25 @@ pub fn image_decode_stats() -> ImageDecodeStats {
     }
 }
 
+/// Cache key separating full-resolution decodes (`None`) from display-sized
+/// thumbnails (`Some((w, h))`) so a downscaled `<img>` never poisons a later
+/// full-resolution `<img>` or CSS background.
+type ImageCacheKey = (String, Option<(u32, u32)>);
+
+#[derive(Debug, Clone)]
+struct CachedImage {
+    image: Arc<ae_raster::scene::Image>,
+    natural_size: (u32, u32),
+}
+
 /// Byte-budgeted LRU cache of decoded RGBA8 images.
 ///
 /// Images whose pixel buffer exceeds [`Self::max_bytes`] are never cached so a
 /// single oversized bitmap cannot evict the entire working set or blow RSS.
 #[derive(Debug, Clone)]
 pub(crate) struct ImageLruCache {
-    entries: HashMap<String, Arc<ae_raster::scene::Image>>,
-    order: VecDeque<String>,
+    entries: HashMap<ImageCacheKey, CachedImage>,
+    order: VecDeque<ImageCacheKey>,
     bytes: usize,
     max_bytes: usize,
 }
@@ -90,48 +101,111 @@ impl ImageLruCache {
         self.entries.len()
     }
 
-    /// Returns a cached image and marks it most-recently-used.
-    pub(crate) fn get(&mut self, key: &str) -> Option<Arc<ae_raster::scene::Image>> {
-        let image = self.entries.get(key).cloned()?;
-        self.touch(key);
-        Some(image)
+    /// Whether a full-resolution entry for `key` is already retained.
+    #[must_use]
+    pub(crate) fn contains_full(&self, key: &str) -> bool {
+        self.entries.contains_key(&(key.to_owned(), None))
     }
 
-    /// Inserts `image` under `key`, evicting least-recently-used entries until
-    /// [`Self::byte_len`] fits inside [`Self::max_bytes`].
+    /// Returns a cached full-resolution image and marks it most-recently-used.
+    pub(crate) fn get(&mut self, key: &str) -> Option<Arc<ae_raster::scene::Image>> {
+        self.get_variant(key, None).map(|(image, _)| image)
+    }
+
+    /// Returns a cached bitmap suitable for `target_size` together with its
+    /// preserved natural intrinsic dimensions.
+    ///
+    /// A full-resolution entry (`None`) satisfies any requested `target_size`,
+    /// whereas a downscaled thumbnail never satisfies `None` or a different size.
+    pub(crate) fn get_variant(
+        &mut self,
+        key: &str,
+        target_size: Option<(u32, u32)>,
+    ) -> Option<(Arc<ae_raster::scene::Image>, (u32, u32))> {
+        let exact_key = (key.to_owned(), target_size);
+        if let Some(entry) = self.entries.get(&exact_key).cloned() {
+            self.touch(&exact_key);
+            return Some((entry.image, entry.natural_size));
+        }
+        if target_size.is_some() {
+            let full_key = (key.to_owned(), None);
+            if let Some(entry) = self.entries.get(&full_key).cloned() {
+                self.touch(&full_key);
+                return Some((entry.image, entry.natural_size));
+            }
+        }
+        None
+    }
+
+    /// Inserts a full-resolution `image` under `key`, evicting LRU entries
+    /// until [`Self::byte_len`] fits inside [`Self::max_bytes`].
+    pub(crate) fn insert(&mut self, key: String, image: Arc<ae_raster::scene::Image>) -> bool {
+        let natural = (image.width, image.height);
+        self.insert_variant(key, None, image, natural)
+    }
+
+    /// Inserts a decoded bitmap variant together with its natural intrinsic size.
     ///
     /// Returns `false` (and leaves the cache unchanged) if `image` alone is
     /// larger than [`Self::max_bytes`].
-    pub(crate) fn insert(&mut self, key: String, image: Arc<ae_raster::scene::Image>) -> bool {
+    pub(crate) fn insert_variant(
+        &mut self,
+        key: String,
+        target_size: Option<(u32, u32)>,
+        image: Arc<ae_raster::scene::Image>,
+        natural_size: (u32, u32),
+    ) -> bool {
         let cost = image.pixels.len();
         if cost > self.max_bytes {
             return false;
         }
-        if let Some(prev) = self.entries.remove(&key) {
-            self.bytes = self.bytes.saturating_sub(prev.pixels.len());
-            self.order.retain(|existing| existing != &key);
+        let cache_key = (key, target_size);
+        if let Some(prev) = self.entries.remove(&cache_key) {
+            self.bytes = self.bytes.saturating_sub(prev.image.pixels.len());
+            self.order.retain(|existing| existing != &cache_key);
         }
         while self.bytes.saturating_add(cost) > self.max_bytes {
             let Some(oldest_key) = self.order.pop_front() else {
                 break;
             };
             if let Some(evicted) = self.entries.remove(&oldest_key) {
-                self.bytes = self.bytes.saturating_sub(evicted.pixels.len());
+                self.bytes = self.bytes.saturating_sub(evicted.image.pixels.len());
                 LRU_EVICTIONS.fetch_add(1, Ordering::Relaxed);
             }
         }
         self.bytes = self.bytes.saturating_add(cost);
-        self.order.push_back(key.clone());
-        self.entries.insert(key, image);
+        self.order.push_back(cache_key.clone());
+        self.entries.insert(
+            cache_key,
+            CachedImage {
+                image,
+                natural_size,
+            },
+        );
         true
     }
 
-    /// Removes `key` from the cache if present.
+    /// Removes all cached variants for `key` if present.
     pub(crate) fn remove(&mut self, key: &str) -> Option<Arc<ae_raster::scene::Image>> {
-        let removed = self.entries.remove(key)?;
-        self.bytes = self.bytes.saturating_sub(removed.pixels.len());
-        self.order.retain(|existing| existing != key);
-        Some(removed)
+        let matching: Vec<ImageCacheKey> = self
+            .entries
+            .keys()
+            .filter(|(entry_key, _)| entry_key == key)
+            .cloned()
+            .collect();
+        let mut removed_full = None;
+        let mut removed_any = None;
+        for cache_key in matching {
+            if let Some(removed) = self.entries.remove(&cache_key) {
+                self.bytes = self.bytes.saturating_sub(removed.image.pixels.len());
+                self.order.retain(|existing| existing != &cache_key);
+                if cache_key.1.is_none() {
+                    removed_full = Some(Arc::clone(&removed.image));
+                }
+                removed_any = Some(removed.image);
+            }
+        }
+        removed_full.or(removed_any)
     }
 
     /// Drops all cached images and resets byte usage to zero.
@@ -141,12 +215,12 @@ impl ImageLruCache {
         self.bytes = 0;
     }
 
-    fn touch(&mut self, key: &str) {
+    fn touch(&mut self, key: &ImageCacheKey) {
         if self.order.back().is_some_and(|back| back == key) {
             return;
         }
         self.order.retain(|existing| existing != key);
-        self.order.push_back(key.to_owned());
+        self.order.push_back(key.clone());
     }
 }
 
@@ -372,7 +446,7 @@ pub(crate) fn load_page_images(
             hrefs.retain(|raw| {
                 loader
                     .resolve_key(raw)
-                    .is_none_or(|key| !cached.entries.contains_key(&key))
+                    .is_none_or(|key| !cached.contains_full(&key))
             });
         }
         if !hrefs.is_empty() {
@@ -380,86 +454,21 @@ pub(crate) fn load_page_images(
         }
     }
 
-    let mut pending_jobs: Vec<PendingImageJob> = Vec::new();
-    let mut pending_keys: HashMap<String, usize> = HashMap::new();
-    let mut slot_hints: HashMap<String, Option<(u32, u32)>> = HashMap::new();
-
-    let mut queue_url = |raw: &str, hint: Option<(u32, u32)>| -> Option<String> {
+    let mut raw_by_key: HashMap<String, String> = HashMap::new();
+    let mut record_url = |raw: &str| -> Option<String> {
         let loader = loader?;
         let key = loader.resolve_key(raw)?;
-        if let Some(existing) = slot_hints.get_mut(&key) {
-            *existing = match (*existing, hint) {
-                (Some((a, b)), Some((c, d))) => Some((a.max(c), b.max(d))),
-                _ => None,
-            };
-        } else {
-            slot_hints.insert(key.clone(), hint);
-        }
-        let mut record_natural = |key: &str| {
-            let bytes = loader.read_bytes(raw)?;
-            let size = ae_runtime::dom::svg::svg_intrinsic_size(&bytes)?;
-            let fragment_ratio = svg_view_fragment_ratio(&bytes, raw);
-            image_natural.insert(
-                key.to_owned(),
-                (
-                    size.width,
-                    size.height,
-                    size.aspect_ratio.or(fragment_ratio),
-                ),
-            );
-            if let Some(dims) = svg_natural_intrinsic_px(&bytes) {
-                svg_intrinsic.insert(key.to_owned(), dims);
-            }
-            Some(())
-        };
-        if !pixels.contains_key(&key) && !pending_keys.contains_key(&key) {
-            if let Some(image) = cache.as_deref_mut().and_then(|c| c.get(&key)) {
-                pixels.insert(key.clone(), image);
-                record_natural(&key);
-            } else if let Some(image) = loader.read_decoded_image(&key) {
-                if let Some(cached) = cache.as_deref_mut() {
-                    cached.insert(key.clone(), Arc::clone(&image));
-                }
-                pixels.insert(key.clone(), image);
-                record_natural(&key);
-            } else {
-                let bytes = loader.read_bytes(raw)?;
-                if let Some(size) = ae_runtime::dom::svg::svg_intrinsic_size(&bytes) {
-                    image_natural.insert(
-                        key.clone(),
-                        (
-                            size.width,
-                            size.height,
-                            size.aspect_ratio
-                                .or_else(|| svg_view_fragment_ratio(&bytes, raw)),
-                        ),
-                    );
-                }
-                if let Some(dims) = svg_natural_intrinsic_px(&bytes) {
-                    svg_intrinsic.insert(key.clone(), dims);
-                }
-                let idx = pending_jobs.len();
-                pending_keys.insert(key.clone(), idx);
-                pending_jobs.push(PendingImageJob {
-                    key: key.clone(),
-                    bytes,
-                });
-            }
-        }
+        raw_by_key
+            .entry(key.clone())
+            .or_insert_with(|| raw.to_owned());
         Some(key)
     };
 
-    collect_img_urls(
-        document,
-        Some(styles),
-        media,
-        &mut |src| queue_url(src, None),
-        &mut by_slot,
-    )?;
-    let mut img_hints: HashMap<String, Option<(u32, u32)>> = HashMap::new();
+    collect_img_urls(document, Some(styles), media, &mut record_url, &mut by_slot)?;
+    let mut target_hints: HashMap<String, Option<(u32, u32)>> = HashMap::new();
     for (&slot, key) in &by_slot {
         let hint = target_display_size(document, slot, media);
-        img_hints
+        target_hints
             .entry(key.clone())
             .and_modify(|existing| {
                 *existing = match (*existing, hint) {
@@ -471,31 +480,87 @@ pub(crate) fn load_page_images(
     }
     let style_urls = style_image_references(styles);
     for url in &style_urls {
-        if let Some(key) = queue_url(url, None) {
+        if let Some(key) = record_url(url) {
             // CSS background/mask/shape-outside images keep natural resolution.
-            img_hints.insert(key, None);
+            target_hints.insert(key, None);
         }
     }
-    for (key, hint) in img_hints {
-        slot_hints.insert(key, hint);
+
+    let mut pending_jobs: Vec<PendingImageJob> = Vec::new();
+    let mut record_natural = |loader: &dyn PageLoader, raw: &str, key: &str| {
+        let Some(bytes) = loader.read_bytes(raw) else {
+            return;
+        };
+        if let Some(size) = ae_runtime::dom::svg::svg_intrinsic_size(&bytes) {
+            let fragment_ratio = svg_view_fragment_ratio(&bytes, raw);
+            image_natural.insert(
+                key.to_owned(),
+                (
+                    size.width,
+                    size.height,
+                    size.aspect_ratio.or(fragment_ratio),
+                ),
+            );
+        }
+        if let Some(dims) = svg_natural_intrinsic_px(&bytes) {
+            svg_intrinsic.insert(key.to_owned(), dims);
+        }
+    };
+
+    if let Some(loader) = loader {
+        let mut keys: Vec<String> = raw_by_key.keys().cloned().collect();
+        keys.sort();
+        for key in keys {
+            let Some(raw) = raw_by_key.get(&key) else {
+                continue;
+            };
+            let hint = target_hints.get(&key).copied().flatten();
+            if let Some((image, natural_size)) =
+                cache.as_deref_mut().and_then(|c| c.get_variant(&key, hint))
+            {
+                natural_dims.insert(key.clone(), natural_size);
+                pixels.insert(key.clone(), image);
+                record_natural(loader, raw, &key);
+            } else if hint.is_none()
+                && let Some(image) = loader.read_decoded_image(&key)
+            {
+                let natural_size = (image.width, image.height);
+                if let Some(cached) = cache.as_deref_mut() {
+                    cached.insert_variant(key.clone(), None, Arc::clone(&image), natural_size);
+                }
+                natural_dims.insert(key.clone(), natural_size);
+                pixels.insert(key.clone(), image);
+                record_natural(loader, raw, &key);
+            } else if let Some(bytes) = loader.read_bytes(raw) {
+                record_natural(loader, raw, &key);
+                pending_jobs.push(PendingImageJob { key, bytes });
+            }
+        }
     }
 
     if !pending_jobs.is_empty() {
         let mut keys = Vec::with_capacity(pending_jobs.len());
+        let mut hints = Vec::with_capacity(pending_jobs.len());
         let mut batch = Vec::with_capacity(pending_jobs.len());
         for job in pending_jobs {
-            let hint = slot_hints.get(&job.key).copied().flatten();
+            let hint = target_hints.get(&job.key).copied().flatten();
             keys.push(job.key);
+            hints.push(hint);
             batch.push((job.bytes, hint));
         }
         let decoded = ImageDecodeScheduler::global().decode_batch(batch);
-        for (key, asset) in keys.into_iter().zip(decoded) {
+        for ((key, hint), asset) in keys.into_iter().zip(hints).zip(decoded) {
             let Some(asset) = asset else {
                 continue;
             };
             natural_dims.insert(key.clone(), asset.natural_size);
             if let Some(cached) = cache.as_deref_mut() {
-                cached.insert(key.clone(), Arc::clone(&asset.image));
+                cached.insert_variant(
+                    key.clone(),
+                    hint,
+                    Arc::clone(&asset.image),
+                    asset.natural_size,
+                );
             }
             pixels.insert(key, asset.image);
         }
@@ -716,6 +781,105 @@ mod tests {
         let after = image_decode_stats();
         assert!(after.off_thread_decodes > before.off_thread_decodes);
         assert_eq!(after.main_thread_decodes, 0);
+        Ok(())
+    }
+
+    fn make_solid_bmp(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
+        let pixel_bytes = width * height * 4;
+        let file_size = 54 + pixel_bytes;
+        let mut out = Vec::with_capacity(file_size as usize);
+        out.extend_from_slice(b"BM");
+        out.extend_from_slice(&file_size.to_le_bytes());
+        out.extend_from_slice(&0_u32.to_le_bytes());
+        out.extend_from_slice(&54_u32.to_le_bytes());
+        out.extend_from_slice(&40_u32.to_le_bytes());
+        out.extend_from_slice(&width.to_le_bytes());
+        out.extend_from_slice(&height.to_le_bytes());
+        out.extend_from_slice(&1_u16.to_le_bytes());
+        out.extend_from_slice(&32_u16.to_le_bytes());
+        out.extend_from_slice(&0_u32.to_le_bytes());
+        out.extend_from_slice(&pixel_bytes.to_le_bytes());
+        out.extend_from_slice(&[0_u8; 16]);
+        for _ in 0..(width * height) {
+            out.extend_from_slice(&[rgba[2], rgba[1], rgba[0], rgba[3]]);
+        }
+        out
+    }
+
+    #[test]
+    fn downscaled_cache_entry_preserves_natural_size_and_does_not_poison_full_render()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!("ae-page-img-lru-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let img_path = dir.join("hero.bmp");
+        std::fs::write(&img_path, make_solid_bmp(16, 16, [20, 120, 220, 255]))?;
+        let loader = super::super::page_loader::FilePageLoader::new(Some(dir.clone()), None);
+        let key = loader.resolve_key("hero.bmp").ok_or("resolve hero.bmp")?;
+        let media = MediaEnvironment::default();
+        let styles = ae_render_tree::StyleMap::default();
+        let mut shared_cache = ImageLruCache::default();
+
+        // Render 1: explicit width/height=4x4 stores a thumbnail keyed by (url, Some((4, 4)))
+        // while keeping natural_size = (16, 16).
+        let mut doc_thumb = ae_dom::Document::new()?;
+        doc_thumb.set_document_html(
+            r#"<!doctype html><body><img src="hero.bmp" width="4" height="4"></body>"#,
+        )?;
+        let render1 = load_page_images(
+            &doc_thumb,
+            &styles,
+            &media,
+            Some(&loader),
+            Some(&mut shared_cache),
+        )?;
+        let slot_thumb = *render1
+            .paint
+            .by_slot
+            .keys()
+            .next()
+            .ok_or("missing thumb slot")?;
+        let thumb_img = render1
+            .paint
+            .by_url
+            .get(&key)
+            .ok_or("missing thumb pixels")?;
+        assert_eq!((thumb_img.width, thumb_img.height), (4, 4));
+        assert_eq!(render1.intrinsic.get(&slot_thumb).copied(), Some((16, 16)));
+
+        // Render 2: unsized <img> reusing the same cache must receive full 16x16 pixels.
+        let mut doc_full = ae_dom::Document::new()?;
+        doc_full.set_document_html(r#"<!doctype html><body><img src="hero.bmp"></body>"#)?;
+        let render2 = load_page_images(
+            &doc_full,
+            &styles,
+            &media,
+            Some(&loader),
+            Some(&mut shared_cache),
+        )?;
+        let slot_full = *render2
+            .paint
+            .by_slot
+            .keys()
+            .next()
+            .ok_or("missing full slot")?;
+        let full_img = render2
+            .paint
+            .by_url
+            .get(&key)
+            .ok_or("missing full pixels")?;
+        assert_eq!((full_img.width, full_img.height), (16, 16));
+        assert_eq!(render2.intrinsic.get(&slot_full).copied(), Some((16, 16)));
+
+        // Render 3: repeated 4x4 render hits cache and preserves natural intrinsic size (16, 16).
+        let render3 = load_page_images(
+            &doc_thumb,
+            &styles,
+            &media,
+            Some(&loader),
+            Some(&mut shared_cache),
+        )?;
+        assert_eq!(render3.intrinsic.get(&slot_thumb).copied(), Some((16, 16)));
+        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 }

@@ -54,7 +54,7 @@ fn wpt_apng_support_files_decode_without_error() -> Result<(), Box<dyn std::erro
         .filter(|path| path.extension().is_some_and(|ext| ext == "png"))
         .collect();
     entries.sort();
-    assert!(!entries.is_empty());
+    assert_ne!(entries.len(), 0);
 
     let mut ok = 0usize;
     let mut failures = Vec::new();
@@ -62,7 +62,7 @@ fn wpt_apng_support_files_decode_without_error() -> Result<(), Box<dyn std::erro
         let bytes = fs::read(path)?;
         match decode_animation(&bytes) {
             Ok(anim) => {
-                assert!(!anim.frames.is_empty());
+                assert_ne!(anim.frames.len(), 0);
                 ok += 1;
             }
             Err(err) => failures.push(format!(
@@ -82,7 +82,7 @@ fn wpt_apng_support_files_decode_without_error() -> Result<(), Box<dyn std::erro
         for required in ["002.png", "014.png", "019.png"] {
             let bytes = fs::read(dir.join(required))?;
             let anim = decode_animation(&bytes)?;
-            assert!(!anim.frames.is_empty(), "required APNG {required} empty");
+            assert_ne!(anim.frames.len(), 0, "required APNG {required} empty");
         }
     }
     // Specifically verify 002.png (`first-frame-not-IDAT`) yields lime green, not red.

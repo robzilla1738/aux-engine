@@ -11,8 +11,9 @@
 //! # Cancellation and bounds
 //!
 //! At every stage boundary the renderer pumps the channel without blocking
-//! (a 4-byte `MSG_PEEK` decides whether a frame is buffered, so a half-read
-//! frame is never consumed) and honours `Cancel` for the running task. Commands
+//! (non-destructive buffer accumulation in `ae-ipc` ensures a half-read frame
+//! is never consumed, with no `MSG_PEEK`) and honours `Cancel` for the running
+//! task. Commands
 //! that arrive mid-task are parked in a queue capped at
 //! [`MAX_PENDING_COMMANDS`]; beyond that the newest command is dropped and
 //! reported as `Error { code: QueueFull }`.
@@ -1323,9 +1324,9 @@ fn verify_sandbox_blocks_forbidden_read() -> bool {
 
 #[cfg(not(target_os = "macos"))]
 const fn verify_sandbox_blocks_forbidden_read() -> bool {
-    // Linux applies `PR_SET_NO_NEW_PRIVS` only. This function does not claim
-    // seccomp-BPF or Landlock.
-    true
+    // Linux applies `PR_SET_NO_NEW_PRIVS` only until HOST-05 adds namespaces,
+    // seccomp-BPF, and Landlock, so filesystem/network isolation is not enforced.
+    false
 }
 
 /// Unused-import guard for the pixel format constant relationship.

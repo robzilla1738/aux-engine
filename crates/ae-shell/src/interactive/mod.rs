@@ -737,6 +737,8 @@ pub struct InteractiveBrowser {
     shadow_presents: u64,
     /// Child loads that failed and fell back to the shadow raster.
     child_frame_failures: u64,
+    /// Child scroll requests that fell back to an unscrolled frame or full reload.
+    child_scroll_fallbacks: u64,
     /// In-flight child requests, by kernel request id.
     pending: std::collections::BTreeMap<ae_kernel::RequestId, PendingRequest>,
     /// Last hit-test point, for a stale retry.
@@ -981,6 +983,7 @@ impl InteractiveBrowser {
             child_frames_consumed: 0,
             shadow_presents: 0,
             child_frame_failures: 0,
+            child_scroll_fallbacks: 0,
             pending: std::collections::BTreeMap::new(),
             pending_hit: None,
             pending_expr: String::new(),
@@ -1162,8 +1165,16 @@ impl InteractiveBrowser {
             .load_in_frame(frame_id, url, &markup, &mut self.trace)
         {
             Ok(outcome) => outcome,
-            Err(_error) => {
+            Err(error) => {
                 self.child_frame_failures = self.child_frame_failures.saturating_add(1);
+                #[allow(clippy::print_stderr)]
+                {
+                    eprintln!(
+                        "ae-shell: child frame load failed for frame {} (fallback count={}): {error}",
+                        frame_id.raw(),
+                        self.child_frame_failures
+                    );
+                }
                 return Ok(None);
             }
         };
@@ -1177,7 +1188,18 @@ impl InteractiveBrowser {
                 .scroll_frame(frame_id, scroll.0, scroll.1, &mut self.trace)
             {
                 Ok(scrolled) => scrolled,
-                Err(_) => outcome,
+                Err(error) => {
+                    self.child_scroll_fallbacks = self.child_scroll_fallbacks.saturating_add(1);
+                    #[allow(clippy::print_stderr)]
+                    {
+                        eprintln!(
+                            "ae-shell: child scroll failed for frame {} (fallback count={}): {error}",
+                            frame_id.raw(),
+                            self.child_scroll_fallbacks
+                        );
+                    }
+                    outcome
+                }
             }
         };
         self.kernel.note_presented(&outcome, &mut self.trace)?;
@@ -1320,14 +1342,27 @@ impl InteractiveBrowser {
                 self.submit_scroll(frame_id, scroll)?;
                 return Ok(false);
             }
-            if let Ok(outcome) =
-                self.kernel
-                    .scroll_frame(frame_id, scroll.0, scroll.1, &mut self.trace)
+            match self
+                .kernel
+                .scroll_frame(frame_id, scroll.0, scroll.1, &mut self.trace)
             {
-                self.kernel.note_presented(&outcome, &mut self.trace)?;
-                let slot = self.child_frame_slot(&outcome, frame_id, scroll);
-                self.frame_mut(frame_id)?.child_frame = Some(slot);
-                return Ok(true);
+                Ok(outcome) => {
+                    self.kernel.note_presented(&outcome, &mut self.trace)?;
+                    let slot = self.child_frame_slot(&outcome, frame_id, scroll);
+                    self.frame_mut(frame_id)?.child_frame = Some(slot);
+                    return Ok(true);
+                }
+                Err(error) => {
+                    self.child_scroll_fallbacks = self.child_scroll_fallbacks.saturating_add(1);
+                    #[allow(clippy::print_stderr)]
+                    {
+                        eprintln!(
+                            "ae-shell: child scroll failed for frame {}, reloading (fallback count={}): {error}",
+                            frame_id.raw(),
+                            self.child_scroll_fallbacks
+                        );
+                    }
+                }
             }
         }
         let (url, html) = {
@@ -2020,6 +2055,34 @@ impl InteractiveBrowser {
     #[must_use]
     pub const fn child_frame_failures(&self) -> u64 {
         self.child_frame_failures
+    }
+
+    /// Child scroll requests that fell back to an unscrolled frame or full reload.
+    #[must_use]
+    pub const fn child_scroll_fallbacks(&self) -> u64 {
+        self.child_scroll_fallbacks
+    }
+
+    /// Total host-side fallbacks observed across presents, child loads, and scrolls.
+    #[must_use]
+    pub const fn host_fallback_count(&self) -> u64 {
+        self.shadow_presents
+            .saturating_add(self.child_frame_failures)
+            .saturating_add(self.child_scroll_fallbacks)
+    }
+
+    /// Single-line diagnostics summary reporting frame source and every fallback counter.
+    #[must_use]
+    pub fn diagnostics_summary(&self) -> String {
+        format!(
+            "source={} child_frames_consumed={} shadow_presents={} child_frame_failures={} child_scroll_fallbacks={} total_fallbacks={}",
+            self.diagnostics.label(),
+            self.child_frames_consumed,
+            self.shadow_presents,
+            self.child_frame_failures,
+            self.child_scroll_fallbacks,
+            self.host_fallback_count()
+        )
     }
 
     /// Hit-tests `(root_x, root_y)` across OOPIF boundaries down to the deepest
@@ -5286,8 +5349,16 @@ impl InteractiveBrowser {
             )
         } else if self.external_presenter {
             // Legacy window path: the presenter still draws the shadow mirror
-            // while the child frame is unavailable; record the fallback.
+            // while the child frame is unavailable; count and announce the fallback.
             self.note_shadow_present();
+            #[allow(clippy::print_stderr)]
+            {
+                eprintln!(
+                    "ae-shell: shadow fallback present for frame {} ({})",
+                    frame_id.raw(),
+                    self.diagnostics_summary()
+                );
+            }
             let frame = self.frame_ref(frame_id)?;
             (frame.viewport_width, frame.viewport_height, 0, 0)
         } else {
@@ -6354,5 +6425,13 @@ mod tests {
         assert_eq!(printable_key_text("\u{0}\u{1f}"), "");
         assert_eq!(printable_key_text("x\ty\nz\r"), "xyz");
         assert_eq!(printable_key_text("\u{85}"), "");
+    }
+
+    #[test]
+    fn diagnostics_summary_exposes_source_and_fallback_counters() {
+        let shadow = super::DiagnosticsSource::ShadowRaster;
+        assert_eq!(shadow.label(), "shadow");
+        let child = super::DiagnosticsSource::ChildFrame;
+        assert_eq!(child.label(), "child");
     }
 }

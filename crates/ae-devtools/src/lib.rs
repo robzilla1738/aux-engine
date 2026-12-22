@@ -7,11 +7,11 @@
 //! `Fetch`, `Emulation`, `Input`, `Debugger`, `Performance`, `Log`, `Tracing`,
 //! `Security`, `Storage`, `HeapProfiler`, `SystemInfo`, and `ServiceWorker`,
 //! including `Runtime.evaluate`, `Runtime.callFunctionOn`,
-//! `Page.navigate`/`getFrameTree`/`getNavigationHistory`/`captureScreenshot`,
+//! `Page.navigate`/`getFrameTree`/`getNavigationHistory`,
 //! `DOM.getDocument`/`querySelector(All)`/`getAttributes`/`describeNode`/
 //! `performSearch`/`requestChildNodes`, `Accessibility.getFullAXTree`/
-//! `getPartialAXTree`/`queryAXTree`, `Network.*` event capture around
-//! `FetchHost` exchanges, and `Input.*` validation. `WebDriver` `BiDi`
+//! `getPartialAXTree`/`queryAXTree`, and `Network.*` event capture around
+//! `FetchHost` exchanges. `WebDriver` `BiDi`
 //! answers `session.*`, `browsingContext.*`, `script.*`, `input.*`,
 //! `network.*`, `storage.*`, and `browser.close`. Unknown methods return a
 //! protocol error instead of panicking.
@@ -26,10 +26,12 @@
 //! when no document is attached. `DOM.requestChildNodes` queues the CDP
 //! `DOM.setChildNodes` event that [`Session::take_events`] returns.
 //!
-//! Geometry, paint, and live input injection remain host-owned: `Page.captureScreenshot`
-//! reports a deterministic 1x1 PNG, `DOM.getBoxModel` answers a server error
-//! until a layout host is attached, and input commands validate protocol shape
-//! for the embedder to dispatch. `WebDriver` Classic, Perfetto, and the full CDP
+//! Geometry, paint, and live input injection remain host-owned: commands that
+//! have no backing implementation in this standalone session (including
+//! `Page.captureScreenshot`, cookie/network mutation, interception, debugger
+//! breakpoints, emulation overrides, tracing, profiling, storage quota, and
+//! unattached input dispatch) return explicit protocol errors instead of
+//! fabricated successes. `WebDriver` Classic, Perfetto, and the full CDP
 //! surface are absent.
 
 mod json;
@@ -54,9 +56,6 @@ const METHOD_NOT_FOUND: i64 = -32_601;
 const INVALID_PARAMS: i64 = -32_602;
 /// CDP server error, used when the runtime document cannot be read.
 const SERVER_ERROR: i64 = -32_000;
-/// Deterministic 1x1 transparent PNG returned by protocol-only screenshot commands.
-const TINY_PNG_BASE64: &str =
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
 /// Initial live-cell threshold before triggering opportunistic major GC between scripts.
 const MAJOR_GC_INITIAL_CELLS: usize = 16_384;
 
@@ -95,8 +94,6 @@ pub struct Session {
     compiled_scripts: BTreeMap<String, String>,
     next_script_id: u64,
     cdp_navigation: u64,
-    emulation: BTreeMap<String, Json>,
-    network_preferences: BTreeMap<String, Json>,
     bidi_subscriptions: BTreeSet<String>,
     bidi_subscription_ids: BTreeMap<String, BTreeSet<String>>,
     bidi_contexts: Vec<BidiContextState>,
@@ -288,8 +285,6 @@ impl Session {
             compiled_scripts: BTreeMap::new(),
             next_script_id: 0,
             cdp_navigation: 0,
-            emulation: BTreeMap::new(),
-            network_preferences: BTreeMap::new(),
             bidi_subscriptions: BTreeSet::new(),
             bidi_subscription_ids: BTreeMap::new(),
             bidi_contexts: vec![BidiContextState {
@@ -810,13 +805,11 @@ impl Session {
             }
             "Browser.getWindowForTarget" => rpc_ok(id, Self::window_for_target()),
             "Browser.getWindowBounds" => rpc_ok(id, Self::window_bounds()),
-            "Browser.setWindowBounds" => {
-                if request.params_field("bounds").is_none() {
-                    return missing_param(id, method, "bounds");
-                }
-                rpc_ok(id, Json::object([]))
-            }
-            "Browser.close" => rpc_ok(id, Json::object([])),
+            "Browser.setWindowBounds" | "Browser.close" => rpc_error(
+                id,
+                SERVER_ERROR,
+                &format!("{method}: unsupported by this standalone session"),
+            ),
             "Target.setDiscoverTargets" => {
                 let Some(discover) = request.params_field("discover").and_then(Json::as_bool)
                 else {
@@ -866,7 +859,11 @@ impl Session {
                 Json::object([("sessionId", Json::string("aux-browser-session-1"))]),
             ),
             "Target.detachFromTarget" | "Target.activateTarget" | "Target.sendMessageToTarget" => {
-                rpc_ok(id, Json::object([]))
+                rpc_error(
+                    id,
+                    SERVER_ERROR,
+                    &format!("{method}: unsupported by this standalone session"),
+                )
             }
             "Target.createTarget" => {
                 self.next_bidi_id = self.next_bidi_id.saturating_add(1);
@@ -905,7 +902,14 @@ impl Session {
             | "Page.stopLoading"
             | "Page.stopScreencast"
             | "Page.setDownloadBehavior"
-            | "Page.setDocumentContent" => rpc_ok(id, Json::object([])),
+            | "Page.setDocumentContent"
+            | "Page.captureScreenshot"
+            | "Page.createIsolatedWorld"
+            | "Page.startScreencast" => rpc_error(
+                id,
+                SERVER_ERROR,
+                &format!("{method}: unsupported by this standalone session"),
+            ),
             "Page.addScriptToEvaluateOnNewDocument" => {
                 let Some(source) = request.params_field("source").and_then(Json::as_str) else {
                     return missing_param(id, method, "source");
@@ -928,13 +932,6 @@ impl Session {
                 rpc_ok(id, Json::object([]))
             }
             "Page.getLayoutMetrics" => rpc_ok(id, layout_metrics()),
-            "Page.captureScreenshot" => {
-                rpc_ok(id, Json::object([("data", Json::string(TINY_PNG_BASE64))]))
-            }
-            "Page.createIsolatedWorld" => {
-                rpc_ok(id, Json::object([("executionContextId", Json::number(&2))]))
-            }
-            "Page.startScreencast" => rpc_ok(id, Json::object([])),
             "Runtime.evaluate" => self.cdp_evaluate(&request, id),
             "Runtime.enable" => {
                 self.runtime_enabled = true;
@@ -993,7 +990,11 @@ impl Session {
             | "Runtime.runIfWaitingForDebugger"
             | "Runtime.terminateExecution"
             | "Runtime.addBinding"
-            | "Runtime.removeBinding" => rpc_ok(id, Json::object([])),
+            | "Runtime.removeBinding" => rpc_error(
+                id,
+                SERVER_ERROR,
+                &format!("{method}: unsupported by this standalone session"),
+            ),
             "Runtime.getIsolateId" => {
                 rpc_ok(id, Json::object([("id", Json::string("aux-isolate-1"))]))
             }
@@ -1014,9 +1015,12 @@ impl Session {
                 Ok(root) => rpc_ok(id, Json::object([("root", root)])),
                 Err(error) => rpc_error(id, SERVER_ERROR, &error.to_string()),
             },
-            "DOM.enable" | "DOM.disable" | "DOM.hideHighlight" | "DOM.showHighlight" => {
-                rpc_ok(id, Json::object([]))
-            }
+            "DOM.enable" | "DOM.disable" => rpc_ok(id, Json::object([])),
+            "DOM.hideHighlight" | "DOM.showHighlight" => rpc_error(
+                id,
+                SERVER_ERROR,
+                &format!("{method}: unsupported by this standalone session"),
+            ),
             "DOM.querySelector" => self.cdp_query_selector(&request, id),
             "DOM.querySelectorAll" => self.cdp_query_selector_all(&request, id),
             "DOM.getOuterHTML" => self.cdp_outer_html(&request, id),
@@ -1085,73 +1089,28 @@ impl Session {
             | "Network.setCookie"
             | "Network.deleteCookie"
             | "Network.clearBrowserCache"
+            | "Network.clearBrowserCookies"
+            | "Network.getCookies"
+            | "Network.getAllCookies"
+            | "Network.getRequestPostData"
             | "Network.setRequestInterception"
-            | "Network.setAttachDebugStack" => {
-                if method == "Network.setUserAgentOverride"
-                    && request
-                        .params_field("userAgent")
-                        .and_then(Json::as_str)
-                        .is_none()
-                {
-                    return missing_param(id, method, "userAgent");
-                }
-                if method == "Network.setCacheDisabled"
-                    && request
-                        .params_field("cacheDisabled")
-                        .and_then(Json::as_bool)
-                        .is_none()
-                {
-                    return missing_param(id, method, "cacheDisabled");
-                }
-                if let Some(params) = request.field("params") {
-                    self.network_preferences
-                        .insert(method.to_owned(), params.clone());
-                }
-                if method == "Network.setCookie" {
-                    match self.bidi_command("storage.setCookie", &request) {
-                        Ok(_) => rpc_ok(id, Json::object([("success", Json::Bool(true))])),
-                        Err(_) => rpc_ok(id, Json::object([("success", Json::Bool(false))])),
-                    }
-                } else {
-                    rpc_ok(id, Json::object([]))
-                }
-            }
-            "Network.clearBrowserCookies" => rpc_ok(id, Json::object([])),
-            "Network.getCookies" | "Network.getAllCookies" => {
-                rpc_ok(id, Json::object([("cookies", Json::Array(Vec::new()))]))
-            }
-            "Network.getResponseBody" => self.cdp_network_response_body(&request, id),
-            "Network.getRequestPostData" => {
-                if request
-                    .params_field("requestId")
-                    .and_then(Json::as_str)
-                    .is_none()
-                {
-                    return missing_param(id, method, "requestId");
-                }
-                rpc_ok(id, Json::object([("postData", Json::string(""))]))
-            }
-            "Fetch.enable"
+            | "Network.setAttachDebugStack"
+            | "Fetch.enable"
             | "Fetch.disable"
             | "Fetch.continueRequest"
             | "Fetch.continueWithAuth"
             | "Fetch.continueResponse"
             | "Fetch.fulfillRequest"
-            | "Fetch.failRequest" => rpc_ok(id, Json::object([])),
-            "Fetch.getResponseBody" => self.cdp_network_response_body(&request, id),
-            "Emulation.setDeviceMetricsOverride" => {
-                let width = request.params_field("width").and_then(Json::as_f64);
-                let height = request.params_field("height").and_then(Json::as_f64);
-                if width.is_none() || height.is_none() {
-                    return missing_param(id, method, "width/height");
-                }
-                self.emulation.insert(
-                    method.to_owned(),
-                    request.field("params").cloned().unwrap_or(Json::Null),
-                );
-                rpc_ok(id, Json::object([]))
+            | "Fetch.failRequest" => rpc_error(
+                id,
+                SERVER_ERROR,
+                &format!("{method}: unsupported by this standalone session"),
+            ),
+            "Network.getResponseBody" | "Fetch.getResponseBody" => {
+                self.cdp_network_response_body(&request, id)
             }
-            "Emulation.clearDeviceMetricsOverride"
+            "Emulation.setDeviceMetricsOverride"
+            | "Emulation.clearDeviceMetricsOverride"
             | "Emulation.clearGeolocationOverride"
             | "Emulation.setTouchEmulationEnabled"
             | "Emulation.setFocusEmulationEnabled"
@@ -1163,119 +1122,18 @@ impl Session {
             | "Emulation.setUserAgentOverride"
             | "Emulation.setDefaultBackgroundColorOverride"
             | "Emulation.setEmulatedVisionDeficiency"
-            | "Emulation.setCPUThrottlingRate" => {
-                if method == "Emulation.setUserAgentOverride"
-                    && request
-                        .params_field("userAgent")
-                        .and_then(Json::as_str)
-                        .is_none()
-                {
-                    return missing_param(id, method, "userAgent");
-                }
-                self.emulation.insert(method.to_owned(), Json::Null);
-                rpc_ok(id, Json::object([]))
-            }
-            "Input.dispatchMouseEvent" => {
-                let kind = request.params_field("type").and_then(Json::as_str);
-                if !matches!(
-                    kind,
-                    Some("mousePressed" | "mouseReleased" | "mouseMoved" | "mouseWheel")
-                ) {
-                    return rpc_error(
-                        id,
-                        INVALID_PARAMS,
-                        "Input.dispatchMouseEvent requires a valid params.type",
-                    );
-                }
-                if request.params_field("x").and_then(Json::as_f64).is_none()
-                    || request.params_field("y").and_then(Json::as_f64).is_none()
-                {
-                    return missing_param(id, method, "x/y");
-                }
-                if kind == Some("mousePressed") || kind == Some("mouseReleased") {
-                    let button = request.params_field("button").and_then(Json::as_str);
-                    if !matches!(
-                        button,
-                        Some("none" | "left" | "middle" | "right" | "back" | "forward")
-                    ) {
-                        return rpc_error(
-                            id,
-                            INVALID_PARAMS,
-                            "Input.dispatchMouseEvent requires params.button",
-                        );
-                    }
-                }
-                rpc_ok(id, Json::object([]))
-            }
-            "Input.dispatchKeyEvent" => {
-                let kind = request.params_field("type").and_then(Json::as_str);
-                if !matches!(kind, Some("keyDown" | "keyUp" | "rawKeyDown" | "char")) {
-                    return rpc_error(
-                        id,
-                        INVALID_PARAMS,
-                        "Input.dispatchKeyEvent requires a valid params.type",
-                    );
-                }
-                rpc_ok(id, Json::object([]))
-            }
-            "Input.insertText" => {
-                if request
-                    .params_field("text")
-                    .and_then(Json::as_str)
-                    .is_none()
-                {
-                    return missing_param(id, method, "text");
-                }
-                rpc_ok(id, Json::object([]))
-            }
-            "Input.dispatchTouchEvent" => {
-                if request
-                    .params_field("type")
-                    .and_then(Json::as_str)
-                    .is_none()
-                {
-                    return missing_param(id, method, "type");
-                }
-                if request
-                    .params_field("touchPoints")
-                    .and_then(|points| match points {
-                        Json::Array(_) => Some(()),
-                        _ => None,
-                    })
-                    .is_none()
-                {
-                    return missing_param(id, method, "touchPoints");
-                }
-                rpc_ok(id, Json::object([]))
-            }
-            "Input.synthesizeScrollGesture" => {
-                if request.params_field("x").and_then(Json::as_f64).is_none()
-                    || request.params_field("y").and_then(Json::as_f64).is_none()
-                {
-                    return missing_param(id, method, "x/y");
-                }
-                rpc_ok(id, Json::object([]))
-            }
-            "Input.setIgnoreInputEvents" => {
-                if request
-                    .params_field("ignore")
-                    .and_then(Json::as_bool)
-                    .is_none()
-                {
-                    return missing_param(id, method, "ignore");
-                }
-                rpc_ok(id, Json::object([]))
-            }
-            "Input.dispatchDragEvent" => {
-                if request
-                    .params_field("type")
-                    .and_then(Json::as_str)
-                    .is_none()
-                {
-                    return missing_param(id, method, "type");
-                }
-                rpc_ok(id, Json::object([]))
-            }
+            | "Emulation.setCPUThrottlingRate"
+            | "Input.dispatchMouseEvent"
+            | "Input.dispatchKeyEvent"
+            | "Input.insertText"
+            | "Input.dispatchTouchEvent"
+            | "Input.synthesizeScrollGesture"
+            | "Input.setIgnoreInputEvents"
+            | "Input.dispatchDragEvent" => rpc_error(
+                id,
+                SERVER_ERROR,
+                &format!("{method}: unsupported by this standalone session"),
+            ),
             "Debugger.enable" => {
                 self.debugger_enabled = true;
                 self.push_event(Json::object([
@@ -1311,27 +1169,15 @@ impl Session {
             | "Debugger.removeBreakpoint"
             | "Debugger.continueToLocation"
             | "Debugger.restartFrame"
-            | "Debugger.setScriptSource" => rpc_ok(id, Json::object([])),
-            "Debugger.setBreakpoint" | "Debugger.setBreakpointByUrl" => rpc_ok(
+            | "Debugger.setScriptSource"
+            | "Debugger.setBreakpoint"
+            | "Debugger.setBreakpointByUrl"
+            | "Debugger.getScriptSource"
+            | "Debugger.getPossibleBreakpoints" => rpc_error(
                 id,
-                Json::object([
-                    ("breakpointId", Json::string("bp-1")),
-                    (
-                        "actualLocation",
-                        Json::object([
-                            ("scriptId", Json::string("script-1")),
-                            ("lineNumber", Json::number(&0)),
-                        ]),
-                    ),
-                    ("locations", Json::Array(Vec::new())),
-                ]),
+                SERVER_ERROR,
+                &format!("{method}: unsupported by this standalone session"),
             ),
-            "Debugger.getScriptSource" => {
-                rpc_ok(id, Json::object([("scriptSource", Json::string(""))]))
-            }
-            "Debugger.getPossibleBreakpoints" => {
-                rpc_ok(id, Json::object([("locations", Json::Array(Vec::new()))]))
-            }
             "Debugger.evaluateOnCallFrame" => {
                 let Some(expression) = request.params_field("expression").and_then(Json::as_str)
                 else {
@@ -1376,6 +1222,7 @@ impl Session {
             "Performance.enable"
             | "Performance.disable"
             | "Performance.setTimeDomain"
+            | "Performance.getMetrics"
             | "Log.enable"
             | "Log.disable"
             | "Log.clear"
@@ -1385,6 +1232,8 @@ impl Session {
             | "Security.setIgnoreCertificateErrors"
             | "Tracing.start"
             | "Tracing.end"
+            | "Tracing.getCategories"
+            | "Tracing.requestMemoryDump"
             | "HeapProfiler.enable"
             | "HeapProfiler.disable"
             | "HeapProfiler.collectGarbage"
@@ -1398,32 +1247,12 @@ impl Session {
             | "Overlay.disable"
             | "Overlay.hideHighlight"
             | "Inspector.enable"
-            | "Inspector.disable" => rpc_ok(id, Json::object([])),
-            "Performance.getMetrics" => rpc_ok(
+            | "Inspector.disable"
+            | "Storage.getUsageAndQuota"
+            | "Storage.clearDataForOrigin" => rpc_error(
                 id,
-                Json::object([(
-                    "metrics",
-                    Json::Array(vec![
-                        Json::object([
-                            ("name", Json::string("Timestamp")),
-                            ("value", Json::number(&0)),
-                        ]),
-                        Json::object([
-                            ("name", Json::string("TaskDuration")),
-                            ("value", Json::number(&0)),
-                        ]),
-                    ]),
-                )]),
-            ),
-            "Tracing.getCategories" => {
-                rpc_ok(id, Json::object([("categories", Json::Array(Vec::new()))]))
-            }
-            "Tracing.requestMemoryDump" => rpc_ok(
-                id,
-                Json::object([
-                    ("dumpGuid", Json::string("aux-dump-1")),
-                    ("success", Json::Bool(true)),
-                ]),
+                SERVER_ERROR,
+                &format!("{method}: unsupported by this standalone session"),
             ),
             "SystemInfo.getInfo" => rpc_ok(
                 id,
@@ -1435,25 +1264,6 @@ impl Session {
                     ("operatingSystem", Json::string(std::env::consts::OS)),
                 ]),
             ),
-            "Storage.getUsageAndQuota" => {
-                if request
-                    .params_field("origin")
-                    .and_then(Json::as_str)
-                    .is_none()
-                {
-                    return missing_param(id, method, "origin");
-                }
-                rpc_ok(
-                    id,
-                    Json::object([
-                        ("usage", Json::number(&0)),
-                        ("quota", Json::number(&0)),
-                        ("overrideActive", Json::Bool(false)),
-                        ("usageBreakdown", Json::Array(Vec::new())),
-                    ]),
-                )
-            }
-            "Storage.clearDataForOrigin" => rpc_ok(id, Json::object([])),
             _ => rpc_error(id, METHOD_NOT_FOUND, "method not found"),
         }
     }
@@ -1813,16 +1623,10 @@ impl Session {
                 entry.height = height;
                 Ok(Json::object([]))
             }
-            "browsingContext.captureScreenshot" => {
-                let context = bidi_required_context(params)?;
-                if !self.bidi_contexts.iter().any(|entry| entry.id == context) {
-                    return Err(("no such frame", "unknown browsing context"));
-                }
-                Ok(Json::object([("data", Json::string(TINY_PNG_BASE64))]))
-            }
-            "browsingContext.setBypassCSP" | "browsingContext.handleUserPrompt" => {
-                let _ = bidi_required_context(params)?;
-                Ok(Json::object([]))
+            "browsingContext.captureScreenshot"
+            | "browsingContext.setBypassCSP"
+            | "browsingContext.handleUserPrompt" => {
+                Err(("unsupported operation", "command is not implemented"))
             }
             "script.evaluate" => {
                 let expression = bidi_expression(params)
@@ -1884,55 +1688,23 @@ impl Session {
                     ("context", Json::string(&self.bidi_current_context)),
                 ])]),
             )])),
-            "script.disown" => Ok(Json::object([])),
-            "script.addPreloadScript" => {
-                if params
-                    .and_then(|params| params.field("functionDeclaration"))
-                    .and_then(Json::as_str)
-                    .is_none()
-                {
-                    return Err(("invalid argument", "params.functionDeclaration is required"));
-                }
-                self.next_bidi_id = self.next_bidi_id.saturating_add(1);
-                Ok(Json::object([(
-                    "script",
-                    Json::string(&format!("preload-{}", self.next_bidi_id)),
-                )]))
-            }
-            "script.removePreloadScript" => Ok(Json::object([])),
-            "script.getPreloadScripts" => Ok(Json::object([("scripts", Json::Array(Vec::new()))])),
-            "input.performActions" | "input.releaseActions" | "input.setFiles" => {
-                let _ = bidi_required_context(params)?;
-                Ok(Json::object([]))
-            }
-            "network.addIntercept" => {
-                if params
-                    .and_then(|params| params.field("phases"))
-                    .and_then(json_string_array)
-                    .is_none()
-                {
-                    return Err(("invalid argument", "params.phases must be an array"));
-                }
-                self.next_bidi_id = self.next_bidi_id.saturating_add(1);
-                Ok(Json::object([(
-                    "intercept",
-                    Json::string(&format!("intercept-{}", self.next_bidi_id)),
-                )]))
-            }
-            "network.removeIntercept"
+            "script.disown"
+            | "script.removePreloadScript"
+            | "script.getPreloadScripts"
+            | "input.performActions"
+            | "input.releaseActions"
+            | "input.setFiles"
+            | "network.addIntercept"
+            | "network.removeIntercept"
             | "network.continueRequest"
             | "network.continueResponse"
             | "network.failRequest"
             | "network.provideResponse"
-            | "network.setCacheBehavior" => Ok(Json::object([])),
-            "storage.getCookies" => Ok(Json::object([
-                ("cookies", Json::Array(Vec::new())),
-                ("partitionKey", Json::object([])),
-            ])),
-            "storage.setCookie" | "storage.deleteCookies" => {
-                Ok(Json::object([("partitionKey", Json::object([]))]))
-            }
-            "browser.close" => Ok(Json::object([])),
+            | "network.setCacheBehavior"
+            | "storage.getCookies"
+            | "storage.setCookie"
+            | "storage.deleteCookies"
+            | "browser.close" => Err(("unsupported operation", "command is not implemented")),
             _ => Err(("unknown command", "method not found")),
         }
     }
@@ -3927,7 +3699,7 @@ mod tests {
             "800"
         );
         let screenshot = parsed(&session.cdp(r#"{"id":7,"method":"Page.captureScreenshot"}"#))?;
-        assert!(string_at(&screenshot, &["result", "data"])?.len() > 20);
+        assert_eq!(number_at(&screenshot, &["error", "code"])?, "-32000");
 
         let script = parsed(&session.cdp(
             r#"{"id":8,"method":"Page.addScriptToEvaluateOnNewDocument","params":{"source":"window.__preload=1"}}"#,
@@ -4020,22 +3792,15 @@ mod tests {
         let mouse = parsed(&session.cdp(
             r#"{"id":13,"method":"Input.dispatchMouseEvent","params":{"type":"mousePressed","x":4,"y":5,"button":"left","clickCount":1}}"#,
         ))?;
-        assert!(mouse.field("error").is_none());
-        let bad_mouse = parsed(&session.cdp(
-            r#"{"id":14,"method":"Input.dispatchMouseEvent","params":{"type":"tap","x":4,"y":5}}"#,
-        ))?;
-        assert_eq!(number_at(&bad_mouse, &["error", "code"])?, "-32602");
+        assert_eq!(number_at(&mouse, &["error", "code"])?, "-32000");
         let key = parsed(&session.cdp(
             r#"{"id":15,"method":"Input.dispatchKeyEvent","params":{"type":"keyDown","key":"Enter","code":"Enter","windowsVirtualKeyCode":13}}"#,
         ))?;
-        assert!(key.field("error").is_none());
+        assert_eq!(number_at(&key, &["error", "code"])?, "-32000");
         let text = parsed(
             &session.cdp(r#"{"id":16,"method":"Input.insertText","params":{"text":"hello"}}"#),
         )?;
-        assert!(text.field("error").is_none());
-        let missing_text =
-            parsed(&session.cdp(r#"{"id":17,"method":"Input.insertText","params":{}}"#))?;
-        assert_eq!(number_at(&missing_text, &["error", "code"])?, "-32602");
+        assert_eq!(number_at(&text, &["error", "code"])?, "-32000");
         Ok(())
     }
 
@@ -4108,14 +3873,11 @@ mod tests {
         let cache = parsed(&session.cdp(
             r#"{"id":14,"method":"Network.setCacheDisabled","params":{"cacheDisabled":true}}"#,
         ))?;
-        assert!(cache.field("error").is_none());
-        let missing_cache =
-            parsed(&session.cdp(r#"{"id":15,"method":"Network.setCacheDisabled","params":{}}"#))?;
-        assert_eq!(number_at(&missing_cache, &["error", "code"])?, "-32602");
+        assert_eq!(number_at(&cache, &["error", "code"])?, "-32000");
         let cookies = parsed(&session.cdp(
             r#"{"id":16,"method":"Network.getCookies","params":{"urls":["https://example.test"]}}"#,
         ))?;
-        assert_eq!(array_at(&cookies, &["result", "cookies"])?.len(), 0);
+        assert_eq!(number_at(&cookies, &["error", "code"])?, "-32000");
         let body = parsed(&session.cdp(
             r#"{"id":17,"method":"Network.getResponseBody","params":{"requestId":"missing"}}"#,
         ))?;

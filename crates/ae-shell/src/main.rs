@@ -48,7 +48,7 @@ mod window_ui;
 
 const USAGE: &str = "usage: ae-shell [open <html-file> [--headless] | demo-tabs <html-file>... | \
                      eval <expression> | snapshot <html-file> | \
-                     window [<html-file|url>...] [--timeout-ms N] [--width N] [--height N] [--theme light|dark] [--script <path>] | \
+                     window [<html-file|url>...] [--timeout-ms N] [--width N] [--height N] [--theme light|dark] [--script <path>] [--allow-unsandboxed-web] | \
                      replay [--surface auto|macos|wayland|headless] [--renderer <bin>] [--window] [--json]]";
 
 fn main() -> ExitCode {
@@ -124,11 +124,11 @@ enum Address {
     File(PathBuf),
 }
 
-/// Resolves address-bar input to an [`Address`].
+/// Resolves address-bar input for file-only commands (`open`, `demo-tabs`, `snapshot`).
 ///
-/// Only local HTML files load in this revision: a path naming a readable
-/// `.html`/`.htm` file opens it; anything else is a typed error (no silent
-/// search fallback, no network fetch).
+/// A path naming a readable `.html`/`.htm` file opens it; anything else is a
+/// typed error (no silent search fallback, no network fetch). `window` accepts
+/// `http://`/`https://` URLs via `parse_window_target`.
 ///
 /// # Errors
 /// The input is not a readable HTML file path.
@@ -459,6 +459,9 @@ struct WindowArgs {
     theme: Option<WindowThemeArg>,
     /// Optional native-input journey script file.
     script: Option<PathBuf>,
+    /// Explicit opt-in required to open `http://`/`https://` URLs when the OS
+    /// kernel sandbox is not enforced on this platform (Linux until HOST-05).
+    allow_unsandboxed_web: bool,
 }
 
 fn take_flag_value(
@@ -504,6 +507,7 @@ fn parse_window_args(
     let mut height: Option<u32> = None;
     let mut theme: Option<WindowThemeArg> = None;
     let mut script: Option<PathBuf> = None;
+    let mut allow_unsandboxed_web = false;
     let mut iter = args.into_iter();
     while let Some(raw) = iter.next() {
         let text = raw
@@ -538,6 +542,8 @@ fn parse_window_args(
             script = Some(PathBuf::from(take_flag_value("--script", &mut iter)?));
         } else if let Some(value) = text.strip_prefix("--script=") {
             script = Some(PathBuf::from(value));
+        } else if text == ALLOW_UNSANDBOXED_WEB_FLAG {
+            allow_unsandboxed_web = true;
         } else if text.starts_with("-psn_") {
             // Ignore macOS LaunchServices process serial number when launched as an app.
         } else if text.starts_with('-') {
@@ -553,7 +559,45 @@ fn parse_window_args(
         height,
         theme,
         script,
+        allow_unsandboxed_web,
     })
+}
+
+/// Explicit opt-in flag mirroring `ae_sandbox::ALLOW_UNSANDBOXED_WEB_FLAG`
+/// (kept local to avoid adding a new `ae-shell` Cargo dependency in HOST-00).
+const ALLOW_UNSANDBOXED_WEB_FLAG: &str = "--allow-unsandboxed-web";
+
+/// Mirrors `ae_sandbox::is_sandbox_enforced()` until `ae-shell` links
+/// `ae-sandbox` directly or HOST-05 enforces the Linux kernel sandbox.
+const fn is_sandbox_enforced() -> bool {
+    cfg!(target_os = "macos")
+}
+
+/// Checks whether opening web (`http://`/`https://`) URLs is permitted under
+/// the current platform's sandbox enforcement state.
+///
+/// On platforms where the kernel sandbox is not enforced yet (Linux until
+/// HOST-05), web content is refused unless `--allow-unsandboxed-web` is given.
+fn check_web_sandbox_gate(
+    sandbox_enforced: bool,
+    has_web_target: bool,
+    allow_unsandboxed_web: bool,
+) -> Result<Option<&'static str>, String> {
+    if sandbox_enforced {
+        return Ok(None);
+    }
+    let notice = "WARNING: sandbox is not enforced on this platform yet (Linux namespaces, seccomp-BPF, and Landlock land in HOST-05).";
+    if has_web_target && !allow_unsandboxed_web {
+        return Err(format!(
+            "{notice} Refusing to open http(s) web content without {ALLOW_UNSANDBOXED_WEB_FLAG}."
+        ));
+    }
+    Ok(Some(notice))
+}
+
+fn is_web_target(input: &str) -> bool {
+    let lower = input.to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
 }
 
 /// Parses one `--timeout-ms` value.
@@ -602,6 +646,12 @@ fn parse_window_target(input: &str) -> Result<(), String> {
 /// pretends a text-only run presented a window.
 fn command_window(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<String, String> {
     let parsed = parse_window_args(args)?;
+    let has_web = parsed.files.iter().any(|target| is_web_target(target));
+    if let Some(notice) =
+        check_web_sandbox_gate(is_sandbox_enforced(), has_web, parsed.allow_unsandboxed_web)?
+    {
+        let _ = write_stderr(notice);
+    }
     let mut targets = Vec::with_capacity(parsed.files.len());
     for file in &parsed.files {
         targets.push(parse_window_target(file)?);
@@ -981,6 +1031,36 @@ mod tests {
             result,
             Err("native window unsupported here; use replay/headless".to_owned())
         );
+        Ok(())
+    }
+
+    #[test]
+    fn web_navigation_requires_flag_when_sandbox_not_enforced() -> Result<(), String> {
+        // Enforced platform allows web content without the flag.
+        assert_eq!(super::check_web_sandbox_gate(true, true, false)?, None);
+        // Unenforced platform refuses web content without the flag and names it.
+        let denied = super::check_web_sandbox_gate(false, true, false);
+        assert!(
+            denied.as_ref().is_err_and(|msg| {
+                msg.contains("sandbox is not enforced")
+                    && msg.contains(super::ALLOW_UNSANDBOXED_WEB_FLAG)
+            }),
+            "expected explicit sandbox-not-enforced refusal, got {denied:?}"
+        );
+        // Unenforced platform allows web content only with the explicit flag,
+        // and still reports the warning notice.
+        let allowed = super::check_web_sandbox_gate(false, true, true)?;
+        assert!(
+            allowed.is_some_and(|msg| msg.contains("sandbox is not enforced")),
+            "expected sandbox warning notice, got {allowed:?}"
+        );
+        // Local-only targets warn without failing.
+        assert!(super::check_web_sandbox_gate(false, false, false)?.is_some());
+        let parsed = parse_window_args([
+            OsString::from(super::ALLOW_UNSANDBOXED_WEB_FLAG),
+            OsString::from("https://example.com"),
+        ])?;
+        assert!(parsed.allow_unsandboxed_web);
         Ok(())
     }
 

@@ -89,8 +89,8 @@ pub const MAX_RING_DAMAGE: usize = 8;
 /// Maximum payload of one `FrameChunk` (64 KiB).
 pub const MAX_CHUNK_BYTES: usize = 64 * 1024;
 
-/// Maximum reassembled pixel payload for one frame (16 MiB, a 2048x2048 RGBA frame).
-pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum reassembled pixel payload for one frame (256 MiB, covering 5K and 8K RGBA frames).
+pub const MAX_FRAME_BYTES: usize = 256 * 1024 * 1024;
 
 /// Queue bound for kernel commands parked in a renderer while a task runs.
 ///

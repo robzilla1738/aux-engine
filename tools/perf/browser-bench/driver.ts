@@ -181,7 +181,7 @@ export function buildSuiteUrl(baseUrl: string, pin: BenchPin, extraQuery: string
   return url.toString();
 }
 
-function pollExpressionFor(suite: SuiteName): string {
+export function pollExpressionFor(suite: SuiteName): string {
   if (suite === "speedometer") {
     return `(() => {
       const c = globalThis.benchmarkClient;
@@ -224,9 +224,10 @@ function pollExpressionFor(suite: SuiteName): string {
     })()`;
   }
   return `(() => {
-    const res = globalThis.benchmarkRunnerClient?.results;
     const panel = document.getElementById("results");
-    if (!res || !Number.isFinite(res.score) || !panel?.classList.contains("selected")) return null;
+    if (!panel?.classList.contains("selected")) return null;
+    const res = globalThis.benchmarkRunnerClient?.results;
+    if (!res || !Number.isFinite(res.score)) return null;
     const valid = res.score > 0;
     return JSON.stringify({
       ok: valid,

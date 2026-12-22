@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 
-import { buildSuiteUrl, formatAuxResult } from "./driver.ts";
+import { buildSuiteUrl, formatAuxResult, pollExpressionFor } from "./driver.ts";
 import { startStaticServer } from "./server.ts";
 import { checkAaBand, computeSuiteStats, computeTreeDigest, parseBenchPins } from "./stats.ts";
 
@@ -145,6 +145,13 @@ test("buildSuiteUrl appends startAutomatically for Speedometer and JetStream onl
     buildSuiteUrl(base, makePin("motionmark", "MotionMark/index.html"), ""),
     "http://127.0.0.1:4321/MotionMark/index.html",
   );
+});
+
+test("pollExpressionFor checks MotionMark results visibility before reading results getter", () => {
+  const expr = pollExpressionFor("motionmark");
+  const panelCheck = expr.indexOf('classList.contains("selected")');
+  const resultsGetter = expr.indexOf("benchmarkRunnerClient?.results");
+  assert.ok(panelCheck > 0 && resultsGetter > panelCheck);
 });
 
 test("formatAuxResult captures exact first error without fabricating a score", () => {

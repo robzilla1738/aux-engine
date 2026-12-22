@@ -139,6 +139,8 @@ const X86_64_TABLE: SyscallTable = SyscallTable {
         33,  // dup2
         35,  // nanosleep
         39,  // getpid
+        44,  // sendto (inherited IPC socket fd)
+        45,  // recvfrom (MSG_PEEK / recv on inherited IPC socket fd)
         46,  // sendmsg
         47,  // recvmsg
         51,  // getsockname
@@ -198,8 +200,6 @@ const X86_64_TABLE: SyscallTable = SyscallTable {
         41,  // socket
         42,  // connect
         43,  // accept
-        44,  // sendto
-        45,  // recvfrom
         48,  // shutdown
         49,  // bind
         50,  // listen
@@ -231,8 +231,6 @@ const X86_64_TABLE: SyscallTable = SyscallTable {
     allow_display: &[
         41, // socket (Wayland AF_UNIX socket in GPU broker)
         42, // connect
-        44, // sendto
-        45, // recvfrom
         48, // shutdown
         53, // socketpair
     ],
@@ -338,6 +336,8 @@ const AARCH64_TABLE: SyscallTable = SyscallTable {
         179, // sysinfo
         204, // getsockname
         205, // getpeername
+        206, // sendto (inherited IPC socket fd)
+        207, // recvfrom (MSG_PEEK / recv on inherited IPC socket fd)
         208, // setsockopt
         209, // getsockopt
         211, // sendmsg
@@ -360,8 +360,6 @@ const AARCH64_TABLE: SyscallTable = SyscallTable {
         201, // listen
         202, // accept
         203, // connect
-        206, // sendto
-        207, // recvfrom
         210, // shutdown
         242, // accept4
     ],
@@ -382,8 +380,6 @@ const AARCH64_TABLE: SyscallTable = SyscallTable {
         198, // socket
         199, // socketpair
         203, // connect
-        206, // sendto
-        207, // recvfrom
         210, // shutdown
     ],
     deny_eacces: &[
@@ -604,6 +600,8 @@ mod tests {
             mmap,
             mprotect,
             memfd,
+            sendto,
+            recvfrom,
         ) in [
             (
                 LinuxArch::X86_64,
@@ -617,6 +615,8 @@ mod tests {
                 9_u32,
                 10_u32,
                 319_u32,
+                44_u32,
+                45_u32,
             ),
             (
                 LinuxArch::Aarch64,
@@ -630,6 +630,8 @@ mod tests {
                 222_u32,
                 226_u32,
                 279_u32,
+                206_u32,
+                207_u32,
             ),
         ] {
             let prog = build_filter(arch, SeccompFilter::Strict, false);
@@ -667,8 +669,10 @@ mod tests {
                 eval_filter(&prog, a, mprotect, 1_u64 << 32),
                 Ok(SECCOMP_RET_ERRNO | ERRNO_EPERM)
             );
-            // memfd_create remains allowed for sealed SHM frames.
+            // memfd_create and sendto/recvfrom on the inherited IPC socket remain allowed.
             assert_eq!(eval_filter(&prog, a, memfd, 0), Ok(SECCOMP_RET_ALLOW));
+            assert_eq!(eval_filter(&prog, a, sendto, 0), Ok(SECCOMP_RET_ALLOW));
+            assert_eq!(eval_filter(&prog, a, recvfrom, 0), Ok(SECCOMP_RET_ALLOW));
             // Unlisted syscall kills the process.
             assert_eq!(eval_filter(&prog, a, 9999, 0), Ok(SECCOMP_RET_KILL_PROCESS));
         }

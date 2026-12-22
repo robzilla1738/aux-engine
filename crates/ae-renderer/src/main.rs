@@ -1172,11 +1172,10 @@ impl State {
                 click_count,
                 modifiers,
             } => {
-                let _ = modifiers;
                 let Some(page) = self.page_at(channel, wire, view, nav, request)? else {
                     return Ok(None);
                 };
-                match page.pointer(pointer, x, y, dx, dy, button, click_count) {
+                match page.pointer(pointer, x, y, dx, dy, button, click_count, modifiers) {
                     Ok(report) => {
                         let painted = report.changed > 0 || report.hover_changed;
                         send(

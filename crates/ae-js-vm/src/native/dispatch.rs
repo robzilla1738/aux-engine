@@ -1789,6 +1789,8 @@ pub(crate) fn call<'gc>(
         N_IDLE_DEADLINE_DID_TIMEOUT => vm.idle_deadline_did_timeout(this),
         N_IDLE_DEADLINE_TIME_REMAINING => vm.idle_deadline_time_remaining(this),
         N_BOUND => bound_call(vm, callee, args, new_target, construct),
+        crate::exec::N_POINTER_GET_COALESCED => vm.dom_pointer_event_list(this, false),
+        crate::exec::N_POINTER_GET_PREDICTED => vm.dom_pointer_event_list(this, true),
         id if is_buffer_native(id) => {
             vm.buffer_native(id, callee, this, args, new_target, construct)
         }

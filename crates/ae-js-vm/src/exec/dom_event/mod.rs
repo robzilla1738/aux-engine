@@ -43,7 +43,15 @@ use ae_gc::Gc;
 
 mod dispatch;
 mod host_events;
+mod host_input;
 mod interfaces;
+
+pub use host_input::{
+    HostCompositionData, HostFocusData, HostInputEventData, HostInputModifiers, HostKeyData,
+    HostMouseData, HostPointerData, HostPointerSample, HostTouchData, HostTouchPoint,
+    HostWheelData,
+};
+pub(crate) use host_input::{N_POINTER_GET_COALESCED, N_POINTER_GET_PREDICTED};
 
 pub(crate) use self::dispatch::*;
 

@@ -66,7 +66,11 @@ use std::rc::Rc;
 
 use ae_a11y::{AccessibleNode, Snapshot, SnapshotNode, Toggle, accessibility_tree};
 pub use ae_gc::{GcConfig, GcHeapStats};
-use ae_js_vm::{DomHost, DomHostError, EvalOutcome, HostMouseEvent, Realm, VmError};
+use ae_js_vm::{
+    DomHost, DomHostError, EvalOutcome, HostCompositionData, HostFocusData, HostInputEventData,
+    HostKeyData, HostMouseData, HostMouseEvent, HostPointerData, HostTouchData, HostWheelData,
+    Realm, VmError,
+};
 pub use ae_js_vm::{
     FetchHost, HostFetchRequest, HostFetchResponse, PendingLocationNavigation, WebStorageHost,
 };
@@ -811,6 +815,118 @@ impl Session {
     ) -> Result<bool, SessionError> {
         self.realm
             .fire_dom_mouse_event(handle, kind, client_x, client_y, button)
+            .map_err(SessionError::Realm)
+    }
+
+    /// Fires a trusted host `MouseEvent` with full modifiers, buttons, and related target.
+    ///
+    /// # Errors
+    /// Returns [`SessionError`] when dispatch fails.
+    pub fn fire_mouse_event_with(
+        &mut self,
+        handle: u64,
+        data: HostMouseData<'_>,
+    ) -> Result<bool, SessionError> {
+        self.realm
+            .fire_dom_mouse_event_with(handle, data)
+            .map_err(SessionError::Realm)
+    }
+
+    /// Fires a trusted host `PointerEvent` including coalesced and predicted samples.
+    ///
+    /// # Errors
+    /// Returns [`SessionError`] when dispatch fails.
+    pub fn fire_pointer_event(
+        &mut self,
+        handle: u64,
+        data: HostPointerData<'_>,
+    ) -> Result<bool, SessionError> {
+        self.realm
+            .fire_dom_pointer_event(handle, data)
+            .map_err(SessionError::Realm)
+    }
+
+    /// Fires a trusted host `WheelEvent`.
+    ///
+    /// # Errors
+    /// Returns [`SessionError`] when dispatch fails.
+    pub fn fire_wheel_event(
+        &mut self,
+        handle: u64,
+        data: HostWheelData,
+    ) -> Result<bool, SessionError> {
+        self.realm
+            .fire_dom_wheel_event(handle, data)
+            .map_err(SessionError::Realm)
+    }
+
+    /// Fires a trusted host `KeyboardEvent`.
+    ///
+    /// # Errors
+    /// Returns [`SessionError`] when dispatch fails.
+    pub fn fire_key_event(
+        &mut self,
+        handle: u64,
+        data: HostKeyData<'_>,
+    ) -> Result<bool, SessionError> {
+        self.realm
+            .fire_dom_key_event(handle, data)
+            .map_err(SessionError::Realm)
+    }
+
+    /// Fires a trusted host `CompositionEvent`.
+    ///
+    /// # Errors
+    /// Returns [`SessionError`] when dispatch fails.
+    pub fn fire_composition_event(
+        &mut self,
+        handle: u64,
+        data: HostCompositionData<'_>,
+    ) -> Result<bool, SessionError> {
+        self.realm
+            .fire_dom_composition_event(handle, data)
+            .map_err(SessionError::Realm)
+    }
+
+    /// Fires a trusted host `InputEvent`.
+    ///
+    /// # Errors
+    /// Returns [`SessionError`] when dispatch fails.
+    pub fn fire_input_event(
+        &mut self,
+        handle: u64,
+        data: HostInputEventData<'_>,
+    ) -> Result<bool, SessionError> {
+        self.realm
+            .fire_dom_input_event(handle, data)
+            .map_err(SessionError::Realm)
+    }
+
+    /// Fires a trusted host `FocusEvent`.
+    ///
+    /// # Errors
+    /// Returns [`SessionError`] when dispatch fails.
+    pub fn fire_focus_event(
+        &mut self,
+        handle: u64,
+        data: HostFocusData<'_>,
+    ) -> Result<(), SessionError> {
+        self.realm
+            .fire_dom_focus_event(handle, data)
+            .map_err(SessionError::Realm)
+    }
+
+    /// Fires a trusted host `TouchEvent`.
+    ///
+    /// # Errors
+    /// Returns [`SessionError`] when dispatch fails.
+    pub fn fire_touch_event(
+        &mut self,
+        handle: u64,
+        data: HostTouchData<'_>,
+    ) -> Result<bool, SessionError> {
+        self.realm
+            .fire_dom_touch_event(handle, data)
             .map_err(SessionError::Realm)
     }
 

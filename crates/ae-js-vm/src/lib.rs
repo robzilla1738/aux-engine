@@ -93,8 +93,10 @@ mod temporal;
 mod value;
 
 pub use exec::{
-    ConsoleHost, ConsoleLevel, ConsoleRecord, EvalOutcome, FetchHost, HostFetchRequest,
-    HostFetchResponse, HostMouseEvent, Realm, RealmSnapshot, TimerOutcome, VmError,
+    ConsoleHost, ConsoleLevel, ConsoleRecord, EvalOutcome, FetchHost, HostCompositionData,
+    HostFetchRequest, HostFetchResponse, HostFocusData, HostInputEventData, HostInputModifiers,
+    HostKeyData, HostMouseData, HostMouseEvent, HostPointerData, HostPointerSample, HostTouchData,
+    HostTouchPoint, HostWheelData, Realm, RealmSnapshot, TimerOutcome, VmError,
 };
 
 pub use exec::jit;

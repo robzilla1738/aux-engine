@@ -33,6 +33,12 @@ use ae_page::render::{
 use ae_raster::LinearColor;
 use ae_render_tree::StyleMap;
 use ae_runtime::dom::{AdoptedSheetMap, node_handle, node_slot};
+use ae_runtime::input::{
+    InputDispatcher, InputModifiers, NativeCompositionAction, NativeCompositionEvent,
+    NativeKeyAction, NativeKeyEvent, NativePointerAction, NativePointerEvent, NativePointerType,
+    NativeWheelDeltaMode, NativeWheelEvent, PointerSample, closest_link_slot, collect_focusables,
+    hit_test_fragment,
+};
 
 /// A viewport and cascade for style/layout queries issued by page scripts.
 ///
@@ -124,6 +130,8 @@ pub(crate) struct Page {
     ring: Option<ae_ipc::shm::Ring>,
     /// Previous raster, for damage diffing.
     previous: Option<Vec<u8>>,
+    /// Per-view trusted native input dispatcher (zero JS `eval`).
+    input: InputDispatcher,
 }
 
 impl Page {
@@ -153,6 +161,7 @@ impl Page {
             render_cache: LiveRenderCache::new(),
             ring: None,
             previous: None,
+            input: InputDispatcher::new(),
         })
     }
 
@@ -259,6 +268,7 @@ impl Page {
             render_cache: LiveRenderCache::new(),
             ring: None,
             previous: None,
+            input: InputDispatcher::new(),
         };
         let image = page.render()?;
         let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -512,125 +522,81 @@ impl Page {
         Ok((value, mutations))
     }
 
-    /// Hit-tests a viewport point, returning the element under it.
-    ///
-    /// Adds the document scroll to a viewport point.
-    ///
-    /// The runtime's hit testing is content-space today (no scroll offset), so
-    /// a caller's client coordinates are translated before it runs.
-    fn content_point(&self, x: f32, y: f32) -> ((f32, f32), (f32, f32)) {
-        let (sx, sy) = self
-            .embed
-            .document()
-            .map_or((0, 0), |document| document.scroll_offset());
-        #[allow(clippy::cast_precision_loss)]
-        ((x + sx as f32, y + sy as f32), (x, y))
-    }
-
-    /// Uses the runtime's own `document.elementFromPoint`, so flat-tree order,
-    /// clipping and transforms are the engine's, not a reimplementation.
+    /// Hit-tests a viewport point directly against the live fragment tree
+    /// (zero JS `eval`).
     ///
     /// # Errors
-    /// Returns [`PageError`] when the expression fails.
+    /// Returns [`PageError`] when layout or document inspection fails.
     pub(crate) fn hit_test(&mut self, x: f32, y: f32) -> Result<Option<HitDescriptor>, PageError> {
-        let ((_, _), (vx, vy)) = self.content_point(x, y);
-        let json = self.evaluate(&format!(
-            "(function(){{function p(a,b){{var e=document.elementFromPoint(a,b);\
-             if(!e||e===document.documentElement||e===document.body){{var v=document.elementFromPoint({vx},{vy});if(v)e=v;}}\
-             return e;}}\n             var e=p({vx},{vy});if(!e)return '';\
-             var a=e.closest('a');\
-             if(!a&&document.querySelectorAll){{var ls=document.querySelectorAll('a[href],area[href]');\
-             for(var i=0;i<ls.length;i++){{var q=ls[i].getBoundingClientRect();\
-             if({vx}>=q.left&&{vx}<=q.right&&{vy}>=q.top&&{vy}<=q.bottom){{a=ls[i];break;}}}}}}\
-             var t=a||e;var r=t.getBoundingClientRect();\
-             var all=document.querySelectorAll('*'),idx=-1;\
-             for(var ii=0;ii<all.length;ii++){{if(all[ii]===t){{idx=ii;break;}}}}\
-             return JSON.stringify({{tag:t.tagName.toLowerCase(),id:t.id||'',href:(a&&a.href)||'',\
-             idx:idx,x:r.left,y:r.top,w:r.width,h:r.height}});}})()"
-        ))?;
-        if json.is_empty() {
-            return Ok(None);
-        }
-        let idx = json_number(&json, "idx");
-        let handle = if idx >= 0.0 && idx.fract() == 0.0 {
-            // The script's `idx` is a DOM index; non-negative integral f32
-            // values fit the JS array-index range this hit test uses.
-            #[allow(clippy::cast_possible_truncation)]
-            let index = usize::try_from(idx as i64).unwrap_or(usize::MAX);
-            let doc = self
-                .embed
-                .document()
-                .ok_or_else(|| PageError::new("page has no live document"))?;
-            element_slot_at_index(&doc, index)
-                .map_err(|err| PageError::new(err.to_string()))?
-                .map_or(0, node_handle)
-        } else {
-            0
+        let Some(document) = self.embed.document() else {
+            return Err(PageError::new("page has no live document"));
         };
+        let options = render_options(self.width, self.height, self.scale_milli);
+        let (styles, fragment) =
+            layout_live_document(&document, &options, &mut self.render_cache)
+                .map_err(|err| PageError::new(err.to_string()))?;
+        let Some(hit) = hit_test_fragment(
+            &fragment,
+            &document,
+            &styles,
+            f64::from(x),
+            f64::from(y),
+        ) else {
+            return Ok(None);
+        };
+        let link = closest_link_slot(&document, hit);
+        let target = link.as_ref().map_or(hit, |(slot, _)| *slot);
+        let href = match link {
+            Some((_, raw)) => resolve_href(&document, &raw),
+            None => String::new(),
+        };
+        let tag = document
+            .element_local_name(target)
+            .unwrap_or_default()
+            .to_owned();
+        let dom_id = document
+            .attribute(target, "id")
+            .ok()
+            .flatten()
+            .unwrap_or("")
+            .to_owned();
+        let bounds = slot_bounds(&fragment, &document, target)
+            .map_err(|err| PageError::new(err.to_string()))?
+            .unwrap_or((0.0, 0.0, 0.0, 0.0));
         Ok(Some(HitDescriptor {
-            tag: json_field(&json, "tag"),
-            dom_id: json_field(&json, "id"),
-            handle,
-            href: json_field(&json, "href"),
-            x: json_number(&json, "x"),
-            y: json_number(&json, "y"),
-            width: json_number(&json, "w"),
-            height: json_number(&json, "h"),
+            tag,
+            dom_id,
+            handle: node_handle(target),
+            href,
+            x: bounds.0,
+            y: bounds.1,
+            width: bounds.2,
+            height: bounds.3,
         }))
     }
 
-    /// Lists the document's sequential focus stops in tree order.
-    ///
-    /// Positive `tabindex` ordering and shadow boundaries are not re-ordered
-    /// here; the list is document order, which is what the parent's tree needs.
+    /// Lists the document's sequential focus stops directly from the live DOM
+    /// and fragment tree (zero JS `eval`).
     ///
     /// # Errors
-    /// Returns [`PageError`] when the expression fails.
+    /// Returns [`PageError`] when layout or document inspection fails.
     pub(crate) fn focusables(&mut self) -> Result<Vec<FocusStop>, PageError> {
-        let listed = self.evaluate(
-            "(function(){var out=[];var pos=[];var nodes=document.querySelectorAll(\
-             'a[href],button,input,select,textarea,[tabindex]');\
-             var all=document.querySelectorAll('*');\
-             for(var i=0;i<nodes.length;i++){var n=nodes[i];\
-             if(n.disabled||n.hidden)continue;var ti=parseInt(n.getAttribute('tabindex'),10);\
-             if(ti<0)continue;var r=n.getBoundingClientRect();\
-             if(r.width<=0&&r.height<=0)continue;\
-             var d=n.tagName.toLowerCase()+'#'+(n.id||'');\
-             var idx=-1;for(var ii=0;ii<all.length;ii++){if(all[ii]===n){idx=ii;break;}}\
-             if(ti>0){pos.push([ti,i,d,idx]);}else{out.push([d,idx]);}}\
-             pos.sort(function(a,b){return a[0]-b[0]||a[1]-b[1];});\
-             var lines=pos.map(function(x){return x[2]+'\\t'+x[3];}).concat(\
-             out.map(function(x){return x[0]+'\\t'+x[1];}));\
-             return lines.join('\\n');})()",
-        )?;
-        let mut stops = Vec::new();
-        let doc = self
-            .embed
-            .document()
-            .ok_or_else(|| PageError::new("page has no live document"))?;
-        for line in listed.lines().filter(|line| !line.is_empty()) {
-            if stops.len() >= MAX_FOCUS_STOPS {
-                break;
-            }
-            let mut fields = line.split('\t');
-            let description = fields.next().unwrap_or("");
-            let idx = fields
-                .next()
-                .and_then(|raw| raw.parse::<i64>().ok())
-                .unwrap_or(-1);
-            let handle = if idx >= 0 {
-                element_slot_at_index(&doc, usize::try_from(idx).unwrap_or(usize::MAX))
-                    .map_err(|err| PageError::new(err.to_string()))?
-                    .map_or(0, node_handle)
-            } else {
-                0
-            };
+        let Some(document) = self.embed.document() else {
+            return Err(PageError::new("page has no live document"));
+        };
+        let options = render_options(self.width, self.height, self.scale_milli);
+        let (_styles, fragment) =
+            layout_live_document(&document, &options, &mut self.render_cache)
+                .map_err(|err| PageError::new(err.to_string()))?;
+        let candidates = collect_focusables(&fragment, &document, MAX_FOCUS_STOPS);
+        let mut stops = Vec::with_capacity(candidates.len());
+        for (idx, candidate) in candidates.into_iter().enumerate() {
             let local =
-                u32::try_from(stops.len()).map_err(|_| PageError::new("focus stop overflow"))?;
+                u32::try_from(idx).map_err(|_| PageError::new("focus stop overflow"))?;
             stops.push(FocusStop {
                 id: local.saturating_add(1),
-                handle,
-                label: description.to_owned(),
+                handle: node_handle(candidate.slot),
+                label: candidate.label,
             });
         }
         Ok(stops)
@@ -652,15 +618,11 @@ impl Page {
         )
     }
 
-    /// Dispatches a pointer event and reports the child's observable result.
-    ///
-    /// `Down` focuses the hit element (and places the caret at the end of a text
-    /// control), `Up` with `click_count == 1` also fires `click`. Events are
-    /// script-dispatched, so `isTrusted` is false until trusted dispatch is
-    /// bridged; focus, caret and activation behaviour are restored explicitly.
+    /// Dispatches a trusted native pointer or wheel event directly through
+    /// `ae-runtime::input` and `ae-js-vm` host-event dispatch (zero JS `eval`).
     ///
     /// # Errors
-    /// Returns [`PageError`] when the expression fails.
+    /// Returns [`PageError`] when hit-testing or event dispatch fails.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn pointer(
         &mut self,
@@ -671,77 +633,93 @@ impl Page {
         dy: f32,
         button: u8,
         click_count: u8,
+        modifiers: u8,
     ) -> Result<PointerReport, PageError> {
-        let action = match pointer {
-            PointerKind::Down => "if(e.focus)e.focus();var v=e.value;\
-                 if(e.setSelectionRange&&typeof e.selectionStart==='number'&&typeof v==='string'){{e.setSelectionRange(v.length,v.length);}}\
-                 f('pointerdown');ok=f('mousedown');"
-                .to_owned(),
-            PointerKind::Up => {
-                if click_count >= 1 {
-                    "f('pointerup');f('mouseup');ok=f('click');".to_owned()
-                } else {
-                    "f('pointerup');f('mouseup');ok=true;".to_owned()
-                }
-            }
-            PointerKind::Move => "f('pointermove');f('mousemove');".to_owned(),
-            PointerKind::Wheel => "f('wheel');".to_owned(),
+        let doc_ref = self
+            .embed
+            .document_ref()
+            .ok_or_else(|| PageError::new("page has no live document"))?;
+        let before_epoch = self.embed.dom_mutation_epoch();
+        let hit_target = {
+            let document = doc_ref.borrow();
+            let options = render_options(self.width, self.height, self.scale_milli);
+            let (styles, fragment) =
+                layout_live_document(&document, &options, &mut self.render_cache)
+                    .map_err(|err| PageError::new(err.to_string()))?;
+            let raw = hit_test_fragment(
+                &fragment,
+                &document,
+                &styles,
+                f64::from(x),
+                f64::from(y),
+            );
+            raw.or_else(|| document_fallback_target(&document))
         };
-        let ((cx, cy), _client) = self.content_point(x, y);
-        let script = format!(
-            "(function(){{var before=document.activeElement;var ok=true;\
-             function p(a,b){{var e=document.elementFromPoint(a,b);\
-             if(!e||e===document.documentElement||e===document.body){{var v=document.elementFromPoint({x},{y});if(v)e=v;}}\
-             return e;}}\n             var e=p({cx},{cy});if(!e)return '0\\t1\\t-1';\
-             function f(t){{return e.dispatchEvent(new MouseEvent(t,{{clientX:{x},clientY:{y},\
-             button:{button},bubbles:true,cancelable:true}}));}}\
-             {action}var all=document.querySelectorAll('*'),idx=-1;\
-             for(var ii=0;ii<all.length;ii++){{if(all[ii]===e){{idx=ii;break;}}}}\
-             return (document.activeElement!==before?'2':'1')+'\\t'+(ok?1:0)+'\\t'+idx;}})()"
-        );
-        let (value, mutations) = self.mutate(&script)?;
-        let mut fields = value.split('\t');
-        let focus_moved = fields.next() == Some("2");
-        let allowed = fields.next() != Some("0");
-        let idx = fields
-            .next()
-            .and_then(|raw| raw.parse::<i64>().ok())
-            .unwrap_or(-1);
-        // `value` starts with 2 when focus moved, which is a visible state
-        // change even when no node or attribute changed.
-        let mut changed = mutations.saturating_add(u32::from(focus_moved));
-        if pointer == PointerKind::Wheel && (dx != 0.0 || dy != 0.0) {
-            changed = changed.saturating_add(self.scroll_by(dx, dy)?);
-        }
-        let mut hover_changed = false;
-        if matches!(pointer, PointerKind::Move | PointerKind::Down) {
-            let target = if idx >= 0 {
-                let doc = self
-                    .embed
-                    .document()
-                    .ok_or_else(|| PageError::new("page has no live document"))?;
-                element_slot_at_index(&doc, usize::try_from(idx).unwrap_or(usize::MAX))
-                    .map_err(|err| PageError::new(err.to_string()))?
-            } else {
-                None
+        let mods = InputModifiers::from_bits(modifiers);
+        let outcome = if pointer == PointerKind::Wheel {
+            let Some(target) = hit_target else {
+                return Ok(PointerReport {
+                    changed: 0,
+                    allowed: true,
+                    hover_changed: false,
+                });
             };
-            let mut moved = false;
-            self.embed
-                .with_document_mut(|document| {
-                    let previous = document.hovered_element();
-                    if previous != target {
-                        document.set_hovered_element(target);
-                        moved = true;
-                    }
-                    Ok(())
-                })
-                .map_err(|err| PageError::new(err.to_string()))?;
-            hover_changed = moved;
+            let ev = NativeWheelEvent {
+                x: f64::from(x),
+                y: f64::from(y),
+                dx: f64::from(dx),
+                dy: f64::from(dy),
+                dz: 0.0,
+                delta_mode: NativeWheelDeltaMode::Pixel,
+                modifiers: mods,
+                timestamp_us: 0,
+            };
+            let mut sink = self.embed.input_sink();
+            self.input
+                .dispatch_wheel(&mut sink, target, &ev, f64::from(self.height))
+                .map_err(PageError::new)?
+        } else {
+            let (action, buttons, pressure) = match pointer {
+                PointerKind::Down => (NativePointerAction::Down, 1_u16 << u16::from(button.min(4)), 0.5),
+                PointerKind::Up => (NativePointerAction::Up, 0, 0.0),
+                PointerKind::Move | PointerKind::Wheel => (NativePointerAction::Move, 0, 0.0),
+            };
+            let ev = NativePointerEvent {
+                pointer_id: 1,
+                pointer_type: NativePointerType::Mouse,
+                action,
+                button: i32::from(button),
+                buttons,
+                click_count,
+                modifiers: mods,
+                is_primary: true,
+                sample: PointerSample {
+                    x: f64::from(x),
+                    y: f64::from(y),
+                    pressure,
+                    ..PointerSample::default()
+                },
+                coalesced: Vec::new(),
+                predicted: Vec::new(),
+            };
+            let mut sink = self.embed.input_sink();
+            self.input
+                .dispatch_pointer(&mut sink, &doc_ref, hit_target, &ev)
+                .map_err(PageError::new)?
+        };
+        let mut changed = u32::from(self.embed.dom_mutation_epoch() != before_epoch)
+            .saturating_add(u32::from(outcome.focus_changed))
+            .saturating_add(u32::from(outcome.edited));
+        if let Some((sdx, sdy)) = outcome.scroll_delta {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                changed = changed.saturating_add(self.scroll_by(sdx as f32, sdy as f32)?);
+            }
         }
         Ok(PointerReport {
             changed,
-            allowed,
-            hover_changed,
+            allowed: outcome.allowed,
+            hover_changed: outcome.hover_changed,
         })
     }
 
@@ -758,12 +736,11 @@ impl Page {
         Ok(u32::from((nx, ny) != before))
     }
 
-    /// Dispatches a key transition to the focused element.
-    ///
-    /// Printable text on a text control is inserted, with `input` fired after.
+    /// Dispatches a trusted native key transition directly through
+    /// `ae-runtime::input` (zero JS `eval`).
     ///
     /// # Errors
-    /// Returns [`PageError`] when the expression fails.
+    /// Returns [`PageError`] when dispatch fails.
     pub(crate) fn key(
         &mut self,
         kind: KeyKind,
@@ -773,64 +750,86 @@ impl Page {
         modifiers: u8,
         repeat: bool,
     ) -> Result<KeyReport, PageError> {
-        let event = if kind == KeyKind::Down {
-            "keydown"
-        } else {
-            "keyup"
+        let doc_ref = self
+            .embed
+            .document_ref()
+            .ok_or_else(|| PageError::new("page has no live document"))?;
+        let target = {
+            let document = doc_ref.borrow();
+            document
+                .focused_element()
+                .or_else(|| document_fallback_target(&document))
         };
-        let insert = if kind == KeyKind::Down && !text.is_empty() {
-            format!(
-                "if(e&&typeof e.value==='string'){{e.value=e.value+{text:?};\
-                 e.dispatchEvent(new Event('input',{{bubbles:true}}));}}"
-            )
-        } else {
-            String::new()
+        let Some(target) = target else {
+            return Ok(KeyReport {
+                changed: 0,
+                allowed: true,
+            });
         };
-        let down = kind == KeyKind::Down;
-        let space = name == " ";
-        let enter = name == "Enter";
-        let script = format!(
-            "(function(){{var e=document.activeElement;\
-             var ev=new KeyboardEvent({event:?},{{key:{name:?},code:{code:?},\
-             modifiers:{modifiers},repeat:{repeat},bubbles:true,cancelable:true}});\
-             (e||document).dispatchEvent(ev);{insert}\
-             var allowed=true;\
-             if({down}&&e&&e.click&&({space}||{enter})){{\
-             allowed=e.dispatchEvent(new MouseEvent('click',{{bubbles:true,cancelable:true}}));}}\
-             return allowed?1:0;}})()"
-        );
-        let (value, mutations) = self.mutate(&script)?;
+        let before_epoch = self.embed.dom_mutation_epoch();
+        let ev = NativeKeyEvent {
+            action: if kind == KeyKind::Down {
+                NativeKeyAction::Down
+            } else {
+                NativeKeyAction::Up
+            },
+            key: name.to_owned(),
+            code: code.to_owned(),
+            text: text.to_owned(),
+            modifiers: InputModifiers::from_bits(modifiers),
+            repeat,
+            is_composing: self.input.is_composing(),
+            timestamp_us: 0,
+        };
+        let mut sink = self.embed.input_sink();
+        let outcome = self
+            .input
+            .dispatch_key(&mut sink, &doc_ref, target, &ev)
+            .map_err(PageError::new)?;
+        let changed = u32::from(self.embed.dom_mutation_epoch() != before_epoch)
+            .saturating_add(u32::from(outcome.edited));
         Ok(KeyReport {
-            changed: mutations,
-            allowed: value == "1",
+            changed,
+            allowed: outcome.allowed,
         })
     }
 
-    /// Advances an IME composition on the focused text control.
+    /// Advances an IME composition via trusted `CompositionEvent` and
+    /// `InputEvent` dispatch (zero JS `eval`).
     ///
     /// # Errors
-    /// Returns [`PageError`] when the expression fails.
+    /// Returns [`PageError`] when dispatch fails.
     pub(crate) fn ime(&mut self, ime: ImeKind, text: &str) -> Result<u32, PageError> {
-        let script = match ime {
-            ImeKind::Preedit => format!(
-                "(function(){{var e=document.activeElement;if(!e)return 0;\
-                 e.setAttribute('data-ime-preedit',{text:?});\
-                 e.dispatchEvent(new CompositionEvent('compositionupdate',\
-                 {{data:{text:?},bubbles:true}}));return 1;}})()"
-            ),
-            ImeKind::Commit => format!(
-                "(function(){{var e=document.activeElement;if(!e)return 0;\
-                 e.removeAttribute('data-ime-preedit');\
-                 if(typeof e.value==='string'){{e.value=e.value+{text:?};\
-                 e.dispatchEvent(new Event('input',{{bubbles:true}}));}}\
-                 e.dispatchEvent(new CompositionEvent('compositionend',\
-                 {{data:{text:?},bubbles:true}}));return 1;}})()"
-            ),
-            ImeKind::Cancel => "(function(){var e=document.activeElement;                 if(e)e.removeAttribute('data-ime-preedit');return 1;})()"
-                .to_owned(),
+        let doc_ref = self
+            .embed
+            .document_ref()
+            .ok_or_else(|| PageError::new("page has no live document"))?;
+        let target = {
+            let document = doc_ref.borrow();
+            document
+                .focused_element()
+                .or_else(|| document_fallback_target(&document))
         };
-        let (_, mutations) = self.mutate(&script)?;
-        Ok(mutations)
+        let Some(target) = target else {
+            return Ok(0);
+        };
+        let before_epoch = self.embed.dom_mutation_epoch();
+        let ev = NativeCompositionEvent {
+            action: match ime {
+                ImeKind::Preedit => NativeCompositionAction::Preedit,
+                ImeKind::Commit => NativeCompositionAction::Commit,
+                ImeKind::Cancel => NativeCompositionAction::Cancel,
+            },
+            text: text.to_owned(),
+            timestamp_us: 0,
+        };
+        let mut sink = self.embed.input_sink();
+        let outcome = self
+            .input
+            .dispatch_composition(&mut sink, &doc_ref, target, &ev)
+            .map_err(PageError::new)?;
+        Ok(u32::from(self.embed.dom_mutation_epoch() != before_epoch)
+            .saturating_add(u32::from(outcome.edited)))
     }
 
     /// Flattens the live document's accessibility tree with frame-local bounds.
@@ -987,36 +986,26 @@ impl Page {
                             .map_err(|err| PageError::new(err.to_string()))?;
                     }
                     FocusAction::None => {
-                        let _ = self.embed.eval_js(
-                            "(function(){var a=document.activeElement;\
-                             if(a&&a!==document.body&&a!==document.documentElement&&a.blur)a.blur();\
-                             return 1;})()",
-                        );
+                        if let Some(doc_ref) = self.embed.document_ref() {
+                            let mut sink = self.embed.input_sink();
+                            let _ = self.input.set_focus(&mut sink, &doc_ref, None, false);
+                        }
                     }
                     FocusAction::Handle(handle) => {
-                        let index = self.embed.document().and_then(|document| {
+                        if let Some(doc_ref) = self.embed.document_ref() {
                             let slot = node_slot(handle);
-                            if document.is_connected(slot).unwrap_or(false) {
-                                element_index_of_slot(&document, slot).ok().flatten()
-                            } else {
-                                None
-                            }
-                        });
-                        if let Some(index) = index {
-                            let script = format!(
-                                "(function(){{var e=document.querySelectorAll('*')[{index}];\
-                                 if(e&&e.focus)e.focus();return 1;}})()"
-                            );
-                            let _ = self.embed.eval_js(&script);
+                            let mut sink = self.embed.input_sink();
+                            let _ = self.input.set_focus(&mut sink, &doc_ref, Some(slot), false);
                         }
                     }
                     FocusAction::ElementId(id) => {
-                        let script = format!(
-                            "(function(){{var e=document.getElementById({id:?});\
-                             if(e&&e.focus)e.focus();else if(document.activeElement&&document.activeElement.blur)document.activeElement.blur();\
-                             return 1;}})()"
-                        );
-                        let _ = self.embed.eval_js(&script);
+                        if let Some(doc_ref) = self.embed.document_ref() {
+                            let target = find_element_by_id(&doc_ref.borrow(), &id)
+                                .ok()
+                                .flatten();
+                            let mut sink = self.embed.input_sink();
+                            let _ = self.input.set_focus(&mut sink, &doc_ref, target, false);
+                        }
                     }
                 }
                 let (focused, focused_id) = match self.embed.document() {
@@ -1425,50 +1414,38 @@ pub(crate) struct TickReport {
     pub(crate) active_dom_animations: bool,
 }
 
-fn element_slot_at_index(document: &Document, target: usize) -> Result<Option<NodeSlot>, DomError> {
-    let mut seen = 0_usize;
-    let mut stack = vec![document.root()];
-    while let Some(slot) = stack.pop() {
-        if document.node_type(slot)? == 1 {
-            if seen == target {
-                return Ok(Some(slot));
-            }
-            seen = seen.saturating_add(1);
-        }
-        let mut children = Vec::new();
-        let mut child = document.first_child(slot)?;
-        while let Some(node) = child {
-            children.push(node);
-            child = document.next_sibling(node)?;
-        }
-        for node in children.into_iter().rev() {
-            stack.push(node);
-        }
+fn resolve_href(document: &Document, raw: &str) -> String {
+    if let Some(base) = document.document_url()
+        && let Ok(joined) = base.join(raw)
+    {
+        return joined.to_string();
     }
-    Ok(None)
+    raw.to_owned()
 }
 
-fn element_index_of_slot(document: &Document, target: NodeSlot) -> Result<Option<usize>, DomError> {
-    let mut seen = 0_usize;
+fn document_fallback_target(document: &Document) -> Option<NodeSlot> {
+    let mut doc_elem = None;
     let mut stack = vec![document.root()];
     while let Some(slot) = stack.pop() {
-        if document.node_type(slot)? == 1 {
-            if slot == target {
-                return Ok(Some(seen));
+        if document.node_type(slot).ok() == Some(1) {
+            if doc_elem.is_none() {
+                doc_elem = Some(slot);
             }
-            seen = seen.saturating_add(1);
+            if document.element_local_name(slot).ok() == Some("body") {
+                return Some(slot);
+            }
         }
         let mut children = Vec::new();
-        let mut child = document.first_child(slot)?;
+        let mut child = document.first_child(slot).ok().flatten();
         while let Some(node) = child {
             children.push(node);
-            child = document.next_sibling(node)?;
+            child = document.next_sibling(node).ok().flatten();
         }
         for node in children.into_iter().rev() {
             stack.push(node);
         }
     }
-    Ok(None)
+    doc_elem
 }
 
 fn find_element_by_id(document: &Document, target_id: &str) -> Result<Option<NodeSlot>, DomError> {
@@ -2226,53 +2203,6 @@ fn round_i32(value: f32) -> i32 {
     } else {
         0
     }
-}
-
-/// Reads a string member out of a flat JSON object produced by the page.
-///
-/// The hit-test script is ours, so a strict parser is overkill; scanning for the
-/// key and honouring backslash escapes is enough and stays total.
-fn json_field(json: &str, key: &str) -> String {
-    let needle = format!("\"{key}\"");
-    let Some(start) = json.find(&needle) else {
-        return String::new();
-    };
-    let rest = json.get(start + needle.len()..).unwrap_or("");
-    let rest = rest.trim_start().strip_prefix(':').unwrap_or(rest);
-    let rest = rest.trim_start().strip_prefix('"').unwrap_or(rest);
-    let mut out = String::new();
-    let mut chars = rest.chars();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '"' => break,
-            '\\' => {
-                if let Some(next) = chars.next() {
-                    out.push(next);
-                }
-            }
-            other => out.push(other),
-        }
-    }
-    out
-}
-
-/// Reads a numeric member, defaulting to `0.0`.
-fn json_number(json: &str, key: &str) -> f32 {
-    let needle = format!("\"{key}\"");
-    let Some(start) = json.find(&needle) else {
-        return 0.0;
-    };
-    let rest = json.get(start + needle.len()..).unwrap_or("");
-    let rest = rest
-        .trim_start()
-        .strip_prefix(':')
-        .unwrap_or(rest)
-        .trim_start();
-    let literal: String = rest
-        .chars()
-        .take_while(|ch| ch.is_ascii_digit() || matches!(ch, '.' | '-' | '+' | 'e' | 'E'))
-        .collect();
-    literal.parse::<f32>().unwrap_or(0.0)
 }
 
 /// Row-span damage between two frames, merged into at most

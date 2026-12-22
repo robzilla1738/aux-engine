@@ -22,8 +22,10 @@ compare the [local workload](../crates/ae-testing/src/perf.rs) with the
 [development baseline](../evidence/perf-lab-local-baseline.json).
 Each scenario verifies its operation count. The workflow uploads available
 reports and comparison results for 90 days. Serialization does not pin the
-physical machine, power state or background load. Use these results to
-investigate regressions. Reserve browser comparisons for the lab below.
+physical machine, power state or background load. Hosted macOS runners vary the most: three
+runs of commit `69d468f` on December 22, 2026 measured a cold start of 51, 160 and
+239 ms against the 150 ms budget. Rerun a failed gate on the same commit before
+calling it a regression. Use these results to investigate regressions. Reserve browser comparisons for the lab below.
 
 ## Pinned hardware (authoritative runs only)
 
@@ -68,6 +70,13 @@ compared with a Speedometer score.
 | Scroll / interaction | `FrameSchedule` at 60/120/240 Hz + `TileGrid` prefetch | **Zero dropped frames** at 120–240 Hz VRR/ProMotion (scheduler accounting; display trace in lab) |
 | Agent loop | `ae-agent` semantic tree + diff latency | Tree + diff **< 0.5 ms** (planned, absent from the current report) |
 
+Two other tools time whole page loads and are separate from these gates.
+[`tools/perf/page_load_lab.py`](../tools/perf/page_load_lab.py) compares
+builds on generated local pages, and
+[`tools/perf/replay-bench.ts`](../tools/perf/replay-bench.ts) runs the
+[recorded page corpus](../tools/perf/replay-corpus/). Neither measures live
+sites.
+
 ## Noise-aware gating
 
 Throughput uses a median absolute deviation multiplier of 3.0 and a
@@ -82,7 +91,8 @@ when those measurements are available.
 
 1. Every scenario returns its performed operation count; mismatch aborts.
 2. No special-casing benchmark strings, URLs, or fixture markers anywhere in
-   `ae-*` crates. `grep -rn speedometer crates/` must be docs/tests only.
+   `ae-*` crates. `grep -rn speedometer crates/` may match only the
+   `speedometer-local` workload in `ae-testing`.
 3. No dead-code elimination of measured work: results are consumed
    (`textContent` reads, query lengths, click counts asserted).
 4. Baselines are checked in (`evidence/perf-lab-local-baseline.json`); re-recording

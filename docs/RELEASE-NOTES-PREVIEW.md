@@ -1,5 +1,10 @@
 # Aux Engine — Public Research Preview Release Notes
 
+> **Dated record.** These notes describe the December 15, 2026 preview. For current results, read [STATUS.md](STATUS.md). Two of the limits below have changed since:
+>
+> - **Renderer boundary:** the sandboxed renderer now owns page state, input, selection, history, animation and drawing for the preview window ([evidence](../evidence/moonshot04/host-2-2026-12-21.md)). The host still keeps a copy of each page and runs its scripts there too at load and navigation, and the window draws from that copy when the renderer has no frame to show. Treat the boundary as incomplete.
+> - **Import maps:** `<script type="importmap">` is implemented.
+
 > **Target Revision**: Wave 5 Release Candidate on `main` (`2026-12-15`, including `7aa6eb7b3`, `c3e25adfa`, `a6238a15f`).
 
 ## Overview

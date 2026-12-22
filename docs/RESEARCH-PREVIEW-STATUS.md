@@ -1,10 +1,10 @@
 # Aux Engine — Public Research Preview Status
 
-> Live integration and release readiness dashboard for the **Aux Engine Public Research Preview** (`main` branch, `/Volumes/1TB/aux-engine`).
+> **Dated record.** This was the integration dashboard for the **Aux Engine Public Research Preview** and stops at `63f3e5bc8` (December 17, 2026). For current results, read [STATUS.md](STATUS.md) and [MOONSHOT-05-STATUS.md](MOONSHOT-05-STATUS.md).
 >
 > Policy: Only directly verified measurements from `main` (or explicitly labeled interim/historical baselines) are recorded here. Any unmeasured or unmerged target is marked **TBD**.
 
-## Current Baseline Snapshot
+## Final baseline snapshot (2026-12-17)
 
 - **Branch**: `main`
 - **Verified Commit**: `63f3e5bc8` (Moonshot 02 RC2 final measured SHA; evidence merged in `04cd5f05b`; full report in [MOONSHOT-02-REPORT.md](MOONSHOT-02-REPORT.md)). Historical: Checkpoint 3 on `01526c8a0`; Checkpoint 1 on `ecb2f496f`; CPU Moonshot Node Q on `714cf8c91`; Wave 8/9 100-site on `b4944573e`.

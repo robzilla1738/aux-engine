@@ -41,7 +41,7 @@ receipts it understands:
 - `aux-engine/compat-lab-report@1` compatibility lab reports
 - `aux-engine/native-journey-report@1` / `@2` native journey reports
 - `aux-engine/interaction-fixtures-report@1` interaction fixtures
-- `aux-engine/perf-lab/1` deterministic local perf lab
+- `aux-engine-perf-lab/1` deterministic local perf lab
 - `aux-engine/preview-perf-rss-report@1` performance/RSS reports
 - `verify*.log` `cargo xtask verify` logs
 - `aux-engine/verify-receipt/1` structured verify receipts

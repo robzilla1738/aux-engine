@@ -1,6 +1,6 @@
 # Render fixtures and goldens
 
-Three self-contained pages pin the merged offline render pipeline end to end. Each page
+Three golden pages pin the merged offline render pipeline end to end. Each page
 declares its own width (`html, body { width: 240px }`) and all styling in one inline
 `<style>`, so it renders identically through `render_html` and through
 `ae-shell-headless render <file> <out.png>`.
@@ -10,6 +10,11 @@ declares its own width (`html, body { width: 240px }`) and all styling in one in
 | `block.html`    | block flow, four-sided margins, padding, solid border, background, stacked blocks | 240x128 |
 | `inline.html`   | inline spans, wrapped lines, underline/overline/line-through | 240x178 |
 | `flex-grid.html`| flex row containing a 2x2 grid cell with gaps          | 240x104 |
+
+The other files here are inputs for other tests, not golden pages:
+`full-page-viewport-overflow.html` for `../full_page_capture.rs`,
+`hydration-custom-elements.html` for `../bounded_hydration.rs`, and `view.css`
+and the scripts for the resource loading tests.
 
 `../golden/<stem>.png` holds the expected PNG for each fixture. The test in
 `../golden_pages.rs` renders every fixture twice and through the CLI, asserts the three

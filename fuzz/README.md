@@ -38,7 +38,10 @@ cargo +nightly fuzz run html_parse -- -max_total_time=3600 -timeout=5 -max_len=2
 ```
 
 The local corpus directories under `fuzz/corpus/<target>/` are ignored by
-Git. A fresh checkout has no seeds. Supply an external corpus if needed.
+Git. A few tracked starting inputs live in `fuzz/seeds/<target>/` for
+`html_parse`, `css_parse`, `js_parse` and `wasm_decode`. Pass that directory
+after the corpus directory to use them. `url_parse` and `ipc_schema_decode`
+have none, so supply an external corpus if needed.
 The separate [fuzz manifest](Cargo.toml) and lockfile keep instrumentation
 dependencies out of the engine workspace.
 

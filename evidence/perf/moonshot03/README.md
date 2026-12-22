@@ -28,6 +28,9 @@ concurrent rebuild invalidated half of the first baseline run.
 
 ## Reproduce
 
+The `bin/` binaries are pinned by SHA-256 and are not in git. In a fresh checkout,
+build `ae-shell` and `ae-renderer` at the pinned commit and point `PIN` at them.
+
 ```sh
 PIN=evidence/perf/moonshot03/bin/pre-extraction-bf724ff7aee7
 python3 tools/compat/ms03/conditions.py assert --against evidence/perf/moonshot03/conditions.json

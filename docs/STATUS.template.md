@@ -14,6 +14,22 @@ Detailed historical narratives remain in [MOONSHOT-05-STATUS.md](MOONSHOT-05-STA
 
 {{OTHER_GATES}}
 
+## Changes since these receipts
+
+This section is written by hand in the template. It lists what landed in `main` on December 22, 2026 (UTC), after the receipts above were recorded. None of the receipts has been re-run on these changes, so none of the numbers above should be read as measuring them.
+
+- **Page loading** ([#1](https://github.com/robzilla1738/aux-engine/pull/1), `1dc3587d`): style and layout results are reused between passes, imported modules are fetched a level at a time, and a load that ran out of script time says so in its report.
+- **Script speed** ([#2](https://github.com/robzilla1738/aux-engine/pull/2), `69d468fe`): minor garbage collections visit only the old objects that writes have recorded instead of scanning the whole old space, and property access does less work.
+- **Stack limits** ([#3](https://github.com/robzilla1738/aux-engine/pull/3), `3bd5f0a4`): runaway script recursion throws a catchable `RangeError` instead of ending the process.
+
+The first two were timed only on local pages made by [`tools/perf/page_load_lab.py`](../tools/perf/page_load_lab.py). Those timings show the direction of the change on generated pages. They are not live-site results, and the live-page, replay and 100-site gates above still stand as recorded.
+
+Still open after these changes:
+
+- Extremely deep markup can exhaust the native stack and end the process. HTML and CSS parsing, SVG, XSLT, layout and paint recurse without the stack check that script execution now has. The same is true of very deep module graphs.
+- Recursion that keeps a lot of data per level can use 1.5 to 3 GB before it reaches the limit.
+- In the local page timings, drawing and PNG encoding now take the largest share of a full-page render.
+
 ## Checkout and verification
 
 Run commands from the repository root. The engine builds independently of the Aux browser. See the [setup instructions](../README.md#run-locally) for tool versions and a render check. The [pinned corpora](../corpus-pins.toml) live in `.corpora/` by default.

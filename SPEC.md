@@ -722,6 +722,7 @@ Reused crates are vendored, pinned, audited via `cargo-vet`/`cargo-deny`, fuzzed
 | `ae-runtime` | WHATWG Event Loop, task queues, microtasks, rendering loop, `WindowProxy`, BFCache | `ae-js-vm`, `ae-ipc` |
 | `ae-dom` | Dual-region SoA DOM, Shadow DOM, Custom Elements, events, forms, editing, IME, SVG/MathML DOM | `ae-gc`, `ae-webidl`, `ae-html`, `ae-runtime` |
 | `ae-style` | Parallel restyle, invalidation sets, `:has`, container queries, animations, Auto Dark Mode | `ae-css`, `ae-dom` |
+| `ae-render-tree` | Cascade over a whole document: one computed style per element, plus pseudo-element styles | `ae-dom`, `ae-css`, `ae-style` |
 | `ae-text` | Font DB, fallback, HarfRust shaping, Skrifa metrics, ICU4X bidi/breaking, optimal line breaker | `harfrust`, `skrifa`, `icu4x` |
 | `ae-layout` | LayoutNG `ConstraintSpace`/`ExclusionSpace`/`BreakToken`/`FragmentTree`, all formatting contexts | `ae-style`, `ae-text` |
 | `ae-paint` | PaintNG display lists, cached items, property trees, hit-testing | `ae-layout` |
@@ -729,6 +730,7 @@ Reused crates are vendored, pinned, audited via `cargo-vet`/`cargo-deny`, fuzzed
 | `ae-raster` | Clean-room hybrid GPU (instanced batches + sparse-strip/compute) + deterministic CPU raster, glyph atlas | `ae-gpu`, `moxcms` |
 | `ae-compositor` | Layer tree, tiling, off-main-thread scroll/animations, OS delegated layers, VRR scheduler | `ae-raster`, `ae-ipc` |
 | `ae-gpu` | GPU process, bare-metal Metal 3/4 & Vulkan 1.3 HAL, WebGPU & WebGL validation, hardware overlays | `ae-shader`, `ae-ipc` |
+| `ae-webgpu` | WebGPU limits, validation, error scopes, and compute WGSL checks | `ae-gpu`, `ae-shader` |
 | `ae-webnn` | W3C WebNN API backed by CoreML/BNNS/MPS, DirectML, Vulkan | `ae-gpu`, `ae-ipc` |
 | `ae-codec` | Per-site decoder process: Vest-verified PNG/JPEG/HDR/WebP/AVIF/JXL/WOFF2/media demux/fallback | `ae-ipc`, `rav1d`, `image-png`, `zune-jpeg` |
 | `ae-media` | Media element pipeline, MSE, WebCodecs, hardware decode/encode, A/V sync, captions, PiP | `ae-codec`, `ae-gpu` |
@@ -741,6 +743,8 @@ Reused crates are vendored, pinned, audited via `cargo-vet`/`cargo-deny`, fuzzed
 | `ae-devtools` | CDP server, WebDriver BiDi & Classic, Perfetto tracing, owned native Aux Engine DevTools UI | `ae-kernel`, `ae-a11y` |
 | `ae-agent` | Semantic tree, outline/diff, quiescence actor, atomic snapshots, CoW fork, provenance, WebMCP, replay | `ae-a11y`, `ae-devtools`, `ae-storage` |
 | `ae-embed` | Stable standalone Rust embedding SDK, C ABI, Swift/Kotlin/Python/TS bindings | `ae-kernel`, `ae-agent`, `ae-extensions` |
+| `ae-embed-ffi` | Exported C ABI symbols for `libaux_engine` | `ae-base`, `ae-embed` |
+| `ae-appkit` | Native macOS window for the headed shell | `ae-embed` |
 | `ae-shell` | Minimal standalone headed reference browser for daily-driver QA and dogfooding | `ae-embed` |
 | `ae-shell-headless` | High-density standalone headless CLI/server for CI, perf labs, and agent fleets | `ae-embed` |
 | `ae-testing` | WPT, Test262, html5lib, Wasm, differential Chromium/Gecko/V8 oracles, fuzz drivers, perf client | all |
@@ -749,7 +753,7 @@ Reused crates are vendored, pinned, audited via `cargo-vet`/`cargo-deny`, fuzzed
 
 ## 27. Parallel AI-Fleet Build Order and Milestone Gates
 
-Designed for **massive parallel execution**: the moment M0 locks core interfaces, codegen, and automated oracles, 7 independent workstreams fan out simultaneously without blocking each other.
+Designed for **massive parallel execution**: once M0 locks core interfaces, codegen, and automated oracles, the milestones that depend only on M0 (M1 and M5) start at once, and later milestones fan out along the graph below. M6 also has an M0 edge, but waits for M2.
 
 ```mermaid
 flowchart TD

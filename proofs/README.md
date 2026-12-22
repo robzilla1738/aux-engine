@@ -18,7 +18,7 @@ See [current status](../docs/STATUS.md) for the N20 acceptance state.
 | URL model under Miri | `crates/ae-url/tests/verus_model_conformance.rs` | `tools/proofs/run-sanitizers.sh miri` and `tools/proofs/run-sanitizers.sh miri-strict` | [Default](../evidence/proofs/miri-url-model.log) and [strict provenance](../evidence/sanitizers/miri-url-strict.log) each passed 3 tests |
 | TSan on base and GC | `ae-base` library and `ae-gc` concurrency tests | `tools/proofs/run-sanitizers.sh tsan` | [Base](../evidence/sanitizers/tsan-ae-base.log) passed 4 tests. [GC latency](../evidence/sanitizers/tsan-gc-concurrency.log) **failed** with a p99 of 17.44 ms against a 0.5 ms budget. No separate TSan result for Loom is recorded. |
 | ASan on URL conformance | `crates/ae-url/tests/verus_model_conformance.rs` | `tools/proofs/run-sanitizers.sh asan` | [5 tests passed](../evidence/sanitizers/asan-url-conformance.log) |
-| Bounded libFuzzer (url 240s + ipc 120s) | `fuzz/fuzz_targets/url_parse.rs` (new), `ipc_schema_decode.rs` | Commands in the linked [URL](../evidence/fuzz/url-parse-240s.log) and [IPC](../evidence/fuzz/ipc-schema-120s.log) logs | `evidence/fuzz/url-parse-240s.log` (377,842 execs, 0 crashes), `evidence/fuzz/ipc-schema-120s.log` (55,333 execs, 0 crashes) |
+| Bounded libFuzzer (url 240s + ipc 120s) | `fuzz/fuzz_targets/url_parse.rs`, `ipc_schema_decode.rs` | Commands in the linked [URL](../evidence/fuzz/url-parse-240s.log) and [IPC](../evidence/fuzz/ipc-schema-120s.log) logs | `evidence/fuzz/url-parse-240s.log` (377,842 execs, 0 crashes), `evidence/fuzz/ipc-schema-120s.log` (55,333 execs, 0 crashes) |
 | Unsafe ledger at floor, 0 violations | `security/unsafe-ledger.toml` + `docs/security/UNSAFE-FLOOR.md` | `cargo xtask ledger` | verify log |
 
 ## Open (explicitly not claimed)
@@ -34,8 +34,10 @@ See [current status](../docs/STATUS.md) for the N20 acceptance state.
 
 ## Rules for this directory
 
-1. Every model file states the exact verification command in its header.
+1. Every model has its exact verification command in the table above.
 2. A model without an executable bridge test (`tests/…conformance`) is
    marked `model-only` in the table above — never presented as extracted.
-3. `tools/proofs/run-verus.sh` is the single entry point for Verus runs so
-   CI and developers use identical flags (`--no-cheating`).
+3. `tools/proofs/run-verus.sh` is the single entry point for Verus runs, so
+   every run uses the same flags (`--no-cheating`). It writes its logs under
+   `target/proof-logs/`; the receipts above are copies saved by hand. CI does
+   not run Verus yet.

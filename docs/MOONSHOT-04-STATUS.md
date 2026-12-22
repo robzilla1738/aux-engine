@@ -1,5 +1,8 @@
 # Moonshot 04 — running status and dashboard
 
+> **Finished record.** This covers work through December 21, 2026. "Current" below
+> means at the time of writing. For current results, read [STATUS.md](STATUS.md).
+
 Baseline `main` SHA: `c9ea729c5095e3a9e58a805a8b34b57212eaaa94`
 (2026-12-20). Governing plan: [MOONSHOT-04-AGENT-HANDOFF.md](MOONSHOT-04-AGENT-HANDOFF.md).
 Baseline evidence: [BASELINE.md](../evidence/moonshot04/BASELINE.md).

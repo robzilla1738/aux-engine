@@ -1,12 +1,14 @@
 # Aux Engine — Public Research Preview Compatibility Matrix
 
+> **Dated record.** This page describes the December 15, 2026 preview and is no longer updated. For current results, read [STATUS.md](STATUS.md) and [MOONSHOT-05-STATUS.md](MOONSHOT-05-STATUS.md). Since this page was written, import maps have landed, the unsafe ledger has moved from 185 to 215 audited lines, and the sandboxed renderer has taken over page state, input and drawing for the preview window. Later 100-site runs measured 80 meaningful and 68 recognizable desktop pages (Moonshot 02), then 72 and 63 (Moonshot 05).
+
 > **Status**: Final Wave 5 Public Research Preview (`main` @ `b87ca40f3` / engine verified on `6bcfca25e`, `2026-12-15`).
 >
 > Policy: Only directly measured results from pinned corpora, `cargo xtask verify`, and `evidence/compat-lab/` reports are recorded here. Reference oracle: Chrome for Testing `160.0.8195.7`.
 
 ## 1. Conformance & Engine Gate Summary
 
-| Suite / Gate | Current Verified Status | Source / Provenance |
+| Suite / Gate | Verified status on 2026-12-15 | Source / Provenance |
 | --- | --- | --- |
 | Workspace verification (`cargo xtask verify`) | **4,260 passed, 0 failed, 8 ignored** (`220` suites); `0` unsafe-ledger violations (`45` Tier 0 crates at `0/0`, `10` Tier 1/2 at `185` total); `0` oxlint errors/warnings (`37` repo files) | `main` @ `6bcfca25e`, [RESEARCH-PREVIEW-STATUS.md](RESEARCH-PREVIEW-STATUS.md) |
 | WPT CSS Reftests (`wpt_reftest_runner`) | **673 / 678 passed** (`672` pixel-identical, `4` failed, `1` skipped): `css-color` 318/321, `css-display` 224/226, `css-nesting` 17/17, `css-shadow` 114/114 | [evidence/reftests/](../evidence/reftests/), `reftest_ratchet.py` (`ebfa52c4e`) |

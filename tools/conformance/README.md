@@ -183,13 +183,20 @@ python3 -B tools/conformance/run_100_site_lab.py \
   --out-receipt evidence/moonshot05/conformance/100-site-lab-receipt.json
 ```
 
-Measured status on this host (`100-site-lab-preflight.json`): **blocked**
+The last run is recorded in
+[`100-site-lab-final-receipt.json`](../../evidence/moonshot05/conformance/100-site-lab-final-receipt.json)
+and [`100-site-lab-final.json`](../../evidence/moonshot05/conformance/100-site-lab-final.json)
+(engine `e25d6b224`, December 21, 2026): 72/100 meaningful and 63/100
+recognizably-correct desktop pages, 15/20 priority recognizable, 10 timeouts
+and no crashes.
+
+An earlier attempt on a macOS host (`100-site-lab-preflight.json`) was **blocked**
 (exit 2). Blockers: `chrome-launch-failed` (Chrome for Testing 160.0.8195.7
 verifies by version but aborts with exit `-6`/`SIGABRT` before producing a
-screenshot) and `network-unreachable` (corpus hosts do not resolve). Baseline
-last measured remains `evidence/compat-lab/moonshot02-rc2-100-2026-12-17.json`
+screenshot) and `network-unreachable` (corpus hosts do not resolve). The
+comparison baseline is `evidence/compat-lab/moonshot02-rc2-100-2026-12-17.json`
 at engine `63f3e5bc8`, 68/100 recognizably-correct desktop, 13/20 priority
-recognizable; no refresh was possible here.
+recognizable.
 
 ## Failure-ranking input for the scoreboard lane
 
@@ -213,7 +220,9 @@ site blockers: `svg-unsupported-elements` (13 sites, 5 priority),
 `js-runtime-errors-degraded` (9 sites), `layout-visual-divergence` (6 sites).
 Top test blockers include WPT DOM ranges (5,882 blocked subtests in the full
 receipt), HTML reflection suites and Test262 Tier-2 full-corpus failures
-(9,737 blocked cases).
+(9,737 blocked cases). The site rows still come from the December 17 lab
+report, because `failure_ranking.py` prefers that file (`DEFAULT_COMPAT_LAB`)
+over the final Moonshot 05 one.
 
 ## Tests
 

@@ -9,36 +9,37 @@
 
 Method: `cargo xtask ledger` counts non-comment lines containing the
 standalone `unsafe` keyword under each Tier 1/2 crate's `src/` (production
-and unit-test code alike). Counts below were re-verified with
-`grep -rn` + `cargo xtask ledger` on this branch.
+and unit-test code alike). Counts below match
+`cargo xtask ledger` on December 22, 2026.
 
 ## Floor table
 
 | Crate | Tier | Count | Irreducibility argument |
 | --- | --- | --- | --- |
-| `ae-gc` | 2 | 18 | 1 `unsafe extern "C"` (POSIX `mmap`/`munmap`/`mprotect`/`madvise` — the cage *is* an OS reservation); 2 `unsafe impl Send/Sync` for `CageMapping` (process-wide reservation handle, required to share across the marker thread); 9 operation sites, each the single strict-provenance pointer formation behind verified bounds/commit/type checks (`ptr_at`, `cell_ref/as_ref`, `init_cell` write, `cell_mut`, `drop_in_place`, `relocate_bytes` copy, `munmap`, `protect_raw`, `advise_free_raw`); 1 `unsafe trait Trace` declaration + 3 structural `Trace` impls (`GcField`, macro-generated leaves, `DomNodeCell`), the user-mandated proof boundary; 1 `WeakRef` non-owning impl. Merging any two would either widen an unsafe block's scope (worse auditability) or remove an OS/safety boundary (unsound). |
-| `ae-codegen` | 2 | 9 | 1 `unsafe extern "C"` (pthread/JIT syscalls) + 8 W^X publication sites (`sysconf`, `MAP_JIT` alloc, write/exec transitions, icache invalidate, leaf call, `munmap`) in `wx.rs`. Apple Silicon strict W^X has no safe API; each site is one syscall. |
-| `ae-text` | 1 | 26 | 2 `extern "C"` blocks + 24 single FFI call sites in `coretext.rs` (macOS-only Core Text/Core Foundation font enumeration). Each unsafe is one C call by module policy. Reduction path (not taken): none without dropping macOS system-font discovery. |
-| `ae-gpu` | 1 | 85 | 85 single-call Objective-C/Metal message sends, shared-memory copies, `dlopen`/`dlsym`, and Vulkan 1.3 calls in the bare-metal HAL. Each is one FFI call behind a validated safe wrapper. |
-| `ae-sandbox` | 1 | 10 | 2 `extern "C"` decls + 8 single-syscall sites (`sandbox_init`, `prctl`, `fcntl`/`dup2` fd adoption, `CStr::from_ptr` on the sandbox error buffer). Seatbelt/prctl have no safe API. |
-| `ae-embed-ffi` | 1 | 5 | 2 `#[unsafe(no_mangle)]` exports + 3 validated slice/len adoptions for the C ABI (`from_raw_parts`, result write, len write). Minimum for a C ABI surface. |
-| `ae-ipc` | 1 | 1 | Single `OwnedFd::from_raw_fd` adopting the validated inherited IPC fd. |
+| `ae-gc` | 2 | 18 | 1 `unsafe extern "C"` block (POSIX `mmap`/`munmap`/`mprotect`/`madvise`: the cage *is* an OS reservation); 2 `unsafe impl Send/Sync` for `CageMapping` (process-wide reservation handle shared with the marker thread); 10 operation sites, each behind verified bounds, commit and type checks (reserve, address offset, shared and exclusive cell references, cell write, `drop_in_place`, relocation copy, `munmap`, protect, advise-free); 1 `unsafe trait Trace` declaration and 4 structural impls (3 in `rooting.rs`, 1 for the non-owning weak reference), the user-mandated proof boundary. Merging any two would either widen an unsafe block's scope (worse auditability) or remove an OS or safety boundary (unsound). |
+| `ae-codegen` | 2 | 9 | All in `wx.rs`: 1 `unsafe extern "C"` block and 8 W^X publication sites (page-size query, mapping, code copy, instruction-cache clear, the macOS `pthread_jit_write_protect_np` toggle, the Linux `mprotect` to read-execute, the leaf function pointer, `munmap`). Executable memory has no safe API on either system. |
+| `ae-text` | 1 | 26 | `coretext.rs`, macOS-only Core Text and Core Foundation font enumeration: 2 `extern "C"` blocks, 16 C calls and 8 reads of framework constants. Reduction path (not taken): none without dropping macOS system-font discovery. |
+| `ae-gpu` | 1 | 85 | The bare-metal HAL. Metal: 32 (Objective-C message-send wrappers, C calls, shared-memory copies). Vulkan: 53 (`dlopen`/`dlsym`/`dlclose`, Vulkan 1.3 calls, mapped-memory slices). Each sits behind a validated safe wrapper. |
+| `ae-appkit` | 1 | 37 | `ffi.rs`, the native macOS window: 7 extern blocks, 20 Objective-C message-send wrappers, 2 runtime lookups, 3 framework constants, 4 Core Foundation and Core Graphics calls, and 1 `task_info` call. |
+| `ae-ipc` | 1 | 21 | 2 `OwnedFd::from_raw_fd` adoptions of validated descriptors, and 19 in `shm.rs` for the shared-memory frame ring: POSIX shm create/open/map/close/unlink, descriptor passing with `sendmsg`/`recvmsg`, header reads and writes, and slot slices. |
+| `ae-sandbox` | 1 | 10 | 3 extern blocks and 7 sites (`pre_exec`, `fcntl`, `dup2`, `sandbox_init`, `CStr::from_ptr` on the sandbox error buffer, its release, and `prctl`). Seatbelt and prctl have no safe API. |
+| `ae-embed-ffi` | 1 | 7 | 4 `#[unsafe(no_mangle)]` exports (version, contract version, eval, host round trip), 1 validated read of the expression bytes, 1 caller-length write and 1 result write. Minimum for this C ABI surface. |
 | `ae-js-vm` | 2 | 1 | Single `unsafe impl Trace for JsCell`. |
 | `ae-wasm` | 2 | 1 | Single `unsafe impl Trace for WasmStruct`. |
 
-Total: 156 `unsafe` lines across 9 crates; Tier 0 (`#![forbid(unsafe_code)]`)
+Total: 215 `unsafe` lines across 10 crates; Tier 0 (`#![forbid(unsafe_code)]`)
 applies to the other 44 `ae-*` crates and to `xtask`.
 
-## Why no reduction on this branch
+## Why the count is not lower
 
 Consolidating adjacent single-call sites into shared `unsafe` blocks would
 *reduce the count while widening each block's scope* — a metric improvement
 that harms auditability. The N20 position is that the count metric is
-secondary to the invariant "one unsafe block = one audited operation with
-one `// SAFETY:` proof", which this tree satisfies (verified: every `unsafe`
-line has a `// SAFETY:` comment within the preceding 12 lines, per the
-`has_nearby_safety_comment` gate in `xtask/src/ledger.rs`, and `cargo xtask
-ledger` passes with 0 violations).
+secondary to scope: each `unsafe` block holds one audited operation, or one
+tightly coupled group of them, with one `// SAFETY:` proof. The
+`has_nearby_safety_comment` gate in `xtask/src/ledger.rs` requires that
+comment on the same line or in the 11 lines before it, and `cargo xtask
+ledger` passes with 0 violations.
 
 Genuine future reductions (tracked, not claimed): remove `ae-text` FFI on
 non-Apple targets via target-gated modules (scanner counts all targets, so

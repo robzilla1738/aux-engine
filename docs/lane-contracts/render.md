@@ -2,18 +2,20 @@
 
 | Field | Value |
 | --- | --- |
-| Status | **FROZEN** |
-| Frozen at | `ea451bdce` (2026-12-09), tree clean |
+| Status | **FROZEN** signatures, extended additively. Behavior sections brought up to date 2026-12-22 |
+| Frozen at | `ea451bdce` (2026-12-09), a commit from before this repository's current history |
 | Author | lane E1 (float), wave 3 |
 | Normative for | A6, A7, A8, A10, A11, and every later lane that consumes computed style or produces display items |
 | Code in scope | `crates/ae-render-tree`, `crates/ae-paint` |
 | Change mode | Additive only, through the protocol in §9. No frozen signature may change. |
 
 This document is the adjudication record for the two landed render APIs. Where a lane brief
-and this document disagree, this document wins until the integrator amends it here. Nothing in
-this document is implemented by E1: it freezes and describes behavior that already exists at
-`ea451bdce`, plus named extension points that later lanes must use instead of inventing new
-ones.
+and this document disagree, this document wins until the integrator amends it here. E1 implemented
+nothing in this document: it froze the behavior that existed then and named the extension points
+that later lanes had to use.
+
+The lanes named here (A4 to A12) have since landed. §§1–10, §12 and §14 describe the code on `main`.
+§11 and §13 are the original adjudication and verification records and stay as written.
 
 ---
 
@@ -27,18 +29,19 @@ crate may learn about the other:
 ```
 ae-dom ──────► ae-render-tree ─────────────┐
 ae-css ──────►   (style resolution)        │
-                                           ├──► pipeline crate (A4/A10; ae-runtime or new)
-ae-layout ───► ae-paint ───────────────────┘        owns projection + snapshot
+                                           ├──► ae-shell-headless, ae-shell
+ae-layout ───► ae-paint ───────────────────┘        own projection + snapshot
                  (fragment → display list)
 ```
 
 Rules:
 
-1. `ae-paint` must not depend on `ae-dom` or `ae-render-tree`. Its current dependency set
-   (`ae-base`, `ae-layout`, `ae-raster`, `ae-style`) is frozen.
+1. `ae-paint` must not depend on `ae-dom` or `ae-render-tree`. Its dependency set is
+   `ae-base`, `ae-css`, `ae-layout`, `ae-raster` and `ae-style`.
 2. `ae-render-tree` must not depend on `ae-layout` or `ae-paint`.
-3. Only the pipeline crate may hold both maps at once. If a new crate is needed, it carries
-   `[workspace]` in its own manifest and its workspace diff is listed in the lane report.
+3. Only a pipeline crate may hold both maps at once. Today that is `ae-shell-headless`
+   (`render.rs`, `paint_styles` and `key_fragment`) and `ae-shell` (`viewport_renderer.rs`). The
+   `ae-a11y` render-path tests make the same projection.
 4. Both crates export a type named `StyleMap` with different shapes. Inside any module that
    imports both, alias at least one:
    `use ae_paint::StyleMap as PaintStyleMap;`.
@@ -50,15 +53,16 @@ Rules:
 ### 2.1 Types
 
 ```rust
-/// One entry per element of one document. Debug + Default.
+/// One entry per element of one document. Debug + Clone + Default.
 pub struct StyleMap { /* private */ }
 
 /// A namespace, not a stateful builder. Debug + Clone + Copy + Default.
 pub struct RenderTree;
 ```
 
-`StyleMap` has no public constructor. It can only be produced by `RenderTree::build*`. Its
-internal map is reachable only by shared reference through `map()`.
+`RenderTree::build*` is the only producer of a resolved `StyleMap`; `default()` gives an empty one.
+`set_style` replaces one element's entry. Its internal map is reachable only by shared reference
+through `map()`.
 
 ### 2.2 Functions
 
@@ -81,6 +85,15 @@ impl StyleMap {
 }
 ```
 
+Additive since the freeze:
+
+- `RenderTree::build_scoped`, `build_scoped_with_options` and `build_scoped_reusing` resolve
+  shadow trees with their own sheets and return `Result<StyleMap, DomError>`. `ScopedBuildOptions`
+  carries the per-build choices, and `CascadeCache` carries style sharing from one build to the next.
+- `StyleMap` has accessors for pseudo-elements (`before`, `after`, `first_line`, `first_letter`,
+  `other_pseudo`, `pseudo_style`), for script (`cssom_style`), and for running animations and
+  transitions (`has_active_animations`, `transitions_active`).
+
 Semantics, all frozen:
 
 - One entry per **element**. Text, comment, doctype, document-fragment, and shadow-root nodes
@@ -93,7 +106,8 @@ Semantics, all frozen:
 - `traversal_errors()` counts tree-link read failures during the walk. A valid immutable
   document yields 0. A non-zero value means the walk may have truncated and the map may be
   incomplete.
-- `shadow_roots_skipped()` counts open shadow roots that were encountered and not resolved.
+- `shadow_roots_skipped()` counts shadow roots that were encountered and not resolved. The
+  document-only builders skip them; the `build_scoped*` builders resolve them.
 - Duplicate keys are impossible (`HashMap`), and `len() == map().len()`.
 
 Sheet handling: sheets are author-origin, in document order; later sheet wins at equal
@@ -112,28 +126,31 @@ projection. Any replacement or second implementation must reproduce these decisi
 | `id`, `class_attr`, `attribute` | Qualified-name lookup first (`Document::attribute`), then the first attribute whose **local name** matches. This makes `[href]` see `xlink:href`; the matcher's namespace gate rejects it unless the selector asked for that namespace. |
 | `attribute_namespace` | First attribute whose qualified **or** local name matches, then its namespace URI or empty. |
 | `has_class` | ASCII-whitespace token split; exact token equality. |
-| `parent_element`, `prev_sibling_element`, `next_sibling_element`, `first_child_element` | Skip every non-element node. Never return a text/comment/doctype slot. |
+| `parent_element`, `prev_sibling_element`, `next_sibling_element`, `first_child_element` | Skip every non-element node. Never return a text/comment/doctype slot. For an element at the top of a shadow tree, `parent_element` returns the host. |
 | `is_empty_element` | True only when the node has **no child of any type**. Text and comments defeat `:empty`. |
 | `is_root` | Parent exists and its `node_type` is `DOCUMENT_NODE` (9). |
-| `state` | Only `:any-link` is derived: local name is `a`, `area`, or `link` **and** an `href` is present. Every other `ElementState` flag stays false. |
+| `state` | Derived from the document: link, visited (only for a link whose `href` is empty), focus, focus-visible, hover, checked, disabled, enabled, open, and placeholder-shown. Every other `ElementState` flag stays false. |
 | `lang` | `lang` attribute, else `xml:lang`; no inheritance here (the matcher walks ancestors). |
 | `directionality` | Walk self then ancestors: `dir=rtl`/`ltr` (ASCII case-insensitive) wins; anything else, including `auto`, continues to the parent; default `"ltr"`. |
 | `style_attribute` | Raw `style` attribute text; the resolver applies it as an element-attached declaration. |
 
 Traversal (`walk.rs`) is iterative (no recursion), visits elements in tree order, and never
-descends into a shadow root or `<template>` content.
+descends into `<template>` content. The document-only builders do not descend into a shadow root
+either; the `build_scoped*` builders do.
 
 ### 2.4 What the map deliberately does not resolve
 
 These are stated gaps, not approximations. No lane may synthesize the missing data:
 
-- Shadow trees and `:host` (counted by `shadow_roots_skipped`).
+- Shadow trees and `:host` in the document-only builders (counted by `shadow_roots_skipped`).
+  `build_scoped*` resolves both.
 - `<template>` content (separate fragment; UA sheet hides `template`).
-- `@container` queries (always false until layout records query containers).
-- Form-control, `:visited`, and history-dependent states (all false).
+- `@container` size queries when the caller passes no container boxes. `ScopedBuildOptions` takes
+  the boxes that layout measured.
+- History-dependent `:visited`. No history is consulted; only a link with an empty `href` matches.
 - `dir=auto` first-strong-character resolution (inherits instead).
-- Pseudo-elements (`::before`, `::after`, `::marker`, `::selection`, …). The map has **no
-  pseudo key**. Any lane that needs pseudo styles must first extend this API additively.
+
+Pseudo-element styles are resolved and read through the accessors in §2.2.
 
 ---
 
@@ -154,6 +171,20 @@ pub struct BuildDiagnostics {
     pub unresolved_backgrounds: usize,
     pub invalid_rects: usize,
     pub empty_backgrounds: usize,
+    pub border_items: usize,
+    pub outline_items: usize,
+    pub unresolved_borders: usize,
+    pub unsupported_border_styles: usize,
+    pub unresolved_border_radii: usize,
+    pub unsupported_radius_borders: usize,
+    pub collapsed_table_borders: usize,
+    pub unresolved_outlines: usize,
+    pub image_items: usize,
+    pub svg_surface_pixels: usize,
+    pub unsupported_svg_surfaces: usize,
+    pub unresolved_images: usize,
+    pub column_rule_items: usize,
+    pub unresolved_column_rules: usize,
 }
 
 pub struct DisplayListBuilder<'a> { /* private */ }
@@ -173,12 +204,14 @@ pub enum DisplayItemKind {
     SolidRect { rect: Rect, color: LinearColor },
     LinearGradientRect { rect: Rect, gradient: LinearGradient },
     FillPath { path: Path, fill_rule: FillRule, color: LinearColor },
+    // Added since the freeze; see `display.rs` for the fields.
+    FillGradient { .. }, BackdropFilter { .. }, GlyphRun { .. }, Image { .. },
+    RepeatedImage { .. }, ClippedTextBackground { .. }, AlphaMaskedGroup { .. },
 }
 ```
 
-All three `DisplayItemKind` variants exist today; only `SolidRect` is produced by the current
-builder phase. `LinearGradientRect` and `FillPath` are already lowered and hit-tested, so
-producing them is an additive change.
+The seven later variants have the same obligations as the first three: bounds, lowering, and hit
+testing each handle every variant.
 
 ### 3.2 Functions
 
@@ -189,6 +222,7 @@ impl<'a> DisplayListBuilder<'a> {
     #[must_use] pub fn new(fragments: &'a FragmentTree, styles: &'a StyleMap) -> Self;
     #[must_use] pub fn build(&mut self) -> DisplayList;
     #[must_use] pub fn diagnostics(&self) -> &BuildDiagnostics;
+    #[must_use] pub fn properties(&self) -> &PaintPropertyTrees; // added since the freeze
 }
 
 #[must_use] pub fn build_display_list(fragments: &FragmentTree, styles: &StyleMap) -> DisplayList;
@@ -203,14 +237,24 @@ pub fn hit_test(
 ) -> Result<Option<HitTestResult>, PaintError>;
 ```
 
+Additive since the freeze, all on `DisplayListBuilder` unless noted:
+
+- Inputs: `with_images`, `set_canvas_background`, `set_selected_fragments`, `set_tree_order`,
+  `set_force_property_nodes`, `set_element_scroll_offsets`.
+- Outputs of the last build: `properties`, `property_diagnostics`, `text_diagnostics`,
+  `hit_test_scene`, `hit_regions`, `scroll_containers`, `animated_handles`.
+- Free functions `lower_display_list_with_text` and `lower_display_list_with_text_scaled`. A list
+  that holds glyph runs needs one of these; `lower_display_list` has no fonts.
+
 Frozen behavior:
 
 - `build_display_list` is infallible. It constructs a builder, builds once, and discards the
-  diagnostics. Callers that need counters must use `DisplayListBuilder` directly.
+  diagnostics and the property trees. Callers that need either, or that lower or hit-test the
+  result, must use `DisplayListBuilder` directly.
 - `DisplayListBuilder::build` restarts at the root, resets every counter, and returns a fresh
   owned list. Calling it twice yields equal lists and equal counters.
-- `DisplayItemKind::local_bounds()` returns the conservative local rectangle. Every new variant
-  must implement it.
+- `DisplayItemKind::local_bounds()` returns the conservative local rectangle, or `None` when
+  the item has no bounds. Every new variant must implement it.
 - `lower_display_list` and `hit_test` are the fallible layers. They must handle every
   `DisplayItemKind` variant with an explicit arm, never `_ =>`.
 - `PaintError::Unsupported` is the only legal answer for a valid feature that cannot be
@@ -230,14 +274,16 @@ Property trees:
 
 `walk` consumes one pre-order index per fragment, root first, then `children` in vector order,
 depth-first. Every fragment consumes an index: `Block`, `Float`, `InlineBlock`, `Flex`, `Grid`,
-`Table`, `TableRow`, `TableCell`, `Math`, `AnonymousBlock`, `Line`, `Text`, `MathRule`.
+`Table`, `TableRow`, `TableCell`, `Math`, `AnonymousBlock`, `Line`, `Text`, `MathRule`,
+`ColumnRule`, `Effect`.
 
-Current emission: on visiting a **box** fragment with a style entry and a resolved non-
-transparent `background-color` that is `background-clip: border-box`, emit one `SolidRect` for
-the fragment's border box. The root's background is recorded as its border box only; CSS 2.2
-§14.2 canvas propagation is not implemented. `visibility: hidden|collapse` suppresses the
-fragment's own emission; descendants are evaluated independently. Line, text, anonymous, and
-`MathRule` fragments never emit.
+Current emission: a styled **box** fragment emits its shadows, backdrop filter, background color
+and images, borders, and outline. A `Text` fragment emits its glyph run and decorations, and a
+`ColumnRule` fragment emits its rule. An `Effect` fragment has no box; it installs an ancestor's
+opacity or filter group. Callers that render a document pass `set_canvas_background` so the root or
+body background covers the canvas; without it, only box backgrounds are painted.
+`visibility: hidden|collapse` suppresses the fragment's own emission; descendants are evaluated
+independently.
 
 The extension contract fixes the **phase order** that later lanes must preserve:
 
@@ -250,19 +296,19 @@ The extension contract fixes the **phase order** that later lanes must preserve:
 
 Consequences that are normative:
 
-- A6 must not emit outlines on enter. An outline paints above the element's descendants and is
-  not clipped by the element's own overflow (CSS 2.2 Appendix E). A pre-order-only walk cannot
-  express that, so the emission step must grow an exit hook.
+- An outline paints above the element's descendants and is not clipped by the element's own
+  overflow (CSS 2.2 Appendix E). The walk records it with its box, and the stacking-context pass
+  below puts it in order.
 - A7 emits glyph runs and decoration lines when the `Text` fragment is visited, which is
   already after the owning block's background/border and before its outline.
 - A8 must attach property-tree ids to the item as it is created, not after the list is built.
-- No lane may sort `DisplayList.items` after the fact. Stacking contexts and positioned
-  descendants are a traversal change, not a sort: `DisplayItem.node`, property-tree ids, and
-  `HitTestResult.item_index` are all positional.
-- The walk must not recurse over `Fragment.children` before it processes untrusted documents.
-  `ae-render-tree`'s walk is iterative for exactly that reason; the paint walk is still
-  recursive and must be converted to an explicit stack (D9) no later than the lane that adds the
-  exit hook.
+- `flatten_stacking_contexts` in `builder.rs` puts items in CSS 2.2 Appendix E order at the end of
+  `build()`. That is the only permitted reordering. No later lane may sort `DisplayList.items`:
+  property-tree groups and `HitTestResult.item_index` are positional.
+- The paint walk still recurses over `Fragment.children`. `ae-render-tree`'s walk is iterative so
+  that deep markup cannot overflow the stack. The paint walk still needs the same change (D9), and
+  very deep markup can still crash the engine. See
+  [Changes since these receipts](../STATUS.md#changes-since-these-receipts).
 
 ### 3.4 Cache surface (DOM/handle domain, not fragment domain)
 
@@ -379,8 +425,8 @@ snapshot:
 | --- | --- | --- | --- |
 | `i` | `Option<NodeSlot>` (element domain) | `fragment_slot(i)` | `Arc::clone(styles.style(node)?)` |
 
-Producing that table requires the fragment to know its governing element. The landed fragment
-tree does not carry this (GAP-1, X1). Until D1 lands, only test-grade projections are legal.
+`Fragment.node` carries the governing element (D1). It is `None` for line boxes, anonymous blocks
+and `MathML` rules.
 
 ---
 
@@ -402,12 +448,19 @@ For one snapshot `(document, styles, fragment_tree)`:
    `i`, then children in vector order. `i` starts at 0 for `tree.root`.
 2. For each fragment with a governing element `node`, look up `styles.style(node)` and, when it
    is `Some`, insert `fragment_slot(i) -> Arc::clone(style)`. No style is invented for a miss.
-3. Fragments with no governing element get no entry.
+3. Fragments with no governing element get no entry. The one exception is a `Text` fragment, which
+   takes the style of the nearest element above it.
 4. Mirror the builder on index overflow: the projection stops inserting at `u32::MAX`; it never
    wraps.
 
-The projection is O(fragments) pointer copies. It must not clone `ComputedStyle` values, and
-must not inspect or rewrite them.
+The projection is O(fragments) pointer copies, with three exceptions that `key_fragment` applies:
+
+- A fragment made by a pseudo-element takes `StyleMap::pseudo_style`, not the element's own style.
+- Text on a block's first line can take that block's `::first-line` color.
+- The element whose `overflow` moved to the viewport gets a copy with `overflow-x` and `overflow-y`
+  removed.
+
+Nothing else may clone, inspect or rewrite a `ComputedStyle` here.
 
 ### 5.3 Forbidden projections
 
@@ -441,9 +494,15 @@ must not inspect or rewrite them.
 | `styled_fragments` | Visited fragments whose `fragment_slot` had an entry. |
 | `unstyled_fragments` | `fragments - styled_fragments`. |
 | `background_items` | `SolidRect` background items emitted. |
-| `unresolved_backgrounds` | Box fragments skipped because `background-clip` was not `border-box`, or `background-color` was not a resolved color/keyword. Both causes share this counter today (see X6). |
+| `unresolved_backgrounds` | Box fragments whose `background-color` was not a resolved color value. |
 | `invalid_rects` | Box fragments whose `PhysicalRect` could not be represented as a finite, non-negative `Rect`. |
 | `empty_backgrounds` | Box fragments with a valid but zero-area paint rect. |
+| `border_items`, `outline_items`, `image_items`, `column_rule_items` | Paint items emitted, by kind. |
+| `unresolved_borders`, `unresolved_border_radii`, `unresolved_outlines`, `unresolved_images`, `unresolved_column_rules` | Values that were present but not usable, by kind. |
+| `unsupported_border_styles` | Border sides and outlines this phase cannot paint exactly: `groove`, `ridge`, `inset`, `outset`, `auto`, and a non-solid style on a box whose sides differ. |
+| `unsupported_radius_borders` | Rounded boxes whose four sides do not share one decoration. |
+| `collapsed_table_borders` | Collapsed table edges that the fragment tree does not expose. |
+| `svg_surface_pixels`, `unsupported_svg_surfaces` | Pixels allocated for SVG surfaces, and SVG effects over the raster budget. |
 
 ### 6.2 Invariants
 
@@ -458,8 +517,9 @@ must not inspect or rewrite them.
 In a real document most fragments are layout-generated (`Line`, `Text`, `AnonymousBlock`,
 `MathRule`) and legitimately have no style entry. A large `unstyled_fragments` is expected and
 is **not** a coverage or gap metric. A gap is specifically: a fragment that has a governing
-element but no style entry. Landed code cannot distinguish these. D4 adds
-`governing_elements` and `unstyled_governing_elements` to make the distinction observable.
+element but no style entry. `BuildDiagnostics` does not separate the two. The headless renderer
+counts them during projection instead (`StyleKeying` in `render.rs`: `missing_element_styles` and
+`text_without_style`).
 
 ### 6.4 Extension rules for counters
 
@@ -468,8 +528,7 @@ element but no style entry. Landed code cannot distinguish these. D4 adds
 - Keep `BuildDiagnostics: Copy`. No `Vec`, `String`, or typed error list inside it. Typed
   reasons belong in the fallible lowering layer (`PaintError`), not in per-frame counters.
 - Adding a field is allowed and expected. `BuildDiagnostics` is exhaustive, so adding a field
-  breaks struct literals. The only literal in the workspace is in
-  `crates/ae-paint/tests/builder.rs`; update it in the same commit with
+  breaks struct literals that name every field; write them with
   `..BuildDiagnostics::default()`. Do not mark the struct `#[non_exhaustive]`: integration
   tests are external crates and would lose the literal.
 - A new item kind must update `DisplayItemKind::local_bounds`, `lower_display_list`, and
@@ -492,17 +551,17 @@ element but no style entry. Landed code cannot distinguish these. D4 adds
 - Lowering and hit testing reject before emitting anything wrong. A multi-item opacity group,
   and an `invert()` that covers several paint items, are isolated to an offscreen layer and
   composited with source-over. A single paint item's `invert()` is a color transfer applied
-  before opacity. A single-item opacity group with no filter stays an alpha scale. `blur()` and
-  any other filter return `Unsupported` before commands are kept. `invert()` on a replaced image
-  returns `Unsupported` rather than painting the image unfiltered. A mid-loop `Unsupported`
-  returns `Err` and the partial command vector is dropped.
+  before opacity. A single-item opacity group with no filter stays an alpha scale. `blur()` and the
+  other modelled filters lower to layer filters. `Unsupported` remains for text whose exact face or
+  decoration metrics are not available. A mid-loop `Unsupported` returns `Err` and the partial
+  command vector is dropped.
 
 ---
 
 ## 7. Ownership and lifetime rules
 
-1. `RenderTree::build*` is a pure function of `(&Document, &[Arc<Stylesheet>], MediaEnvironment)`.
-   It retains no state and no borrow of the document.
+1. `RenderTree::build*` is a pure function of its inputs and keeps no borrow of the document.
+   `build_scoped_reusing` also updates the caller's `CascadeCache`. Reuse never changes a result.
 2. The returned `StyleMap` owns `Arc<ComputedStyle>` values and is independent of later DOM
    mutation, but it is a **snapshot**: it does not track changes. Resolve again after mutation.
 3. `ae_paint::StyleMap` is a plain owned `HashMap`. It is disposable and must not be shared
@@ -513,8 +572,8 @@ element but no style entry. Landed code cannot distinguish these. D4 adds
    cache within a frame, and send to a renderer thread if the contained raster types are.
 6. Property-tree ids are meaningful only with the exact `PaintPropertyTrees` they were created
    from. Never carry an id across frames, documents, or a tree rebuild.
-7. No global/interning state may be introduced in either crate. Style sharing is per-resolver,
-   per-build.
+7. No global/interning state may be introduced in either crate. Style sharing is per-resolver, and
+   crosses builds only through a `CascadeCache` that the caller owns.
 8. Both APIs are immutable-reader APIs over the document. Nothing in the render path mutates
    the DOM; mutation between resolve and paint is a caller bug that produces a mixed snapshot.
 
@@ -523,7 +582,7 @@ element but no style entry. Landed code cannot distinguish these. D4 adds
 ## 8. Extension points
 
 Only these seams may be used. A lane that needs a different seam must amend this document
-first.
+first. All of them have landed except EP-8.
 
 | ID | Seam | Kind | Owner |
 | --- | --- | --- | --- |
@@ -531,14 +590,17 @@ first.
 | EP-2 | `DisplayItemKind` new variants + `local_bounds`/`lower`/`hit_test` arms | additive enum | A6, A7 |
 | EP-3 | `BuildDiagnostics` new counters | additive struct field | A6, A7, A8 |
 | EP-4 | `DisplayItem` property-tree ids (`transform`, `clip`, `effect`, `scroll`) | existing fields | A8 |
-| EP-4b | Additive entry point that returns `(DisplayList, PaintPropertyTrees)` | new function, not a signature change | A8 |
-| EP-5 | Projection + snapshot assembly (`ae-runtime`/new pipeline crate) | new module/crate | A4, A10 |
+| EP-4b | Property trees for the built list | landed as `DisplayListBuilder::properties()` | A8 |
+| EP-5 | Projection + snapshot assembly | landed in `ae-shell-headless` and `ae-shell` | A4, A10 |
 | EP-6 | Lowering: `DisplayItemKind` → `DisplayCommand` | existing function, new arms | A10, A11 |
 | EP-7 | Hit testing: `DisplayItemKind` → hit result | existing function, new arms | A11 |
 | EP-8 | Incremental cache in the fragment identity domain | new type; `DisplayListCache` stays DOM-domain | A10, A11 |
-| EP-9 | Layout → paint identity table (`Fragment.node` + `layout_with_identity`) | proposed additive API (D1, D2) | A10, approved by integrator |
+| EP-9 | Layout → paint identity | landed as `ElementNode.node` → `Fragment.node` (D1) | A10 |
 
 ### 8.1 Lane obligations
+
+These lanes have landed. Their obligations stay as the rules for later changes to the same code, and
+each place where the landed code differs is noted.
 
 Briefs as dispatched in the wave-3 ledger; obligations are stated in terms of the API, so a
 renumbered lane inherits them by capability.
@@ -549,12 +611,9 @@ wiring)
 - Must: EP-1 (enter for background/border, exit for outline), EP-2 (border/outline items),
   EP-3 (per-cause counters), §3.3 phase order, and D9 (iterative walk) because the exit hook is
   the first phase that cannot be expressed by plain recursion.
-- Must: read used border widths from layout, not from computed style, once D3 lands. Until
-  then, computed widths are allowed only with a `border_geometry_mismatch` counter when they
-  disagree with the fragment rect.
-- Must: count `border-style` values not implemented in this phase (`double`, `groove`, `ridge`,
-  `inset`, `outset`, `hidden` semantics), non-uniform `border-radius` corners, `border-image`,
-  and collapsed-table edge conflicts. No approximation.
+- Must: read used border widths from layout (`Fragment.border`), not from computed style.
+- Must: count what this phase cannot paint exactly: `groove`, `ridge`, `inset` and `outset` borders,
+  rounded boxes whose sides differ, and collapsed table edges. No approximation.
 - Must not: touch property-tree ids, reorder items, change `build_display_list`, emit a
   full-rect fill for a rounded background, or paint table borders twice for shared edges.
 
@@ -565,8 +624,8 @@ wiring)
 - Must: use `PositionedGlyph` positions and advances verbatim. No re-shaping, no kerning fixup,
   no baseline recomputation, no glyph substitution.
 - Must: resolve face/color/decorations from the governing element's computed style (D1/D2
-  attach that identity to the fragment). `PositionedGlyph` carries glyph id, cluster, x, y,
-  advance, and `missing` only; it does not carry a face or size (X7).
+  attach that identity to the fragment). `PositionedGlyph` carries `face_index`, the face that
+  layout used, but no size (X7).
 - Must not: emit selection geometry, caret geometry, or hit-test text. Those are later lanes.
 - Must not: claim a fallback face was used when it was not. If the face cannot be identified
   exactly, count it and emit the run with the primary computed face only if that is provably the
@@ -584,16 +643,14 @@ wiring)
 - Must: respect the `ClipTree` asymmetry: no reserved root, the first inserted clip is id 0
   (which equals `ClipNodeId::ROOT`); use `clip: None` for no clip and never a defaulted
   `ROOT`.
-- Must not: implement stacking contexts, z-index ordering, blending, or filters. Filters stay
-  modelled-but-rejected (`PaintError::Unsupported` at lowering).
+- Must not: implement blending. The original brief also kept stacking contexts, `z-index` and
+  filters out of this lane; those have since landed in `builder.rs` and `lower.rs`.
 
 **A10 — pipeline assembly** (brief pending; role fixed by the ledger's `A10 needs A1-A7`)
 
 - Must: EP-5 and EP-9. Own the single snapshot: resolve style, build the layout arena, lay out,
   project, build, lower. Nothing else may assemble the chain.
-- Must: obtain identity from layout (D1/D2). If D1/D2 are not merged, A10 may only claim
-  rendering for trees whose pre-order mapping the caller explicitly owns, and must say so in
-  its report.
+- Must: obtain identity from layout (`Fragment.node`).
 - Must: pass one `MediaEnvironment`/viewport to style and one matching `ConstraintSpace` to
   layout. Mismatched viewports produce styles and geometry that disagree.
 - Must not: add a second style resolver, a second element projection, or a second glyph shaper.
@@ -642,7 +699,7 @@ not edit the same region of `builder.rs` in parallel; the integrator merges wiri
 
 ## 10. Usage example
 
-Test-grade today (the caller owns the tree and knows the mapping), no unwraps:
+Test-grade (the caller owns the tree and knows the mapping), no unwraps:
 
 ```rust
 use std::sync::Arc;
@@ -661,7 +718,7 @@ fn paint_root(
 
     let mut paint_styles = PaintStyleMap::new();
     // Legal only because this caller built `tree` itself and knows fragment 0 is
-    // `root_element`. Production code needs the identity table (GAP-1, D1/D2).
+    // `root_element`. Production code reads `Fragment.node`, as below.
     if let Some(style) = styles.style(root_element) {
         paint_styles.insert(fragment_slot(0), Arc::clone(style));
     }
@@ -670,7 +727,7 @@ fn paint_root(
 }
 ```
 
-Production projection target, after D1/D2:
+Production projection. This is the core of `key_fragment`, without the exceptions in §5.2:
 
 ```rust
 use std::sync::Arc;
@@ -708,6 +765,11 @@ Note the order: visit self, insert, increment, then recurse. It must match `walk
 ---
 
 ## 11. Mismatch register
+
+This section records what was found at `ea451bdce`. Since then: M13 is closed by
+`StyleMap::pseudo_style`, X1 and X4 by `Fragment.node`, X7 by `PositionedGlyph.face_index`, and X8 by
+`DisplayListBuilder::properties()`. For X11, `Fragment.border` is now public, and collapsed table
+edges are still counted, not exposed. M15 is still open (D9).
 
 ### 11.1 A1 vs A5 (the adjudicated set)
 
@@ -748,7 +810,17 @@ Note the order: visit self, insert, increment, then recurse. It must match `walk
 
 ---
 
-## 12. Proposed diffs (not applied)
+## 12. Proposed diffs and their outcome
+
+| Diff | Outcome |
+| --- | --- |
+| D1 | Applied: `Fragment.node`. |
+| D2 | Superseded. Identity comes in on `ElementNode.node`; there is no `layout_with_identity`. |
+| D3 | Partly applied: `Fragment.border` is public, and `scrollport` is still crate-private. |
+| D5 | Superseded by `DisplayListBuilder::properties()`. |
+| D4, D6, D7, D8, D9 | Not applied. |
+
+The diffs below are the original proposals.
 
 Each diff is minimal and additive. Files outside the proposer's allowlist must be listed in the
 lane report when applied.
@@ -789,7 +861,7 @@ lane report when applied.
              sticky: None,
 ```
 
-`ae-layout` does not depend on `ae-base` yet, so this diff also adds
+At the time, `ae-layout` did not depend on `ae-base`, so this diff also added
 `ae-base.workspace = true` to `crates/ae-layout/Cargo.toml`. `Fragment::new` is crate-private,
 so no external call site breaks, but every internal call site must pass the governing node
 (usually the current identity-slice entry; `None` for synthetic boxes and anonymous wrappers).
@@ -1024,18 +1096,19 @@ unchanged.
 
 ## 14. Gap list (explicit, not approximated)
 
-| Gap | Status | Owner |
-| --- | --- | --- |
-| G1 Fragment → DOM identity (styles cannot be projected from a real layout result) | Blocking; D1/D2 | integrator + A10 |
-| G2 Stacking contexts, z-index, positioned-descendant ordering | Not implemented | A10/A11 |
-| G3 Canvas background propagation (CSS 2.2 §14.2) | Not implemented | A6 |
-| G4 Inline element backgrounds/borders (no inline box fragment in `FragmentKind`) | Not representable; must be counted | A6 |
-| G5 Border-radius geometry and rounded clips | Partly modelled (`ClipShape::RoundedRect`), rejected at lowering/hit test | A6/A8 |
-| G6 Text glyph runs and decorations | Not implemented; `PositionedGlyph` exists | A7 |
-| G7 Per-run face identity | Not representable; computed primary face only | A7 + layout |
-| G8 Transforms/opacity/overflow clips on items | Not wired; property trees exist | A8 |
-| G9 Filters, blending, backdrop-filter | Modelled, rejected with `Unsupported` | A8/A10 |
-| G10 Fragmentation split boxes and `BreakToken` resumption in paint | Not implemented | A10 |
-| G11 Incremental display-list cache in the fragment domain | Not implemented; `DisplayListCache` is DOM-domain | A10/A11 |
-| G12 Pseudo-element styles | No key in `StyleMap` | later style lane |
-| G13 Shadow tree and `<template>` rendering | Not traversed; counted | later style/layout lane |
+| Gap | Status |
+| --- | --- |
+| G1 Fragment → DOM identity | Closed: `Fragment.node` |
+| G2 Stacking contexts, z-index, positioned-descendant ordering | Closed: `flatten_stacking_contexts` |
+| G3 Canvas background propagation (CSS 2.2 §14.2) | Closed: `set_canvas_background` |
+| G4 Inline element backgrounds and borders | Closed |
+| G5 Border-radius geometry and rounded clips | Closed, apart from the counted cases in §6.1 |
+| G6 Text glyph runs and decorations | Closed: `GlyphRun` |
+| G7 Per-run face identity | Closed: `PositionedGlyph.face_index` |
+| G8 Transforms, opacity, and overflow clips on items | Closed: `DisplayListBuilder::properties()` |
+| G9 Filters, blending, backdrop-filter | Filters and `backdrop-filter` lower. `mix-blend-mode` is not painted |
+| G10 Fragmentation split boxes and `BreakToken` resumption in paint | Not rechecked for this update |
+| G11 Incremental display-list cache in the fragment domain | Open; `DisplayListCache` is DOM-domain |
+| G12 Pseudo-element styles | Closed: `StyleMap::pseudo_style` |
+| G13 Shadow tree and `<template>` rendering | Shadow trees closed with `build_scoped*`; `<template>` content is still not traversed |
+| Recursive paint walk (M15, D9) | Open; very deep markup can still crash the engine |

@@ -1,5 +1,8 @@
 # Moonshot 03 — running status
 
+> **Finished record.** This covers work through December 20, 2026. "Current" below
+> means at the time of writing. For current results, read [STATUS.md](STATUS.md).
+
 Updated by the integrator as milestones land. Governing plan:
 [Aux-Moonshot-03-Agent-Handoff](MOONSHOT-03-AGENT-HANDOFF.md) (source of the
 node letters B, C, H, U, P, I, N, J, D, S, W, A, Q).

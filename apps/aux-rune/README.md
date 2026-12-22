@@ -60,22 +60,25 @@ inline HTML by `src/pages.rs`.
 | File | Role | Unsafe |
 |---|---|---|
 | `src/main.rs` | Window, single `poll` hook, evidence exit | no |
-| `src/app.rs` | Effect execution against AppKit, focus bridge, geometry, idle accounting | one guarded `attach` call |
+| `src/app.rs` | Effect execution against AppKit, focus bridge, geometry, idle accounting | two guarded calls (`attach`, `arm_readback`) |
+| `src/second.rs` | A second window that can hold a tab moved out of the first (§10) | one guarded `attach` call |
 | `src/chrome.rs` | Tab strip, toolbar, field, recovery banner, status | no |
 | `src/shell.rs` | The model: panes, binding generations, events → state, recovery. No Rune UI, no AppKit | no |
 | `src/engine.rs` | One-to-one wrapper over `ae_embed::host`; gap list lives here | no |
 | `src/host.rs` | Attachment boundary, probes, synthetic events, footprint | yes (audited) |
-|`src/page_view.rs` | The Aux child `NSView` and its painting | yes (audited) |
+| `src/page_view.rs` | The Aux child `NSView` and its painting | yes (audited) |
 | `src/objc.rs` | Objective-C runtime shims, one `// SAFETY:` per block | yes (audited) |
+| `src/ax.rs` | Reads this process's own accessibility tree through the system API (§9) | yes (audited) |
+| `src/timing.rs` | Monotonic timing for pacing and input-latency receipts | no |
 | `src/pages.rs` | Deterministic development documents | no |
 | `src/driver.rs` | The live scenario and its evidence table | no |
-| `tests/browser_controls.rs` | 13 headless model tests | no |
+| `tests/browser_controls.rs` | 15 headless model tests | no |
 | `tests/chrome_state.rs` | H's 8 headless Rune decision tests, unchanged | no |
 | `tests/field_model.rs` | The field wiring assumption: `on_edit` receives typed keys | no |
 
 `NativeViewId` stays an opaque `u64` key; no pointer leaves `host.rs` and no native object crosses
-a process. `xtask`/engine crates are untouched, so `unsafe` stays in the two places H already
-audited.
+a process. `xtask`/engine crates are untouched. `unsafe` stays in `objc.rs`, `host.rs`,
+`page_view.rs` and `ax.rs`, plus the guarded calls in `app.rs` and `second.rs`.
 
 ## 3. Commands and receipt
 
@@ -91,7 +94,7 @@ AUX_RUNE_AX_DUMP=evidence/t3-ax-tree.csv ./target/release/aux-rune   # AX tree a
 cargo deny check licenses bans sources advisories   # all ok
 ```
 
-Real output of the final run, reproduced identically four times:
+Real output of the second tranche's final run, reproduced identically four times:
 
 ```
 aux-rune: evidence written to evidence/t2-run-1.csv
@@ -170,7 +173,9 @@ flight, and 121 consecutive idle frames produced zero paints while the surface s
 
 Not measured here: engine-side rasterization (the host paints the tree), GPU load, energy, 60/120 Hz
 pacing, VoiceOver *reading* the bridged subtree, IME composition, cross-window tab moves,
-fullscreen. The last four are H's residual gates too.
+fullscreen. The last four are H's residual gates too. Later tranches took some of these up: §9 covers
+60 Hz pacing, and §10 covers input methods, fullscreen and moving a tab between windows. VoiceOver
+reading is still open.
 
 ## 5. Focus and idle, precisely
 
@@ -183,7 +188,7 @@ fullscreen. The last four are H's residual gates too.
 * **Idle.** `Shell::needs_frame` is false when the field text, every phase, every binding and
   every effect are unchanged and the active page has no animation clock. `poll` only calls
   `tx.request_poll()` in that case, and `Effect::Paint` is only emitted for a pane that actually
-  changed. The idle window is the proof: 131 frames, zero paints.
+  changed. The idle window is the proof: 121 frames, zero paints.
 
 ## 6. `ae-embed` gaps hit by this tranche (for the SDK owner)
 
@@ -230,8 +235,7 @@ Recorded, not patched. Contract 2 closed most of the first tranche's list; what 
 
 ```sh
 cd apps/aux-rune
-# Cargo.toml points at ../../crates/ae-embed (contract 2 on main)
-# to ../../crates/ae-embed once contract 2 is on main.
+# Cargo.toml points at ../../crates/ae-embed (contract 2, ABI 3).
 cargo test && ./scripts/boundary.sh && cargo deny check licenses bans sources advisories
 cargo build --release && AUX_RUNE_EVIDENCE=evidence/run.csv ./target/release/aux-rune
 ```

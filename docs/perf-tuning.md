@@ -44,7 +44,8 @@ Two limitations matter before using it for a measurement.
 
 ## SIMD plans
 
-`ae-base` currently provides atoms, identities, and slots. Runtime dispatch
+`ae-base` currently provides atoms, identities, slots, a fast hasher, the phase
+trace, and the native stack budget. Runtime dispatch
 for ARM and x86 SIMD variants remains planned. Compare each implementation
 against the scalar path before claiming equivalent results.
 

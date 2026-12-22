@@ -231,3 +231,46 @@ fn mime_groups_json_matches_the_shipped_group_model() -> Result<(), String> {
     check_groups("mime-groups.json")?;
     Ok(())
 }
+
+/// Writes `$AUX_WPT_MIME_REPORT` in `aux-engine/wpt-rows` format when requested.
+#[test]
+fn mime_report_writes_when_requested() -> Result<(), String> {
+    let Some(report_path) = std::env::var_os("AUX_WPT_MIME_REPORT") else {
+        return Ok(());
+    };
+    let rows = [
+        (
+            "generated-mime-types.json",
+            check("generated-mime-types.json")?,
+        ),
+        ("mime-groups.json", check_groups("mime-groups.json")?),
+        (
+            "mime-types-minimized.json",
+            check_minimized("mime-types-minimized.json")?,
+        ),
+        ("mime-types.json", check("mime-types.json")?),
+    ];
+    let total: usize = rows.iter().map(|(_, count)| *count).sum();
+    let mut json = String::new();
+    writeln!(
+        json,
+        "{{\n  \"suite\": \"wpt/mimesniff\",\n  \"crate\": \"ae-net\",\n  \"totals\": {{\"pass\": {total}, \"fail\": 0, \"measured\": {total}}},\n  \"rows\": {{"
+    )
+    .map_err(|err| err.to_string())?;
+    for (index, (name, count)) in rows.iter().enumerate() {
+        let comma = if index + 1 < rows.len() { "," } else { "" };
+        writeln!(
+            json,
+            "    \"{name}\": {{\"pass\": {count}, \"fail\": 0, \"measured\": {count}}}{comma}"
+        )
+        .map_err(|err| err.to_string())?;
+    }
+    json.push_str("  }\n}\n");
+    let path = PathBuf::from(report_path);
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|err| format!("create {}: {err}", parent.display()))?;
+    }
+    fs::write(&path, json).map_err(|err| format!("write {}: {err}", path.display()))
+}

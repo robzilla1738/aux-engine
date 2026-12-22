@@ -7,13 +7,14 @@
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ae_appkit::{
     Appearance, ContentPoint, EventDisposition, KeyCode, Modifiers, MouseButton, PumpWake,
     RichEvent, SurfaceView, Visibility, Window, classify_key_code,
 };
-use ae_base::NodeSlot;
+use ae_base::{NodeSlot, StoragePartitionId};
 use ae_compositor::{
     DamageKind, FrameDecision, FramePacer, MotionPreference as CompositorMotion,
     PresentationVisibility,
@@ -24,6 +25,7 @@ use ae_embed::navigation::{
     redact_url_for_trace,
 };
 use ae_embed::sdk::HostSurface;
+use ae_kernel::BrowserKernel;
 use ae_raster::Image;
 use ae_shell::chrome_icons::draw_rounded_pill;
 use ae_shell::clipboard;
@@ -641,6 +643,7 @@ struct Session {
     page_pointer: PagePointerState,
     hovered_page_link: Option<String>,
     launcher: ProcessLauncher,
+    kernel: Arc<Mutex<BrowserKernel>>,
     width: u32,
     height: u32,
     dpr: f64,
@@ -1890,6 +1893,7 @@ impl Session {
         let html = new_tab_html(self.theme, BUILD_COMMIT);
         let browser = new_browser(
             &self.launcher,
+            &self.kernel,
             "about:newtab",
             &html,
             None,
@@ -1922,6 +1926,7 @@ impl Session {
         let html = new_tab_html(self.theme, BUILD_COMMIT);
         let browser = new_browser(
             &self.launcher,
+            &self.kernel,
             "about:newtab",
             &html,
             None,
@@ -2012,6 +2017,7 @@ impl Session {
         let html = new_tab_html(self.theme, BUILD_COMMIT);
         let browser = new_browser(
             &self.launcher,
+            &self.kernel,
             "about:newtab",
             &html,
             closed.base_dir.clone(),
@@ -2144,6 +2150,7 @@ impl Session {
         let mut navigated_err = None;
         if let Ok(fresh) = new_browser(
             &self.launcher,
+            &self.kernel,
             "about:crash",
             &html,
             None,
@@ -5217,17 +5224,52 @@ fn base_dir_for_url(url: &str) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
+fn new_kernel(launcher: &ProcessLauncher) -> Arc<Mutex<BrowserKernel>> {
+    let ProcessLauncher::SandboxedRenderer(bin) = launcher;
+    Arc::new(Mutex::new(BrowserKernel::new(bin.clone())))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_window_session(
+    targets: &[LaunchTarget],
+    launcher: ProcessLauncher,
+    width: u32,
+    height: u32,
+    backing_scale: f64,
+    theme: ThemeMode,
+    theme_locked: bool,
+) -> Result<Rc<RefCell<Session>>, String> {
+    let page_height = height
+        .saturating_sub(ae_shell::window_chrome::CHROME_HEIGHT_PX)
+        .max(1);
+    let kernel = new_kernel(&launcher);
+    let tabs = open_initial_tabs(targets, &launcher, &kernel, width, page_height, theme)?;
+    Ok(Rc::new(RefCell::new(build_session(
+        tabs,
+        launcher,
+        kernel,
+        width,
+        height,
+        backing_scale,
+        theme,
+        theme_locked,
+    ))))
+}
+
 fn new_browser(
     launcher: &ProcessLauncher,
+    kernel: &Arc<Mutex<BrowserKernel>>,
     url: &str,
     html: &str,
     base_dir: Option<PathBuf>,
     width: u32,
     page_height: u32,
 ) -> Result<InteractiveBrowser, String> {
-    let mut browser = InteractiveBrowser::open_for_window(
+    let mut browser = InteractiveBrowser::open_for_window_with_kernel(
         HostSurface::MacOS { layer_id: 0 },
         launcher.clone(),
+        Arc::clone(kernel),
+        StoragePartitionId::new(1),
         url,
         html,
         base_dir,
@@ -5249,6 +5291,7 @@ fn device_scale() -> f64 {
 fn open_initial_tabs(
     targets: &[LaunchTarget],
     launcher: &ProcessLauncher,
+    kernel: &Arc<Mutex<BrowserKernel>>,
     width: u32,
     page_height: u32,
     theme: ThemeMode,
@@ -5269,8 +5312,15 @@ fn open_initial_tabs(
                     .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
                 let url = format!("file://{}", path.display());
                 let base_dir = path.parent().map(Path::to_path_buf);
-                let browser =
-                    new_browser(launcher, &url, &html, base_dir.clone(), width, page_height)?;
+                let browser = new_browser(
+                    launcher,
+                    kernel,
+                    &url,
+                    &html,
+                    base_dir.clone(),
+                    width,
+                    page_height,
+                )?;
                 let page = HostPage::open(false).map_err(|error| error.to_string())?;
                 let mut tab = Tab::new(tab_id, browser, page, url.clone(), base_dir, None);
                 let _ = tab.page.navigate_html(&url, &html);
@@ -5280,6 +5330,7 @@ fn open_initial_tabs(
                 let placeholder = "<!doctype html><html><body style=\"margin:0;background:#ffffff\"></body></html>";
                 let browser = new_browser(
                     launcher,
+                    kernel,
                     "about:blank",
                     placeholder,
                     None,
@@ -5296,8 +5347,15 @@ fn open_initial_tabs(
             }
             LaunchTarget::NewTab => {
                 let html = new_tab_html(theme, BUILD_COMMIT);
-                let browser =
-                    new_browser(launcher, "about:newtab", &html, None, width, page_height)?;
+                let browser = new_browser(
+                    launcher,
+                    kernel,
+                    "about:newtab",
+                    &html,
+                    None,
+                    width,
+                    page_height,
+                )?;
                 let page = HostPage::open(false).map_err(|error| error.to_string())?;
                 let mut tab =
                     Tab::new(tab_id, browser, page, "about:newtab".to_owned(), None, None);
@@ -5353,9 +5411,11 @@ fn resolve_initial_theme(
     (theme, false)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_session(
     tabs: Vec<Tab>,
     launcher: ProcessLauncher,
+    kernel: Arc<Mutex<BrowserKernel>>,
     width: u32,
     height: u32,
     dpr: f64,
@@ -5391,6 +5451,7 @@ fn build_session(
         page_pointer: PagePointerState::Idle,
         hovered_page_link: None,
         launcher,
+        kernel,
         width,
         height,
         dpr,
@@ -6597,8 +6658,10 @@ pub(crate) fn run(config: &WindowLaunchConfig) -> Result<String, String> {
     let launcher = ProcessLauncher::SandboxedRenderer(
         locate_renderer_binary().map_err(|error| error.to_string())?,
     );
-    let width = config.width.unwrap_or(DEFAULT_WIDTH).clamp(360, 4096);
-    let height = config.height.unwrap_or(DEFAULT_HEIGHT).clamp(240, 2400);
+    let (width, height) = (
+        config.width.unwrap_or(DEFAULT_WIDTH).clamp(360, 4096),
+        config.height.unwrap_or(DEFAULT_HEIGHT).clamp(240, 2400),
+    );
     let mut window =
         Window::open(width, height, "Aux Engine Preview").map_err(|error| error.to_string())?;
     let backing_scale = window
@@ -6611,20 +6674,15 @@ pub(crate) fn run(config: &WindowLaunchConfig) -> Result<String, String> {
         env_theme.as_deref(),
         window.appearance().unwrap_or(Appearance::Light),
     );
-    let page_height = height
-        .saturating_sub(ae_shell::window_chrome::CHROME_HEIGHT_PX)
-        .max(1);
-    let tabs = open_initial_tabs(&config.targets, &launcher, width, page_height, theme)?;
-
-    let session = Rc::new(RefCell::new(build_session(
-        tabs,
+    let session = open_window_session(
+        &config.targets,
         launcher,
         width,
         height,
         backing_scale,
         theme,
         theme_locked,
-    )));
+    )?;
     session.borrow_mut().present(&mut window)?;
 
     let pending_scroll: PendingScroll = Rc::new(Cell::new(None));
@@ -9028,8 +9086,10 @@ pub(crate) fn run_live_replay(
         .saturating_sub(ae_shell::window_chrome::CHROME_HEIGHT_PX)
         .max(1);
     let launcher_label = launcher.label();
+    let kernel = new_kernel(&launcher);
     let browser = new_browser(
         &launcher,
+        &kernel,
         ROOT_PAGE_URL,
         ROOT_PAGE_HTML,
         None,
@@ -9044,6 +9104,7 @@ pub(crate) fn run_live_replay(
     let session = Rc::new(RefCell::new(build_session(
         vec![tab],
         launcher,
+        kernel,
         width,
         height,
         dpr,

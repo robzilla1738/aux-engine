@@ -32,6 +32,8 @@ use crate::KernelError;
 
 /// Environment variable passing the shared profile quota in bytes to `ae-storage-proc`.
 pub const STORAGE_QUOTA_ENV: &str = "AE_STORAGE_QUOTA_BYTES";
+/// Environment variable passing the per-bottle Web Storage quota in bytes to `ae-storage-proc`.
+pub const STORAGE_BOTTLE_QUOTA_ENV: &str = "AE_STORAGE_BOTTLE_QUOTA_BYTES";
 
 /// Maximum UTF-8 bytes allowed in each field of [`StorageScopeHeader`].
 const MAX_SCOPE_PART_BYTES: usize = 1024;
@@ -66,12 +68,29 @@ impl StorageScopeHeader {
         bucket: &str,
     ) -> Result<Self, KernelError> {
         let site = top_level_site.to_string();
-        if !valid_scope_part(&site) || !valid_scope_part(origin) || !valid_scope_part(bucket) {
+        Self::from_parts(partition_id.raw(), &site, origin, bucket)
+    }
+
+    /// Validates and constructs a scope header from pre-normalized scope strings.
+    ///
+    /// # Errors
+    /// Returns [`KernelError::ProtocolViolation`] when any part is empty,
+    /// contains a NUL byte, or exceeds [`MAX_SCOPE_PART_BYTES`].
+    pub fn from_parts(
+        partition_id: u64,
+        top_level_site: &str,
+        origin: &str,
+        bucket: &str,
+    ) -> Result<Self, KernelError> {
+        if !valid_scope_part(top_level_site)
+            || !valid_scope_part(origin)
+            || !valid_scope_part(bucket)
+        {
             return Err(KernelError::ProtocolViolation("invalid storage scope"));
         }
         Ok(Self {
-            partition_id: partition_id.raw(),
-            top_level_site: site,
+            partition_id,
+            top_level_site: top_level_site.to_owned(),
             origin: origin.to_owned(),
             bucket: bucket.to_owned(),
         })
@@ -148,6 +167,7 @@ pub struct StorageProcessClient {
     executable: PathBuf,
     profile_dir: PathBuf,
     total_quota: u64,
+    bottle_quota: u64,
     child: SandboxedChild,
     restart_count: u64,
 }
@@ -164,20 +184,36 @@ impl StorageProcessClient {
         profile_dir: impl Into<PathBuf>,
         total_quota: u64,
     ) -> Result<Self, KernelError> {
+        Self::spawn_with_bottle_quota(executable, profile_dir, total_quota, total_quota)
+    }
+
+    /// Spawns a sandboxed `ae-storage-proc` enforcing both a shared profile
+    /// quota (`total_quota`) and a per-bottle Web Storage quota (`bottle_quota`).
+    ///
+    /// # Errors
+    /// Returns [`KernelError`] if quotas are zero, `profile_dir` cannot be
+    /// prepared, the child fails to spawn, or the OS sandbox/self-test rejects startup.
+    pub fn spawn_with_bottle_quota(
+        executable: impl Into<PathBuf>,
+        profile_dir: impl Into<PathBuf>,
+        total_quota: u64,
+        bottle_quota: u64,
+    ) -> Result<Self, KernelError> {
         let executable = executable.into();
         let raw_dir = profile_dir.into();
-        if total_quota == 0 {
+        if total_quota == 0 || bottle_quota == 0 {
             return Err(KernelError::ProtocolViolation("storage quota must be > 0"));
         }
         std::fs::create_dir_all(&raw_dir)
             .map_err(|err| KernelError::Sandbox(ae_sandbox::SandboxError::Io(err)))?;
         let profile_dir = std::fs::canonicalize(&raw_dir)
             .map_err(|err| KernelError::Sandbox(ae_sandbox::SandboxError::Io(err)))?;
-        let child = spawn_ready(&executable, &profile_dir, total_quota)?;
+        let child = spawn_ready(&executable, &profile_dir, total_quota, bottle_quota)?;
         Ok(Self {
             executable,
             profile_dir,
             total_quota,
+            bottle_quota,
             child,
             restart_count: 0,
         })
@@ -245,7 +281,12 @@ impl StorageProcessClient {
 
     fn restart(&mut self) -> Result<(), KernelError> {
         self.terminate_child();
-        let next = spawn_ready(&self.executable, &self.profile_dir, self.total_quota)?;
+        let next = spawn_ready(
+            &self.executable,
+            &self.profile_dir,
+            self.total_quota,
+            self.bottle_quota,
+        )?;
         self.child = next;
         self.restart_count = self.restart_count.saturating_add(1);
         Ok(())
@@ -267,16 +308,21 @@ fn spawn_ready(
     executable: &Path,
     profile_dir: &Path,
     total_quota: u64,
+    bottle_quota: u64,
 ) -> Result<SandboxedChild, KernelError> {
     let scope = SandboxScope {
         allowed_rw_dir: Some(profile_dir.to_path_buf()),
     };
     let quota_str = total_quota.to_string();
+    let bottle_str = bottle_quota.to_string();
     let mut spawned = spawn_sandboxed_child_with_scope(
         executable,
         SandboxProfile::Storage,
         &scope,
-        &[(STORAGE_QUOTA_ENV, quota_str.as_str())],
+        &[
+            (STORAGE_QUOTA_ENV, quota_str.as_str()),
+            (STORAGE_BOTTLE_QUOTA_ENV, bottle_str.as_str()),
+        ],
     )
     .map_err(KernelError::Sandbox)?;
     let ready = match spawned.channel.recv_raw() {
@@ -320,6 +366,16 @@ pub fn run_storage_process() -> Result<(), String> {
     if total_quota == 0 {
         return Err("storage quota must be > 0".to_owned());
     }
+    let bottle_quota: u64 = match std::env::var(STORAGE_BOTTLE_QUOTA_ENV) {
+        Ok(raw) => raw
+            .parse()
+            .map_err(|_| "invalid storage bottle quota".to_owned())?,
+        Err(std::env::VarError::NotPresent) => total_quota,
+        Err(_) => return Err("invalid storage bottle quota".to_owned()),
+    };
+    if bottle_quota == 0 {
+        return Err("storage bottle quota must be > 0".to_owned());
+    }
     let scope = SandboxScope {
         allowed_rw_dir: Some(profile_dir.clone()),
     };
@@ -348,6 +404,7 @@ pub fn run_storage_process() -> Result<(), String> {
 
     let mut server = StorageServer {
         service,
+        bottle_quota,
         bucket_ids: BTreeMap::new(),
         next_bucket_id: 1,
         next_endpoint: 1,
@@ -428,6 +485,7 @@ fn decode_reply(frame: &[u8]) -> Result<StorageToClient, KernelError> {
 
 struct StorageServer {
     service: StorageService,
+    bottle_quota: u64,
     bucket_ids: BTreeMap<StorageBucketKey, u64>,
     next_bucket_id: u64,
     next_endpoint: u64,
@@ -614,7 +672,7 @@ impl StorageServer {
                 return fail_code(req_id, StorageErrorCode::InvalidArgument, msg);
             }
         };
-        let quota = self.service.total_quota();
+        let quota = self.bottle_quota;
         let mut tx = match self.service.begin(key, TxMode::ReadWrite, quota) {
             Ok(tx) => tx,
             Err(err) => return fail(req_id, &err),
@@ -634,11 +692,22 @@ impl StorageServer {
         ops: Vec<WriteOp>,
         durability: Durability,
     ) -> StorageToClient {
+        if ops.is_empty() {
+            if matches!(durability, Durability::Strict)
+                && let Err(err) = self.service.sync_all()
+            {
+                return fail(req_id, &err);
+            }
+            return StorageToClient::Ack {
+                req_id,
+                commit_seq: 0,
+            };
+        }
         let area = match local_area(kind, store) {
             Ok(area) => area,
             Err(msg) => return fail_code(req_id, StorageErrorCode::InvalidArgument, &msg),
         };
-        let quota = self.service.total_quota();
+        let quota = self.bottle_quota;
         let mut tx = match self.service.begin(key, TxMode::ReadWrite, quota) {
             Ok(tx) => tx,
             Err(err) => return fail(req_id, &err),
@@ -698,7 +767,7 @@ impl StorageServer {
             Ok(k) => k,
             Err(msg) => return fail_code(req_id, StorageErrorCode::InvalidArgument, msg),
         };
-        let quota = self.service.total_quota();
+        let quota = self.bottle_quota;
         let mut tx = match self.service.begin(key, TxMode::ReadWrite, quota) {
             Ok(tx) => tx,
             Err(err) => return fail(req_id, &err),
@@ -778,9 +847,15 @@ impl StorageServer {
     }
 
     fn on_get_quota(&mut self, req_id: StorageReqId, key: &StorageBucketKey) -> StorageToClient {
-        let quota = self.service.total_quota();
-        if let Err(err) = self.service.ensure_bucket(key, quota) {
-            return fail(req_id, &err);
+        if !self.service.contains(key) {
+            return StorageToClient::Quota {
+                req_id,
+                info: QuotaInfo {
+                    usage_bytes: 0,
+                    quota_bytes: self.service.total_quota(),
+                    persisted: false,
+                },
+            };
         }
         match (self.service.estimate(key), self.service.is_persisted(key)) {
             (Ok(est), Ok(persisted)) => StorageToClient::Quota {
@@ -796,7 +871,7 @@ impl StorageServer {
     }
 
     fn on_persist(&mut self, req_id: StorageReqId, key: &StorageBucketKey) -> StorageToClient {
-        let quota = self.service.total_quota();
+        let quota = self.bottle_quota;
         if let Err(err) = self.service.ensure_bucket(key, quota) {
             return fail(req_id, &err);
         }

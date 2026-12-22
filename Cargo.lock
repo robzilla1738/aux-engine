@@ -99,9 +99,12 @@ dependencies = [
  "ae-base",
  "ae-devtools",
  "ae-dom",
+ "ae-ipc-schema",
  "ae-js-vm",
+ "ae-kernel",
  "ae-runtime",
  "ae-sandbox",
+ "ae-storage",
  "ae-url",
 ]
 

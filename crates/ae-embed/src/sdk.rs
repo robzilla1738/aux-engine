@@ -207,16 +207,14 @@ impl Engine {
             .quota_bytes
             .unwrap_or(ae_runtime::DEFAULT_STORAGE_QUOTA);
         let storage = match (spec.persistent, spec.profile_dir.as_deref()) {
-            // Each profile directory isolates one on-disk store; keep its internal
-            // bucket partition id fixed so reopening directories in a different order
-            // (or moving the profile directory) never hides persisted localStorage.
-            (true, Some(dir)) => ae_runtime::WebStorageRuntime::open(
-                ae_base::StoragePartitionId::new(0),
+            // Each profile directory is owned by a dedicated sandboxed `ae-storage-proc`
+            // process; keep its internal bucket partition id fixed so reopening directories
+            // in a different order never hides persisted localStorage.
+            (true, Some(dir)) => super::storage_client::open_remote_runtime(
                 dir,
                 quota,
                 ae_runtime::WEB_STORAGE_BOTTLE_QUOTA,
-            )
-            .map_err(|err| EmbedError::Response(format!("open storage partition: {err}")))?,
+            )?,
             _ => ae_runtime::WebStorageRuntime::in_memory(
                 ae_base::StoragePartitionId::new(id),
                 quota,
@@ -341,6 +339,18 @@ impl StoragePartition {
     #[must_use]
     pub const fn storage_runtime(&self) -> &ae_runtime::WebStorageRuntime {
         &self.storage
+    }
+
+    /// Returns the live sandboxed `ae-storage-proc` PID for persistent partitions.
+    #[must_use]
+    pub fn storage_process_pid(&self) -> Option<u32> {
+        self.storage.local_process_info().map(|(pid, _)| pid)
+    }
+
+    /// Returns the number of times `ae-storage-proc` has restarted for this partition.
+    #[must_use]
+    pub fn storage_process_restarts(&self) -> Option<u64> {
+        self.storage.local_process_info().map(|(_, count)| count)
     }
 
     /// Flushes open durable storage buckets in this partition to disk.
@@ -1382,6 +1392,91 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_b);
         assert_eq!(got, "persisted-value");
+        Ok(())
+    }
+
+    #[test]
+    fn tab_local_storage_survives_storage_process_sigkill_without_losing_tab() -> Result<(), String>
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "ae-embed-sto05-kill-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|e| e.to_string())?
+                .as_nanos()
+        ));
+        let surface = HostSurface::Headless {
+            width: 64,
+            height: 48,
+        };
+        let doc = "<!doctype html><html><body>ok</body></html>";
+
+        let mut engine = Engine::new(EngineConfig::default()).map_err(|e| e.to_string())?;
+        let partition = engine
+            .open_partition(PartitionSpec::persistent_at("profile", &dir))
+            .map_err(|e| e.to_string())?;
+        let initial_pid = partition
+            .storage_process_pid()
+            .ok_or_else(|| "persistent partition must run ae-storage-proc".to_owned())?;
+        assert_eq!(partition.storage_process_restarts(), Some(0));
+
+        let mut tab = partition
+            .create_view(surface.clone(), Box::new(AllowAllDelegate))
+            .map_err(|e| e.to_string())?;
+        tab.navigate_html("https://app.example/one", doc)
+            .map_err(|e| e.to_string())?;
+        tab.evaluate(
+            "localStorage.setItem('session','keep-me'); \
+             localStorage.setItem('counter','42'); \
+             sessionStorage.setItem('ephemeral','tab-alive');",
+        )
+        .map_err(|e| e.to_string())?;
+
+        // Force-kill the sandboxed storage child with SIGKILL.
+        let status = std::process::Command::new("kill")
+            .args(["-9", &initial_pid.to_string()])
+            .status()
+            .map_err(|e| e.to_string())?;
+        assert!(status.success(), "kill -9 failed");
+
+        // The same live tab keeps running without reload and observes every committed write.
+        let after_kill = tab
+            .evaluate(
+                "localStorage.getItem('session') + ':' + \
+                 localStorage.getItem('counter') + ':' + \
+                 sessionStorage.getItem('ephemeral')",
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(after_kill, "keep-me:42:tab-alive");
+        assert_eq!(partition.storage_process_restarts(), Some(1));
+        assert_ne!(partition.storage_process_pid(), Some(initial_pid));
+
+        tab.evaluate("localStorage.setItem('after','ok');")
+            .map_err(|e| e.to_string())?;
+        partition.sync_storage().map_err(|e| e.to_string())?;
+        drop(tab);
+        drop(partition);
+        let _ = engine;
+
+        let mut engine2 = Engine::new(EngineConfig::default()).map_err(|e| e.to_string())?;
+        let partition2 = engine2
+            .open_partition(PartitionSpec::persistent_at("profile", &dir))
+            .map_err(|e| e.to_string())?;
+        let mut tab2 = partition2
+            .create_view(surface, Box::new(AllowAllDelegate))
+            .map_err(|e| e.to_string())?;
+        tab2.navigate_html("https://app.example/reopen", doc)
+            .map_err(|e| e.to_string())?;
+        let reopened = tab2
+            .evaluate(
+                "localStorage.getItem('session') + ':' + \
+                 localStorage.getItem('counter') + ':' + \
+                 localStorage.getItem('after')",
+            )
+            .map_err(|e| e.to_string())?;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(reopened, "keep-me:42:ok");
         Ok(())
     }
 }

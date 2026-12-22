@@ -74,7 +74,7 @@ def platform_key() -> str:
     return f"{sys.platform}-{platform.machine()}"
 
 
-def load_pins(repo_root: Path) -> dict[str, Any]:
+def load_pins(repo_root: Path, platform_override: str | None = None) -> dict[str, Any]:
     pins_path = repo_root / "corpus-pins.toml"
     if not pins_path.is_file():
         raise ReferenceError(f"missing {pins_path}")
@@ -91,7 +91,7 @@ def load_pins(repo_root: Path) -> dict[str, Any]:
         raise ReferenceError(
             f"chromedriver version ({driver_version!r}) does not match chrome-for-testing ({chrome_version!r})"
         )
-    key = platform_key()
+    key = platform_override or platform_key()
     return {
         "wpt_revision": str(wpt.get("revision", "")),
         "chrome_version": chrome_version,
@@ -385,8 +385,11 @@ def build_reference_bundle(
     test_types: list[str],
     manifest_path: Path | None = None,
     command_note: str = "",
+    platform_override: str | None = None,
+    manifest_sha256: str = "",
+    host_info: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    pins = load_pins(repo_root)
+    pins = load_pins(repo_root, platform_override=platform_override)
     run1 = merge_wptreports(run1_source)
     run2 = merge_wptreports(run2_source)
     stability, unstable = compare_wptreports(run1, run2)
@@ -406,7 +409,10 @@ def build_reference_bundle(
     write_json(unstable_path, unstable)
 
     lock_path = repo_root / "tools" / "conformance" / "wpt-runner-requirements.lock"
-    summary = {
+    computed_manifest_sha = manifest_sha256 or (
+        sha256_file(manifest_path) if manifest_path is not None and manifest_path.is_file() else ""
+    )
+    summary: dict[str, Any] = {
         "schema": SUMMARY_SCHEMA,
         "wpt_revision": pins["wpt_revision"],
         "chrome_version": pins["chrome_version"],
@@ -415,6 +421,7 @@ def build_reference_bundle(
         "chrome_sha256": pins["chrome_sha256"],
         "chromedriver_sha256": pins["chromedriver_sha256"],
         "wpt_requirements_lock_sha256": sha256_file(lock_path) if lock_path.is_file() else "",
+        "manifest_sha256": computed_manifest_sha,
         "test_types": sorted(test_types),
         "excluded_directories": excluded_dirs,
         "included_directories_count": len(included_dirs),
@@ -428,6 +435,8 @@ def build_reference_bundle(
             "unstable": {"path": unstable_path.name, "sha256": sha256_file(unstable_path)},
         },
     }
+    if host_info is not None:
+        summary["host"] = host_info
     write_json(summary_path, summary)
     return summary
 
@@ -440,21 +449,20 @@ def check_reference_bundle(
     exclusions_path: Path,
     manifest_path: Path | None = None,
 ) -> dict[str, Any]:
-    pins = load_pins(repo_root)
     summary_path = evidence_dir / "summary.json"
     if not summary_path.is_file():
         raise ReferenceError(f"missing {summary_path}")
     summary = load_json(summary_path)
     if summary.get("schema") != SUMMARY_SCHEMA:
         raise ReferenceError(f"unexpected summary schema: {summary.get('schema')!r}")
+    recorded_platform = str(summary.get("platform", ""))
+    pins = load_pins(repo_root, platform_override=recorded_platform or None)
     for field in ("wpt_revision", "chrome_version", "chromedriver_version"):
         if summary.get(field) != pins[field]:
             raise ReferenceError(f"{field} mismatch: summary={summary.get(field)!r} pin={pins[field]!r}")
-    recorded_platform = str(summary.get("platform", ""))
-    if recorded_platform == pins["platform_key"]:
-        for field in ("chrome_sha256", "chromedriver_sha256"):
-            if pins[field] and summary.get(field) != pins[field]:
-                raise ReferenceError(f"{field} mismatch: summary={summary.get(field)!r} pin={pins[field]!r}")
+    for field in ("chrome_sha256", "chromedriver_sha256"):
+        if pins[field] and summary.get(field) != pins[field]:
+            raise ReferenceError(f"{field} mismatch ({recorded_platform}): summary={summary.get(field)!r} pin={pins[field]!r}")
     lock_path = repo_root / "tools" / "conformance" / "wpt-runner-requirements.lock"
     if lock_path.is_file():
         expected_lock = sha256_file(lock_path)
@@ -570,6 +578,7 @@ def run_chrome_wpt(
         "--skip-venv-setup",
         "run",
         "chrome",
+        *targets,
         "--channel",
         channel,
         "--headless",
@@ -594,7 +603,6 @@ def run_chrome_wpt(
         command.append("--test-types")
         command.extend(test_types)
     command.extend(["--log-wptreport", str(out_report)])
-    command.extend(targets)
     result = subprocess.run(command, cwd=str(corpus_root), check=False)
     # wpt run exits non-zero when tests fail unexpectedly; the report file is the artifact.
     if not out_report.is_file():
@@ -625,6 +633,9 @@ def main(argv: list[str] | None = None) -> int:
     build_parser.add_argument("--manifest", default="")
     build_parser.add_argument("--test-types", nargs="*", default=list(DEFAULT_TEST_TYPES))
     build_parser.add_argument("--command-note", default="")
+    build_parser.add_argument("--platform", default="")
+    build_parser.add_argument("--manifest-sha256", default="")
+    build_parser.add_argument("--host-json", default="")
 
     run_parser = sub.add_parser("run", help="Run upstream wpt run chrome with pinned binaries")
     run_parser.add_argument("--out-report", required=True)
@@ -690,6 +701,7 @@ def main(argv: list[str] | None = None) -> int:
             out_dir = Path(args.out_dir)
             if not out_dir.is_absolute():
                 out_dir = repo_root / out_dir
+            host_info = load_json(Path(args.host_json)) if args.host_json else None
             summary = build_reference_bundle(
                 run1_source=Path(args.run1),
                 run2_source=Path(args.run2),
@@ -700,6 +712,9 @@ def main(argv: list[str] | None = None) -> int:
                 test_types=list(args.test_types),
                 manifest_path=manifest_opt,
                 command_note=args.command_note,
+                platform_override=args.platform or None,
+                manifest_sha256=args.manifest_sha256,
+                host_info=host_info,
             )
             print(
                 f"wpt-reference build: {summary['included_directories_count']} included dirs, "

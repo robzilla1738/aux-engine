@@ -1,0 +1,17 @@
+{
+  "only_in_run1": 0,
+  "only_in_run2": 0,
+  "schema": "aux-engine/conformance/chrome-wpt-stability/1",
+  "subtest_agreement_rate": 0.9998962749633468,
+  "subtests_agreed": 2217171,
+  "subtests_compared": 2217401,
+  "subtests_differed": 230,
+  "test_agreement_rate": 0.9993969687629819,
+  "tests_agreed": 74578,
+  "tests_compared": 74623,
+  "tests_differed": 45,
+  "tests_in_run1": 74623,
+  "tests_in_run2": 74623,
+  "unstable_subtests_count": 230,
+  "unstable_tests_count": 98
+}

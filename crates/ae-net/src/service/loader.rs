@@ -4,7 +4,6 @@
 //! Spec: RFC 9110/9112/9113, RFC 6265bis §5.2–§5.6, WHATWG Fetch §4.5.
 
 use std::collections::VecDeque;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 
 use ae_base::SiteKey;
 use ae_url::{Origin, Url};
@@ -143,36 +142,6 @@ pub fn store_response_cookies(
 #[must_use]
 pub(crate) const fn is_redirect(status: u16) -> bool {
     matches!(status, 301 | 302 | 303 | 307 | 308)
-}
-
-/// Resolves a host/port without blocking the reactor for IP literals and `localhost`.
-///
-/// Non-IP hostnames fall back to synchronous `ToSocketAddrs` until `NET-05`
-/// wires the asynchronous DNS resolver in `service/resolver.rs`.
-pub(crate) fn resolve_addrs(host: &str, port: u16) -> Result<Vec<SocketAddr>, ClientError> {
-    let bare = host
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host);
-    if let Ok(ip) = bare.parse::<IpAddr>() {
-        return Ok(vec![SocketAddr::new(ip, port)]);
-    }
-    if bare.eq_ignore_ascii_case("localhost") {
-        return Ok(vec![
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
-            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port),
-        ]);
-    }
-    let addrs: Vec<SocketAddr> = (bare, port)
-        .to_socket_addrs()
-        .map_err(|e| ClientError::Transport(format!("resolve {host}:{port}: {e}")))?
-        .collect();
-    if addrs.is_empty() {
-        return Err(ClientError::Transport(format!(
-            "resolve {host}:{port}: no addresses"
-        )));
-    }
-    Ok(addrs)
 }
 
 /// RFC 9113 §8.2.2 connection-specific fields forbidden in HTTP/2 headers.

@@ -15,6 +15,7 @@
 
 pub(crate) mod loader;
 mod reactor;
+pub mod resolver;
 #[cfg(test)]
 mod tests;
 
@@ -30,6 +31,7 @@ use ae_url::Origin;
 use crate::cache::HttpCache;
 use crate::client::{ClientError, NegotiatedProtocol, RedirectMode, Timeouts, shared_tls_config};
 use crate::cookies::{Cookie, CookieStore};
+use crate::dns::{ConnectionCandidate, ResolverConfig};
 use crate::headers::Headers;
 use crate::partition::NetworkPartitionKey;
 use crate::security::HstsStore;
@@ -39,6 +41,7 @@ pub use loader::{
     CookieSelection, is_same_site_for_cookies, select_cookie_header, store_response_cookies,
 };
 use reactor::{ReactorHandle, ReactorMsg};
+pub use resolver::{InitialTransport, ResolverStats, select_initial_transport};
 
 /// Default per-load flow-control credit (256 KiB).
 pub const DEFAULT_INITIAL_CREDIT: usize = 256 * 1024;
@@ -258,11 +261,52 @@ impl NetworkService {
         user_agent: UserAgent,
         tls_config: Arc<rustls::ClientConfig>,
     ) -> Result<Self, ClientError> {
-        let reactor = ReactorHandle::spawn(user_agent, tls_config)?;
+        Self::with_resolver_config(user_agent, tls_config, ResolverConfig::system())
+    }
+
+    /// Creates a service configured with explicit DNS transports, split-horizon
+    /// fallback, and Happy Eyeballs v3 pacing.
+    pub fn with_resolver_config(
+        user_agent: UserAgent,
+        tls_config: Arc<rustls::ClientConfig>,
+        resolver_config: ResolverConfig,
+    ) -> Result<Self, ClientError> {
+        let reactor = ReactorHandle::spawn(user_agent, tls_config, resolver_config)?;
         Ok(Self {
             reactor,
             next_id: AtomicU64::new(1),
         })
+    }
+
+    /// Resolves `(host, port, scheme)` asynchronously on the service's DNS worker
+    /// without blocking the reactor thread, returning Happy Eyeballs v3 candidates.
+    pub fn resolve_host(
+        &self,
+        partition: StoragePartitionId,
+        host: &str,
+        port: u16,
+        scheme: &str,
+    ) -> Result<Vec<ConnectionCandidate>, ClientError> {
+        let id = LoadId(self.next_id.fetch_add(1, Ordering::Relaxed));
+        let (reply, rx) = mpsc::channel();
+        self.reactor.send_msg(ReactorMsg::ResolveOnly {
+            id,
+            partition,
+            host: host.to_owned(),
+            port,
+            scheme: scheme.to_owned(),
+            reply,
+        })?;
+        rx.recv()
+            .map_err(|_| ClientError::Transport("reactor stopped before DNS reply".to_owned()))?
+    }
+
+    /// Returns a snapshot of async DNS cache and coalescing statistics.
+    pub fn resolver_stats(&self) -> Result<(ResolverStats, usize), ClientError> {
+        let (reply, rx) = mpsc::channel();
+        self.reactor.send_msg(ReactorMsg::ResolverStats { reply })?;
+        rx.recv()
+            .map_err(|_| ClientError::Transport("reactor stopped before stats reply".to_owned()))
     }
 
     /// Starts one request on the shared reactor thread.

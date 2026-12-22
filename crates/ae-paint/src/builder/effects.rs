@@ -80,7 +80,7 @@ use ae_style::ComputedStyle;
 use super::paint_rect;
 use crate::display::PaintPropertyTrees;
 use crate::properties::{
-    ClipNodeId, ClipShape, EffectNodeId, FilterEffect, ScrollNodeId, TransformNodeId,
+    ClipNodeId, ClipShape, EffectNodeId, FilterEffect, Matrix4, ScrollNodeId, TransformNodeId,
 };
 use clip::clip_path_plan;
 use clip::clip_plan;
@@ -174,9 +174,21 @@ pub struct PropertyDiagnostics {
 enum TransformPlan {
     /// No transform, or a transform list that composes to the identity matrix.
     Identity,
-    /// Local document-space matrix, origin already applied.
+    /// Local document-space 2D affine matrix, origin already applied.
     Local(AffineTransform),
-    /// A value this phase cannot represent; paint under it is suppressed.
+    /// Full 4x4 3D transform and/or container perspective, `preserve-3d`, or
+    /// `backface-visibility: hidden`.
+    Local3d {
+        /// Local 4x4 transform matrix (origin already applied).
+        matrix: Matrix4,
+        /// Container perspective matrix applied to direct children.
+        perspective: Option<Matrix4>,
+        /// `transform-style: preserve-3d`.
+        preserve_3d: bool,
+        /// `backface-visibility: hidden`.
+        backface_hidden: bool,
+    },
+    /// A value this phase cannot represent; counted without dropping subtrees.
     Unsupported,
 }
 
@@ -308,7 +320,7 @@ pub fn resolve_animated_property_values(
     let local = match transform_plan(style, border_box, &ctx, &mut diag) {
         TransformPlan::Identity => AffineTransform::IDENTITY,
         TransformPlan::Local(m) => m,
-        TransformPlan::Unsupported => return None,
+        TransformPlan::Local3d { .. } | TransformPlan::Unsupported => return None,
     };
     let (opacity, filter) = match effect_plan(style, &ctx, &mut diag) {
         EffectPlan::Identity => (1.0, FilterEffect::None),
@@ -424,19 +436,13 @@ pub(crate) fn install(
         return installed;
     }
 
-    let local_transform = match plan.transform {
-        TransformPlan::Local(local) => Some(local),
-        TransformPlan::Identity if force_nodes => Some(AffineTransform::IDENTITY),
-        TransformPlan::Identity | TransformPlan::Unsupported => None,
-    };
-    if let Some(local) = local_transform {
-        if let Ok(id) = trees.transforms.insert(parent.transform, local) {
-            installed.own.transform = id;
-            diagnostics.transform_nodes += 1;
-        } else {
-            diagnostics.property_node_failures += 1;
-        }
-    }
+    installed.own.transform = install_transform(
+        plan.transform,
+        parent.transform,
+        force_nodes,
+        trees,
+        diagnostics,
+    );
 
     if let EffectPlan::Group {
         opacity,
@@ -550,6 +556,59 @@ fn clip_shape_of(
         }
     }
 }
+fn install_transform(
+    plan: TransformPlan,
+    parent: TransformNodeId,
+    force_nodes: bool,
+    trees: &mut PaintPropertyTrees,
+    diagnostics: &mut PropertyDiagnostics,
+) -> TransformNodeId {
+    match plan {
+        TransformPlan::Local(local) => {
+            if let Ok(id) = trees.transforms.insert(parent, local) {
+                diagnostics.transform_nodes += 1;
+                id
+            } else {
+                diagnostics.property_node_failures += 1;
+                parent
+            }
+        }
+        TransformPlan::Local3d {
+            matrix,
+            perspective,
+            preserve_3d,
+            backface_hidden,
+        } => {
+            if let Ok(id) = trees.transforms.insert_3d(parent, matrix) {
+                if let Some(p) = perspective {
+                    trees.transforms.set_perspective(id, p);
+                }
+                if preserve_3d {
+                    trees.transforms.set_preserve_3d(id);
+                }
+                if backface_hidden {
+                    trees.transforms.set_backface_hidden(id);
+                }
+                diagnostics.transform_nodes += 1;
+                id
+            } else {
+                diagnostics.property_node_failures += 1;
+                parent
+            }
+        }
+        TransformPlan::Identity if force_nodes => {
+            if let Ok(id) = trees.transforms.insert(parent, AffineTransform::IDENTITY) {
+                diagnostics.transform_nodes += 1;
+                id
+            } else {
+                diagnostics.property_node_failures += 1;
+                parent
+            }
+        }
+        TransformPlan::Identity | TransformPlan::Unsupported => parent,
+    }
+}
+
 /// Narrows a computed number to `f32`, rejecting overflow to infinity.
 #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 fn finite(value: f64) -> Option<f32> {
@@ -634,15 +693,4 @@ fn angle_radians(value: &ComponentValue) -> Option<f32> {
         return Some(0.0);
     }
     finite(parse_angle(std::slice::from_ref(value)).ok()?.to_radians())
-}
-
-/// Whether a matrix is the exact identity.
-#[allow(clippy::float_cmp)]
-fn is_identity(matrix: AffineTransform) -> bool {
-    matrix.a == 1.0
-        && matrix.b == 0.0
-        && matrix.c == 0.0
-        && matrix.d == 1.0
-        && matrix.e == 0.0
-        && matrix.f == 0.0
 }

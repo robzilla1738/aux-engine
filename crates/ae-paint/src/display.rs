@@ -608,11 +608,29 @@ pub fn hit_test(
         if !clips_contain_point(point, item, trees)? {
             continue;
         }
-        let transform = trees.item_transform(item)?;
-        let Some(inverse) = transform.inverse() else {
-            continue;
+        let (local, hit_check) = if trees.transforms.has_3d(item.transform)? {
+            let world = trees.transforms.to_root_3d(item.transform)?;
+            let Some(unproj) = world.unproject_point(point) else {
+                continue;
+            };
+            let scroll = trees.scrolls.content_transform(item.scroll)?;
+            let Some(scroll_inv) = scroll.inverse() else {
+                continue;
+            };
+            let pt = scroll_inv.transform_point(unproj);
+            let skip = trees.transforms.is_backface_hidden(item.transform)
+                && world.is_backface_at(pt.x, pt.y);
+            (pt, !skip)
+        } else {
+            let transform = trees.item_transform(item)?;
+            let Some(inverse) = transform.inverse() else {
+                continue;
+            };
+            (inverse.transform_point(point), true)
         };
-        let local = inverse.transform_point(point);
+        if !hit_check {
+            continue;
+        }
         let hit = match &item.kind {
             DisplayItemKind::SolidRect { rect, .. }
             | DisplayItemKind::RepeatedImage { rect, .. }

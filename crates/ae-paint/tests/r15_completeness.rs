@@ -419,17 +419,14 @@ fn drop_shadow_renders_and_unsupported_values_never_drop_subtree() -> TestResult
     assert_eq!(r.image.pixel(4, 4), Some([255, 0, 0, 255])); // source over shadow
     assert_eq!(r.image.pixel(15, 15), Some([0, 0, 0, 255])); // offset shadow
 
-    // Negative test: unsupported matrix3d + url(#missing) + bogus blend + bogus overflow
+    // Negative test: unsupported transform fn + url(#missing) + bogus blend + bogus overflow
     // MUST increment diagnostics honestly and NEVER drop the box or its child!
     let bad_parent_layout = styles(&[("display", "block"), ("width", "30px"), ("height", "30px")]);
     let bad_parent = styles(&[
         ("display", "block"),
         ("width", "30px"),
         ("height", "30px"),
-        (
-            "transform",
-            "matrix3d(1,0,0,0.01, 0,1,0,0, 0,0,1,0, 0,0,0,1)",
-        ),
+        ("transform", "skew(bogus)"),
         ("filter", "url(#missing-filter)"),
         ("mix-blend-mode", "not-a-mode"),
         ("overflow-x", "bogus"),

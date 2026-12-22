@@ -15,6 +15,7 @@ pub mod builder;
 pub mod cache;
 pub mod display;
 pub mod lower;
+mod lower_3d;
 pub mod properties;
 
 pub use builder::effects::{AnimatedPropertyHandles, resolve_animated_property_values};
@@ -39,7 +40,7 @@ pub use lower::{
 };
 pub use properties::{
     ClipNode, ClipNodeId, ClipShape, ClipTree, EffectNode, EffectNodeId, EffectTree, FilterEffect,
-    ScrollNode, ScrollNodeId, ScrollTree, TransformNode, TransformNodeId, TransformTree,
+    Matrix4, ScrollNode, ScrollNodeId, ScrollTree, TransformNode, TransformNodeId, TransformTree,
 };
 
 /// Errors returned by paint validation, hit testing, and lowering.

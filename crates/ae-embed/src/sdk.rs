@@ -207,8 +207,11 @@ impl Engine {
             .quota_bytes
             .unwrap_or(ae_runtime::DEFAULT_STORAGE_QUOTA);
         let storage = match (spec.persistent, spec.profile_dir.as_deref()) {
+            // Each profile directory isolates one on-disk store; keep its internal
+            // bucket partition id fixed so reopening directories in a different order
+            // (or moving the profile directory) never hides persisted localStorage.
             (true, Some(dir)) => ae_runtime::WebStorageRuntime::open(
-                ae_base::StoragePartitionId::new(id),
+                ae_base::StoragePartitionId::new(0),
                 dir,
                 quota,
                 ae_runtime::WEB_STORAGE_BOTTLE_QUOTA,
@@ -1311,6 +1314,74 @@ mod tests {
             .map_err(|e| e.to_string())?;
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(got, "light");
+        Ok(())
+    }
+
+    #[test]
+    fn reopened_profile_directories_keep_local_storage_regardless_of_open_order()
+    -> Result<(), String> {
+        let dir_a = std::env::temp_dir().join(format!(
+            "ae-embed-sto02-order-a-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|e| e.to_string())?
+                .as_nanos()
+        ));
+        let dir_b = std::env::temp_dir().join(format!(
+            "ae-embed-sto02-order-b-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|e| e.to_string())?
+                .as_nanos()
+        ));
+        let surface = HostSurface::Headless {
+            width: 64,
+            height: 48,
+        };
+        let doc = "<!doctype html><html><body>ok</body></html>";
+
+        let mut engine1 = Engine::new(EngineConfig::default()).map_err(|e| e.to_string())?;
+        let part_a = engine1
+            .open_partition(PartitionSpec::persistent_at("a", &dir_a))
+            .map_err(|e| e.to_string())?;
+        let part_b = engine1
+            .open_partition(PartitionSpec::persistent_at("b", &dir_b))
+            .map_err(|e| e.to_string())?;
+        let mut view_b = part_b
+            .create_view(surface.clone(), Box::new(AllowAllDelegate))
+            .map_err(|e| e.to_string())?;
+        view_b
+            .navigate_html("https://app.example/start", doc)
+            .map_err(|e| e.to_string())?;
+        view_b
+            .evaluate("localStorage.setItem('token','persisted-value');")
+            .map_err(|e| e.to_string())?;
+        part_b.sync_storage().map_err(|e| e.to_string())?;
+        part_a.sync_storage().map_err(|e| e.to_string())?;
+        drop(view_b);
+        drop(part_b);
+        drop(part_a);
+        let _ = engine1;
+
+        // Reopen dir_b first (with a different ephemeral Engine partition counter).
+        let mut engine2 = Engine::new(EngineConfig::default()).map_err(|e| e.to_string())?;
+        let part_b2 = engine2
+            .open_partition(PartitionSpec::persistent_at("b-reopened", &dir_b))
+            .map_err(|e| e.to_string())?;
+        let mut view_b2 = part_b2
+            .create_view(surface, Box::new(AllowAllDelegate))
+            .map_err(|e| e.to_string())?;
+        view_b2
+            .navigate_html("https://app.example/reopen", doc)
+            .map_err(|e| e.to_string())?;
+        let got = view_b2
+            .evaluate("localStorage.getItem('token')")
+            .map_err(|e| e.to_string())?;
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+        assert_eq!(got, "persisted-value");
         Ok(())
     }
 }

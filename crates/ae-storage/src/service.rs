@@ -338,13 +338,19 @@ impl StorageService {
     ) -> Result<StorageTx, StorageError> {
         self.ensure_bucket(key, per_bucket_quota)?;
         let clock = self.next_clock();
-        let entry = self
-            .buckets
-            .get_mut(key)
-            .ok_or(StorageError::UnknownOrigin)?;
-        entry.meta.last_used = clock;
-        let store = entry.store.as_ref().ok_or(StorageError::Corrupt)?;
-        Ok(store.begin(mode))
+        let (meta_snapshot, tx) = {
+            let entry = self
+                .buckets
+                .get_mut(key)
+                .ok_or(StorageError::UnknownOrigin)?;
+            entry.meta.last_used = clock;
+            let store = entry.store.as_ref().ok_or(StorageError::Corrupt)?;
+            (entry.meta.clone(), store.begin(mode))
+        };
+        if matches!(mode, TxMode::ReadOnly) {
+            self.save_bucket_meta(key, &meta_snapshot)?;
+        }
+        Ok(tx)
     }
 
     /// Returns a read-only snapshot of `key`, creating the bucket if absent.
@@ -394,6 +400,29 @@ impl StorageService {
         let other_usage = self.total_usage().saturating_sub(current_target);
         let projected = other_usage.saturating_add(tx.used());
         if projected > self.total_quota {
+            let evictable = self
+                .buckets
+                .iter()
+                .filter(|(k, entry)| *k != key && !entry.meta.persisted)
+                .fold(0u64, |acc, (_, entry)| {
+                    acc.saturating_add(
+                        entry
+                            .store
+                            .as_ref()
+                            .map_or(entry.meta.cached_usage, BucketStore::used),
+                    )
+                });
+            if tx.used() > self.total_quota
+                || other_usage
+                    .saturating_sub(evictable)
+                    .saturating_add(tx.used())
+                    > self.total_quota
+            {
+                return Err(StorageError::QuotaExceeded {
+                    used: projected.saturating_sub(evictable),
+                    quota: self.total_quota,
+                });
+            }
             let shortfall = projected - self.total_quota;
             let freed = self.evict_lru_except(key, shortfall)?;
             if other_usage.saturating_sub(freed).saturating_add(tx.used()) > self.total_quota {
@@ -650,6 +679,9 @@ fn decode_registry_entry(bytes: &[u8]) -> Result<(StorageBucketKey, BucketMeta),
     };
     let rest = bytes.get(33..).ok_or(StorageError::Corrupt)?;
     let (dir_name, rest) = read_str(rest)?;
+    if !is_sha256_hex(&dir_name) {
+        return Err(StorageError::Corrupt);
+    }
     let (top_level_site, rest) = read_str(rest)?;
     let (origin, rest) = read_str(rest)?;
     let (bucket, rest) = read_str(rest)?;
@@ -671,6 +703,12 @@ fn decode_registry_entry(bytes: &[u8]) -> Result<(StorageBucketKey, BucketMeta),
             cached_usage,
         },
     ))
+}
+
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
 }
 
 fn validate_part(s: &str) -> Result<(), StorageError> {
@@ -822,6 +860,7 @@ mod tests {
         let ka = key(1, "a.example", "https://a.example", "default")?;
         let kb = key(1, "b.example", "https://b.example", "default")?;
         let kc = key(1, "c.example", "https://c.example", "default")?;
+        let kd = key(1, "d.example", "https://d.example", "default")?;
 
         let write_str = |svc: &mut StorageService,
                          k: &StorageBucketKey,
@@ -841,7 +880,7 @@ mod tests {
         write_str(&mut svc, &kb, &"b".repeat(250))?;
         write_str(&mut svc, &kc, &"c".repeat(250))?;
         svc.persist(&kc)?;
-        // Touch ka so kb becomes least recently used.
+        // Read-touch ka so kb becomes LRU across restart even when a fourth bucket writes.
         let _ = svc.begin(&ka, TxMode::ReadOnly, 10_000)?;
         svc.sync_all()?;
         drop(svc);
@@ -850,12 +889,60 @@ mod tests {
         assert!(reopened.is_persisted(&kc)?);
         assert!(!reopened.is_persisted(&kb)?);
 
-        // Write large entry to ka forcing eviction of best-effort kb while preserving persisted kc.
-        write_str(&mut reopened, &ka, &"x".repeat(700))?;
+        // Write to fourth bucket kd forcing eviction of best-effort kb while keeping
+        // read-touched ka and persisted kc intact.
+        write_str(&mut reopened, &kd, &"x".repeat(250))?;
         assert_eq!(reopened.estimate(&kb)?.usage, 0);
-        assert!(reopened.estimate(&kc)?.usage > 0);
         assert!(reopened.estimate(&ka)?.usage > 0);
-        assert_eq!(reopened.estimate(&ka)?.quota, 2_000);
+        assert!(reopened.estimate(&kc)?.usage > 0);
+        assert!(reopened.estimate(&kd)?.usage > 0);
+        assert_eq!(reopened.estimate(&kd)?.quota, 2_000);
+        Ok(())
+    }
+
+    #[test]
+    fn unsatisfiable_commit_returns_quota_exceeded_without_evicting_other_buckets()
+    -> Result<(), StorageError> {
+        let dir = TempDir::new("atomic-quota");
+        let mut svc = StorageService::open(&dir.0, 2_000)?;
+        let area = WebStorageArea::local(b"default".to_vec())?;
+        let ka = key(1, "a.example", "https://a.example", "default")?;
+        let kb = key(1, "b.example", "https://b.example", "default")?;
+        let kc = key(1, "c.example", "https://c.example", "default")?;
+        let kd = key(1, "d.example", "https://d.example", "default")?;
+
+        let write_str = |svc: &mut StorageService,
+                         k: &StorageBucketKey,
+                         val: &str|
+         -> Result<u64, StorageError> {
+            let mut tx = svc.begin(k, TxMode::ReadWrite, 10_000)?;
+            tx.web_storage_set_with_quota(
+                &area,
+                &"v".encode_utf16().collect::<Vec<_>>(),
+                &val.encode_utf16().collect::<Vec<_>>(),
+                10_000,
+            )?;
+            svc.commit(k, tx)
+        };
+
+        write_str(&mut svc, &ka, &"a".repeat(200))?;
+        write_str(&mut svc, &kb, &"b".repeat(200))?;
+        let a_before = svc.estimate(&ka)?.usage;
+        let b_before = svc.estimate(&kb)?.usage;
+
+        // Case 1: single transaction alone exceeds total_quota.
+        let err = write_str(&mut svc, &kc, &"z".repeat(1_200));
+        assert!(matches!(err, Err(StorageError::QuotaExceeded { .. })));
+        assert_eq!(svc.estimate(&ka)?.usage, a_before);
+        assert_eq!(svc.estimate(&kb)?.usage, b_before);
+
+        // Case 2: transaction fits under total_quota alone, but persisted buckets leave
+        // insufficient headroom even after counting all evictable best-effort bytes.
+        svc.persist(&ka)?;
+        let err = write_str(&mut svc, &kd, &"p".repeat(800));
+        assert!(matches!(err, Err(StorageError::QuotaExceeded { .. })));
+        assert_eq!(svc.estimate(&ka)?.usage, a_before);
+        assert_eq!(svc.estimate(&kb)?.usage, b_before);
         Ok(())
     }
 }

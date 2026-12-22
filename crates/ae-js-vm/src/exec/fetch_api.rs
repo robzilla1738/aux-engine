@@ -1915,7 +1915,10 @@ impl<'gc> Interp<'gc> {
         let len = bytes.len();
         let handle = self
             .scope
-            .insert_external(ExternalTypeTag::BACKING_STORE, bytes)
+            .insert_external(
+                ExternalTypeTag::BACKING_STORE,
+                crate::buffer::DataBlock::owned(bytes),
+            )
             .map_err(fail_gc)?;
         let proto = self.array_buffer_proto;
         let buffer = match self.alloc_with(|token| {
@@ -1927,9 +1930,10 @@ impl<'gc> Interp<'gc> {
         }) {
             Ok(cell) => cell,
             Err(fail) => {
-                let _ = self
-                    .scope
-                    .remove_external::<Vec<u8>>(handle, ExternalTypeTag::BACKING_STORE);
+                let _ = self.scope.remove_external::<crate::buffer::DataBlock>(
+                    handle,
+                    ExternalTypeTag::BACKING_STORE,
+                );
                 return Err(fail);
             }
         };

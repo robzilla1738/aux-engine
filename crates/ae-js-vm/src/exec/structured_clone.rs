@@ -549,7 +549,7 @@ impl<'gc> Interp<'gc> {
         }
         let len = self
             .scope
-            .external::<Vec<u8>>(
+            .external::<crate::buffer::DataBlock>(
                 ExternalHandle::from_raw(handle),
                 ExternalTypeTag::BACKING_STORE,
             )
@@ -566,13 +566,15 @@ impl<'gc> Interp<'gc> {
     fn buffer_bytes(&mut self, handle: u32, len: u64) -> Result<Vec<u8>, Fail<'gc>> {
         let store = self
             .scope
-            .external::<Vec<u8>>(
+            .external::<crate::buffer::DataBlock>(
                 ExternalHandle::from_raw(handle),
                 ExternalTypeTag::BACKING_STORE,
             )
             .map_err(fail_gc)?;
-        let len = usize::try_from(len).unwrap_or(store.len()).min(store.len());
-        Ok(store.get(..len).unwrap_or(&[]).to_vec())
+        Ok(store.with_bytes(|slice| {
+            let len = usize::try_from(len).unwrap_or(slice.len()).min(slice.len());
+            slice.get(..len).unwrap_or(&[]).to_vec()
+        }))
     }
 
     /// `DetachArrayBuffer` for a transferred source: the backing store is freed
@@ -587,7 +589,7 @@ impl<'gc> Interp<'gc> {
             .finalization_unregister(self.buffer_registry, u64::from(handle.raw()));
         let _ = self
             .scope
-            .remove_external::<Vec<u8>>(handle, ExternalTypeTag::BACKING_STORE);
+            .remove_external::<crate::buffer::DataBlock>(handle, ExternalTypeTag::BACKING_STORE);
         self.scope
             .mutate_cell(cell, |object, _| {
                 object.primitive_id = 0;

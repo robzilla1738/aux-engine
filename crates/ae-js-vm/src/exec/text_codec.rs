@@ -214,7 +214,7 @@ impl<'gc> Interp<'gc> {
         let fits = {
             let store = self
                 .scope
-                .external::<Vec<u8>>(
+                .external::<crate::buffer::DataBlock>(
                     ExternalHandle::from_raw(raw),
                     ExternalTypeTag::BACKING_STORE,
                 )
@@ -227,16 +227,18 @@ impl<'gc> Interp<'gc> {
         let (read, written) = {
             let store = self
                 .scope
-                .external_mut::<Vec<u8>>(
+                .external_mut::<crate::buffer::DataBlock>(
                     ExternalHandle::from_raw(raw),
                     ExternalTypeTag::BACKING_STORE,
                 )
                 .map_err(fail_gc)?;
-            let dst = store
-                .get_mut(offset..end)
-                .ok_or_else(|| host("Uint8Array byte span disappeared"))?;
-            let result = TextEncoder::new().encode_into(&source, dst);
-            (result.read, result.written)
+            store.with_bytes_mut(|slice| {
+                let Some(dst) = slice.get_mut(offset..end) else {
+                    return Err(host("Uint8Array byte span disappeared"));
+                };
+                let result = TextEncoder::new().encode_into(&source, dst);
+                Ok((result.read, result.written))
+            })?
         };
         let out = self.new_object()?;
         let Some(cell) = out.cell else {
@@ -525,12 +527,12 @@ impl<'gc> Interp<'gc> {
         }
         let store = self
             .scope
-            .external::<Vec<u8>>(
+            .external::<crate::buffer::DataBlock>(
                 ExternalHandle::from_raw(raw),
                 ExternalTypeTag::BACKING_STORE,
             )
             .map_err(fail_gc)?;
-        Ok(store.clone())
+        Ok(store.to_vec())
     }
 
     /// Validates the `[AllowShared] Uint8Array` destination of `encodeInto`
@@ -564,7 +566,7 @@ impl<'gc> Interp<'gc> {
             }
             let store = self
                 .scope
-                .external::<Vec<u8>>(
+                .external::<crate::buffer::DataBlock>(
                     ExternalHandle::from_raw(raw),
                     ExternalTypeTag::BACKING_STORE,
                 )
@@ -593,7 +595,10 @@ impl<'gc> Interp<'gc> {
         let len = bytes.len();
         let handle = self
             .scope
-            .insert_external(ExternalTypeTag::BACKING_STORE, bytes)
+            .insert_external(
+                ExternalTypeTag::BACKING_STORE,
+                crate::buffer::DataBlock::owned(bytes),
+            )
             .map_err(fail_gc)?;
         let buffer_proto = self.array_buffer_proto;
         let buffer = match self.alloc_with(|token| {
@@ -605,9 +610,10 @@ impl<'gc> Interp<'gc> {
         }) {
             Ok(cell) => cell,
             Err(fail) => {
-                let _ = self
-                    .scope
-                    .remove_external::<Vec<u8>>(handle, ExternalTypeTag::BACKING_STORE);
+                let _ = self.scope.remove_external::<crate::buffer::DataBlock>(
+                    handle,
+                    ExternalTypeTag::BACKING_STORE,
+                );
                 return Err(fail);
             }
         };

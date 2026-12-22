@@ -289,6 +289,17 @@ impl Instance {
                             kind: FuncInstKind::Host(HostFn(func)),
                         },
                     )?,
+                    ImportValue::HostSlot(slot) => allocate_func(
+                        &mut inner,
+                        FuncInst {
+                            ty,
+                            canon_key: module
+                                .func_def_type(import.index)
+                                .map(|ty| ty.canon_key.clone())
+                                .unwrap_or_default(),
+                            kind: FuncInstKind::HostSlot(slot),
+                        },
+                    )?,
                     ImportValue::SharedFunc(address) => {
                         let actual = inner
                             .funcs
@@ -1100,6 +1111,73 @@ impl SharedMemory {
     pub fn grow(&self, delta: u32) -> Option<u64> {
         self.0.borrow().grow_pages(u64::from(delta))
     }
+
+    /// Monotonic generation bumped on every successful `memory.grow`.
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.0.borrow().generation()
+    }
+
+    /// Whether this memory was constructed with `shared: true`.
+    #[must_use]
+    pub fn is_shared(&self) -> bool {
+        self.0.borrow().is_shared()
+    }
+
+    /// Borrows the linear memory bytes directly under its lock (zero copy).
+    pub fn with_bytes<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
+        self.0.borrow().with_bytes(f)
+    }
+
+    /// Mutably borrows the linear memory bytes directly under its lock (zero copy).
+    pub fn with_bytes_mut<R>(&self, f: impl FnOnce(&mut [u8]) -> R) -> R {
+        self.0.borrow().with_bytes_mut(f)
+    }
+}
+
+impl MemoryCoreHandle {
+    /// Current size in bytes.
+    #[must_use]
+    pub fn byte_len(&self) -> u64 {
+        let len = LinearMemory {
+            core: self.0.clone(),
+        }
+        .byte_len();
+        u64::try_from(len).unwrap_or(u64::MAX)
+    }
+
+    /// Monotonic generation bumped on every successful `memory.grow`.
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        LinearMemory {
+            core: self.0.clone(),
+        }
+        .generation()
+    }
+
+    /// Borrows the linear memory bytes directly under its lock (zero copy).
+    pub fn with_bytes<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
+        LinearMemory {
+            core: self.0.clone(),
+        }
+        .with_bytes(f)
+    }
+
+    /// Mutably borrows the linear memory bytes directly under its lock (zero copy).
+    pub fn with_bytes_mut<R>(&self, f: impl FnOnce(&mut [u8]) -> R) -> R {
+        LinearMemory {
+            core: self.0.clone(),
+        }
+        .with_bytes_mut(f)
+    }
+
+    /// Grows by `delta` pages, returning the previous size in pages.
+    pub fn grow(&self, delta: u32) -> Option<u64> {
+        LinearMemory {
+            core: self.0.clone(),
+        }
+        .grow_pages(u64::from(delta))
+    }
 }
 
 impl SharedGlobal {
@@ -1199,9 +1277,96 @@ impl Store {
     pub fn new_global(&self, value: Value) -> SharedGlobal {
         SharedGlobal::new(value)
     }
+
+    /// Allocates a fresh store-wide tag identity for `WebAssembly.Tag` / `JSTag`.
+    #[must_use]
+    pub fn new_tag(&self) -> u32 {
+        fresh_tag_identity()
+    }
+
+    /// Resumes a suspended Wasm invocation after completing a cooperative host call.
+    ///
+    /// # Errors
+    /// Traps on signature mismatch, host trap, or invalid continuation state.
+    pub fn resume_call(
+        &self,
+        session: CallSession,
+        expected_results: &[ValType],
+        outcome: Result<Vec<Value>, HostAbort>,
+    ) -> Result<CallStep, Error> {
+        self.borrow_mut()
+            .resume_session(session, expected_results, outcome)
+    }
 }
 
 impl Instance {
+    /// Instantiates a module in `store` without invoking its `(start $fn)`
+    /// function, returning `(instance, start_func_addr)`.
+    ///
+    /// # Errors
+    /// Fails on import, memory, table, global, element, or data link errors.
+    pub fn instantiate_in_store_deferred_start(
+        module: &Module,
+        import_values: Vec<ImportValue>,
+        store: &Store,
+    ) -> Result<(Self, Option<u32>), Error> {
+        let mut copy = module.clone();
+        copy.start = None;
+        let instance = Self::instantiate_in_store(&copy, import_values, store)?;
+        let start_addr = match module.start {
+            Some(index) => {
+                let inner = store.borrow();
+                let env = inner
+                    .instances
+                    .get(instance.env)
+                    .ok_or(Error::broken("instance"))?;
+                Some(
+                    *env.funcs
+                        .get(to_index(index)?)
+                        .ok_or(Error::broken("start"))?,
+                )
+            }
+            None => None,
+        };
+        Ok((instance, start_addr))
+    }
+
+    /// Starts a stepped call to exported function `name` without holding the
+    /// store borrow across host calls.
+    ///
+    /// # Errors
+    /// The export is missing, arguments mismatch, or execution traps.
+    pub fn start_call(&self, name: &str, args: &[Value]) -> Result<CallStep, Error> {
+        let (func, sig) = {
+            let inner = self.store.borrow();
+            let env = inner
+                .instances
+                .get(self.env)
+                .ok_or(Error::broken("instance"))?;
+            let index = export_index(&env.module, name, ExportKind::Func)?;
+            let sig = env.module.func_type(index)?.clone();
+            let func = *env
+                .funcs
+                .get(to_index(index)?)
+                .ok_or(Error::broken("function"))?;
+            (func, sig)
+        };
+        if args.len() != sig.params.len() {
+            return Err(Error::invalid("argument count"));
+        }
+        let mut inner = self.store.borrow_mut();
+        inner.start_session(func, args.to_vec())
+    }
+
+    /// Starts a stepped call to a store-wide function address.
+    ///
+    /// # Errors
+    /// The address is invalid or execution traps.
+    pub fn start_call_addr(&self, address: u32, args: &[Value]) -> Result<CallStep, Error> {
+        let mut inner = self.store.borrow_mut();
+        inner.start_session(address, args.to_vec())
+    }
+
     /// Calls a store-wide function address. Table entries and `SharedFunc`
     /// imports carry this identity.
     ///
@@ -1236,5 +1401,34 @@ impl Module {
         self.globals
             .get(usize::try_from(export.index).ok()?)
             .map(|global| global.ty)
+    }
+
+    /// Parameter types of an imported tag.
+    #[must_use]
+    pub fn imported_tag_type(&self, import: &crate::Import) -> Option<Vec<ValType>> {
+        if import.kind != ImportKind::Tag {
+            return None;
+        }
+        let type_idx = *self.tags.get(usize::try_from(import.index).ok()?)?;
+        let def = self.types.get(usize::try_from(type_idx).ok()?)?;
+        match &def.composite {
+            crate::types::Composite::Func(func) => Some(func.params.clone()),
+            _ => None,
+        }
+    }
+
+    /// Parameter types of an exported tag.
+    #[must_use]
+    pub fn exported_tag_type(&self, name: &str) -> Option<Vec<ValType>> {
+        let export = self
+            .exports
+            .iter()
+            .find(|export| export.name == name && export.kind == ExportKind::Tag)?;
+        let type_idx = *self.tags.get(usize::try_from(export.index).ok()?)?;
+        let def = self.types.get(usize::try_from(type_idx).ok()?)?;
+        match &def.composite {
+            crate::types::Composite::Func(func) => Some(func.params.clone()),
+            _ => None,
+        }
     }
 }

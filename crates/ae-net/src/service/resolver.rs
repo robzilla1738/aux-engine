@@ -381,6 +381,7 @@ impl HappyEyeballsRacer {
             }
             match TcpStream::connect(cand.addr) {
                 Ok(tcp) => {
+                    let _ = tcp.set_nodelay(true);
                     let attempt_id = self.next_attempt_id;
                     self.next_attempt_id += 1;
                     let idx = self.attempts.len();

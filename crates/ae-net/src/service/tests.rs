@@ -313,6 +313,7 @@ fn cancel_resets_h2_stream_within_5ms() -> Result<(), Box<dyn std::error::Error>
     let server = thread::spawn(
         move || -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             let (mut tcp, _) = listener.accept()?;
+            let _ = tcp.set_nodelay(true);
             tcp.set_read_timeout(Some(Duration::from_secs(2)))?;
             let mut tls = ServerConnection::new(server_cfg)?;
             let mut h2 = H2Connection::new(H2Role::Server);

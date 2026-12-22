@@ -14,6 +14,7 @@ import {
 
 export const REQUIRED_TEMPLATE_TOKENS = [
   "SCOREBOARD_SUMMARY",
+  "SPEC_NORTH_STAR",
   "OTHER_GATES",
   "CI_AND_VERIFICATION",
   "MEASURED_RENDERING",
@@ -101,12 +102,13 @@ function renderMetricTable(rows: MetricRow[], emptyMessage: string): string {
 
 function renderScoreboardSummary(dashboard: ScoreboardDashboard): string {
   const counts = dashboard.summary.gateCounts;
+  const pendingPart = counts.pending > 0 ? `, **${counts.pending} pending**` : "";
   const lines = [
-    `Generated from **${formatInteger(dashboard.summary.receiptCount)}** evidence receipt${dashboard.summary.receiptCount === 1 ? "" : "s"}. Gate states: **${counts.pass} pass**, **${counts.fail} fail**, **${counts.pending} pending**, **${counts.unmeasured} unmeasured**. Receipt-backed regressions: **${dashboard.summary.regressionCount}**. Ranked failures: **${dashboard.summary.failureCount}**. Parse errors: **${dashboard.summary.parseErrorCount}**.`,
+    `Generated from **${formatInteger(dashboard.summary.receiptCount)}** evidence receipt${dashboard.summary.receiptCount === 1 ? "" : "s"}. Gate states: **${counts.pass} pass**, **${counts.fail} fail**, **${counts.unrun} unrun**, **${counts.stale} stale**, **${counts.inconclusive} inconclusive**, **${counts.unmeasured} unmeasured**${pendingPart}. Receipt-backed regressions: **${dashboard.summary.regressionCount}**. Ranked failures: **${dashboard.summary.failureCount}**. Parse errors: **${dashboard.summary.parseErrorCount}**.`,
     "",
     STATUS_TIP_NOTE,
     "",
-    "The machine-readable dashboard JSON records `engineTipSha`, each gate's `tipMatch` (`match`, `mismatch`, `missing`, or `unmeasured`), and every ranked failure.",
+    "The machine-readable dashboard JSON records `engineTipSha`, each gate's `tipMatch` (`match`, `ancestor-clean`, `mismatch`, `missing`, or `unmeasured`), `reconciliationErrors`, and every ranked failure.",
   ];
   if (dashboard.parseErrors.length > 0) {
     lines.push("", "### Receipt parse errors", "");
@@ -115,10 +117,27 @@ function renderScoreboardSummary(dashboard: ScoreboardDashboard): string {
   return lines.join("\n");
 }
 
+function renderSpecNorthStar(dashboard: ScoreboardDashboard): string {
+  const gates = dashboard.gates
+    .filter((gate) => gate.specRow !== null)
+    .toSorted((a, b) => (a.specRow ?? "").localeCompare(b.specRow ?? ""));
+  if (gates.length === 0) return "No SPEC.md §1 north-star gates are configured.";
+  const rows = gates.map(
+    (gate) =>
+      `| ${cell(gate.specRow ?? gate.id)} | \`${gate.id}\` | \`${gate.status}\` | ${cell(gate.summary)} | ${receiptCell(gate)} | ${engineShaCell(gate)} |`,
+  );
+  return [
+    "| SPEC.md §1 row | Gate ID | Status | Result | Receipt | Receipt engine SHA |",
+    "| --- | --- | --- | --- | --- | --- |",
+    ...rows,
+  ].join("\n");
+}
+
 function renderOtherGates(dashboard: ScoreboardDashboard): string {
   const shown = new Set<string>();
   for (const gate of dashboard.gates) {
     const special =
+      gate.specRow !== null ||
       gate.category === "ci" ||
       gate.id.startsWith("reftest/") ||
       gate.id.startsWith("wpt/css/") ||
@@ -283,9 +302,13 @@ function renderFailureQueue(dashboard: ScoreboardDashboard): string {
 
 function renderUnmeasuredGates(dashboard: ScoreboardDashboard): string {
   const gates = dashboard.gates.filter(
-    (gate) => gate.status === "unmeasured" || gate.status === "pending",
+    (gate) =>
+      gate.status === "unmeasured" ||
+      gate.status === "unrun" ||
+      gate.status === "inconclusive" ||
+      gate.status === "pending",
   );
-  if (gates.length === 0) return "Every catalogued gate has a pass or fail receipt.";
+  if (gates.length === 0) return "Every catalogued gate has a pass, fail, or stale receipt.";
   const rows = gates.map(
     (gate) =>
       `| ${cell(gate.title)} | \`${gate.status}\` | ${cell(gate.summary)} | ${receiptCell(gate)} |`,
@@ -302,6 +325,7 @@ function renderUnmeasuredGates(dashboard: ScoreboardDashboard): string {
 export function renderStatus(dashboard: ScoreboardDashboard, template: string): string {
   const sections: Record<(typeof REQUIRED_TEMPLATE_TOKENS)[number], string> = {
     SCOREBOARD_SUMMARY: renderScoreboardSummary(dashboard),
+    SPEC_NORTH_STAR: renderSpecNorthStar(dashboard),
     OTHER_GATES: renderOtherGates(dashboard),
     CI_AND_VERIFICATION: renderCiSection(dashboard),
     MEASURED_RENDERING: renderRenderingSection(dashboard),

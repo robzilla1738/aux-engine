@@ -129,9 +129,10 @@ function gateById(dashboard: ScoreboardDashboard, id: string) {
   return gate;
 }
 
-test("aggregates pass, fail, pending, and unmeasured gate states without claiming unrun gates", () => {
+test("aggregates pass, fail, unrun, stale, inconclusive, and unmeasured gate states without claiming unrun gates", () => {
   const root = makeRepo();
-  writeJson(root, "evidence/moonshot05/pass.json", m05Receipt("custom/pass", "pass", TIP_A, {
+  writeJson(root, "evidence/conformance/pass.receipt.json", makeV2Receipt({ gate: "custom/pass" }));
+  writeJson(root, "evidence/moonshot05/legacy-pass.json", m05Receipt("custom/legacy-pass", "pass", TIP_A, {
     counts: { passed: 10, failed: 0, errors: 0, skipped: 0, total: 10 },
   }));
   writeJson(root, "evidence/moonshot05/fail.json", m05Receipt("custom/fail", "fail", TIP_A, {
@@ -139,14 +140,17 @@ test("aggregates pass, fail, pending, and unmeasured gate states without claimin
     failures: [{ id: "f1", detail: "two tests fail", testsBlocked: 2, sitesBlocked: 0 }],
   }));
   writeJson(root, "evidence/moonshot05/pending.json", m05Receipt("custom/pending", "pending", TIP_A));
-  writeJson(root, "evidence/moonshot05/wpt-full.json", m05Receipt("wpt/full-corpus", "pass", TIP_A));
-  writeJson(root, "evidence/moonshot05/tier0.json", m05Receipt("test262/full/tier0-interpreter", "pass", TIP_A));
-  writeJson(root, "evidence/moonshot05/tier2.json", m05Receipt("test262/full/tier2-fast-optimizing-jit", "fail", TIP_A));
+  writeJson(root, "evidence/conformance/wpt-full.receipt.json", makeV2Receipt({ gate: "wpt/full-corpus" }));
+  writeJson(root, "evidence/conformance/tier0.receipt.json", makeV2Receipt({ gate: "test262/full/tier0-interpreter" }));
+  writeJson(root, "evidence/moonshot05/tier2.json", m05Receipt("test262/full/tier2-fast-optimizing-jit", "fail", TIP_A, {
+    counts: { passed: 9, failed: 1, errors: 0, skipped: 0, total: 10 },
+  }));
 
   const dashboard = loadAndBuild(root, TIP_A);
   assert.equal(gateById(dashboard, "custom/pass").status, "pass");
+  assert.equal(gateById(dashboard, "custom/legacy-pass").status, "stale");
   assert.equal(gateById(dashboard, "custom/fail").status, "fail");
-  assert.equal(gateById(dashboard, "custom/pending").status, "pending");
+  assert.equal(gateById(dashboard, "custom/pending").status, "inconclusive");
   assert.equal(gateById(dashboard, "ci/linux-arm64").status, "unmeasured");
   assert.equal(gateById(dashboard, "wpt/full-corpus").status, "pass");
   assert.equal(gateById(dashboard, "test262/full/tier1-baseline-jit").status, "unmeasured");
@@ -166,13 +170,18 @@ test("Test262 receipts without an explicit failed field count every non-passing 
       "tier1-baseline-jit": { passed: 0, total: 3, deoptimized: 2, unavailable: 1 },
       "tier2-fast-optimizing-jit": { passed: 2, total: 3, unavailable: 1 },
     },
-    case_results: {},
+    case_results: {
+      "a.js": { "tier0-interpreter": "interpreted", "tier1-baseline-jit": "deoptimized", "tier2-fast-optimizing-jit": "emitted" },
+      "b.js": { "tier0-interpreter": "interpreted", "tier1-baseline-jit": "deoptimized", "tier2-fast-optimizing-jit": "emitted" },
+      "c.js": { "tier0-interpreter": "interpreted", "tier1-baseline-jit": "unavailable", "tier2-fast-optimizing-jit": "unavailable" },
+    },
   });
   const dashboard = loadAndBuild(root, TIP_A);
   const tier0 = gateById(dashboard, "test262/subset/test262-smoke/tier0-interpreter");
   const tier1 = gateById(dashboard, "test262/subset/test262-smoke/tier1-baseline-jit");
   const tier2 = gateById(dashboard, "test262/subset/test262-smoke/tier2-fast-optimizing-jit");
-  assert.equal(tier0.status, "pass");
+  assert.equal(tier0.status, "stale");
+  assert.equal(tier0.reconciliationErrors.length, 0);
   assert.equal(tier0.counts?.failed, 0);
   assert.equal(tier1.status, "fail");
   assert.equal(tier1.counts?.passed, 0);
@@ -203,8 +212,8 @@ test("empty evidence leaves catalogued gates unmeasured, never passing", () => {
 
 test("missing and mismatched engine SHAs are explicit on the gate and in the dashboard tip", () => {
   const root = makeRepo();
-  writeJson(root, "evidence/moonshot05/match.json", m05Receipt("custom/match", "pass", TIP_A));
-  writeJson(root, "evidence/moonshot05/mismatch.json", m05Receipt("custom/mismatch", "pass", TIP_B));
+  writeJson(root, "evidence/conformance/match.receipt.json", makeV2Receipt({ gate: "custom/match" }));
+  writeJson(root, "evidence/conformance/mismatch.receipt.json", makeV2Receipt({ gate: "custom/mismatch", engineSha: TIP_B }));
   writeJson(root, "evidence/moonshot05/missing.json", m05Receipt("custom/missing", "pass", null));
 
   const dashboard = loadAndBuild(root, TIP_A);
@@ -212,15 +221,18 @@ test("missing and mismatched engine SHAs are explicit on the gate and in the das
   const match = gateById(dashboard, "custom/match");
   assert.equal(match.tipMatch, "match");
   assert.equal(match.verification, "verified");
+  assert.equal(match.status, "pass");
   assert.equal(match.receiptEngineSha, TIP_A);
   const mismatch = gateById(dashboard, "custom/mismatch");
   assert.equal(mismatch.tipMatch, "mismatch");
   assert.equal(mismatch.verification, "mismatched");
+  assert.equal(mismatch.status, "stale");
   assert.equal(mismatch.receiptEngineSha, TIP_B);
   assert.equal(mismatch.engineTipSha, TIP_A);
   const missing = gateById(dashboard, "custom/missing");
   assert.equal(missing.tipMatch, "missing");
-  assert.equal(missing.verification, "missing");
+  assert.equal(missing.verification, "stale");
+  assert.equal(missing.status, "stale");
   assert.equal(missing.receiptEngineSha, null);
   assert.equal(dashboard.summary.tipSummary.match, 1);
   assert.equal(dashboard.summary.tipSummary.mismatch, 1);
@@ -512,10 +524,15 @@ test("TRUTH-02: rejects skip-pass, subset-pass, and unstamped receipts", () => {
       selection: { kind: "subset", expression: "css-color", inventoryCount: 10 },
     }),
   );
+  const skipReftest = reftestDoc(2, 0, { skipped: 1 });
+  const skipTests = asObject(skipReftest, "skipReftest")["tests"];
+  if (Array.isArray(skipTests)) {
+    skipTests.push({ name: "skipped-0.html", status: "skip" });
+  }
   writeJson(
     root,
     "evidence/reftests/css-color.json",
-    reftestDoc(2, 0, { skipped: 1 }),
+    skipReftest,
   );
   writeJson(
     root,

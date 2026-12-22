@@ -86,15 +86,21 @@ New Moonshot 05 receipts live under `evidence/moonshot05/`. Schema
 }
 ```
 
-A `pass` receipt with a failed check is rejected as a parse error. Receipts
-without an `engineSha` report `tipMatch: "missing"`; receipts stamped with a
-different SHA report `tipMatch: "mismatch"`. Both stay explicit in the dashboard
-JSON and are never presented as current-tip verified.
+A `pass` receipt with a failed check or non-zero `failed`/`errors`/`skipped`/`unrun`/`manual`
+counts is rejected as a parse error. Scoreboard v2 computes every verdict from
+receipt data (never trusting runner labels) across distinct states: `pass`,
+`fail`, `unrun`, `stale`, `inconclusive`, and `unmeasured` (plus `pending` if
+present). A `pass` requires `aux-engine/receipt/2`, a clean SHA matching the
+tip or an ancestor with unchanged gate `inputPaths`, `selection.kind=full`,
+`skip=unrun=manual=0`, and reconciled sums and diagnostics. Receipts without an
+`engineSha` report `tipMatch: "missing"` and cannot pass; legacy non-v2 or
+outdated passing receipts become `stale`. Gates lacking a checked-in negative
+control (frame pacing, memory, and energy until `TRUTH-16`/`17`/`18`) stay
+`unmeasured`. Every row in `SPEC.md` §1 has a dedicated gate in `STATUS.md`.
 
-Legacy snapshots without timestamps are selected deterministically (Moonshot 05
-receipts first; then newest recorded time, highest recorded pass count, baseline
-preference, version token, and path). New measurements should use the Moonshot
-05 receipt schema with `engineSha` and `recordedAt`.
+Multiple receipts for one gate are ordered by schema (`aux-engine/receipt/2`
+first), tip freshness, newest `recordedAt` timestamp, and path — never by pass
+count or denominator size.
 
 ## Regression rules
 

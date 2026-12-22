@@ -9,9 +9,16 @@ export const RECEIPT_SCHEMA = "aux-engine/moonshot05-receipt/1";
 export const RECEIPT_V2_SCHEMA = "aux-engine/receipt/2";
 export const VERIFY_RECEIPT_SCHEMA = "aux-engine/verify-receipt/1";
 
-export type GateStatus = "pass" | "fail" | "unmeasured" | "pending";
-export type TipMatch = "match" | "mismatch" | "missing" | "unmeasured";
-export type VerificationState = "verified" | "missing" | "mismatched";
+export type GateStatus =
+  | "pass"
+  | "fail"
+  | "unrun"
+  | "stale"
+  | "inconclusive"
+  | "unmeasured"
+  | "pending";
+export type TipMatch = "match" | "ancestor-clean" | "mismatch" | "missing" | "unmeasured";
+export type VerificationState = "verified" | "stale" | "missing" | "mismatched" | "rejected";
 
 export type GateCategory =
   | "ci"
@@ -51,6 +58,8 @@ export interface ConformanceCounts {
   failed: number;
   errors: number;
   skipped: number;
+  unrun: number;
+  manual: number;
   total: number;
 }
 
@@ -143,6 +152,12 @@ export interface ReceiptObservation {
   isMoonshotReceipt: boolean;
   isReceiptV2: boolean;
   stale: boolean;
+  reconciliationErrors: string[];
+  executed: number | null;
+  selectionKind: "full" | "subset" | null;
+  aaInconclusive: boolean;
+  estimateInconclusive: boolean;
+  explicitUnrun: boolean;
 }
 
 export interface LoadOptions {
@@ -152,6 +167,7 @@ export interface LoadOptions {
 }
 
 export interface LoadedInputs {
+  repoRoot?: string;
   observations: ReceiptObservation[];
   baselineObservations: ReceiptObservation[];
   baselinePaths: string[];
@@ -163,9 +179,13 @@ export interface GateResult {
   title: string;
   category: GateCategory;
   status: GateStatus;
+  specRow: string | null;
   required: boolean;
   tipMatch: TipMatch;
   verification: VerificationState;
+  stale: boolean;
+  hasNegativeControl: boolean;
+  reconciliationErrors: string[];
   engineTipSha: string;
   receiptEngineSha: string | null;
   receiptPath: string | null;
@@ -211,18 +231,24 @@ export interface ReceiptSummary {
   engineSha: string;
   recordedAt: string;
   status: GateStatus;
+  stale: boolean;
+  reconciliationErrorCount: number;
   baselinePath: string;
 }
 
 export interface GateCounts {
   pass: number;
   fail: number;
-  pending: number;
+  unrun: number;
+  stale: number;
+  inconclusive: number;
   unmeasured: number;
+  pending: number;
 }
 
 export interface TipSummary {
   match: number;
+  ancestorClean: number;
   mismatch: number;
   missing: number;
   unmeasured: number;
@@ -262,14 +288,22 @@ export interface ScoreboardDashboard {
 }
 
 export const STATUS_TIP_NOTE =
-  "Receipt engine SHAs are shown as recorded. Missing or mismatched SHAs are explicit in the machine-readable dashboard; STATUS does not claim current-tip verification.";
+  "Verdicts are computed from receipts, never copied from runner labels. Pass requires aux-engine/receipt/2, a clean SHA matching the tip or an ancestor with unchanged gate inputs, selection.kind=full, skip=unrun=manual=0, and reconciled sums/diagnostics. Legacy, unstamped, or outdated passing receipts are marked stale; unrun, inconclusive, fail, and unmeasured remain separate states.";
 
 export function emptyCounts(): ConformanceCounts {
-  return { passed: 0, failed: 0, errors: 0, skipped: 0, total: 0 };
+  return { passed: 0, failed: 0, errors: 0, skipped: 0, unrun: 0, manual: 0, total: 0 };
 }
 
 export function isGateStatus(value: string): value is GateStatus {
-  return value === "pass" || value === "fail" || value === "pending" || value === "unmeasured";
+  return (
+    value === "pass" ||
+    value === "fail" ||
+    value === "unrun" ||
+    value === "stale" ||
+    value === "inconclusive" ||
+    value === "unmeasured" ||
+    value === "pending"
+  );
 }
 
 export function isMetricSection(value: string): value is MetricSection {

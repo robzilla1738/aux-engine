@@ -1094,7 +1094,17 @@ fn compute_transitive_globals(module: &ShaderModule) -> HashMap<&str, Vec<&str>>
     for func in &module.functions {
         let mut g_used = HashSet::new();
         let mut f_called = HashSet::new();
-        collect_refs_in_stmts(&func.body, &global_set, &fn_set, &mut g_used, &mut f_called);
+        let mut visible_globals = global_set.clone();
+        for param in &func.params {
+            visible_globals.remove(param.name.as_str());
+        }
+        collect_refs_in_stmts(
+            &func.body,
+            &visible_globals,
+            &fn_set,
+            &mut g_used,
+            &mut f_called,
+        );
         direct_globals.insert(func.name.as_str(), g_used);
         direct_calls.insert(func.name.as_str(), f_called);
     }
@@ -1241,5 +1251,30 @@ fn collect_refs_in_expr<'a>(
             }
         }
         Expr::BoolLit(_) | Expr::IntLit(_) | Expr::UintLit(_) | Expr::FloatLit(_) => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn helper_param_shadowing_global_is_not_duplicated() {
+        let wgsl = r"
+@group(0) @binding(0) var<storage, read> src: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read_write> dst: array<vec4<f32>>;
+
+fn blend(src: vec4<f32>, dst: vec4<f32>) -> vec4<f32> {
+    return src + dst;
+}
+
+@compute @workgroup_size(1, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    dst[gid.x] = blend(src[gid.x], dst[gid.x]);
+}
+";
+        let msl = crate::compile_wgsl_to_msl(wgsl).unwrap_or_default();
+        assert!(
+            msl.contains("float4 blend(float4 src, float4 dst)"),
+            "expected shadowed globals not to be appended: {msl}"
+        );
     }
 }

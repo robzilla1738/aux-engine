@@ -398,6 +398,7 @@ struct LocalSlot {
     ty: Type,
     storage_class: u32,
     wrapped_in_struct: bool,
+    ssa_value: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -610,6 +611,7 @@ impl<'a> SpirvBuilder<'a> {
                 ty: g.ty.clone(),
                 storage_class,
                 wrapped_in_struct: wrapped,
+                ssa_value: None,
             },
         );
     }
@@ -715,6 +717,7 @@ impl<'a> SpirvBuilder<'a> {
                     ty: p.ty.clone(),
                     storage_class: SC_FUNCTION,
                     wrapped_in_struct: false,
+                    ssa_value: None,
                 },
             );
         }
@@ -767,7 +770,8 @@ impl<'a> SpirvBuilder<'a> {
                 if let Some(sdef) = self.struct_defs.get(sname.as_str()).copied() {
                     let fields = sdef.fields.clone();
                     for (idx, field) in fields.iter().enumerate() {
-                        let iv = self.alloc_interface_var(SC_INPUT, &field.ty, field.binding);
+                        let iv =
+                            self.alloc_interface_var(SC_INPUT, stage, &field.ty, field.binding);
                         interface_ids.push(iv);
                         let field_ty_id = self.type_id(&field.ty);
                         let loaded = self.alloc_id();
@@ -790,10 +794,11 @@ impl<'a> SpirvBuilder<'a> {
                         ty: p.ty.clone(),
                         storage_class: SC_FUNCTION,
                         wrapped_in_struct: false,
+                        ssa_value: None,
                     },
                 );
             } else {
-                let iv = self.alloc_interface_var(SC_INPUT, &p.ty, p.binding);
+                let iv = self.alloc_interface_var(SC_INPUT, stage, &p.ty, p.binding);
                 interface_ids.push(iv);
                 scope.insert(
                     p.name.clone(),
@@ -802,6 +807,7 @@ impl<'a> SpirvBuilder<'a> {
                         ty: p.ty.clone(),
                         storage_class: SC_INPUT,
                         wrapped_in_struct: false,
+                        ssa_value: None,
                     },
                 );
             }
@@ -816,7 +822,8 @@ impl<'a> SpirvBuilder<'a> {
                 if let Some(sdef) = self.struct_defs.get(sname.as_str()).copied() {
                     let fields = sdef.fields.clone();
                     for field in fields {
-                        let ov = self.alloc_interface_var(SC_OUTPUT, &field.ty, field.binding);
+                        let ov =
+                            self.alloc_interface_var(SC_OUTPUT, stage, &field.ty, field.binding);
                         interface_ids.push(ov);
                         output_vars.push(EntryIoVar {
                             var_id: ov,
@@ -826,8 +833,12 @@ impl<'a> SpirvBuilder<'a> {
                     }
                 }
             } else {
-                let ov =
-                    self.alloc_interface_var(SC_OUTPUT, &func.return_type, func.return_binding);
+                let ov = self.alloc_interface_var(
+                    SC_OUTPUT,
+                    stage,
+                    &func.return_type,
+                    func.return_binding,
+                );
                 interface_ids.push(ov);
                 output_vars.push(EntryIoVar {
                     var_id: ov,
@@ -836,6 +847,18 @@ impl<'a> SpirvBuilder<'a> {
                 });
             }
         }
+
+        // SPIR-V 1.4+ requires every global variable referenced by an entry point
+        // (including storage/uniform buffers, not just Input/Output) to appear in
+        // `OpEntryPoint`'s interface operand list. Sort by id for determinism.
+        let mut extra_globals: Vec<u32> = self
+            .global_slots
+            .values()
+            .map(|slot| slot.ptr_id)
+            .filter(|id| !interface_ids.contains(id))
+            .collect();
+        extra_globals.sort_unstable();
+        interface_ids.extend(extra_globals);
 
         // OpEntryPoint + OpExecutionMode
         let exec_model = match stage {
@@ -890,6 +913,7 @@ impl<'a> SpirvBuilder<'a> {
     fn alloc_interface_var(
         &mut self,
         storage_class: u32,
+        stage: ShaderStage,
         ty: &Type,
         binding: Option<IoBinding>,
     ) -> u32 {
@@ -903,10 +927,19 @@ impl<'a> SpirvBuilder<'a> {
         if let Some(b) = binding {
             match b {
                 IoBinding::Builtin(builtin) => {
+                    let id = if builtin == Builtin::Position
+                        && stage == ShaderStage::Fragment
+                        && storage_class == SC_INPUT
+                    {
+                        // SPIR-V BuiltIn FragCoord (15) replaces Position (0) for fragment inputs.
+                        15
+                    } else {
+                        spirv_builtin_id(builtin)
+                    };
                     push_inst(
                         &mut self.annotations,
                         OP_DECORATE,
-                        &[var_id, DEC_BUILTIN, spirv_builtin_id(builtin)],
+                        &[var_id, DEC_BUILTIN, id],
                     );
                 }
                 IoBinding::Location {
@@ -980,18 +1013,35 @@ impl<'a> SpirvBuilder<'a> {
                 let (val_id, val_ty) = self.emit_expr(init, scopes, insts);
                 let final_ty = ty.clone().unwrap_or(val_ty.clone());
                 let coerced = self.coerce_scalar(val_id, &val_ty, &final_ty, insts);
-                let ptr = self.alloc_local_var(&final_ty, fn_locals);
-                push_inst(insts, OP_STORE, &[ptr, coerced]);
+                // Bind immutable `let` directly as an SSA value so structs loaded from
+                // layout-decorated storage/uniform buffers never create illegal
+                // `OpVariable Function` declarations (VUID-StandaloneSpirv-None-10684).
                 if let Some(scope) = scopes.last_mut() {
-                    scope.insert(
-                        name.clone(),
-                        LocalSlot {
-                            ptr_id: ptr,
-                            ty: final_ty,
-                            storage_class: SC_FUNCTION,
-                            wrapped_in_struct: false,
-                        },
-                    );
+                    if matches!(final_ty, Type::Struct(_)) {
+                        scope.insert(
+                            name.clone(),
+                            LocalSlot {
+                                ptr_id: 0,
+                                ty: final_ty,
+                                storage_class: SC_FUNCTION,
+                                wrapped_in_struct: false,
+                                ssa_value: Some(coerced),
+                            },
+                        );
+                    } else {
+                        let ptr = self.alloc_local_var(&final_ty, fn_locals);
+                        push_inst(insts, OP_STORE, &[ptr, coerced]);
+                        scope.insert(
+                            name.clone(),
+                            LocalSlot {
+                                ptr_id: ptr,
+                                ty: final_ty,
+                                storage_class: SC_FUNCTION,
+                                wrapped_in_struct: false,
+                                ssa_value: None,
+                            },
+                        );
+                    }
                 }
             }
             Stmt::Var { name, ty, init, .. } => {
@@ -1015,6 +1065,7 @@ impl<'a> SpirvBuilder<'a> {
                             ty: final_ty,
                             storage_class: SC_FUNCTION,
                             wrapped_in_struct: false,
+                            ssa_value: None,
                         },
                     );
                 }
@@ -1118,6 +1169,7 @@ impl<'a> SpirvBuilder<'a> {
                     );
                 }
                 let header_lbl = self.alloc_id();
+                let check_lbl = self.alloc_id();
                 let body_lbl = self.alloc_id();
                 let cont_lbl = self.alloc_id();
                 let merge_lbl = self.alloc_id();
@@ -1126,6 +1178,11 @@ impl<'a> SpirvBuilder<'a> {
                 push_inst(insts, OP_LABEL, &[header_lbl]);
                 push_inst(insts, OP_LOOP_MERGE, &[merge_lbl, cont_lbl, 0]);
                 if let Some(c) = cond {
+                    // Place condition evaluation in its own block after the merge
+                    // instruction so `OpLoopMerge` immediately precedes the branch
+                    // even when `cond` contains short-circuit CFG.
+                    push_inst(insts, OP_BRANCH, &[check_lbl]);
+                    push_inst(insts, OP_LABEL, &[check_lbl]);
                     let (cid, _) = self.emit_expr(c, scopes, insts);
                     push_inst(insts, OP_BRANCH_CONDITIONAL, &[cid, body_lbl, merge_lbl]);
                 } else {
@@ -1169,6 +1226,7 @@ impl<'a> SpirvBuilder<'a> {
             }
             Stmt::While { cond, body, .. } => {
                 let header_lbl = self.alloc_id();
+                let check_lbl = self.alloc_id();
                 let body_lbl = self.alloc_id();
                 let cont_lbl = self.alloc_id();
                 let merge_lbl = self.alloc_id();
@@ -1176,6 +1234,8 @@ impl<'a> SpirvBuilder<'a> {
                 push_inst(insts, OP_BRANCH, &[header_lbl]);
                 push_inst(insts, OP_LABEL, &[header_lbl]);
                 push_inst(insts, OP_LOOP_MERGE, &[merge_lbl, cont_lbl, 0]);
+                push_inst(insts, OP_BRANCH, &[check_lbl]);
+                push_inst(insts, OP_LABEL, &[check_lbl]);
                 let (cid, _) = self.emit_expr(cond, scopes, insts);
                 push_inst(insts, OP_BRANCH_CONDITIONAL, &[cid, body_lbl, merge_lbl]);
 
@@ -1299,6 +1359,9 @@ impl<'a> SpirvBuilder<'a> {
         match expr {
             Expr::Ident(name) => {
                 let slot = self.lookup_slot(name, scopes)?;
+                if slot.ssa_value.is_some() {
+                    return None;
+                }
                 if slot.wrapped_in_struct {
                     let zero = self.const_i32(0);
                     let ptr_ty = self.ptr_type_id(slot.storage_class, &slot.ty);
@@ -1385,6 +1448,11 @@ impl<'a> SpirvBuilder<'a> {
             Expr::Ident(name) => {
                 if let Some((cid, cty)) = self.const_values.get(name) {
                     return (*cid, cty.clone());
+                }
+                if let Some(slot) = self.lookup_slot(name, scopes)
+                    && let Some(val_id) = slot.ssa_value
+                {
+                    return (val_id, slot.ty);
                 }
                 if let Some((ptr, ty)) = self.emit_lvalue(expr, scopes, insts) {
                     let ty_id = self.type_id(&ty);
@@ -1753,8 +1821,17 @@ impl<'a> SpirvBuilder<'a> {
             let res_ty_id = self.type_id(&res_ty);
             let res_id = self.alloc_id();
             let mut ops = vec![res_ty_id, res_id, self.glsl_ext_id, op_num];
-            for (v, _) in eval {
-                ops.push(v);
+            for (v, ty) in eval {
+                let operand = match (&res_ty, &ty) {
+                    (Type::Vector { size, scalar }, Type::Scalar(_))
+                        if !matches!(callee, "length" | "distance") =>
+                    {
+                        let coerced = self.coerce_scalar(v, &ty, &Type::Scalar(*scalar), insts);
+                        self.splat_scalar(coerced, *size, *scalar, insts)
+                    }
+                    _ => v,
+                };
+                ops.push(operand);
             }
             push_inst(insts, OP_EXT_INST, &ops);
             return (res_id, res_ty);

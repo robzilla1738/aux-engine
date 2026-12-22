@@ -1630,3 +1630,7 @@ impl<'gc> Interp<'gc> {
         self.dom_wrap(fragment)
     }
 }
+
+#[cfg(test)]
+#[path = "media_extra_tests.rs"]
+mod tests;

@@ -323,6 +323,7 @@ impl<'gc> Interp<'gc> {
             self.set_pending(Pending::Return(value))?;
             let info = self.try_info(index)?;
             self.restore_env(info.env_len)?;
+            self.restore_args(info.arg_len, info.mark_len)?;
             return self.jump(info.finally_pc);
         }
         self.finish_return(value)
@@ -557,6 +558,8 @@ impl<'gc> Interp<'gc> {
         end_pc: u32,
     ) -> Result<(), Fail<'gc>> {
         let env_len = self.envs.len();
+        let arg_len = self.arg_stack.len();
+        let mark_len = self.marks.len();
         let frame = self.frames.last_mut().ok_or_else(|| host("no frame"))?;
         // `fetch` already advanced the pc past this instruction.
         let start_pc = u32::try_from(frame.pc.saturating_sub(1)).unwrap_or(u32::MAX);
@@ -566,6 +569,8 @@ impl<'gc> Interp<'gc> {
             finally_pc,
             end_pc,
             env_len,
+            arg_len,
+            mark_len,
             phase: Phase::Trying,
         });
         Ok(())
@@ -617,6 +622,7 @@ impl<'gc> Interp<'gc> {
             self.set_pending(Pending::Unwind { depth, pc })?;
             let info = self.try_info(index)?;
             self.restore_env(info.env_len)?;
+            self.restore_args(info.arg_len, info.mark_len)?;
             return self.jump(info.finally_pc);
         }
         // Retire try records the jump will not resume. A record whose
@@ -2303,6 +2309,8 @@ impl<'gc> Interp<'gc> {
             async_promise,
             async_suspended,
             generator_owner,
+            arg_base,
+            mark_base,
         ) = {
             let frame = self.frames.last().ok_or_else(|| host("no frame"))?;
             (
@@ -2314,6 +2322,8 @@ impl<'gc> Interp<'gc> {
                 frame.async_promise,
                 frame.async_suspended,
                 frame.generator,
+                frame.arg_base,
+                frame.mark_base,
             )
         };
         // ECMA-262 §9.2.2 step 13: constructor-completion validation happens
@@ -2350,6 +2360,8 @@ impl<'gc> Interp<'gc> {
                 })
                 .map_err(fail_gc)?;
             self.envs.truncate(entry);
+            self.arg_stack.truncate(arg_base);
+            self.marks.truncate(mark_base);
             self.frames.pop();
             if async_gen {
                 // ECMA-262 §27.6.3.5/§27.6.3.2: the body completion settles
@@ -2368,6 +2380,8 @@ impl<'gc> Interp<'gc> {
             // promise resolving procedure (ECMA-262 §27.7.5.2).
             self.async_resolve_result(promise, result)?;
             self.envs.truncate(entry);
+            self.arg_stack.truncate(arg_base);
+            self.marks.truncate(mark_base);
             self.frames.pop();
             if !async_suspended {
                 self.store_result(dst, Val::from_cell(promise))?;
@@ -2375,6 +2389,11 @@ impl<'gc> Interp<'gc> {
             return Ok(());
         }
         self.envs.truncate(entry);
+        // A caught throw mid-argument-list may have left pushes behind in
+        // this frame; the frame boundary clears them so the caller's next
+        // `take_args` sees only its own arguments.
+        self.arg_stack.truncate(arg_base);
+        self.marks.truncate(mark_base);
         if let Some(frame) = self.frames.pop() {
             self.slot_pool.give(frame.regs.into_slots());
             self.slot_pool.give(frame.args);

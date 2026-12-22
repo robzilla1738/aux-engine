@@ -2650,6 +2650,8 @@ impl<'gc> Interp<'gc> {
             finally_pc: rec.finally_pc,
             end_pc: rec.end_pc,
             env_len: rec.env_len,
+            arg_len: rec.arg_len,
+            mark_len: rec.mark_len,
             phase: rec.phase,
         })
     }
@@ -2669,6 +2671,32 @@ impl<'gc> Interp<'gc> {
             .last_mut()
             .ok_or_else(|| host("no frame"))?
             .pending = pending;
+        Ok(())
+    }
+
+    /// Restores the shared argument stack and mark stack to the depths a
+    /// `Try` instruction recorded. An exception thrown between `ArgMark` and
+    /// the call that consumes it (an unresolvable callee name, a throwing
+    /// argument expression) leaves the pushed values and the mark behind;
+    /// without this restore the next call in the region drains them as its
+    /// own leading arguments.
+    pub(crate) fn restore_args(
+        &mut self,
+        arg_len: usize,
+        mark_len: usize,
+    ) -> Result<(), Fail<'gc>> {
+        let (arg_floor, mark_floor) = self
+            .frames
+            .last()
+            .map(|frame| (frame.arg_base, frame.mark_base))
+            .unwrap_or((0, 0));
+        let arg_len = arg_len.max(arg_floor);
+        let mark_len = mark_len.max(mark_floor);
+        if arg_len > self.arg_stack.len() || mark_len > self.marks.len() {
+            return Err(host("argument stack length is ahead of the stack"));
+        }
+        self.arg_stack.truncate(arg_len);
+        self.marks.truncate(mark_len);
         Ok(())
     }
 

@@ -2530,6 +2530,13 @@ struct TryRec {
     finally_pc: u32,
     end_pc: u32,
     env_len: usize,
+    /// Shared argument-stack and mark depths at the `Try` instruction. An
+    /// abrupt completion inside the region can strike between `ArgMark` and
+    /// the call that drains it, so entering the catch or finally handler
+    /// restores both depths — otherwise the leaked values surface as extra
+    /// leading arguments of the next call's `take_args`.
+    arg_len: usize,
+    mark_len: usize,
     phase: Phase,
 }
 
@@ -2539,6 +2546,8 @@ struct TryView {
     finally_pc: u32,
     end_pc: u32,
     env_len: usize,
+    arg_len: usize,
+    mark_len: usize,
     phase: Phase,
 }
 

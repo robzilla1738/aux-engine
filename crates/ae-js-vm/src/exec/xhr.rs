@@ -1058,7 +1058,7 @@ impl<'gc> Interp<'gc> {
                 Vec::new()
             };
             let req_len = pending_body.len() as f64;
-            let outcome = vm.run_fetch_network(FetchNetworkParams {
+            let params = FetchNetworkParams {
                 url,
                 method,
                 headers,
@@ -1071,7 +1071,19 @@ impl<'gc> Interp<'gc> {
                 },
                 redirect: "follow".to_owned(),
                 reject_url_credentials: false,
-            })?;
+            };
+            let can_async = vm.fetch_host.as_ref().is_some_and(|h| h.supports_async())
+                && (params.url.starts_with("http:") || params.url.starts_with("https:"));
+            if can_async {
+                if vm
+                    .start_async_xhr_hop(key_copy.clone(), send_gen, has_body, req_len, params)?
+                    .is_err()
+                {
+                    vm.xhr_on_net_failed(&key_copy, send_gen)?;
+                }
+                return Ok(Val::undef());
+            }
+            let outcome = vm.run_fetch_network(params)?;
             let st = state_root.get(vm);
             if !vm.xhr_gen_active(st, send_gen)? {
                 return Ok(Val::undef());
@@ -1204,6 +1216,141 @@ impl<'gc> Interp<'gc> {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn xhr_on_net_head(
+        &mut self,
+        key: &str,
+        send_gen: f64,
+        has_body: bool,
+        req_len: f64,
+        final_url: &str,
+        status: u16,
+        status_text: &str,
+        resp_headers: &HeaderList,
+    ) -> Result<bool, Fail<'gc>> {
+        self.with_native_roots(|vm| {
+            let state = vm.xhr_state(key)?;
+            let state_root = vm.root_native(state);
+            let st = state_root.get(vm);
+            if !vm.xhr_gen_active(st, send_gen)? {
+                return Ok(false);
+            }
+            if has_body {
+                let upload = vm.get_str(st, "upload")?;
+                let upload_key = vm.require_xhr_et_key(upload, true)?;
+                let computable = req_len > 0.0;
+                for ev in ["progress", "load", "loadend"] {
+                    vm.dispatch_xhr_progress_event(&upload_key, ev, computable, req_len, req_len)?;
+                    if !vm.xhr_gen_active(state_root.get(vm), send_gen)? {
+                        return Ok(false);
+                    }
+                }
+            }
+            let st = state_root.get(vm);
+            vm.store_xhr_response_metadata(st, final_url, status, status_text, resp_headers)?;
+            vm.set_str(
+                st,
+                "readyState",
+                Val::number(f64::from(HEADERS_RECEIVED)),
+                true,
+            )?;
+            vm.dispatch_xhr_simple_event(key, "readystatechange")?;
+            vm.xhr_gen_active(state_root.get(vm), send_gen)
+        })
+    }
+
+    pub(crate) fn xhr_on_net_data(
+        &mut self,
+        key: &str,
+        send_gen: f64,
+        body_snapshot: Vec<u8>,
+        expected_total: f64,
+    ) -> Result<bool, Fail<'gc>> {
+        self.with_native_roots(|vm| {
+            let state = vm.xhr_state(key)?;
+            let state_root = vm.root_native(state);
+            let st = state_root.get(vm);
+            if !vm.xhr_gen_active(st, send_gen)? {
+                return Ok(false);
+            }
+            let loaded = body_snapshot.len() as f64;
+            let bytes_u8 = vm.text_codec_new_uint8_array(body_snapshot)?;
+            let st = state_root.get(vm);
+            vm.set_str(st, "respBytes", bytes_u8, true)?;
+            vm.set_str(st, "readyState", Val::number(f64::from(LOADING)), true)?;
+            vm.dispatch_xhr_simple_event(key, "readystatechange")?;
+            if !vm.xhr_gen_active(state_root.get(vm), send_gen)? {
+                return Ok(false);
+            }
+            let computable = expected_total > 0.0;
+            vm.dispatch_xhr_progress_event(key, "progress", computable, loaded, expected_total)?;
+            vm.xhr_gen_active(state_root.get(vm), send_gen)
+        })
+    }
+
+    pub(crate) fn xhr_on_net_end(
+        &mut self,
+        key: &str,
+        send_gen: f64,
+        body: Vec<u8>,
+        expected_total: f64,
+    ) -> Result<(), Fail<'gc>> {
+        self.with_native_roots(|vm| {
+            let state = vm.xhr_state(key)?;
+            let state_root = vm.root_native(state);
+            let st = state_root.get(vm);
+            if !vm.xhr_gen_active(st, send_gen)? {
+                return Ok(());
+            }
+            let body_len = body.len() as f64;
+            let computable = expected_total > 0.0 || body_len > 0.0;
+            let total = if expected_total > 0.0 {
+                expected_total
+            } else {
+                body_len
+            };
+            let bytes_u8 = vm.text_codec_new_uint8_array(body)?;
+            let st = state_root.get(vm);
+            vm.set_str(st, "respBytes", bytes_u8, true)?;
+            vm.set_str(st, "sendFlag", Val::bool(false), true)?;
+            vm.set_str(st, "readyState", Val::number(f64::from(DONE)), true)?;
+            vm.dispatch_xhr_simple_event(key, "readystatechange")?;
+            if !vm.xhr_gen_active(state_root.get(vm), send_gen)? {
+                return Ok(());
+            }
+            vm.dispatch_xhr_progress_event(key, "load", computable, body_len, total)?;
+            if !vm.xhr_gen_active(state_root.get(vm), send_gen)? {
+                return Ok(());
+            }
+            vm.dispatch_xhr_progress_event(key, "loadend", computable, body_len, total)?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn xhr_on_net_failed(&mut self, key: &str, send_gen: f64) -> Result<(), Fail<'gc>> {
+        self.with_native_roots(|vm| {
+            let state = vm.xhr_state(key)?;
+            let state_root = vm.root_native(state);
+            let st = state_root.get(vm);
+            if !vm.xhr_gen_active(st, send_gen)? {
+                return Ok(());
+            }
+            vm.mark_xhr_network_error(st)?;
+            vm.set_str(st, "sendFlag", Val::bool(false), true)?;
+            vm.set_str(st, "readyState", Val::number(f64::from(DONE)), true)?;
+            vm.dispatch_xhr_simple_event(key, "readystatechange")?;
+            if !vm.xhr_gen_active(state_root.get(vm), send_gen)? {
+                return Ok(());
+            }
+            vm.dispatch_xhr_progress_event(key, "error", false, 0.0, 0.0)?;
+            if !vm.xhr_gen_active(state_root.get(vm), send_gen)? {
+                return Ok(());
+            }
+            vm.dispatch_xhr_progress_event(key, "loadend", false, 0.0, 0.0)?;
+            Ok(())
+        })
+    }
+
     fn finish_xhr_sync(
         &mut self,
         key: &str,
@@ -1275,6 +1422,7 @@ impl<'gc> Interp<'gc> {
             let sending = vm.bool_prop(st, "sendFlag")?;
             vm.bump_xhr_gen(st)?;
             vm.set_str(st, "aborted", Val::bool(true), true)?;
+            vm.cancel_xhr_fetch(&key_copy)?;
 
             let active_fetch = (rs == OPENED && sending) || rs == HEADERS_RECEIVED || rs == LOADING;
             if active_fetch {

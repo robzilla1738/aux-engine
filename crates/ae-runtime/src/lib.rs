@@ -65,7 +65,10 @@ mod scripts;
 mod storage;
 
 pub use ae_jit::{ScriptTier, host_can_publish_native};
-pub use ae_js_vm::{FetchHost, HostFetchRequest, HostFetchResponse, PendingLocationNavigation};
+pub use ae_js_vm::{
+    FetchEvent, FetchHost, FetchId, HostFetchHead, HostFetchRequest, HostFetchResponse,
+    PendingLocationNavigation,
+};
 pub use event_loop::{EventLoopPolicy, EventLoopTrace, FrameTrace, PumpReport, PumpTurn};
 
 /// Fires the window `load` event (plus any uncompiled `<body onload>` source).
@@ -989,6 +992,25 @@ impl WindowProxy {
         self.realm.install_fetch_host(host);
     }
 
+    /// Whether any asynchronous `fetch()` or `XMLHttpRequest` is still pending.
+    #[must_use]
+    pub fn has_pending_fetches(&self) -> bool {
+        self.realm.has_pending_fetches()
+    }
+
+    /// Drains ready asynchronous network events into the window realm.
+    ///
+    /// # Errors
+    /// Returns [`RuntimeError::Realm`] when the interpreter fails while dispatching.
+    pub fn poll_networking(&mut self) -> Result<usize, RuntimeError> {
+        self.realm.poll_networking().map_err(RuntimeError::Realm)
+    }
+
+    /// Waits up to `timeout` for the async `FetchHost` to report ready events.
+    pub fn wait_for_networking(&mut self, timeout: std::time::Duration) -> bool {
+        self.realm.wait_for_networking(timeout)
+    }
+
     /// Installs a closure-backed `FetchHost` on this window's realm.
     pub fn set_fetch_handler(
         &mut self,
@@ -1515,6 +1537,12 @@ impl EventLoop {
     pub fn run_one(&mut self) -> Turn {
         self.last_exception = None;
         self.flush_storage_events();
+        if self.queues[0].is_empty()
+            && self.queues[1].is_empty()
+            && let Err(error) = self.window.poll_networking()
+        {
+            self.last_exception = Some(error.to_string());
+        }
         let (work, is_idle) = self.pop_work_with_idle();
         let turn = match work {
             Some(QueuedWork::Task(task)) => match self.window.eval(&task.script) {

@@ -8,6 +8,7 @@
 pub mod frames;
 pub mod layout;
 pub mod load;
+pub mod net_fetch;
 pub mod paint;
 pub mod render;
 pub mod script;

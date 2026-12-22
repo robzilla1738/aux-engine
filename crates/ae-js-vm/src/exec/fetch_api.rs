@@ -5,6 +5,9 @@
 //! 5.2 (`Body` mixin with `ReadableStream`, `Blob`, `FormData`), 5.4 (`Request`),
 //! 5.5 (`Response`), and 5.6 (`fetch`).
 
+use std::collections::BTreeMap;
+use std::time::Duration;
+
 use ae_gc::{ExternalTypeTag, Gc, GcError, GcScope};
 use ae_url::Url as ParsedUrl;
 
@@ -62,14 +65,201 @@ pub struct HostFetchResponse {
     pub redirected: bool,
 }
 
-/// Embedder transport backing `WindowOrWorkerGlobalScope.fetch()`.
+/// Maximum total body bytes permitted across all in-flight keepalive/beacon fetches.
+///
+/// Spec: WHATWG Fetch §4.6, W3C Beacon §3.1.
+pub(crate) const KEEPALIVE_BYTE_BUDGET: usize = 64 * 1024;
+
+/// Opaque handle identifying one in-flight asynchronous request started via
+/// [`FetchHost::start`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FetchId(pub u64);
+
+/// Response status line and headers delivered before body chunks on an async fetch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostFetchHead {
+    /// Final URL for this response hop.
+    pub url: String,
+    /// HTTP status code.
+    pub status: u16,
+    /// HTTP status reason phrase.
+    pub status_text: String,
+    /// Ordered `(name, value)` response header pairs.
+    pub headers: HeaderList,
+    /// Whether this response already traversed redirects inside the host.
+    pub redirected: bool,
+}
+
+/// Non-blocking event emitted for one in-flight [`FetchId`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FetchEvent {
+    /// Response status and headers arrived; body chunks may follow.
+    Head(HostFetchHead),
+    /// Next response body chunk.
+    Data(Vec<u8>),
+    /// Response completed cleanly.
+    End,
+    /// Request failed or was cancelled.
+    Failed(String),
+}
+
+/// Embedder transport backing `WindowOrWorkerGlobalScope.fetch()` and `XMLHttpRequest`.
 ///
 /// Spec: WHATWG Fetch §4 (fetching) and SPEC.md §6 (partitioned networking).
 pub trait FetchHost {
-    /// Executes one network or fixture fetch; `Err` becomes a `TypeError`
-    /// network rejection on the returned `Promise` (Fetch §4.1).
+    /// Executes one synchronous fetch (used by sync `XMLHttpRequest` and legacy embedders);
+    /// `Err` becomes a `TypeError` network rejection on the returned `Promise` (Fetch §4.1).
     fn fetch(&mut self, request: &HostFetchRequest) -> Result<HostFetchResponse, String>;
+
+    /// Whether this host executes requests asynchronously without blocking the JS thread.
+    fn supports_async(&self) -> bool {
+        false
+    }
+
+    /// Starts one non-blocking request on the host's networking backend.
+    fn start(&mut self, _request: &HostFetchRequest) -> Result<FetchId, String> {
+        Err("asynchronous fetch unavailable".to_owned())
+    }
+
+    /// Starts one non-blocking request carrying the Fetch `keepalive` hint.
+    fn start_with_keepalive(
+        &mut self,
+        request: &HostFetchRequest,
+        _keepalive: bool,
+    ) -> Result<FetchId, String> {
+        self.start(request)
+    }
+
+    /// Drains ready asynchronous events without blocking.
+    fn poll(&mut self) -> Vec<(FetchId, FetchEvent)> {
+        Vec::new()
+    }
+
+    /// Waits up to `timeout` until asynchronous events may be ready to poll.
+    /// Returns `true` when the caller should re-poll immediately.
+    fn wait_for_events(&mut self, _timeout: Duration) -> bool {
+        false
+    }
+
+    /// Cancels an in-flight request (`AbortController.abort()` / `xhr.abort()`).
+    fn cancel(&mut self, _id: FetchId) {}
+
+    /// Grants additional body delivery credit for streaming flow control.
+    fn credit(&mut self, _id: FetchId, _bytes: usize) {}
+
+    /// Whether at least one asynchronous request is still active on the host.
+    fn has_pending(&self) -> bool {
+        false
+    }
 }
+
+#[derive(Debug, Clone)]
+pub(crate) struct FetchHopState {
+    pub(crate) url: String,
+    pub(crate) method: String,
+    pub(crate) mode: String,
+    pub(crate) credentials: String,
+    pub(crate) redirect: String,
+    pub(crate) headers: HeaderList,
+    pub(crate) body: Vec<u8>,
+    pub(crate) reject_url_credentials: bool,
+    pub(crate) doc_origin: Option<ae_url::Origin>,
+    pub(crate) doc_origin_serialized: String,
+    pub(crate) redirects: u8,
+    pub(crate) crossed_origin: bool,
+    pub(crate) is_same_origin: bool,
+    pub(crate) with_cors_credentials: bool,
+    pub(crate) wire_credentials: &'static str,
+    pub(crate) keepalive: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum PendingOpOwner {
+    Fetch,
+    Xhr {
+        key: String,
+        send_gen: f64,
+        has_body: bool,
+        req_len: f64,
+        head_sent: bool,
+        resp_body: Vec<u8>,
+        expected_total: f64,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PendingFetchOp {
+    pub(crate) owner: PendingOpOwner,
+    pub(crate) hop: FetchHopState,
+    pub(crate) last_req: HostFetchRequest,
+    pub(crate) preflight_unsafe_headers: Option<Vec<String>>,
+    pub(crate) preflight_head: Option<HostFetchHead>,
+    pub(crate) keepalive_reserved: usize,
+    pub(crate) head_resolved: bool,
+}
+
+/// Pure-Rust registry of in-flight asynchronous fetches (holds zero GC pointers;
+/// JS task cells are rooted in `DOM_CACHE_ROOT["\0pendingFetches"]`).
+#[derive(Debug, Default)]
+pub(crate) struct PendingFetches {
+    pub(crate) ops: BTreeMap<FetchId, PendingFetchOp>,
+    pub(crate) keepalive_bytes: usize,
+}
+
+impl PendingFetches {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.ops.is_empty()
+    }
+
+    pub(crate) fn remove(&mut self, id: FetchId) -> Option<PendingFetchOp> {
+        let op = self.ops.remove(&id)?;
+        self.keepalive_bytes = self.keepalive_bytes.saturating_sub(op.keepalive_reserved);
+        Some(op)
+    }
+
+    pub(crate) fn find_xhr(&self, key: &str) -> Option<FetchId> {
+        self.ops.iter().find_map(|(&id, op)| match &op.owner {
+            PendingOpOwner::Xhr { key: op_key, .. } if op_key == key => Some(id),
+            _ => None,
+        })
+    }
+}
+
+enum HopPlan {
+    Send {
+        hop: FetchHopState,
+        host_req: HostFetchRequest,
+    },
+    Preflight {
+        hop: FetchHopState,
+        pre_req: HostFetchRequest,
+        host_req: HostFetchRequest,
+        unsafe_headers: Vec<String>,
+    },
+    Error(String),
+}
+
+enum HeadDecision {
+    Redirect {
+        next_hop: FetchHopState,
+    },
+    OpaqueRedirect {
+        url: String,
+    },
+    Opaque,
+    Response {
+        resp_type: &'static str,
+        final_url: String,
+        redirected: bool,
+        status: u16,
+        status_text: String,
+        headers: HeaderList,
+        suppress_body: bool,
+    },
+    Error(String),
+}
+
+const KEY_PENDING_FETCHES: &str = "\0pendingFetches";
 
 pub(crate) const N_HEADERS_CTOR: u32 = 3635;
 pub(crate) const N_HEADERS_APPEND: u32 = 3636;
@@ -2690,7 +2880,12 @@ impl<'gc> Interp<'gc> {
         let mut mode = "no-cors";
         if !self.is_nullish(data_arg) {
             let (bytes, content_type) = self.extract_body_bytes_sync(data_arg)?;
-            if bytes.len() > 64 * 1024 {
+            if self
+                .pending_fetches
+                .keepalive_bytes
+                .saturating_add(bytes.len())
+                > KEEPALIVE_BYTE_BUDGET
+            {
                 return Ok(Val::bool(false));
             }
             let body = self.text_codec_new_uint8_array(bytes)?;
@@ -2756,12 +2951,34 @@ impl<'gc> Interp<'gc> {
             return Ok(Val::from_cell(promise));
         }
 
+        let keepalive_val = self.get_str(req, "\0keepalive")?;
+        let keepalive = self.as_bool(keepalive_val) == Some(true);
+        let reserved = if keepalive {
+            let len = self.read_stored_body_bytes(req)?.map_or(0, |b| b.len());
+            if self.pending_fetches.keepalive_bytes.saturating_add(len) > KEEPALIVE_BYTE_BUDGET {
+                let err = self.make_type_error_val("Keepalive body quota exceeded")?;
+                self.async_reject_result(promise, err)?;
+                return Ok(Val::from_cell(promise));
+            }
+            self.pending_fetches.keepalive_bytes =
+                self.pending_fetches.keepalive_bytes.saturating_add(len);
+            len
+        } else {
+            0
+        };
+
         // Context object tracking in-flight fetch & future Response for AbortSignal.
         let task = self.new_object()?;
         self.set_str(task, "req", req, true)?;
         self.set_str(task, "promise", Val::from_cell(promise), true)?;
         self.set_str(task, "aborted", Val::bool(false), true)?;
         self.set_str(task, "response", Val::undef(), true)?;
+        self.set_str(
+            task,
+            "\0keepaliveReserved",
+            Val::number(reserved as f64),
+            true,
+        )?;
 
         if let Some(task_cell) = task.cell {
             if !self.is_nullish(signal) {
@@ -2817,6 +3034,17 @@ impl<'gc> Interp<'gc> {
             return Ok(Val::undef());
         }
         self.set_str(task, "aborted", Val::bool(true), true)?;
+        self.release_task_keepalive(task)?;
+        let fid_val = self.get_str(task, "\0fetchId")?;
+        if let Some(id_num) = self.as_number(fid_val)
+            && id_num.is_finite()
+            && id_num >= 0.0
+        {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let id = FetchId(id_num as u64);
+            self.set_str(task, "\0fetchId", Val::undef(), true)?;
+            self.cancel_pending_fetch(id)?;
+        }
         let req = self.get_str(task, "req")?;
         let signal = self.get_str(req, "\0signal")?;
         let reason = if self.is_nullish(signal) {
@@ -2869,6 +3097,7 @@ impl<'gc> Interp<'gc> {
     #[allow(clippy::too_many_lines)]
     fn fetch_on_task_run(&mut self, callee: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let task = self.fetch_callback_target(callee)?;
+        let reserved = self.release_task_keepalive(task)?;
         let aborted = self.get_str(task, "aborted")?;
         if self.as_bool(aborted) == Some(true) {
             return Ok(Val::undef());
@@ -2892,6 +3121,26 @@ impl<'gc> Interp<'gc> {
             body: self.read_stored_body_bytes(req)?.unwrap_or_default(),
             reject_url_credentials: true,
         };
+        let keepalive_val = self.get_str(req, "\0keepalive")?;
+        let keepalive = self.as_bool(keepalive_val) == Some(true);
+        let can_async = self.fetch_host.as_ref().is_some_and(|h| h.supports_async())
+            && (params.url.starts_with("http:") || params.url.starts_with("https:"));
+        if can_async {
+            let reserve = if keepalive {
+                reserved.max(params.body.len())
+            } else {
+                0
+            };
+            if keepalive
+                && self.pending_fetches.keepalive_bytes.saturating_add(reserve)
+                    > KEEPALIVE_BYTE_BUDGET
+            {
+                let err = self.make_type_error_val("Keepalive body quota exceeded")?;
+                self.async_reject_result(promise, err)?;
+                return Ok(Val::undef());
+            }
+            return self.start_async_fetch(task, promise, params, keepalive, reserve);
+        }
         let head_request = params.method == "HEAD";
         let outcome = self.run_fetch_network(params)?;
         match outcome {
@@ -2958,18 +3207,683 @@ impl<'gc> Interp<'gc> {
         Ok(Val::undef())
     }
 
+    fn release_task_keepalive(&mut self, task: Val<'gc>) -> Result<usize, Fail<'gc>> {
+        let val = self.get_str(task, "\0keepaliveReserved")?;
+        let reserved = self
+            .as_number(val)
+            .filter(|n| n.is_finite() && *n > 0.0)
+            .map_or(0, |n| {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                {
+                    n as usize
+                }
+            });
+        if reserved > 0 {
+            self.set_str(task, "\0keepaliveReserved", Val::number(0.0), true)?;
+            self.pending_fetches.keepalive_bytes = self
+                .pending_fetches
+                .keepalive_bytes
+                .saturating_sub(reserved);
+        }
+        Ok(reserved)
+    }
+
+    fn pending_fetches_table(&mut self) -> Result<Val<'gc>, Fail<'gc>> {
+        let cache = self.dom_cache_value()?;
+        let existing = self.get_str(cache, KEY_PENDING_FETCHES)?;
+        if existing.cell.is_some() {
+            return Ok(existing);
+        }
+        let table = self.new_object()?;
+        self.set_str(cache, KEY_PENDING_FETCHES, table, true)?;
+        Ok(table)
+    }
+
+    fn store_pending_task(&mut self, id: FetchId, task: Val<'gc>) -> Result<(), Fail<'gc>> {
+        let table = self.pending_fetches_table()?;
+        let key = id.0.to_string();
+        self.set_str(table, &key, task, true)?;
+        self.set_str(task, "\0fetchId", Val::number(id.0 as f64), true)
+    }
+
+    fn take_pending_task(&mut self, id: FetchId) -> Result<Option<Val<'gc>>, Fail<'gc>> {
+        let table = self.pending_fetches_table()?;
+        let key = id.0.to_string();
+        let val = self.get_str(table, &key)?;
+        if val.cell.is_some() {
+            self.set_str(table, &key, Val::undef(), true)?;
+            Ok(Some(val))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn cancel_pending_fetch(&mut self, id: FetchId) -> Result<(), Fail<'gc>> {
+        self.pending_fetches.remove(id);
+        let _ = self.take_pending_task(id)?;
+        if let Some(host) = self.fetch_host.as_mut() {
+            host.cancel(id);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn cancel_xhr_fetch(&mut self, key: &str) -> Result<(), Fail<'gc>> {
+        if let Some(id) = self.pending_fetches.find_xhr(key) {
+            self.cancel_pending_fetch(id)?;
+        }
+        Ok(())
+    }
+
+    fn start_host_request(
+        &mut self,
+        req: &HostFetchRequest,
+        keepalive: bool,
+    ) -> Result<FetchId, String> {
+        let Some(mut fetch_host) = self.fetch_host.take() else {
+            return Err("network host unavailable".to_owned());
+        };
+        let res = fetch_host.start_with_keepalive(req, keepalive);
+        self.fetch_host = Some(fetch_host);
+        res
+    }
+
+    fn initial_hop_state(
+        &mut self,
+        params: FetchNetworkParams,
+        keepalive: bool,
+    ) -> Result<FetchHopState, Fail<'gc>> {
+        let base_parsed = self.document_base_url()?;
+        let doc_origin = base_parsed.as_ref().map(ParsedUrl::origin);
+        let doc_origin_serialized = doc_origin
+            .as_ref()
+            .map(|o| o.serialize())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "null".to_owned());
+        Ok(FetchHopState {
+            url: params.url,
+            method: params.method,
+            mode: params.mode,
+            credentials: params.credentials,
+            redirect: params.redirect,
+            headers: params.headers,
+            body: params.body,
+            reject_url_credentials: params.reject_url_credentials,
+            doc_origin,
+            doc_origin_serialized,
+            redirects: 0,
+            crossed_origin: false,
+            is_same_origin: false,
+            with_cors_credentials: false,
+            wire_credentials: "omit",
+            keepalive,
+        })
+    }
+
+    fn start_async_fetch(
+        &mut self,
+        task: Val<'gc>,
+        promise: Gc<'gc, JsCell>,
+        params: FetchNetworkParams,
+        keepalive: bool,
+        keepalive_reserved: usize,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let hop = self.initial_hop_state(params, keepalive)?;
+        match self.start_hop_op(PendingOpOwner::Fetch, hop, keepalive_reserved)? {
+            Ok(id) => {
+                self.store_pending_task(id, task)?;
+            }
+            Err(msg) => {
+                let err = self.make_type_error_val(&msg)?;
+                self.async_reject_result(promise, err)?;
+            }
+        }
+        Ok(Val::undef())
+    }
+
+    pub(crate) fn start_async_xhr_hop(
+        &mut self,
+        key: String,
+        send_gen: f64,
+        has_body: bool,
+        req_len: f64,
+        params: FetchNetworkParams,
+    ) -> Result<Result<FetchId, String>, Fail<'gc>> {
+        let hop = self.initial_hop_state(params, false)?;
+        let owner = PendingOpOwner::Xhr {
+            key,
+            send_gen,
+            has_body,
+            req_len,
+            head_sent: false,
+            resp_body: Vec::new(),
+            expected_total: 0.0,
+        };
+        self.start_hop_op(owner, hop, 0)
+    }
+
+    fn start_hop_op(
+        &mut self,
+        owner: PendingOpOwner,
+        hop: FetchHopState,
+        keepalive_reserved: usize,
+    ) -> Result<Result<FetchId, String>, Fail<'gc>> {
+        match prepare_fetch_hop(hop) {
+            HopPlan::Error(msg) => Ok(Err(format!("Failed to fetch: {msg}"))),
+            HopPlan::Send { hop, host_req } => {
+                match self.start_host_request(&host_req, hop.keepalive) {
+                    Ok(id) => {
+                        self.pending_fetches.keepalive_bytes = self
+                            .pending_fetches
+                            .keepalive_bytes
+                            .saturating_add(keepalive_reserved);
+                        self.pending_fetches.ops.insert(
+                            id,
+                            PendingFetchOp {
+                                owner,
+                                hop,
+                                last_req: host_req,
+                                preflight_unsafe_headers: None,
+                                preflight_head: None,
+                                keepalive_reserved,
+                                head_resolved: false,
+                            },
+                        );
+                        Ok(Ok(id))
+                    }
+                    Err(msg) => Ok(Err(format!("Failed to fetch: {msg}"))),
+                }
+            }
+            HopPlan::Preflight {
+                hop,
+                pre_req,
+                host_req,
+                unsafe_headers,
+            } => match self.start_host_request(&pre_req, false) {
+                Ok(id) => {
+                    self.pending_fetches.keepalive_bytes = self
+                        .pending_fetches
+                        .keepalive_bytes
+                        .saturating_add(keepalive_reserved);
+                    self.pending_fetches.ops.insert(
+                        id,
+                        PendingFetchOp {
+                            owner,
+                            hop,
+                            last_req: host_req,
+                            preflight_unsafe_headers: Some(unsafe_headers),
+                            preflight_head: None,
+                            keepalive_reserved,
+                            head_resolved: false,
+                        },
+                    );
+                    Ok(Ok(id))
+                }
+                Err(_) => Ok(Err("Failed to fetch: CORS preflight failed".to_owned())),
+            },
+        }
+    }
+
+    /// Dispatches ready asynchronous network events for all pending `fetch()` and `XMLHttpRequest` ops.
+    pub(crate) fn dispatch_fetch_events(
+        &mut self,
+        events: Vec<(FetchId, FetchEvent)>,
+    ) -> Result<usize, Fail<'gc>> {
+        let count = events.len();
+        for (id, event) in events {
+            self.dispatch_fetch_event(id, event)?;
+        }
+        Ok(count)
+    }
+
+    fn dispatch_fetch_event(&mut self, id: FetchId, event: FetchEvent) -> Result<(), Fail<'gc>> {
+        let Some(op) = self.pending_fetches.ops.remove(&id) else {
+            return Ok(());
+        };
+        if op.preflight_unsafe_headers.is_some() {
+            return self.handle_preflight_event(id, op, event);
+        }
+        match op.owner.clone() {
+            PendingOpOwner::Fetch => self.handle_async_fetch_event(id, op, event),
+            PendingOpOwner::Xhr { .. } => self.handle_async_xhr_event(id, op, event),
+        }
+    }
+
+    fn handle_preflight_event(
+        &mut self,
+        id: FetchId,
+        mut op: PendingFetchOp,
+        event: FetchEvent,
+    ) -> Result<(), Fail<'gc>> {
+        match event {
+            FetchEvent::Head(head) => {
+                op.preflight_head = Some(head);
+                self.pending_fetches.ops.insert(id, op);
+            }
+            FetchEvent::Data(_) => {
+                self.pending_fetches.ops.insert(id, op);
+            }
+            FetchEvent::End => {
+                let unsafe_headers = op.preflight_unsafe_headers.take().unwrap_or_default();
+                let ok = op.preflight_head.as_ref().is_some_and(|head| {
+                    verify_cors_preflight(
+                        head.status,
+                        head.redirected,
+                        &head.headers,
+                        &op.hop.doc_origin_serialized,
+                        op.hop.with_cors_credentials,
+                        &op.hop.method,
+                        &unsafe_headers,
+                    )
+                });
+                if !ok {
+                    self.finish_op_failure(id, op, "CORS preflight rejected by server")?;
+                    return Ok(());
+                }
+                let task_opt = self.take_pending_task(id)?;
+                let reserve = op.keepalive_reserved;
+                let keepalive = op.hop.keepalive;
+                let main_req = op.last_req.clone();
+                match self.start_host_request(&main_req, keepalive) {
+                    Ok(new_id) => {
+                        op.preflight_head = None;
+                        self.pending_fetches.ops.insert(new_id, op);
+                        if let Some(task) = task_opt {
+                            self.store_pending_task(new_id, task)?;
+                        }
+                    }
+                    Err(msg) => {
+                        self.pending_fetches.keepalive_bytes =
+                            self.pending_fetches.keepalive_bytes.saturating_sub(reserve);
+                        if let Some(task) = task_opt {
+                            self.reject_fetch_task(task, &format!("Failed to fetch: {msg}"))?;
+                        } else if let PendingOpOwner::Xhr { key, send_gen, .. } = op.owner {
+                            self.xhr_on_net_failed(&key, send_gen)?;
+                        }
+                    }
+                }
+            }
+            FetchEvent::Failed(_) => {
+                self.finish_op_failure(id, op, "CORS preflight failed")?;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_op_failure(
+        &mut self,
+        id: FetchId,
+        op: PendingFetchOp,
+        msg: &str,
+    ) -> Result<(), Fail<'gc>> {
+        self.pending_fetches.keepalive_bytes = self
+            .pending_fetches
+            .keepalive_bytes
+            .saturating_sub(op.keepalive_reserved);
+        let task_opt = self.take_pending_task(id)?;
+        match op.owner {
+            PendingOpOwner::Fetch => {
+                if let Some(task) = task_opt {
+                    let resp = self.get_str(task, "response")?;
+                    let err = self.make_type_error_val(&format!("Failed to fetch: {msg}"))?;
+                    if !self.is_undefined(resp) {
+                        let stream = self.get_str(task, "\0stream")?;
+                        if self.is_readable_stream_value(stream)?
+                            && self.string_property(stream, "\0state")? == "readable"
+                        {
+                            self.readable_stream_error_now(stream, err)?;
+                        }
+                    } else {
+                        let p = self.get_str(task, "promise")?;
+                        if let Some(p_cell) = p.cell {
+                            self.async_reject_result(p_cell, err)?;
+                        }
+                    }
+                }
+            }
+            PendingOpOwner::Xhr { key, send_gen, .. } => {
+                self.xhr_on_net_failed(&key, send_gen)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn reject_fetch_task(&mut self, task: Val<'gc>, msg: &str) -> Result<(), Fail<'gc>> {
+        let p = self.get_str(task, "promise")?;
+        if let Some(p_cell) = p.cell {
+            let err = self.make_type_error_val(msg)?;
+            self.async_reject_result(p_cell, err)?;
+        }
+        Ok(())
+    }
+
+    fn handle_async_fetch_event(
+        &mut self,
+        id: FetchId,
+        mut op: PendingFetchOp,
+        event: FetchEvent,
+    ) -> Result<(), Fail<'gc>> {
+        let table = self.pending_fetches_table()?;
+        let id_key = id.0.to_string();
+        let task = self.get_str(table, &id_key)?;
+        let aborted = task.cell.is_none() || {
+            let v = self.get_str(task, "aborted")?;
+            self.as_bool(v) == Some(true)
+        };
+        if aborted {
+            self.pending_fetches.keepalive_bytes = self
+                .pending_fetches
+                .keepalive_bytes
+                .saturating_sub(op.keepalive_reserved);
+            let _ = self.take_pending_task(id)?;
+            if let Some(host) = self.fetch_host.as_mut() {
+                host.cancel(id);
+            }
+            return Ok(());
+        }
+        match event {
+            FetchEvent::Head(head) => match evaluate_fetch_head(&op.hop, &op.last_req, &head) {
+                HeadDecision::Redirect { next_hop } => {
+                    if let Some(host) = self.fetch_host.as_mut() {
+                        host.cancel(id);
+                    }
+                    let task_opt = self.take_pending_task(id)?;
+                    let reserve = op.keepalive_reserved;
+                    self.pending_fetches.keepalive_bytes =
+                        self.pending_fetches.keepalive_bytes.saturating_sub(reserve);
+                    match self.start_hop_op(PendingOpOwner::Fetch, next_hop, reserve)? {
+                        Ok(new_id) => {
+                            if let Some(t) = task_opt {
+                                self.store_pending_task(new_id, t)?;
+                            }
+                        }
+                        Err(msg) => {
+                            if let Some(t) = task_opt {
+                                self.reject_fetch_task(t, &msg)?;
+                            }
+                        }
+                    }
+                }
+                HeadDecision::OpaqueRedirect { url } => {
+                    if let Some(host) = self.fetch_host.as_mut() {
+                        host.cancel(id);
+                    }
+                    let js_resp = self.alloc_response_with_guard(
+                        "opaqueredirect",
+                        &url,
+                        false,
+                        0,
+                        "",
+                        &[],
+                        "response",
+                        None,
+                    )?;
+                    self.resolve_async_fetch_response(id, op, task, js_resp, true)?;
+                }
+                HeadDecision::Opaque => {
+                    if let Some(host) = self.fetch_host.as_mut() {
+                        host.cancel(id);
+                    }
+                    let js_resp = self.alloc_response_with_guard(
+                        "opaque",
+                        "",
+                        false,
+                        0,
+                        "",
+                        &[],
+                        "response",
+                        None,
+                    )?;
+                    self.resolve_async_fetch_response(id, op, task, js_resp, true)?;
+                }
+                HeadDecision::Response {
+                    resp_type,
+                    final_url,
+                    redirected,
+                    status,
+                    status_text,
+                    headers,
+                    suppress_body,
+                } => {
+                    if suppress_body {
+                        let js_resp = self.alloc_response_with_guard(
+                            resp_type,
+                            &final_url,
+                            redirected,
+                            status,
+                            &status_text,
+                            &headers,
+                            "response",
+                            None,
+                        )?;
+                        self.resolve_async_fetch_response(id, op, task, js_resp, false)?;
+                    } else {
+                        let (stream, ctrl) = self.alloc_blank_readable_stream(1.0)?;
+                        self.set_str(ctrl, "\0started", Val::bool(true), true)?;
+                        let js_resp = self.alloc_response_with_guard(
+                            resp_type,
+                            &final_url,
+                            redirected,
+                            status,
+                            &status_text,
+                            &headers,
+                            "response",
+                            Some(ExtractedBody::Stream(stream)),
+                        )?;
+                        self.set_str(task, "\0stream", stream, true)?;
+                        self.set_str(task, "\0streamCtrl", ctrl, true)?;
+                        op.head_resolved = true;
+                        self.resolve_async_fetch_response(id, op, task, js_resp, false)?;
+                    }
+                }
+                HeadDecision::Error(msg) => {
+                    if let Some(host) = self.fetch_host.as_mut() {
+                        host.cancel(id);
+                    }
+                    self.finish_op_failure(id, op, &msg)?;
+                }
+            },
+            FetchEvent::Data(chunk) => {
+                if !chunk.is_empty() && op.head_resolved {
+                    let stream = self.get_str(task, "\0stream")?;
+                    let ctrl = self.get_str(task, "\0streamCtrl")?;
+                    let chunk_len = chunk.len();
+                    if self.is_readable_stream_value(stream)?
+                        && self.string_property(stream, "\0state")? == "readable"
+                    {
+                        let u8_chunk = self.text_codec_new_uint8_array(chunk)?;
+                        let _ = self.rs_ctrl_enqueue(ctrl, u8_chunk)?;
+                    }
+                    if let Some(host) = self.fetch_host.as_mut() {
+                        host.credit(id, chunk_len);
+                    }
+                }
+                self.pending_fetches.ops.insert(id, op);
+            }
+            FetchEvent::End => {
+                if op.head_resolved {
+                    let stream = self.get_str(task, "\0stream")?;
+                    let ctrl = self.get_str(task, "\0streamCtrl")?;
+                    if self.is_readable_stream_value(stream)?
+                        && self.string_property(stream, "\0state")? == "readable"
+                    {
+                        let _ = self.rs_ctrl_close(ctrl)?;
+                    }
+                }
+                self.pending_fetches.keepalive_bytes = self
+                    .pending_fetches
+                    .keepalive_bytes
+                    .saturating_sub(op.keepalive_reserved);
+                let _ = self.take_pending_task(id)?;
+            }
+            FetchEvent::Failed(msg) => {
+                self.finish_op_failure(id, op, &msg)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve_async_fetch_response(
+        &mut self,
+        id: FetchId,
+        op: PendingFetchOp,
+        task: Val<'gc>,
+        js_resp: Val<'gc>,
+        done: bool,
+    ) -> Result<(), Fail<'gc>> {
+        self.set_str(task, "response", js_resp, true)?;
+        let p = self.get_str(task, "promise")?;
+        if let Some(p_cell) = p.cell {
+            self.async_resolve_result(p_cell, js_resp)?;
+        }
+        if done {
+            self.pending_fetches.keepalive_bytes = self
+                .pending_fetches
+                .keepalive_bytes
+                .saturating_sub(op.keepalive_reserved);
+            let _ = self.take_pending_task(id)?;
+        } else {
+            self.pending_fetches.ops.insert(id, op);
+        }
+        Ok(())
+    }
+
+    fn handle_async_xhr_event(
+        &mut self,
+        id: FetchId,
+        mut op: PendingFetchOp,
+        event: FetchEvent,
+    ) -> Result<(), Fail<'gc>> {
+        match event {
+            FetchEvent::Head(head) => match evaluate_fetch_head(&op.hop, &op.last_req, &head) {
+                HeadDecision::Redirect { next_hop } => {
+                    if let Some(host) = self.fetch_host.as_mut() {
+                        host.cancel(id);
+                    }
+                    let fail_target = match &op.owner {
+                        PendingOpOwner::Xhr { key, send_gen, .. } => Some((key.clone(), *send_gen)),
+                        PendingOpOwner::Fetch => None,
+                    };
+                    if self.start_hop_op(op.owner, next_hop, 0)?.is_err()
+                        && let Some((key, send_gen)) = fail_target
+                    {
+                        self.xhr_on_net_failed(&key, send_gen)?;
+                    }
+                }
+                HeadDecision::Response {
+                    final_url,
+                    status,
+                    status_text,
+                    headers,
+                    ..
+                } => {
+                    let expected_total = headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                        .and_then(|(_, v)| v.trim().parse::<f64>().ok())
+                        .filter(|n| n.is_finite() && *n > 0.0)
+                        .unwrap_or(0.0);
+                    if let PendingOpOwner::Xhr {
+                        ref key,
+                        send_gen,
+                        has_body,
+                        req_len,
+                        ref mut head_sent,
+                        expected_total: ref mut total_out,
+                        ..
+                    } = op.owner
+                    {
+                        *total_out = expected_total;
+                        *head_sent = true;
+                        let key_copy = key.clone();
+                        if !self.xhr_on_net_head(
+                            &key_copy,
+                            send_gen,
+                            has_body,
+                            req_len,
+                            &final_url,
+                            status,
+                            &status_text,
+                            &headers,
+                        )? {
+                            if let Some(host) = self.fetch_host.as_mut() {
+                                host.cancel(id);
+                            }
+                            return Ok(());
+                        }
+                    }
+                    self.pending_fetches.ops.insert(id, op);
+                }
+                HeadDecision::OpaqueRedirect { .. }
+                | HeadDecision::Opaque
+                | HeadDecision::Error(_) => {
+                    if let Some(host) = self.fetch_host.as_mut() {
+                        host.cancel(id);
+                    }
+                    if let PendingOpOwner::Xhr { key, send_gen, .. } = op.owner {
+                        self.xhr_on_net_failed(&key, send_gen)?;
+                    }
+                }
+            },
+            FetchEvent::Data(chunk) => {
+                if !chunk.is_empty()
+                    && let PendingOpOwner::Xhr {
+                        ref key,
+                        send_gen,
+                        ref mut resp_body,
+                        expected_total,
+                        ..
+                    } = op.owner
+                {
+                    let chunk_len = chunk.len();
+                    resp_body.extend_from_slice(&chunk);
+                    let key_copy = key.clone();
+                    let snapshot = resp_body.clone();
+                    let keep =
+                        self.xhr_on_net_data(&key_copy, send_gen, snapshot, expected_total)?;
+                    if let Some(host) = self.fetch_host.as_mut() {
+                        if keep {
+                            host.credit(id, chunk_len);
+                        } else {
+                            host.cancel(id);
+                            return Ok(());
+                        }
+                    }
+                }
+                self.pending_fetches.ops.insert(id, op);
+            }
+            FetchEvent::End => {
+                if let PendingOpOwner::Xhr {
+                    key,
+                    send_gen,
+                    resp_body,
+                    expected_total,
+                    ..
+                } = op.owner
+                {
+                    self.xhr_on_net_end(&key, send_gen, resp_body, expected_total)?;
+                }
+            }
+            FetchEvent::Failed(_) => {
+                if let PendingOpOwner::Xhr { key, send_gen, .. } = op.owner {
+                    self.xhr_on_net_failed(&key, send_gen)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_lines)]
     pub(crate) fn run_fetch_network(
         &mut self,
         params: FetchNetworkParams,
     ) -> Result<FetchNetworkOutcome, Fail<'gc>> {
-        let mut url = params.url;
-        let mut method = params.method;
+        let url = params.url;
+        let method = params.method;
         let mode = params.mode;
         let credentials = params.credentials;
         let redirect = params.redirect;
-        let mut headers = params.headers;
-        let mut body = params.body;
+        let headers = params.headers;
+        let body = params.body;
 
         // 1. `data:` scheme (WHATWG Fetch §4.2)
         if url.starts_with("data:") {
@@ -3020,261 +3934,86 @@ impl<'gc> Interp<'gc> {
             });
         }
 
-        let base_parsed = self.document_base_url()?;
-        let doc_origin = base_parsed.as_ref().map(ParsedUrl::origin);
-        let mut doc_origin_serialized = doc_origin
-            .as_ref()
-            .map(|o| o.serialize())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "null".to_owned());
-        let mut redirects = 0;
-        let mut crossed_origin = false;
+        let mut hop = self.initial_hop_state(
+            FetchNetworkParams {
+                url,
+                method,
+                headers,
+                body,
+                mode,
+                credentials,
+                redirect,
+                reject_url_credentials: params.reject_url_credentials,
+            },
+            false,
+        )?;
         loop {
-            // 3. `http:` / `https:` validation & CORS / preflight / redirect logic
-            let Ok(target_parsed) = ParsedUrl::parse(&url) else {
-                return Ok(FetchNetworkOutcome::Error("Invalid fetch URL".to_owned()));
-            };
-            if !matches!(target_parsed.scheme(), "http" | "https") {
-                return Ok(FetchNetworkOutcome::Error(format!(
-                    "Fetch scheme '{}' is not supported",
-                    target_parsed.scheme()
-                )));
-            }
-            if params.reject_url_credentials
-                && (!target_parsed.username().is_empty() || !target_parsed.password().is_empty())
-            {
-                return Ok(FetchNetworkOutcome::Error(
-                    "Fetch URL cannot include credentials".to_owned(),
-                ));
-            }
-            if let Some(port) = target_parsed.port()
-                && is_bad_port(port)
-            {
-                return Ok(FetchNetworkOutcome::Error(format!(
-                    "Fetch blocked bad port {port}"
-                )));
-            }
-
-            let is_same_origin =
-                !crossed_origin && doc_origin.as_ref() == Some(&target_parsed.origin());
-
-            crossed_origin = !is_same_origin;
-            if !is_same_origin && mode == "same-origin" {
-                return Ok(FetchNetworkOutcome::Error(
-                    "Fetch blocked by 'same-origin' mode".to_owned(),
-                ));
-            }
-
-            // Attach Origin header on cross-origin requests and non-GET/HEAD requests.
-            if (!is_same_origin || !matches!(method.as_str(), "GET" | "HEAD"))
-                && !headers.iter().any(|(k, _)| k == "origin")
-            {
-                headers.push(("origin".to_owned(), doc_origin_serialized.clone()));
-            }
-
-            // Effective wire credentials flag: `"same-origin"` sends cookies only
-            // when `is_same_origin`, `"include"` sends cookies cross-origin too.
-            let wire_credentials = match credentials.as_str() {
-                "include" => "include",
-                "same-origin" if is_same_origin => "same-origin",
-                _ => "omit",
-            };
-            let with_cors_credentials = credentials == "include";
-
-            // Cross-origin CORS preflight check (Fetch §4.9).
-            if !is_same_origin && mode == "cors" {
-                let unsafe_headers: Vec<String> = {
-                    let mut names: Vec<String> = headers
-                        .iter()
-                        .filter(|(k, v)| k != "origin" && !is_cors_safelisted_request_header(k, v))
-                        .map(|(k, _)| k.clone())
-                        .collect();
-                    names.sort();
-                    names.dedup();
-                    names
-                };
-                let needs_preflight = !matches!(method.as_str(), "GET" | "HEAD" | "POST")
-                    || !unsafe_headers.is_empty();
-                if needs_preflight {
-                    let mut pre_headers = vec![
-                        ("origin".to_owned(), doc_origin_serialized.clone()),
-                        ("access-control-request-method".to_owned(), method.clone()),
-                    ];
-                    if !unsafe_headers.is_empty() {
-                        pre_headers.push((
-                            "access-control-request-headers".to_owned(),
-                            unsafe_headers.join(","),
-                        ));
-                    }
-                    let pre_req = HostFetchRequest {
-                        url: url.clone(),
-                        method: "OPTIONS".to_owned(),
-                        headers: pre_headers,
-                        body: Vec::new(),
-                        mode: "cors".to_owned(),
-                        credentials: "omit".to_owned(),
-                        redirect: "error".to_owned(),
-                    };
+            let (ready_hop, host_req) = match prepare_fetch_hop(hop) {
+                HopPlan::Error(msg) => return Ok(FetchNetworkOutcome::Error(msg)),
+                HopPlan::Send { hop, host_req } => (hop, host_req),
+                HopPlan::Preflight {
+                    hop,
+                    pre_req,
+                    host_req,
+                    unsafe_headers,
+                } => {
                     let Ok(pre_resp) = self.invoke_fetch_host(&pre_req) else {
                         return Ok(FetchNetworkOutcome::Error(
                             "CORS preflight failed".to_owned(),
                         ));
                     };
                     if !verify_cors_preflight(
-                        &pre_resp,
-                        &doc_origin_serialized,
-                        with_cors_credentials,
-                        &method,
+                        pre_resp.status,
+                        pre_resp.redirected,
+                        &pre_resp.headers,
+                        &hop.doc_origin_serialized,
+                        hop.with_cors_credentials,
+                        &hop.method,
                         &unsafe_headers,
                     ) {
                         return Ok(FetchNetworkOutcome::Error(
                             "CORS preflight rejected by server".to_owned(),
                         ));
                     }
+                    (hop, host_req)
                 }
-            }
-
-            let host_req = HostFetchRequest {
-                url: url.clone(),
-                method: method.clone(),
-                headers,
-                body,
-                mode: mode.clone(),
-                credentials: wire_credentials.to_owned(),
-                redirect: "manual".to_owned(),
             };
-
-            let host_outcome = self.invoke_fetch_host(&host_req);
-            match host_outcome {
+            match self.invoke_fetch_host(&host_req) {
                 Ok(resp) => {
-                    let final_url = if resp.url.is_empty() {
-                        url.clone()
-                    } else {
-                        resp.url.clone()
-                    };
-                    // Fetch §4.4: `redirect: "manual"` on a 301/302/303/307/308 with
-                    // `Location` returns an `opaqueredirect` filtered response.
-                    let location = resp
-                        .headers
-                        .iter()
-                        .find(|(k, _)| k.eq_ignore_ascii_case("location"))
-                        .map(|(_, v)| v);
-                    let is_redirect = matches!(resp.status, 301 | 302 | 303 | 307 | 308);
-                    if is_redirect
-                        && !is_same_origin
-                        && mode == "cors"
-                        && !verify_cors_response(
-                            &resp.headers,
-                            &doc_origin_serialized,
-                            with_cors_credentials,
-                        )
-                    {
-                        return Ok(FetchNetworkOutcome::Error(
-                            "Redirect blocked by CORS policy".to_owned(),
-                        ));
-                    }
-                    if redirect == "manual" && is_redirect && location.is_some() {
-                        return Ok(FetchNetworkOutcome::OpaqueRedirect { url });
-                    }
-                    if redirect == "error"
-                        && (resp.redirected || (is_redirect && location.is_some()))
-                    {
-                        return Ok(FetchNetworkOutcome::Error(
-                            "Fetch redirect blocked by redirect: 'error'".to_owned(),
-                        ));
-                    }
-
-                    // Spec: WHATWG Fetch §4.5. Re-enter main fetch for every hop
-                    // so credentials, port checks and preflight follow the new URL.
-                    if is_redirect && let Some(location) = location {
-                        let Ok(next) = ParsedUrl::parse_with_base(location, Some(&target_parsed))
-                        else {
-                            return Ok(FetchNetworkOutcome::Error(
-                                "Invalid redirect URL".to_owned(),
-                            ));
-                        };
-                        if redirects == 20 {
-                            return Ok(FetchNetworkOutcome::Error("Too many redirects".to_owned()));
-                        }
-                        redirects += 1;
-                        headers = host_req.headers;
-                        body = host_req.body;
-                        headers.retain(|(k, _)| k != "origin");
-                        if next.origin() != target_parsed.origin() {
-                            headers.retain(|(k, _)| k != "authorization");
-                            if !is_same_origin {
-                                "null".clone_into(&mut doc_origin_serialized);
-                            }
-                        }
-                        if (matches!(resp.status, 301 | 302) && method == "POST")
-                            || (resp.status == 303 && !matches!(method.as_str(), "GET" | "HEAD"))
-                        {
-                            "GET".clone_into(&mut method);
-                            body.clear();
-                            headers.retain(|(k, _)| {
-                                !matches!(
-                                    k.as_str(),
-                                    "content-encoding"
-                                        | "content-language"
-                                        | "content-location"
-                                        | "content-type"
-                                )
-                            });
-                        }
-                        url = next.serialize(true);
-                        continue;
-                    }
-
-                    let final_same_origin = ParsedUrl::parse(&final_url)
-                        .is_ok_and(|u| doc_origin.as_ref() == Some(&u.origin()));
-                    let effective_cross_origin = !is_same_origin || !final_same_origin;
-
-                    if effective_cross_origin {
-                        if mode == "same-origin" {
-                            return Ok(FetchNetworkOutcome::Error(
-                                "Cross-origin fetch redirect blocked".to_owned(),
-                            ));
-                        }
-                        if mode == "no-cors" {
-                            return Ok(FetchNetworkOutcome::Opaque);
-                        }
-                        // `mode == "cors"` check:
-                        if !verify_cors_response(
-                            &resp.headers,
-                            &doc_origin_serialized,
-                            with_cors_credentials,
-                        ) {
-                            return Ok(FetchNetworkOutcome::Error(
-                                "Cross-origin response blocked by CORS policy".to_owned(),
-                            ));
-                        }
-                    }
-
-                    let resp_type = if effective_cross_origin {
-                        "cors"
-                    } else {
-                        "basic"
-                    };
-                    let filtered_headers = filter_response_headers(
-                        &resp.headers,
-                        effective_cross_origin,
-                        with_cors_credentials,
-                    );
-                    let resp_body =
-                        if method == "HEAD" || matches!(resp.status, 101 | 204 | 205 | 304) {
-                            Vec::new()
-                        } else {
-                            resp.body
-                        };
-                    return Ok(FetchNetworkOutcome::Response {
-                        resp_type,
-                        final_url,
-                        redirected: redirects > 0 || resp.redirected,
+                    let head = HostFetchHead {
+                        url: resp.url,
                         status: resp.status,
                         status_text: resp.status_text,
-                        headers: filtered_headers,
-                        body: resp_body,
-                    });
+                        headers: resp.headers,
+                        redirected: resp.redirected,
+                    };
+                    match evaluate_fetch_head(&ready_hop, &host_req, &head) {
+                        HeadDecision::Redirect { next_hop } => hop = next_hop,
+                        HeadDecision::OpaqueRedirect { url } => {
+                            return Ok(FetchNetworkOutcome::OpaqueRedirect { url });
+                        }
+                        HeadDecision::Opaque => return Ok(FetchNetworkOutcome::Opaque),
+                        HeadDecision::Response {
+                            resp_type,
+                            final_url,
+                            redirected,
+                            status,
+                            status_text,
+                            headers,
+                            suppress_body,
+                        } => {
+                            return Ok(FetchNetworkOutcome::Response {
+                                resp_type,
+                                final_url,
+                                redirected,
+                                status,
+                                status_text,
+                                headers,
+                                body: if suppress_body { Vec::new() } else { resp.body },
+                            });
+                        }
+                        HeadDecision::Error(msg) => return Ok(FetchNetworkOutcome::Error(msg)),
+                    }
                 }
                 Err(err_msg) => {
                     return Ok(FetchNetworkOutcome::Error(format!(
@@ -3302,6 +4041,216 @@ impl<'gc> Interp<'gc> {
         }
         self.fetch_host = Some(fetch_host);
         res
+    }
+}
+
+fn prepare_fetch_hop(mut hop: FetchHopState) -> HopPlan {
+    let Ok(target_parsed) = ParsedUrl::parse(&hop.url) else {
+        return HopPlan::Error("Invalid fetch URL".to_owned());
+    };
+    if !matches!(target_parsed.scheme(), "http" | "https") {
+        return HopPlan::Error(format!(
+            "Fetch scheme '{}' is not supported",
+            target_parsed.scheme()
+        ));
+    }
+    if hop.reject_url_credentials
+        && (!target_parsed.username().is_empty() || !target_parsed.password().is_empty())
+    {
+        return HopPlan::Error("Fetch URL cannot include credentials".to_owned());
+    }
+    if let Some(port) = target_parsed.port()
+        && is_bad_port(port)
+    {
+        return HopPlan::Error(format!("Fetch blocked bad port {port}"));
+    }
+
+    let is_same_origin =
+        !hop.crossed_origin && hop.doc_origin.as_ref() == Some(&target_parsed.origin());
+    hop.is_same_origin = is_same_origin;
+    hop.crossed_origin = !is_same_origin;
+    if !is_same_origin && hop.mode == "same-origin" {
+        return HopPlan::Error("Fetch blocked by 'same-origin' mode".to_owned());
+    }
+
+    if (!is_same_origin || !matches!(hop.method.as_str(), "GET" | "HEAD"))
+        && !hop.headers.iter().any(|(k, _)| k == "origin")
+    {
+        hop.headers
+            .push(("origin".to_owned(), hop.doc_origin_serialized.clone()));
+    }
+
+    hop.wire_credentials = match hop.credentials.as_str() {
+        "include" => "include",
+        "same-origin" if is_same_origin => "same-origin",
+        _ => "omit",
+    };
+    hop.with_cors_credentials = hop.credentials == "include";
+
+    let host_req = HostFetchRequest {
+        url: hop.url.clone(),
+        method: hop.method.clone(),
+        headers: hop.headers.clone(),
+        body: hop.body.clone(),
+        mode: hop.mode.clone(),
+        credentials: hop.wire_credentials.to_owned(),
+        redirect: "manual".to_owned(),
+    };
+
+    if !is_same_origin && hop.mode == "cors" {
+        let mut unsafe_headers: Vec<String> = hop
+            .headers
+            .iter()
+            .filter(|(k, v)| k != "origin" && !is_cors_safelisted_request_header(k, v))
+            .map(|(k, _)| k.clone())
+            .collect();
+        unsafe_headers.sort();
+        unsafe_headers.dedup();
+        let needs_preflight =
+            !matches!(hop.method.as_str(), "GET" | "HEAD" | "POST") || !unsafe_headers.is_empty();
+        if needs_preflight {
+            let mut pre_headers = vec![
+                ("origin".to_owned(), hop.doc_origin_serialized.clone()),
+                (
+                    "access-control-request-method".to_owned(),
+                    hop.method.clone(),
+                ),
+            ];
+            if !unsafe_headers.is_empty() {
+                pre_headers.push((
+                    "access-control-request-headers".to_owned(),
+                    unsafe_headers.join(","),
+                ));
+            }
+            let pre_req = HostFetchRequest {
+                url: hop.url.clone(),
+                method: "OPTIONS".to_owned(),
+                headers: pre_headers,
+                body: Vec::new(),
+                mode: "cors".to_owned(),
+                credentials: "omit".to_owned(),
+                redirect: "error".to_owned(),
+            };
+            return HopPlan::Preflight {
+                hop,
+                pre_req,
+                host_req,
+                unsafe_headers,
+            };
+        }
+    }
+    HopPlan::Send { hop, host_req }
+}
+
+fn evaluate_fetch_head(
+    hop: &FetchHopState,
+    host_req: &HostFetchRequest,
+    head: &HostFetchHead,
+) -> HeadDecision {
+    let final_url = if head.url.is_empty() {
+        hop.url.clone()
+    } else {
+        head.url.clone()
+    };
+    let location = head
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("location"))
+        .map(|(_, v)| v);
+    let is_redirect = matches!(head.status, 301 | 302 | 303 | 307 | 308);
+    if is_redirect
+        && !hop.is_same_origin
+        && hop.mode == "cors"
+        && !verify_cors_response(
+            &head.headers,
+            &hop.doc_origin_serialized,
+            hop.with_cors_credentials,
+        )
+    {
+        return HeadDecision::Error("Redirect blocked by CORS policy".to_owned());
+    }
+    if hop.redirect == "manual" && is_redirect && location.is_some() {
+        return HeadDecision::OpaqueRedirect {
+            url: hop.url.clone(),
+        };
+    }
+    if hop.redirect == "error" && (head.redirected || (is_redirect && location.is_some())) {
+        return HeadDecision::Error("Fetch redirect blocked by redirect: 'error'".to_owned());
+    }
+    if is_redirect && let Some(location) = location {
+        let Ok(target_parsed) = ParsedUrl::parse(&hop.url) else {
+            return HeadDecision::Error("Invalid fetch URL".to_owned());
+        };
+        let Ok(next) = ParsedUrl::parse_with_base(location, Some(&target_parsed)) else {
+            return HeadDecision::Error("Invalid redirect URL".to_owned());
+        };
+        if hop.redirects == 20 {
+            return HeadDecision::Error("Too many redirects".to_owned());
+        }
+        let mut next_hop = hop.clone();
+        next_hop.redirects += 1;
+        next_hop.headers.clone_from(&host_req.headers);
+        next_hop.body.clone_from(&host_req.body);
+        next_hop.headers.retain(|(k, _)| k != "origin");
+        if next.origin() != target_parsed.origin() {
+            next_hop.headers.retain(|(k, _)| k != "authorization");
+            if !hop.is_same_origin {
+                "null".clone_into(&mut next_hop.doc_origin_serialized);
+            }
+        }
+        if (matches!(head.status, 301 | 302) && next_hop.method == "POST")
+            || (head.status == 303 && !matches!(next_hop.method.as_str(), "GET" | "HEAD"))
+        {
+            "GET".clone_into(&mut next_hop.method);
+            next_hop.body.clear();
+            next_hop.headers.retain(|(k, _)| {
+                !matches!(
+                    k.as_str(),
+                    "content-encoding" | "content-language" | "content-location" | "content-type"
+                )
+            });
+        }
+        next_hop.url = next.serialize(true);
+        return HeadDecision::Redirect { next_hop };
+    }
+
+    let final_same_origin =
+        ParsedUrl::parse(&final_url).is_ok_and(|u| hop.doc_origin.as_ref() == Some(&u.origin()));
+    let effective_cross_origin = !hop.is_same_origin || !final_same_origin;
+    if effective_cross_origin {
+        if hop.mode == "same-origin" {
+            return HeadDecision::Error("Cross-origin fetch redirect blocked".to_owned());
+        }
+        if hop.mode == "no-cors" {
+            return HeadDecision::Opaque;
+        }
+        if !verify_cors_response(
+            &head.headers,
+            &hop.doc_origin_serialized,
+            hop.with_cors_credentials,
+        ) {
+            return HeadDecision::Error("Cross-origin response blocked by CORS policy".to_owned());
+        }
+    }
+    let resp_type = if effective_cross_origin {
+        "cors"
+    } else {
+        "basic"
+    };
+    let filtered_headers = filter_response_headers(
+        &head.headers,
+        effective_cross_origin,
+        hop.with_cors_credentials,
+    );
+    let suppress_body = hop.method == "HEAD" || matches!(head.status, 101 | 204 | 205 | 304);
+    HeadDecision::Response {
+        resp_type,
+        final_url,
+        redirected: hop.redirects > 0 || head.redirected,
+        status: head.status,
+        status_text: head.status_text.clone(),
+        headers: filtered_headers,
+        suppress_body,
     }
 }
 
@@ -3340,20 +4289,21 @@ fn verify_cors_response(
 }
 
 fn verify_cors_preflight(
-    resp: &HostFetchResponse,
+    status: u16,
+    redirected: bool,
+    headers: &[(String, String)],
     origin: &str,
     with_credentials: bool,
     method: &str,
     unsafe_headers: &[String],
 ) -> bool {
-    if !(200..=299).contains(&resp.status) || resp.redirected {
+    if !(200..=299).contains(&status) || redirected {
         return false;
     }
-    if !verify_cors_response(&resp.headers, origin, with_credentials) {
+    if !verify_cors_response(headers, origin, with_credentials) {
         return false;
     }
-    let allowed_methods: Vec<String> = resp
-        .headers
+    let allowed_methods: Vec<String> = headers
         .iter()
         .filter(|(k, _)| k.eq_ignore_ascii_case("access-control-allow-methods"))
         .flat_map(|(_, v)| v.split(','))
@@ -3376,8 +4326,7 @@ fn verify_cors_preflight(
         return false;
     }
     if !unsafe_headers.is_empty() {
-        let allowed_headers: Vec<String> = resp
-            .headers
+        let allowed_headers: Vec<String> = headers
             .iter()
             .filter(|(k, _)| k.eq_ignore_ascii_case("access-control-allow-headers"))
             .flat_map(|(_, v)| v.split(','))

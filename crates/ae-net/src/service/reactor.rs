@@ -3741,7 +3741,7 @@ fn authority_for(host: &str, port: u16, scheme: &str) -> String {
 fn request_target(url: &Url) -> String {
     let mut target = url.serialize_path();
     if target.is_empty() {
-        "/".clone_into(&mut target);
+        target.push('/');
     }
     if let Some(query) = url.query() {
         target.push('?');

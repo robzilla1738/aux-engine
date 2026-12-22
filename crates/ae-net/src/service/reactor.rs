@@ -16,6 +16,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
 
+use ae_base::phase_trace::{Phase, RequestTrace};
 use ae_base::{SiteKey, StoragePartitionId};
 use ae_url::{Origin, Url};
 use mio::net::TcpStream;
@@ -73,6 +74,7 @@ pub(crate) enum ReactorMsg {
         id: LoadId,
         desc: RequestDescriptor,
         event_tx: Sender<LoadEvent>,
+        trace: Option<RequestTrace>,
     },
     Command(LoadCommand),
     ResolveOnly {
@@ -344,7 +346,12 @@ impl Reactor {
     fn drain_messages(&mut self) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
-                ReactorMsg::Start { id, desc, event_tx } => self.start_load(id, desc, event_tx),
+                ReactorMsg::Start {
+                    id,
+                    desc,
+                    event_tx,
+                    trace,
+                } => self.start_load(id, desc, event_tx, trace),
                 ReactorMsg::Command(cmd) => self.handle_command(cmd),
                 ReactorMsg::ResolveOnly {
                     id,
@@ -467,6 +474,7 @@ impl Reactor {
         let mut load = self.slots.get_mut(slot_idx)?.take()?;
         load.deregister(&self.poll, &mut self.token_owners);
         self.resolver.cancel_waiter(load.id);
+        load.trace = None;
         self.by_id.remove(&load.id);
         self.active_loads.store(self.by_id.len(), Ordering::Release);
         Some(load)
@@ -499,7 +507,13 @@ impl Reactor {
         }
     }
 
-    fn start_load(&mut self, id: LoadId, desc: RequestDescriptor, event_tx: Sender<LoadEvent>) {
+    fn start_load(
+        &mut self,
+        id: LoadId,
+        desc: RequestDescriptor,
+        event_tx: Sender<LoadEvent>,
+        trace: Option<RequestTrace>,
+    ) {
         let credit = desc.initial_credit;
         let priority = desc.priority;
         let deadline = desc.timeouts.total.map(|d| Instant::now() + d);
@@ -521,6 +535,7 @@ impl Reactor {
             hop_revalidation_headers: Vec::new(),
             normalized_uri: String::new(),
             cache_capture: None,
+            trace,
         };
         let slot_idx = self.alloc_slot(load);
         if let Err(err) = self.begin_hop(slot_idx) {
@@ -657,6 +672,9 @@ impl Reactor {
                 now_unix: now,
             },
         );
+        if let Some(load) = self.slots[slot_idx].as_mut() {
+            load.enter_phase(Phase::Dns);
+        }
         match self.resolver.lookup_or_enqueue(
             load_id,
             partition.storage_partition,
@@ -776,6 +794,9 @@ impl Reactor {
         cookie_header: Option<String>,
         pool_opt_in: bool,
     ) -> Result<(), ClientError> {
+        if let Some(load) = self.slots[slot_idx].as_mut() {
+            load.leave_phase();
+        }
         if !secure {
             return self.start_race(
                 slot_idx,
@@ -881,12 +902,20 @@ impl Reactor {
             ))
         })?;
         let target_ips: Vec<IpAddr> = addrs.iter().map(SocketAddr::ip).collect();
+        let mut trace = self.slots[slot_idx]
+            .as_ref()
+            .and_then(|load| load.trace.as_ref())
+            .map(|trace| trace.clock.share());
+        if let Some(trace) = &mut trace {
+            trace.enter(Phase::Connect);
+        }
         let (conn_idx, conn_id) = self.pool.alloc_conn(
             pool_key,
             host,
             target_ips,
             tls_config,
             PooledConnState::Racing(racer),
+            trace,
         );
         if let Some(load) = self.slots[slot_idx].as_mut() {
             load.stage = set_waiter_conn(waiter_stage, conn_id);
@@ -924,6 +953,7 @@ impl Reactor {
             )));
         }
         if let Some(load) = self.slots[slot_idx].as_mut() {
+            load.enter_phase(Phase::Connect);
             load.stage = LoadStage::Racing {
                 racer,
                 scheme,
@@ -1109,6 +1139,7 @@ impl Reactor {
                         }
                         let _ = self.poll.registry().deregister(&mut loser.tcp);
                     }
+                    load.leave_phase();
                     let hop_desc = hop_request_desc(&load.desc, &load.hop_revalidation_headers);
                     let req_bytes = build_http1_request_bytes(
                         &hop_desc,
@@ -1238,6 +1269,9 @@ impl Reactor {
                         Ok(server_name) => {
                             match ClientConnection::new(Arc::clone(&conn.tls_config), server_name) {
                                 Ok(c) => {
+                                    if let Some(trace) = &mut conn.trace {
+                                        trace.enter(Phase::Tls);
+                                    }
                                     conn.registered = false;
                                     conn.state = PooledConnState::TlsHandshake {
                                         tcp: winner.tcp,
@@ -1694,6 +1728,7 @@ impl Reactor {
                         }
                         return;
                     }
+                    conn.trace = None;
                     let negotiated_h2 = tls.alpn_protocol() == Some(ALPN_H2);
                     if !negotiated_h2 {
                         conn.state = PooledConnState::Empty;
@@ -2919,6 +2954,23 @@ struct ActiveLoad {
     hop_revalidation_headers: Vec<(String, String)>,
     normalized_uri: String,
     cache_capture: Option<CacheCapture>,
+    /// Phase timings for the page that asked, dropped before the final event is sent
+    /// so that the page never finishes its trace first.
+    trace: Option<RequestTrace>,
+}
+
+impl ActiveLoad {
+    fn enter_phase(&mut self, phase: Phase) {
+        if let Some(trace) = &mut self.trace {
+            trace.clock.enter(phase);
+        }
+    }
+
+    fn leave_phase(&mut self) {
+        if let Some(trace) = &mut self.trace {
+            trace.clock.leave();
+        }
+    }
 }
 
 fn hop_request_desc<'a>(

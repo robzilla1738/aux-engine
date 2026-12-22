@@ -10,6 +10,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use ae_base::phase_trace::PhaseClock;
 use mio::net::TcpStream;
 use rustls::ClientConnection;
 
@@ -177,6 +178,8 @@ pub(crate) struct PooledConn {
     pub waiters: VecDeque<LoadId>,
     pub registered: bool,
     pub state: PooledConnState,
+    /// Connection phases, charged to the request that opened the connection.
+    pub trace: Option<PhaseClock>,
 }
 
 impl PooledConn {
@@ -292,6 +295,7 @@ impl H2Pool {
         target_ips: Vec<IpAddr>,
         tls_config: Arc<rustls::ClientConfig>,
         state: PooledConnState,
+        trace: Option<PhaseClock>,
     ) -> (usize, ConnId) {
         let id = ConnId(self.next_conn_id);
         self.next_conn_id = self.next_conn_id.saturating_add(1);
@@ -305,6 +309,7 @@ impl H2Pool {
             waiters: VecDeque::new(),
             registered: false,
             state,
+            trace,
         };
         let idx = if let Some(free) = self.slots.iter().position(Option::is_none) {
             self.slots[free] = Some(conn);

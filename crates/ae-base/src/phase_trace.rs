@@ -14,6 +14,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::marker::PhantomData;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -525,6 +526,99 @@ impl TraceSession {
             script_interpreted_steps: inner.script_stats.interpreted_steps,
         }
     }
+}
+
+/// Phases of one network request or connection that a service thread drives.
+///
+/// [`span`] measures code that runs on one thread from start to end. A request in an
+/// event loop is a series of states instead, so its phases are opened and closed as
+/// the state changes. An open phase is recorded when the clock drops.
+#[derive(Debug)]
+pub struct PhaseClock {
+    session: TraceSession,
+    open: Option<(Phase, Instant)>,
+    /// Time already recorded by this request's phases, on any clock it shares.
+    recorded_ns: Arc<AtomicU64>,
+}
+
+impl PhaseClock {
+    /// Starts a clock that records into `session`.
+    #[must_use]
+    pub fn new(session: TraceSession) -> Self {
+        Self {
+            session,
+            open: None,
+            recorded_ns: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// A clock for a connection opened on behalf of the same request.
+    #[must_use]
+    pub fn share(&self) -> Self {
+        Self {
+            session: self.session.clone(),
+            open: None,
+            recorded_ns: Arc::clone(&self.recorded_ns),
+        }
+    }
+
+    /// Ends the open phase, if any, and begins `phase`.
+    pub fn enter(&mut self, phase: Phase) {
+        self.leave();
+        self.open = Some((phase, Instant::now()));
+    }
+
+    /// Ends and records the open phase.
+    pub fn leave(&mut self) {
+        if let Some((phase, start)) = self.open.take() {
+            let duration_ns = elapsed_ns(start);
+            self.recorded_ns.fetch_add(duration_ns, Ordering::Relaxed);
+            self.session.record_span(phase, start, duration_ns, 0);
+        }
+    }
+}
+
+impl Drop for PhaseClock {
+    fn drop(&mut self) {
+        self.leave();
+    }
+}
+
+/// One network request, recorded as a [`Phase::Fetch`] span from its creation to
+/// its drop. Its self time leaves out the phases recorded on its clock.
+#[derive(Debug)]
+pub struct RequestTrace {
+    started: Instant,
+    /// Phases of this request.
+    pub clock: PhaseClock,
+}
+
+impl RequestTrace {
+    /// Starts timing a request of the page that owns `session`.
+    #[must_use]
+    pub fn new(session: TraceSession) -> Self {
+        Self {
+            started: Instant::now(),
+            clock: PhaseClock::new(session),
+        }
+    }
+}
+
+impl Drop for RequestTrace {
+    fn drop(&mut self) {
+        self.clock.leave();
+        let nested_ns = self.clock.recorded_ns.load(Ordering::Relaxed);
+        self.clock.session.record_span(
+            Phase::Fetch,
+            self.started,
+            elapsed_ns(self.started),
+            nested_ns,
+        );
+    }
+}
+
+fn elapsed_ns(start: Instant) -> u64 {
+    u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
 thread_local! {

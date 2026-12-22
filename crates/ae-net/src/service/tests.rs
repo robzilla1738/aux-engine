@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use ae_base::phase_trace::{self, Phase};
 use ae_base::{SiteKey, StoragePartitionId};
 use ae_url::{Host, Origin};
 use mio::net::{TcpListener as MioTcpListener, TcpStream as MioTcpStream};
@@ -833,19 +834,30 @@ fn h2_multiplexes_100_parallel_streams_on_one_connection() -> Result<(), Box<dyn
 
     let service = NetworkService::new(test_ua(), client_cfg)?;
     let partition = make_partition(30, "https", "localhost", Some(addr.port()))?;
-    let mut rxs = Vec::with_capacity(STREAMS);
-    for i in 0..STREAMS {
-        let url = format!("https://localhost:{}/s-{i}", addr.port());
-        let (_, rx) = service.start(RequestDescriptor::get(&url, partition.clone()))?;
-        rxs.push((i, rx));
-    }
+    let (loads, trace) = phase_trace::collect_page(|| -> Result<(), Box<dyn std::error::Error>> {
+        let mut rxs = Vec::with_capacity(STREAMS);
+        for i in 0..STREAMS {
+            let url = format!("https://localhost:{}/s-{i}", addr.port());
+            let (_, rx) = service.start(RequestDescriptor::get(&url, partition.clone()))?;
+            rxs.push((i, rx));
+        }
 
-    for (i, rx) in rxs {
-        let (head, body) = collect_body(&rx, Duration::from_secs(10))?;
-        assert_eq!(head.protocol, NegotiatedProtocol::Http2);
-        assert_eq!(head.status, 200);
-        assert_eq!(String::from_utf8(body)?, format!("ok:/s-{i}"));
-    }
+        for (i, rx) in rxs {
+            let (head, body) = collect_body(&rx, Duration::from_secs(10))?;
+            assert_eq!(head.protocol, NegotiatedProtocol::Http2);
+            assert_eq!(head.status, 200);
+            assert_eq!(String::from_utf8(body)?, format!("ok:/s-{i}"));
+        }
+        Ok(())
+    });
+    loads?;
+    // Every request resolves and transfers, but only the first one connects.
+    assert_eq!(trace.phase_count(Phase::Dns), STREAMS);
+    assert_eq!(trace.phase_count(Phase::Connect), 1);
+    assert_eq!(trace.phase_count(Phase::Tls), 1);
+    assert_eq!(trace.phase_count(Phase::Fetch), STREAMS);
+    assert!(trace.phase_total_ns(Phase::Tls) > 0);
+    assert!(trace.phase_self_ns(Phase::Fetch) < trace.phase_total_ns(Phase::Fetch));
     let stats = service.pool_stats()?;
     assert_eq!(accepts.load(Ordering::Relaxed), 1);
     assert_eq!(stats.tcp_tls_handshakes, 1);

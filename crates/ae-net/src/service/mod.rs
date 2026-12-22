@@ -27,6 +27,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::thread::ThreadId;
 
+use ae_base::phase_trace::{self, RequestTrace};
 use ae_base::{SiteKey, StoragePartitionId};
 use ae_url::Origin;
 
@@ -386,8 +387,12 @@ impl NetworkService {
     ) -> Result<(LoadId, Receiver<LoadEvent>), ClientError> {
         let id = LoadId(self.next_id.fetch_add(1, Ordering::Relaxed));
         let (event_tx, event_rx) = mpsc::channel();
-        self.reactor
-            .send_msg(ReactorMsg::Start { id, desc, event_tx })?;
+        self.reactor.send_msg(ReactorMsg::Start {
+            id,
+            desc,
+            event_tx,
+            trace: phase_trace::current_session().map(RequestTrace::new),
+        })?;
         Ok((id, event_rx))
     }
 

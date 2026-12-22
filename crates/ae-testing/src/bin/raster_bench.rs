@@ -47,6 +47,7 @@ struct BenchArgs {
     warmup: usize,
     threads: Vec<usize>,
     single_config: Option<String>,
+    check_oracle: Option<String>,
     scene: String,
     compare_oracle: bool,
 }
@@ -88,6 +89,7 @@ fn parse_args(args: &[String]) -> Result<BenchArgs, String> {
         warmup: 1,
         threads: default_thread_sweep(),
         single_config: None,
+        check_oracle: None,
         scene: "all".to_owned(),
         compare_oracle: true,
     };
@@ -108,13 +110,14 @@ fn parse_args(args: &[String]) -> Result<BenchArgs, String> {
             "--warmup" => parsed.warmup = next(&mut i)?.parse().map_err(|_| "invalid --warmup")?,
             "--threads" => parsed.threads = parse_thread_list(next(&mut i)?)?,
             "--single-config" => parsed.single_config = Some(next(&mut i)?.to_owned()),
+            "--check-oracle" => parsed.check_oracle = Some(next(&mut i)?.to_owned()),
             "--scene" => parsed.scene.clone_from(&next(&mut i)?.to_owned()),
             "--no-oracle" => parsed.compare_oracle = false,
             other => return Err(format!("unknown argument '{other}'")),
         }
         i += 1;
     }
-    if parsed.single_config.is_none() && parsed.out.is_none() {
+    if parsed.single_config.is_none() && parsed.check_oracle.is_none() && parsed.out.is_none() {
         return Err("missing required --out <json>".to_owned());
     }
     if parsed.width == 0 || parsed.height == 0 {
@@ -152,6 +155,9 @@ fn execute() -> Result<(), String> {
     let args = parse_args(&raw_args)?;
     if let Some(ref cfg) = args.single_config {
         return run_single_config(&args, cfg);
+    }
+    if let Some(ref cfg) = args.check_oracle {
+        return run_oracle_diff(&args, cfg);
     }
     let out_path = args.out.as_ref().ok_or("missing --out")?;
     let started_at = now_rfc3339_utc();
@@ -295,10 +301,8 @@ fn run_child_row(
         &args.iterations.to_string(),
         "--warmup",
         &args.warmup.to_string(),
+        "--no-oracle",
     ]);
-    if !args.compare_oracle {
-        cmd.arg("--no-oracle");
-    }
     let output = measure_subprocess_peak_rss(&mut cmd)?;
     let parsed = parse_json(&output.stdout_json)
         .map_err(|e| format!("parse child json for {scene_name}/{cfg}: {e}"))?;
@@ -311,6 +315,42 @@ fn run_child_row(
             .peak_rss_bytes
             .map_or(JsonValue::Null, |rss| JsonValue::Number(rss as f64)),
     );
+    if args.compare_oracle && cfg != "oracle" {
+        let mut diff_cmd = Command::new(exe);
+        diff_cmd.args([
+            "--check-oracle",
+            cfg,
+            "--scene",
+            scene_name,
+            "--width",
+            &args.width.to_string(),
+            "--height",
+            &args.height.to_string(),
+        ]);
+        let diff_out = diff_cmd
+            .output()
+            .map_err(|e| format!("spawn oracle diff: {e}"))?;
+        if !diff_out.status.success() {
+            return Err(format!(
+                "oracle diff failed ({}): {}",
+                diff_out.status,
+                String::from_utf8_lossy(&diff_out.stderr)
+            ));
+        }
+        let diff_stdout =
+            String::from_utf8(diff_out.stdout).map_err(|e| format!("diff stdout utf8: {e}"))?;
+        let diff_parsed = parse_json(&diff_stdout)
+            .map_err(|e| format!("parse oracle diff json for {scene_name}/{cfg}: {e}"))?;
+        let JsonValue::Object(diff_map) = diff_parsed else {
+            return Err("oracle diff output must be a JSON object".to_owned());
+        };
+        if let Some(v) = diff_map.get("maxLsbVsOracle") {
+            map.insert("maxLsbVsOracle".to_owned(), v.clone());
+        }
+        if let Some(v) = diff_map.get("diffPixels") {
+            map.insert("diffPixels".to_owned(), v.clone());
+        }
+    }
     Ok(map)
 }
 
@@ -508,6 +548,31 @@ fn run_single_config(args: &BenchArgs, cfg: &str) -> Result<(), String> {
                 .collect(),
         ),
     );
+    let _ = writeln!(
+        std::io::stdout().lock(),
+        "{}",
+        to_json_string_pretty(&JsonValue::Object(obj))
+    );
+    Ok(())
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn run_oracle_diff(args: &BenchArgs, cfg: &str) -> Result<(), String> {
+    let scene = build_scene(&args.scene, args.width, args.height).map_err(|e| e.to_string())?;
+    let mut single_args = args.clone();
+    single_args.warmup = 0;
+    single_args.iterations = 1;
+    let outcome = execute_config(&single_args, &scene, cfg)?;
+    let oracle = CpuRasterizer::new()
+        .rasterize(&scene)
+        .map_err(|e| e.to_string())?;
+    let (max_lsb, diff_px) = diff_images(&oracle, &outcome.image);
+    let mut obj = BTreeMap::new();
+    obj.insert(
+        "maxLsbVsOracle".to_owned(),
+        JsonValue::Number(f64::from(max_lsb)),
+    );
+    obj.insert("diffPixels".to_owned(), JsonValue::Number(diff_px as f64));
     let _ = writeln!(
         std::io::stdout().lock(),
         "{}",

@@ -70,10 +70,16 @@ fn detect_uncached() -> SimdBackend {
     SimdBackend::Scalar
 }
 
+#[inline]
+fn color_bits(c: PremulLinearColor) -> [u32; 4] {
+    [c.r.to_bits(), c.g.to_bits(), c.b.to_bits(), c.a.to_bits()]
+}
+
 /// Blends a uniform premultiplied linear source over a destination row in sRGB space.
 ///
-/// Hoists the source sRGB conversion out of the loop and processes opaque
-/// destination runs 4 pixels wide when `backend` uses wide lanes.
+/// Hoists the source sRGB conversion out of the loop, reuses exact results across
+/// identical destination runs, and processes varying opaque runs 4 pixels wide
+/// when `backend` uses wide lanes.
 pub(super) fn blend_uniform_srgb_row(
     dst: &mut [PremulLinearColor],
     src: PremulLinearColor,
@@ -107,29 +113,13 @@ pub(super) fn blend_uniform_srgb_row(
         a: src_a,
     };
     let srgb_src = [sr * src_a, sg * src_a, sb * src_a];
-
-    if backend.uses_wide_lanes() {
-        let (chunks, rem) = dst.as_chunks_mut::<4>();
-        for chunk in chunks {
-            if chunk[0].a >= 1.0 && chunk[1].a >= 1.0 && chunk[2].a >= 1.0 && chunk[3].a >= 1.0 {
-                blend_4_opaque_uniform(chunk, srgb_src, inv_sa, enc_lut, dec_lut);
-            } else {
-                for px in chunk.iter_mut() {
-                    *px = blend_one_uniform(
-                        *px,
-                        srgb_src,
-                        src_a,
-                        inv_sa,
-                        src_over_empty,
-                        enc_lut,
-                        dec_lut,
-                    );
-                }
-            }
-        }
-        for px in rem {
-            *px = blend_one_uniform(
-                *px,
+    let mut last_bits: Option<[u32; 4]> = None;
+    let mut last_out = src_over_empty;
+    let mut blend_cached = |px: PremulLinearColor| -> PremulLinearColor {
+        let bits = color_bits(px);
+        if last_bits != Some(bits) {
+            last_out = blend_one_uniform(
+                px,
                 srgb_src,
                 src_a,
                 inv_sa,
@@ -137,20 +127,41 @@ pub(super) fn blend_uniform_srgb_row(
                 enc_lut,
                 dec_lut,
             );
+            last_bits = Some(bits);
+        }
+        last_out
+    };
+
+    if backend.uses_wide_lanes() {
+        let (chunks, rem) = dst.as_chunks_mut::<4>();
+        for chunk in chunks {
+            let b0 = color_bits(chunk[0]);
+            if color_bits(chunk[1]) == b0
+                && color_bits(chunk[2]) == b0
+                && color_bits(chunk[3]) == b0
+            {
+                let out = blend_cached(chunk[0]);
+                chunk.fill(out);
+            } else if chunk[0].a >= 1.0
+                && chunk[1].a >= 1.0
+                && chunk[2].a >= 1.0
+                && chunk[3].a >= 1.0
+            {
+                blend_4_opaque_uniform(chunk, srgb_src, inv_sa, enc_lut, dec_lut);
+            } else {
+                for px in chunk.iter_mut() {
+                    *px = blend_cached(*px);
+                }
+            }
+        }
+        for px in rem {
+            *px = blend_cached(*px);
         }
         return;
     }
 
     for px in dst {
-        *px = blend_one_uniform(
-            *px,
-            srgb_src,
-            src_a,
-            inv_sa,
-            src_over_empty,
-            enc_lut,
-            dec_lut,
-        );
+        *px = blend_cached(*px);
     }
 }
 

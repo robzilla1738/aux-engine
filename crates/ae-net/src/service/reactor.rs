@@ -7,7 +7,6 @@
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -23,6 +22,7 @@ use rustls::ClientConnection;
 use crate::cache::now_unix;
 use crate::client::{ClientError, NegotiatedProtocol, TimeoutStage};
 use crate::cookies::Cookie;
+use crate::dns::{ConnectionCandidate, ResolverConfig};
 use crate::h2::{
     CLIENT_INITIAL_CONN_WINDOW, CLIENT_INITIAL_STREAM_WINDOW, ERROR_CANCEL, H2Connection, H2Event,
 };
@@ -33,8 +33,9 @@ use crate::ua::UserAgent;
 use super::loader::{
     CookieSelection, H1Decoder, RedirectDecision, ResponseBodyQueue, build_h2_request_fields,
     build_http1_request_bytes, is_redirect, is_same_site_for_cookies, parse_h2_response_headers,
-    resolve_addrs, resolve_redirect, select_cookie_header, store_response_cookies,
+    resolve_redirect, select_cookie_header, store_response_cookies,
 };
+use super::resolver::{AsyncResolver, HappyEyeballsRacer, LookupDispatch, ResolverStats};
 use super::{
     LoadCommand, LoadError, LoadEvent, LoadId, PartitionState, RequestDescriptor, ResponseHead,
 };
@@ -42,6 +43,12 @@ use super::{
 const WAKE_TOKEN: Token = Token(0);
 const READ_BUF_BYTES: usize = 64 * 1024;
 const EVENTS_CAPACITY: usize = 1024;
+
+#[derive(Debug, Clone, Copy)]
+enum TokenOwner {
+    Load(usize),
+    Race { slot_idx: usize, attempt_id: usize },
+}
 
 /// Internal messages sent to the single reactor thread.
 pub(crate) enum ReactorMsg {
@@ -51,6 +58,17 @@ pub(crate) enum ReactorMsg {
         event_tx: Sender<LoadEvent>,
     },
     Command(LoadCommand),
+    ResolveOnly {
+        id: LoadId,
+        partition: StoragePartitionId,
+        host: String,
+        port: u16,
+        scheme: String,
+        reply: Sender<Result<Vec<ConnectionCandidate>, ClientError>>,
+    },
+    ResolverStats {
+        reply: Sender<(ResolverStats, usize)>,
+    },
     StoreCookie {
         partition: StoragePartitionId,
         cookie: Cookie,
@@ -89,6 +107,7 @@ impl ReactorHandle {
     pub(crate) fn spawn(
         user_agent: UserAgent,
         tls_config: Arc<rustls::ClientConfig>,
+        resolver_config: ResolverConfig,
     ) -> Result<Self, ClientError> {
         let poll =
             Poll::new().map_err(|e| ClientError::Transport(format!("create reactor poll: {e}")))?;
@@ -101,6 +120,7 @@ impl ReactorHandle {
         let poll_iterations = Arc::new(AtomicU64::new(0));
         let active_clone = Arc::clone(&active_loads);
         let iters_clone = Arc::clone(&poll_iterations);
+        let waker_clone = Arc::clone(&waker);
         let (ready_tx, ready_rx) = mpsc::channel();
 
         let join = thread::Builder::new()
@@ -112,9 +132,13 @@ impl ReactorHandle {
                     rx,
                     user_agent,
                     default_tls: tls_config,
+                    resolver: AsyncResolver::new(resolver_config, waker_clone),
+                    resolve_waiters: HashMap::new(),
                     partitions: HashMap::new(),
                     slots: Vec::new(),
                     by_id: HashMap::new(),
+                    token_owners: HashMap::new(),
+                    next_token: 1,
                     active_loads: active_clone,
                     poll_iterations: iters_clone,
                     shutdown: false,
@@ -162,21 +186,38 @@ struct Reactor {
     rx: Receiver<ReactorMsg>,
     user_agent: UserAgent,
     default_tls: Arc<rustls::ClientConfig>,
+    resolver: AsyncResolver,
+    resolve_waiters: HashMap<LoadId, Sender<Result<Vec<ConnectionCandidate>, ClientError>>>,
     partitions: HashMap<StoragePartitionId, PartitionState>,
     slots: Vec<Option<ActiveLoad>>,
     by_id: HashMap<LoadId, usize>,
+    token_owners: HashMap<Token, TokenOwner>,
+    next_token: usize,
     active_loads: Arc<AtomicUsize>,
     poll_iterations: Arc<AtomicU64>,
     shutdown: bool,
 }
 
 impl Reactor {
+    fn alloc_token(&mut self) -> Token {
+        let mut raw = self.next_token;
+        if raw == 0 {
+            raw = 1;
+        }
+        while self.token_owners.contains_key(&Token(raw)) {
+            raw = raw.wrapping_add(1).max(1);
+        }
+        self.next_token = raw.wrapping_add(1).max(1);
+        Token(raw)
+    }
+
     fn run(&mut self) {
         let mut events = Events::with_capacity(EVENTS_CAPACITY);
         let mut read_buf = vec![0u8; READ_BUF_BYTES];
 
         while !self.shutdown {
             self.drain_messages();
+            self.drain_dns_completions();
             if self.shutdown {
                 break;
             }
@@ -194,18 +235,29 @@ impl Reactor {
                     woke = true;
                     continue;
                 }
-                let Some(slot_idx) = event.token().0.checked_sub(1) else {
+                let Some(owner) = self.token_owners.get(&event.token()).copied() else {
                     continue;
                 };
-                self.drive_slot(
-                    slot_idx,
-                    event.is_readable(),
-                    event.is_writable(),
-                    &mut read_buf,
-                );
+                match owner {
+                    TokenOwner::Load(slot_idx) => {
+                        self.drive_slot(
+                            slot_idx,
+                            event.is_readable(),
+                            event.is_writable(),
+                            &mut read_buf,
+                        );
+                    }
+                    TokenOwner::Race {
+                        slot_idx,
+                        attempt_id,
+                    } => {
+                        self.drive_race_attempt(slot_idx, attempt_id, &mut read_buf);
+                    }
+                }
             }
             if woke {
                 self.drain_messages();
+                self.drain_dns_completions();
             }
             self.check_deadlines();
         }
@@ -213,13 +265,14 @@ impl Reactor {
         // Clean teardown: deregister and drop every remaining socket.
         for slot_idx in 0..self.slots.len() {
             if let Some(mut load) = self.slots[slot_idx].take() {
-                load.deregister(&self.poll);
+                load.deregister(&self.poll, &mut self.token_owners);
                 let _ = load.event_tx.send(LoadEvent::Failed {
                     id: load.id,
                     error: LoadError::Cancelled,
                 });
             }
         }
+        self.token_owners.clear();
         self.by_id.clear();
         self.active_loads.store(0, Ordering::Release);
     }
@@ -229,6 +282,35 @@ impl Reactor {
             match msg {
                 ReactorMsg::Start { id, desc, event_tx } => self.start_load(id, desc, event_tx),
                 ReactorMsg::Command(cmd) => self.handle_command(cmd),
+                ReactorMsg::ResolveOnly {
+                    id,
+                    partition,
+                    host,
+                    port,
+                    scheme,
+                    reply,
+                } => match self
+                    .resolver
+                    .lookup_or_enqueue(id, partition, &host, port, &scheme)
+                {
+                    Ok(LookupDispatch::Ready(candidates)) => {
+                        let _ = reply.send(Ok(candidates));
+                    }
+                    Ok(LookupDispatch::CachedNegative) => {
+                        let _ = reply.send(Err(ClientError::Transport(format!(
+                            "resolve {host}: cached NXDOMAIN"
+                        ))));
+                    }
+                    Ok(LookupDispatch::Pending) => {
+                        self.resolve_waiters.insert(id, reply);
+                    }
+                    Err(err) => {
+                        let _ = reply.send(Err(err));
+                    }
+                },
+                ReactorMsg::ResolverStats { reply } => {
+                    let _ = reply.send((self.resolver.stats(), self.resolver.cache_len()));
+                }
                 ReactorMsg::StoreCookie {
                     partition,
                     cookie,
@@ -316,7 +398,8 @@ impl Reactor {
 
     fn remove_slot(&mut self, slot_idx: usize) -> Option<ActiveLoad> {
         let mut load = self.slots.get_mut(slot_idx)?.take()?;
-        load.deregister(&self.poll);
+        load.deregister(&self.poll, &mut self.token_owners);
+        self.resolver.cancel_waiter(load.id);
         self.by_id.remove(&load.id);
         self.active_loads.store(self.by_id.len(), Ordering::Release);
         Some(load)
@@ -338,7 +421,7 @@ impl Reactor {
         let credit = desc.initial_credit;
         let priority = desc.priority;
         let deadline = desc.timeouts.total.map(|d| Instant::now() + d);
-        let mut load = ActiveLoad {
+        let load = ActiveLoad {
             id,
             desc,
             event_tx,
@@ -349,35 +432,57 @@ impl Reactor {
             redirect_chain_same_site: true,
             deadline,
             stage: LoadStage::Empty,
-            registered: false,
+            token: None,
         };
-        if let Err(err) = self.begin_hop(&mut load, 0) {
-            let _ = load.event_tx.send(LoadEvent::Failed {
-                id,
-                error: LoadError::Client(err),
-            });
-            return;
-        }
         let slot_idx = self.alloc_slot(load);
-        if let Err(err) = self.register_slot(slot_idx) {
+        if let Err(err) = self.begin_hop(slot_idx) {
             self.finish_error(slot_idx, LoadError::Client(err));
         }
     }
 
-    fn begin_hop(&mut self, load: &mut ActiveLoad, slot_hint: usize) -> Result<(), ClientError> {
-        let _ = slot_hint;
-        let mut url =
-            Url::parse(&load.desc.url).map_err(|e| ClientError::InvalidUrl(e.to_string()))?;
+    fn begin_hop(&mut self, slot_idx: usize) -> Result<(), ClientError> {
+        let (
+            load_id,
+            partition,
+            mut url,
+            include_credentials,
+            is_top_level,
+            method,
+            redirect_same_site,
+            client_origin,
+            ancestors,
+            raw_url,
+        ) = {
+            let Some(load) = self.slots.get(slot_idx).and_then(Option::as_ref) else {
+                return Ok(());
+            };
+            let parsed =
+                Url::parse(&load.desc.url).map_err(|e| ClientError::InvalidUrl(e.to_string()))?;
+            (
+                load.id,
+                load.desc.partition.clone(),
+                parsed,
+                load.desc.include_credentials,
+                load.desc.is_top_level_navigation,
+                load.desc.method.clone(),
+                load.redirect_chain_same_site,
+                load.desc.client_origin.clone(),
+                load.desc.ancestor_frame_sites.clone(),
+                load.desc.url.clone(),
+            )
+        };
         let now = now_unix();
         let state = self
             .partitions
-            .entry(load.desc.partition.storage_partition)
+            .entry(partition.storage_partition)
             .or_default();
         if url.scheme() == "http"
-            && let Some(upgraded) = state.hsts.upgrade_url(&load.desc.url, now)
+            && let Some(upgraded) = state.hsts.upgrade_url(&raw_url, now)
         {
             url = Url::parse(&upgraded).map_err(|e| ClientError::InvalidUrl(e.to_string()))?;
-            load.desc.url = upgraded;
+            if let Some(load) = self.slots[slot_idx].as_mut() {
+                load.desc.url = upgraded;
+            }
         }
         let scheme = url.scheme().to_owned();
         if !matches!(scheme.as_str(), "http" | "https") {
@@ -393,20 +498,15 @@ impl Reactor {
         let authority = authority_for(&host, port, &scheme);
         let target = request_target(&url);
         let secure = scheme == "https";
-        let same_site = load.redirect_chain_same_site
-            && is_same_site_for_cookies(
-                &load.desc.partition,
-                load.desc.client_origin.as_ref(),
-                &load.desc.ancestor_frame_sites,
-                &url,
-            );
+        let same_site = redirect_same_site
+            && is_same_site_for_cookies(&partition, client_origin.as_ref(), &ancestors, &url);
         let cookie_header = select_cookie_header(
             &state.cookies,
-            &load.desc.partition,
+            &partition,
             &CookieSelection {
-                include_credentials: load.desc.include_credentials,
-                is_top_level_navigation: load.desc.is_top_level_navigation,
-                method: &load.desc.method,
+                include_credentials,
+                is_top_level_navigation: is_top_level,
+                method: &method,
                 host: &host,
                 target: &target,
                 secure,
@@ -414,14 +514,29 @@ impl Reactor {
                 now_unix: now,
             },
         );
-        let addrs = resolve_addrs(&host, port)?;
-        let mut last_err = None;
-        for (i, addr) in addrs.iter().enumerate() {
-            match TcpStream::connect(*addr) {
-                Ok(tcp) => {
-                    load.stage = LoadStage::Connecting {
-                        tcp,
-                        remaining_addrs: addrs[i + 1..].to_vec(),
+        match self.resolver.lookup_or_enqueue(
+            load_id,
+            partition.storage_partition,
+            &host,
+            port,
+            &scheme,
+        )? {
+            LookupDispatch::Ready(candidates) => self.start_race(
+                slot_idx,
+                candidates,
+                scheme,
+                host,
+                authority,
+                target,
+                secure,
+                cookie_header,
+            ),
+            LookupDispatch::CachedNegative => Err(ClientError::Transport(format!(
+                "resolve {host}:{port}: cached NXDOMAIN"
+            ))),
+            LookupDispatch::Pending => {
+                if let Some(load) = self.slots[slot_idx].as_mut() {
+                    load.stage = LoadStage::Resolving {
                         scheme,
                         host,
                         authority,
@@ -429,37 +544,329 @@ impl Reactor {
                         secure,
                         cookie_header,
                     };
-                    return Ok(());
                 }
-                Err(e) => last_err = Some(e),
+                Ok(())
             }
         }
-        Err(ClientError::Transport(format!(
-            "connect {host}:{port}: {}",
-            last_err.map_or_else(|| "no address".to_owned(), |e| e.to_string())
-        )))
+    }
+
+    fn drain_dns_completions(&mut self) {
+        let completions = self.resolver.drain_completions();
+        for (load_id, result) in completions {
+            if let Some(reply) = self.resolve_waiters.remove(&load_id) {
+                let _ = reply.send(result);
+                continue;
+            }
+            let Some(&slot_idx) = self.by_id.get(&load_id) else {
+                continue;
+            };
+            let pending_ctx = match self.slots.get_mut(slot_idx).and_then(Option::as_mut) {
+                Some(load) => match std::mem::replace(&mut load.stage, LoadStage::Empty) {
+                    LoadStage::Resolving {
+                        scheme,
+                        host,
+                        authority,
+                        target,
+                        secure,
+                        cookie_header,
+                    } => Some((scheme, host, authority, target, secure, cookie_header)),
+                    other => {
+                        load.stage = other;
+                        None
+                    }
+                },
+                None => None,
+            };
+            let Some((scheme, host, authority, target, secure, cookie_header)) = pending_ctx else {
+                continue;
+            };
+            match result {
+                Ok(candidates) => {
+                    if let Err(err) = self.start_race(
+                        slot_idx,
+                        candidates,
+                        scheme,
+                        host,
+                        authority,
+                        target,
+                        secure,
+                        cookie_header,
+                    ) {
+                        self.finish_error(slot_idx, LoadError::Client(err));
+                    }
+                }
+                Err(err) => self.finish_error(slot_idx, LoadError::Client(err)),
+            }
+        }
+    }
+
+    fn start_race(
+        &mut self,
+        slot_idx: usize,
+        candidates: Vec<ConnectionCandidate>,
+        scheme: String,
+        host: String,
+        authority: String,
+        target: String,
+        secure: bool,
+        cookie_header: Option<String>,
+    ) -> Result<(), ClientError> {
+        let mut racer = HappyEyeballsRacer::new(candidates, self.resolver.attempt_delay());
+        let first = racer.launch_next(Instant::now());
+        if first.is_none() {
+            return Err(ClientError::Transport(format!(
+                "connect {host}: {}",
+                racer
+                    .last_error
+                    .unwrap_or_else(|| "no reachable candidate".to_owned())
+            )));
+        }
+        if let Some(load) = self.slots[slot_idx].as_mut() {
+            load.stage = LoadStage::Racing {
+                racer,
+                scheme,
+                host,
+                authority,
+                target,
+                secure,
+                cookie_header,
+            };
+        }
+        if let Some(attempt_idx) = first {
+            self.register_race_attempt(slot_idx, attempt_idx)?;
+        }
+        Ok(())
+    }
+
+    fn register_race_attempt(
+        &mut self,
+        slot_idx: usize,
+        attempt_idx: usize,
+    ) -> Result<(), ClientError> {
+        let token = self.alloc_token();
+        let attempt_id = {
+            let Some(load) = self.slots.get_mut(slot_idx).and_then(Option::as_mut) else {
+                return Ok(());
+            };
+            let LoadStage::Racing { racer, .. } = &mut load.stage else {
+                return Ok(());
+            };
+            let Some(attempt) = racer.attempts.get_mut(attempt_idx) else {
+                return Ok(());
+            };
+            self.poll
+                .registry()
+                .register(
+                    &mut attempt.tcp,
+                    token,
+                    Interest::READABLE | Interest::WRITABLE,
+                )
+                .map_err(|e| ClientError::Transport(format!("poll register race: {e}")))?;
+            attempt.token = Some(token);
+            attempt.attempt_id
+        };
+        self.token_owners.insert(
+            token,
+            TokenOwner::Race {
+                slot_idx,
+                attempt_id,
+            },
+        );
+        Ok(())
+    }
+
+    fn drive_race_attempt(&mut self, slot_idx: usize, attempt_id: usize, read_buf: &mut [u8]) {
+        enum RaceEvent {
+            Wait,
+            Connected,
+            Failed(String),
+        }
+        let outcome = {
+            let Some(load) = self.slots.get_mut(slot_idx).and_then(Option::as_mut) else {
+                return;
+            };
+            let LoadStage::Racing { racer, .. } = &mut load.stage else {
+                return;
+            };
+            let Some(attempt) = racer
+                .attempts
+                .iter_mut()
+                .find(|a| a.attempt_id == attempt_id)
+            else {
+                return;
+            };
+            match attempt.tcp.take_error() {
+                Ok(None) => {
+                    if attempt.tcp.peer_addr().is_ok() {
+                        RaceEvent::Connected
+                    } else {
+                        RaceEvent::Wait
+                    }
+                }
+                Ok(Some(err)) => RaceEvent::Failed(err.to_string()),
+                Err(err) => RaceEvent::Failed(err.to_string()),
+            }
+        };
+
+        match outcome {
+            RaceEvent::Wait => {}
+            RaceEvent::Failed(err_msg) => {
+                let mut launch_idx = None;
+                let mut exhausted_err = None;
+                if let Some(load) = self.slots.get_mut(slot_idx).and_then(Option::as_mut)
+                    && let LoadStage::Racing { racer, host, .. } = &mut load.stage
+                {
+                    if let Some(mut failed) = racer.remove_failed(attempt_id, err_msg.clone()) {
+                        if let Some(tok) = failed.token.take() {
+                            self.token_owners.remove(&tok);
+                        }
+                        let _ = self.poll.registry().deregister(&mut failed.tcp);
+                    }
+                    launch_idx = racer.launch_next(Instant::now());
+                    if launch_idx.is_none() && racer.is_exhausted() {
+                        exhausted_err = Some(format!(
+                            "connect {host}: {}",
+                            racer.last_error.as_deref().unwrap_or(&err_msg)
+                        ));
+                    }
+                }
+                if let Some(idx) = launch_idx
+                    && let Err(err) = self.register_race_attempt(slot_idx, idx)
+                {
+                    self.finish_error(slot_idx, LoadError::Client(err));
+                    return;
+                }
+                if let Some(msg) = exhausted_err {
+                    self.finish_error(slot_idx, LoadError::Client(ClientError::Transport(msg)));
+                }
+            }
+            RaceEvent::Connected => {
+                let promoted = {
+                    let Some(load) = self.slots.get_mut(slot_idx).and_then(Option::as_mut) else {
+                        return;
+                    };
+                    let LoadStage::Racing {
+                        mut racer,
+                        scheme,
+                        host,
+                        authority,
+                        target,
+                        secure,
+                        cookie_header,
+                    } = std::mem::replace(&mut load.stage, LoadStage::Empty)
+                    else {
+                        return;
+                    };
+                    let Some((mut winner, losers)) = racer.take_winner(attempt_id) else {
+                        return;
+                    };
+                    if let Some(tok) = winner.token.take() {
+                        self.token_owners.remove(&tok);
+                    }
+                    let _ = self.poll.registry().deregister(&mut winner.tcp);
+                    for mut loser in losers {
+                        if let Some(tok) = loser.token.take() {
+                            self.token_owners.remove(&tok);
+                        }
+                        let _ = self.poll.registry().deregister(&mut loser.tcp);
+                    }
+                    if secure {
+                        let config = load
+                            .desc
+                            .tls_config
+                            .clone()
+                            .unwrap_or_else(|| Arc::clone(&self.default_tls));
+                        let server_name = match tls::server_name(&host) {
+                            Ok(n) => n,
+                            Err(e) => {
+                                self.finish_error(slot_idx, LoadError::Client(ClientError::Tls(e)));
+                                return;
+                            }
+                        };
+                        let tls = match ClientConnection::new(config, server_name) {
+                            Ok(c) => Box::new(c),
+                            Err(e) => {
+                                self.finish_error(
+                                    slot_idx,
+                                    LoadError::Client(ClientError::Tls(tls::AuxTlsError::Rustls(
+                                        e,
+                                    ))),
+                                );
+                                return;
+                            }
+                        };
+                        load.stage = LoadStage::TlsHandshake {
+                            tcp: winner.tcp,
+                            tls,
+                            scheme,
+                            host,
+                            authority,
+                            target,
+                            cookie_header,
+                        };
+                    } else {
+                        let req_bytes = build_http1_request_bytes(
+                            &load.desc,
+                            &self.user_agent,
+                            &authority,
+                            &target,
+                            cookie_header.as_deref(),
+                        );
+                        load.stage = LoadStage::Http1(Http1Stage {
+                            transport: NonBlockTransport::Plain(winner.tcp),
+                            host,
+                            target,
+                            secure: false,
+                            write_buf: req_bytes,
+                            write_off: 0,
+                            decoder: H1Decoder::new(),
+                            head: None,
+                            body_queue: None,
+                            eof: false,
+                        });
+                    }
+                    true
+                };
+                if promoted {
+                    if let Err(err) = self.register_slot(slot_idx) {
+                        self.finish_error(slot_idx, LoadError::Client(err));
+                        return;
+                    }
+                    self.drive_slot(slot_idx, true, true, read_buf);
+                }
+            }
+        }
     }
 
     fn register_slot(&mut self, slot_idx: usize) -> Result<(), ClientError> {
-        let token = Token(slot_idx + 1);
+        let Some(interest) = self
+            .slots
+            .get(slot_idx)
+            .and_then(Option::as_ref)
+            .and_then(ActiveLoad::desired_interest)
+        else {
+            if let Some(load) = self.slots.get_mut(slot_idx).and_then(Option::as_mut) {
+                load.deregister(&self.poll, &mut self.token_owners);
+            }
+            return Ok(());
+        };
+        let existing_token = self.slots[slot_idx].as_ref().and_then(|l| l.token);
+        let token = match existing_token {
+            Some(tok) => tok,
+            None => self.alloc_token(),
+        };
         let Some(load) = self.slots[slot_idx].as_mut() else {
             return Ok(());
         };
-        let Some(interest) = load.desired_interest() else {
-            // Neither readable nor writable (e.g., paused or zero credit with
-            // no outbound data): deregister so poll never busy-spins.
-            load.deregister(&self.poll);
-            return Ok(());
-        };
-        let was_registered = load.registered;
         if let Some(tcp) = load.tcp_mut() {
-            let res = if was_registered {
+            let res = if existing_token.is_some() {
                 self.poll.registry().reregister(tcp, token, interest)
             } else {
                 self.poll.registry().register(tcp, token, interest)
             };
             res.map_err(|e| ClientError::Transport(format!("poll register: {e}")))?;
-            load.registered = true;
+            load.token = Some(token);
+            self.token_owners.insert(token, TokenOwner::Load(slot_idx));
         }
         Ok(())
     }
@@ -529,28 +936,21 @@ impl Reactor {
     }
 
     fn follow_redirect(&mut self, slot_idx: usize, pending: PendingRedirect) {
-        let Some(mut load) = self.slots[slot_idx].take() else {
-            return;
+        let (id, event_tx) = {
+            let Some(load) = self.slots[slot_idx].as_mut() else {
+                return;
+            };
+            load.deregister(&self.poll, &mut self.token_owners);
+            load.redirects_done = load.redirects_done.saturating_add(1);
+            (load.id, load.event_tx.clone())
         };
-        load.deregister(&self.poll);
-        load.redirects_done = load.redirects_done.saturating_add(1);
-        let _ = load.event_tx.send(LoadEvent::Redirect {
-            id: load.id,
+        let _ = event_tx.send(LoadEvent::Redirect {
+            id,
             status: pending.status,
             location: pending.location,
             next_url: pending.next_url,
         });
-        if let Err(err) = self.begin_hop(&mut load, slot_idx) {
-            self.by_id.remove(&load.id);
-            self.active_loads.store(self.by_id.len(), Ordering::Release);
-            let _ = load.event_tx.send(LoadEvent::Failed {
-                id: load.id,
-                error: LoadError::Client(err),
-            });
-            return;
-        }
-        self.slots[slot_idx] = Some(load);
-        if let Err(err) = self.register_slot(slot_idx) {
+        if let Err(err) = self.begin_hop(slot_idx) {
             self.finish_error(slot_idx, LoadError::Client(err));
         }
     }
@@ -603,113 +1003,10 @@ impl Reactor {
         };
         let stage = std::mem::replace(&mut load.stage, LoadStage::Empty);
         match stage {
-            LoadStage::Empty => StepOutcome::Wait,
-            LoadStage::Connecting {
-                tcp,
-                remaining_addrs,
-                scheme,
-                host,
-                authority,
-                target,
-                secure,
-                cookie_header,
-            } => {
-                if !writable && !readable {
-                    load.stage = LoadStage::Connecting {
-                        tcp,
-                        remaining_addrs,
-                        scheme,
-                        host,
-                        authority,
-                        target,
-                        secure,
-                        cookie_header,
-                    };
-                    return StepOutcome::Wait;
-                }
-                match tcp.take_error() {
-                    Ok(None) => {}
-                    Ok(Some(err)) => {
-                        return self.connect_next_or_fail(
-                            slot_idx,
-                            remaining_addrs,
-                            scheme,
-                            host,
-                            authority,
-                            target,
-                            secure,
-                            cookie_header,
-                            err.to_string(),
-                        );
-                    }
-                    Err(err) => {
-                        return StepOutcome::Error(ClientError::Transport(format!(
-                            "connect error check: {err}"
-                        )));
-                    }
-                }
-                if tcp.peer_addr().is_err() {
-                    load.stage = LoadStage::Connecting {
-                        tcp,
-                        remaining_addrs,
-                        scheme,
-                        host,
-                        authority,
-                        target,
-                        secure,
-                        cookie_header,
-                    };
-                    return StepOutcome::Wait;
-                }
-                if secure {
-                    let config = load
-                        .desc
-                        .tls_config
-                        .clone()
-                        .unwrap_or_else(|| Arc::clone(&self.default_tls));
-                    let server_name = match tls::server_name(&host) {
-                        Ok(n) => n,
-                        Err(e) => return StepOutcome::Error(ClientError::Tls(e)),
-                    };
-                    let tls = match ClientConnection::new(config, server_name) {
-                        Ok(c) => Box::new(c),
-                        Err(e) => {
-                            return StepOutcome::Error(ClientError::Tls(tls::AuxTlsError::Rustls(
-                                e,
-                            )));
-                        }
-                    };
-                    load.stage = LoadStage::TlsHandshake {
-                        tcp,
-                        tls,
-                        scheme,
-                        host,
-                        authority,
-                        target,
-                        cookie_header,
-                    };
-                } else {
-                    let req_bytes = build_http1_request_bytes(
-                        &load.desc,
-                        &self.user_agent,
-                        &authority,
-                        &target,
-                        cookie_header.as_deref(),
-                    );
-                    load.stage = LoadStage::Http1(Http1Stage {
-                        transport: NonBlockTransport::Plain(tcp),
-                        host,
-                        target,
-                        secure: false,
-                        write_buf: req_bytes,
-                        write_off: 0,
-                        decoder: H1Decoder::new(),
-                        head: None,
-                        body_queue: None,
-                        eof: false,
-                    });
-                }
-                StepOutcome::Transition
+            LoadStage::Empty | LoadStage::Resolving { .. } => StepOutcome::Wait,
+            LoadStage::Racing { .. } => {
+                load.stage = stage;
+                StepOutcome::Wait
             }
             LoadStage::TlsHandshake {
                 mut tcp,
@@ -821,41 +1118,6 @@ impl Reactor {
         }
     }
 
-    fn connect_next_or_fail(
-        &mut self,
-        slot_idx: usize,
-        mut remaining_addrs: Vec<SocketAddr>,
-        scheme: String,
-        host: String,
-        authority: String,
-        target: String,
-        secure: bool,
-        cookie_header: Option<String>,
-        err_msg: String,
-    ) -> StepOutcome {
-        let Some(load) = self.slots[slot_idx].as_mut() else {
-            return StepOutcome::Wait;
-        };
-        while let Some(next_addr) = (!remaining_addrs.is_empty()).then(|| remaining_addrs.remove(0))
-        {
-            if let Ok(tcp) = TcpStream::connect(next_addr) {
-                load.registered = false;
-                load.stage = LoadStage::Connecting {
-                    tcp,
-                    remaining_addrs,
-                    scheme,
-                    host,
-                    authority,
-                    target,
-                    secure,
-                    cookie_header,
-                };
-                return StepOutcome::Transition;
-            }
-        }
-        StepOutcome::Error(ClientError::Transport(format!("connect {host}: {err_msg}")))
-    }
-
     fn check_deadlines(&mut self) {
         let now = Instant::now();
         let expired: Vec<usize> = self
@@ -873,6 +1135,37 @@ impl Reactor {
                 LoadError::Client(ClientError::Timeout(TimeoutStage::Total)),
             );
         }
+
+        let due_races: Vec<usize> = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, slot)| {
+                let load = slot.as_ref()?;
+                if let LoadStage::Racing { racer, .. } = &load.stage
+                    && racer.timer_due(now)
+                {
+                    Some(idx)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for slot_idx in due_races {
+            let launched = self
+                .slots
+                .get_mut(slot_idx)
+                .and_then(Option::as_mut)
+                .and_then(|load| match &mut load.stage {
+                    LoadStage::Racing { racer, .. } => racer.launch_next(now),
+                    _ => None,
+                });
+            if let Some(attempt_idx) = launched
+                && let Err(err) = self.register_race_attempt(slot_idx, attempt_idx)
+            {
+                self.finish_error(slot_idx, LoadError::Client(err));
+            }
+        }
     }
 
     fn next_timeout(&self) -> Option<Duration> {
@@ -880,7 +1173,17 @@ impl Reactor {
         self.slots
             .iter()
             .filter_map(Option::as_ref)
-            .filter_map(|load| load.deadline)
+            .filter_map(|load| {
+                let race_dl = match &load.stage {
+                    LoadStage::Racing { racer, .. } => racer.next_attempt_at,
+                    _ => None,
+                };
+                match (load.deadline, race_dl) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) | (None, Some(a)) => Some(a),
+                    (None, None) => None,
+                }
+            })
             .min()
             .map(|dl| dl.saturating_duration_since(now))
     }
@@ -897,32 +1200,40 @@ struct ActiveLoad {
     redirect_chain_same_site: bool,
     deadline: Option<Instant>,
     stage: LoadStage,
-    registered: bool,
+    token: Option<Token>,
 }
 
 impl ActiveLoad {
     fn tcp_mut(&mut self) -> Option<&mut TcpStream> {
         match &mut self.stage {
-            LoadStage::Empty => None,
-            LoadStage::Connecting { tcp, .. } | LoadStage::TlsHandshake { tcp, .. } => Some(tcp),
+            LoadStage::Empty | LoadStage::Resolving { .. } | LoadStage::Racing { .. } => None,
+            LoadStage::TlsHandshake { tcp, .. } => Some(tcp),
             LoadStage::Http1(st) => Some(st.transport.tcp_mut()),
             LoadStage::Http2(st) => Some(st.transport.tcp_mut()),
         }
     }
 
-    fn deregister(&mut self, poll: &Poll) {
-        if self.registered
-            && let Some(tcp) = self.tcp_mut()
-        {
-            let _ = poll.registry().deregister(tcp);
-            self.registered = false;
+    fn deregister(&mut self, poll: &Poll, token_owners: &mut HashMap<Token, TokenOwner>) {
+        if let LoadStage::Racing { racer, .. } = &mut self.stage {
+            for attempt in &mut racer.attempts {
+                if let Some(tok) = attempt.token.take() {
+                    token_owners.remove(&tok);
+                }
+                let _ = poll.registry().deregister(&mut attempt.tcp);
+            }
+            return;
+        }
+        if let Some(tok) = self.token.take() {
+            token_owners.remove(&tok);
+            if let Some(tcp) = self.tcp_mut() {
+                let _ = poll.registry().deregister(tcp);
+            }
         }
     }
 
     fn desired_interest(&self) -> Option<Interest> {
         match &self.stage {
-            LoadStage::Empty => None,
-            LoadStage::Connecting { .. } => Some(Interest::READABLE | Interest::WRITABLE),
+            LoadStage::Empty | LoadStage::Resolving { .. } | LoadStage::Racing { .. } => None,
             LoadStage::TlsHandshake { tls, .. } => {
                 if tls.wants_write() {
                     Some(Interest::READABLE | Interest::WRITABLE)
@@ -1025,9 +1336,16 @@ fn combine_interest(want_read: bool, want_write: bool) -> Option<Interest> {
 
 enum LoadStage {
     Empty,
-    Connecting {
-        tcp: TcpStream,
-        remaining_addrs: Vec<SocketAddr>,
+    Resolving {
+        scheme: String,
+        host: String,
+        authority: String,
+        target: String,
+        secure: bool,
+        cookie_header: Option<String>,
+    },
+    Racing {
+        racer: HappyEyeballsRacer,
         scheme: String,
         host: String,
         authority: String,

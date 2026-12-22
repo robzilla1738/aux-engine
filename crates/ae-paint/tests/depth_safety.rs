@@ -89,7 +89,7 @@ fn display_list_builder_1k_and_10k_deep_does_not_overflow_8mib_stack() -> TestRe
             }
             let mut builder = DisplayListBuilder::new(&tree, &styles);
             let list = builder.build();
-            assert!(!list.items.is_empty());
+            assert_ne!(list.items.len(), 0);
             drop(list);
             drop(builder);
             drop(tree);

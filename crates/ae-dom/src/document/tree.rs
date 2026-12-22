@@ -1713,7 +1713,8 @@ impl Document {
                     .get(index)
                     .and_then(Option::as_deref)
                     .and_then(|list| list.entries.get(*position))
-                    .and_then(|entry| entry.namespace.clone()),
+                    .and_then(|entry| entry.namespace.as_ref())
+                    .map(|ns| ns.as_str(&self.atoms).to_owned()),
             ),
             None => (None, stored, None),
         };

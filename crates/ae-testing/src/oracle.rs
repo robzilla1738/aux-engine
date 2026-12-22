@@ -646,7 +646,7 @@ mod tests {
         };
         let summary = classify_js_differences(&[case], &[])?;
         assert_eq!(summary.total_cases, 1);
-        assert!(summary.explained.is_empty());
+        assert_eq!(summary.explained, Vec::new());
         assert_eq!(summary.unexplained.len(), 1);
 
         let minimized = minimize_js_statements(&statements, |subset| {

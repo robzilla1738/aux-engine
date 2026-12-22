@@ -160,49 +160,13 @@ fn lower_colr_commands(
                     });
                 }
             }
-            ColorGlyphCommand::FillSolid(rgba) => {
-                if let Some(path) = clip_stack.last() {
-                    out.push(DisplayCommand::FillPath {
-                        path: path.clone(),
-                        fill_rule: FillRule::NonZero,
-                        color: srgba8_to_linear(*rgba),
-                        clip,
-                    });
-                }
-            }
-            ColorGlyphCommand::FillLinearGradient {
-                p0,
-                p1,
-                stops,
-                extend,
-            } => {
+            ColorGlyphCommand::FillSolid(_)
+            | ColorGlyphCommand::FillLinearGradient { .. }
+            | ColorGlyphCommand::FillRadialGradient { .. }
+            | ColorGlyphCommand::FillSweepGradient { .. } => {
                 if let Some(path) = clip_stack.last() {
                     let tx = tx_stack.last().copied().unwrap_or(root_tx);
-                    push_colr_linear(path, tx, *p0, *p1, stops, *extend, clip, out);
-                }
-            }
-            ColorGlyphCommand::FillRadialGradient {
-                c1,
-                r1,
-                stops,
-                extend,
-                ..
-            } => {
-                if let Some(path) = clip_stack.last() {
-                    let tx = tx_stack.last().copied().unwrap_or(root_tx);
-                    push_colr_radial(path, tx, *c1, *r1, stops, *extend, clip, out);
-                }
-            }
-            ColorGlyphCommand::FillSweepGradient {
-                center,
-                start_angle_deg,
-                stops,
-                extend,
-                ..
-            } => {
-                if let Some(path) = clip_stack.last() {
-                    let tx = tx_stack.last().copied().unwrap_or(root_tx);
-                    push_colr_sweep(path, tx, *center, *start_angle_deg, stops, *extend, clip, out);
+                    push_colr_fill(cmd, path, tx, clip, out);
                 }
             }
             ColorGlyphCommand::PushLayer(_) => out.push(DisplayCommand::BeginLayer),
@@ -213,6 +177,55 @@ fn lower_colr_commands(
         }
     }
     Ok(())
+}
+
+fn push_colr_fill(
+    cmd: &ColorGlyphCommand,
+    path: &Path,
+    tx: AffineTransform,
+    clip: Option<Rect>,
+    out: &mut Vec<DisplayCommand>,
+) {
+    match cmd {
+        ColorGlyphCommand::FillSolid(rgba) => {
+            out.push(DisplayCommand::FillPath {
+                path: path.clone(),
+                fill_rule: FillRule::NonZero,
+                color: srgba8_to_linear(*rgba),
+                clip,
+            });
+        }
+        ColorGlyphCommand::FillLinearGradient {
+            p0,
+            p1,
+            stops,
+            extend,
+        } => push_colr_linear(path, tx, *p0, *p1, stops, *extend, clip, out),
+        ColorGlyphCommand::FillRadialGradient {
+            c1,
+            r1,
+            stops,
+            extend,
+            ..
+        } => push_colr_radial(path, tx, *c1, *r1, stops, *extend, clip, out),
+        ColorGlyphCommand::FillSweepGradient {
+            center,
+            start_angle_deg,
+            stops,
+            extend,
+            ..
+        } => push_colr_sweep(
+            path,
+            tx,
+            *center,
+            *start_angle_deg,
+            stops,
+            *extend,
+            clip,
+            out,
+        ),
+        _ => {}
+    }
 }
 
 fn push_clip_path(

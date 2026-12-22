@@ -779,11 +779,7 @@ impl GlyphText {
                 variations: face_id.variations.clone(),
                 ..FontQuery::default()
             };
-            let mut resolved = query.resolved_variations();
-            if !face_id.variations.iter().any(|(tag, _)| tag == "ital") && face_id.italic {
-                resolved.push(("ital".to_owned(), 1.0));
-            }
-            resolved
+            query.resolved_variations()
         } else {
             Vec::new()
         };

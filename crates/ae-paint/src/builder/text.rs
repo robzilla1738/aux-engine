@@ -463,8 +463,8 @@ fn face_id(style: &ComputedStyle) -> Result<FontFaceId, Unresolved> {
         face_index: None,
         variations: ae_layout::font_variations(style),
         palette: font_palette(style),
-        synth_weight: synth_allowed(style, "font-synthesis-weight"),
-        synth_style: synth_allowed(style, "font-synthesis-style"),
+        synth_weight: synth_allowed(style, "font-synthesis-weight", "weight"),
+        synth_style: synth_allowed(style, "font-synthesis-style", "style"),
     })
 }
 
@@ -479,11 +479,28 @@ fn font_palette(style: &ComputedStyle) -> FontPaletteMode {
     }
 }
 
-fn synth_allowed(style: &ComputedStyle, prop: &str) -> bool {
-    !matches!(
-        style.get(prop),
+/// Checks both the `font-synthesis-*` longhand and the `font-synthesis` shorthand
+/// (CSS Fonts 4 §7.3).
+fn synth_allowed(style: &ComputedStyle, longhand: &str, keyword: &str) -> bool {
+    if matches!(
+        style.get(longhand),
         Some(PropertyValue::Keyword(kw)) if kw.eq_ignore_ascii_case("none")
-    )
+    ) {
+        return false;
+    }
+    if let Some(shorthand) = style.get("font-synthesis") {
+        let serialized = shorthand.serialize();
+        if serialized
+            .split_ascii_whitespace()
+            .any(|token| token.eq_ignore_ascii_case("none"))
+        {
+            return false;
+        }
+        return serialized
+            .split_ascii_whitespace()
+            .any(|token| token.eq_ignore_ascii_case(keyword));
+    }
+    true
 }
 
 /// Resolves the computed `color`, falling back to the initial `CanvasText`.

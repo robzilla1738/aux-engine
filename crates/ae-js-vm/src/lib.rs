@@ -3596,6 +3596,7 @@ mod tests {
     #[test]
     fn source_phase_reexport_is_an_abstract_module_source() -> Result<(), VmError> {
         let mut realm = realm()?;
+        realm.install_test262_host()?;
         let value = realm.eval_modules(
             &[
                 (
@@ -3616,6 +3617,7 @@ mod tests {
     #[test]
     fn import_source_call_returns_the_module_source() -> Result<(), VmError> {
         let mut realm = realm()?;
+        realm.install_test262_host()?;
         let value = realm.eval_modules(
             &[(
                 "/a.js".to_owned(),
@@ -4312,6 +4314,7 @@ probe(function() {
             "x:1"
         );
         // IsHTMLDDA is callable and returns null, so @@replace is invoked.
+        realm.install_test262_host()?;
         assert_eq!(
             eval(
                 &mut realm,
@@ -7247,6 +7250,7 @@ probe(function() {
             ),
         ])?;
         let mut realm = realm()?;
+        realm.install_test262_host()?;
         assert_eq!(
             eval(
                 &mut realm,
@@ -8539,11 +8543,13 @@ mod language_edge_tests {
     /// a complete second intrinsic graph, which the narrow shared test cage
     /// cannot hold.
     fn cross_realm() -> Result<Realm, VmError> {
-        Realm::with_config(ae_gc::GcConfig {
+        let mut realm = Realm::with_config(ae_gc::GcConfig {
             reserved_bytes: 512 * ae_gc::cage::CAGE_CHUNK_SIZE,
             nursery_semi_space_bytes: 8 * ae_gc::cage::CAGE_CHUNK_SIZE,
             tenure_age: 2,
-        })
+        })?;
+        realm.install_test262_host()?;
+        Ok(realm)
     }
 
     #[test]

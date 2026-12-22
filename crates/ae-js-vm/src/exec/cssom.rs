@@ -1213,24 +1213,6 @@ pub(crate) fn install_globals<'gc>(
         true,
     )?;
 
-    let set_ptr = make_fn(
-        scope,
-        "__aeSetPointer",
-        2,
-        N_SET_POINTER_POSITION,
-        fp,
-        false,
-    )?;
-    def_gc(
-        scope,
-        env.global,
-        "__aeSetPointer",
-        set_ptr,
-        true,
-        false,
-        true,
-    )?;
-
     Ok(())
 }
 
@@ -4212,7 +4194,24 @@ impl<'gc> Interp<'gc> {
         }
         Ok(pt)
     }
+}
 
+impl crate::Realm {
+    /// Updates the host pointer position and fires synthetic mouse boundary/move
+    /// events without exposing a non-standard global to page scripts.
+    ///
+    /// # Errors
+    /// Returns [`crate::VmError`] when a dispatched mouse listener throws.
+    pub fn set_pointer_position(&mut self, x: f64, y: f64) -> Result<(), crate::VmError> {
+        self.with_interp(|vm| {
+            vm.dom_set_pointer_position(&[Val::number(x), Val::number(y)])
+                .map(|_| ())
+                .map_err(|fail| vm.fail_to_vm(fail))
+        })
+    }
+}
+
+impl<'gc> Interp<'gc> {
     fn dom_set_pointer_position(&mut self, args: &[Val<'gc>]) -> Result<Val<'gc>, Fail<'gc>> {
         let x = self.to_number(args.first().copied().unwrap_or_else(Val::undef))?;
         let y = self.to_number(args.get(1).copied().unwrap_or_else(Val::undef))?;

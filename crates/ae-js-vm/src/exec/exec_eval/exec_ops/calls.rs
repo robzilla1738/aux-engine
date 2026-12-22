@@ -1113,6 +1113,56 @@ impl<'gc> Interp<'gc> {
         self.create_data_str(this, "stack", value)?;
         Ok(Val::undef())
     }
+}
+
+impl crate::Realm {
+    /// Installs the Test262 `$262` host object onto this realm's global.
+    ///
+    /// Web pages never receive `$262`; only Test262 runners and unit tests call this.
+    ///
+    /// # Errors
+    /// Returns [`crate::VmError`] when the realm cannot allocate or attach `$262`.
+    pub fn install_test262_host(&mut self) -> Result<(), crate::VmError> {
+        self.with_interp(|vm| {
+            let global = vm.global;
+            vm.install_test262_on(global)
+                .map_err(|fail| vm.fail_to_vm(fail))
+        })
+    }
+}
+
+impl<'gc> Interp<'gc> {
+    /// Installs the Test262 `$262` host object on `global` (never called for
+    /// normal web pages; used by `test262_runner`, `$262.createRealm`, and unit tests).
+    pub(crate) fn install_test262_on(&mut self, global: Gc<'gc, JsCell>) -> Result<(), Fail<'gc>> {
+        let object_proto = self
+            .realm_intrinsic(global, 2)?
+            .unwrap_or(self.object_proto);
+        let function_proto = self
+            .realm_intrinsic(global, 3)?
+            .unwrap_or(self.function_proto);
+        let slots = self
+            .scope
+            .read_field(global, |cell| &cell.target)
+            .map_err(fail_gc)?
+            .ok_or_else(|| host("realm global lacks its intrinsic table"))?;
+        let ams_ctor = self.get_str(Val::from_cell(slots), "ams_ctor")?;
+        let host_262 = crate::native::build_test262_host(
+            &mut self.scope,
+            object_proto,
+            function_proto,
+            ams_ctor.cell(),
+        )
+        .map_err(|err| host(err.to_string()))?;
+        self.def_val(
+            global,
+            &PKey::Str("$262".into()),
+            Val::from_cell(host_262),
+            true,
+            false,
+            true,
+        )
+    }
 
     /// `$262.createRealm` (test262 host contract): bootstraps a fresh,
     /// independent intrinsic set inside the shared heap. The slots array
@@ -1134,6 +1184,7 @@ impl<'gc> Interp<'gc> {
             .read_field(global_handle, |cell| &cell.target)
             .map_err(fail_gc)?
             .ok_or_else(|| host("realm global lacks its intrinsic table"))?;
+        self.install_test262_on(global_handle)?;
         let global_val = Val::from_cell(global_handle);
         // The realm record and its eval entry point belong to the child realm:
         // its intrinsics, not the creating realm's, chain them.

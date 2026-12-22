@@ -781,17 +781,18 @@ fn verify_wpt_dom_report(text: &str) -> Result<String, String> {
 fn verify_wast_report(text: &str) -> Result<String, String> {
     let doc = json::parse(text).map_err(|err| format!("wasm JSON invalid: {err}"))?;
     let obj = json::as_object(&doc, "wasm")?;
-    let total = json::get_u64(obj, "total", "wasm")?;
-    let matched = json::get_u64(obj, "matched", "wasm")?;
-    let failures = json::get_u64(obj, "failures", "wasm")?;
-    let unimplemented = json::get_u64(obj, "unimplemented", "wasm")?;
-    let parse_errors = json::get_u64(obj, "parse_errors", "wasm")?;
+    let totals = json::get_obj(obj, "totals", "wasm")?;
+    let total = json::get_u64(totals, "directives", "wasm.totals")?;
+    let matched = json::get_u64(totals, "matched", "wasm.totals")?;
+    let failures = json::get_u64(totals, "failures", "wasm.totals")?;
+    let unimplemented = json::get_u64(totals, "unimplemented", "wasm.totals")?;
+    let parse_errors = json::get_u64(totals, "parseErrors", "wasm.totals")?;
     if total == 0 {
         return Err("wasm smoke ran 0 directives".to_owned());
     }
     if matched != total || failures != 0 || unimplemented != 0 || parse_errors != 0 {
         return Err(format!(
-            "wasm smoke failed: {matched}/{total} matched (failures={failures}, unimplemented={unimplemented}, parse_errors={parse_errors})"
+            "wasm smoke failed: {matched}/{total} matched (failures={failures}, unimplemented={unimplemented}, parseErrors={parse_errors})"
         ));
     }
     Ok(format!("{matched}/{total} matched"))
@@ -1140,7 +1141,7 @@ mod tests {
             r#"{"totals":{"subtests":1,"pass":1,"fail":0,"error":0,"unsupported":0}}"#,
         )?;
         verify_wast_report(
-            r#"{"total":1,"matched":1,"failures":0,"unimplemented":0,"parse_errors":0}"#,
+            r#"{"totals":{"directives":1,"matched":1,"failures":0,"unimplemented":0,"parseErrors":0}}"#,
         )?;
         verify_oracle_report(r#"{"comparisons":2,"agreements":2,"discrepancies":[]}"#)?;
         verify_parse_audit_report(r#"{"files":1,"parsedFiles":1,"failures":[]}"#, "wasm-parse")?;
@@ -1181,7 +1182,7 @@ mod tests {
         );
         assert!(
             verify_wast_report(
-                r#"{"total":1,"matched":0,"failures":1,"unimplemented":0,"parse_errors":0}"#,
+                r#"{"totals":{"directives":1,"matched":0,"failures":1,"unimplemented":0,"parseErrors":0}}"#,
             )
             .is_err()
         );

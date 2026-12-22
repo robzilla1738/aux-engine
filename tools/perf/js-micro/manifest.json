@@ -1,0 +1,104 @@
+{
+  "schema": "aux-engine-js-micro-manifest/1",
+  "defaultScalingLimit": 2.5,
+  "workloads": [
+    {
+      "name": "calls",
+      "category": "calls",
+      "file": "calls.js",
+      "baseN": 500,
+      "expectedComplexity": "linear"
+    },
+    {
+      "name": "loop-int",
+      "category": "loops-int",
+      "file": "loop-int.js",
+      "baseN": 100000,
+      "expectedComplexity": "linear"
+    },
+    {
+      "name": "loop-float",
+      "category": "loops-float",
+      "file": "loop-float.js",
+      "baseN": 100000,
+      "expectedComplexity": "linear"
+    },
+    {
+      "name": "prop-read",
+      "category": "property-reads",
+      "file": "prop-read.js",
+      "baseN": 50000,
+      "expectedComplexity": "linear"
+    },
+    {
+      "name": "class-method",
+      "category": "class-methods",
+      "file": "class-method.js",
+      "baseN": 25000,
+      "expectedComplexity": "linear"
+    },
+    {
+      "name": "obj-alloc",
+      "category": "allocation",
+      "file": "obj-alloc.js",
+      "baseN": 25000,
+      "expectedComplexity": "linear"
+    },
+    {
+      "name": "string-append",
+      "category": "strings",
+      "file": "string-append.js",
+      "baseN": 10000,
+      "expectedComplexity": "linear"
+    },
+    {
+      "name": "array-shift",
+      "category": "arrays",
+      "file": "array-shift.js",
+      "baseN": 1000,
+      "expectedComplexity": "linear"
+    },
+    {
+      "name": "array-push-scan",
+      "category": "arrays",
+      "file": "array-push-scan.js",
+      "baseN": 25000,
+      "expectedComplexity": "linear"
+    },
+    {
+      "name": "array-map-filter-reduce",
+      "category": "arrays",
+      "file": "array-map-filter-reduce.js",
+      "baseN": 10000,
+      "expectedComplexity": "linear"
+    },
+    {
+      "name": "regex-exec",
+      "category": "regex",
+      "file": "regex-exec.js",
+      "baseN": 1000,
+      "expectedComplexity": "linear"
+    },
+    {
+      "name": "map-ops",
+      "category": "map",
+      "file": "map-ops.js",
+      "baseN": 10000,
+      "expectedComplexity": "linear"
+    },
+    {
+      "name": "json-roundtrip",
+      "category": "json",
+      "file": "json-roundtrip.js",
+      "baseN": 2000,
+      "expectedComplexity": "linear"
+    },
+    {
+      "name": "bigint-ops",
+      "category": "bigint",
+      "file": "bigint-ops.js",
+      "baseN": 25000,
+      "expectedComplexity": "linear"
+    }
+  ]
+}

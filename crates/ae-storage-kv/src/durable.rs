@@ -1113,7 +1113,6 @@ pub struct SharedDurableStore {
 struct GroupInner {
     store: Mutex<DurableStore>,
     queue: Mutex<GroupQueue>,
-    condvar: Condvar,
 }
 
 impl std::fmt::Debug for GroupInner {
@@ -1132,6 +1131,14 @@ struct CommitTicket {
     tx: Mutex<Option<Transaction>>,
     durability: Durability,
     done: Mutex<Option<Result<u64, KvError>>>,
+    ready: Condvar,
+}
+
+fn finish_ticket(ticket: &CommitTicket, outcome: Result<u64, KvError>) {
+    if let Ok(mut done) = ticket.done.lock() {
+        *done = Some(outcome);
+    }
+    ticket.ready.notify_one();
 }
 
 impl SharedDurableStore {
@@ -1142,7 +1149,6 @@ impl SharedDurableStore {
             inner: Arc::new(GroupInner {
                 store: Mutex::new(store),
                 queue: Mutex::new(GroupQueue::default()),
-                condvar: Condvar::new(),
             }),
         }
     }
@@ -1166,6 +1172,7 @@ impl SharedDurableStore {
             tx: Mutex::new(Some(tx)),
             durability,
             done: Mutex::new(None),
+            ready: Condvar::new(),
         });
 
         let is_leader = {
@@ -1185,11 +1192,7 @@ impl SharedDurableStore {
 
         let mut done = ticket.done.lock().map_err(|_| KvError::Corrupt)?;
         while done.is_none() {
-            done = self
-                .inner
-                .condvar
-                .wait(done)
-                .map_err(|_| KvError::Corrupt)?;
+            done = ticket.ready.wait(done).map_err(|_| KvError::Corrupt)?;
         }
         done.take().ok_or(KvError::Corrupt)?
     }
@@ -1202,7 +1205,6 @@ impl SharedDurableStore {
                 };
                 if queue.pending.is_empty() {
                     queue.flushing = false;
-                    self.inner.condvar.notify_all();
                     return;
                 }
                 std::mem::take(&mut queue.pending)
@@ -1223,8 +1225,8 @@ impl SharedDurableStore {
                 if let Some(tx) = taken {
                     txs.push(tx);
                     valid_tickets.push(ticket);
-                } else if let Ok(mut done) = ticket.done.lock() {
-                    *done = Some(Err(KvError::Corrupt));
+                } else {
+                    finish_ticket(&ticket, Err(KvError::Corrupt));
                 }
             }
 
@@ -1236,20 +1238,15 @@ impl SharedDurableStore {
             match outcomes {
                 Ok(per_tx) => {
                     for (ticket, outcome) in valid_tickets.into_iter().zip(per_tx) {
-                        if let Ok(mut done) = ticket.done.lock() {
-                            *done = Some(outcome);
-                        }
+                        finish_ticket(&ticket, outcome);
                     }
                 }
                 Err(err) => {
                     for ticket in valid_tickets {
-                        if let Ok(mut done) = ticket.done.lock() {
-                            *done = Some(Err(err.clone()));
-                        }
+                        finish_ticket(&ticket, Err(err.clone()));
                     }
                 }
             }
-            self.inner.condvar.notify_all();
         }
     }
 }

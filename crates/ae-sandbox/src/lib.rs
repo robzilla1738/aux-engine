@@ -346,6 +346,7 @@ fn check_fork_blocked() -> bool {
     };
     pid < 0 && io::Error::last_os_error().kind() == io::ErrorKind::PermissionDenied
 }
+
 /// Explicit CLI flag required to open `http://` or `https://` web content
 /// on platforms where the OS kernel sandbox is not enforced yet (Linux until HOST-05).
 pub const ALLOW_UNSANDBOXED_WEB_FLAG: &str = "--allow-unsandboxed-web";

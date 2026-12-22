@@ -251,7 +251,7 @@ const STATIC_GATES: StaticGate[] = [
     required: true,
     aggregateIds: [],
     specRow: "Input & startup latency",
-    inputPaths: ["crates/ae-shell", "crates/ae-shell-headless", "crates/ae-kernel", "crates/ae-runtime", "tools/perf"],
+    inputPaths: ["crates/ae-shell", "crates/ae-shell-headless", "crates/ae-page", "crates/ae-kernel", "crates/ae-runtime", "tools/perf"],
     hasNegativeControl: true,
   },
   {

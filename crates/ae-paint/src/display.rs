@@ -511,6 +511,16 @@ pub fn region_visual_rect(
                 ClipShape::Rect(r)
                 | ClipShape::RoundedRect { rect: r, .. }
                 | ClipShape::EllipticalRoundedRect { rect: r, .. } => r,
+                ClipShape::Path { id, .. } => {
+                    let Some(bounds) = properties
+                        .clips
+                        .path(id)
+                        .and_then(ae_raster::Path::control_bounds)
+                    else {
+                        return Ok(None);
+                    };
+                    bounds
+                }
             };
             let clip_tx = properties.transforms.to_root(clip_node.transform)?;
             let Some(clip_aabb) = transform_rect_aabb(clip_local, clip_tx) else {
@@ -697,6 +707,25 @@ fn clips_contain_point_id(
                 };
                 let local = inverse.transform_point(point);
                 if !rounded_rect_contains(rect, radii, local) {
+                    return Ok(false);
+                }
+            }
+            ClipShape::Path { id, fill_rule } => {
+                let Some(path) = trees.clips.path(id) else {
+                    return Err(PaintError::Validation(format!("invalid clip path {id}")));
+                };
+                let transform = trees.transforms.to_root(clip_node.transform)?;
+                let Some(inverse) = transform.inverse() else {
+                    return Err(PaintError::Unsupported(
+                        "clip transform is not invertible, so exact hit testing is impossible"
+                            .into(),
+                    ));
+                };
+                let local = inverse.transform_point(point);
+                let segments = path
+                    .flatten(ae_raster::cpu::REFERENCE_FLATTEN_TOLERANCE)
+                    .map_err(|e| PaintError::Raster(e.to_string()))?;
+                if !ae_raster::cpu::sample_is_filled(local.x, local.y, &segments, fill_rule) {
                     return Ok(false);
                 }
             }

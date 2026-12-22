@@ -293,7 +293,11 @@ fn has_cross_tile_effect(commands: &[DisplayCommand]) -> bool {
             cmd,
             DisplayCommand::BackdropFilter { .. }
                 | DisplayCommand::EndLayer {
-                    filter: LayerFilter::Blur { .. },
+                    filter: LayerFilter::Blur { .. } | LayerFilter::DropShadow { .. },
+                    ..
+                }
+                | DisplayCommand::EndBlendLayer {
+                    filter: LayerFilter::Blur { .. } | LayerFilter::DropShadow { .. },
                     ..
                 }
         )
@@ -328,6 +332,7 @@ impl PreparedScene {
                     open_layer_bounds.push(None);
                 }
                 DisplayCommand::EndLayer { .. }
+                | DisplayCommand::EndBlendLayer { .. }
                 | DisplayCommand::EndClipLayer { .. }
                 | DisplayCommand::EndAlphaMask => {
                     let begin_idx = open_layer_stack.pop().unwrap_or(0);
@@ -660,7 +665,20 @@ impl<'a> TileWorker<'a> {
                     stack.push(LayerSurface::new(Some(bounds), transparent())?);
                 }
                 DisplayCommand::EndLayer { opacity, filter } => {
-                    composite_top_layer(&mut stack, *opacity, *filter, &mut self.blender)?;
+                    composite_top_layer(
+                        &mut stack,
+                        *opacity,
+                        *filter,
+                        crate::BlendMode::Normal,
+                        &mut self.blender,
+                    )?;
+                }
+                DisplayCommand::EndBlendLayer {
+                    opacity,
+                    filter,
+                    blend_mode,
+                } => {
+                    composite_top_layer(&mut stack, *opacity, *filter, *blend_mode, &mut self.blender)?;
                 }
                 DisplayCommand::EndClipLayer {
                     path,
@@ -883,6 +901,7 @@ impl<'a> TileWorker<'a> {
             DisplayCommand::BackdropFilter { .. }
             | DisplayCommand::BeginLayer
             | DisplayCommand::EndLayer { .. }
+            | DisplayCommand::EndBlendLayer { .. }
             | DisplayCommand::BeginClipLayer
             | DisplayCommand::EndClipLayer { .. }
             | DisplayCommand::BeginAlphaMask

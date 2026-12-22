@@ -78,6 +78,7 @@
 
 mod background;
 mod border;
+mod border_image;
 pub(super) mod canvas;
 pub(super) mod gradient;
 mod marker;
@@ -87,6 +88,7 @@ mod svg;
 #[cfg(test)]
 mod tests;
 
+pub(super) use mask::build_group_mask;
 pub use svg::rasterize_svg_draws;
 
 use std::collections::HashSet;
@@ -116,7 +118,6 @@ use background::emit_frame_bitmap;
 use background::emit_svg;
 use background::first_url;
 pub(super) use background::has_background_clip_text;
-use border::emit_borders;
 use border::emit_borders_with_sides;
 pub(super) use border::emit_column_rule;
 use border::emit_outline;
@@ -230,6 +231,7 @@ pub(super) struct BoxPaint<'a> {
     pub images: Option<&'a crate::display::ImagePaintStore>,
     pub text: &'a mut super::text::TextDiagnostics,
     pub canvas_source: Option<NodeSlot>,
+    pub group_masked: bool,
 }
 
 /// Emits background, border, and outline items for one box fragment.
@@ -320,6 +322,7 @@ pub(super) fn emit_box(
                     diagnostics,
                     &mut clips,
                     items,
+                    paint.group_masked,
                 );
             } else {
                 diagnostics.unresolved_backgrounds += 1;
@@ -334,6 +337,7 @@ pub(super) fn emit_box(
                 diagnostics,
                 items,
                 &mut clips,
+                paint.group_masked,
             );
         }
     }
@@ -417,15 +421,20 @@ pub(super) fn emit_box(
     }
     if !rect.is_empty() {
         let start = items.len();
-        emit_borders(
-            &fragment.kind,
-            rect,
-            corners,
-            computed,
-            slot,
-            diagnostics,
-            items,
-        );
+        let sides = resolve_sides(computed, diagnostics);
+        if !border_image::emit_border_image(rect, sides, computed, slot, images, diagnostics, items)
+        {
+            emit_borders_with_sides(
+                &fragment.kind,
+                rect,
+                corners,
+                sides,
+                computed,
+                slot,
+                diagnostics,
+                items,
+            );
+        }
         if let Some((_, gap)) = fieldset
             && start < items.len()
         {
@@ -576,6 +585,7 @@ pub(super) fn emit_inline_box(
             &mut inline_diag,
             &mut Vec::new(),
             items,
+            false,
         );
     }
     if has_border {

@@ -248,7 +248,9 @@ pub(super) fn apply_layer_filter(
         }
     };
     match filter {
-        crate::scene::LayerFilter::None | crate::scene::LayerFilter::Blur { .. } => src,
+        crate::scene::LayerFilter::None
+        | crate::scene::LayerFilter::Blur { .. }
+        | crate::scene::LayerFilter::DropShadow { .. } => src,
         crate::scene::LayerFilter::Invert { amount } => map_rgb(&|r, g, b| {
             (
                 crate::color::invert_channel(r, amount),
@@ -285,8 +287,73 @@ pub(super) fn apply_layer_filter(
         }
     }
 }
+
+/// Applies CSS Filter Effects 1 §9 `drop-shadow(dx dy blur color)` to `layer`.
+///
+/// Extracts the layer's alpha silhouette, tints it with `color`, offsets it by
+/// `(dx, dy)` (rounded to device pixels), blurs by standard deviation `blur`,
+/// and composites the original `layer` over the resulting shadow.
+pub(super) fn apply_drop_shadow(
+    layer: &mut LayerSurface,
+    dx: f32,
+    dy: f32,
+    blur: f32,
+    color: crate::color::LinearColor,
+) -> Result<(), RasterError> {
+    if !dx.is_finite() || !dy.is_finite() || !blur.is_finite() || blur < 0.0 {
+        return Err(RasterError::Validation(
+            "drop-shadow() offsets must be finite and blur must be non-negative".into(),
+        ));
+    }
+    let w = layer.width as usize;
+    let h = layer.height as usize;
+    if w == 0 || h == 0 || color.a <= 0.0 {
+        return Ok(());
+    }
+    let shadow_color = PremulLinearColor::from_straight(color);
+    let mut shadow = vec![transparent(); w.saturating_mul(h)];
+    #[allow(clippy::cast_possible_truncation)]
+    let shift_x = dx.round() as i64;
+    #[allow(clippy::cast_possible_truncation)]
+    let shift_y = dy.round() as i64;
+    for y in 0..h {
+        let dst_y = i64::try_from(y).unwrap_or(0).saturating_add(shift_y);
+        if dst_y < 0 || dst_y >= i64::try_from(h).unwrap_or(0) {
+            continue;
+        }
+        let Ok(out_row) = usize::try_from(dst_y) else {
+            continue;
+        };
+        for x in 0..w {
+            let src = layer.pixels[y * w + x];
+            if src.a <= 0.0 {
+                continue;
+            }
+            let dst_x = i64::try_from(x).unwrap_or(0).saturating_add(shift_x);
+            if dst_x < 0 || dst_x >= i64::try_from(w).unwrap_or(0) {
+                continue;
+            }
+            let Ok(out_col) = usize::try_from(dst_x) else {
+                continue;
+            };
+            let a = src.a.clamp(0.0, 1.0);
+            shadow[out_row * w + out_col] = PremulLinearColor {
+                r: shadow_color.r * a,
+                g: shadow_color.g * a,
+                b: shadow_color.b * a,
+                a: shadow_color.a * a,
+            };
+        }
+    }
+    blur_layer(&mut shadow, layer.width, layer.height, blur)?;
+    for (dst, &under) in layer.pixels.iter_mut().zip(&shadow) {
+        *dst = super::composite_srgb(*dst, under);
+    }
+    Ok(())
+}
 fn copy_backdrop_region(
     framebuffer: &LayerSurface,
+    under: &[LayerSurface],
     src: PixelBounds,
 ) -> Result<(Vec<PremulLinearColor>, usize), RasterError> {
     let sw = src.x1 - src.x0;
@@ -296,7 +363,8 @@ fn copy_backdrop_region(
     let buf_height = usize::try_from(sh)
         .map_err(|_| RasterError::Validation("backdrop height does not fit usize".into()))?;
     let mut buf = Vec::with_capacity(buf_width.saturating_mul(buf_height));
-    if src.x0 >= framebuffer.ox
+    if under.is_empty()
+        && src.x0 >= framebuffer.ox
         && src.x1 <= framebuffer.ox + framebuffer.width
         && src.y0 >= framebuffer.oy
         && src.y1 <= framebuffer.oy + framebuffer.height
@@ -308,17 +376,29 @@ fn copy_backdrop_region(
             buf.extend_from_slice(&framebuffer.pixels[row_start..row_start + buf_width]);
         }
     } else {
-        for py in src.y0..src.y1 {
-            for px in src.x0..src.x1 {
-                buf.push(framebuffer.pixel(px, py).unwrap_or_else(transparent));
+        buf.resize(buf_width.saturating_mul(buf_height), transparent());
+        for layer in under.iter().chain(std::iter::once(framebuffer)) {
+            for py in src.y0..src.y1 {
+                let row = ((py - src.y0) as usize) * buf_width;
+                for px in src.x0..src.x1 {
+                    let Some(sample) = layer.pixel(px, py) else {
+                        continue;
+                    };
+                    if sample.a > 0.0 {
+                        let dst = &mut buf[row + ((px - src.x0) as usize)];
+                        *dst = super::composite_srgb(sample, *dst);
+                    }
+                }
             }
         }
     }
     Ok((buf, buf_width))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn rasterize_backdrop_filter(
     framebuffer: &mut LayerSurface,
+    under: &[LayerSurface],
     width: u32,
     height: u32,
     rect: Rect,
@@ -341,11 +421,27 @@ pub(super) fn rasterize_backdrop_filter(
         rect
     };
     let (sx0, sy0, sw, sh) = (src.x0, src.y0, src.x1 - src.x0, src.y1 - src.y0);
-    let (mut buf, buf_width) = copy_backdrop_region(framebuffer, src)?;
+    let (mut buf, buf_width) = copy_backdrop_region(framebuffer, under, src)?;
     for &filter in filters {
         match filter {
             crate::scene::LayerFilter::Blur { radius } => {
                 blur_layer_with_edge(&mut buf, sw, sh, radius, true)?;
+            }
+            crate::scene::LayerFilter::DropShadow {
+                dx,
+                dy,
+                blur,
+                color,
+            } => {
+                let mut temp = LayerSurface {
+                    ox: sx0,
+                    oy: sy0,
+                    width: sw,
+                    height: sh,
+                    pixels: buf,
+                };
+                apply_drop_shadow(&mut temp, dx, dy, blur, color)?;
+                buf = temp.pixels;
             }
             other => {
                 for px in &mut buf {

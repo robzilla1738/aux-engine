@@ -52,6 +52,7 @@ pub(in crate::builder) fn emit_background(
     diagnostics: &mut BuildDiagnostics,
     clips: &mut Vec<ItemClip>,
     items: &mut Vec<DisplayItem>,
+    group_masked: bool,
 ) {
     let rgba = match background_color(computed) {
         BackgroundColor::Resolved(color) => color,
@@ -69,33 +70,35 @@ pub(in crate::builder) fn emit_background(
         diagnostics.unresolved_backgrounds += 1;
         return;
     };
-    if let Some(mask_url) = mask_image_url(computed) {
-        if emit_masked_background(
+    if !group_masked {
+        if let Some(mask_url) = mask_image_url(computed) {
+            if emit_masked_background(
+                rect,
+                computed,
+                rgba,
+                &mask_url,
+                slot,
+                images,
+                diagnostics,
+                items,
+            ) {
+                return;
+            }
+            diagnostics.unresolved_images += 1;
+            return;
+        }
+        if emit_gradient_masked_background(
             rect,
+            corners,
             computed,
-            rgba,
-            &mask_url,
+            color,
             slot,
-            images,
             diagnostics,
+            clips,
             items,
         ) {
             return;
         }
-        diagnostics.unresolved_images += 1;
-        return;
-    }
-    if emit_gradient_masked_background(
-        rect,
-        corners,
-        computed,
-        color,
-        slot,
-        diagnostics,
-        clips,
-        items,
-    ) {
-        return;
     }
     if corners.is_zero() {
         let Some(raster) = rect.raster() else {
@@ -639,6 +642,7 @@ pub(in crate::builder) fn build_text_clip_background_layers(
         diagnostics,
         &mut clips,
         &mut items,
+        false,
     );
     emit_background_image_inner(
         rect,
@@ -651,6 +655,7 @@ pub(in crate::builder) fn build_text_clip_background_layers(
         &mut items,
         &mut clips,
         true,
+        false,
     );
     items.into_iter().map(|item| item.kind).collect()
 }
@@ -671,6 +676,7 @@ pub(in crate::builder) fn emit_background_image(
     diagnostics: &mut BuildDiagnostics,
     items: &mut Vec<DisplayItem>,
     clips: &mut Vec<ItemClip>,
+    group_masked: bool,
 ) {
     emit_background_image_inner(
         rect,
@@ -683,6 +689,7 @@ pub(in crate::builder) fn emit_background_image(
         items,
         clips,
         false,
+        group_masked,
     );
 }
 
@@ -827,6 +834,7 @@ fn emit_background_image_inner(
     items: &mut Vec<DisplayItem>,
     clips: &mut Vec<ItemClip>,
     allow_text_clip: bool,
+    group_masked: bool,
 ) {
     let Some((tokens, shorthand)) = background_image_tokens(computed) else {
         return;
@@ -903,7 +911,7 @@ fn emit_background_image_inner(
                     diagnostics.unresolved_images += 1;
                     continue;
                 }
-                if let Some(mask_url) = mask_image_url(computed) {
+                if !group_masked && let Some(mask_url) = mask_image_url(computed) {
                     if !emit_masked_gradient_layer(
                         pos_box,
                         pos_corners,

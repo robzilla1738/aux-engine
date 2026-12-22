@@ -930,7 +930,8 @@ fn unsupported_transform_origin_is_counted() -> TestResult {
     let mut builder = DisplayListBuilder::new(&tree, &map);
     let list = builder.build();
 
-    assert_eq!(list.items.len(), 0);
+    assert_eq!(list.items.len(), 1);
+    assert_eq!(builder.property_diagnostics().suppressed_backgrounds, 0);
     assert_eq!(
         builder.property_diagnostics().unsupported_transform_origins,
         1
@@ -1005,7 +1006,7 @@ fn backdrop_filter_renders_and_unsupported_blend_does_not_suppress() -> TestResu
         crate::DisplayItemKind::BackdropFilter { .. }
     ));
     let diagnostics = builder.property_diagnostics();
-    assert_eq!(diagnostics.unsupported_blend_modes, 1);
+    assert_eq!(diagnostics.unsupported_blend_modes, 0);
     assert_eq!(diagnostics.unsupported_backdrop_filters, 0);
     assert_eq!(diagnostics.suppressed_backgrounds, 0);
     let scene = paint(lower_display_list(

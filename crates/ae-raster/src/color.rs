@@ -653,6 +653,139 @@ fn transform_srgb_channels(
     (decode(out_r), decode(out_g), decode(out_b))
 }
 
+/// Evaluates the CSS Compositing and Blending Level 1 §§9–10 separable or
+/// non-separable blend function `B(Cb, Cs)` on straight gamma-encoded sRGB
+/// triples in `[0, 1]`.
+///
+/// Spec: Compositing and Blending Level 1 §9 (Separable Blend Modes) and §10
+/// (Non-Separable Blend Modes).
+#[must_use]
+pub fn blend_srgb(
+    backdrop: (f32, f32, f32),
+    source: (f32, f32, f32),
+    mode: crate::BlendMode,
+) -> (f32, f32, f32) {
+    use crate::BlendMode;
+    let cb = [
+        backdrop.0.clamp(0.0, 1.0),
+        backdrop.1.clamp(0.0, 1.0),
+        backdrop.2.clamp(0.0, 1.0),
+    ];
+    let cs = [
+        source.0.clamp(0.0, 1.0),
+        source.1.clamp(0.0, 1.0),
+        source.2.clamp(0.0, 1.0),
+    ];
+    let sep = |f: fn(f32, f32) -> f32| (f(cb[0], cs[0]), f(cb[1], cs[1]), f(cb[2], cs[2]));
+    match mode {
+        BlendMode::Normal => (cs[0], cs[1], cs[2]),
+        BlendMode::Multiply => sep(|b, s| b * s),
+        BlendMode::Screen => sep(|b, s| b + s - b * s),
+        BlendMode::Overlay => sep(|b, s| hard_light_channel(s, b)),
+        BlendMode::Darken => sep(f32::min),
+        BlendMode::Lighten => sep(f32::max),
+        BlendMode::ColorDodge => sep(color_dodge_channel),
+        BlendMode::ColorBurn => sep(color_burn_channel),
+        BlendMode::HardLight => sep(hard_light_channel),
+        BlendMode::SoftLight => sep(soft_light_channel),
+        BlendMode::Difference => sep(|b, s| (b - s).abs()),
+        BlendMode::Exclusion => sep(|b, s| b + s - 2.0 * b * s),
+        BlendMode::Hue => set_lum(set_sat(cs, sat(cb)), lum(cb)),
+        BlendMode::Saturation => set_lum(set_sat(cb, sat(cs)), lum(cb)),
+        BlendMode::Color => set_lum(cs, lum(cb)),
+        BlendMode::Luminosity => set_lum(cb, lum(cs)),
+    }
+}
+
+fn hard_light_channel(b: f32, s: f32) -> f32 {
+    if s <= 0.5 {
+        b * (2.0 * s)
+    } else {
+        let s2 = 2.0 * s - 1.0;
+        b + s2 - b * s2
+    }
+}
+
+fn color_dodge_channel(b: f32, s: f32) -> f32 {
+    if b == 0.0 {
+        0.0
+    } else if s >= 1.0 {
+        1.0
+    } else {
+        (b / (1.0 - s)).min(1.0)
+    }
+}
+
+fn color_burn_channel(b: f32, s: f32) -> f32 {
+    if b >= 1.0 {
+        1.0
+    } else if s == 0.0 {
+        0.0
+    } else {
+        1.0 - ((1.0 - b) / s).min(1.0)
+    }
+}
+
+fn soft_light_channel(b: f32, s: f32) -> f32 {
+    if s <= 0.5 {
+        b - (1.0 - 2.0 * s) * b * (1.0 - b)
+    } else {
+        let d = if b <= 0.25 {
+            ((16.0 * b - 12.0) * b + 4.0) * b
+        } else {
+            b.sqrt()
+        };
+        b + (2.0 * s - 1.0) * (d - b)
+    }
+}
+
+fn lum(c: [f32; 3]) -> f32 {
+    0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2]
+}
+
+fn sat(c: [f32; 3]) -> f32 {
+    c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2])
+}
+
+fn clip_color(mut c: [f32; 3]) -> (f32, f32, f32) {
+    let l = lum(c);
+    let n = c[0].min(c[1]).min(c[2]);
+    let x = c[0].max(c[1]).max(c[2]);
+    if n < 0.0 && l > n {
+        let scale = l / (l - n);
+        for v in &mut c {
+            *v = l + (*v - l) * scale;
+        }
+    }
+    if x > 1.0 && x > l {
+        let scale = (1.0 - l) / (x - l);
+        for v in &mut c {
+            *v = l + (*v - l) * scale;
+        }
+    }
+    (
+        c[0].clamp(0.0, 1.0),
+        c[1].clamp(0.0, 1.0),
+        c[2].clamp(0.0, 1.0),
+    )
+}
+
+fn set_lum(c: [f32; 3], target: f32) -> (f32, f32, f32) {
+    let d = target - lum(c);
+    clip_color([c[0] + d, c[1] + d, c[2] + d])
+}
+
+fn set_sat(c: [f32; 3], s: f32) -> [f32; 3] {
+    let mut order = [(0_usize, c[0]), (1_usize, c[1]), (2_usize, c[2])];
+    order.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let mut out = [0.0_f32; 3];
+    if order[2].1 > order[0].1 {
+        out[order[1].0] = (order[1].1 - order[0].1) * s / (order[2].1 - order[0].1);
+        out[order[2].0] = s;
+    }
+    out
+}
+
 #[inline]
 pub(crate) fn srgb_encode_with_lut(value: f32, lut: &[f32; SRGB_LUT_LEN]) -> f32 {
     let sign = if value < 0.0 { -1.0 } else { 1.0 };

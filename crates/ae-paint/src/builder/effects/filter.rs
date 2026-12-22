@@ -6,36 +6,55 @@ use super::scale_factor;
 use super::style_value_context;
 use super::transform::argument_values;
 use crate::properties::FilterEffect;
+use ae_css::color::CssColor;
+use ae_css::color::Rgba;
+use ae_css::color::parse_color_from_values;
 use ae_css::parser::ComponentValue;
 use ae_css::tokenizer::Token;
 use ae_css::values::ValueContext;
 use ae_css::values::parse_angle;
+use ae_raster::BlendMode;
 use ae_raster::LayerFilter;
+use ae_raster::LinearColor;
+use ae_raster::color::srgb_decode;
 use ae_style::ComputedStyle;
 use ae_style::PropertyValue;
-/// Resolves `opacity` and `filter` into one group plan.
+
+/// Resolves `opacity`, `filter`, and `mix-blend-mode` into one group plan.
 ///
-/// Spec: CSS Color 3 §3.2 (`opacity`, clamped to `[0, 1]`), Compositing and Blending 1 §5
-/// (element opacity applies to the group), CSS Filter Effects 1 §6 (`invert()`) and §8
-/// (`blur()`).
+/// Unsupported filter functions (such as unresolvable `url(#svg-filter)`) and
+/// unknown blend modes are counted in `diagnostics` and omitted without
+/// suppressing the box or its subtree (R15).
+///
+/// Spec: CSS Color 3 §3.2 (`opacity`), Compositing and Blending 1 §§5, 9–10,
+/// CSS Filter Effects 1 §§6, 8–9.
 #[allow(clippy::float_cmp)]
 pub(super) fn effect_plan(
     style: &ComputedStyle,
     ctx: &ValueContext,
     diagnostics: &mut PropertyDiagnostics,
 ) -> EffectPlan {
-    let Some(opacity) = opacity_value(style) else {
+    let opacity = if let Some(val) = opacity_value(style) {
+        val
+    } else {
         diagnostics.unsupported_opacities += 1;
-        return EffectPlan::Unsupported;
+        1.0
     };
-    let Some(filters) = filter_list(style.get("filter"), ctx) else {
-        diagnostics.unsupported_filters += 1;
-        return EffectPlan::Unsupported;
-    };
-    if opacity == 1.0 && filters.is_empty() {
+    let current = style.current_color();
+    let (filters, unsupported_filter_count) = filter_list(style.get("filter"), ctx, current);
+    diagnostics.unsupported_filters += unsupported_filter_count;
+    let (blend_mode, blend_unsupported) = parse_blend_mode(style);
+    if blend_unsupported {
+        diagnostics.unsupported_blend_modes += 1;
+    }
+    if opacity == 1.0 && filters.is_empty() && blend_mode == BlendMode::Normal {
         EffectPlan::Identity
     } else {
-        EffectPlan::Group { opacity, filters }
+        EffectPlan::Group {
+            opacity,
+            filters,
+            blend_mode,
+        }
     }
 }
 
@@ -58,9 +77,10 @@ pub(crate) fn parse_backdrop_filters(
         return Ok(None);
     }
     let ctx = style_value_context(style, None);
-    let Some(filters) = filter_list(Some(prop), &ctx) else {
+    let (filters, unsupported) = filter_list(Some(prop), &ctx, style.current_color());
+    if unsupported > 0 && filters.is_empty() {
         return Err(());
-    };
+    }
     if filters.is_empty() {
         return Ok(None);
     }
@@ -79,6 +99,17 @@ fn to_layer_filter(filter: FilterEffect) -> LayerFilter {
         FilterEffect::Sepia { amount } => LayerFilter::Sepia { amount },
         FilterEffect::HueRotate { degrees } => LayerFilter::HueRotate { degrees },
         FilterEffect::Opacity { amount } => LayerFilter::Opacity { amount },
+        FilterEffect::DropShadow {
+            dx,
+            dy,
+            blur,
+            color,
+        } => LayerFilter::DropShadow {
+            dx,
+            dy,
+            blur,
+            color,
+        },
     }
 }
 
@@ -98,34 +129,58 @@ fn opacity_value(style: &ComputedStyle) -> Option<f32> {
     }
 }
 
-/// Resolves a computed `filter` / `backdrop-filter` property into ordered functions.
-fn filter_list(prop: Option<&PropertyValue>, ctx: &ValueContext) -> Option<Vec<FilterEffect>> {
+/// Resolves a computed `filter` / `backdrop-filter` property into ordered
+/// functions plus a count of unrecognized/external entries (e.g. `url(#...)`).
+fn filter_list(
+    prop: Option<&PropertyValue>,
+    ctx: &ValueContext,
+    current_color: Rgba,
+) -> (Vec<FilterEffect>, usize) {
     match prop {
-        None => Some(Vec::new()),
+        None => (Vec::new(), 0),
         Some(PropertyValue::Keyword(keyword)) if keyword.eq_ignore_ascii_case("none") => {
-            Some(Vec::new())
+            (Vec::new(), 0)
         }
         Some(PropertyValue::Tokens(values)) => {
             let mut out = Vec::new();
+            let mut unsupported = 0_usize;
             for value in values {
                 match value {
                     ComponentValue::PreservedToken(Token::Whitespace) => {}
-                    ComponentValue::Function { name, value } => {
-                        out.push(parse_filter_fn(name, value, ctx)?);
+                    ComponentValue::PreservedToken(Token::Url(_)) => {
+                        // External SVG filter references require a document filter
+                        // registry; count honestly without dropping the subtree.
+                        unsupported += 1;
                     }
-                    _ => return None,
+                    ComponentValue::Function { name, value } => {
+                        if name.eq_ignore_ascii_case("url") {
+                            unsupported += 1;
+                        } else if let Some(effect) =
+                            parse_filter_fn(name, value, ctx, current_color)
+                        {
+                            out.push(effect);
+                        } else {
+                            unsupported += 1;
+                        }
+                    }
+                    _ => {
+                        unsupported += 1;
+                    }
                 }
             }
-            if out.is_empty() { None } else { Some(out) }
+            (out, unsupported)
         }
-        Some(_) => None,
+        Some(_) => (Vec::new(), 1),
     }
 }
 
 #[cfg(test)]
 pub(super) fn filter_value(style: &ComputedStyle) -> Option<FilterEffect> {
     let ctx = style_value_context(style, None);
-    let list = filter_list(style.get("filter"), &ctx)?;
+    let (list, unsupported) = filter_list(style.get("filter"), &ctx, style.current_color());
+    if unsupported > 0 {
+        return None;
+    }
     match list.as_slice() {
         [] => Some(FilterEffect::None),
         [single] => Some(*single),
@@ -137,6 +192,7 @@ fn parse_filter_fn(
     name: &str,
     values: &[ComponentValue],
     ctx: &ValueContext,
+    current_color: Rgba,
 ) -> Option<FilterEffect> {
     match name.to_ascii_lowercase().as_str() {
         "blur" => parse_blur(values, ctx),
@@ -158,7 +214,72 @@ fn parse_filter_fn(
             parse_clamped_unit_filter(values, 1.0).map(|amount| FilterEffect::Opacity { amount })
         }
         "hue-rotate" => parse_hue_rotate(values),
+        "drop-shadow" => parse_drop_shadow(values, ctx, current_color),
         _ => None,
+    }
+}
+
+/// Spec: CSS Filter Effects 1 §9 — `drop-shadow(<length>{2,3} && <color>?)`.
+///
+/// The color may appear before or after the lengths (default `currentColor`).
+/// Spread radius (a 4th length) is invalid per spec and rejected here.
+fn parse_drop_shadow(
+    values: &[ComponentValue],
+    ctx: &ValueContext,
+    current_color: Rgba,
+) -> Option<FilterEffect> {
+    let trimmed: Vec<&ComponentValue> = values
+        .iter()
+        .filter(|v| !matches!(v, ComponentValue::PreservedToken(Token::Whitespace)))
+        .collect();
+    if trimmed.len() < 2 {
+        return None;
+    }
+    let mut color: Option<Rgba> = None;
+    let mut start = 0_usize;
+    let mut end = trimmed.len();
+    if let Ok(parsed) = parse_color_from_values(&[trimmed[0].clone()]) {
+        color = Some(resolve_css_color(parsed, current_color));
+        start = 1;
+    } else if let Ok(parsed) = parse_color_from_values(&[trimmed[end - 1].clone()]) {
+        color = Some(resolve_css_color(parsed, current_color));
+        end -= 1;
+    }
+    let len_slice = &trimmed[start..end];
+    if !(2..=3).contains(&len_slice.len()) {
+        return None;
+    }
+    let dx = absolute_length(len_slice[0], ctx)?;
+    let dy = absolute_length(len_slice[1], ctx)?;
+    let blur = if len_slice.len() == 3 {
+        let r = absolute_length(len_slice[2], ctx)?;
+        if r < 0.0 {
+            return None;
+        }
+        r
+    } else {
+        0.0
+    };
+    let rgba = color.unwrap_or(current_color);
+    let linear = LinearColor::new(
+        srgb_decode(rgba.r),
+        srgb_decode(rgba.g),
+        srgb_decode(rgba.b),
+        rgba.a.clamp(0.0, 1.0),
+    )
+    .ok()?;
+    Some(FilterEffect::DropShadow {
+        dx,
+        dy,
+        blur,
+        color: linear,
+    })
+}
+
+fn resolve_css_color(parsed: CssColor, current: Rgba) -> Rgba {
+    match parsed {
+        CssColor::CurrentColor => current,
+        other => other.resolve(current, false),
     }
 }
 
@@ -225,15 +346,17 @@ fn parse_hue_rotate(values: &[ComponentValue]) -> Option<FilterEffect> {
     Some(FilterEffect::HueRotate { degrees })
 }
 
-/// Whether a non-`normal` `mix-blend-mode` is present.
+/// Parses CSS `mix-blend-mode` (Compositing and Blending Level 1 §10).
 ///
-/// The effect tree has no blend slot. `ae-style` does not register the property yet, so a
-/// declaration is currently dropped by the cascade and never reaches paint; this gate keeps the
-/// builder honest for the day the registry accepts it.
-pub(super) fn blend_mode_unsupported(style: &ComputedStyle) -> bool {
+/// Returns `(mode, unsupported)`. Unrecognized values report `true` and fall
+/// back to [`BlendMode::Normal`] without dropping the subtree.
+pub(super) fn parse_blend_mode(style: &ComputedStyle) -> (BlendMode, bool) {
     match style.get("mix-blend-mode") {
-        None => false,
-        Some(PropertyValue::Keyword(keyword)) => !keyword.eq_ignore_ascii_case("normal"),
-        Some(_) => true,
+        None => (BlendMode::Normal, false),
+        Some(PropertyValue::Keyword(keyword)) => match BlendMode::from_css(keyword) {
+            Some(mode) => (mode, false),
+            None => (BlendMode::Normal, true),
+        },
+        Some(_) => (BlendMode::Normal, true),
     }
 }

@@ -736,7 +736,7 @@ pub(in crate::builder) fn emit_masked_gradient_layer(
     true
 }
 
-fn local_gradient_command(
+pub(super) fn local_gradient_command(
     grad_box: BoxRect,
     corners: Corners,
     resolved: gradient::ResolvedGradient,
@@ -899,4 +899,262 @@ fn sample_mask_factor(
     } else {
         (f64::from(px[3]) / 255.0).clamp(0.0, 1.0)
     }
+}
+
+/// Mask layer compositing operator (CSS Masking Module Level 1 §7.8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MaskComposite {
+    Add,
+    Subtract,
+    Intersect,
+    Exclude,
+}
+
+impl MaskComposite {
+    fn from_css(kw: &str) -> Self {
+        match kw.to_ascii_lowercase().as_str() {
+            "subtract" => Self::Subtract,
+            "intersect" => Self::Intersect,
+            "exclude" => Self::Exclude,
+            _ => Self::Add,
+        }
+    }
+
+    /// Combines source alpha `s` over accumulated destination alpha `d`.
+    fn combine(self, d: f64, s: f64) -> f64 {
+        match self {
+            Self::Add => (s + d * (1.0 - s)).clamp(0.0, 1.0),
+            Self::Subtract => (s * (1.0 - d)).clamp(0.0, 1.0),
+            Self::Intersect => (s * d).clamp(0.0, 1.0),
+            Self::Exclude => (s * (1.0 - d) + d * (1.0 - s)).clamp(0.0, 1.0),
+        }
+    }
+}
+
+/// Builds a group alpha mask for `mask-image` / `-webkit-mask-image` / `mask` /
+/// `-webkit-mask`, honoring multiple layers, `mask-composite`, `mask-mode`,
+/// `mask-origin`, `mask-clip`, `mask-size`, `mask-position`, and `mask-repeat`.
+///
+/// Spec: CSS Masking Module Level 1 §§5, 7.1–7.9.
+pub(in crate::builder) fn build_group_mask(
+    border_box: ae_layout::PhysicalRect,
+    border: [f64; 4],
+    has_children: bool,
+    computed: &ComputedStyle,
+    images: Option<&crate::display::ImagePaintStore>,
+) -> Option<crate::properties::GroupMask> {
+    let raw_prop = ["mask-image", "-webkit-mask-image"]
+        .into_iter()
+        .find_map(|p| computed.get(p));
+    let prop = raw_prop?;
+    if let PropertyValue::Keyword(kw) = prop
+        && kw.eq_ignore_ascii_case("none")
+    {
+        return None;
+    }
+    let tokens = match prop {
+        PropertyValue::Tokens(t) => t.as_slice(),
+        _ => return None,
+    };
+    let layers = split_top_level_commas(tokens);
+    let has_border = border.iter().any(|&w| w > 0.0);
+    let has_group_props = computed.get("mask-composite").is_some()
+        || computed.get("-webkit-mask-composite").is_some()
+        || computed.get("mask-clip").is_some()
+        || computed.get("-webkit-mask-clip").is_some()
+        || computed.get("mask-origin").is_some()
+        || computed.get("-webkit-mask-origin").is_some();
+    // Single-layer leaf boxes without borders or group-masking properties stay
+    // on the exact analytical background-mask fast path (zero offscreen layer).
+    if layers.len() <= 1 && !has_children && !has_border && !has_group_props {
+        return None;
+    }
+    let area = BoxRect::from_physical(border_box)?;
+    if area.is_empty() || layers.is_empty() {
+        return None;
+    }
+    let ctx = gradient::gradient_value_context(computed);
+    let clip_box_for = |idx: usize| -> BoxRect {
+        let kw = mask_layer_keyword(computed, &["mask-clip", "-webkit-mask-clip"], idx)
+            .unwrap_or("border-box");
+        if kw.eq_ignore_ascii_case("no-clip") {
+            return area;
+        }
+        crate::builder::effects::resolve_geometry_box(kw, border_box, border, computed, &ctx)
+            .and_then(BoxRect::from_physical)
+            .unwrap_or(area)
+    };
+    let origin_box_for = |idx: usize| -> BoxRect {
+        let kw = mask_layer_keyword(computed, &["mask-origin", "-webkit-mask-origin"], idx)
+            .unwrap_or("border-box");
+        crate::builder::effects::resolve_geometry_box(kw, border_box, border, computed, &ctx)
+            .and_then(BoxRect::from_physical)
+            .unwrap_or(area)
+    };
+
+    let w = area.width();
+    let h = area.height();
+    let scale = (MAX_MASKED_GRAD_DIM / w.max(h)).min(1.0);
+    let rw = (w * scale).round().clamp(1.0, MAX_MASKED_GRAD_DIM) as u32;
+    let rh = (h * scale).round().clamp(1.0, MAX_MASKED_GRAD_DIM) as u32;
+    let sx = f64::from(rw) / w;
+    let sy = f64::from(rh) / h;
+
+    let mut acc = vec![0.0_f64; (rw as usize).saturating_mul(rh as usize)];
+    let mut resolved_any = false;
+    let mut has_no_clip = false;
+    // CSS Masking 1 §7.8: layers paint bottom-to-top (last layer is the destination base).
+    for (idx, layer_tokens) in layers.iter().enumerate().rev() {
+        let trimmed: Vec<&ComponentValue> = layer_tokens
+            .iter()
+            .filter(|t| !matches!(t, ComponentValue::PreservedToken(Token::Whitespace)))
+            .collect();
+        if trimmed.is_empty()
+            || matches!(
+                trimmed.as_slice(),
+                [ComponentValue::PreservedToken(Token::Ident(kw))] if kw.eq_ignore_ascii_case("none")
+            )
+        {
+            continue;
+        }
+        let origin_box = origin_box_for(idx);
+        let clip_kw = mask_layer_keyword(computed, &["mask-clip", "-webkit-mask-clip"], idx)
+            .unwrap_or("border-box");
+        if clip_kw.eq_ignore_ascii_case("no-clip") {
+            has_no_clip = true;
+        }
+        let clip_box = clip_box_for(idx);
+        let mode_kw = mask_layer_keyword(computed, &["mask-mode"], idx).unwrap_or("match-source");
+        let luminance = mode_kw.eq_ignore_ascii_case("luminance");
+        let comp = if resolved_any {
+            let comp_kw =
+                mask_layer_keyword(computed, &["mask-composite", "-webkit-mask-composite"], idx)
+                    .unwrap_or("add");
+            MaskComposite::from_css(comp_kw)
+        } else {
+            MaskComposite::Add
+        };
+        let layer_img = resolve_mask_layer_image(
+            &trimmed, origin_box, computed, images, &ctx, rw, rh, sx, sy, area,
+        );
+        let Some(img) = layer_img else {
+            continue;
+        };
+        let placement = resolve_mask_placement(
+            computed,
+            origin_box,
+            f64::from(img.width),
+            f64::from(img.height),
+        );
+        for py in 0..rh as usize {
+            let doc_y = area.y0 + (py as f64 + 0.5) / sy;
+            for px in 0..rw as usize {
+                let doc_x = area.x0 + (px as f64 + 0.5) / sx;
+                let s = if doc_x < clip_box.x0
+                    || doc_x >= clip_box.x1
+                    || doc_y < clip_box.y0
+                    || doc_y >= clip_box.y1
+                {
+                    0.0
+                } else {
+                    sample_mask_factor(
+                        &img.pixels,
+                        img.width as usize,
+                        img.height as usize,
+                        doc_x - origin_box.x0,
+                        doc_y - origin_box.y0,
+                        origin_box.width(),
+                        origin_box.height(),
+                        placement,
+                        luminance,
+                    )
+                };
+                let d_idx = py * (rw as usize) + px;
+                acc[d_idx] = if resolved_any {
+                    comp.combine(acc[d_idx], s)
+                } else {
+                    s
+                };
+            }
+        }
+        resolved_any = true;
+    }
+    if !resolved_any {
+        return None;
+    }
+    // Spec: CSS Masking 1 §7.4 — `mask-clip: no-clip` does not clip the painted
+    // group to the element's border box; skip emitting a box-sized group mask
+    // when the resolved mask is already uniformly opaque.
+    if has_no_clip && acc.iter().all(|&a| a >= 1.0 - 1.0e-4) {
+        return None;
+    }
+    let mut pixels = Vec::with_capacity(acc.len().saturating_mul(4));
+    for alpha in acc {
+        let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+        pixels.extend_from_slice(&[255, 255, 255, a]);
+    }
+    let image = ae_raster::Image::new(rw, rh, pixels).ok()?;
+    let rect = area.raster()?;
+    Some(crate::properties::GroupMask {
+        image: std::sync::Arc::new(image),
+        rect,
+    })
+}
+
+fn mask_layer_keyword<'a>(
+    computed: &'a ComputedStyle,
+    props: &[&str],
+    idx: usize,
+) -> Option<&'a str> {
+    let prop = props.iter().find(|p| computed.get(p).is_some())?;
+    match computed.get(prop)? {
+        PropertyValue::Keyword(kw) => Some(kw.as_str()),
+        PropertyValue::Tokens(tokens) => {
+            let parts = split_top_level_commas(tokens);
+            let slice = parts.get(idx).or_else(|| parts.first())?;
+            slice.iter().find_map(|c| match c {
+                ComponentValue::PreservedToken(Token::Ident(kw)) => Some(kw.as_str()),
+                _ => None,
+            })
+        }
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_mask_layer_image(
+    trimmed: &[&ComponentValue],
+    origin_box: BoxRect,
+    computed: &ComputedStyle,
+    images: Option<&crate::display::ImagePaintStore>,
+    ctx: &ValueContext,
+    _rw: u32,
+    _rh: u32,
+    sx: f64,
+    sy: f64,
+    _area: BoxRect,
+) -> Option<std::sync::Arc<ae_raster::Image>> {
+    let owned: Vec<ComponentValue> = trimmed.iter().copied().cloned().collect();
+    if let Some(url) = first_url(&owned) {
+        let store = images?;
+        let key = store.resolve_url.as_ref()?(&url)?;
+        let img = store.by_url.get(&key)?;
+        return (img.width > 0 && img.height > 0).then(|| std::sync::Arc::clone(img));
+    }
+    if let gradient::LayerResult::Gradient(resolved) =
+        gradient::resolve_single_layer(&owned, false, origin_box, computed.current_color(), ctx)
+    {
+        let lw = (origin_box.width() * sx)
+            .round()
+            .clamp(1.0, MAX_MASKED_GRAD_DIM) as u32;
+        let lh = (origin_box.height() * sy)
+            .round()
+            .clamp(1.0, MAX_MASKED_GRAD_DIM) as u32;
+        let cmd = local_gradient_command(origin_box, Corners::default(), resolved, lw, lh, sx, sy)?;
+        let scene =
+            ae_raster::DisplayScene::new(lw, lh, LinearColor::TRANSPARENT, vec![cmd]).ok()?;
+        let img = ae_raster::CpuRasterizer::new().rasterize(&scene).ok()?;
+        return Some(std::sync::Arc::new(img));
+    }
+    None
 }

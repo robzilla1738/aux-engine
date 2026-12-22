@@ -884,7 +884,7 @@ impl Recorder<'_> {
                         let force_nodes = fragment
                             .node
                             .is_some_and(|node| self.force_property_nodes.contains(&node));
-                        let installed = effects::install(
+                        let mut installed = effects::install(
                             &plan,
                             context,
                             suppressed,
@@ -892,6 +892,32 @@ impl Recorder<'_> {
                             &mut self.properties,
                             &mut self.property_diagnostics,
                         );
+                        let mut group_masked = false;
+                        if let Some(group_mask) = box_decoration::build_group_mask(
+                            fragment.rect,
+                            [
+                                fragment.border.top,
+                                fragment.border.right,
+                                fragment.border.bottom,
+                                fragment.border.left,
+                            ],
+                            !fragment.children.is_empty(),
+                            style,
+                            self.images,
+                        ) && let Ok(mask_id) = self.properties.effects.insert_mask(group_mask)
+                            && let Ok(eff_id) = self.properties.effects.insert_full(
+                                installed.own.effect,
+                                1.0,
+                                crate::properties::FilterEffect::None,
+                                ae_raster::BlendMode::Normal,
+                                Some(mask_id),
+                            )
+                        {
+                            installed.own.effect = eff_id;
+                            installed.children.effect = eff_id;
+                            self.property_diagnostics.effect_nodes += 1;
+                            group_masked = true;
+                        }
                         if force_nodes
                             && !installed.suppress_own
                             && !plan.has_multi_filter()
@@ -909,7 +935,8 @@ impl Recorder<'_> {
                         }
                         children_context = installed.children;
                         children_suppressed = suppressed || installed.suppress_children;
-                        let creates_effect_sc = plan.creates_effect_stacking_context();
+                        let creates_effect_sc =
+                            plan.creates_effect_stacking_context() || group_masked;
                         let (_, is_sc_root) = self.enter_stacking_for_style(
                             Some(style.as_ref()),
                             fragment.node,
@@ -926,6 +953,7 @@ impl Recorder<'_> {
                             installed.own,
                             own_suppressed,
                             is_sc_root,
+                            group_masked,
                         );
                         let mut own_scroll_container = active_scroll_container;
                         if !own_suppressed
@@ -1182,6 +1210,7 @@ impl Recorder<'_> {
     /// Paint the canvas and box in the correct effect group. Only the
     /// local box inherits the element transform and clipping chain.
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn record_box(
         &mut self,
         fragment: &Fragment,
@@ -1191,6 +1220,7 @@ impl Recorder<'_> {
         own: effects::PropertyContext,
         suppressed: bool,
         is_sc_root: bool,
+        group_masked: bool,
     ) {
         // Spec: Compositing 1 §8.4. The canvas belongs to the root
         // group, independent of the body's effects or the root box clip.
@@ -1227,6 +1257,7 @@ impl Recorder<'_> {
                         images: self.images,
                         text: &mut self.text,
                         canvas_source: self.canvas.map(|canvas| canvas.source),
+                        group_masked,
                     },
                     &mut self.diagnostics,
                     &mut self.items,

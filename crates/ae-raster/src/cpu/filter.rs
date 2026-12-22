@@ -353,6 +353,7 @@ pub(super) fn apply_drop_shadow(
 }
 fn copy_backdrop_region(
     framebuffer: &LayerSurface,
+    under: &[LayerSurface],
     src: PixelBounds,
 ) -> Result<(Vec<PremulLinearColor>, usize), RasterError> {
     let sw = src.x1 - src.x0;
@@ -362,7 +363,8 @@ fn copy_backdrop_region(
     let buf_height = usize::try_from(sh)
         .map_err(|_| RasterError::Validation("backdrop height does not fit usize".into()))?;
     let mut buf = Vec::with_capacity(buf_width.saturating_mul(buf_height));
-    if src.x0 >= framebuffer.ox
+    if under.is_empty()
+        && src.x0 >= framebuffer.ox
         && src.x1 <= framebuffer.ox + framebuffer.width
         && src.y0 >= framebuffer.oy
         && src.y1 <= framebuffer.oy + framebuffer.height
@@ -374,17 +376,29 @@ fn copy_backdrop_region(
             buf.extend_from_slice(&framebuffer.pixels[row_start..row_start + buf_width]);
         }
     } else {
-        for py in src.y0..src.y1 {
-            for px in src.x0..src.x1 {
-                buf.push(framebuffer.pixel(px, py).unwrap_or_else(transparent));
+        buf.resize(buf_width.saturating_mul(buf_height), transparent());
+        for layer in under.iter().chain(std::iter::once(framebuffer)) {
+            for py in src.y0..src.y1 {
+                let row = ((py - src.y0) as usize) * buf_width;
+                for px in src.x0..src.x1 {
+                    let Some(sample) = layer.pixel(px, py) else {
+                        continue;
+                    };
+                    if sample.a > 0.0 {
+                        let dst = &mut buf[row + ((px - src.x0) as usize)];
+                        *dst = super::composite_srgb(sample, *dst);
+                    }
+                }
             }
         }
     }
     Ok((buf, buf_width))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn rasterize_backdrop_filter(
     framebuffer: &mut LayerSurface,
+    under: &[LayerSurface],
     width: u32,
     height: u32,
     rect: Rect,
@@ -407,7 +421,7 @@ pub(super) fn rasterize_backdrop_filter(
         rect
     };
     let (sx0, sy0, sw, sh) = (src.x0, src.y0, src.x1 - src.x0, src.y1 - src.y0);
-    let (mut buf, buf_width) = copy_backdrop_region(framebuffer, src)?;
+    let (mut buf, buf_width) = copy_backdrop_region(framebuffer, under, src)?;
     for &filter in filters {
         match filter {
             crate::scene::LayerFilter::Blur { radius } => {

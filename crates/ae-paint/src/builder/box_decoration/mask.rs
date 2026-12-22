@@ -1002,6 +1002,7 @@ pub(in crate::builder) fn build_group_mask(
 
     let mut acc = vec![0.0_f64; (rw as usize).saturating_mul(rh as usize)];
     let mut resolved_any = false;
+    let mut has_no_clip = false;
     // CSS Masking 1 §7.8: layers paint bottom-to-top (last layer is the destination base).
     for (idx, layer_tokens) in layers.iter().enumerate().rev() {
         let trimmed: Vec<&ComponentValue> = layer_tokens
@@ -1017,6 +1018,11 @@ pub(in crate::builder) fn build_group_mask(
             continue;
         }
         let origin_box = origin_box_for(idx);
+        let clip_kw = mask_layer_keyword(computed, &["mask-clip", "-webkit-mask-clip"], idx)
+            .unwrap_or("border-box");
+        if clip_kw.eq_ignore_ascii_case("no-clip") {
+            has_no_clip = true;
+        }
         let clip_box = clip_box_for(idx);
         let mode_kw = mask_layer_keyword(computed, &["mask-mode"], idx).unwrap_or("match-source");
         let luminance = mode_kw.eq_ignore_ascii_case("luminance");
@@ -1074,6 +1080,12 @@ pub(in crate::builder) fn build_group_mask(
         resolved_any = true;
     }
     if !resolved_any {
+        return None;
+    }
+    // Spec: CSS Masking 1 §7.4 — `mask-clip: no-clip` does not clip the painted
+    // group to the element's border box; skip emitting a box-sized group mask
+    // when the resolved mask is already uniformly opaque.
+    if has_no_clip && acc.iter().all(|&a| a >= 1.0 - 1.0e-4) {
         return None;
     }
     let mut pixels = Vec::with_capacity(acc.len().saturating_mul(4));

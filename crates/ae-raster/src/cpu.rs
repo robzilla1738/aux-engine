@@ -232,6 +232,29 @@ fn rasterize_to_surface(scene: &DisplayScene) -> Result<LayerSurface, RasterErro
             DisplayCommand::EndAlphaMask => {
                 composite_alpha_mask(&mut stack)?;
             }
+            DisplayCommand::BackdropFilter {
+                rect,
+                mask,
+                filters,
+                clip,
+            } => {
+                let len = stack.len();
+                let split = len.saturating_sub(1);
+                let (under, top) = stack.split_at_mut(split);
+                let frame = top.first_mut().ok_or_else(|| {
+                    RasterError::Validation("raster framebuffer is missing".into())
+                })?;
+                rasterize_backdrop_filter(
+                    frame,
+                    under,
+                    scene.width,
+                    scene.height,
+                    *rect,
+                    mask.as_ref(),
+                    filters,
+                    *clip,
+                )?;
+            }
             drawn => {
                 let frame = current_frame(&mut stack)?;
                 draw_command(frame, scene.width, scene.height, drawn, &mut blender)?;
@@ -350,6 +373,7 @@ fn draw_command(
             clip,
         } => rasterize_backdrop_filter(
             framebuffer,
+            &[],
             width,
             height,
             *rect,

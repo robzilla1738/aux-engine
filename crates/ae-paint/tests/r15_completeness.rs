@@ -464,3 +464,84 @@ fn drop_shadow_renders_and_unsupported_values_never_drop_subtree() -> TestResult
     assert_eq!(bad.image.pixel(5, 5), Some([0, 200, 100, 255]));
     Ok(())
 }
+
+#[test]
+fn backdrop_filter_reads_parent_backdrop_through_blend_and_clip_layers() -> TestResult {
+    let root = styles(&[("display", "block"), ("width", "60px"), ("height", "60px")]);
+    let blended = styles(&[
+        ("display", "block"),
+        ("width", "40px"),
+        ("height", "40px"),
+        ("backdrop-filter", "invert(1)"),
+        ("mix-blend-mode", "darken"),
+    ]);
+    let r_blend = render_doc(
+        60,
+        60,
+        LinearColor::WHITE,
+        &root,
+        vec![Node::Element(element(&blended, vec![]))],
+        |idx| (idx == 1).then(|| blended.clone()),
+        None,
+    )?;
+    assert_eq!(r_blend.image.pixel(20, 20), Some([0, 0, 0, 255]));
+    assert_eq!(r_blend.image.pixel(50, 50), Some([255, 255, 255, 255]));
+
+    let clipped = styles(&[
+        ("display", "block"),
+        ("width", "40px"),
+        ("height", "40px"),
+        ("backdrop-filter", "invert(1)"),
+        ("clip-path", "circle(10px at 20px 20px)"),
+    ]);
+    let r_clip = render_doc(
+        60,
+        60,
+        LinearColor::WHITE,
+        &root,
+        vec![Node::Element(element(&clipped, vec![]))],
+        |idx| (idx == 1).then(|| clipped.clone()),
+        None,
+    )?;
+    assert_eq!(r_clip.image.pixel(20, 20), Some([0, 0, 0, 255]));
+    assert_eq!(r_clip.image.pixel(2, 2), Some([255, 255, 255, 255]));
+    Ok(())
+}
+
+#[test]
+fn mask_clip_no_clip_does_not_clip_overflowing_child_on_opaque_mask() -> TestResult {
+    let root = styles(&[("display", "block"), ("width", "60px"), ("height", "60px")]);
+    let parent = styles(&[
+        ("display", "block"),
+        ("width", "20px"),
+        ("height", "20px"),
+        ("mask-image", "linear-gradient(black, black)"),
+        ("mask-clip", "no-clip"),
+        ("background-color", "rgb(128, 0, 128)"),
+    ]);
+    let child = styles(&[
+        ("display", "block"),
+        ("width", "40px"),
+        ("height", "40px"),
+        ("background-color", "rgb(0, 180, 0)"),
+    ]);
+    let r = render_doc(
+        60,
+        60,
+        LinearColor::WHITE,
+        &root,
+        vec![Node::Element(element(
+            &parent,
+            vec![Node::Element(element(&child, vec![]))],
+        ))],
+        |idx| match idx {
+            1 => Some(parent.clone()),
+            2 => Some(child.clone()),
+            _ => None,
+        },
+        None,
+    )?;
+    // Overflowing child extends to (35, 35) beyond parent's 20x20 border box.
+    assert_eq!(r.image.pixel(35, 35), Some([0, 180, 0, 255]));
+    Ok(())
+}

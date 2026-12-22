@@ -490,7 +490,7 @@ fn resolve_font_query(
         direction: or_fallback_with(direction(style), || inherited.direction)?,
         unicode_bidi: or_fallback_with(unicode_bidi(style), || UnicodeBidi::Normal)?,
         lang: None,
-        variations: Vec::new(),
+        variations: font_variations(style),
     })
 }
 
@@ -1918,7 +1918,6 @@ fn reject_unimplemented(style: &ComputedStyle) -> Result<(), LayoutError> {
         ("text-orientation", &["mixed", "upright", "sideways"]),
         ("text-combine-upright", &["none"]),
         ("box-decoration-break", &["slice"]),
-        ("font-variation-settings", &["normal"]),
         (
             "text-transform",
             &["none", "capitalize", "uppercase", "lowercase"],
@@ -2076,6 +2075,15 @@ fn lighter(parent: u16) -> u16 {
         550..=749 => 400,
         _ => 700,
     }
+}
+
+/// Parses CSS `font-variation-settings` from `style` (CSS Fonts 4 §8.2).
+#[must_use]
+pub fn font_variations(style: &ComputedStyle) -> Vec<(String, f32)> {
+    style
+        .get("font-variation-settings")
+        .and_then(|value| ae_text::parse_variation_settings(&value.serialize()))
+        .unwrap_or_default()
 }
 
 fn font_italic(style: &ComputedStyle) -> Result<bool, LayoutError> {

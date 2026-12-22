@@ -13,6 +13,7 @@
 
 mod bidi;
 mod builtin;
+mod color;
 #[cfg(target_vendor = "apple")]
 mod coretext;
 mod discovery;
@@ -25,6 +26,11 @@ mod woff2;
 
 pub use bidi::{BaseDirection, BidiParams, UnicodeBidi, resolved_levels};
 pub use builtin::builtin_mono_font;
+pub use color::{
+    BasePalette, BitmapGlyphData, BitmapGlyphImage, ColorCompositeMode, ColorExtend,
+    ColorGlyphCommand, FontDisplay, FontDisplayState, FontPaletteSelection, PaletteInfo,
+    ResolvedColorStop, SvgGlyphDocument, SyntheticStyle, resolve_palette_colors,
+};
 pub use discovery::{
     FONT_BUNDLE_MAGIC, FONT_BUNDLE_VERSION, MAX_FONT_BUNDLE_BYTES, SystemFont, candidate_order,
     char_needs_cjk_fallback, discover_system_fonts, load_cjk_fallback_faces, load_matching_face,

@@ -588,6 +588,10 @@ pub struct Face {
     /// Optional CSS `@font-face` `unicode-range` inclusive intervals (CSS Fonts 4 §4.5).
     /// Empty means unrestricted (full Unicode codespace).
     unicode_ranges: Vec<(u32, u32)>,
+    /// Face index inside a TTC/OTC collection (0 for standalone SFNT).
+    font_index: u32,
+    /// CSS `@font-face` `font-display` loading strategy (CSS Fonts 4 §4.9).
+    font_display: crate::color::FontDisplay,
 }
 
 impl std::fmt::Debug for Face {
@@ -672,7 +676,30 @@ impl Face {
             line_gap,
             ascii_mask,
             unicode_ranges: Vec::new(),
+            font_index: index,
+            font_display: crate::color::FontDisplay::Auto,
         })
+    }
+
+    pub(crate) fn font_ref(&self) -> &Font {
+        &self.font
+    }
+
+    pub(crate) fn font_index(&self) -> u32 {
+        self.font_index
+    }
+
+    /// Sets the `@font-face` `font-display` strategy (CSS Fonts 4 §4.9).
+    #[must_use]
+    pub fn with_font_display(mut self, display: crate::color::FontDisplay) -> Self {
+        self.font_display = display;
+        self
+    }
+
+    /// Configured `@font-face` `font-display` strategy.
+    #[must_use]
+    pub fn font_display(&self) -> crate::color::FontDisplay {
+        self.font_display
     }
 
     /// Restricts this face's effective character coverage to `ranges` (inclusive
@@ -817,6 +844,25 @@ impl Face {
     #[must_use]
     pub fn is_variable(&self) -> bool {
         !self.font.axes().is_empty()
+    }
+
+    /// Horizontal advance of `glyph_id` in CSS pixels at `size_px` under `variations`,
+    /// matching the instance used by [`shape_text`](crate::shape_text) and
+    /// [`write_glyph_outline`](Self::write_glyph_outline).
+    #[must_use]
+    pub fn glyph_advance_px(
+        &self,
+        glyph_id: u32,
+        size_px: f64,
+        variations: &[Variation],
+    ) -> Option<f64> {
+        if glyph_id == u32::MAX || !size_px.is_finite() || size_px <= 0.0 {
+            return None;
+        }
+        let upem = f64::from(self.upem.max(1));
+        let font = self.instantiate(variations);
+        let adv = f64::from(font.glyph_metrics().h_advance(GlyphId::new(glyph_id)));
+        Some(adv * (size_px / upem))
     }
 
     /// Draws `glyph_id` at `size_px` into `sink`, in CSS pixels, `y` down from the

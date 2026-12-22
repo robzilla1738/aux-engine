@@ -52,6 +52,10 @@ fn face() -> FontFaceId {
         stretch: 100.0,
         size_px: 16.0,
         face_index: None,
+        variations: Vec::new(),
+        palette: ae_paint::FontPaletteMode::Normal,
+        synth_weight: true,
+        synth_style: true,
     }
 }
 

@@ -1,17 +1,8 @@
 #![forbid(unsafe_code)]
 
-//! Library surface of the headless shell.
-//!
-//! The binary adds the expression evaluator and the command line; the offline render
-//! pipeline lives here so other embedders and tools can render a document without a
-//! process boundary.
+//! Thin CLI and test-compatibility surface over [`ae_page`].
 
-mod fetch_pool;
-pub mod net_loader;
-mod page_loader;
-pub mod progressive;
-
-pub mod render;
+pub use ae_page::{net_loader, progressive, render};
 
 #[cfg(test)]
 mod web_animation_paint;

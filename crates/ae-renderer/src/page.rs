@@ -27,7 +27,7 @@ use ae_js_vm::DomHostError;
 use ae_raster::LinearColor;
 use ae_render_tree::StyleMap;
 use ae_runtime::dom::{AdoptedSheetMap, node_handle, node_slot};
-use ae_shell_headless::render::{
+use ae_page::render::{
     LiveRenderCache, RenderOptions, layout_live_document, render_live_document_view_cached,
     resolve_live_document_styles,
 };

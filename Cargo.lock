@@ -276,6 +276,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "ae-page"
+version = "0.1.0"
+dependencies = [
+ "ae-base",
+ "ae-codec",
+ "ae-css",
+ "ae-dom",
+ "ae-embed",
+ "ae-encoding",
+ "ae-layout",
+ "ae-net",
+ "ae-paint",
+ "ae-raster",
+ "ae-render-tree",
+ "ae-runtime",
+ "ae-style",
+ "ae-text",
+ "ae-url",
+ "ae-xml",
+]
+
+[[package]]
 name = "ae-paint"
 version = "0.1.0"
 dependencies = [
@@ -334,11 +356,11 @@ dependencies = [
  "ae-ipc-schema",
  "ae-js-vm",
  "ae-layout",
+ "ae-page",
  "ae-raster",
  "ae-render-tree",
  "ae-runtime",
  "ae-sandbox",
- "ae-shell-headless",
  "ae-url",
 ]
 
@@ -405,20 +427,14 @@ version = "0.1.0"
 dependencies = [
  "ae-base",
  "ae-codec",
- "ae-css",
  "ae-dom",
  "ae-embed",
- "ae-encoding",
- "ae-layout",
  "ae-net",
- "ae-paint",
+ "ae-page",
  "ae-raster",
- "ae-render-tree",
  "ae-runtime",
- "ae-style",
  "ae-text",
  "ae-url",
- "ae-xml",
 ]
 
 [[package]]

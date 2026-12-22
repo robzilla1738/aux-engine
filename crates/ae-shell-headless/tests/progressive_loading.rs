@@ -58,6 +58,9 @@ impl ScriptedServer {
                     Ok((mut stream, _)) => {
                         let resp_fn = Arc::clone(&responder);
                         thread::spawn(move || {
+                            // macOS sockets inherit the listener's nonblocking mode, so a
+                            // read before the request arrives would answer for path "/".
+                            let _ = stream.set_nonblocking(false);
                             let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                             let mut buf = [0u8; 4096];
                             let mut req = Vec::new();
